@@ -557,10 +557,38 @@ async fn exclusive_arms(
 ) -> BTreeSet<usize> {
     let pads = lands.len();
     let track = |node: usize| node.checked_sub(pads).and_then(|index| tracks.get(index));
+    // A selected pad touching the reserved network survives as a junction. Split
+    // branches there, not through the pad: its incoming locks need not meet the
+    // outgoing arm at one point. Keep all projections of that physical pad on
+    // the same side of the cut, without promoting unrelated pads to anchors.
+    let mut landings = BTreeSet::new();
+    for &node in island {
+        yield_unit().await;
+        if !selected(node) || landings.contains(&node) {
+            continue;
+        }
+        let mut attached = protected[node];
+        if !attached {
+            for neighbor in contacts.contacts(node, false).await {
+                yield_unit().await;
+                if protected[neighbor] {
+                    attached = true;
+                    break;
+                }
+            }
+        }
+        if attached {
+            for projection in contacts.pad_nodes(node) {
+                yield_unit().await;
+                landings.insert(projection);
+            }
+        }
+    }
+    let reserved = |node: usize| protected[node] || landings.contains(&node);
     let mut candidates = BTreeSet::new();
     for &node in island {
         yield_unit().await;
-        if protected.get(node) == Some(&false) {
+        if !reserved(node) {
             candidates.insert(node);
         }
     }
@@ -568,17 +596,18 @@ async fn exclusive_arms(
     while let Some(root) = candidates.pop_first() {
         yield_unit().await;
         let mut boundary = BTreeMap::<_, Vec<_>>::new();
+        let mut edges = 0usize;
         let branch = contacts
             .walk_from(vec![root], |node, neighbor| {
-                if protected.get(neighbor) == Some(&true) {
+                if reserved(neighbor) {
+                    edges += 1;
                     boundary.entry(neighbor).or_default().push(node);
                 }
                 candidates.remove(&neighbor)
             })
             .await;
-        let edges: usize = boundary.values().map(Vec::len).sum();
         let needs_junction = edges > 1 && (boundary.len() > 1 || boundary.first_key_value().is_some_and(|(&node, _)| track(node).is_some()));
-        if needs_junction && !one_junction(contacts, lands, tracks, vias, &boundary).await {
+        if needs_junction && !one_junction(contacts, lands, tracks, vias, &boundary, &landings).await {
             continue;
         }
         let mut touches_selected = false;
@@ -614,21 +643,51 @@ async fn exclusive_arms(
 /// insufficient: adjacent retained items can still be contacted at different sites,
 /// and coincident items on disjoint layers are separate electrical contacts unless
 /// retained copper at that site (such as a plated pad or spanning via) joins them.
-async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], vias: &[Via], boundary: &BTreeMap<usize, Vec<usize>>) -> bool {
+async fn one_junction(
+    contacts: &Contacts,
+    lands: &[Land],
+    tracks: &[Track],
+    vias: &[Via],
+    boundary: &BTreeMap<usize, Vec<usize>>,
+    landings: &BTreeSet<usize>,
+) -> bool {
     let track = |node: usize| node.checked_sub(lands.len()).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(lands.len() + tracks.len()).and_then(|index| vias.get(index));
     let mut site = None;
-    let mut pad_hits = Vec::new();
+    // Pad IDs precede copper IDs in the ordered boundary. Only a land actually
+    // contacted by this arm can certify its cap contact on the arm's layer.
+    let mut arm_lands = BTreeMap::new();
     let mut boundary_layers = BTreeSet::<Option<Vec<Uuid>>>::new();
     for (&node, hits) in boundary {
         yield_unit().await;
         let trunk = track(node);
         let pad = lands.get(node);
         let junction = via(node);
-        let center = pad.map(|land| land.center).or_else(|| junction.map(|via| via.at));
-        let here = if let Some(pad) = pad {
-            Some(pad_junction_layers(contacts, lands, node, pad.center).await)
-        } else if let Some(track) = trunk {
+        if let Some(pad) = pad {
+            for &hit in hits {
+                yield_unit().await;
+                let contour = &contacts.contours[node];
+                let landing = landings.contains(&node);
+                let accepts = |p| p == pad.center || (landing && contour.covers_point(p));
+                let at = if let Some(arm) = track(hit) {
+                    if landing {
+                        arm_lands.insert(hit, contour);
+                    }
+                    [arm.start, arm.end].into_iter().find(|&p| accepts(p))
+                } else {
+                    via(hit).map(|v| v.at).filter(|&p| accepts(p))
+                };
+                let Some(at) = at else { return false };
+                if site.is_some_and(|site| site != at) {
+                    return false;
+                }
+                site = Some(at);
+            }
+            let Some(at) = site else { return false };
+            boundary_layers.insert(Some(pad_junction_layers(contacts, lands, node, at).await));
+            continue;
+        }
+        let here = if let Some(track) = trunk {
             Some(vec![track.layer])
         } else if let Some(via) = junction {
             via.span_layers().map(|mut span| {
@@ -639,40 +698,23 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             return false;
         };
         boundary_layers.insert(here);
-        // A cap contact needs a common land. Find it once per retained track,
-        // independently of the order in which the branch reached its edges.
-        let mut landing = None;
-        if trunk.is_some() {
-            for &hit in hits {
-                yield_unit().await;
-                if hit < lands.len() {
-                    if landing.is_some() {
-                        landing = None;
-                        break;
-                    }
-                    landing = Some(&contacts.contours[hit]);
-                }
-            }
-        }
+        let center = junction.map(|via| via.at);
         for &hit in hits {
             yield_unit().await;
             let at = if let Some(arm) = track(hit) {
+                let landing = arm_lands.get(&hit).copied();
                 if let Some(trunk) = trunk {
                     junction_site(trunk, arm).or_else(|| cap_junction(trunk, arm, landing?))
                 } else {
-                    center.filter(|p| *p == arm.start || *p == arm.end)
+                    center.filter(|p| *p == arm.start || *p == arm.end).or_else(|| {
+                        let land = landing?;
+                        let via = center?;
+                        let end = facing_end(arm, via)?;
+                        (land.covers_point(via) && land.boundary_margin_nm(end) >= arm.width_nm as f64 / 2.).then_some(end)
+                    })
                 }
             } else if let Some(arm) = via(hit) {
                 (center == Some(arm.at) || trunk.is_some_and(|t| on_centerline(t, arm.at))).then_some(arm.at)
-            } else if let Some(arm) = lands.get(hit) {
-                if let Some(trunk) = trunk {
-                    // The outgoing track may establish a shared endpoint inside this
-                    // land, even if the retained track stops short of its center.
-                    pad_hits.push((hit, arm, trunk));
-                    continue;
-                }
-                // The contact graph already checked that the retained via spans this land.
-                center.filter(|&p| p == arm.center || (junction.is_some() && contacts.contours[hit].covers_point(p)))
             } else {
                 None
             };
@@ -681,30 +723,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
                 return false;
             }
             site = Some(at);
-            if lands.get(hit).is_some() {
-                boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, at).await));
-            }
         }
-    }
-    // Resolve pad hits after the other contacts so traversal order cannot choose
-    // the junction. The contacted land itself stays even if the arm is removed.
-    let established = site;
-    for (hit, land, trunk) in pad_hits {
-        yield_unit().await;
-        if let Some(at) = established
-            && at != land.center
-            && (at == trunk.start || at == trunk.end)
-            && land.layers.contains(&trunk.layer)
-            && contacts.contours[hit].covers_point(at)
-        {
-            boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, at).await));
-            continue;
-        }
-        if !on_centerline(trunk, land.center) || site.is_some_and(|at| at != land.center) {
-            return false;
-        }
-        site = Some(land.center);
-        boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, land.center).await));
     }
     if site.is_none() || boundary_layers.is_empty() {
         return false;
@@ -730,20 +749,18 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
 }
 
 async fn pad_junction_layers(contacts: &Contacts, lands: &[Land], node: usize, site: Point) -> Vec<Uuid> {
-    // An off-center contact proves the layers of this projection only. A single
-    // plated land can join both faces; don't borrow layers from an offset sibling.
-    if let Some(land) = lands.get(node)
-        && land.center != site
-    {
-        let mut layers = land.layers.clone();
-        layers.sort_unstable();
-        return layers;
-    }
+    // Split projections can join off-center contacts through a surviving plated
+    // hole. Don't borrow a layer just because an offset sibling has the same key.
+    let pad = &lands[node];
     let mut pad_layers = Vec::new();
     for other in contacts.pad_nodes(node) {
         yield_unit().await;
-        if let Some(land) = lands.get(other)
-            && (land.center == site || land.round_drill.is_some_and(|(drill, _)| drill == site))
+        let land = &lands[other];
+        let shared_hole =
+            (pad.round_drill.is_some() && pad.round_drill == land.round_drill) || (pad.plated_slot.is_some() && pad.plated_slot == land.plated_slot);
+        if node == other
+            || (pad.center == site && (land.center == site || land.round_drill.is_some_and(|(drill, _)| drill == site)))
+            || (shared_hole && contacts.contours[other].covers_point(site))
         {
             for &layer in &land.layers {
                 if !pad_layers.contains(&layer) {
@@ -783,28 +800,32 @@ fn branch_site(trunk: &Track, arm: &Track) -> Option<Point> {
     [arm.start, arm.end].into_iter().find(|&p| on_centerline(trunk, p))
 }
 
-/// For touching collinear capsules with disjoint centerlines the overlap lies
-/// in the union of the facing end disks. Require both disks inside one land,
-/// then use the retained endpoint for comparison with the other boundary hits.
+fn dot(a: Point, b: Point, c: Point, d: Point) -> i128 {
+    i128::from(b.x_nm - a.x_nm) * i128::from(d.x_nm - c.x_nm) + i128::from(b.y_nm - a.y_nm) * i128::from(d.y_nm - c.y_nm)
+}
+
+/// An endpoint is closest when the projection lies outside the open segment.
+fn facing_end(track: &Track, point: Point) -> Option<Point> {
+    [(track.start, track.end), (track.end, track.start)].into_iter().find_map(|(end, other)| (dot(end, point, end, other) <= 0).then_some(end))
+}
+
+/// The contact graph already proved that the capsules touch. Require mutually
+/// facing, distinct closest ends, with both end disks inside the same land.
+/// Compare the arm endpoint with the rest of the branch's boundary contacts.
 fn cap_junction(trunk: &Track, arm: &Track, land: &PadContour) -> Option<Point> {
-    if cross(trunk.start, trunk.end, trunk.start, arm.start) != 0 || cross(trunk.start, trunk.end, trunk.start, arm.end) != 0 {
-        return None;
+    for (at, far) in [(trunk.start, trunk.end), (trunk.end, trunk.start)] {
+        if let Some(end) = facing_end(arm, at)
+            && end != at
+            && facing_end(trunk, end) == Some(at)
+            // The two tracks must diverge, not run alongside one another.
+            && dot(at, far, end, if end == arm.start { arm.end } else { arm.start }) <= 0
+            && land.boundary_margin_nm(at) >= trunk.width_nm as f64 / 2.
+            && land.boundary_margin_nm(end) >= arm.width_nm as f64 / 2.
+        {
+            return Some(end);
+        }
     }
-    let ordered = |track: &Track| {
-        let mut ends = [track.start, track.end];
-        ends.sort_unstable_by_key(|p| (p.x_nm, p.y_nm));
-        ends
-    };
-    let [a, b] = ordered(trunk);
-    let [c, d] = ordered(arm);
-    let (at, other) = if (b.x_nm, b.y_nm) < (c.x_nm, c.y_nm) {
-        (b, c)
-    } else if (d.x_nm, d.y_nm) < (a.x_nm, a.y_nm) {
-        (a, d)
-    } else {
-        return None;
-    };
-    (land.boundary_margin_nm(at) >= trunk.width_nm as f64 / 2. && land.boundary_margin_nm(other) >= arm.width_nm as f64 / 2.).then_some(at)
+    None
 }
 
 /// Also admit a straight daisy-chain end, but never count a collinear overlap as one site.
