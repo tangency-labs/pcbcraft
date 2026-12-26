@@ -316,6 +316,13 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
     let pads = native["pads"].as_array_mut().unwrap();
     let duplicate = pads[0].clone();
     pads.push(duplicate);
+    native["graphics"].as_array_mut().unwrap().push(json!({
+        "purpose": "courtyard",
+        "center": {"x_nm": 0, "y_nm": 0},
+        "width_nm": 2_200_000,
+        "height_nm": 1_400_000,
+        "rotation": 0,
+    }));
     let native = native.to_string();
     fs::write(root.path().join(path), &native).unwrap();
 
