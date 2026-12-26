@@ -121,7 +121,7 @@ fn distance(a: Vec2, b: Vec2) -> f64 {
 /// The unit vector along `v`; `None` for a zero vector.
 fn unit(v: Vec2) -> Option<Vec2> {
     let length = v.0.hypot(v.1);
-    (length > 0.).then(|| (v.0 / length, v.1 / length))
+    if length > 0. { Some((v.0 / length, v.1 / length)) } else { None }
 }
 
 /// The walking direction at `point` on a circle about `center`, walked screen-clockwise or not;
