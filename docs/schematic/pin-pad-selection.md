@@ -59,6 +59,27 @@ nothing moves and no owner is framed instead; Reveal shows the state in the
 status bar, as above. Detached windows and live MCP reporting of the received
 highlight remain open #398 work.
 
+## Reveal from live MCP
+
+`view.reveal_counterpart` runs **Reveal highlighted counterpart** on the view
+it addresses, through the handler the ribbon button uses. It takes only the
+numeric view ID from `inspect_editor`, and the view need not be focused:
+
+```json
+{"view": 1}
+```
+
+A PCB view pans to the lands of the pin inspected in another view, or to the
+footprints of the symbols selected there. A schematic view pans to the pins or
+symbols of the other view's pads or footprints, and shows the first sheet that
+holds them when its own sheet has none. Zoom, focus, every selection and
+inspection, the project revision and Undo/Redo stay as they were. When the
+view highlights nothing, or the counterpart is unavailable, the command
+succeeds and nothing moves; for an inspected pin or pad the reply's `message`
+carries the same state as the status bar. Compare the view's `center` in
+`inspect_editor` before and after to see whether it moved. A closed or unknown
+view ID is refused, as is a 3D Render, Manufacturing or library pane.
+
 ## Live commands
 
 `view.select_inspection` uses the same handler as canvas and Browser picks. It is
@@ -92,22 +113,3 @@ revision/opening requests are refused atomically. `inspect_editor.views` reports
 the qualified addresses in `inspection_selection`, separately from editable
 owner selections. No native format, project revision, dirty state or document
 Undo/Redo entry changes during inspection or filter updates.
-
-`view.reveal_counterpart` runs **Reveal highlighted counterpart** on the view
-it addresses, through the handler the ribbon button uses. It takes only the
-numeric view ID, and the view need not be focused:
-
-```json
-{"view": 1}
-```
-
-A PCB view pans to the lands of the pin inspected in another view, or to the
-footprints of the symbols selected there. A schematic view pans to the pins or
-symbols of the other view's pads or footprints, and shows the first sheet that
-holds them when its own sheet has none. Zoom, focus, every selection and
-inspection, the project revision and Undo/Redo stay as they were. When the
-view highlights nothing, or the counterpart is unavailable, the command
-succeeds and nothing moves; for an inspected pin or pad the reply's `message`
-carries the same state as the status bar. Compare the view's `center` in
-`inspect_editor` before and after to see whether it moved. A closed or unknown
-view ID is refused, as is a 3D Render, Manufacturing or library pane.
