@@ -26,7 +26,14 @@ use std::{
     sync::{Arc, OnceLock},
 };
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
-pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
+pub use updates::adoption::{
+    APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, FootprintRevisionJob, MAX_FOOTPRINT_REVISIONS, PreparedFootprintRevision,
+    is_footprint_revision,
+};
+pub(crate) use updates::adoption::{
+    BATCH_COMMAND as FOOTPRINT_REVISIONS_COMMAND, UpdatesRefusal as FootprintRevisionUpdatesRefusal,
+    updates_schema as footprint_revision_updates_schema, validate_updates as validate_footprint_revision_updates,
+};
 
 /// Maximum files in a source, including its manifest.
 pub const MAX_FILES: usize = 8192;

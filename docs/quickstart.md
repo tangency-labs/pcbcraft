@@ -921,6 +921,8 @@ contact. Nothing changes until you
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.
 Tracks and vias stay in place, so run the board design checks after adoption.
+To apply several reviewed revisions in one Undo step, pass them together to
+`pcb.apply_footprint_revisions`; if any is refused, none is applied.
 
 To find where an exact revision is used in the open project, select that item in
 Parts Library and click **Where used** in Preview. From MCP, pass its exact
