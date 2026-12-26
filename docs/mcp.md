@@ -918,13 +918,13 @@ runs headless and live, and keeps its report with `inspect: false`. See
 
 ## Swap proposals
 
-`pcb.propose_swaps` proposes the gate and pin swaps, within each placed part's declared
-swap groups, that most shorten its accepted connections, measured as the minimum spanning
-tree over each net's placed pads with copper ignored. Proposals are listed in the order
-they apply, each with its terminal pairs, the nets it changes and the length saved, plus
-totals and the parts, units or pins left out. Pins with routed copper stay unless
-`include_routed` is `true`. It is read-only and runs headless and live; applying a swap is
-a separate edit. See [Swap proposals](pcb/board-ratsnest.md#swap-proposals).
+`pcb.propose_swaps` previews pin and gate exchanges allowed by each placed part's
+pinned symbol. It estimates savings using a minimum spanning tree over each net's
+placed pad islands, not routed length. Each proposal shows the terminal assignments,
+affected nets and saving after the preceding proposals. Check `complete` and the
+`omitted` counts for search and output limits. Set `include_routed` to `true` to
+include estimates for routed pins. The command is read-only, headless or live; it
+never changes copper. See [Swap proposals](pcb/board-ratsnest.md#swap-proposals).
 
 ## Desktop diagnostic logs
 

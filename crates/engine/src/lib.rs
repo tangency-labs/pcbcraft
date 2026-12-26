@@ -7099,7 +7099,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "include_routed",
                 required: false,
-                summary: "Also move pins whose pads have routed copper; default false",
+                summary: "Include estimates for routed pins without changing copper; default false",
                 kind: ParamKind::Flag,
             },
             Param {
