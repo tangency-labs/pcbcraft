@@ -50,6 +50,8 @@ pub use unroute::UNROUTE_CONNECTION;
 pub(crate) use unroute::{pad_address, pad_address_schema};
 mod land;
 pub(crate) use land::{land_address, land_address_schema, land_on};
+mod pad_contacts;
+use pad_contacts::PadContacts;
 /// Lock or unlock explicitly addressed tracks and vias without changing geometry.
 pub const SET_COPPER_LOCKED: &str = "pcb.set_copper_locked";
 /// Merge addressed collinear and stacked duplicate track segments in one undo step.
@@ -566,9 +568,11 @@ impl<'a> BoardView<'a> {
         if self.arc_tracks().is_empty() || moved.is_empty() {
             return Ok(());
         }
-        let pads = carrying_lands(self, moved);
-        let attached =
-            self.arc_tracks().iter().find_map(|arc| [arc.start, arc.end].into_iter().find_map(|end| carrier(&pads, arc.layer, arc.width_nm, end)));
+        let pads = PadContacts::new(carrying_lands(self, moved));
+        let attached = self
+            .arc_tracks()
+            .iter()
+            .find_map(|arc| [arc.start, arc.end].into_iter().find_map(|end| pads.holding(arc.layer, arc.width_nm, end).next()));
         let Some(land) = attached else { return Ok(()) };
         let (id, pad) = &land.key;
         let part = self.footprints().find(|footprint| footprint.id == *id).map_or_else(|| id.clone(), |footprint| super::near::label(&footprint));
@@ -1994,25 +1998,14 @@ fn carrying_lands(view: BoardView<'_>, moved: &BTreeSet<String>) -> Vec<(Land, P
         .collect()
 }
 
-/// The selected pad that holds a track or arc end of the given layer and width. Individual poses,
-/// group translation and the attached-arc refusal share this overlap policy.
-fn carrier(old: &[(Land, PadContour)], layer: Uuid, width_nm: i64, end: Point) -> Option<&Land> {
-    old.iter().find(|(land, contour)| land.layers.contains(&layer) && contour.overlaps_segment(end, end, width_nm as f64 / 2.)).map(|(land, _)| land)
-}
-
 /// The pads of the `moved` footprints that each track end lies on, by footprint and pad name.
 /// Tracks that touch none are left out.
 pub(super) fn touched_pads(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTreeMap<Uuid, [BTreeSet<(String, String)>; 2]> {
     if view.tracks().is_empty() || moved.is_empty() {
         return BTreeMap::new();
     }
-    let pads = carrying_lands(view, moved);
-    let at = |track: &Track, end: Point| {
-        let on = |(land, contour): &&(Land, PadContour)| {
-            land.layers.contains(&track.layer) && contour.overlaps_segment(end, end, track.width_nm as f64 / 2.)
-        };
-        pads.iter().filter(on).map(|(land, _)| land.key.clone()).collect::<BTreeSet<_>>()
-    };
+    let pads = PadContacts::new(carrying_lands(view, moved));
+    let at = |track: &Track, end: Point| pads.holding(track.layer, track.width_nm, end).map(|land| land.key.clone()).collect::<BTreeSet<_>>();
     let ends = |track: &Track| [at(track, track.start), at(track, track.end)];
     view.tracks().iter().map(|track| (track.id, ends(track))).filter(|(_, ends)| ends.iter().any(|pads| !pads.is_empty())).collect()
 }
@@ -2023,11 +2016,11 @@ pub(super) fn carried_ends(view: BoardView<'_>, moved: &BTreeSet<String>) -> BTr
     if view.tracks().is_empty() || moved.is_empty() {
         return BTreeMap::new();
     }
-    let old = carrying_lands(view, moved);
+    let old = PadContacts::new(carrying_lands(view, moved));
     view.tracks()
         .iter()
         .filter_map(|track| {
-            let held = |end| carrier(&old, track.layer, track.width_nm, end).is_some();
+            let held = |end| old.holding(track.layer, track.width_nm, end).next().is_some();
             let ends = (held(track.start), held(track.end));
             (ends.0 || ends.1).then_some((track.id, ends))
         })
