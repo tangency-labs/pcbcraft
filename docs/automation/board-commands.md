@@ -664,8 +664,9 @@ lists the track ends that lost a pad:
 An end that still touches its pad after the move is not listed. The list stops at 256
 ends, with `count` and `truncated` as above. Circular tracks stay in place too, so a part
 that holds one can move this way. A move whose pads would join two nets is still refused.
-Use `detached_tracks` to find what to route again: an airwire and a design check finding
-appear only when the move disconnects two pads, not for a stub that ends at no other pad.
+The list covers track ends only. A via under the pad, or a track that crosses it, can lose
+the pad without an entry, so also check the airwires or run `pcb.check_design`. Those in
+turn show only pads that the move disconnected, not a stub that ends at no other pad.
 Add `dry_run: true` to see the list before moving.
 
 The same result lists courtyard overlaps between the moved footprints and
