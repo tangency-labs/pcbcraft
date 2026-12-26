@@ -172,6 +172,8 @@ jobs:
           if [[ -f "$mac_cli" ]]; then
             cp -- "$mac_cli" release/
           fi
+          # The same ZIP under the name ArtCraft Launcher looks for.
+          cp -- "release/pcbcraft-$RELEASE_VERSION-windows-x64.zip" "release/pcbcraft-$RELEASE_VERSION-windows-x64-portable.zip"
           # Unversioned copies keep the README's releases/latest/download links current.
           for asset in release/pcbcraft-"$RELEASE_VERSION"-*; do
             cp -- "$asset" "release/pcbcraft-${asset#release/pcbcraft-"$RELEASE_VERSION"-}"
