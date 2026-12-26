@@ -48,15 +48,16 @@ pub(crate) async fn try_pipeline(rs: &RenderState) -> Result<Pipeline, String> {
     let renderer = Renderer::new(&rs.device, rs.target_format);
     // Popping takes effect at once, innermost first, so later frames stay outside these scopes.
     let captured = scopes.into_iter().rev().map(|scope| scope.pop()).collect::<Vec<_>>();
+    // The log carries a stable code, never the browser's error text. Codes follow the pop order.
     let mut failure = None;
-    for error in captured {
-        if let Some(error) = error.await {
-            failure.get_or_insert(error);
+    for (code, error) in ["out_of_memory", "internal", "validation"].into_iter().zip(captured) {
+        if error.await.is_some() {
+            failure.get_or_insert(code);
         }
     }
     match failure {
-        Some(error) => {
-            log::warn!("3D preview renderer is unavailable: {error}");
+        Some(code) => {
+            log::warn!("preview: renderer unavailable; code={code}");
             Err(UNAVAILABLE.into())
         }
         None => Ok(Arc::new(Mutex::new(renderer))),
