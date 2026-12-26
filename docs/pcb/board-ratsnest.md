@@ -158,6 +158,12 @@ The reply's `placement_report` holds:
 - `crossings_complete` and `crossings_incomplete_reason`: whether every crossing was
   counted, and if not, why. See the work limit below.
 - `nets`: per net, its airwires, length and crossings, longest first.
+- `net_classes`: per net class, its `class` ID and `name`, the number of `nets` with a
+  listed airwire, and their airwires and length, longest first. A net with several
+  classes counts in each of them, so the rows can add up to more than the totals. `group`
+  is `class` for these rows. Nets without a class share one `unclassified` row, and board
+  nets that match no current schematic net, such as one waiting for Update PCB, share one
+  `unresolved` row. Both have `null` for `class` and `name`.
 - `footprints`: per placed footprint, with its `reference`, the airwires that have an
   end on it and their length, longest first.
 - `crossing_net_pairs`: crossings counted per pair of nets, most first. A pair names
@@ -186,7 +192,7 @@ The reply's `placement_report` holds:
 Each list has `rows` and `omitted`. `limit` (1 to 1000, default 20) sets the rows per
 list. `footprints` limits the report to airwires with an end on those placements, and
 lists only those placements; `decoupling` keeps rows whose capacitor or IC is one of
-them. An unknown ID is `not_found`. Ties are broken by net name (net pairs by both
+them. An unknown ID is `not_found`. Ties are broken by net or class name (net pairs by both
 names, the smaller first), footprint ID or ratsnest order, and `decoupling` ties by
 capacitor reference and pad, then IC reference, so the same placement always gives the
 same report.
@@ -209,7 +215,7 @@ stops at the candidate limit first, the report returns as described above instea
 `footprints` is applied before the sweep, so it helps with either limit only when it
 leaves out enough airwires: selecting a footprint that every airwire touches keeps
 them all.
-The report does not cover per net class totals or a dry-run move; compare two
+The report does not cover a dry-run move; compare two
 placements by running it before and after a move.
 
 ```json

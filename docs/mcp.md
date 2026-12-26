@@ -903,7 +903,7 @@ headless and live, and keeps its result with `inspect: false`. See
 
 `pcb.placement_report` sums up the airwires the ratsnest draws: total airwire
 length and count, crossings between airwires overall and per pair of nets, and
-per-net and per-footprint lengths with the longest airwires and their pads, and the
+per-net, per-net-class and per-footprint lengths with the longest airwires and their pads, and the
 distance from each capacitor pad on a supply net to the nearest same-net pad of each IC. An
 optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
