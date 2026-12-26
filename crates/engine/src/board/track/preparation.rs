@@ -710,6 +710,12 @@ impl CopperEditJob {
         Ok(false)
     }
 
+    /// Observe the live planner in job tests without treating clearance preparation as planning.
+    #[cfg(test)]
+    pub(super) fn parallel_fix_planner(&self) -> Option<&super::parallel_fix::Planner> {
+        self.parallel_fix.as_deref()
+    }
+
     /// Prepare the shared clearance query and advance parallel-run spacing planning within
     /// `budget`, then continue as its path replacement.
     fn advance_parallel_fix(&mut self, budget: usize) -> Result<bool, CommandError> {

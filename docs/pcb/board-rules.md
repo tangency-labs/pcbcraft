@@ -147,8 +147,11 @@ neighbouring-layer `parallel_run` DRC violation between two nets.
 
 - **Addressing:** identify the pair with `nets` (two distinct scoped net targets) or `tracks`
   (distinct track UUIDs from both nets, such as the `items` list of a `parallel_run` finding).
-  Pass `layer` (or `tracks`) when the same two nets violate limits on more than one copper layer
-  or layer pair, and optional `move_net` to choose which net to move.
+  With `nets`, use `layer` to narrow the choice. If a same-layer finding and a neighbouring-layer
+  finding share that layer, `layer` selects the same-layer finding. To target the neighbouring
+  pair instead, pass that finding’s `items` as `tracks` rather than using `nets`. Also use `tracks`
+  when multiple neighbouring pairs share the selected layer. Optionally pass `move_net` to choose
+  which net to move.
 - **Target gap band:** each saved `ParallelRun` rule carries one `gap_nm` where the rule stops
   applying (copper edges at `gap_nm` or farther pass). When several limits for the violated
   layer mode apply to the pair, the proposal picks the smallest applicable gap band at which

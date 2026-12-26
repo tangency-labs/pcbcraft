@@ -974,6 +974,15 @@ pub(in crate::board) struct PairAnalysisStepper {
 }
 
 impl PairAnalysisStepper {
+    /// Number of tracks scanned so far, only while source track collection is active.
+    #[cfg(test)]
+    pub(in crate::board) fn collected_tracks(&self) -> Option<usize> {
+        match self.phase {
+            PairAnalysisPhase::CollectTracks { track_idx } => Some(track_idx),
+            _ => None,
+        }
+    }
+
     /// Persistent terminals still to charge, while the differential-pair stage is reading them.
     #[cfg(test)]
     pub(in crate::board) fn terminals_left(&self) -> Option<usize> {
@@ -1825,7 +1834,7 @@ impl NetViolationsStepper {
                                             (self.limits.get(index), self.order.get(upper), self.order.get(lower))
                                             && length > limit.length + noise
                                         {
-                                            violated.insert((index, other, upper_id, lower_id), length);
+                                            violated.insert((limit.index, other, upper_id, lower_id), length);
                                         }
                                         *active = None;
                                     }

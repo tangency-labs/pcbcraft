@@ -559,7 +559,6 @@ enum RequestResolvePhase {
     Init,
     ResolveNets(Box<NetTargets>),
     ScanTracks {
-        ids: Vec<Uuid>,
         idx: usize,
         explicit_layer: Option<Uuid>,
         unique: BTreeSet<Uuid>,
@@ -633,12 +632,7 @@ impl RequestResolver {
                         self.phase = RequestResolvePhase::ResolveNets(targets);
                         continue;
                     }
-                    let ids: Vec<Uuid> = param(params, "tracks")?;
-                    if ids.len() < 2 {
-                        return Err(CommandError::InvalidParams("`tracks` must list at least two distinct track UUIDs".into()));
-                    }
                     self.phase = RequestResolvePhase::ScanTracks {
-                        ids,
                         idx: 0,
                         explicit_layer,
                         unique: BTreeSet::new(),
@@ -652,11 +646,16 @@ impl RequestResolver {
                     *remaining = 0;
                     return Ok(targets.finish());
                 }
-                RequestResolvePhase::ScanTracks { ids, idx, explicit_layer, unique, seen_nets, found_nets, found_layers } => {
+                RequestResolvePhase::ScanTracks { idx, explicit_layer, unique, seen_nets, found_nets, found_layers } => {
+                    // Decode one ID per unit rather than cloning and parsing the entire finding at entry.
+                    let ids = params["tracks"]
+                        .as_array()
+                        .filter(|ids| ids.len() >= 2)
+                        .ok_or_else(|| CommandError::InvalidParams("`tracks` must list at least two distinct track UUIDs".into()))?;
                     let track_base = query.geometry().lands.len();
                     while *remaining > 0 && *idx < ids.len() {
                         *remaining -= 1;
-                        let id = ids[*idx];
+                        let id = Uuid::deserialize(&ids[*idx]).map_err(|error| CommandError::InvalidParams(format!("tracks: {error}")))?;
                         *idx += 1;
                         if !unique.insert(id) {
                             return Err(CommandError::InvalidParams("`tracks` must list at least two distinct track UUIDs".into()));
@@ -1389,6 +1388,16 @@ enum ShiftPrepPhase {
     Nudge { shift_nm: i64, step: i64, idx: usize, achieved: f64 },
 }
 
+/// Encode a checked chain incrementally. Both the edit and the report own their track lists,
+/// so neither starting verification nor returning the plan needs to copy the full chain.
+struct ReadyJog {
+    shift_nm: i64,
+    jog: JogPath,
+    move_len: f64,
+    replace_tracks: Vec<Value>,
+    report_tracks: Vec<Value>,
+}
+
 enum RunPrepPhase {
     CollectOthers {
         last_id: Option<Uuid>,
@@ -1403,7 +1412,7 @@ enum RunPrepPhase {
         shift: Option<(i64, i64)>,
         shift_prep: Option<ShiftPrepPhase>,
         space_check: Option<Box<SpaceCheckWork>>,
-        ready_jog: Option<(i64, JogPath, f64)>,
+        ready_jog: Option<Box<ReadyJog>>,
         anchor_idx: usize,
         growth_step: usize,
         target_offset_len: f64,
@@ -1517,6 +1526,7 @@ struct ActiveVerify {
     at_gap_length_nm: i64,
     points: Vec<Point>,
     replace: Value,
+    report_tracks: Vec<Value>,
     phase: ActiveVerifyPhase,
 }
 
@@ -1579,7 +1589,7 @@ impl SearchState {
         }
     }
 
-    fn build_plan(&self, view: BoardView<'_>, active: &ActiveVerify, after_length_nm: f64, after_gap_nm: Option<f64>) -> tune::TunePlan {
+    fn build_plan(&self, view: BoardView<'_>, active: ActiveVerify, after_length_nm: f64, after_gap_nm: Option<f64>) -> tune::TunePlan {
         let side = &self.sides[active.side_idx];
         let run = &side.runs[active.run_idx];
         let net_name = |net: usize| view.net_membership_name(net).unwrap_or_default();
@@ -1589,7 +1599,7 @@ impl SearchState {
             ParallelLayers::Same => ("same", vec![self.target.layer_ids[0]]),
             ParallelLayers::Neighboring => ("neighboring", vec![self.target.layer_ids[0], self.target.layer_ids[1]]),
         };
-        let report = json!({
+        let mut report = json!({
             "dry_run": self.req.dry_run,
             "proposal": {
                 "net": {"net": side.mover_net, "name": net_name(side.mover_net)},
@@ -1598,7 +1608,6 @@ impl SearchState {
                 "layer_name": layer_name(run.layer),
                 "layers": layers_mode,
                 "violation_layers": violation_layers,
-                "tracks": run.tracks,
                 "points": active.points,
                 "moved_length_nm": active.at_gap_length_nm,
                 "offset_nm": active.shift_nm,
@@ -1615,7 +1624,8 @@ impl SearchState {
                 },
             },
         });
-        tune::TunePlan { replace: active.replace.clone(), report }
+        report["proposal"]["tracks"] = Value::Array(active.report_tracks);
+        tune::TunePlan { replace: active.replace, report }
     }
 }
 
@@ -1836,7 +1846,7 @@ impl Planner {
                         }
                         VerifyStep::Finished => return Ok(None),
                         VerifyStep::Passed(after_length_nm, after_gap_nm) => {
-                            let plan = search.build_plan(view, &active, after_length_nm, after_gap_nm);
+                            let plan = search.build_plan(view, *active, after_length_nm, after_gap_nm);
                             self.state = PlannerState::Done;
                             return Ok(Some(plan));
                         }
@@ -2106,7 +2116,7 @@ impl Planner {
             }
             let u = unit_dir(run.start, run.end);
             let left = [-u[1], u[0]];
-            let ready_jog: Option<(i64, JogPath, f64)> = {
+            let ready_jog = {
                 let Some(active) = search.cursors[side_idx].active.as_mut() else { continue };
                 match &mut active.phase {
                     RunPrepPhase::CollectOthers { last_id, other_indices, signed_sum, weight_sum } => {
@@ -2176,10 +2186,16 @@ impl Planner {
                         target_offset_len,
                         ..
                     } => {
-                        if let Some(ready) = ready_jog.take() {
+                        if let Some(ready) = ready_jog.as_mut() {
                             remaining -= 1;
                             *env.completed = env.completed.saturating_add(1);
-                            Some(ready)
+                            if let Some(id) = run.tracks.get(ready.replace_tracks.len()) {
+                                let track = json!(id);
+                                ready.replace_tracks.push(track.clone());
+                                ready.report_tracks.push(track);
+                                continue;
+                            }
+                            ready_jog.take()
                         } else {
                             let normal = normals[*normal_idx];
                             if shift.is_none() {
@@ -2284,7 +2300,15 @@ impl Planner {
                             match check_res {
                                 Ok(false) => continue,
                                 Ok(true) => {
-                                    *ready_jog = space_check.take().map(|done| (shift_nm, done.jog, done.move_len));
+                                    *ready_jog = space_check.take().map(|done| {
+                                        Box::new(ReadyJog {
+                                            shift_nm,
+                                            jog: done.jog,
+                                            move_len: done.move_len,
+                                            replace_tracks: Vec::with_capacity(run.tracks.len()),
+                                            report_tracks: Vec::with_capacity(run.tracks.len()),
+                                        })
+                                    });
                                     continue;
                                 }
                                 Err(error) => {
@@ -2297,7 +2321,8 @@ impl Planner {
                     }
                 }
             };
-            let Some((shift_nm, jog, move_len)) = ready_jog else { continue };
+            let Some(ready) = ready_jog else { continue };
+            let ReadyJog { shift_nm, jog, move_len, replace_tracks, report_tracks } = *ready;
             if search.verify_trials >= MAX_VERIFY_TRIALS {
                 let detail = match search.first_error.take() {
                     Some(err) => format!(
@@ -2310,11 +2335,8 @@ impl Planner {
                 return Err(CommandError::InvalidParams(detail));
             }
             search.verify_trials += 1;
-            let mut replace = json!({
-                "tracks": run.tracks,
-                "points": jog.points,
-                "dry_run": search.req.dry_run,
-            });
+            let mut replace = json!({"points": jog.points, "dry_run": search.req.dry_run});
+            replace["tracks"] = Value::Array(replace_tracks);
             for key in ["board", "expected_revision"] {
                 if let Some(value) = env.params.get(key) {
                     replace[key] = value.clone();
@@ -2357,6 +2379,7 @@ impl Planner {
                 at_gap_length_nm: jog.at_gap_length_nm,
                 points: jog.points,
                 replace,
+                report_tracks,
                 phase,
             }));
             search.next_side = (side_idx + 1) % num_sides;

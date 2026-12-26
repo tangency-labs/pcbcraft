@@ -972,6 +972,35 @@ fn dense_pair_analysis_cancels_within_bounded_measurement_batch() {
     assert_eq!(unused_stats.candidate_pairs, 0, "limits that cannot cover `net` must not widen reach or scan candidates");
 }
 
+/// Skipping a missing class must not renumber later limits in the third-net regression map.
+#[test]
+fn net_violations_preserve_saved_index_after_unavailable_limit() {
+    let mut s = forty_mm_at_015();
+    set_rules_with_limits(&mut s, 100_000, &[limit([None, None], "same", 200, 20)]);
+    let front = copper_layers(&s)[0];
+    let prep = s.copper_preparation(s.project().unwrap().board_target().unwrap()).unwrap();
+    let source = prep.source();
+    let view = source.snapshot.board_view(source.target).unwrap();
+    let query = ClearanceQuery::for_source(source).unwrap();
+    let canceled = AtomicBool::new(false);
+    let params = json!({"nets": [net_target(&s, 0), net_target(&s, 1)]});
+    let req = resolve_request(&source.snapshot, view, &query, &params, &canceled).unwrap();
+    let valid = source.effective.parallel_runs[0];
+    let mut unavailable = valid;
+    unavailable.classes[0] = Some(Uuid::from_u128(1));
+    let (result, _) = drc::parallel::net_violations_excluding_observed(
+        view,
+        query.geometry(),
+        query.authority().class_rules(),
+        &[unavailable, valid],
+        req.nets[0],
+        usize::MAX, // Exclude neither fixture net.
+        &canceled,
+        |_| {},
+    );
+    assert_eq!(result.unwrap().keys().copied().collect::<Vec<_>>(), [(1, req.nets[1], front, front)]);
+}
+
 /// `resolve_request` with `tracks` resolves track objects directly via `lands.len() + index`
 /// and honors cooperative cancellation.
 #[test]
@@ -1181,19 +1210,23 @@ fn production_job_step_unbounded_budget_cancels_within_batch() {
     let rev_before = s.revision();
     let params = json!({"nets": [net_target(&s, 0), net_target(&s, 1)], "dry_run": false, "expected_revision": rev_before});
     let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
-    // Advance until source clearance query finishes and planner begins scanning tracks.
-    let mut steps = 0usize;
-    let mut saw_bounded_yield = false;
-    while steps < 20 {
-        let done = job.step(usize::MAX);
-        steps += 1;
-        assert!(!done, "dense board with >3x cancel batch should yield before completing");
-        if steps >= 3 {
-            saw_bounded_yield = true;
-            break;
+    let collected = |job: &preparation::CopperEditJob| match &job.parallel_fix_planner()?.state {
+        PlannerState::AnalyzeSourcePair { stepper, .. } => stepper.collected_tracks(),
+        _ => None,
+    };
+    // Enter collection with a small budget so this works independently of the cap under test.
+    let mut steps = 0;
+    let before = loop {
+        assert!(!job.step(7), "job finished before track collection");
+        if let Some(count) = collected(&job) {
+            break count;
         }
-    }
-    assert!(saw_bounded_yield);
+        steps += 1;
+        assert!(steps < 50_000, "job did not reach track collection");
+    };
+    assert!(!job.step(usize::MAX));
+    let after = collected(&job).expect("one batch must leave more tracks to collect");
+    assert!(after > before && after - before <= drc::parallel::PAIR_ANALYSIS_CANCEL_BATCH, "scanned {before} -> {after}");
     job.cancellation().store(true, Ordering::Release);
     assert!(job.step(usize::MAX), "canceled job must stop immediately on next step");
     assert!(job.take_result().unwrap().is_none());
@@ -1407,10 +1440,21 @@ fn collinear_chain_budget_one(clearance_nm: i64) {
     let params = json!({"nets": [net0.clone(), net1], "move_net": net0, "dry_run": false, "expected_revision": s.revision()});
     let mut job = s.prepare_copper_edit(PROPOSE_PARALLEL_RUN_FIX, &params).unwrap();
     let mut steps = 0usize;
+    let mut encoded = BTreeSet::new();
     while !job.step(1) {
         steps += 1;
         assert!(steps < 50_000, "collinear chain budget=1 job did not converge");
+        if let Some(PlannerState::Search(search)) = job.parallel_fix_planner().map(|planner| &planner.state)
+            && let Some(cursor) = &search.cursors[0].active
+            && let RunPrepPhase::Ready { ready_jog: Some(ready), .. } = &cursor.phase
+        {
+            assert_eq!(ready.replace_tracks, ready.report_tracks);
+            if !ready.replace_tracks.is_empty() {
+                encoded.insert(ready.replace_tracks.len());
+            }
+        }
     }
+    assert_eq!(encoded, BTreeSet::from([1, 2, 3, 4]));
     let prepared = job.take_result().unwrap().expect("expected prepared collinear-chain proposal");
     let (_, report) = s.commit_copper_edit_with_report(prepared).unwrap();
     let report = report.expect("expected parallel-run proposal report");
@@ -1458,6 +1502,12 @@ fn net_targets_resolve_one_per_step_and_cancel_after_the_shared_build() {
         let PlannerState::AnalyzeSourcePair { req, .. } = &job.state else { panic!("expected resolved nets at budget {budget}") };
         assert_eq!(req.move_side, Some(1));
     }
+
+    // An invalid second ID must not be decoded in the first ID's unit.
+    let mut invalid = planner(json!({"tracks": [tracks[0], "not-a-uuid"]}));
+    assert!(invalid.step(1, &uncanceled).unwrap().is_none()); // request initialization
+    assert!(invalid.step(1, &uncanceled).unwrap().is_none()); // first ID
+    assert!(matches!(invalid.step(1, &uncanceled), Err(CommandError::InvalidParams(_))));
 
     // With `tracks`, only `move_net` still needs the correspondence.
     let mut job = planner(json!({"tracks": tracks, "move_net": net0}));
