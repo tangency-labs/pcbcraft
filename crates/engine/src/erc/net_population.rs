@@ -40,11 +40,16 @@ pub(super) enum Check {
     Passive { strict: bool },
 }
 
+/// Exclude supply declarations and NC pins from the count and detail, not the waiver fingerprint.
+fn is_contact(pin: &net_pins::LogicalPin<'_>) -> bool {
+    pin.component_type().is_some_and(|kind| kind != ElectricalType::NoConnect)
+}
+
 impl Check {
     pub(super) fn run(self, project: &Project, revision: u64, screen: &mut Screen) -> Report {
-        let (rule, enabled, scope) = match self {
-            Self::Single => (super::SINGLE_PIN_NET.id, true, NetScope::ConnectedPins),
-            Self::Passive { strict } => (super::PASSIVE_ONLY_NET.id, strict, NetScope::WiredOrNamed),
+        let (rule, enabled) = match self {
+            Self::Single => (super::SINGLE_PIN_NET.id, true),
+            Self::Passive { strict } => (super::PASSIVE_ONLY_NET.id, strict),
         };
         let mut report = Report { project: project.id(), revision, enabled, findings: Vec::new(), total_findings: 0, truncated: false };
         if !enabled {
@@ -53,15 +58,16 @@ impl Check {
         let (findings, total, _) = net_pins::findings(
             project,
             rule,
-            scope,
+            NetScope::WiredOrNamed,
             screen,
             |pins| match self {
-                Self::Single => (pins.len() == 1).then_some(((), false)),
-                Self::Passive { .. } => (pins.len() >= 2
-                    && pins.values().all(|pin| !pin.is_supply_symbol() && pin.electrical_type == ElectricalType::Passive))
-                .then_some(((), false)),
+                Self::Single => (pins.values().filter(|pin| is_contact(pin)).take(2).count() == 1).then_some(((), false)),
+                Self::Passive { .. } => {
+                    let passive = pins.len() >= 2 && pins.values().all(|pin| pin.component_type() == Some(ElectricalType::Passive));
+                    passive.then_some(((), false))
+                }
             },
-            |_, _| true,
+            |(), pin| is_contact(pin),
             |(), net| Finding {
                 key: net.key,
                 rule,

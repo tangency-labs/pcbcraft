@@ -395,6 +395,8 @@ The rules, in this order, are:
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
   listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Power-symbol terminals name the net and do not count as drivers, even when
+  declared as `power_out`. Ordinary component `power_out` pins still count.
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
@@ -423,10 +425,12 @@ The rules, in this order, are:
   supply is held by it. A pull resistor is a part with exactly two `passive`
   pins and positive resistor identity — either an explicit `simulation` binding
   with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
-  from `basic-components` (including legacy `starter` saves; an explicit
-  non-resistor `simulation` binding disqualifies the part) — with one pin on the
-  net and the other on a net with a declared supply. A declared supply is a
-  power symbol's terminal or a `power_out` pin, never a net or label name.
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. Older copies can omit source attribution. An explicit
+  non-resistor model disqualifies the part. A declared supply is a power
+  symbol's terminal or a `power_out` pin, never a net or label name.
   Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
   fuses and switches), custom symbols without a `resistor` simulation binding,
   and passives with more than two pins (such as resistor arrays) are not
@@ -437,8 +441,9 @@ The rules, in this order, are:
   findings with exact totals.
 - `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
   reaches just one logical component pin. Look for a stub or a misspelled
-  label. Unwired, unnamed pins stay with the no-connect check. Supply symbols
-  and terminals of type `no_connect` do not count as physical connections.
+  label. Unwired, unnamed pins stay with the no-connect check. A power symbol's
+  declared supply terminal and pins of type `no_connect` do not count as
+  physical connections.
 - `passive_only_net`: `result.passive_only_net_check` is disabled by default
   (`enabled: false`). Strict mode warns once per wired or named net with at
   least two pins, all passive. Such nets can be intentional, for example a

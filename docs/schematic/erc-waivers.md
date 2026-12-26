@@ -18,9 +18,13 @@ again. Each is one Undo step.
 
 ## When a waiver stops applying
 
-A waiver accepts the finding together with what the table below lists for it. When any of that
-changes, the finding counts again and the waiver is listed as stale. **Waive…** then offers the old
-reason. Other changes keep the waiver: a part rewired to another net with the same declared voltage,
+A waiver accepts a finding together with the details in the table below. If the same finding
+still exists but those details change, the waiver is marked `changed` and the finding counts
+again. **Waive…** then offers the old reason. If the finding disappears, the waiver is marked
+`not_found` and there is nothing to count. For example, changing a net's only open-collector
+pin to an input removes its missing-pull warning if it has no open-emitter pins.
+
+Other changes keep the waiver: a part rewired to another net with the same declared voltage,
 for example, keeps its voltage rating waiver.
 
 | Finding | What the waiver depends on |
@@ -40,6 +44,9 @@ report counts but does not list.
 
 Two outputs on one net are reported by both the driver rule and the pin conflict rule. Each finding
 has its own key and needs its own waiver.
+
+Waivers for passive-only nets are checked only in strict mode. A default run leaves them
+saved and omits them from both `waived` and `stale_waivers`.
 
 A stale waiver has one of these statuses:
 

@@ -1101,6 +1101,8 @@ fn erc_dialog_reruns_in_strict_mode_and_navigates_to_passive_pins() {
     check_driver_row("passive", "2 passive pins only (warning)");
 }
 
+/// Check Show navigation for input, output, open-collector and strict passive-only pairs,
+/// using the corresponding report's net name.
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 

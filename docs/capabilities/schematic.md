@@ -118,7 +118,8 @@
   other pins and wires, reports each crossing it makes and whether it joins two named nets, and
   refuses when no clear route exists near the pins; `dry_run` previews the report.
 - Placing or moving a part connects pins that land exactly on another part's pin, with the pins
-  marked while dragging. Joining two nets asks first (`connect_pins` and `join_nets` in MCP).
+  marked while dragging. Joining two nets asks first (`connect_pins` and `join_nets` in MCP), and
+  so does moving or resizing a sheet symbol, or moving a sheet pin, onto another net.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on

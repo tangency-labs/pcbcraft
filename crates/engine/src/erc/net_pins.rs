@@ -29,8 +29,9 @@ pub(super) struct LogicalPin<'a> {
 }
 
 impl LogicalPin<'_> {
-    pub(super) fn is_supply_symbol(&self) -> bool {
-        self.part.definition.power_terminal().is_some()
+    /// The component pin type for contention checks. A power symbol's terminal only names the net.
+    pub(super) fn component_type(&self) -> Option<ElectricalType> {
+        (self.part.definition.power_terminal() != Some(self.pin_number)).then_some(self.electrical_type)
     }
 }
 
@@ -45,6 +46,7 @@ pub(super) struct PinIndex<'a> {
 }
 
 impl<'a> PinIndex<'a> {
+    /// Index logical pins by component and number, and map placed symbols on all sheets to their components.
     pub(super) fn new(project: &'a Project) -> Self {
         let mut pins = BTreeMap::new();
         for part in project.components() {
@@ -83,15 +85,13 @@ pub(super) struct Net {
 pub(super) enum NetScope {
     All,
     WiredOrNamed,
-    /// Wired or named nets, counting physical contacts rather than supply symbols or NC pins.
-    ConnectedPins,
 }
 
 /// The first listed pins that `include` takes, and how many it takes in all.
-fn select<'a>(pins: &BTreeMap<Order, LogicalPin<'a>>, include: impl Fn(ElectricalType) -> bool) -> (usize, Vec<(Order, LogicalPin<'a>)>) {
+fn select<'a>(pins: &BTreeMap<Order, LogicalPin<'a>>, include: impl Fn(&LogicalPin<'a>) -> bool) -> (usize, Vec<(Order, LogicalPin<'a>)>) {
     let (mut total, mut selected) = (0, Vec::new());
     for (&order, &pin) in pins {
-        if include(pin.electrical_type) {
+        if include(&pin) {
             total += 1;
             if selected.len() < MAX_PINS_PER_FINDING {
                 selected.push((order, pin));
@@ -131,13 +131,13 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
     scope: NetScope,
     screen: &mut Screen,
     classify: impl Fn(&BTreeMap<Order, LogicalPin<'_>>) -> Option<(C, bool)>,
-    include: impl Fn(&C, ElectricalType) -> bool,
+    include: impl Fn(&C, &LogicalPin<'_>) -> bool,
     build: impl Fn(C, Net) -> F,
 ) -> (Vec<F>, usize, usize) {
     let electrical = project.borrowed_electrical_connectivity();
     let wired = match scope {
         NetScope::All => None,
-        NetScope::WiredOrNamed | NetScope::ConnectedPins => Some(project.wired_nets(electrical)),
+        NetScope::WiredOrNamed => Some(project.wired_nets(electrical)),
     };
     let net_ids = project.persistent_net_ids().unwrap_or_else(|_| vec![None; electrical.nets.len()]);
     let pins = PinIndex::new(project);
@@ -176,19 +176,8 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
             });
         }
 
-        let filtered_pins;
-        let visible_pins = if matches!(scope, NetScope::ConnectedPins) {
-            filtered_pins = logical_pins
-                .iter()
-                .filter(|(_, pin)| !pin.is_supply_symbol() && pin.electrical_type != ElectricalType::NoConnect)
-                .map(|(&order, &pin)| (order, pin))
-                .collect();
-            &filtered_pins
-        } else {
-            &logical_pins
-        };
-        let Some((class, error)) = classify(visible_pins) else { continue };
-        let Some((&first_order, first_pin)) = visible_pins.iter().find(|(_, pin)| include(&class, pin.electrical_type)) else { continue };
+        let Some((class, error)) = classify(&logical_pins) else { continue };
+        let Some((&first_order, first_pin)) = logical_pins.iter().find(|(_, pin)| include(&class, pin)) else { continue };
         let net_id = net_ids.get(index).copied().flatten();
         let key = match net_id {
             Some(id) => format!("{rule}/net/{id}"),
@@ -196,7 +185,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
         };
         let names = electrical.net_names(index);
         let waived = || -> waivers::Finding {
-            let (total, selected) = select(visible_pins, |kind| include(&class, kind));
+            let (total, selected) = select(&logical_pins, |pin| include(&class, pin));
             let locations = locate(selected.iter().map(|(order, _)| *order).collect());
             let pins = describe(selected, &locations);
             build(class.clone(), Net { key: key.clone(), id: net_id, name: electrical.net_name(index), names: names.to_vec(), pins, total }).into()
@@ -215,7 +204,7 @@ pub(super) fn findings<C: Clone, F: Into<waivers::Finding>>(
             }
             ranked.pop_last();
         }
-        let (total, selected) = select(visible_pins, |kind| include(&class, kind));
+        let (total, selected) = select(&logical_pins, |pin| include(&class, pin));
         ranked.insert(rank, (class, total, selected));
     }
 
