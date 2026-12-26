@@ -571,11 +571,7 @@ fn retracing_stops_before_a_run_gets_too_long() {
 fn retrace_largest_fit_beside_an_existing_parallel_run() {
     let mut s = fixture(2);
     width_limits(&mut s, 300_000);
-    route(
-        &mut s,
-        5,
-        &[(8 * MM, 9_800_000), (33 * MM, 9_800_000), (33 * MM, 8 * MM), (36 * MM, 8 * MM), (36 * MM, 9_880_000), (42 * MM, 9_880_000)],
-    );
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (33 * MM, 9_800_000), (33 * MM, 8 * MM), (36 * MM, 8 * MM), (36 * MM, 9_880_000), (42 * MM, 9_880_000)]);
     route(&mut s, 15, &[(8 * MM, 10_250_000), (42 * MM, 10_250_000)]);
     let [first, other] = long_tracks(&s);
     let grow = view(&s).tracks().iter().find(|track| track.start.y_nm == 9_880_000 && track.end.y_nm == 9_880_000).unwrap().id;
