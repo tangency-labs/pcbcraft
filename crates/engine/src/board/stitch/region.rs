@@ -227,6 +227,7 @@ fn incomplete_verification_error(report: &Report) -> Option<CommandError> {
         Kind::MaskSliverUnavailable => "solder mask slivers could not be checked",
         Kind::ParallelRunUnavailable => "parallel run limits could not be checked",
         Kind::DecouplingUnavailable => "decoupling ties could not be checked",
+        Kind::MatchingGroupUnchecked => "matching group constraints could not be checked",
         _ => "design checking was incomplete",
     };
     Some(CommandError::Unavailable(format!("cannot verify stitching vias: {reason}")))

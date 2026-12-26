@@ -899,7 +899,7 @@ fn incomplete_verification_guard_covers_all_incomplete_drc_kinds() {
             assert!(error.is_none(), "{kind:?} should not fail incomplete verification: {error:?}");
         }
     }
-    assert_eq!(incomplete_count, 10);
+    assert_eq!(incomplete_count, 11);
 }
 
 /// Every incomplete DRC kind previously omitted from the stitch guard (`UnconnectedUnavailable`,
