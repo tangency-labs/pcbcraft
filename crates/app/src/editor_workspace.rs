@@ -2479,7 +2479,10 @@ impl PcbApp {
                             view.cancel_board_pending_frame();
                         }
                         let drc = &mut view.board.drc;
-                        let changed = drc.uncovered.replace(uncovered).is_some_and(|old| old != uncovered);
+                        // Match Camera::set_uncovered: a stationary floating card can leave the same
+                        // clear strip on screen while a resize moves the canvas projection origin.
+                        let relative = uncovered.translate(-canvas.center().to_vec2());
+                        let changed = drc.uncovered.replace(relative).is_some_and(|old| old != relative);
                         let pending = view.camera.has_pending_frame();
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         // Reframe only when layout changes; ordinary pan and zoom stay under user control.

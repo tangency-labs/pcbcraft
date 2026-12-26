@@ -4787,6 +4787,50 @@ fn drc_hidden_layer_cue_refreshes_on_layer_visibility_toggle() {
     assert_eq!(state(&h), before);
 }
 
+/// Widening or shrinking the pane moves the projection origin even if the same strip of
+/// screen remains clear to the left of a stationary floating DRC card.
+#[test]
+fn drc_settled_focus_stays_visible_beside_a_stationary_float_on_resize() {
+    use pcbcraft_chrome::workspace::{catalog::uncovered, panels::Position};
+    let mut h = routable();
+    h.set_size(egui::vec2(1200., 800.));
+    let layer = layer_named(&h, "Top");
+    let points = [20_000_000, 80_000_000].map(|x_nm| Point { x_nm, y_nm: 30_000_000 });
+    let app = h.state_mut();
+    let revision = app.session.revision();
+    app.run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    app.browser.open = false;
+    app.views.active.filters_open = false;
+    app.views.active.board.layers_panel_hidden = true;
+    app.views.active.board.properties_panel_hidden = true;
+    app.views.active.board.drc.panel.set_position(Position::Floating, Some([800., 40.]));
+    app.run_drc();
+    finish_drc(&mut h);
+    h.run();
+    h.get_by_label_contains("Track width · ").click();
+    h.run();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let view = &h.state().views.active;
+    let card = view.board.drc.rect;
+    let strip = uncovered(canvas, &view.canvas_cards);
+    assert_eq!(strip.right(), card.left());
+    assert!(view.board.drc.focused().is_some() && !view.camera.has_pending_frame());
+    assert!(points.iter().all(|&point| camera_shows(&view.camera, point)));
+
+    for width in [1320., 1200.] {
+        h.set_size(egui::vec2(width, 800.));
+        h.run();
+        let resized = h.get_by_label("PCB canvas").rect();
+        let view = &h.state().views.active;
+        assert_eq!(resized.center().x - canvas.center().x, (width - 1200.) / 2.);
+        assert_eq!(view.board.drc.rect, card);
+        assert_eq!(uncovered(resized, &view.canvas_cards), strip);
+        for point in points {
+            assert!(strip.contains(view.camera.screen(point, resized)), "{point:?} outside {strip:?} at width {width}");
+        }
+    }
+}
+
 /// Clicking a finding while floating panels leave no uncovered canvas queues a deferred frame
 /// request with a narrow-view hint instead of dropping to point-only centering, then frames
 /// cleanly as soon as the DRC card is collapsed or the pane widens.
