@@ -207,6 +207,36 @@ fn tracks_narrower_than_net_intent_are_necks() {
     assert_eq!(report["findings_omitted"], 0);
 }
 
+/// One request checks both routed nets, keeping their different requirements and findings apart.
+#[test]
+fn one_scan_uses_each_nets_own_current() {
+    let (mut session, first, layer) = routed(true);
+    let membership = routed_pad(&session).net_membership.unwrap();
+    let other = view(&session)
+        .footprints()
+        .flat_map(|footprint| footprint.pads.into_iter())
+        .find(|pad| pad.net_membership.is_some_and(|index| index != membership))
+        .unwrap();
+    let second = net_of(&session, other.net_membership.unwrap());
+    let end = Point { x_nm: other.center.x_nm, y_nm: other.center.y_nm - 3_000_000 };
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":[other.center,end],"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
+    for (net, current) in [(first, "0.5"), (second, "1")] {
+        let target = net_target(&session, net);
+        set_intent(&mut session, target, inputs(current, "10"));
+    }
+
+    let report = necks(&mut session);
+    assert_eq!(report["totals"]["nets_scanned"], 2);
+    assert_eq!(report["totals"]["segments_checked"], 2);
+    assert_eq!(row(&report, first)["status"], "ok");
+    assert_eq!(row(&report, second)["status"], "necks");
+    assert_eq!(report["totals"]["necks"], 1);
+    let detail = &report["findings"][0]["detail"];
+    assert_eq!(detail["net"], json!(second));
+    assert_eq!(detail["location"]["start"], json!(other.center));
+    assert_eq!(detail["required_width_nm"], required(&session, layer, "1"));
+}
+
 /// A requirement at or below the routed width passes, and so does a track exactly as wide as
 /// the requirement.
 #[test]

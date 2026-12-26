@@ -784,11 +784,15 @@ fn review_reason(reason: &str) -> &str {
     }
 }
 
-/// Whether every review reason is a split that kept the identities: saving the unchanged
-/// declaration again then records the review and clears the flag.
-fn split_review(report: &Value) -> bool {
+/// Whether an active owner has a pending split review (`net_split` or `reference_split`): saving
+/// the unchanged declaration again records that split review while leaving any non-split
+/// voltage-reference warning active. Historical owners can only be cleared.
+fn split_review(report: &Value, historical: bool) -> bool {
+    if historical {
+        return false;
+    }
     let reasons = report["requirement"]["reasons"].as_array();
-    reasons.is_some_and(|reasons| !reasons.is_empty() && reasons.iter().all(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
+    reasons.is_some_and(|reasons| reasons.iter().any(|reason| reason.as_str().is_some_and(|r| r.ends_with("_split"))))
 }
 
 /// Author and inspect voltage, current and rise through `electrical_intent`. The
@@ -911,8 +915,8 @@ fn voltage_page(ui: &mut egui::Ui, edit: &mut Edit, dirty: bool, pick_owner: &mu
                         ui.label(review_reason(reason));
                     }
                     ui.label("The original declaration and reference are kept until you change them.");
-                    if split_review(&draft.report) {
-                        ui.label("After checking it, choose Save working voltage to record the review.");
+                    if split_review(&draft.report, historical) {
+                        ui.label("After checking it, choose Save working voltage to record the split review.");
                     }
                 });
             }
@@ -985,7 +989,8 @@ impl Edit {
             Page::Classes => self.draft.as_ref().is_some_and(|d| d.valid(self.unit).is_ok()) && self.changed(),
             Page::Net => self.target.is_some() && self.changed(),
             Page::Voltage => self.voltage.as_ref().is_some_and(|draft| {
-                let confirm = split_review(&draft.report);
+                let historical = self.owners.get(draft.owner).is_some_and(|owner| owner.historical);
+                let confirm = split_review(&draft.report, historical);
                 (self.changed() || confirm) && (!draft.fields.declared || !draft.fields.value.trim().is_empty())
             }),
         }

@@ -80,8 +80,12 @@ layer:
 - A filled pour island of a scanned net whose connecting throat (or whole
   island) is narrower than its layer's requirement is a `pour_neck` finding
   carrying the zone identifier, `actual_width_nm`, `required_width_nm`, layer
-  and class, and throat `location`. When a scanned net owns authored zones and
-  current zone fill is unavailable, those zones are counted in
+  and class, and estimated throat `location`. The check erodes the island by
+  the largest whole-nanometre radius whose diameter is below the required
+  width. If the island splits or disappears, it estimates the width in 2 nm
+  steps by narrowing the radius interval. This detects separating necks, not
+  every local constriction: a parallel copper path can keep the island joined.
+  Unavailable board fill or a failed width calculation counts toward
   `zones_unchecked` rather than passing cleanly.
 
 Each listed net row has a `status`:
