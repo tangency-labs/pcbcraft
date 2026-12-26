@@ -18,6 +18,21 @@ fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
+/// A teardown unit may cross from IDs to names, but each removed mapping costs one slot.
+#[test]
+fn geometry_release_budgets_both_intent_maps() {
+    let session = routed_fixture();
+    let mut geometry = BoardGeometry::new(view(&session));
+    let prefix = geometry.items.len() + geometry.lands.len() + geometry.members.len();
+    geometry.intent.ids = (0..19).map(|i| (Uuid::from_u128(i as u128), i)).collect();
+    geometry.intent.names = (0..22).map(|i| (i, format!("N{i}"))).collect();
+    assert_eq!(geometry.release(prefix), 0);
+    for (budget, ids, names, spare) in [(0, 19, 22, 0), (16, 3, 22, 0), (16, 0, 9, 0), (16, 0, 0, 7), (16, 0, 0, 16)] {
+        assert_eq!(geometry.release(budget), spare);
+        assert_eq!((geometry.intent.ids.len(), geometry.intent.names.len()), (ids, names));
+    }
+}
+
 /// Repeated views share one immutable geometry/index; source changes and reopen cannot adopt
 /// stale data. Diagnostic clearances can reuse geometry without reusing result authority.
 #[test]

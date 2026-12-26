@@ -1456,12 +1456,15 @@ impl BoardGeometry {
             None
         })
     }
-    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// Free at most `budget` objects, lands, islands, intent or net-tie entries, returning the unused
     /// budget, for a job that owns the geometry after its last query. What stays for the final
     /// drop is one allocation per emptied list and the lazily built query index, which holds one
     /// group per copper layer plus the spanning group.
     pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
         while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        while budget > 0 && (self.intent.ids.pop_first().is_some() || self.intent.names.pop_first().is_some()) {
             budget -= 1;
         }
         if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {
