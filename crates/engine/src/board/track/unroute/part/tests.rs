@@ -2939,9 +2939,10 @@ fn check_off_center_continuation(locked_end: &str, arm_start: &str, with_via: bo
         session.apply(ADD_VIA, &add).unwrap();
         locked_vias.push(view(&session).vias()[0].id);
     }
-    let lock = json!({
-        "board": target, "tracks": [locked_track], "vias": locked_vias, "locked": true, "expected_revision": session.revision(),
-    });
+    let mut lock = json!({"board": target, "tracks": [locked_track], "locked": true, "expected_revision": session.revision()});
+    if !locked_vias.is_empty() {
+        lock["vias"] = json!(locked_vias);
+    }
     session.apply(SET_COPPER_LOCKED, &lock).unwrap();
 
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
