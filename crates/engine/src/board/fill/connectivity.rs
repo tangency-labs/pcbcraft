@@ -117,6 +117,23 @@ impl<'a> Nodes<'a> {
         (start..start + self.items.vias.len()).contains(&node)
     }
 
+    /// A direct mesh contact must actually be on the island's layer.
+    fn reaches(&self, node: usize, layer: Uuid) -> bool {
+        let items = self.items;
+        if let Some(land) = items.lands.get(node) {
+            return land.layers.contains(&layer);
+        }
+        let index = node - items.lands.len();
+        if let Some(track) = items.tracks.get(index) {
+            return track.layer == layer;
+        }
+        let index = index - items.tracks.len();
+        if let Some(via) = items.vias.get(index) {
+            return via.reaches(layer);
+        }
+        items.arcs.get(index - items.vias.len()).is_some_and(|arc| arc.layer == layer)
+    }
+
     /// Check the complete partition against source addresses, not just indices supplied by the worker.
     fn validate(&self, fill: &Fill) -> Result<(), String> {
         let items = self.items;
@@ -138,6 +155,11 @@ impl<'a> Nodes<'a> {
         }
         if count != expected.len() {
             return Err("Incomplete fill worker copper partition.".into());
+        }
+        for zone in &fill.zones {
+            if zone.islands.iter().flat_map(|island| &island.contacts).any(|&node| !self.reaches(node, zone.layer)) {
+                return Err("Fill worker contact is on the wrong layer.".into());
+            }
         }
         Ok(())
     }
@@ -197,4 +219,44 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
         })
         .collect();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retained_connectivity_elects_distinct_terminals_not_root_numbers() {
+        let net = Uuid::from_u128(1);
+        let a = ("footprint-1".to_owned(), "A".to_owned());
+        let b = ("footprint-1".to_owned(), "B".to_owned());
+        let c = ("footprint-2".to_owned(), "B".to_owned());
+        for (first, second) in [(0, 9), (9, 0)] {
+            let (first, second) = (IslandComponent::Copper(first), IslandComponent::Copper(second));
+            let mut groups = BTreeMap::from([
+                (first, Group { net: Some(net), pads: BTreeSet::from([&a]), ..Group::default() }),
+                (second, Group { net: Some(net), pads: BTreeSet::from([&b, &b]), ..Group::default() }),
+            ]);
+            assert_eq!(references(&groups)[&net], first);
+            groups.get_mut(&second).unwrap().pads.insert(&c);
+            assert_eq!(references(&groups)[&net], second);
+            groups.get_mut(&second).unwrap().observe(Uuid::from_u128(2));
+            assert_eq!(groups[&second].status(second, Some(second)), IslandStatus::Unknown);
+            assert_eq!(references(&groups)[&net], first);
+        }
+    }
+
+    #[test]
+    fn retained_connectivity_neither_a_track_stub_nor_an_isolated_via_is_an_anchor() {
+        let root = IslandComponent::Copper(0);
+        let other = Some(IslandComponent::Copper(1));
+        let mut group = Group::default();
+        assert_eq!(group.status(root, None), IslandStatus::Unknown);
+        group.observe(Uuid::from_u128(1));
+        assert_eq!(group.status(root, other), IslandStatus::Floating);
+        assert_eq!(group.status(root, None), IslandStatus::Floating);
+        group.via = true;
+        assert_eq!(group.status(root, other), IslandStatus::Split);
+        assert_eq!(group.status(root, None), IslandStatus::Unanchored);
+    }
 }

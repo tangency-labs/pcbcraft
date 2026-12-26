@@ -46,6 +46,48 @@ fn retained_connectivity_follows_a_real_bridge_across_zones_and_layers() {
     assert_eq!(view(&s).fill_for_check().unwrap().connectivity, initial.connectivity);
 }
 
+/// Three single-pad groups tied across the whole board. Each pour touches only a track;
+/// the reference pad is outside the pours. A fourth group reaches a via but no terminal.
+#[test]
+fn retained_connectivity_counts_off_fill_terminals_and_not_track_contacts() {
+    let mut s = fixture(Connection::Solid, 0);
+    let v = view(&s);
+    let zone = v.zones()[0].clone();
+    let layer = zone.layers[0];
+    let geometry = BoardGeometry::new(v);
+    let mut pads: Vec<_> =
+        obstacles(v, &geometry).unwrap().into_iter().filter(|o| o.pad && o.net == Some(zone.net)).map(|o| (o.object.name, o.object.at)).collect();
+    pads.sort_by_key(|(name, _)| name.clone());
+    assert_eq!(pads.len(), 3);
+    let target = v.net_class_target_for_copper(&pads[0].0).unwrap().unwrap();
+    for (_, pad) in &pads {
+        crate::board::track::tests::route(&mut s, layer, &[*pad, Point { x_nm: pad.x_nm, y_nm: 12_000_000 }]).unwrap();
+    }
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":21_000_000,"y_nm":20_000_000},"target":target,"expected_revision":s.revision()})).unwrap();
+    let rect = |left, right, top, bottom| {
+        [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
+    };
+    // Extend the slots beyond both board edges. None cuts a gap at each pad, but
+    // its long track still reaches the pour.
+    let points = rect(-10, 30, -10, 40);
+    let holes = [rect(3, 4, -8, 38), rect(12, 13, -8, 38), rect(19, 20, -8, 38)];
+    let options = Options { connection: Connection::None, ..Options::default() };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"points":points,"holes":holes,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    for (i, (name, _)) in pads.iter().enumerate() {
+        let (id, number) = name.split_once(':').unwrap();
+        let root = fill.copper.pads[&(id.to_owned(), number.to_owned())];
+        let info = fill.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap();
+        assert!(info.no_direct_pad_or_via());
+        assert_eq!(info.status, if i == 0 { IslandStatus::Connected } else { IslandStatus::Split });
+    }
+    let isolated = fill.connectivity[0].iter().find(|info| info.direct_via).unwrap();
+    assert_eq!(isolated.status, IslandStatus::Split);
+    assert!(!isolated.direct_pad);
+}
+
 /// Neither a plausible but substituted component nor malformed source addresses may publish.
 #[test]
 fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
