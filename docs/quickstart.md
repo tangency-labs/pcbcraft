@@ -17,11 +17,13 @@ locks remain the supported way to lock and unlock objects interactively.
 
 ## Build and open an example
 
-With Git and Rust 1.95 or later installed, clone a checkout you can edit:
+With Git and [rustup](https://rustup.rs/) installed, clone the repository and
+update to the latest stable Rust (1.101 or later).
 
 ```sh
 git clone https://github.com/tangency-labs/pcbcraft.git
 cd pcbcraft
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```

@@ -182,11 +182,13 @@ The [code map in CONTRIBUTING.md](CONTRIBUTING.md#build-and-find-your-way-around
 
 ## Get started
 
-For a release or Nightly build, see [Download](#download). To **build from source**, use
-**Rust 1.95 or later**. From the repository root, build the desktop app and its companion CLI,
-then launch the editor:
+For a release or Nightly build, see [Download](#download). To **build from source**, use the
+latest stable Rust (1.101 or later). With [rustup](https://rustup.rs/) installed,
+run these commands from the repository root to update Rust, build the desktop
+app and its companion CLI, and launch the editor.
 
 ```sh
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
