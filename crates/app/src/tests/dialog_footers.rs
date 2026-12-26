@@ -77,3 +77,21 @@ fn board_dialogs_keep_their_actions_in_a_right_aligned_footer() {
     }
     assert_eq!(h.state().session.revision(), revision);
 }
+
+/// With a profile open, Fabrication check adds Close profile between Close and Open profile, in
+/// the same visible row.
+#[test]
+fn an_open_fabrication_profile_adds_its_action_to_the_footer() {
+    let size = egui::vec2(1000.0, 420.0);
+    let mut h = board(size);
+    h.state_mut().open_fabrication_check();
+    let document = json!({"format":"pcbcraft-fabrication-profile/1","id":uuid::Uuid::from_u128(1),"revision":1,"name":"Limits",
+        "version_date":"2026-12-13","provenance":{"document":"Synthetic"},"units":{"length":"nm","ratio":"1"},"constraints":{}});
+    let profile = pcbcraft_engine::board::fabrication_profile::FabricationProfile::decode(&serde_json::to_vec(&document).unwrap()).unwrap();
+    h.state_mut().adopt_fabrication_profile(profile);
+    // The check runs on a worker and keeps asking for frames, so draw a fixed number.
+    h.run_steps(4);
+    let row = ["Close", "Close profile", "Open profile…"].map(|label| button(&h, label));
+    assert!(row.windows(2).all(|pair| pair[0].right() < pair[1].left()), "{row:?}");
+    assert!(row.iter().all(|rect| rect.top() > 0.0 && rect.bottom() < size.y && (rect.center().y - row[0].center().y).abs() < 1.0), "{row:?}");
+}
