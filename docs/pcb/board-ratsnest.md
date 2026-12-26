@@ -275,9 +275,10 @@ be resolved, the query is unavailable. On zero-zone boards, invalid pad copper, 
 net ties, conflicting or unassigned internal jumpers, and unsupported post-machining are
 refused as `unavailable`. The routed contact walk and direct pad contact walk each
 have a separate limit of 50,000,000 work units (including index visits and pair
-checks). Exceeding either returns `unavailable` rather than treating a partially
-checked pad as unrouted. Neither `limit` nor `footprints` narrows these board-wide
-checks.
+checks). On zoned boards the ready-fill scan instead allows up to 50,000,000
+islands across all layers. Exceeding a limit returns `unavailable` rather than
+treating a partially checked pad as unrouted. Neither `limit` nor `footprints`
+narrows these board-wide checks.
 
 Before reconstructing connectivity, the query applies the pin-remap preview's
 whole-project graph limits: 1,048,576 modeled input and fanout units and 64 MiB of

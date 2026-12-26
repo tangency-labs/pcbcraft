@@ -685,6 +685,10 @@ fn zone_only_contact_requires_ready_fill_and_marks_member_routed() {
     fixture.session.execute(super::super::fill::REFILL_ZONES, &json!({})).unwrap();
     let fill = fixture.view().filled_zones().unwrap().unwrap();
     let pad_root = fill.copper.pads[&(fixture.footprint.clone(), "1".into())];
+    let (_, inputs) = Inputs::capture(fixture.view());
+    let islands = fill.zones.iter().map(|zone| zone.islands.len()).sum::<usize>();
+    assert!(zone_contacts(&fill, &inputs, islands).unwrap().contains(&pad_root));
+    assert!(zone_contacts(&fill, &inputs, islands - 1).unwrap_err().contains("zone islands"));
     assert!(
         (0..fill.zones[0].islands.len()).any(|i| fill.island_component(0, i) == Some(IslandComponent::Copper(pad_root))),
         "expected filled zone island contacting U1 pad 1"

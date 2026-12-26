@@ -13,7 +13,7 @@
 
 use super::{
     Board, Footprint,
-    fill::{FillObservation, IslandComponent},
+    fill::{Fill, FillObservation, IslandComponent},
     pad_groups::{DirectPadTies, JumperSet, accepted_jumpers},
     placement_report::{Ranked, airwire_length_nm},
     ratsnest::{DistSq, dist_sq},
@@ -268,6 +268,22 @@ fn walk_contacts(inputs: &Inputs, budget: usize, mut step: impl FnMut(usize) -> 
     Err(format!("Swap proposals require more than {budget} copper contact work units in one pass"))
 }
 
+/// Charge every island, including those with no copper root, across all layers of the fill.
+fn zone_contacts(fill: &Fill, inputs: &Inputs, budget: usize) -> Result<BTreeSet<usize>, String> {
+    let mut remaining = budget;
+    let mut wired = BTreeSet::new();
+    for (z, zone) in fill.zones.iter().enumerate() {
+        remaining = remaining.checked_sub(zone.islands.len()).ok_or_else(|| format!("Swap proposals exceed {budget} zone islands"))?;
+        for i in 0..zone.islands.len() {
+            inputs.checkpoint()?;
+            if let IslandComponent::Copper(root) = fill.island_component(z, i).ok_or("missing zone contact information")? {
+                wired.insert(root);
+            }
+        }
+    }
+    Ok(wired)
+}
+
 /// Include contacts with tracks, vias, arcs, direct pad overlaps (respecting intentional net
 /// ties), internal footprint jumpers and zone fills even if a pad is the only object on a filled
 /// island. On zoned boards, capture one ready fill so copper and zone contacts come from the
@@ -283,16 +299,7 @@ fn routed_pads(view: BoardView<'_>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>,
             FillObservation::Suppressed => return Err("copper pours are removed; pour copper before proposing swaps".into()),
             FillObservation::Failed { message, .. } => return Err(message.clone()),
         };
-        let mut wired = BTreeSet::new();
-        for (z, zone) in fill.zones.iter().enumerate() {
-            for i in 0..zone.islands.len() {
-                inputs.checkpoint()?;
-                if let IslandComponent::Copper(root) = fill.island_component(z, i).ok_or("missing zone contact information")? {
-                    wired.insert(root);
-                }
-            }
-        }
-        routed_from_copper(&fill.copper, wired)
+        routed_from_copper(&fill.copper, zone_contacts(fill, inputs, MAX_CONTACT_WORK)?)
     } else {
         view.require_pad_group_drc_support()?;
         view.require_post_machining_support()?;
