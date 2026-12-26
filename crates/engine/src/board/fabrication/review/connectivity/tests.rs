@@ -1,6 +1,6 @@
 //! Package-level connectivity cases built directly from plotted marks, without a board: how pad
 //! names, polygon pads, profile marks and holes in a large plane decide contact.
-use super::extract::{Island, extract, loops_meet, touches};
+use super::extract::{Island, extract, loops_meet, strip_offset, touches};
 use super::{Expected, GapKind, Group, NetRef, PadRef, Verdict, compare};
 use crate::board::fabrication::review::{Layer, LayerRole, Mark, Package, PadMarks};
 use crate::schematic::Point;
@@ -215,6 +215,64 @@ fn a_column_of_profile_loops_past_the_budget_gives_no_answer() {
     assert_eq!(loops_meet(&column, 1_000_000), Some(false));
     let crossing = [closed_square(0, 0, 10 * MM), closed_square(5 * MM, 5 * MM, 10 * MM)];
     assert_eq!(loops_meet(&crossing, 1_000), Some(true));
+}
+
+/// A rotated rounded rectangle draws strips whose exact half width is no whole number of
+/// nanometres. Rounded to the nearest nanometre, the 30 degree pad of #1886 put every strip corner
+/// 0.16 nm outside the corner circle of the same width, and the layer union split the pad from a
+/// track leaving its centre. Each corner must lie on or inside that circle and stay within a
+/// nanometre of the exact side.
+#[test]
+fn rotated_round_rectangle_strips_keep_their_corners_inside_the_corner_circles() {
+    // The rotated core of the RoundRect macro in the #1886 export, drawn with a 0.3 mm stroke.
+    let core = [at(-229_904, 98_205), at(29_904, 248_205), at(229_904, -98_204), at(-29_904, -248_204)];
+    for index in 0..4 {
+        let (a, b) = (core[index], core[(index + 1) % 4]);
+        let [nx, ny] = strip_offset(a, b, 300_000);
+        assert!(4 * (i128::from(nx).pow(2) + i128::from(ny).pow(2)) <= 300_000_i128.pow(2), "{a:?} to {b:?}: [{nx}, {ny}]");
+        assert!((nx as f64).hypot(ny as f64) > 149_999., "{a:?} to {b:?}: [{nx}, {ny}]");
+        let (dx, dy) = ((b.x_nm - a.x_nm) as f64, (b.y_nm - a.y_nm) as f64);
+        assert!((nx as f64 * dx + ny as f64 * dy).abs() / dx.hypot(dy) < 1., "{a:?} to {b:?}: [{nx}, {ny}]");
+    }
+    // Nearest rounding gives [-75000, 129904], 150000.16 nm long.
+    assert_eq!(strip_offset(core[0], core[1], 300_000), [-75_000, 129_903]);
+    // Exact sides are kept, and an odd width rounds its half inward.
+    assert_eq!(strip_offset(at(0, 0), at(400_000, 0), 300_000), [0, 150_000]);
+    assert_eq!(strip_offset(at(0, 0), at(0, 400_000), 300_001), [-150_000, 0]);
+}
+
+/// The #1886 export: Q2 of the dual-LED example rotated 30 degrees, its rounded pad 3 flashed with
+/// one track to a via and another towards C2. The plotted copper and the via's plated hole join
+/// C2.1, Q2.3, D2.1 and J2.2 of net COL_B, so all four pads share one group.
+#[test]
+fn a_rotated_rounded_pad_joins_the_track_leaving_its_centre() {
+    use crate::board::fabrication::{Archive, Output};
+    let files = [
+        ("board-Top.gbr", include_str!("../../../../../tests/fixtures/fabrication-rotated-round-rect/board-Top.gbr")),
+        ("board-Bottom.gbr", include_str!("../../../../../tests/fixtures/fabrication-rotated-round-rect/board-Bottom.gbr")),
+        ("board-Outline.gbr", include_str!("../../../../../tests/fixtures/fabrication-rotated-round-rect/board-Outline.gbr")),
+        ("board-PTH.drl", include_str!("../../../../../tests/fixtures/fabrication-rotated-round-rect/board-PTH.drl")),
+    ];
+    let outputs: Vec<_> = files.iter().map(|(name, contents)| Output { name: (*name).into(), contents: (*contents).into() }).collect();
+    let archive = Archive::new(&outputs).unwrap();
+    let found = extract(&Package::read(archive.bytes()).unwrap()).unwrap();
+    let group = |reference: &str, pin: &str| found.pads.get(&(reference.to_string(), pin.to_string())).cloned().unwrap_or_default();
+    let q2 = group("Q2", "3");
+    assert_eq!(q2.len(), 1, "{:?}", found.pads);
+    for (reference, pin) in [("C2", "1"), ("D2", "1"), ("J2", "2")] {
+        assert_eq!(group(reference, pin), q2, "{reference}.{pin}: {:?}", found.pads);
+    }
+}
+
+/// A strip one nanometre wide cannot keep its corners inside its end circles in whole
+/// nanometres; it keeps a nonzero offset, also diagonally, rather than collapsing to absent copper.
+#[test]
+fn a_one_nanometre_strip_keeps_its_width() {
+    assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 1), [0, 1]);
+    assert_eq!(strip_offset(at(0, 0), at(1_000_000, 0), 2), [0, 1]);
+    // Diagonally the rounded offset is zero too; the strip still keeps a nanometre of width.
+    assert_eq!(strip_offset(at(0, 0), at(1_000_000, 1_000_000), 1), [0, 1]);
+    assert_eq!(strip_offset(at(0, 0), at(-1_000_000, 1_000_000), 1), [0, -1]);
 }
 
 /// A blind via's drill joins only the copper layers its file names. Over a pad on Top and a pad of
