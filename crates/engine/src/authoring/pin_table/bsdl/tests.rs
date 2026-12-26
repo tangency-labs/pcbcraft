@@ -262,6 +262,28 @@ fn vector_pins_follow_the_declared_range_order() {
     assert!(bsdl.pins.iter().enumerate().all(|(index, pin)| pin.number == (index + 1).to_string()));
 }
 
+#[test]
+fn pin_name_limit_includes_the_vector_index() {
+    let scalar = "S".repeat(MAX_PIN_NAME_CHARS);
+    let vector = "V".repeat(MAX_PIN_NAME_CHARS - "[0]".len());
+    let text = format!("entity X is port ({scalar} : in bit; {vector} : out bit_vector(0 to 0)); end X;");
+    let result = preview(&text, &BTreeMap::new()).unwrap();
+    assert!(result.table.can_accept());
+    assert_eq!(result.table.rows[0].name.as_deref(), Some(scalar.as_str()));
+    assert_eq!(result.table.rows[1].name, Some(format!("{vector}[0]")));
+    assert_eq!(result.table.to_json()["can_generate"], true);
+
+    for (declaration, name) in [
+        (format!("{scalar}S : in bit"), format!("{scalar}S")),
+        (format!("{vector}V : out bit_vector(0 to 0)"), format!("{vector}V[0]")),
+        // The first element fits; the second needs another digit.
+        (format!("{vector} : out bit_vector(9 to 10)"), format!("{vector}[10]")),
+    ] {
+        let error = parse(&format!("entity X is port ({declaration}); end X;")).unwrap_err();
+        assert!(error.contains(&name) && error.contains(&format!("{MAX_PIN_NAME_CHARS} characters")), "{error}");
+    }
+}
+
 /// More than 42 pins split into units of 42 in declaration order; each fits one full left and
 /// one full right side, and the generated table generates a symbol unchanged.
 #[test]

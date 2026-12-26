@@ -224,8 +224,9 @@ table: one pin per port bit in declaration order (`PORT` or `PORT[i]`, vector bi
 bound of the declared range), numbered `1` to `N`, typed from the port mode (`in` input, `out`
 and `buffer` output, `inout` bidirectional; `linkage` ports are power inputs for supply names such
 as `VCC`/`GND`, no-connects for `NC`/`DNC` names and passive otherwise), at most 1024 pins in
-units of up to 42 (`main`, or `part-1`, `part-2`, … in order). The reply carries the pins, the
-generated tab-separated `pin_table` (accepted unchanged by the pin-table dialog and
+units of up to 42 (`main`, or `part-1`, `part-2`, … in order). The reader rejects pin names
+longer than 32 characters, including the brackets and index of a vector bit. The reply carries
+the pins, the generated tab-separated `pin_table` (accepted unchanged by the pin-table dialog and
 `library.generate_symbol_from_pin_table`) and its `preview`. Each `PIN_MAP_STRING` package named
 in `footprints` (package name to an exact loaded footprint `{library, id, revision}`) is mapped in
 one step to a native package whose terminal map covers every pin and every footprint pad;

@@ -11,7 +11,7 @@
 //!
 //! Parsing and preview create no symbol, edit no document and write no file.
 
-use super::{DEFAULT_UNIT, Delimiter, MAX_PINS_PER_LONE_SIDE, PinSide, Preview};
+use super::{DEFAULT_UNIT, Delimiter, MAX_PIN_NAME_CHARS, MAX_PINS_PER_LONE_SIDE, PinSide, Preview};
 use crate::{
     board::definition::{FootprintDefinition, valid_id},
     library::{
@@ -514,7 +514,8 @@ fn package_finding(kind: PackageFindingKind, port: Option<&str>, pad: Option<&st
 
 /// Parse a BSDL file. Fails on text over [`MAX_BYTES`], a lexical error, a missing entity, `end`
 /// or port list, an unsupported port mode or type, an empty vector range, more than
-/// [`MAX_TERMINALS`] pins, a repeated port or pin map, or more than [`MAX_PACKAGES`] pin maps.
+/// [`MAX_TERMINALS`] pins, a pin name longer than [`MAX_PIN_NAME_CHARS`] characters including
+/// any vector index, a repeated port or pin map, or more than [`MAX_PACKAGES`] pin maps.
 pub fn parse(text: &str) -> Result<Bsdl, String> {
     if text.len() > MAX_BYTES {
         return Err(format!("BSDL text is {} bytes; at most {MAX_BYTES} bytes (1 MiB) are read.", text.len()));
@@ -583,6 +584,9 @@ pub fn parse(text: &str) -> Result<Bsdl, String> {
                 Some(index) => format!("{}[{index}]", port.name),
                 None => port.name.clone(),
             };
+            if name.chars().count() > MAX_PIN_NAME_CHARS {
+                return Err(format!("BSDL pin name `{name}` exceeds the pin table limit of {MAX_PIN_NAME_CHARS} characters."));
+            }
             pins.push(BsdlPin {
                 number: (pins.len() + 1).to_string(),
                 name,
