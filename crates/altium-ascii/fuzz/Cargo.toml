@@ -1,0 +1,27 @@
+# This fuzz package has its own workspace. Main workspace commands do not build it,
+# and the main lock file is unchanged. `cargo test --workspace` now runs the reader's
+# regression tests in ../tests/fuzz_regressions.rs.
+# The scheduled harness needs nightly Rust and cargo-fuzz (.github/workflows/fuzz.yml).
+[package]
+name = "pcbcraft-altium-ascii-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+pcbcraft-altium-ascii = { path = ".." }
+pcbcraft-units = { path = "../../units" }
+
+[[bin]]
+name = "ascii_reader"
+path = "fuzz_targets/ascii_reader.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

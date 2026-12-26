@@ -11,10 +11,13 @@ pub const SET: &str = "schematic.set_net_label";
 pub const DELETE: &str = "schematic.delete_net_label";
 /// Per-sheet limit independent of component and wire counts.
 pub const MAX_LABELS: usize = 256;
+/// Refusal for a shape on a local or bus label, from commands and stored documents alike.
+const SHAPE_NEEDS_GLOBAL: &str = "only a global label has a shape";
 /// Refusal returned whenever a command or document tries to end a wire on a bus label.
 pub(crate) const BUS_WIRE_ENDPOINT_REFUSAL: &str = "a bus label cannot end a wire; connect its members through ordinary labels";
 
 pub mod bus;
+pub mod name_loss;
 
 /// Text labels are sheet-scoped, global or a sheet-scoped vector bus; power symbols use
 /// native definitions.
@@ -46,10 +49,26 @@ pub struct Label {
     pub id: u64,
     pub name: String,
     pub style: Style,
+    /// Signal direction drawn by a global label's outline. Only global labels carry one; it
+    /// changes the drawing, never which names connect. Absent means the plain global tag.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "shape")]
+    pub shape: Option<Shape>,
     pub at: Point,
     pub rotation: u16,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "text_layout")]
     pub text: Option<schematic::fields::Layout>,
+}
+/// Global-label shapes share the five hierarchical interface directions and spellings.
+pub type Shape = crate::hierarchy::Direction;
+/// Omission means no shape; an explicit null in a stored record is refused like `text`. Only
+/// one of the five strings is accepted, never serde's map form such as `{"input": null}`.
+fn shape<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Shape>, D::Error> {
+    let spelling = String::deserialize(d)?;
+    parse_shape(&spelling).map(Some).ok_or_else(|| serde::de::Error::custom(format!("unknown global label shape {spelling:?}")))
+}
+/// The shape a stored or command spelling names, or `None` for any other text.
+pub(crate) fn parse_shape(spelling: &str) -> Option<Shape> {
+    Shape::ALL.into_iter().find(|shape| shape.as_str() == spelling)
 }
 /// Omission preserves legacy text; explicit null cannot erase an authored appearance.
 fn text_layout<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<schematic::fields::Layout>, D::Error> {
@@ -67,6 +86,9 @@ impl Label {
         if self.style.contact() {
             value["endpoint"] = WireEndpoint::NetLabel(self.id).inspect();
         }
+        if let Some(shape) = self.shape {
+            value["shape"] = json!(shape);
+        }
         if let Some(text) = &self.text {
             value["text"] = json!(text);
         }
@@ -74,6 +96,69 @@ impl Label {
     }
 }
 impl Project {
+    /// Resolve scalar name variables for connectivity and presentation without rewriting the
+    /// authored label. Unknowns or values outside native net-name limits keep the literal name.
+    /// Formatting markers remain part of the net identity; this never strips an overbar.
+    pub fn resolved_net_name<'a>(&self, name: &'a str) -> std::borrow::Cow<'a, str> {
+        self.resolved_net_name_on_page(name, None)
+    }
+
+    /// Resolve electrical identity with an optional source instance page for a flat clipboard.
+    pub(crate) fn resolved_net_name_on_page<'a>(&self, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
+        if !name.contains("${") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        let sheet = self.sheet_target();
+        let resolved = match page {
+            Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
+            None => self.resolve_text(Some(sheet), name),
+        };
+        if !resolved.unknown.is_empty()
+            || resolved.text.trim().is_empty()
+            || resolved.text.trim() != resolved.text
+            || resolved.text.chars().count() > MAX_NAME
+            || resolved.text.chars().any(char::is_control)
+        {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        std::borrow::Cow::Owned(resolved.text)
+    }
+
+    /// Resolve a pin label in the child sheet that owns it.
+    pub fn resolved_sheet_pin_name<'a>(&self, block: &crate::hierarchy::SheetSymbol, name: &'a str) -> std::borrow::Cow<'a, str> {
+        if !name.contains("${") {
+            return std::borrow::Cow::Borrowed(name);
+        }
+        self.for_sheet(crate::SheetTarget { project: self.id, sheet: block.child })
+            .map_or(std::borrow::Cow::Borrowed(name), |child| child.resolved_net_name(name))
+    }
+
+    /// Compare variable-based electrical names before and after a metadata change.
+    /// Literal-only sheets need no projection or resolution.
+    pub(crate) fn electrical_names_change(&self, next: &Self) -> bool {
+        self.sheets().enumerate().any(|(index, info)| {
+            let sheet = &self.sheets[index];
+            let mut names = sheet
+                .net_labels
+                .iter()
+                .filter(|label| label.style.contact())
+                .map(|label| label.name.as_str())
+                .chain(sheet.labels.iter().map(|label| label.name.as_str()))
+                .chain(
+                    sheet
+                        .symbols
+                        .iter()
+                        .filter(|symbol| symbol.definition.power_terminal().is_some())
+                        .filter_map(|symbol| self.components.get(&symbol.component).map(|part| part.value())),
+                )
+                .filter(|name| name.contains("${"));
+            let Some(first) = names.next() else { return false };
+            let Some(before) = self.for_sheet(info.target) else { return false };
+            let Some(after) = next.for_sheet(info.target) else { return true };
+            std::iter::once(first).chain(names).any(|name| before.resolved_net_name(name) != after.resolved_net_name(name))
+        })
+    }
+
     /// Whether names, hierarchy or multi-unit parts require project-wide electrical resolution.
     pub(crate) fn requires_project_graph(&self) -> bool {
         self.sheets.iter().any(|sheet| {
@@ -132,6 +217,9 @@ impl Project {
                 {
                     return Err("net name must contain 1–200 characters without surrounding whitespace or control characters".into());
                 }
+                if label.shape.is_some() && !label.style.global() {
+                    return Err(SHAPE_NEEDS_GLOBAL.into());
+                }
                 if label.style == Style::Bus {
                     bus::members(&label.name)?;
                     if sheet.wires.iter().any(|wire| wire.endpoints.contains(&WireEndpoint::NetLabel(label.id))) {
@@ -151,16 +239,19 @@ impl Project {
     /// Resolve names and hierarchy project-wide before projecting back to a sheet. All
     /// aliases remain visible; display primary uses UTF-8 byte ordering.
     pub(crate) fn named_connectivity(&self, whole_project: bool) -> Connectivity {
-        let mut graph = self.named_graph.get_or_init(|| self.build_named_graph()).clone();
+        let graph = self.named_graph.get_or_init(|| self.build_named_graph(None));
+        let mut graph = crate::phase_timing::timed("graph_clone", || graph.clone());
         if !whole_project {
-            let own: BTreeSet<_> = self
-                .symbols()
-                .iter()
-                .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal))
-                .chain(self.hierarchy_endpoints().map(|(end, _)| end))
-                .chain(self.junctions().map(|(id, _)| WireEndpoint::Junction(id)))
-                .collect();
-            graph.retain_endpoints(&own);
+            crate::phase_timing::timed("retain_sheet", || {
+                let own: BTreeSet<_> = self
+                    .symbols()
+                    .iter()
+                    .flat_map(|s| s.terminals().into_iter().map(WireEndpoint::Terminal))
+                    .chain(self.hierarchy_endpoints().map(|(end, _)| end))
+                    .chain(self.junctions().map(|(id, _)| WireEndpoint::Junction(id)))
+                    .collect();
+                graph.retain_endpoints(&own);
+            });
         }
         graph
     }
@@ -168,7 +259,22 @@ impl Project {
     /// Borrow the authoritative whole-project graph for bounded read-only report preparation.
     /// The cache remains attached to this immutable project; no second graph store is created.
     pub fn borrowed_electrical_connectivity(&self) -> &Connectivity {
-        self.named_graph.get_or_init(|| self.build_named_graph())
+        self.named_graph.get_or_init(|| self.build_named_graph(None))
+    }
+
+    /// Anchors that electrically join every wire through their point on this sheet.
+    /// Keep the same contact set when simplifying routes or checking a moved wire.
+    pub(crate) fn wire_markers(&self) -> impl Iterator<Item = (WireEndpoint, &str, Point, bool)> {
+        self.hierarchical_labels()
+            .iter()
+            .map(|label| (WireEndpoint::Label(label.id), label.name.as_str(), label.at, false))
+            .chain(
+                self.net_labels()
+                    .iter()
+                    .filter(|label| label.style.contact())
+                    .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global())),
+            )
+            .chain(self.power_terminals().map(|(end, name, at)| (end, name, at, true)))
     }
 
     /// Endpoints an ordinary named marker can join by exact coincidence on this sheet.
@@ -180,14 +286,45 @@ impl Project {
     }
 
     /// Build the full graph once per immutable snapshot. Cache pin positions and routes once
-    /// per sheet rather than resolving each wire's geometry again for every label.
-    fn build_named_graph(&self) -> Connectivity {
-        let symbols: Vec<_> = self.all_symbols().cloned().collect();
-        let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
-        if !self.requires_project_graph() {
-            let mut graph = Connectivity::build(&symbols, &wires);
-            crate::nets::display::assign(self, &mut graph);
-            return graph;
+    /// per sheet rather than resolving each wire's geometry again for every label. A flat
+    /// clipboard may supply its source page instead of using the fragment's page order.
+    pub(crate) fn build_named_graph(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+        crate::phase_timing::timed("named_graph", || {
+            let mut graph = self.build_net_topology(source_page);
+            crate::phase_timing::timed("display", || crate::nets::display::assign(self, &mut graph));
+            graph
+        })
+    }
+
+    /// The groups and authored names of [`Self::build_named_graph`], before display names are
+    /// assigned: the local graph alone when no sheet needs project-wide resolution, otherwise
+    /// names and hierarchy joined across sheets. The net registry is not an input, so the result
+    /// stays valid when only the registry changes.
+    pub(crate) fn build_net_topology(&self, source_page: Option<(usize, usize)>) -> Connectivity {
+        self.build_topology(source_page, None)
+    }
+
+    /// Placement trials must filter individual contacts, even at coincident markers.
+    pub(crate) fn topology_with_contacts(
+        &self,
+        source_page: Option<(usize, usize)>,
+        mut include: impl FnMut(WireEndpoint, WireEndpoint) -> bool,
+    ) -> Connectivity {
+        self.build_topology(source_page, Some(&mut include))
+    }
+
+    fn build_topology(
+        &self,
+        source_page: Option<(usize, usize)>,
+        mut filter: Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
+    ) -> Connectivity {
+        let (symbols, wires) = crate::phase_timing::timed("inputs", || {
+            let symbols: Vec<_> = self.all_symbols().cloned().collect();
+            let wires: Vec<_> = self.sheets.iter().flat_map(|s| s.wires.iter().cloned()).collect();
+            (symbols, wires)
+        });
+        if !crate::phase_timing::timed("requires_project_graph", || self.requires_project_graph()) {
+            return crate::phase_timing::timed("build", || Connectivity::build(&symbols, &wires));
         }
         let mut links = Vec::new();
         let mut names = BTreeMap::new();
@@ -196,57 +333,136 @@ impl Project {
             let Some(project) = self.for_sheet(sheet.target) else {
                 continue;
             };
-            let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
-            for (end, at) in project.named_contact_endpoints() {
-                contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
-            }
-            let routes: Vec<_> = project.wires().iter().map(|wire| (wire.endpoints()[0], project.wire_path(wire))).collect();
-            let mut local = BTreeMap::new();
-            for label in project.hierarchical_labels() {
-                let end = WireEndpoint::Label(label.id);
-                links.push([end, end]);
-                names.insert(end, (1, label.name.clone()));
-                local.insert(label.name.clone(), end);
-            }
             for block in project.sheet_symbols() {
                 links.extend(project.sheet_pins(block).map(|pin| [WireEndpoint::SheetPin(pin.label.id), WireEndpoint::Label(pin.label.id)]));
             }
-            // Bus labels make no contact of their own: their members take the nets of the
-            // ordinary same-sheet anchors named here.
-            let markers = project
-                .net_labels()
-                .iter()
-                .filter(|label| label.style.contact())
-                .map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at, label.style.global()))
-                .chain(project.power_terminals().map(|(end, name, at)| (end, name, at, true)));
-            for (end, name, at, global) in markers {
-                links.push([end, end]);
+            project.collect_sheet_named_links(source_page, &mut links, &mut filter, |end, name, global| {
                 names.insert(end, (u8::from(!global), name.to_owned()));
-                if let Some(previous) = local.insert(name.to_owned(), end) {
-                    links.push([previous, end]);
-                }
-                if global && let Some(previous) = globals.insert(name.to_owned(), end) {
-                    links.push([previous, end]);
-                }
-                // A label is an explicit contact marker. Ordinary coincident endpoints and
-                // wire crossings have no electrical effect away from these authored anchors.
-                if let Some(ends) = contacts.get(&(at.x_nm, at.y_nm)) {
-                    links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
-                }
-                for (target, path) in &routes {
-                    if wire::path_contains_point(path, at) {
-                        links.push([end, *target]);
-                    }
-                }
-            }
+                if global { globals.insert(name.to_owned(), end) } else { None }
+            });
         }
         let mut graph = Connectivity::build_linked(&symbols, &wires, links);
         graph.assign_names(&names);
-        crate::nets::display::assign(self, &mut graph);
-
         graph
     }
+
+    /// Electrical membership on this sheet alone, before cross-sheet hierarchy, global names
+    /// and logical pin aliases on other sheets can join otherwise separate local groups.
+    pub(crate) fn sheet_local_named_connectivity(&self) -> Connectivity {
+        let mut links = Vec::new();
+        self.collect_sheet_named_links(None, &mut links, &mut None, |_, _, _| None);
+        Connectivity::build_linked(self.symbols(), self.wires(), links)
+    }
+
+    /// Collect name joins and marker contacts. The whole-project builder may return an extra
+    /// edge via the naming callback (the previous global marker); local builds omit that edge.
+    fn collect_sheet_named_links(
+        &self,
+        source_page: Option<(usize, usize)>,
+        links: &mut Vec<[WireEndpoint; 2]>,
+        filter: &mut Option<&mut dyn FnMut(WireEndpoint, WireEndpoint) -> bool>,
+        mut named: impl FnMut(WireEndpoint, &str, bool) -> Option<WireEndpoint>,
+    ) {
+        let mut contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+        for (end, at) in self.named_contact_endpoints() {
+            contacts.entry((at.x_nm, at.y_nm)).or_default().push(end);
+        }
+        // A filtered placement trial cannot collapse coincident markers: they may lie on
+        // opposite sides of the paste boundary. Only that trial needs the full per-marker scan.
+        let routes = filter.as_ref().map(|_| self.wires().iter().map(|wire| (wire.endpoints()[0], self.wire_path(wire))).collect::<Vec<_>>());
+        // One representative marker per coordinate is enough: coincident markers join it below.
+        let mut by_xy = BTreeMap::new();
+        let mut by_yx = BTreeMap::new();
+        let mut contacts_joined = BTreeSet::new();
+        let mut unjoined: BTreeMap<WireEndpoint, Vec<WireEndpoint>> = BTreeMap::new();
+        let mut local = BTreeMap::new();
+        // Bus labels make no contact of their own: their members take the nets of the
+        // ordinary same-sheet anchors named here.
+        for (end, name, at, global) in self.wire_markers() {
+            let name = self.resolved_net_name_on_page(name, source_page);
+            links.push([end, end]);
+            if let Some(previous) = named(end, name.as_ref(), global) {
+                links.push([previous, end]);
+            }
+            if let Some(previous) = local.insert(name, end) {
+                links.push([previous, end]);
+            }
+            let coord = (at.x_nm, at.y_nm);
+            if let (Some(include), Some(routes)) = (filter.as_mut(), &routes) {
+                if let Some(ends) = contacts.get(&coord) {
+                    let reached = ends.iter().copied().filter(|other| *other != end && port_contact(end, *other));
+                    links.extend(reached.filter(|other| include(end, *other)).map(|other| [end, other]));
+                }
+                for (target, path) in routes {
+                    if wire::path_contains_point(path, at) && include(end, *target) {
+                        links.push([end, *target]);
+                    }
+                }
+                continue;
+            }
+            let representative = *by_xy.entry(coord).or_insert_with(|| {
+                by_yx.insert((at.y_nm, at.x_nm), end);
+                end
+            });
+            // A child port connects the pins it sits on, as a text label does, but placing it
+            // on a different port or sheet pin does not join the two interfaces.
+            if !matches!(end, WireEndpoint::Label(_)) {
+                if contacts_joined.insert(coord) {
+                    unjoined.remove(&representative);
+                    if let Some(ends) = contacts.get(&coord) {
+                        links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
+                    }
+                }
+            } else {
+                if let Some(ends) = contacts.get(&coord) {
+                    links.extend(ends.iter().copied().filter(|other| port_contact(end, *other)).map(|other| [end, other]));
+                }
+                if representative != end && !contacts_joined.contains(&coord) {
+                    unjoined.entry(representative).or_default().push(end);
+                }
+            }
+        }
+        if by_xy.is_empty() {
+            return;
+        }
+        let mut join_route = |end, target| {
+            links.push([end, target]);
+            if let Some(others) = unjoined.remove(&end) {
+                links.extend(others.into_iter().map(|other| [end, other]));
+            }
+        };
+        for wire in self.wires() {
+            let route = self.wire_path(wire);
+            let target = wire.endpoints()[0];
+            if let Some(first) = route.first()
+                && let Some(&end) = by_xy.get(&(first.x_nm, first.y_nm))
+            {
+                join_route(end, target);
+            }
+            for segment in route.windows(2) {
+                let (a, b) = (segment[0], segment[1]);
+                let (index, line, lo, hi) = if a.x_nm == b.x_nm {
+                    (&by_xy, a.x_nm, a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm))
+                } else if a.y_nm == b.y_nm {
+                    (&by_yx, a.y_nm, a.x_nm.min(b.x_nm), a.x_nm.max(b.x_nm))
+                } else {
+                    continue;
+                };
+                for (_, &end) in index.range((line, lo)..=(line, hi)) {
+                    join_route(end, target);
+                }
+            }
+        }
+    }
 }
+
+/// Whether `marker` contacts `other`, an endpoint at its exact point. Text labels and power
+/// terminals contact every coincident endpoint; a hierarchical label only contacts pins, so a
+/// port placed on another port or sheet pin does not join the two interfaces.
+fn port_contact(marker: WireEndpoint, other: WireEndpoint) -> bool {
+    !matches!(marker, WireEndpoint::Label(_)) || matches!(other, WireEndpoint::Terminal(_))
+}
+
 impl Session {
     /// Validate an isolated candidate before publishing one undoable edit. Unknown/foreign
     /// IDs and stale revisions leave state intact; unchanged properties do not advance history.
@@ -282,10 +498,13 @@ impl Session {
                 Some(index) => project.net_labels[index].id,
                 None => self.next_object_id()?,
             };
+            let style: Style =
+                serde_json::from_value(params["style"].clone()).map_err(|_| CommandError::InvalidParams("unknown label style".into()))?;
             let label = Label {
                 id,
                 name: params["name"].as_str().unwrap_or_default().into(),
-                style: serde_json::from_value(params["style"].clone()).map_err(|_| CommandError::InvalidParams("unknown label style".into()))?,
+                style,
+                shape: requested_shape(params, style, index.and_then(|i| project.net_labels[i].shape))?,
                 at: Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() },
                 rotation: params["rotation"].as_u64().unwrap_or(0) as u16,
                 text: params
@@ -329,6 +548,26 @@ impl Session {
         self.change(project)?;
         Ok(())
     }
+}
+/// The shape a placed or edited label keeps. An explicit `shape` sets it and `null` clears it.
+/// Omitting it keeps the edited label's shape while the label stays global, so callers that do
+/// not know about shapes leave them alone; a label that stops being global loses its shape.
+/// A shape requested for a local or bus label, or an unknown spelling, is refused.
+fn requested_shape(params: &Value, style: Style, existing: Option<Shape>) -> Result<Option<Shape>, CommandError> {
+    let shape = match params.get("shape") {
+        None => return Ok(existing.filter(|_| style.global())),
+        Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .and_then(parse_shape)
+                .ok_or_else(|| CommandError::InvalidParams("shape must be input, output, bidirectional, tri_state, passive or null".into()))?,
+        ),
+    };
+    if shape.is_some() && !style.global() {
+        return Err(CommandError::InvalidParams(SHAPE_NEEDS_GLOBAL.into()));
+    }
+    Ok(shape)
 }
 #[cfg(test)]
 mod tests;

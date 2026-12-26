@@ -18,7 +18,7 @@ OUTPUT = ROOT / "target" / "docs-book"
 REPOSITORY = "https://github.com/tangency-labs/pcbcraft"
 INTRODUCTION = PurePosixPath("docs/book/introduction.html")
 SUMMARY_LINK = re.compile(r"(?<=\]\()([^\s()]+)(?=\)\s*$)", re.MULTILINE)
-EXAMPLE = "examples/dual-led.pc"
+EXAMPLES = ("examples/dual-led.pc", "examples/track-group-spacing.pc")
 
 
 def stage_book(stage: Path) -> None:
@@ -38,9 +38,10 @@ def stage_book(stage: Path) -> None:
     summary = (BOOK / "SUMMARY.md").read_text(encoding="utf-8")
     (source / "SUMMARY.md").write_text(SUMMARY_LINK.sub(stage_chapter, summary), encoding="utf-8")
     shutil.copytree(BOOK / "images", source / "docs/book/images")
-    example = source / EXAMPLE
-    example.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / EXAMPLE, example)
+    for path in EXAMPLES:
+        example = source / path
+        example.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, example)
 
 
 def book_url(output: Path, page: Path, origin: PurePosixPath, link: str, *, image: bool) -> str:

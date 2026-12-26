@@ -15,11 +15,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, derived.as_bytes())?;
         }
-        [command, artifact, revision, output] if command == "shove_fixture" || command == "shove_joint_fixture" => {
-            let generate = if command == "shove_joint_fixture" {
-                pcbcraft_app::performance::shove::joint_fixture
-            } else {
-                pcbcraft_app::performance::shove::fixture
+        [command, artifact, revision, output] if matches!(command.as_str(), "shove_fixture" | "shove_joint_fixture" | "shove_pour_fixture") => {
+            let generate = match command.as_str() {
+                "shove_joint_fixture" => pcbcraft_app::performance::shove::joint_fixture,
+                "shove_pour_fixture" => pcbcraft_app::performance::shove::pour_fixture,
+                _ => pcbcraft_app::performance::shove::fixture,
             };
             let derived = generate(&std::fs::read_to_string(artifact)?, revision)?;
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
@@ -71,6 +71,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
         }
+        [command, artifact, metadata, iterations, output] if command == "erc" => {
+            let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
+            let report = pcbcraft_app::performance::erc::run(&std::fs::read_to_string(artifact)?, environment, iterations.parse()?)?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
+        }
+        [command, machine] if command == "render3d_probe" => {
+            println!("{}", pcbcraft_app::performance::render3d::probe(machine)?);
+        }
+        [command, artifact, metadata, iterations, output] if command == "render3d" => {
+            let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
+            let report = pcbcraft_app::performance::render3d::run(&std::fs::read_to_string(artifact)?, environment, iterations.parse()?)?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
+            std::io::Write::write_all(&mut file, &serde_json::to_vec_pretty(&report)?)?;
+        }
         [command, artifact, metadata, iterations, output] if command == "budgets" => {
             let environment: Environment = serde_json::from_slice(&std::fs::read(metadata)?)?;
             let report = pcbcraft_app::performance::budget::suite(&std::fs::read_to_string(artifact)?, environment, iterations.parse()?)?;
@@ -85,7 +100,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => {
             return Err(
-                "usage: board_perf generate RECIPE GENERATOR_REV ARTIFACT | (commit_fixture ARTIFACT OUTPUT | (shove_fixture|shove_joint_fixture) ARTIFACT GENERATOR_REV OUTPUT | (shove_render_fixture|held_drag_fixture) ARTIFACT OUTPUT) | (run|budgets|checks|routes|walkaround|walkaround_jobs|shove|pointer_latency) ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT".into()
+                "usage: board_perf render3d_probe MACHINE | generate RECIPE GENERATOR_REV ARTIFACT | (commit_fixture ARTIFACT OUTPUT | (shove_fixture|shove_joint_fixture) ARTIFACT GENERATOR_REV OUTPUT | (shove_render_fixture|held_drag_fixture) ARTIFACT OUTPUT) | (run|budgets|checks|erc|render3d|routes|walkaround|walkaround_jobs|shove|pointer_latency) ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT".into()
             );
         }
     }

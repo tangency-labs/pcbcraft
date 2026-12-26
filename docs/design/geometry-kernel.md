@@ -23,14 +23,22 @@ of NVIDIA's USD BRep. PCBcraft uses these crates from it:
 | `solidcore-tess` | Display triangulation for analytic zone fill and the derived substrate body |
 | `solidcore-step` | STEP read (AP203, AP214 and AP242 geometry and topology, units) and AP242 write with products, names and colours |
 
-PCBcraft's geometry adapter pins the six kernel crates to SolidCraft revision
-[`f8c2d0d`](https://github.com/tangency-labs/solidcraft/commit/f8c2d0d9db0c64e53e885526fed3247143da1c09).
-This revision creates the short-edge planar faces needed during copper clearance
-subtraction, a case that fails with the older pin and SolidCraft v0.53.0.
-The Craft UI crates still use their earlier pin, so Cargo resolves a separate
-kernel for UI dependencies. Kernel types stay inside their respective dependency
-closures. SolidCore is developed in SolidCraft's `solidcore/` folder and mirrored
-to `tangency-labs/solidcore`.
+PCBcraft's geometry adapter pins all six kernel crates to
+[SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`, together with the shared UI and
+renderer dependencies. The release includes the earlier `f8c2d0d` short-edge
+planar-face fix used during copper clearance subtraction. The former split UI
+and kernel pins are no longer needed, so viewport and geometry adapters resolve
+one set of kernel crates. SolidCore is developed in SolidCraft's `solidcore/`
+folder and mirrored to `tangency-labs/solidcore`.
+
+The v0.62.0 kernel includes the upstream
+[round-face STEP import fix](https://github.com/tangency-labs/solidcraft/pull/30063).
+It corrects seam handling when a round face starts a tiny angle off its reference
+frame, a case upstream reports could lose the curved face or require repair.
+The library model preview already calls this adapter's STEP reader, so it uses
+the updated implementation. This does not add SolidCraft's broader exchange
+application or its other import formats to PCBcraft.
 
 STEP transform composition uses the upstream correction from
 [SolidCraft #17776](https://github.com/tangency-labs/solidcraft/pull/17776), which the
@@ -57,7 +65,7 @@ Alternatives considered:
 `pcbcraft-geometry` owns the modelling, planar record/conversion and STEP
 adapters. `pcbcraft-engine` uses its kernel-neutral planar API for derived zone
 fill and analytic zone diagnostics; kernel types remain private to geometry.
-The existing UI toolkit's SolidCore dependency remains separate from this boundary.
+The UI toolkit shares the same dependency revision; that does not expose kernel types through PCBcraft's geometry API.
 
 - **Kernel-neutral API.** Callers use `Body`, `BoundingBox`, `Transform`, `Placement`,
   `StepRead`, `RefusedItem`, `planar::Regions`, `ErrorCode` and `GeometryError`, so a
@@ -95,18 +103,24 @@ The existing UI toolkit's SolidCore dependency remains separate from this bounda
 the solid-body adapter. It uses the centre lines of Board
 Outline drawings, mapped into the board/1 frame described below. Open paths can join only at exactly
 coincident endpoints. Nested contours alternate material and void regardless of
-winding; crossings, touches and unfinished contours are refused. Round through
-pad and via drills are removed at their resolved board centres, using drill
-rather than copper-land diameters. Circular footprint non-plated holes are removed
-at their resolved board centres using their finished diameters. The substrate
-uses the placed profiles of both plated and non-plated through slots.
+winding; crossings, touches and unfinished contours are refused. Board Outline
+drawings with circular-arc edges are refused with `invalid_params` by both
+exact and display substrate generation; graphics on other layers are not
+substrate inputs. This limitation concerns solid generation only. The editor and
+`pcb.set_outline_from_drawings` retain circular arcs, including circles drawn as
+complementary arcs, when copying graphics to Board Outline.
+Round through pad and via drills are removed at their resolved
+board centres, using drill rather than copper-land diameters. Circular footprint
+non-plated holes are removed at their resolved board centres using their
+finished diameters. The substrate uses the placed profiles of both plated and
+non-plated through slots.
 
 The solid is in the shared board/1 frame: the origin at board zero, +X along
 board X, +Y along board −Y, and Z = 0 at the finished top surface. The body spans
 −t..0, where t is the stackup's declared nominal finished thickness, not its
 minimum or the sum of stock plies. If there is no finished thickness
 declaration, the result carries the explicit nominal fallback of 1.6 mm. The solid and its optional triangle mesh are derived memory objects;
-no document, undo history, file format, viewport or STEP output changes. On a
+no document, undo history, file format, viewport or STEP output changes. The [headless 3D board snapshot renderer](../pcb/board-3d-view.md) draws this solid without changing it. On a
 build without the optional browser kernel, valid substrate inputs return
 `kernel_unavailable`.
 
@@ -178,6 +192,26 @@ Error codes are stable snake_case names that MCP and CLI replies can carry:
 | `kernel_internal` | The kernel panicked; the panic was caught |
 
 ## Qualification
+
+### v0.62.0 follow-up
+
+The release update passed the 100 geometry tests, 19 saved STEP cases,
+standalone board STEP diagnostic and optional WebAssembly kernel compilation.
+The app's 2,465 tests passed without rewriting 3D snapshots, and its hardware
+board-rendering oracle passed. See the
+[source fingerprints, raw results and replay limits](../../tools/performance/baselines/solidcraft-062/README.md).
+
+### v0.61.0 consolidation
+
+The unified release passed all 100 geometry tests and 19 saved STEP cases,
+including the short-edge/zone-clearance regression and existing transform,
+round-trip and refusal checks. The engine suite (3,680 tests) and app suite
+(2,465 tests) passed, covering fill and model previews; committed 3D snapshots
+were not rewritten. The WebAssembly kernel build also passed. The small saved
+STEP replay and its limitations are recorded in
+[the migration evidence](../../tools/performance/baselines/solidcraft-061/README.md).
+
+### Initial qualification
 
 At SolidCraft revision `73bdb6c`. This table records the initial native 3D/STEP
 qualification, before the engine adopted the planar adapter. Its dependency counts
@@ -295,9 +329,12 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 - **Not on crates.io.** `solidcore-step`, `solidcore-ops` and `solidcore-convert`
   are marked `publish = false`, and `solidcore-record` is unpublished, so the git
   pin is the only source today.
-- **Reader coverage.** Faces whose edges have no closed-form parameter curve on
-  their surface are refused with their solid; the kernel can make those curves
-  but is not asked to yet. Names of assembly occurrences and colours are not
+- **Reader coverage.** `read_step` refuses a solid when an edge has no
+  closed-form parameter curve on its surface; the kernel can make those curves
+  but is not asked to yet. `read_step_preview`, used by model import and the 3D
+  views, fits them with straight segments within the accuracy the file states. It
+  stops at 1,024 segments per edge, so a curved edge is still refused when that
+  accuracy is very fine: a 2 mm pin cut at 30° is read at 10 nm and refused at 1 nm. Names of assembly occurrences and colours are not
   read yet, and the writer writes no colours.
 - **Assembly size.** A STEP file whose assembly places more than 100,000 bodies,
   exceeds its work budget, or nests deeper than 32 combined occurrence/mapping
@@ -329,28 +366,33 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 - **Qualification set.** The fixtures cover planes, cylinders, holes, assemblies
   and three units. Cones, spheres, tori, B-spline surfaces, mapped items and
   bodies with voids are read by the kernel but not in the set yet.
-- **Browser 3D and STEP.** The `wasm32-unknown-unknown` compile checks cover
-  the optional `wasm-kernel` feature. The web app leaves it off and links the
-  planar adapter for zone fill. Before enabling solid-body operations:
-  - Account for panics that abort. This is the default on `wasm32`; the guard
-    cannot turn an abort into a `GeometryError`. A panic in a wasm call traps
-    instead. With the kernel enabled and panics aborting, `kernel_crash_test()`
-    returns `operation_failed` without inducing a panic.
-  - Qualify the stack size. SolidCraft's web app at `73bdb6c` links with
-    `-zstack-size=8388608` (8 MiB) in `apps/solidcraft-web/build.rs`. This change
-    does not set that flag in PCBcraft.
-  - Run a kernel-backed STEP round trip in a wasm runtime and measure the size
-    the kernel adds to the linked web build. Neither is covered by the compile
-    checks or by the kernel-less WASI tests.
+- **Browser 3D and STEP.** The editor uses the planar adapter for zone fill.
+  Trunk builds `apps/pcbcraft-step` separately with `wasm-kernel` and an
+  8 MiB stack. The preview worker imports that module on demand after
+  publishing the bare board. A kernel trap can abort a Wasm call, so the
+  editor discards the failed worker and retains the bare board. The
+  `roundtrip` example exercises STEP export, preview import and a bounding
+  box comparison in a Wasm runtime. A single cuboid does not establish a
+  safe stack bound for arbitrary assemblies.
 - **Input size.** `read_step` takes the whole STEP text in memory and has no size
   limit; its bodies and refusals grow with the file. The caller (the later STEP
   import command) bounds the input.
 - **Size.** A probe outside this workspace measured about 9.5 MB added to a
-  native release binary for a full kernel round trip. The browser size is not
-  measured; the kernel should load there only when a 3D view or STEP action
-  needs it.
-- **Distance and viewing.** Body distance and a 3D view are not implemented
-  here. The substrate tessellation supplies geometry only.
+  native release binary for a full kernel round trip. For the browser, measure the separate
+  `pcbcraft-step_bg.wasm` asset under the intended optimization settings.
+- **Body distance.** `pcbcraft_geometry::distance::minimum` takes two already
+  placed bodies in board nanometres. `against_reference` pairs a board and
+  its component occurrences with one read-only reference. Pass missing or
+  unsupported entries explicitly, including partial STEP imports. Use the
+  accepted occurrence transform once, not the display camera transform.
+  Constructed cuboids under signed axis permutations and translation have
+  analytic separation, contact or penetration and a closest pair. Other
+  bodies (including STEP imports and drilled boards) return estimates only:
+  10 µm chord meshes, triangle features and solid-angle containment for closed,
+  oriented shells. Sheet or inconsistent shell inputs cannot establish solid
+  containment. Above two million triangle pairs per query the estimate is
+  refused. Run these synchronous queries off the UI thread. Neither a mesh
+  estimate nor an error certifies clearance. This adds no viewer or rule UI.
 
 ## Planar adapter for zone fill
 

@@ -34,11 +34,15 @@ enum Node {
     Boards,
     Board(BoardTarget),
     Footprints(BoardTarget),
+    BoardNets(BoardTarget),
+    Zones(BoardTarget),
+    Layers(BoardTarget),
     Pins(SheetTarget, u64),
     Pads(BoardTarget, u64),
 }
 
 impl Node {
+    /// Stable expansion key scoped to the owning sheet or board and its object IDs.
     fn key(self) -> String {
         match self {
             Self::Project => "project".into(),
@@ -48,6 +52,9 @@ impl Node {
             Self::Nets(sheet) => format!("nets:{}", sheet.id()),
             Self::Boards => "boards".into(),
             Self::Board(board) => format!("board:{}", board.board),
+            Self::Zones(board) => format!("zones:{}", board.board),
+            Self::BoardNets(board) => format!("board_nets:{}", board.board),
+            Self::Layers(board) => format!("layers:{}", board.board),
             Self::Footprints(board) => format!("footprints:{}", board.board),
             Self::Pins(sheet, symbol) => format!("pins:{}:symbol-{symbol}", sheet.id()),
             Self::Pads(board, footprint) => format!("pads:{}:footprint-{footprint}", board.board),
@@ -59,7 +66,7 @@ impl Node {
         match self {
             Self::Sheet(sheet) => active == DocumentTarget::Sheet(sheet),
             Self::Board(board) => active == DocumentTarget::Board(board),
-            Self::Symbols(_) | Self::Nets(_) | Self::Pins(..) | Self::Pads(..) => false,
+            Self::Symbols(_) | Self::Nets(_) | Self::BoardNets(_) | Self::Zones(_) | Self::Layers(_) | Self::Pins(..) | Self::Pads(..) => false,
             _ => true,
         }
     }
@@ -87,6 +94,22 @@ pub(crate) enum Action {
         at: Point,
         zoom: bool,
     },
+    /// Select the authored outline once, even when it spans several layers.
+    Zone {
+        board: BoardTarget,
+        id: uuid::Uuid,
+        zoom: bool,
+    },
+    /// Highlight a board net using the membership index from this project snapshot.
+    HighlightNet {
+        board: BoardTarget,
+        membership: usize,
+    },
+    /// Make a layer active without changing its visibility.
+    ActivateLayer {
+        board: BoardTarget,
+        id: String,
+    },
     ManageSheet {
         command: &'static str,
         sheet: Option<SheetTarget>,
@@ -103,10 +126,11 @@ pub(crate) enum Action {
         template: Option<TemplateRef>,
     },
     UpdatePcb,
+    RenumberReferences,
 }
 
 impl Action {
-    /// Explicit navigation stays available in each row's context menu across workspaces.
+    /// Document and object rows keep their explicit open actions.
     fn open_label(&self) -> Option<&'static str> {
         match self {
             Self::OpenDocument(DocumentTarget::Sheet(_)) => Some("Open in Schematic"),
@@ -114,8 +138,15 @@ impl Action {
             Self::Inspection { source: pcbcraft_engine::board::correspondence::Source::Terminal(_), .. } => Some("Show in Schematic"),
             Self::Inspection { .. } => Some("Show in PCB layout"),
             Self::Schematic { .. } => Some("Show in Schematic"),
-            Self::Footprint { .. } => Some("Show in PCB layout"),
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::Footprint { .. } | Self::Zone { .. } => Some("Show in PCB layout"),
+            Self::HighlightNet { .. }
+            | Self::ActivateLayer { .. }
+            | Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
@@ -128,17 +159,24 @@ impl Action {
             }
             Self::Inspection { source: pcbcraft_engine::board::correspondence::Source::Pad(target), .. } => Some(DocumentTarget::Board(target.board)),
             Self::Schematic { sheet, .. } => Some(DocumentTarget::Sheet(*sheet)),
-            Self::Footprint { board, .. } => Some(DocumentTarget::Board(*board)),
-            Self::CloseProject | Self::ManageSheet { .. } | Self::SetPage { .. } | Self::SetTemplate { .. } | Self::UpdatePcb => None,
+            Self::Footprint { board, .. } | Self::Zone { board, .. } | Self::HighlightNet { board, .. } | Self::ActivateLayer { board, .. } => {
+                Some(DocumentTarget::Board(*board))
+            }
+            Self::CloseProject
+            | Self::ManageSheet { .. }
+            | Self::SetPage { .. }
+            | Self::SetTemplate { .. }
+            | Self::UpdatePcb
+            | Self::RenumberReferences => None,
         }
     }
 
     /// The same object pick framed by Zoom to Selection, or `None` for rows that select no
-    /// symbol, net or footprint.
+    /// symbol, net, footprint or zone.
     fn zoomed(&self) -> Option<Self> {
         let mut action = self.clone();
         match &mut action {
-            Self::Schematic { zoom, .. } | Self::Footprint { zoom, .. } => *zoom = true,
+            Self::Schematic { zoom, .. } | Self::Footprint { zoom, .. } | Self::Zone { zoom, .. } => *zoom = true,
             _ => return None,
         }
         Some(action)
@@ -191,6 +229,9 @@ struct BoardItems {
     target: BoardTarget,
     name: String,
     footprints: Vec<Item>,
+    nets: std::sync::OnceLock<Vec<(usize, String)>>,
+    layers: std::sync::OnceLock<Vec<(String, String)>>,
+    zones: std::sync::OnceLock<Vec<(uuid::Uuid, String, String)>>,
 }
 
 impl Lists {
@@ -219,7 +260,14 @@ impl Lists {
                     })
                     .collect::<Vec<_>>();
                 footprints.sort_by(|a, b| natural(&a.0, &b.0));
-                BoardItems { target: board.target, name: board.name().to_owned(), footprints: footprints.into_iter().map(|(_, item)| item).collect() }
+                BoardItems {
+                    nets: Default::default(),
+                    layers: Default::default(),
+                    zones: Default::default(),
+                    target: board.target,
+                    name: board.name().to_owned(),
+                    footprints: footprints.into_iter().map(|(_, item)| item).collect(),
+                }
             })
             .collect();
         Self { project, sheets, boards }
@@ -317,7 +365,7 @@ pub(crate) struct ProjectBrowser {
     toggled: HashMap<Node, bool>,
     lists: Option<Lists>,
     /// Whether the card is folded to its header.
-    collapsed: bool,
+    pub(super) collapsed: bool,
     rect: Rect,
 }
 
@@ -350,7 +398,9 @@ impl ProjectBrowser {
     pub(crate) fn show(
         &mut self,
         ui: &Ui,
+        panel: &mut workspace::panels::Panel,
         canvas: Rect,
+        dock: Rect,
         session: &Session,
         view: ViewId,
         active: DocumentTarget,
@@ -367,17 +417,12 @@ impl ProjectBrowser {
         }
         let snapshot = session.snapshot()?;
         let mut action = None;
-        let (card, toggle) = workspace::named_floating_card(
-            ui,
-            egui::Id::unique("project_browser"),
-            "Browser",
-            canvas,
-            self.collapsed,
-            &format!("browser:{}:collapse", view.0),
-            |ui| {
-                action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, can_close_project);
-            },
-        );
+        let (card, toggle, close) = panel.show_browser(ui, egui::Id::unique("project_browser"), view.0, canvas, dock, self.collapsed, |ui| {
+            action = self.tree(ui, snapshot, view, active, selected, footprints, filters, inspection, hidden, None, can_close_project, true);
+        });
+        if close {
+            self.open = false;
+        }
         if toggle {
             self.collapsed = !self.collapsed;
         }
@@ -385,10 +430,8 @@ impl ProjectBrowser {
         action
     }
 
-    /// Render identical project/document rows in either workspace. Cached labels rebuild after
-    /// edits; a different project resets folding. Item selection belongs only to the active
-    /// document. Ordinary clicks stay in the current workspace; context
-    /// menu actions explicitly open a document or object in another workspace.
+    /// The focused workspace determines which documents the Browser can navigate.
+    /// Both trees retain their fold state across workspace changes.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tree(
         &mut self,
@@ -401,7 +444,9 @@ impl ProjectBrowser {
         filters: crate::selection_filters::Filters,
         inspection: &[pcbcraft_engine::board::correspondence::Source],
         hidden: &BTreeSet<String>,
+        mut zones: Option<&mut crate::board_drawing::State>,
         can_close_project: bool,
+        can_renumber: bool,
     ) -> Option<Action> {
         if !self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, &snapshot)) {
             if self.lists.as_ref().is_some_and(|lists| lists.project.sheet_target() != snapshot.sheet_target()) {
@@ -418,12 +463,13 @@ impl ProjectBrowser {
             sheets: &lists.sheets,
             sheet_count: lists.sheets.len(),
             can_close_project,
+            can_renumber,
             folded: None,
             reset: None,
             picked: None,
         };
         if tree.branch(ui, Node::Project, 0, TreeIcon::Folder, &lists.project.name, false, None) {
-            if tree.branch(ui, Node::Sheets, 1, TreeIcon::Folder, "Sheets", false, None) {
+            if matches!(active, DocumentTarget::Sheet(_)) && tree.branch(ui, Node::Sheets, 1, TreeIcon::Folder, "Sheets", false, None) {
                 for items in &lists.sheets {
                     if items.ancestors.iter().any(|parent| !tree.open(Node::Sheet(*parent))) {
                         continue;
@@ -509,13 +555,13 @@ impl ProjectBrowser {
                                     }
                                 }
                             } else {
-                                workspace::tree_row(ui, widget, &row);
+                                workspace::browser_row(ui, widget, &row, None);
                             }
                         }
                     }
                 }
             }
-            if tree.branch(ui, Node::Boards, 1, TreeIcon::Folder, "Boards", false, None) {
+            if !matches!(active, DocumentTarget::Sheet(_)) && tree.branch(ui, Node::Boards, 1, TreeIcon::Folder, "Boards", false, None) {
                 for board in &lists.boards {
                     if !tree.branch(
                         ui,
@@ -527,6 +573,12 @@ impl ProjectBrowser {
                         Some(Action::OpenDocument(DocumentTarget::Board(board.target))),
                     ) {
                         continue;
+                    }
+                    if let Some(view) = lists.project.board_view(board.target) {
+                        tree.board_navigation(ui, board, view);
+                        if let Some(state) = zones.as_deref_mut() {
+                            tree.zone_rows(ui, board, view, state);
+                        }
                     }
                     let node = Node::Footprints(board.target);
                     if !tree.branch(ui, node, 3, TreeIcon::Board, "Footprints", false, None) {
@@ -615,6 +667,7 @@ struct Tree<'a> {
     sheets: &'a [SheetItems],
     sheet_count: usize,
     can_close_project: bool,
+    can_renumber: bool,
     folded: Option<(Node, bool)>,
     reset: Option<Node>,
     picked: Option<Action>,
@@ -664,6 +717,137 @@ impl Tree<'_> {
         });
     }
 
+    /// Cache names only when expanded. Membership indices belong to this project snapshot.
+    fn board_navigation(&mut self, ui: &mut Ui, items: &BoardItems, view: pcbcraft_engine::board::view::BoardView<'_>) {
+        let board = items.target;
+        if self.branch(ui, Node::BoardNets(board), 3, TreeIcon::Tool(ToolIcon::Wire), "Nets", false, None) {
+            let nets = items.nets.get_or_init(|| {
+                let members: BTreeSet<_> = view.footprints().flat_map(|fp| fp.pads.into_iter().filter_map(|pad| pad.net_membership)).collect();
+                let mut nets: Vec<_> = members.into_iter().filter_map(|member| Some((member, view.net_membership_name(member)?))).collect();
+                nets.sort_by(|a, b| natural(&a.1, &b.1));
+                nets
+            });
+            if nets.is_empty() {
+                empty_row(ui, 4, "No connected nets");
+            }
+            for (membership, name) in nets {
+                self.board_row(
+                    ui,
+                    format!("board_net:{}:{membership}", board.board),
+                    name,
+                    "Highlight net",
+                    Action::HighlightNet { board, membership: *membership },
+                );
+            }
+        }
+        if self.branch(ui, Node::Layers(board), 3, TreeIcon::Folder, "Board layers", false, None) {
+            let layers = items.layers.get_or_init(|| {
+                let layers = crate::board_panels::ordered_layers(view);
+                layers.iter().map(|layer| (layer.id.to_string(), crate::board_panels::layer_name(layer, &layers).to_owned())).collect()
+            });
+            for (id, name) in layers {
+                self.board_row(ui, format!("layer:{}:{id}", board.board), name, "Set active layer", Action::ActivateLayer { board, id: id.clone() });
+            }
+        }
+    }
+
+    /// Cache authored zone labels with the project snapshot. Selection and hover belong
+    /// to the active pane, while fill availability can change without a new snapshot.
+    fn zone_rows(
+        &mut self,
+        ui: &mut Ui,
+        items: &BoardItems,
+        view: pcbcraft_engine::board::view::BoardView<'_>,
+        state: &mut crate::board_drawing::State,
+    ) {
+        // An empty folder would push down Footprints and reduce the dock space left for Layers.
+        if view.zones().is_empty() {
+            return;
+        }
+        let board = items.target;
+        let node = Node::Zones(board);
+        if !self.branch(ui, node, 3, TreeIcon::Folder, "Zones", false, None) {
+            return;
+        }
+        let rows = items.zones.get_or_init(|| {
+            let names: HashMap<_, _> = view
+                .inspect_zone_nets()
+                .ok()
+                .into_iter()
+                .flat_map(|rows| crate::board_net_choice::net_choices(&rows))
+                .filter_map(|choice| Some((choice.id?, choice.label)))
+                .collect();
+            let layers = crate::board_panels::ordered_layers(view);
+            let mut rows = Vec::new();
+            let mut duplicates = HashMap::new();
+            for (index, zone) in view.zones().iter().enumerate() {
+                let name = names.get(&zone.net).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(zone.net));
+                let sides = layers
+                    .iter()
+                    .filter(|layer| zone.on_layer(layer.id))
+                    .map(|layer| crate::board_panels::layer_name(layer, &layers))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let label = format!("{name} · {sides}");
+                let count = duplicates.entry(label.clone()).or_insert(0);
+                *count += 1;
+                let label = if *count == 1 { label } else { format!("{label} ({count})") };
+                let tip = format!("Zone {} · {label} · Priority {}", index + 1, zone.options.priority);
+                rows.push((zone.id, label, tip));
+            }
+            rows
+        });
+        let active = self.active == DocumentTarget::Board(board);
+        let selected = state.selection();
+        let fill = view.filled_zones();
+        let filled: BTreeSet<_> = fill
+            .as_ref()
+            .and_then(|result| result.as_ref().ok())
+            .into_iter()
+            .flat_map(|fill| &fill.zones)
+            .filter(|z| !z.islands.is_empty())
+            .map(|z| z.id)
+            .collect();
+        for (id, label, tip) in rows {
+            let status = match &fill {
+                _ if !view.zone_fill_enabled() => "Unfilled",
+                Some(Ok(_)) if filled.contains(id) => "Filled",
+                Some(Ok(_)) => "No filled copper",
+                Some(Err(_)) => "Fill unavailable",
+                None => "Fill pending",
+            };
+            let row = TreeRow {
+                depth: 4,
+                fold: None,
+                icon: Some(TreeIcon::Tool(ToolIcon::Zone)),
+                label,
+                accessibility_label: Some(tip),
+                tip: &format!("{tip} · {status}"),
+                selected: active && selected.contains(id),
+            };
+            let hovered = self.item(
+                ui,
+                ui.make_persistent_id((node, id)),
+                &row,
+                format!("zone:{}:{id}", board.board),
+                Action::Zone { board, id: *id, zoom: false },
+            );
+            if active && hovered {
+                state.browser_hover = Some(*id);
+            }
+        }
+    }
+
+    /// These rows change view state without opening a context menu or selecting geometry.
+    fn board_row(&mut self, ui: &mut Ui, key: String, label: &str, tip: &str, action: Action) {
+        let access = format!("{tip} {label}");
+        let row = TreeRow { depth: 4, fold: None, icon: None, label, accessibility_label: Some(&access), tip, selected: false };
+        let handle = format!("browser:{}:{key}", self.view.0);
+        if workspace::browser_row(ui, ui.make_persistent_id(&handle), &row, Some(handle)).clicked {
+            self.picked = Some(action);
+        }
+    }
+
     /// A single click may navigate sheets or boards within the current workspace, never across it.
     fn same_workspace(&self, action: &Action) -> bool {
         matches!(
@@ -672,7 +856,7 @@ impl Tree<'_> {
         )
     }
 
-    /// Cross-workspace opening is an explicit menu action, shared by document and object rows.
+    /// Document and object rows share the same explicit open action.
     fn open_menu(&mut self, ui: &mut Ui, menu: &str, action: &Action) -> bool {
         let Some(label) = action.open_label() else {
             return false;
@@ -687,15 +871,16 @@ impl Tree<'_> {
     /// Select objects on ordinary clicks only in their workspace; explicit opens retain the
     /// existing revision-checked navigation, selection and centering path. In their workspace,
     /// a double click or the context menu's Zoom to Selection selects and frames the object.
-    fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) {
+    /// Return hover independently of selection so a preview never changes editing targets.
+    fn item(&mut self, ui: &mut Ui, id: egui::Id, row: &TreeRow<'_>, key: String, action: Action) -> bool {
         let handle = format!("browser:{}:{key}", self.view.0);
-        let response = workspace::named_tree_row(ui, id, row, handle.clone());
+        let response = workspace::browser_row(ui, id, row, Some(handle.clone()));
         let zoomed = action.zoomed().filter(|_| self.same_workspace(&action));
         pcbcraft_chrome::menu::context(&response.response, |ui| {
             let menu = format!("{handle}:menu");
             self.open_menu(ui, &menu, &action);
             if let Some(zoomed) = &zoomed
-                && MenuItem::new("Zoom to Selection").named(&format!("{menu}:zoom_to_selection")).show(ui)
+                && MenuItem::new("Zoom to Selection").tool_icon(ToolIcon::ZoomSelection).named(&format!("{menu}:zoom_to_selection")).show(ui)
             {
                 self.picked = Some(zoomed.clone());
             }
@@ -705,6 +890,7 @@ impl Tree<'_> {
         } else if response.clicked && self.same_workspace(&action) {
             self.picked = Some(action);
         }
+        response.response.hovered()
     }
 
     /// Explicit folds win; otherwise unfold the path to the active child document.
@@ -723,7 +909,7 @@ impl Tree<'_> {
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
         let handle = format!("browser:{}:{}", self.view.0, node.key());
-        let response = workspace::named_tree_row(ui, ui.make_persistent_id(("project_browser", node)), &row, handle.clone());
+        let response = workspace::browser_row(ui, ui.make_persistent_id(("project_browser", node)), &row, Some(handle.clone()));
         if pick.is_some() || matches!(node, Node::Project | Node::Sheets | Node::Sheet(_)) {
             pcbcraft_chrome::menu::context(&response.response, |ui| {
                 let menu = format!("{handle}:menu");
@@ -738,12 +924,22 @@ impl Tree<'_> {
                     self.reset = Some(node);
                 }
                 if matches!(node, Node::Sheet(_) | Node::Board(_))
-                    && MenuItem::new("Update PCB from schematic…").named(&format!("{menu}:update_pcb")).show(ui)
+                    && MenuItem::new("Update PCB from schematic…").tool_icon(ToolIcon::Sync).named(&format!("{menu}:update_pcb")).show(ui)
                 {
                     self.picked = Some(Action::UpdatePcb);
                 }
+                if matches!(node, Node::Board(_))
+                    && MenuItem::new("Renumber by position…")
+                        .tool_icon(ToolIcon::Annotate)
+                        .named(&format!("{menu}:renumber_references"))
+                        .enabled(self.can_renumber)
+                        .show(ui)
+                {
+                    self.picked = Some(Action::RenumberReferences);
+                }
                 if matches!(node, Node::Sheets | Node::Sheet(_))
                     && MenuItem::new("New Sheet…")
+                        .tool_icon(ToolIcon::Sheet)
                         .named(&format!("{menu}:new_sheet"))
                         .enabled(self.sheet_count < pcbcraft_engine::sheets::MAX_SHEETS)
                         .show(ui)
@@ -754,7 +950,13 @@ impl Tree<'_> {
                     if MenuItem::new("Rename Sheet…").named(&format!("{menu}:rename_sheet")).show(ui) {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::RENAME_SHEET, sheet: Some(sheet) });
                     }
-                    if MenuItem::new("Delete Sheet…").named(&format!("{menu}:delete_sheet")).enabled(self.sheet_count > 1).show(ui) {
+                    if MenuItem::new("Delete Sheet…")
+                        .named(&format!("{menu}:delete_sheet"))
+                        .tool_icon(ToolIcon::Delete)
+                        .danger()
+                        .enabled(self.sheet_count > 1)
+                        .show(ui)
+                    {
                         self.picked = Some(Action::ManageSheet { command: pcbcraft_engine::sheets::DELETE_SHEET, sheet: Some(sheet) });
                     }
                     if let Some(page) = self.sheets.iter().find(|row| row.target == sheet).and_then(|row| row.page) {
@@ -781,10 +983,11 @@ impl Tree<'_> {
 
 /// Empty lists use the shared row metrics, aligned with their future item labels.
 fn empty_row(ui: &mut Ui, depth: usize, label: &str) {
-    workspace::tree_row(
+    workspace::browser_row(
         ui,
         ui.make_persistent_id(("browser_empty", label, depth)),
         &TreeRow { depth, fold: None, icon: None, label, accessibility_label: None, tip: "", selected: false },
+        None,
     );
 }
 
@@ -920,6 +1123,24 @@ mod tests {
         assert!(harness.query_by_label("Expand Browser").is_none() && harness.query_by_label("Collapse Browser").is_none());
         click(&mut harness, "Toggle Browser");
         harness.get_by_label("Main");
+        assert_eq!(harness.state().session.revision(), 4);
+    }
+
+    /// Clicking a branch gives it keyboard focus. It folds with Left and unfolds with Right, without editing the project.
+    #[test]
+    fn focused_browser_rows_fold_with_the_arrow_keys() {
+        let mut harness = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_ui_state(|ui, app| app.frame(ui), wired_app());
+        harness.run();
+        harness.get_by_label("Symbols");
+        let row = harness.get_by_role_and_label(egui::accesskit::Role::Button, "Main");
+        row.click();
+        harness.run();
+        harness.key_press(egui::Key::ArrowLeft);
+        harness.run();
+        assert!(harness.query_by_label("Symbols").is_none());
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run();
+        harness.get_by_label("Symbols");
         assert_eq!(harness.state().session.revision(), 4);
     }
 }

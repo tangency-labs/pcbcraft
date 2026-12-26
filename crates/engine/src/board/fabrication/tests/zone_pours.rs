@@ -57,7 +57,7 @@ fn add_pours(s: &mut Session, connection: Connection, pour: bool) {
     }
 }
 
-fn pour_board(connection: Connection) -> Session {
+pub(in crate::board::fabrication) fn pour_board(connection: Connection) -> Session {
     let mut s = notched_board();
     add_pours(&mut s, connection, true);
     s
@@ -345,7 +345,7 @@ fn pour_contours_equal_the_current_fill_at_the_file_resolution() {
                 }
             }
         }
-        let top_zone = v.zones().iter().find(|zone| zone.layer == copper_layers(&s)[0] && zone.options.priority == 0).unwrap().id;
+        let top_zone = v.zones().iter().find(|zone| zone.on_layer(copper_layers(&s)[0]) && zone.options.priority == 0).unwrap().id;
         let top_accepted = fill.zones.iter().find(|zone| zone.id == top_zone).unwrap();
         assert!(top_accepted.islands.len() >= 2, "the edge-to-edge track splits the top pour into islands");
         assert!(holes >= 5, "clearance holes around pads, the via and the priority zone: {holes}");
@@ -419,7 +419,7 @@ fn read_copper(s: &Session, read: &ReadGerber, frame: crate::board::origin::Fram
                     radius: read.apertures[&code].width as f64 / 2.,
                 });
             }
-            Drawn::Region => panic!("no pad regions on this board"),
+            Drawn::Region | Drawn::Arc => panic!("no pad regions or circular tracks on this board"),
         }
     }
     (pours, objects)
@@ -612,7 +612,7 @@ fn the_design_check_reports_a_pour_export_would_refuse() {
     let (s, front, edge) = strip_board(500);
     let findings = fabrication_findings(&s);
     assert_eq!(findings.len(), 1, "{findings:#?}");
-    let zone = view(&s).zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id;
+    let zone = view(&s).zones().iter().find(|zone| zone.on_layer(front) && zone.options.priority == 0).unwrap().id;
     assert_eq!(findings[0].items, [zone.to_string()]);
     let at = findings[0].at;
     assert!((at.x_nm - edge).abs() < 10_000 && (-100_000..=10_100_000).contains(&at.y_nm), "{at:?} is not at the strip by x = {edge}");
@@ -649,14 +649,16 @@ fn pours_that_cannot_be_written_safely_are_refused_naming_the_zone() {
     let error = s.export_fabrication(&json!({})).unwrap_err().to_string();
     let v = view(&s);
     let layer = v.layers().into_iter().find(|layer| layer.id == front).unwrap().name;
-    let zone = v.zones().iter().find(|zone| zone.layer == front && zone.options.priority == 0).unwrap().id.to_string();
+    let zone = v.zones().iter().find(|zone| zone.on_layer(front) && zone.options.priority == 0).unwrap().id.to_string();
     let findings = fabrication_findings(&s);
     let finding = &findings[0];
     let location = finding.message.split(" at ").nth(1).and_then(|rest| rest.split(": ").next()).unwrap();
     let place = format!("at {location} in board coordinates");
-    for part in ["ACCEPTED", layer.as_str(), zone.as_str(), "1 µm", place.as_str()] {
+    for part in ["ACCEPTED", layer.as_str(), zone.as_str(), "1 µm", place.as_str(), "Setting Minimum copper width"] {
         assert!(error.contains(part), "{error} names {part:?}");
     }
+    assert!(finding.message.contains("Setting Minimum copper width"), "{}", finding.message);
+    assert_eq!(crate::board::fabrication::min_width_advice(10_000), "", "a zone that sets it gets no advice");
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
 }
@@ -680,6 +682,148 @@ fn pours_export_around_the_board_cut_out_without_editing_the_board() {
     }
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Pours on a board with a circular cut-out export cleanly, validating exported copper against
+/// the original outline curves while `-Outline.gbr` keeps native Gerber arcs.
+#[test]
+fn pours_export_around_a_circular_board_cut_out() {
+    let mut s = notched_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let center = at(19_500_000, 29_500_000);
+    let points = [at(17 * MM, 29_500_000), at(22 * MM, 29_500_000)];
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+    let output = view(&s).fabrication().unwrap();
+    let profile = file(&output.files, "-Outline.gbr");
+    assert!(profile.contains("G75*"), "curved outline keeps circular mode:\n{profile}");
+    assert_eq!(profile.lines().filter(|line| matches!(*line, "G02*" | "G03*")).count(), 2, "{profile}");
+    let read_profile = read_gerber(&output.files, ("-Outline.gbr", "Profile,NP", "Positive"));
+    assert_eq!(read_profile.arcs.len(), 2);
+    let frame = output.origin.frame();
+    let probe = frame.to_output(center);
+    for top in [true, false] {
+        let read = copper(&output.files, top);
+        let (pours, _) = read_copper(&s, &read, frame);
+        assert!(!pours.is_empty());
+        assert!(!pours.iter().any(|(contours, _)| inside(contours, [probe.x_nm as f64, probe.y_nm as f64])));
+    }
+}
+
+/// Pour export validates copper against the exact original circular cut-out curve rather than a
+/// flattened approximation: copper 1 nm closer than the edge clearance or inside the cut-out is
+/// refused, while copper sitting exactly at the required clearance is accepted.
+#[test]
+fn pours_export_refuses_copper_violating_a_curved_cut_out_against_the_original_arc() {
+    let mut s = notched_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let center = at(19_500_000, 29_500_000);
+    let radius = 2_500_000;
+    let points = [at(center.x_nm - radius, center.y_nm), at(center.x_nm + radius, center.y_nm)];
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+
+    use super::super::pours::Pours;
+    use pcbcraft_geometry::planar::Regions;
+
+    let v = view(&s);
+    let clearance = v.effective_rules().values.edge_clearance_nm;
+    let frame = v.placement_origin().map_or(crate::board::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+    let base_fill = v.fill_for_check().unwrap();
+    let with_island = |region: Regions| {
+        let mut fill = (*base_fill).clone();
+        fill.zones.truncate(1);
+        fill.zones[0].islands.truncate(1);
+        fill.zones[0].islands[0].region = region;
+        crate::board::fill::CapturedZoneFill::Enabled(Some(Ok(std::sync::Arc::new(fill))))
+    };
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+
+    // 1 nm inside the required clearance from the exact circular cut-out arc must be refused.
+    let too_close_x = center.x_nm + radius + clearance - 1;
+    let too_close = rect(too_close_x, center.y_nm - 500_000, too_close_x + 1_000_000, center.y_nm + 500_000);
+    let error = Pours::new(v, with_island(too_close), frame, false, |_, _| "zone".into()).err().unwrap();
+    assert!(error.contains("cut-out") && error.contains("edge clearance"), "{error}");
+
+    // An island wholly inside the circular cut-out must also be refused.
+    let inside_hole = rect(center.x_nm - 500_000, center.y_nm - 500_000, center.x_nm + 500_000, center.y_nm + 500_000);
+    let error = Pours::new(v, with_island(inside_hole), frame, false, |_, _| "zone".into()).err().unwrap();
+    assert!(error.contains("cut-out"), "{error}");
+
+    // Exactly at the required edge clearance from the true circular arc is accepted (a chord
+    // approximation inflated by 1 µm would have falsely refused this island).
+    let exact_x = center.x_nm + radius + clearance;
+    let exact = rect(exact_x, center.y_nm - 500_000, exact_x + 1_000_000, center.y_nm + 500_000);
+    assert!(Pours::new(v, with_island(exact), frame, false, |_, _| "zone".into()).is_ok());
+}
+
+/// Pour export enforces open Board Outline paths on both straight and curved boards: copper
+/// crossing or 1 nm inside the edge clearance from an open path is refused, while copper at the
+/// exact clearance is accepted.
+#[test]
+fn pours_export_refuses_copper_violating_an_open_board_outline_path() {
+    use super::super::pours::Pours;
+    use pcbcraft_geometry::planar::Regions;
+
+    for curved_board in [false, true] {
+        let mut s = notched_board();
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        if curved_board {
+            let center = at(19_500_000, 29_500_000);
+            let points = [at(17 * MM, 29_500_000), at(22 * MM, 29_500_000)];
+            let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+            s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+        }
+        // Open straight Board Outline path inside the board at x = 8 mm, y in [18, 24] mm.
+        let open = [at(8 * MM, 18 * MM), at(8 * MM, 24 * MM)];
+        add_fabrication_drawing(&mut s, LayerPurpose::Outline, &open, false);
+        add_pours(&mut s, Connection::Solid, true);
+
+        let v = view(&s);
+        let clearance = v.effective_rules().values.edge_clearance_nm;
+        let frame = v.placement_origin().map_or(crate::board::origin::Frame::BOARD_ZERO, |origin| origin.frame());
+        let base_fill = v.fill_for_check().unwrap();
+        let with_island = |region: Regions| {
+            let mut fill = (*base_fill).clone();
+            fill.zones.truncate(1);
+            fill.zones[0].islands.truncate(1);
+            fill.zones[0].islands[0].region = region;
+            crate::board::fill::CapturedZoneFill::Enabled(Some(Ok(std::sync::Arc::new(fill))))
+        };
+        let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+
+        let crossing = rect(7 * MM, 20 * MM, 9 * MM, 22 * MM);
+        assert!(Pours::new(v, with_island(crossing), frame, false, |_, _| "zone".into()).is_err(), "curved={curved_board}");
+
+        let too_close = rect(8 * MM + clearance - 1, 20 * MM, 10 * MM, 22 * MM);
+        assert!(Pours::new(v, with_island(too_close), frame, false, |_, _| "zone".into()).is_err(), "curved={curved_board}");
+
+        let exact = rect(8 * MM + clearance, 20 * MM, 10 * MM, 22 * MM);
+        assert!(Pours::new(v, with_island(exact), frame, false, |_, _| "zone".into()).is_ok(), "curved={curved_board}");
+    }
+}
+
+/// Gerber pour export refuses a curved board whose closed Board Outline drawings meet or cross,
+/// because `-Outline.gbr` plots the individual crossing loops and Manufacturing cannot reconstruct
+/// board stock from them.
+#[test]
+fn pours_export_refuses_crossing_closed_outlines_on_curved_board() {
+    let mut s = notched_board();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    // Overlapping straight outline loop crossing the notched board outline.
+    let overlap = [(16, 24), (27, 24), (27, 34), (16, 34)].map(|(x, y)| at(x * MM, y * MM));
+    add_fabrication_drawing(&mut s, LayerPurpose::Outline, &overlap, true);
+    // Separate circular cut-out making the board's closed outline curved.
+    let center = at(19_500_000, 29_500_000);
+    let points = [at(18_500_000, 29_500_000), at(20_500_000, 29_500_000)];
+    let arcs = [0, 1].map(|edge| json!({"edge":edge,"center":center,"direction":"clockwise"}));
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+
+    let error = view(&s).fabrication().expect_err("curved board with crossing closed outlines must refuse pour export");
+    assert!(error.contains("meet or cross") && error.contains("Profile"), "{error}");
 }
 
 /// A cut-out inside two overlapping outlines remains void under the shared outline classifier.
@@ -849,6 +993,86 @@ fn fabrication_writes_only_the_current_pour() {
     refused(&mut s, "Copper zones could not be poured: Kernel refused the pour. Use Pour copper to try again.");
 }
 
+/// A read-only session exports a board whose zones were never poured in one call (#1111). Pour
+/// copper is out of scope there, so the command pours in memory, as `pcb.check_design` does, and
+/// leaves the revision, history, shared snapshot and encoded project documents unchanged.
+#[test]
+fn read_only_export_pours_a_missing_fill_in_memory() {
+    use crate::{SessionScope, persistence::encode_documents};
+    use std::sync::Arc;
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let params = json!({});
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+    assert!(matches!(reader.execute(REFILL_ZONES, &params), Err(CommandError::OutOfScope { .. })));
+
+    let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));
+    let top = report["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"].as_str().is_some_and(|name| name.ends_with("-Top.gbr")))
+        .expect("top copper");
+    assert!(top["contents"].as_str().unwrap().contains("G36*"), "the pour is written");
+    assert_eq!(state(&mut reader), "ready");
+    assert_eq!(reader.apply(EXPORT_FABRICATION, &params).unwrap(), revision);
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
+/// A saved output recipe takes the same read-only command path: the command pours a missing fill
+/// in memory before it captures the run, so the captured run writes the pour. The archive entry
+/// interactive hosts call still refuses the pending fill and starts no pour.
+#[test]
+fn read_only_recipe_export_pours_a_missing_fill_in_memory() {
+    use crate::{SessionScope, board::output_recipe::SET_OUTPUT_RECIPE, persistence::encode_documents};
+    use std::sync::Arc;
+    const RECIPE: Uuid = Uuid::from_u128(0x525a);
+
+    let mut author = notched_board();
+    add_pours(&mut author, Connection::Solid, false);
+    let content = full_recipe(&author, "kit");
+    author.apply(SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": author.revision(), "content": content})).unwrap();
+    let project = author.snapshot().unwrap();
+    let documents = encode_documents(project.clone()).unwrap();
+    let mut reader = Session::with_scope(SessionScope::ReadOnly);
+    reader.open_snapshot(project.clone());
+    let (revision, root) = (reader.revision(), reader.history_root_revision());
+    let params = json!({"recipe": RECIPE});
+    let state = |reader: &mut Session| reader.execute(INSPECT_FILL, &json!({})).unwrap()["zone_fill"]["result"]["state"].clone();
+    assert_eq!(state(&mut reader), "pending");
+
+    let refused = reader.export_fabrication_archive(&params).map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains("Copper zones are not poured for the current board yet."), "{refused}");
+    let refused_run = reader.export_fabrication_recipe(&params).map(|_| ()).unwrap_err().to_string();
+    assert!(refused_run.contains("Copper zones are not poured for the current board yet."), "{refused_run}");
+    assert_eq!(state(&mut reader), "pending");
+
+    let report = reader.execute(EXPORT_FABRICATION, &params).unwrap_or_else(|error| panic!("{error}"));
+    let top = report["fabrication"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|output| output["name"].as_str().is_some_and(|name| name.ends_with("-Top.gbr")))
+        .expect("top copper");
+    assert!(top["contents"].as_str().unwrap().contains("G36*"), "the pour is written");
+    assert_eq!(report["fabrication"]["run"]["revision"], json!(revision));
+    assert_eq!(state(&mut reader), "ready");
+
+    assert_eq!((reader.revision(), reader.history_root_revision()), (revision, root));
+    assert!(Arc::ptr_eq(&project, &reader.snapshot().unwrap()));
+    assert_eq!(encode_documents(reader.snapshot().unwrap()).unwrap(), documents);
+}
+
 /// The Manufacturing review opens a package with pours and draws their copper: the marks a pour
 /// adds to each copper layer cover the analytic fill area of that layer, within the display
 /// flattening of arcs.
@@ -897,4 +1121,207 @@ fn manufacturing_review_draws_pour_copper() {
             .sum();
         assert!(drawn > 0. && (drawn - exact).abs() <= exact * 1e-4, "layer {index}: drawn {drawn} against {exact}");
     }
+}
+
+/// Set every zone's minimum width through the shared command, then pour copper again.
+fn set_min_width(s: &mut Session, width_nm: i64) {
+    for zone in view(s).zones().to_vec() {
+        let options = Options { min_width_nm: width_nm, ..zone.options };
+        s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"options":options,"expected_revision":s.revision()})).unwrap();
+    }
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+}
+
+/// #855: a short foreign track parallel to a zone edge, with its clearance edge exactly on that
+/// edge, so its round ends touch the outline tangentially. DRC passes the fill and export
+/// refuses it; a 0.1 mm minimum width removes the cusps, and the same board then exports.
+#[test]
+fn a_minimum_width_lets_a_fill_touching_a_clearance_tangentially_export() {
+    let mut s = notched_board();
+    let front = copper_layers(&s)[0];
+    let v = view(&s);
+    let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
+    let width = v.tracks()[0].width_nm;
+    let bottom = 24 * MM;
+    route(&mut s, front, &[at(15 * MM, bottom + width / 2 + margin), at(20 * MM, bottom + width / 2 + margin)]).unwrap();
+    let points = [(13, 24), (24, 24), (24, 34), (13, 34)].map(|(x, y)| at(x * MM, y * MM));
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    s.apply(ADD_ZONE, &json!({"target":pad_target(&s, true),"layer":front,"points":points,"options":options,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert!(s.export_fabrication(&json!({})).is_err());
+
+    set_min_width(&mut s, 100_000);
+    let v = view(&s);
+    let fill = v.filled_zones().unwrap().unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    assert!(!fill.zones[0].islands.is_empty());
+    s.export_fabrication(&json!({})).unwrap();
+}
+
+/// The 500 nm strip of the refusal test above is a neck narrower than the minimum width, so
+/// the fill drops it and the board exports; the wide copper on either side remains.
+#[test]
+fn a_minimum_width_removes_a_strip_export_would_refuse() {
+    let mut s = notched_board();
+    let front = copper_layers(&s)[0];
+    let v = view(&s);
+    let margin = v.effective_rules().values.clearance_nm + crate::board::fill::CLEARANCE_RESERVE_NM;
+    let width = v.tracks()[0].width_nm;
+    let x = 4 * MM + width + 2 * margin + 500;
+    route(&mut s, front, &[at(x, 0), at(x, 10 * MM)]).unwrap();
+    add_pours(&mut s, Connection::Solid, true);
+    assert!(s.export_fabrication(&json!({})).is_err());
+    let strip = at(4 * MM + width / 2 + margin + 250, 5 * MM);
+    set_min_width(&mut s, 100_000);
+    let fill = view(&s).filled_zones().unwrap().unwrap();
+    let front_islands: Vec<_> = fill.zones.iter().filter(|zone| zone.layer == front).flat_map(|zone| &zone.islands).collect();
+    assert!(front_islands.iter().all(|island| island.region.contains([strip.x_nm, strip.y_nm]).unwrap() != Some(true)));
+    assert!(front_islands.iter().any(|island| island.region.contains([20 * MM, 30 * MM]).unwrap() == Some(true)));
+    s.export_fabrication(&json!({})).unwrap();
+}
+/// Each object a read-back Gerber file draws, as its aperture function and attributes with
+/// its geometry in command order, sorted so that object order does not matter but vertex
+/// order and the attribute-to-geometry association do. Aperture codes are replaced by the
+/// apertures they select, so two files that number their apertures differently still match.
+fn gerber_objects(read: &ReadGerber) -> Vec<String> {
+    let mut regions = read.regions.iter();
+    let mut objects: Vec<String> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .map(|(attributes, drawn)| {
+            let geometry = match *drawn {
+                Drawn::Flash(at, code) => match read.apertures.get(&code) {
+                    Some(aperture) => format!("flash {at:?} {aperture:?}"),
+                    None => format!("flash {at:?} {:?}", read.rounded[&code]),
+                },
+                Drawn::Stroke(from, to, code) => format!("stroke {from:?} {to:?} {:?}", read.apertures[&code]),
+                Drawn::Region => format!("region {:?}", regions.next().unwrap()),
+                // The read-back keeps no arc geometry; this comparison has no circular tracks.
+                Drawn::Arc => "arc".to_owned(),
+                Drawn::Pour(index) => format!("pour {:?}", read.pours[index]),
+            };
+            format!("{attributes:?} {geometry}")
+        })
+        .collect();
+    objects.sort();
+    objects
+}
+
+/// One ACCEPTED zone on both copper layers writes the same copper files as the two identical
+/// one-layer zones it replaces: each layer's pour comes from that layer's own fill (#1062).
+#[test]
+fn a_zone_on_both_layers_writes_the_copper_of_one_zone_per_layer() {
+    let separate = pour_board(Connection::Thermal);
+    let mut shared = notched_board();
+    let layers = copper_layers(&shared);
+    let (accepted, other) = (pad_target(&shared, true), pad_target(&shared, false));
+    let around = [(-10, -10), (30, -10), (30, 40), (-10, 40)].map(|(x, y)| at(x * MM, y * MM));
+    let small = [(10, 8), (22, 8), (22, 16), (10, 16)].map(|(x, y)| at(x * MM, y * MM));
+    let options = |priority| Options { connection: Connection::Thermal, priority, ..Options::default() };
+    shared
+        .apply(ADD_ZONE, &json!({"target":accepted,"layers":layers,"points":around,"options":options(0),"expected_revision":shared.revision()}))
+        .unwrap();
+    shared
+        .apply(ADD_ZONE, &json!({"target":other,"layer":layers[0],"points":small,"options":options(1),"expected_revision":shared.revision()}))
+        .unwrap();
+    assert_eq!(shared.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    assert_eq!(view(&shared).zones().len(), 2);
+    let (expected, written) = (view(&separate).fabrication().unwrap(), view(&shared).fabrication().unwrap());
+    // The two boards allocate their objects differently, so the writer can emit the same
+    // objects in another order; compare each file's complete objects as a multiset.
+    for copper in [TOP_COPPER, BOTTOM[0]] {
+        assert_eq!(gerber_objects(&read_gerber(&written.files, copper)), gerber_objects(&read_gerber(&expected.files, copper)), "{}", copper.0);
+    }
+    let fill = view(&shared).filled_zones().unwrap().unwrap();
+    let both = view(&shared).zones().iter().find(|zone| zone.layers.len() == 2).unwrap().id;
+    let mut poured: Vec<_> = fill.zones.iter().filter(|zone| zone.id == both && !zone.islands.is_empty()).map(|zone| zone.layer).collect();
+    poured.sort();
+    let mut sorted = layers;
+    sorted.sort();
+    assert_eq!(poured, sorted);
+}
+
+/// Adding circular tracks invalidates the cached zone fill until Pour copper runs again; drill-only
+/// recipes stay available while copper export refuses stale pours. After Refill zones, copper
+/// fabrication emits both native circular track strokes and the current arc-aware zone regions,
+/// keeps pad and pour net attributes while omitting routed .N, and opens in Manufacturing review.
+#[test]
+fn circular_tracks_require_current_zone_pour_and_export_after_refill() {
+    use crate::board::arc::{ArcTrack, Direction, SET_ARCS};
+    use std::sync::Arc;
+
+    let mut s = pour_board(Connection::Solid);
+    let board = view(&s).target.board;
+    let [top, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa1c0),
+        layer: top,
+        width_nm: 200_000,
+        center: at(16 * MM, 27 * MM),
+        start: at(19 * MM, 27 * MM),
+        end: at(16 * MM, 30 * MM),
+        direction: Direction::Clockwise,
+    };
+    s.apply(SET_ARCS, &json!({"board": board, "expected_revision": s.revision(), "arcs": [arc]})).unwrap();
+
+    let params = json!({"board": board});
+    let revision = s.revision();
+    let snapshot = s.snapshot().unwrap();
+    assert_eq!(s.execute(INSPECT_FILL, &params).unwrap()["zone_fill"]["result"]["state"], "pending");
+    let pending = "Copper zones are not poured for the current board yet. Use Pour copper";
+    for error in [s.export_fabrication_archive(&params).unwrap_err(), s.execute(EXPORT_FABRICATION, &params).unwrap_err()] {
+        assert!(matches!(&error, CommandError::Unavailable(message) if message.contains(pending)), "{error:?}");
+    }
+    let drill_only = json!({
+        "board": board,
+        "configuration": {
+            "name": "Drill",
+            "board": board,
+            "units": "mm",
+            "file_stem": "drill",
+            "gerber_layers": [],
+            "drill": true,
+        },
+    });
+    let drill_files = s.export_fabrication(&drill_only).unwrap();
+    assert_eq!(drill_files.len(), 1);
+    assert!(drill_files[0].name.ends_with(".drl"));
+    assert_eq!(s.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()), "refusal and drill-only export edit nothing");
+
+    assert_eq!(s.execute(REFILL_ZONES, &params).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let outputs = view(&s).fabrication_outputs().unwrap();
+    let read = read_gerber(&outputs, TOP_COPPER);
+    assert_eq!(
+        read.arcs,
+        [ReadArc { start: at(19 * MM, -27 * MM), end: at(16 * MM, -30 * MM), center: at(16 * MM, -27 * MM), clockwise: true, width: 200_000 }]
+    );
+    assert!(!read.pours.is_empty(), "arc-aware zone pours are emitted on top copper");
+    let routed_nets: Vec<_> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .filter(|(_, drawn)| matches!(drawn, Drawn::Stroke(..) | Drawn::Arc))
+        .map(|((_, object), _)| object.net.as_deref())
+        .collect();
+    assert!(!routed_nets.is_empty());
+    assert!(routed_nets.iter().all(Option::is_none), "routed .N stays omitted on arc boards: {routed_nets:?}");
+    let pour_nets: Vec<_> = read
+        .objects
+        .iter()
+        .zip(&read.drawn)
+        .filter(|(_, drawn)| matches!(drawn, Drawn::Pour(_)))
+        .map(|((_, object), _)| object.net.as_deref())
+        .collect();
+    assert!(!pour_nets.is_empty());
+    assert!(pour_nets.iter().all(|net| net.is_some_and(|name| !name.is_empty())), "pour regions keep authored net names: {pour_nets:?}");
+    assert!(read.objects.iter().filter(|(function, _)| *function == Some("SMDPad,CuDef")).all(|(_, object)| object.net.is_some()));
+
+    let archive = s.export_fabrication_archive(&params).unwrap();
+    let package = review::Package::read(archive.bytes()).expect("Manufacturing opens arc+pour package");
+    let top_layer = package.layers.iter().find(|layer| layer.role == review::LayerRole::TopCopper).unwrap();
+    assert!(top_layer.marks.iter().any(|mark| matches!(mark, review::Mark::Stroke { diameter_nm: 200_000, .. })));
+    assert!(top_layer.marks.iter().any(|mark| matches!(mark, review::Mark::Polygon(_))));
 }

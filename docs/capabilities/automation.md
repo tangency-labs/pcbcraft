@@ -4,6 +4,10 @@
 
 ### Available
 
+- [Cancellable design checks](../mcp.md#design-check-progress-and-cancellation) with stage
+  progress in headless and live MCP.
+- [Paged project inspection](../mcp.md#inspecting-large-projects) for schematic terminals, board
+  tracks, vias and chunked full project summaries through live and headless MCP.
 - [Read-only headless MCP sessions](../mcp.md) and the headless command catalog with a command API
   version and a catalog revision in discovery, and a published error code on failed project commands
   and live requests.
@@ -15,16 +19,27 @@
 - Opt-in Assistant chat with installed ACP agents (Claude Code, Codex and others) or
   OpenAI-/Anthropic-compatible model endpoints, running the same commands with SolidCraft's
   permission modes and approvals.
-- [Edit transactions](../mcp.md#edit-transactions) apply 1–256 supported edits as one Undo step
-  in live and headless sessions. If a step fails, the response identifies its index and nothing changes.
-- [`pcb.set_property`](../mcp.md#set-a-property-on-board-objects) sets a common width on an explicit
-  list of track UUIDs in one checked Undo step. It does not accept queries, tables or relative edits.
 - Endpoint keys in the system keychain.
+- [Review comments](../review-comments.md) pinned to schematic and board objects, with replies and an open
+  or resolved state, through `comment.*` commands. In the editor, the Comments card lists them and markers show them on
+  the canvas.
 - Read-only `project.export_netlist` writes the schematic's components, logical terminals and nets
-  across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), `project.compare_netlist`
-  reads an export back to compare counts and connectivity, with notes for annotation or net-metadata
-  changes, and `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON
-  format 2.
+  across all sheets as a deterministic [JSON netlist](../formats/netlist-format.md), and
+  `pcb.export_netlist` writes one board's accepted components, pads and nets as JSON format 2.
+- Read-only [`project.compare_netlist`](../formats/netlist-format.md#comparing-several-netlists)
+  compares 2 to 8 PCBCraft netlists against the first, optionally including the open project.
+  A full report lists each net and the terminals on that net with `same`, `differs` or
+  `missing` per input; a terminal that no input lists on a net, such as one only in
+  `unconnected`, has no terminal row. `pin_map`
+  compares two mirrored twin boards by declared pin pairs and exact net names.
+  `pcbcraft-cli compare` compares files and saved projects without an editor. It exits 0 for
+  identical inputs, 1 for differences (including notes), and 2 for refused inputs. With
+  `--pin-map` it exits 0 when every mapped pair agrees, even if the exports differ elsewhere,
+  1 when a mapped pair differs, and 2 for refused inputs.
+
+- `pcbcraft-cli check` runs ERC and DRC with exit statuses for CI and an optional JSON report, and
+  `pcbcraft-cli export` writes a saved output recipe's ZIP. Both leave the project unchanged. See
+  [checks and outputs from the command line](../automation/command-line-checks.md).
 
 ### Remaining scope
 
@@ -32,10 +47,12 @@
 
 ## Implementation notes
 
-The engine's [object-query parser](../design/object-queries.md) provides bounded boolean
-syntax, text selectors and exact numeric property comparisons with byte-offset
-diagnostics. It is a Rust API only; query evaluation, object selection, paging,
-area predicates and search UI are not implemented by this parser.
+The engine's [object-query API](../design/object-queries.md) provides bounded boolean
+syntax and read-only filtering of straight tracks, circular arcs and through vias
+by kind, layer, or net on an explicitly addressed board snapshot. Parsing also
+accepts other selectors and exact numeric property comparisons; this evaluator
+does not apply them. The Rust API does not expose object selection, paging, area
+predicates or search UI.
 
 Native live MCP also provides [named UI targets and queued input](../automation/ui-automation.md)
 for demonstrations and interaction automation. Common chrome adapters and project
@@ -45,7 +62,8 @@ window coordinates for a click. `ui.resize` requests a reproducible native windo
 size before a recording, and `ui.window` reports the measured result.
 `ui.screenshot` returns a size-bounded PNG of the main editor window, or one view
 cropped from it, as MCP image content with the view's model-to-pixel mapping;
-rendering without the editor window remains open ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)).
+headless MCP renders a [schematic sheet or the PCB layout](../automation/headless-mcp.md#pictures)
+without the editor window. A picture of symbol definitions without the window remains open ([#638](https://github.com/tangency-labs/pcbcraft/issues/638)).
 Pointer, key, text and scroll operations use normal UI handling and report
 completion or cancellation through a bounded ticket. Input supports the original
 native window, its split panes and detached editor windows. This does not record

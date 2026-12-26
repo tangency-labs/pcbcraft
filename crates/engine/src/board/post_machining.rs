@@ -406,6 +406,7 @@ mod tests {
             center: Point { x_nm: 0, y_nm: 0 },
             diameter_nm: 400_000,
             machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 1_000_000, depth_nm: 200_000 }],
+            finished_hole: None,
         };
         assert_eq!(stack.diameters(&hole, false), [(400_000, vec![back]), (1_000_000, vec![front, inner])].into());
         assert_eq!(stack.diameters(&hole, true), [(400_000, vec![front, inner]), (1_000_000, vec![back])].into());
@@ -478,6 +479,13 @@ mod tests {
             assert_eq!(&columns[2..], ["top", "counterbore", "0.200", "0.300000", "0.020000", ""]);
         }
         assert!(schedule.contents.lines().count() > 1);
+        // A blind via file under the pilot file's name cannot hold the through pilots.
+        let mut files = fabrication.files.clone();
+        let pilot = files.iter_mut().find(|out| out.name.ends_with("-PTH.drl")).unwrap();
+        let header = pilot.contents.lines().find(|line| line.contains("FileFunction,Plated,1,")).unwrap().to_owned();
+        pilot.contents = pilot.contents.replace(&header, &header.replace(",PTH", ",Blind"));
+        let error = super::super::fabrication::review::Package::read(&super::super::fabrication::zip(&files).unwrap()).unwrap_err();
+        assert!(error.contains("no matching drill file"), "{error}");
 
         edit(&mut project, 35_000);
         let view = project.boards().next().unwrap();
@@ -512,6 +520,7 @@ mod tests {
                 center: local,
                 diameter_nm: 400_000,
                 machining: vec![Operation::Counterbore { side: LocalSide::Mounting, diameter_nm: 1_000_000, depth_nm: 300_000 }],
+                finished_hole: None,
             });
             (key, center)
         };

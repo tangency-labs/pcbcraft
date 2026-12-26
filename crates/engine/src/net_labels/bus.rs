@@ -87,15 +87,30 @@ impl Session {
 }
 
 impl Project {
-    /// The first same-sheet anchor that gives a member name its net. Every anchor of one name
-    /// on a sheet is already joined, so any of them identifies the same net.
-    fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
+    /// The first same-sheet anchor that gives a member name its net: an ordinary label, a
+    /// hierarchical label, a power symbol, or a pin of a sheet symbol placed on this sheet.
+    /// Every label or power anchor of one name on a sheet is already joined, so any of them
+    /// identifies the same net. A sheet pin carries the name of its child-side hierarchical
+    /// label, resolved in the child sheet. Sheet pins are not joined by name, so they are
+    /// consulted only when no label or power anchor has the name, and the first matching pin
+    /// in sheet-symbol order is used. Returns `None` when nothing on the sheet has the name.
+    pub(crate) fn member_contact(&self, name: &str) -> Option<WireEndpoint> {
         self.net_labels()
             .iter()
-            .filter(|label| label.style.contact() && label.name == name)
+            .filter(|label| label.style.contact() && self.resolved_net_name(&label.name) == name)
             .map(|label| WireEndpoint::NetLabel(label.id))
-            .chain(self.hierarchical_labels().iter().filter(|label| label.name == name).map(|label| WireEndpoint::Label(label.id)))
-            .chain(self.power_terminals().filter(|(_, value, _)| *value == name).map(|(end, _, _)| end))
+            .chain(
+                self.hierarchical_labels()
+                    .iter()
+                    .filter(|label| self.resolved_net_name(&label.name) == name)
+                    .map(|label| WireEndpoint::Label(label.id)),
+            )
+            .chain(self.power_terminals().filter(|(_, value, _)| self.resolved_net_name(value) == name).map(|(end, _, _)| end))
+            .chain(self.subsheets.iter().flat_map(|block| {
+                self.sheet_pins(block)
+                    .filter(move |pin| self.resolved_sheet_pin_name(block, &pin.label.name) == name)
+                    .map(|pin| WireEndpoint::SheetPin(pin.label.id))
+            }))
             .next()
     }
 }

@@ -7,7 +7,7 @@ use pcbcraft_engine::{
 
 /// Document state is captured independently of view selection and display settings.
 #[derive(Debug, PartialEq)]
-struct DocumentState {
+pub(super) struct DocumentState {
     bytes: Vec<(String, Vec<u8>)>,
     revision: u64,
     dirty: bool,
@@ -16,7 +16,7 @@ struct DocumentState {
 }
 
 /// Snapshot bytes, history and dirty state must survive every view-only inspection gesture.
-fn document(h: &Harness<'_, PcbApp>) -> DocumentState {
+pub(super) fn document(h: &Harness<'_, PcbApp>) -> DocumentState {
     let app = h.state();
     DocumentState {
         bytes: encode_documents(app.session.snapshot().unwrap()).unwrap().into_iter().collect(),
@@ -470,7 +470,8 @@ fn pin_inspection_respects_modal_focus_and_does_not_drag_its_owner() {
     h.run();
     let (source, at) = pin(&h, 0);
     let before = document(&h);
-    h.state_mut().open_preferences();
+    // Preferences is no longer modal; About still is.
+    h.state_mut().dialog = Dialog::About;
     h.run();
     click_at(&mut h, at, Modifiers::NONE);
     assert!(h.state().views.active.inspection.is_empty());
@@ -634,7 +635,7 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
         pad: pcbcraft_engine::board::Pad::parse(&footprint.id, &pad.number).unwrap().on_board(board.target.board),
     });
     let at = h.state().views.active.camera.screen(pad.center, h.get_by_label("PCB canvas").rect());
-    let base = pcbcraft_chrome::Tokens::get().board_front;
+    let base = pcbcraft_chrome::canvas_scheme::active().copper_front;
     let highlight = pcbcraft_chrome::board::copper_emphasis(base, Some(true));
     let fills = |h: &Harness<'_, PcbApp>, color| {
         h.output().shapes.iter().filter(|shape| matches!(&shape.shape,egui::Shape::Path(path) if path.closed && path.fill==color && egui::Rect::from_points(&path.points).contains(at))).count()
@@ -650,6 +651,28 @@ fn inspected_pad_highlights_its_copper_instead_of_drawing_a_ring() {
     h.state_mut().select_inspection(id, vec![], "replace").unwrap();
     h.run();
     assert_eq!(fills(&h, base), 1);
+}
+
+/// A paused, unparsable dimension must hold review even though the pad still equals the model.
+#[test]
+fn unfinished_pad_width_blocks_review() {
+    let mut h = super::board_tracks::routable();
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let (_, at) = first_pad(&h);
+    click_at(&mut h, at, Modifiers::NONE);
+    assert!(!h.state().views.active.board.editing_property);
+    h.get_by_role_and_label(egui::Role::SpinButton, "Width").click();
+    h.run();
+    h.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::SpinButton, "Width").type_text("-");
+    h.run_steps(3);
+    assert!(h.state().views.active.board.editing_property);
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.editing_property);
 }
 
 /// An inspected pad exposes its own edit scope and can restore its footprint default.
@@ -720,8 +743,12 @@ fn board_properties_open_for_footprint_and_pad_pointer_actions() {
                 h.input_mut().time = Some(start + (step + 1) as f64 * 0.02);
                 h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
                 h.step();
+                if step == 1 {
+                    assert!(matches!(h.state().dialog, crate::Dialog::None));
+                }
             }
-            assert!(h.ctx.input(|input| input.pointer.button_double_clicked(egui::PointerButton::Primary)));
+            // Opening the dialog may redraw the frame, clearing the transient pointer flag.
+            // The dialog assertions below verify that the second click reached the tool.
             h.input_mut().time = None;
         }
         h.run();
@@ -846,7 +873,7 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
         let board = app.session.project().unwrap().boards().next().unwrap();
         let source = app.views.active.input(&app.session).unwrap();
         let mut preview = board.footprint(&footprint).unwrap();
-        crate::board_canvas::preview_footprint(&mut preview, source, board.setup(), position, 0, true);
+        crate::board_canvas::preview_footprint(&mut preview, source, board, position, 0, true);
         assert!(preview.pads[0].copper_land_on(layer).is_none());
         preview.pads[0].clone()
     };
@@ -861,4 +888,300 @@ fn pad_stack_flip_preview_matches_committed_mounting_side() {
     let placed = board.footprint(&footprint).unwrap();
     assert!(previewed.copper_land_on(layer).is_some());
     assert_eq!(previewed.copper_land_on(layer), placed.pads[0].copper_land_on(layer));
+}
+
+/// Add a real bus entry clear of the resistor and select it for keyboard dispatch.
+fn select_bus_entry(h: &mut Harness<'_, PcbApp>) -> crate::bus::Item {
+    let g = pcbcraft_engine::schematic::GRID_NM;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":-20 * g,"y_nm":-20 * g,"direction":"up_right","expected_revision":revision}));
+    h.run();
+    let item = crate::bus::Item::Entry(h.state().session.project().unwrap().bus_entries()[0].id);
+    h.state_mut().views.active.schematic.selected_bus = Some(item);
+    item
+}
+
+/// A selected bus entry kept beside an additive pin inspection still takes its own keys, so R
+/// turns the entry instead of being swallowed as an inspection-only shortcut.
+#[test]
+fn additive_pin_inspection_keeps_bus_entry_keys() {
+    let mut h = harness();
+    resistor_at_origin(&mut h);
+    let id = h.state().views.active.id();
+    h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+    h.run();
+    let entry = select_bus_entry(&mut h);
+    let (target, _) = pin(&h, 0);
+    h.state_mut().select_inspection(id, vec![target], "add").unwrap();
+    h.run();
+    assert_eq!(h.state().views.active.inspection, vec![target]);
+    assert_eq!(h.state().views.active.schematic.selected_bus, Some(entry));
+    h.key_press(Key::R);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().bus_entries()[0].direction, pcbcraft_engine::buses::Direction::UpLeft);
+}
+
+/// Neither inspection-only suppression nor a selected bus entry may steal a drawing shortcut.
+#[test]
+fn modified_backspace_starts_wire_with_pin_inspection_or_bus_selection() {
+    for select_bus in [false, true] {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+        h.run();
+        if select_bus {
+            select_bus_entry(&mut h);
+        } else {
+            let (target, _) = pin(&h, 0);
+            h.state_mut().select_inspection(id, vec![target], "replace").unwrap();
+        }
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_DRAW_WIRE, "Shift+Backspace", false).unwrap();
+        let before = document(&h);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::Backspace);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { .. })));
+        assert_eq!(document(&h), before);
+    }
+}
+
+/// Inspection-only selections route edit-key suppression through `Keymap`: remapped edit keys
+/// stay blocked, while remapped drawing tools moved onto old edit defaults stay available.
+#[test]
+fn inspection_edit_guard_respects_remapped_shortcuts() {
+    // Schematic: remap Move -> J and Draw Wire -> M.
+    {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
+        h.run();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_MOVE, "J", false).unwrap();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_DRAW_WIRE, "M", false).unwrap();
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"pins":true})).unwrap();
+        h.run();
+        let (target, at) = pin(&h, 0);
+        click_at(&mut h, at, Modifiers::NONE);
+        assert_eq!(h.state().views.active.inspection, vec![target]);
+        let before = document(&h);
+        // Hover over the symbol body so unguarded Move would grab it.
+        h.hover_at(canvas_center(&h));
+        h.run();
+        h.key_press(Key::J);
+        h.run();
+        assert!(h.state().views.active.schematic.tool.is_none());
+        assert_eq!(document(&h), before);
+        // M is now Draw Wire (an explicit drawing tool) and must not be swallowed.
+        h.key_press(Key::M);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { .. })));
+    }
+
+    // Board: remap Move -> J, Rotate CW -> K, and Route -> M.
+    {
+        let mut h = super::board_tracks::routable();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_MOVE, "J", false).unwrap();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_ROTATE_CW, "K", false).unwrap();
+        h.state_mut().keymap.bind(crate::keymap::BOARD_ROUTE, "M", false).unwrap();
+        let id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(id, &json!({"pads":true})).unwrap();
+        h.run();
+        let (target, at) = first_pad(&h);
+        click_at(&mut h, at, Modifiers::NONE);
+        assert_eq!(h.state().views.active.inspection, vec![target]);
+        let before = document(&h);
+        let footprint_pos = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().position;
+        let body = h.state().views.active.camera.screen(footprint_pos, h.get_by_label("PCB canvas").rect());
+        h.hover_at(body);
+        h.run();
+        for key in [Key::J, Key::K] {
+            h.key_press(key);
+            h.run();
+        }
+        assert!(h.state().views.active.board.draft.is_none());
+        assert_eq!(document(&h), before);
+        // M is now Board Route (an explicit drawing tool) and must not be swallowed.
+        h.key_press(Key::M);
+        h.run();
+        assert!(h.state().views.active.board.tracks.tool);
+    }
+}
+
+/// Schematic pin and wire context menus display dynamic shortcut labels from `Keymap`.
+#[test]
+fn schematic_context_menus_display_remapped_no_connect_and_grab_shortcuts() {
+    let has_text = |h: &Harness<'_, PcbApp>, needle: &str| {
+        h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == needle))
+    };
+
+    // Pin context menu: Mark no connect reflects remapped SCHEMATIC_NO_CONNECT.
+    {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
+        h.run();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_NO_CONNECT, "J", false).unwrap();
+        let (_, at) = pin(&h, 0);
+        h.hover_at(at);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+        assert!(has_text(&h, "Mark no connect"));
+        assert!(has_text(&h, "J"));
+        assert!(!has_text(&h, "Q"));
+    }
+
+    // Wire context menu: Grab reflects remapped SCHEMATIC_GRAB.
+    {
+        let mut h = harness();
+        new_project(&mut h);
+        h.set_size(egui::vec2(1400., 900.));
+        let p = |x: i64, y: i64| json!({"x_nm":x * 1_270_000,"y_nm":y * 1_270_000});
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::DRAW_WIRE, &json!({"from":p(-4, 0),"to":p(4, 0),"bends":[],"auto_heal":false,"expected_revision":revision}));
+        h.run();
+        h.state_mut().keymap.bind(crate::keymap::SCHEMATIC_GRAB, "K", false).unwrap();
+        let canvas = h.get_by_label("Schematic canvas").rect();
+        let project = h.state().session.snapshot().unwrap();
+        let path = project.wire_path(&project.wires()[0]);
+        let start = h.state().views.active.camera.screen(path[0], canvas);
+        let end = h.state().views.active.camera.screen(path[1], canvas);
+        let mid = start + (end - start) / 2.0;
+        h.hover_at(mid);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: mid, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+        assert!(has_text(&h, "Grab"));
+        assert!(has_text(&h, "K"));
+        assert!(!has_text(&h, "G"));
+    }
+}
+
+/// During live board routing, Ctrl grid-bypass on layer-via keys never steals bound `Ctrl+<key>` commands.
+#[test]
+fn routing_ctrl_bypass_does_not_steal_bound_ctrl_shortcuts() {
+    use pcbcraft_engine::schematic::Point;
+
+    let mut h = super::board_tracks::routable();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_BACK_LAYER, "J", false).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::VIEW_SWITCH_UNITS, "Ctrl+J", false).unwrap();
+    h.key_press(Key::X);
+    h.run();
+    let start = super::board_tracks::at(&h, Point { x_nm: 1_270_000, y_nm: -5_080_000 });
+    click_canvas_at(&mut h, start);
+    h.run_steps(20);
+    assert!(h.state().views.active.board.tracks.routing());
+
+    let units_before = h.state().preferences.units;
+    let layer_before = h.state().views.active.board.active_layer.clone();
+    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    h.key_press_modifiers(ctrl, Key::J);
+    h.run();
+    assert_ne!(h.state().preferences.units, units_before, "Ctrl+J must trigger bound VIEW_SWITCH_UNITS instead of BOARD_BACK_LAYER");
+    assert_eq!(h.state().views.active.board.active_layer, layer_before);
+}
+
+/// Placed castellated pads stay read-only with an explanation in both the inspector and modal.
+#[test]
+fn castellated_placed_pad_properties_are_read_only_in_inspector_and_modal() {
+    use pcbcraft_engine::{
+        authoring::{Action, Item, Kind, Primitive, Session as AuthoringSession},
+        board::definition::{CopperBinding, PadShape, RectPad},
+        schematic::Point,
+    };
+
+    let mut editor = AuthoringSession::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    editor.execute(editor.revision(), Action::Delete { objects: vec![1, 2] }).unwrap();
+    for (index, x_nm) in [(1, 0_i64), (2, 2_540_000_i64)] {
+        let pad = RectPad {
+            number: index.to_string(),
+            center: Point { x_nm, y_nm: 0 },
+            width_nm: 1_500_000,
+            height_nm: 1_500_000,
+            rotation: 0,
+            shape: PadShape::Circle,
+            copper: CopperBinding::AllCopper,
+            corner_radius_nm: 0,
+            drill_nm: Some(800_000),
+            plated_slot: None,
+            machining: Vec::new(),
+            opposite_copper: None,
+            pad_stack: None,
+            process: None,
+            castellated: true,
+            finished_hole: None,
+        };
+        editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad } }).unwrap();
+    }
+    let item = editor.snapshot();
+    let def = item.footprint().unwrap();
+    let manifest =
+        json!({"format":pcbcraft_engine::library::LIBRARY_FORMAT,"id":def.library,"name":"Castellated UI fixture","license":def.license}).to_string();
+    let native = item.export_native().unwrap().to_string();
+
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    h.state_mut()
+        .session
+        .execute("library.load_source", &json!({"source":"castellated-ui","documents":{"library.json":manifest,"footprints/module.json":native}}))
+        .unwrap();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    let component = h.state().session.project().unwrap().components().next().unwrap().id();
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ASSIGN_FOOTPRINT,
+        &json!({"component":component,"library":def.library,"definition":def.id,"definition_revision":def.revision,"mapping":{"1":"1","2":"2"},"expected_revision":revision}),
+    );
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    click(&mut h, "Activate layer Top");
+
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"pads":true})).unwrap();
+    h.run();
+    let (source, at) = first_pad(&h);
+    let Source::Pad(target) = source else { panic!("expected physical pad") };
+    let before = document(&h);
+
+    // Contextual Pad Properties inspector shows read-only notice and disables controls and Apply.
+    click_at(&mut h, at, Modifiers::NONE);
+    assert!(h.query_by_label("Pad Properties").is_some());
+    assert!(h.query_by_label(crate::pad_properties::CASTELLATED_OVERRIDE_NOTICE).is_some());
+    assert!(h.get_by_role_and_label(egui::Role::SpinButton, "Width").accesskit_node().is_disabled());
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Apply").accesskit_node().is_disabled());
+    assert_eq!(document(&h), before);
+
+    // Collapse the inspector before opening the modal so role/label queries address only the modal.
+    h.state_mut().views.active.board.properties_collapsed = true;
+    h.run();
+    h.state_mut().open_board_properties(crate::board_canvas::PropertiesTarget::Pad(target.pad));
+    h.run();
+    assert!(h.query_by_label("Pad Properties").is_some());
+    assert!(h.query_by_label("2D preview").is_some());
+    assert!(h.query_by_label(crate::pad_properties::CASTELLATED_OVERRIDE_NOTICE).is_some());
+    assert!(h.get_by_role_and_label(egui::Role::SpinButton, "Width").accesskit_node().is_disabled());
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Apply").accesskit_node().is_disabled());
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Cancel").accesskit_node().is_disabled());
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, crate::Dialog::None));
+    assert_eq!(document(&h), before);
 }

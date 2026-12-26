@@ -39,18 +39,32 @@ pub(crate) const WOULD_LOSE: &str = "Package completion would lose board relatio
 pub(crate) const REMAP_REQUIRED: &str = "Package completion changes references that board relations pin. \
     Delete the relations listed in the details, complete the packages, then add them again.";
 
-/// Runtime authority for a deferred package completion, independent of display names or boards.
+/// Runtime authority shared by deferred project edits, independent of display names or boards.
 #[derive(Clone, Debug)]
-pub struct PackageCompletionSource {
-    snapshot: Arc<Project>,
+pub struct ProjectEditSource {
+    pub(crate) snapshot: Arc<Project>,
     session: Arc<()>,
     opening: u64,
     revision: u64,
-    defer_net_reconciliation: bool,
-    relation_stage: crate::board::relations::RelationStage,
+    pub(crate) defer_net_reconciliation: bool,
+    pub(crate) relation_stage: crate::board::relations::RelationStage,
 }
 
-impl PackageCompletionSource {
+/// Source captured by a deferred package completion.
+pub type PackageCompletionSource = ProjectEditSource;
+
+impl ProjectEditSource {
+    pub(crate) fn capture(session: &Session, snapshot: Arc<Project>) -> Self {
+        Self {
+            snapshot,
+            session: session.clearance_identity.clone(),
+            opening: session.history_root_revision(),
+            revision: session.revision(),
+            defer_net_reconciliation: session.defer_net_reconciliation,
+            relation_stage: session.relation_stage,
+        }
+    }
+
     /// Revision captured when preparation started.
     pub fn revision(&self) -> u64 {
         self.revision
@@ -62,6 +76,7 @@ impl PackageCompletionSource {
             && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && self.defer_net_reconciliation == session.defer_net_reconciliation
+            && self.relation_stage == session.relation_stage
             && session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &self.snapshot))
     }
 }
@@ -197,14 +212,7 @@ impl Session {
             _ => (false, None),
         };
         Ok(PackageCompletionJob {
-            source: PackageCompletionSource {
-                snapshot,
-                session: self.clearance_identity.clone(),
-                opening: self.history_root_revision(),
-                revision: self.revision(),
-                defer_net_reconciliation: self.defer_net_reconciliation,
-                relation_stage: self.relation_stage,
-            },
+            source: ProjectEditSource::capture(self, snapshot),
             params: params.clone(),
             sheet,
             no_op,
@@ -268,7 +276,8 @@ fn owners(project: &Project) -> BTreeMap<u64, Owner<'_>> {
     owners
 }
 
-/// A package key excludes placement and reference but includes pinned part, package, fields and groups.
+/// A package key excludes placement and reference but includes pinned part, ranked alternates, package,
+/// fields and groups.
 /// Symbol digests are computed once per shared definition, not once per placement.
 fn match_key(project: &Project, id: u64, digests: &mut BTreeMap<*const crate::SymbolDefinition, String>) -> Result<Vec<u8>, CommandError> {
     let part = &project.components[&id];
@@ -285,6 +294,7 @@ fn match_key(project: &Project, id: u64, digests: &mut BTreeMap<*const crate::Sy
         &part.value,
         &part.metadata,
         part.part.as_ref().map(crate::part_instances::Selection::record),
+        &part.alternates,
         assignment,
         project.part_group_memberships().groups_of(id),
     ))
@@ -429,6 +439,7 @@ fn plan_moves<'a>(
 
 /// Apply only to a detached candidate. Rewrite exact wire and generated-leg endpoints while keeping
 /// stable geometry; retire desired package choices without changing accepted board placements.
+/// Review comments on a renumbered pin move to its new terminal.
 fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal, Terminal>) {
     let by_symbol: BTreeMap<_, _> = moves.iter().map(|change| (change.symbol.ordinal, change)).collect();
     let retired: BTreeSet<_> = moves.iter().map(|change| change.symbol.component).collect();
@@ -485,5 +496,7 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
         packages.definitions.retain(|key, _| used.contains(key));
     }
     Arc::make_mut(&mut next.components).retain(|id, _| !retired.contains(id));
+    // Comments on a renumbered pin follow it in the same edit.
+    crate::review_comments::follow_terminals(&mut next.review_comments, &terminals);
     (next, terminals)
 }

@@ -36,6 +36,8 @@ selectable and inspectable, while its size controls are read-only. The shared
 `pcb.set_copper_locked` command requires an explicit board UUID, expected revision,
 `locked` boolean and at least one track/via UUID. One atomic edit changes only
 lock flags; no-op requests leave revision/history unchanged.
+[`pcb.set_property`](../automation/headless-mcp.md#set-one-property-on-many-objects) with
+`"property": "locked"` makes the same edit from one list of track and via UUIDs.
 
 An edit fails as a whole if it would change or delete any existing locked track
 or via. This includes positions, track ends/layers/widths, via diameters/drills,
@@ -50,8 +52,13 @@ track's fixed geometry. Locking/unlocking alone changes no copper connectivity.
 Copy, duplicate and paste preserve lock flags while assigning new identities
 and the requested new positions to copies. Existing source objects remain
 protected. Cut refuses a selection containing locked copper. Native folder and
-archive saves preserve copper locks in the current board format. Board-kind clipboard
-format 3, or format 4 with explicit via assignments, also carries them.
+archive saves preserve copper locks in the current board format. Board-kind
+clipboard formats 3, 4, 7, 8, 9, 11, 12, 13 and 14 also carry locks when
+present. Format 12 is used when the selection includes a filled silkscreen
+polygon without text, circular copper arcs or curved drawings, format 13 is used
+when the selection includes standalone silkscreen text without circular copper
+arcs or curved drawings, and format 14 is used when the selection includes
+circular copper arcs or a curved drawing.
 Clearing the last copper lock keeps the board format current. Inspection exposes
 an explicit `locked` boolean for every track and via, and typed board snapshots
 carry it for later walkaround/shove consumers. No routing solver is added here.

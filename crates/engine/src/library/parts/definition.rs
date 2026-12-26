@@ -1,8 +1,8 @@
 //! Reusable generic parts link schematic, category and physical package definitions.
 use super::{
-    CURRENT_PART_FORMAT, Category, CategoryBinding, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS, MAX_LINK_LABEL_CHARS,
-    MAX_LINK_URL_CHARS, MAX_LINKS, MAX_TERMINAL_RATINGS, METADATA_PART_FORMAT, PART_FORMAT, Package, RATED_PART_FORMAT, Reference, SupplyRange,
-    Value,
+    BOUND_PART_FORMAT, CURRENT_PART_FORMAT, Category, CategoryBinding, LEGACY_PART_FORMAT, MAX_DESCRIPTION_CHARS, MAX_KEYWORD_CHARS, MAX_KEYWORDS,
+    MAX_LINK_LABEL_CHARS, MAX_LINK_URL_CHARS, MAX_LINKS, MAX_TERMINAL_RATINGS, METADATA_PART_FORMAT, PART_FORMAT, POLARIZED_PART_FORMAT, Package,
+    RATED_PART_FORMAT, Reference, SupplyRange, Value,
     codec::{decode, encode, header, unique_map},
     field_id,
 };
@@ -28,6 +28,21 @@ impl PartLink {
         crate::library::check_http_url("Link URL", url, MAX_LINK_URL_CHARS)
     }
 }
+/// Explicit polarized capacitor declaration, independent of package and simulation order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CapacitorPolarity {
+    /// Polarized part whose terminal roles are not yet known and need review.
+    Unknown {},
+    /// Explicit logical terminal IDs on the part's exact symbol for the positive and negative leads.
+    Terminals { positive: String, negative: String },
+}
+
+/// Reject explicit JSON `null` while decoding an authored capacitor polarity declaration.
+fn polarity<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<CapacitorPolarity>, D::Error> {
+    CapacitorPolarity::deserialize(deserializer).map(Some)
+}
+
 /// A reusable generic part contains no drawings, manufacturer identity, stock or prices.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +65,9 @@ pub struct PartDefinition {
     /// Device limits keyed by the exact symbol's logical terminal ID, never its display name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "rating_map")]
     pub terminal_ratings: BTreeMap<String, SupplyRange>,
+    /// Logical roles for a polarized capacitor on a custom symbol.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "polarity")]
+    pub capacitor_polarity: Option<CapacitorPolarity>,
     /// One-line human summary, 1 to [`MAX_DESCRIPTION_CHARS`] characters. Explicit null is refused.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_description")]
     pub description: Option<String>,
@@ -153,8 +171,29 @@ impl PartDefinition {
         } else {
             self.terminal_ratings.remove(terminal);
         }
-        self.format = CURRENT_PART_FORMAT.into();
+        self.use_authored_format();
         Ok(())
+    }
+
+    /// Whether any package carries a 3D model binding, including an explicit `no_body`.
+    pub fn has_model_binding(&self) -> bool {
+        self.packages.values().any(|package| package.model.is_some())
+    }
+
+    /// Use the least recent current writer format supporting the authored features.
+    pub fn authored_format(&self) -> &'static str {
+        if self.capacitor_polarity.is_some() {
+            POLARIZED_PART_FORMAT
+        } else if self.has_model_binding() {
+            BOUND_PART_FORMAT
+        } else {
+            CURRENT_PART_FORMAT
+        }
+    }
+
+    /// Give an edited or newly authored draft its [`Self::authored_format`].
+    pub fn use_authored_format(&mut self) {
+        self.format = self.authored_format().into();
     }
 
     /// Check bounds and map size without resolving the symbol or requiring other draft fields.
@@ -171,9 +210,24 @@ impl PartDefinition {
         Ok(())
     }
 
-    /// Validate ratings against the resolved exact logical terminal table, independent of
-    /// packages and graphical units. Callers supply the symbol resolved for this definition.
+    /// Validate capacitor polarity and terminal ratings against the resolved exact logical
+    /// terminal table, independent of packages and graphical units. Callers supply the symbol
+    /// resolved for this definition.
     pub(crate) fn validate_rating_terminals(&self, symbol: Option<&SymbolDefinition>) -> Result<(), String> {
+        if let Some(polarity) = &self.capacitor_polarity {
+            let symbol = symbol.ok_or("Capacitor polarity requires an exact symbol.")?;
+            if symbol.bundled_polarized_capacitor() {
+                return Err("The bundled polarized capacitor already defines its terminal roles.".into());
+            }
+            if symbol.pins().len() != 2 {
+                return Err("Capacitor polarity requires a two-terminal symbol.".into());
+            }
+            if let CapacitorPolarity::Terminals { positive, negative } = polarity
+                && (symbol.pin_index(positive).is_none() || symbol.pin_index(negative).is_none())
+            {
+                return Err("Capacitor polarity must name terminals on the exact symbol.".into());
+            }
+        }
         if self.terminal_ratings.is_empty() {
             return Ok(());
         }
@@ -203,28 +257,46 @@ impl PartDefinition {
             RATED_PART_FORMAT => Some(RATED_PART_FORMAT),
             METADATA_PART_FORMAT => Some(METADATA_PART_FORMAT),
             CURRENT_PART_FORMAT => Some(CURRENT_PART_FORMAT),
+            BOUND_PART_FORMAT => Some(BOUND_PART_FORMAT),
+            POLARIZED_PART_FORMAT => Some(POLARIZED_PART_FORMAT),
             _ => None,
         }
     }
 
-    /// Check the native format and its symbol, metadata and rating requirements without
+    /// Check the native format and its symbol, metadata, rating and model binding requirements without
     /// requiring publication identity, resolving references or inspecting package maps.
     pub(crate) fn validate_format(&self) -> Result<(), PartFormatError> {
         use PartFormatError::{Incompatible, InvalidContent};
         let format = Self::supported_format(&self.format).ok_or_else(|| Incompatible(format!("Unsupported part format {:?}.", self.format)))?;
         let rated = !self.terminal_ratings.is_empty();
         let metadata = self.has_metadata();
+        let bound = self.has_model_binding();
         let mismatch = match format {
+            POLARIZED_PART_FORMAT if self.capacitor_polarity.is_none() => Some("pcbcraft-part/8 requires capacitor polarity."),
+            POLARIZED_PART_FORMAT => None,
+            _ if self.capacitor_polarity.is_some() => Some("Capacitor polarity requires pcbcraft-part/8."),
+            BOUND_PART_FORMAT => None,
+            _ if bound => Some("Package 3D model bindings require pcbcraft-part/7."),
             METADATA_PART_FORMAT if !metadata => Some("pcbcraft-part/5 requires a description, keyword or link."),
             LEGACY_PART_FORMAT | PART_FORMAT | RATED_PART_FORMAT if metadata => {
-                Some("Part description, keywords and links require pcbcraft-part/5 or pcbcraft-part/6.")
+                Some("Part description, keywords and links require pcbcraft-part/5 or later.")
             }
-            LEGACY_PART_FORMAT | PART_FORMAT if rated => Some("Terminal ratings require pcbcraft-part/4, pcbcraft-part/5 or pcbcraft-part/6."),
+            LEGACY_PART_FORMAT | PART_FORMAT if rated => Some("Terminal ratings require pcbcraft-part/4 or later."),
             RATED_PART_FORMAT if !rated => Some("pcbcraft-part/4 requires at least one terminal rating."),
             _ => None,
         };
         if let Some(reason) = mismatch {
             return Err(Incompatible(reason.into()));
+        }
+        if let Some(polarity) = &self.capacitor_polarity {
+            if self.symbol.is_none() {
+                return Err(InvalidContent("Capacitor polarity requires an exact symbol.".into()));
+            }
+            if let CapacitorPolarity::Terminals { positive, negative } = polarity
+                && (positive == negative || PinNumber::new(positive).is_none() || PinNumber::new(negative).is_none())
+            {
+                return Err(InvalidContent("Capacitor polarity requires two distinct terminal IDs.".into()));
+            }
         }
         self.validate_metadata().map_err(InvalidContent)?;
         if self.symbol.is_none()

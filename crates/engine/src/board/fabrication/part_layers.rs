@@ -4,13 +4,14 @@ use super::{Aperture, ApertureFunction, DrillChart, Fabrication, Gerber, Output,
 use crate::{
     board::{
         Footprint,
+        assembly::variants::Variant,
         definition::{FootprintDefinition, GraphicPurpose, basic_components},
         view::{BoardView, rectangle_points},
         zones::validate_outline,
     },
     library::parts::{ManufacturerPart, Package},
     library_graphics::Geometry,
-    schematic::Point,
+    schematic::{PartInstance, Point},
 };
 use std::{collections::BTreeMap, fmt::Write as _};
 
@@ -33,7 +34,7 @@ impl BoardView<'_> {
     /// This does not select a named assembly variant or change bare-board fabrication.
     pub fn gerber_part_layers(self) -> Result<Fabrication, String> {
         let origin = self.placement_origin()?;
-        self.part_layers_in(origin, file_part(&self.project().name), None, false)
+        self.part_layers_in(origin, file_part(&self.project().name), None, false, "", None)
     }
 
     /// Render the assembly layers of this snapshot in one resolved export frame under one file
@@ -42,14 +43,17 @@ impl BoardView<'_> {
     /// every member as registered; `None` writes a standalone render without one. With
     /// `require_definitions`, a placed, populated component without a resolved footprint
     /// definition refuses the whole set by reference instead of getting a main flash alone.
-    /// Returns why one file set cannot be written, such as a reused reference, and then
-    /// generates nothing.
+    /// `snapshot_header` appends captured run file attributes (`.CreationDate` and `.ProjectId`)
+    /// when non-empty. Returns why one file set cannot be written, such as a reused reference,
+    /// and then generates nothing.
     pub(super) fn part_layers_in(
         self,
         origin: Resolved,
         base: String,
         same_coordinates: Option<&str>,
         require_definitions: bool,
+        snapshot_header: &str,
+        variant: Option<&Variant>,
     ) -> Result<Fabrication, String> {
         let setup = self.setup().ok_or("Initialize the board setup before generating Gerber assembly layers.")?;
         let copper_count = setup.copper_stack().count();
@@ -63,18 +67,11 @@ impl BoardView<'_> {
                 continue;
             }
             let part = project.components.get(&placement.component);
-            let historical = project.board.baseline.as_ref().and_then(|board| board.components.get(&placement.component));
-            let (reference, value) = if let Some(part) = part {
-                (part.reference(), part.display_value())
-            } else if let Some(historical) = historical {
-                (historical.reference.as_str(), historical.display_value())
-            } else {
-                return Err(format!("Placement {} has no part reference.", placement.id));
-            };
+            let reference = placement.reference_on(project).ok_or_else(|| format!("Placement {} has no part reference.", placement.id))?;
             if let Some(first) = references.insert(reference, placement.id) {
                 return Err(format!("Duplicate Gerber reference {reference:?} on placements footprint-{first} and footprint-{}.", placement.id));
             }
-            if part.is_some_and(|part| part.metadata.attributes.do_not_populate) {
+            if part.is_some_and(|part| !variant.map_or(!part.metadata.attributes.do_not_populate, |build| build.fitted(part))) {
                 continue;
             }
             let definition = project.board.definition_for(placement);
@@ -83,7 +80,11 @@ impl BoardView<'_> {
                     "Component {reference} is placed without a footprint definition, so its Gerber X3 assembly layer cannot be generated."
                 ));
             }
-            let (package, manufacturer) = package_metadata(placement, part.and_then(|part| part.part.as_ref()));
+            // Keep the placement and reference, but list the same part as the BOM and placement CSV.
+            let effective = part.zip(variant).map(|(part, build)| build.effective(part)).transpose()?;
+            let listed = effective.as_deref().or(part);
+            let value = listed.map_or_else(|| placement.display_value(project), PartInstance::display_value);
+            let (package, manufacturer) = package_metadata(placement, listed.and_then(|part| part.part.as_ref()));
             let at = frame.to_output(self.assembly_centroid(placement));
             // Ucamco rev. 2026.05 §5.6.16 defines an IPC-7351B zero, not the library zero.
             // The pinned footprint has no such datum, so don't emit .CRot.
@@ -91,9 +92,14 @@ impl BoardView<'_> {
             writer.aperture(Aperture::Circle(MAIN_FLASH_NM), Some(ApertureFunction::PartMain));
             let body = &mut writer.body;
             attribute(body, ".C", reference);
-            if let Some(manufacturer) = manufacturer {
-                attribute(body, ".CMfr", &manufacturer.manufacturer);
-                attribute(body, ".CMPN", &manufacturer.mpn);
+            // A generic part can have ordering overrides without a selected manufacturer.
+            let fields = variant.and_then(|build| build.overrides.get(&placement.component));
+            let overridden = |key: &str| fields.and_then(|fields| fields.get(key));
+            if let Some(name) = overridden("manufacturer").or_else(|| manufacturer.map(|part| &part.manufacturer)) {
+                attribute(body, ".CMfr", name);
+            }
+            if let Some(mpn) = overridden("manufacturer_part_number").or_else(|| manufacturer.map(|part| &part.mpn)) {
+                attribute(body, ".CMPN", mpn);
             }
             attribute(body, ".CVal", &value);
             if let Some(definition) = definition {
@@ -120,12 +126,12 @@ impl BoardView<'_> {
             .filter(|(writer, _)| !writer.body.is_empty())
             .map(|(writer, (layer, side, label))| Output {
                 name: format!("{base}-Assembly_{label}.gbr"),
-                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates),
+                contents: writer.finish_in_frame(&format!("Component,L{layer},{side}"), "Positive", same_coordinates, snapshot_header),
             })
             .collect();
-        // Assembly layers carry no drill files and no board edge, so they have no drill tools
-        // and no outline view.
-        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None })
+        // Assembly layers carry no drill files and no board edge, so they have no drill tools,
+        // no drill census and no outline view.
+        Ok(Fabrication { origin, files, drill_chart: DrillChart::default(), outline: None, drill_census: None })
     }
 
     /// The Gerber export does not select a vendor profile. Use an explicit centroid from

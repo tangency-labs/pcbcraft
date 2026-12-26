@@ -3,7 +3,7 @@ use crate::{
     authoring::publishing::{self, Publication},
     board::definition::Source,
     library::{
-        parts::{CURRENT_PART_FORMAT, ManufacturerPart, PartDefinition, Reference},
+        parts::{CURRENT_PART_FORMAT, ManufacturerPart, ModelBinding, PartDefinition, PinMapEdit, PinMapPreview, Reference},
         sources::{Catalog, Documents, Kind, MAX_FILE_BYTES, NativeSource},
     },
 };
@@ -34,6 +34,7 @@ impl Record {
             fixed_parameters: BTreeMap::new(),
             packages: BTreeMap::new(),
             terminal_ratings: BTreeMap::new(),
+            capacitor_polarity: None,
             description: None,
             keywords: Vec::new(),
             links: Vec::new(),
@@ -95,20 +96,28 @@ impl Record {
             }
         }
     }
-    /// Complete validation resolves all declared packages and rejects unavailable/conflicting data.
+    /// Complete validation resolves all declared packages and bound model records, and rejects
+    /// unavailable/conflicting data. Model geometry bytes are not read.
     pub fn validate(&self, catalog: &Catalog) -> Result<(), String> {
         match self {
             Self::Part(p) => {
                 catalog.validate_part(Arc::new(p.clone()))?;
+                for (id, package) in &p.packages {
+                    if let Some(r) = package.model.as_ref().and_then(|model| model.definition()) {
+                        let key =
+                            crate::library::sources::Key { library: r.library.clone(), id: r.id.clone(), revision: r.revision, kind: Kind::Model };
+                        catalog.item(&key).map_err(|error| format!("Package {id} 3D model: {error}"))?;
+                    }
+                }
             }
             Self::Orderable(p) => p.validate_part(catalog.resolve_part(&p.part)?)?,
         }
         Ok(())
     }
-    /// Use the current native format for newly authored generic parts.
+    /// Give a generic draft the format required by its current features.
     fn use_current_format(&mut self) {
         if let Self::Part(part) = self {
-            part.format = CURRENT_PART_FORMAT.into();
+            part.use_authored_format();
         }
     }
     /// A derivative retains the original record's licence and portable provenance.
@@ -227,6 +236,24 @@ impl Session {
         }
         self.redo.clear();
         Ok(())
+    }
+    /// Validate a single package remap against the captured draft and its exact loaded drawings.
+    /// Return one bounded replacement and a readable delta, without changing history or source.
+    pub fn prepare_pin_map(&self, expected: u64, catalog: &Catalog, edit: &PinMapEdit) -> Result<(Record, PinMapPreview), String> {
+        self.check(expected)?;
+        edit.validate()?;
+        let Record::Part(part) = &self.record else { return Err("Only a generic part owns a package pin map.".into()) };
+        let package = part.packages.get(&edit.package).ok_or("Unknown package.")?;
+        let symbol =
+            part.symbol.as_ref().and_then(|r| catalog.symbol(&r.library, &r.id, r.revision)).ok_or("The exact package symbol is unavailable.")?;
+        let r = &package.footprint;
+        let footprint = catalog.footprint(&r.library, &r.id, r.revision).ok_or("The exact package footprint is unavailable.")?;
+        let (package, preview) = package.prepare_pin_map(&symbol, &footprint, edit)?;
+        let mut part = part.clone();
+        part.packages.insert(edit.package.clone(), package);
+        let candidate = Record::Part(part);
+        candidate.bounded()?;
+        Ok((candidate, preview))
     }
     /// Undo and redo address this session, independently of project history.
     pub fn history(&mut self, expected: u64, redo: bool) -> Result<(), String> {
@@ -410,7 +437,7 @@ impl Record {
         if !changed {
             return Err("The part does not reference this exact earlier definition.".into());
         }
-        part.format = CURRENT_PART_FORMAT.into();
+        part.use_authored_format();
         Ok(Self::Part(part))
     }
 }
@@ -423,6 +450,9 @@ fn same_symbol_lineage(old: Option<&Reference>, new: Option<&Reference>) -> bool
 /// A terminal number can be reassigned in the next revision, even between two power inputs.
 /// Refuse the switch until the user explicitly removes the old ranges for re-entry.
 fn require_supply_range_reentry(part: &PartDefinition) -> Result<(), String> {
+    if part.capacitor_polarity.is_some() {
+        return Err("Clear capacitor polarity before changing symbol revisions, then re-enter the terminal roles.".into());
+    }
     if part.terminal_ratings.is_empty() {
         Ok(())
     } else {
@@ -438,8 +468,16 @@ mod tests;
 #[serde(tag = "field", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReferenceField {
     Symbol,
-    Footprint { package: String },
-    NewPackage { package: String },
+    Footprint {
+        package: String,
+    },
+    NewPackage {
+        package: String,
+    },
+    /// The 3D model bound to one package. Clearing it leaves the package unbound.
+    Model {
+        package: String,
+    },
     Category,
     Part,
 }
@@ -449,6 +487,7 @@ impl ReferenceField {
         match self {
             Self::Symbol => Kind::Symbol,
             Self::Footprint { .. } | Self::NewPackage { .. } => Kind::Footprint,
+            Self::Model { .. } => Kind::Model,
             Self::Category => Kind::Category,
             Self::Part => Kind::Part,
         }
@@ -470,12 +509,18 @@ impl Record {
             (Self::Part(p), ReferenceField::Footprint { package }) => {
                 p.packages.get(package).map(|p| Some(p.footprint.clone())).ok_or("The package no longer exists.".into())
             }
+            (Self::Part(p), ReferenceField::Model { package }) => p
+                .packages
+                .get(package)
+                .map(|p| p.model.as_ref().and_then(|model| model.definition()).cloned())
+                .ok_or("The package no longer exists.".into()),
             (Self::Orderable(p), ReferenceField::Part) => Ok(Some(p.part.clone())),
             _ => Err("This reference field does not belong to the part document.".into()),
         }
     }
     /// Validate an explicitly chosen exact definition, then clear only values owned by the
     /// changed association. Geometry/mappings are never inferred; publication validates the draft.
+    /// A package's model field may be cleared, which leaves the package unbound.
     pub fn select_reference(&self, field: &ReferenceField, reference: Option<Reference>, catalog: &Catalog) -> Result<Self, String> {
         let current = self.reference_field(field)?;
         if let Some(r) = &reference {
@@ -490,10 +535,13 @@ impl Record {
                 }
                 _ => {}
             }
-        } else if !matches!(field, ReferenceField::Category | ReferenceField::Symbol) {
+        } else if !matches!(field, ReferenceField::Category | ReferenceField::Symbol | ReferenceField::Model { .. }) {
             return Err("Choose an exact library definition.".into());
         }
-        if current == reference {
+        // A package with no body reports no reference, yet clearing it still makes the package unbound.
+        let no_body = matches!((self, field), (Self::Part(p), ReferenceField::Model { package })
+            if p.packages.get(package).is_some_and(|package| package.model == Some(ModelBinding::NoBody {})));
+        if current == reference && !no_body {
             return Ok(self.clone());
         }
         let mut candidate = self.clone();
@@ -503,6 +551,7 @@ impl Record {
                     require_supply_range_reentry(p)?;
                 } else {
                     p.terminal_ratings.clear();
+                    p.capacitor_polarity = None;
                 }
                 p.symbol = reference;
                 if p.symbol.is_none() {
@@ -525,6 +574,7 @@ impl Record {
                         footprint: r,
                         mapping: BTreeMap::new(),
                         unconnected_pads: Vec::new(),
+                        model: None,
                     },
                 );
             }
@@ -533,6 +583,17 @@ impl Record {
                 package.footprint = r;
                 package.mapping.clear();
                 package.unconnected_pads.clear();
+            }
+            (Self::Part(p), ReferenceField::Model { package }, reference) => {
+                let package = p.packages.get_mut(package).ok_or("The package no longer exists.")?;
+                // A new revision of the same model keeps the authored alignment; another model starts aligned at zero.
+                let alignment = match (&package.model, &reference) {
+                    (Some(ModelBinding::Library { definition, alignment }), Some(r)) if definition.library == r.library && definition.id == r.id => {
+                        *alignment
+                    }
+                    _ => None,
+                };
+                package.model = reference.map(|definition| ModelBinding::Library { definition, alignment });
             }
             (Self::Orderable(p), ReferenceField::Part, Some(r)) => {
                 p.part = r;

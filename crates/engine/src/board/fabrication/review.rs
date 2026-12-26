@@ -1,9 +1,14 @@
 //! Read-only inspection of fabrication archives written by PCBcraft.
+pub mod connectivity;
 mod drill;
 mod gerber;
+pub(super) mod test_netlist;
 
 use super::{Artifact, MACHINING_HEADER, Manifest, NPTH_MACHINING_SUFFIX, PTH_MACHINING_SUFFIX, via_schedule};
-use crate::schematic::Point;
+use crate::{
+    board::{finished_hole::FinishedHole, origin::OriginRecord},
+    schematic::Point,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Cursor, Read},
@@ -12,12 +17,16 @@ use std::{
 /// Bound ZIP reads on desktop and in the browser.
 pub const MAX_ZIP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EXPANDED_BYTES: usize = 128 * 1024 * 1024;
-const MAX_FILES: usize = 80;
+/// The most blind and buried via drill files one package can hold: one for each pair of copper
+/// layers other than the whole board.
+const MAX_SPAN_FILES: usize = crate::board::setup::MAX_COPPER * (crate::board::setup::MAX_COPPER - 1) / 2 - 1;
+/// Members of one package: the other outputs and the manifest, and every blind and buried via file.
+const MAX_FILES: usize = 82 + MAX_SPAN_FILES;
 const MAX_MARKS: usize = 1_000_000;
 const MAX_COORDINATE: i64 = 9_999_999_999;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CoordinateFrame {
+pub(super) enum CoordinateFrame {
     Legacy,
     Identified(uuid::Uuid),
 }
@@ -119,6 +128,9 @@ impl Mark {
 pub struct Tool {
     pub number: u32,
     pub diameter_nm: i64,
+    /// Tolerance and press-fit the file states for this tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_hole: Option<FinishedHole>,
     pub hits: usize,
 }
 
@@ -127,8 +139,31 @@ pub struct Tool {
 pub struct Layer {
     pub name: String,
     pub role: LayerRole,
+    /// The X2 copper layer number (`L1` at the top) of a copper plot, so inner layers keep their
+    /// stackup position; `None` for every other layer.
+    pub copper: Option<u8>,
+    /// The first and last copper layer numbers a blind or buried via drill file joins; `None` for
+    /// every other layer, through-hole drill files included.
+    pub drilled: Option<[u8; 2]>,
     pub marks: Vec<Mark>,
     pub tools: Vec<Tool>,
+    /// The marks of each component pin the plot named with a Gerber X2 `.P` object attribute
+    /// (Ucamco 2026.05 §5.6.14), in plot order. Any Gerber plot can carry them, outer copper
+    /// and assembly drawings included. The connectivity check reads them only from copper plots;
+    /// on other layers they are kept but do not affect its report.
+    pub pads: Vec<PadMarks>,
+}
+
+/// The marks one plot drew while a `.P` attribute named a component pin. The attribute
+/// identifies the pad; whether it touches other copper comes from the geometry alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadMarks {
+    /// The component reference, unescaped from the attribute's first field.
+    pub reference: String,
+    /// The pin number, unescaped; empty for a pad the board declares unconnected.
+    pub pin: String,
+    /// The indices of these marks in [`Layer::marks`].
+    pub marks: std::ops::Range<usize>,
 }
 
 /// A package preflight finding. Coordinates, when present, are in the exported frame.
@@ -139,7 +174,15 @@ pub enum Finding {
     MissingPlatedDrill,
     MissingOutline,
     EmptyOutline,
-    OpenOutline { endpoints: usize, first: Point },
+    OpenOutline {
+        endpoints: usize,
+        first: Point,
+    },
+    /// The test netlist lists holes of a plating the package has no drill file for.
+    UnverifiedNetlistHoles {
+        plated: bool,
+        holes: usize,
+    },
 }
 
 /// The verified member bytes interpreted as a set of co-registered fabrication layers.
@@ -149,13 +192,16 @@ pub struct Package {
     pub generator_version: String,
     /// The package came from explicitly selected outputs, so the default file set is optional.
     pub selected_outputs: bool,
+    /// Canonical coordinate origin recorded in `manifest.json`, when present.
+    pub origin_record: Option<OriginRecord>,
     pub layers: Vec<Layer>,
     pub findings: Vec<Finding>,
     pub bounds: Option<[Point; 2]>,
 }
 
 impl Package {
-    /// Read and validate the fabrication ZIP, then parse every plot and drill member.
+    /// Read and validate the fabrication ZIP, then parse every plot and drill member. A test
+    /// netlist is checked against the drill files and adds no layer.
     /// Unsupported records, integrity mismatches and conflicting coordinate frames invalidate the package.
     pub fn read(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_ZIP_BYTES {
@@ -194,6 +240,9 @@ impl Package {
             }
         }
         let manifest = manifest.ok_or("This ZIP has no PCBcraft fabrication manifest.")?;
+        if let Some(origin_record) = manifest.origin_record {
+            origin_record.validate()?;
+        }
         if manifest.files.len() != members.len() || members.is_empty() {
             return Err("Fabrication manifest and ZIP member lists differ.".into());
         }
@@ -202,6 +251,7 @@ impl Package {
         let mut frame = None;
         let mut machining = BTreeMap::new();
         let mut via_protection = None;
+        let mut netlist = None;
         let mut budget = MAX_MARKS;
         for (name, bytes) in members {
             let record = expected.remove(name.as_str()).ok_or_else(|| format!("{name}: missing manifest record"))?;
@@ -227,6 +277,16 @@ impl Package {
                 }
                 continue;
             }
+            if name.ends_with(super::test_netlist::SUFFIX) {
+                let (records, netlist_frame) = test_netlist::read(text, &mut budget).map_err(|error| format!("{name}: {error}"))?;
+                if *frame.get_or_insert(netlist_frame) != netlist_frame {
+                    return Err(format!("{name}: fabrication layer coordinate frames differ"));
+                }
+                if netlist.replace(records).is_some() {
+                    return Err(format!("{name}: more than one test netlist."));
+                }
+                continue;
+            }
             let (layer, layer_frame) = match name.rsplit_once('.').map(|(_, extension)| extension) {
                 Some("gbr") => gerber::read(text, &mut budget),
                 Some("drl") => drill::read(text, &mut budget),
@@ -241,7 +301,9 @@ impl Package {
         for (pilot_file, role, scheduled) in machining.into_values() {
             let pilot_layer = layers
                 .iter()
-                .find(|layer| layer.name == pilot_file && layer.role == role)
+                // A machining schedule follows through drilling: a blind or buried via file cannot
+                // hold its pilots, even under the expected name.
+                .find(|layer| layer.name == pilot_file && layer.role == role && layer.drilled.is_none())
                 .ok_or_else(|| format!("Machining schedule has no matching drill file {pilot_file}."))?;
             let pilots: BTreeSet<_> = pilot_layer
                 .marks
@@ -256,9 +318,17 @@ impl Package {
             }
         }
         if let Some((drill_file, scheduled)) = via_protection {
+            // Blind and buried vias are drilled in files named after the plated one, such as
+            // `-PTH-L1-L2.drl`. A file counts only when its name gives the span its header names.
+            let stem = drill_file.strip_suffix(".drl");
+            let span_file = |[first, last]: [u8; 2]| stem.map(|stem| format!("{stem}-L{first}-L{last}.drl"));
             let hits: BTreeSet<_> = layers
                 .iter()
-                .filter(|layer| layer.name == drill_file && layer.role == LayerRole::PlatedDrill)
+                .filter(|layer| {
+                    layer.role == LayerRole::PlatedDrill
+                        && (layer.name == drill_file && layer.drilled.is_none()
+                            || layer.drilled.and_then(span_file).is_some_and(|name| layer.name == name))
+                })
                 .flat_map(|layer| &layer.marks)
                 .filter_map(|mark| match mark {
                     Mark::Stroke { ends: [a, b], diameter_nm } if a == b => Some((a.x_nm, a.y_nm, *diameter_nm)),
@@ -269,9 +339,18 @@ impl Package {
                 return Err(format!("Via protection schedule references a via absent from {drill_file}."));
             }
         }
+        let unverified = netlist.map_or_else(|| Ok(Vec::new()), |records| test_netlist::require_drill_hits(&records, &layers))?;
         let bounds = layers.iter().flat_map(|layer| layer.marks.iter().map(Mark::bounds)).reduce(merge_bounds);
-        let findings = preflight(&layers, manifest.selected_outputs);
-        Ok(Self { generator_version: manifest.generator_version, selected_outputs: manifest.selected_outputs, layers, findings, bounds })
+        let mut findings = preflight(&layers, manifest.selected_outputs);
+        findings.extend(unverified);
+        Ok(Self {
+            generator_version: manifest.generator_version,
+            selected_outputs: manifest.selected_outputs,
+            origin_record: manifest.origin_record,
+            layers,
+            findings,
+            bounds,
+        })
     }
 }
 
@@ -345,6 +424,8 @@ fn read_via_protection(text: &str, budget: &mut usize) -> Result<BTreeSet<(i64, 
 }
 
 /// Check the presence of essential layers and closure of exported outline centerlines.
+/// The plated drill layer must be the through file: a blind or buried via file does not stand
+/// in for it, since a default package always holds one.
 /// Coincident strokes contribute only one edge, independent of plot direction.
 fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
@@ -353,7 +434,7 @@ fn preflight(layers: &[Layer], selected_outputs: bool) -> Vec<Finding> {
         (LayerRole::BottomCopper, Finding::MissingBottomCopper),
         (LayerRole::PlatedDrill, Finding::MissingPlatedDrill),
     ] {
-        if !selected_outputs && !layers.iter().any(|layer| layer.role == role) {
+        if !selected_outputs && !layers.iter().any(|layer| layer.role == role && layer.drilled.is_none()) {
             findings.push(finding);
         }
     }

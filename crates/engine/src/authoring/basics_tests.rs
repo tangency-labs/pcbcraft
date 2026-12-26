@@ -102,7 +102,12 @@ fn footprint_arrays_and_layered_artwork_roundtrip() {
             &mut s,
             Action::Insert {
                 primitive: Primitive::Artwork {
-                    artwork: footprint::Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } },
+                    artwork: footprint::Artwork {
+                        purpose,
+                        graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None },
+                        height_min_nm: None,
+                        height_max_nm: None,
+                    },
                 },
             },
         );
@@ -121,7 +126,7 @@ fn footprint_arrays_and_layered_artwork_roundtrip() {
 fn failed_batches_stale_edits_and_empty_drafts_are_safe() {
     let mut s = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     let before = s.snapshot();
-    for (columns, step) in [(513, 2_540_000), (3, 50_800_000), (2, 0)] {
+    for (columns, step) in [(513, 2_540_000), (3, 300_000_000), (2, 0)] {
         assert!(
             s.execute(0, Action::Array { objects: vec![1], columns, rows: 1, column_step: p(step, 0), row_step: p(0, 0), numbering: None }).is_err()
         );
@@ -208,6 +213,8 @@ fn draft_footprint_resolves_a_draft_without_pads() {
         width_nm: 1_600_000,
         height_nm: 800_000,
         rotation: 0,
+        height_min_nm: None,
+        height_max_nm: None,
     };
     apply(&mut editor, Action::Insert { primitive: Primitive::Outline { graphic: body } });
     let item = editor.snapshot();
@@ -220,7 +227,7 @@ fn draft_footprint_resolves_a_draft_without_pads() {
 
 /// The Footprint Editor sets, changes and resets assembly label settings in one metadata edit
 /// each. Omission preserves them, an empty record means the defaults, and the settings are an
-/// optional record: neither the editor format nor the native format 21 changes.
+/// optional record: neither the editor format nor the native format 22 changes.
 #[test]
 fn metadata_sets_changes_and_resets_assembly_label_settings() {
     let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
@@ -234,7 +241,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
         let action: Action = serde_json::from_value(action).map_err(|error| error.to_string())?;
         editor.execute(editor.revision(), action)
     };
-    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/21", "a new footprint uses format 21");
+    assert_eq!(editor.snapshot().export_native().unwrap()["format"], "pcbcraft-footprint/22", "a new footprint uses format 22");
     edit(&mut editor, Some(json!({"rotation":90}))).unwrap();
     let added = editor.snapshot();
     assert_eq!(added.format, FORMAT);
@@ -268,7 +275,7 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     edit(&mut editor, Some(Value::Null)).unwrap();
     assert_eq!(editor.snapshot().format, FORMAT);
     let native = editor.snapshot().export_native().unwrap();
-    assert_eq!(native["format"], "pcbcraft-footprint/21");
+    assert_eq!(native["format"], "pcbcraft-footprint/22");
     assert!(native.get("assembly_label").is_none());
     let saved = String::from_utf8(editor.snapshot().encode().unwrap()).unwrap();
     assert!(!saved.contains("assembly_label"), "a reset leaves no field behind");
@@ -281,6 +288,158 @@ fn metadata_sets_changes_and_resets_assembly_label_settings() {
     assert!(Item::decode(&serde_json::to_vec(&stored).unwrap()).is_err(), "the item has one spelling for no settings");
     let mut symbol = Session::new(Item::new(Kind::Symbol).unwrap(), false).unwrap();
     assert!(edit(&mut symbol, Some(json!({"rotation":90}))).is_err());
+}
+
+/// The Footprint Editor fills a closed silkscreen shape: the draft moves to item format 16 and
+/// exports footprint format 23, and clearing the fill returns both to their earlier formats.
+/// Fill on another layer is refused with its reason and leaves the document unchanged.
+#[test]
+fn footprint_editor_fills_closed_silkscreen_artwork() {
+    let mut editor = Session::new(Item::new(Kind::Footprint).unwrap(), false).unwrap();
+    let triangle = |purpose, fill| Primitive::Artwork {
+        artwork: footprint::Artwork::new(
+            purpose,
+            Graphic {
+                geometry: Geometry::Polyline {
+                    points: vec![p(-1_700_000, -1_500_000), p(-1_100_000, -1_500_000), p(-1_700_000, -900_000)],
+                    closed: true,
+                },
+                stroke_nm: 120_000,
+                fill,
+            },
+        ),
+    };
+    let before = editor.snapshot().format.clone();
+    apply(&mut editor, Action::Insert { primitive: triangle(footprint::GraphicPurpose::Silkscreen, Fill::Solid) });
+    let id = *editor.snapshot().objects.keys().next_back().unwrap();
+    let filled = editor.snapshot();
+    assert_eq!(filled.format, FILLED_SILK_ITEM_FORMAT);
+    let native = filled.export_native().unwrap();
+    assert_eq!(native["format"], footprint::FILLED_SILK_FORMAT);
+    assert_eq!(native["artwork"][0]["graphic"]["fill"], "solid");
+    assert_eq!(Item::decode(&filled.encode().unwrap()).unwrap(), *filled);
+
+    let revision = editor.revision();
+    let error = editor
+        .execute(revision, Action::Replace { object: id, primitive: triangle(footprint::GraphicPurpose::Fabrication, Fill::Solid) })
+        .unwrap_err();
+    assert_eq!(error, format!("{}; this is a closed fabrication polyline", footprint::FILL_REFUSAL));
+    assert_eq!(editor.revision(), revision, "a refused fill leaves the document unchanged");
+
+    apply(&mut editor, Action::Replace { object: id, primitive: triangle(footprint::GraphicPurpose::Silkscreen, Fill::None) });
+    assert_eq!(editor.snapshot().format, before);
+    assert_eq!(editor.snapshot().export_native().unwrap()["format"], footprint::CURRENT_FORMAT);
+}
+
+/// The shared editor treats the role as one revision, including when another feature needs format 24.
+#[test]
+fn castellated_pad_history_copy_and_offline_round_trip() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    let definition = footprint::basic_components("header-1x02-254").unwrap();
+    let mut editor = Session::new(Item::edit_footprint(&definition).unwrap(), false).unwrap();
+    let area = RuleArea {
+        id: "shield".into(),
+        name: None,
+        boundary: vec![p(-1_000_000, -1_000_000), p(1_000_000, -1_000_000), p(0, 1_000_000)],
+        holes: Vec::new(),
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Tracks],
+        allow_pad_nets: vec!["1".into()],
+    };
+    apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: vec![area] });
+    let before = editor.snapshot();
+    let (object, mut pad) = before
+        .objects
+        .iter()
+        .find_map(|(&id, primitive)| match primitive {
+            Primitive::Pad { pad } => Some((id, pad.clone())),
+            _ => None,
+        })
+        .expect("header has a plated pad");
+    pad.castellated = true;
+    let revision = editor.revision();
+    assert_eq!(editor.execute(revision, Action::Replace { object, primitive: Primitive::Pad { pad } }).unwrap(), revision + 1);
+    let marked = editor.snapshot();
+    assert!(editor.execute(revision, Action::Undo).is_err());
+    assert_eq!(editor.snapshot(), marked);
+    apply(&mut editor, Action::Undo);
+    // Undo restores the definition, not the draft's non-rewinding allocation watermark.
+    assert_eq!(editor.snapshot().export_native().unwrap(), before.export_native().unwrap());
+    assert_eq!(editor.snapshot().format, PAD_NET_AREA_ITEM_FORMAT);
+    apply(&mut editor, Action::Redo);
+    let bytes = marked.encode().unwrap();
+    assert_eq!(editor.snapshot().encode().unwrap(), bytes);
+    assert_eq!(Item::decode(&bytes).unwrap().encode().unwrap(), bytes);
+    // The earlier pad-net format cannot carry the role, even when it supports the rest of the draft.
+    let mut downgraded: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(downgraded["format"], CASTELLATED_ITEM_FORMAT);
+    downgraded["format"] = json!(PAD_NET_AREA_ITEM_FORMAT);
+    assert!(Item::decode(&serde_json::to_vec(&downgraded).unwrap()).is_err());
+    let native = footprint::write_saved(&marked.footprint().unwrap()).unwrap();
+    let reopened = footprint::read_saved(&native).unwrap();
+    assert_eq!(footprint::write_saved(&reopened).unwrap(), native);
+    assert_eq!(reopened.format, footprint::CASTELLATED_FORMAT);
+    assert_eq!(Item::from_footprint(&reopened).unwrap().footprint().unwrap().pads, reopened.pads);
+    apply(&mut editor, Action::Duplicate { objects: vec![object], offset: p(5_000_000, 0) });
+    assert_eq!(editor.snapshot().footprint().unwrap().pads.iter().filter(|pad| pad.castellated).count(), 2);
+}
+
+/// A rule area that allows pad nets moves the draft to item format 17 and exports footprint
+/// format 24. The pad it names cannot be removed while the area needs it.
+#[test]
+fn footprint_editor_keeps_the_pads_a_rule_area_allows() {
+    use crate::board::{
+        footprint_rule_area::{Restriction, RuleArea},
+        padstack::CopperSelector,
+    };
+    let definition = footprint::basic_components("resistor-0402").unwrap();
+    let mut editor = Session::new(Item::edit_footprint(&definition).unwrap(), false).unwrap();
+    let before = editor.snapshot().format.clone();
+    let area = |pads: &[&str]| RuleArea {
+        id: "shield".into(),
+        name: None,
+        boundary: vec![p(-1_000_000, -1_000_000), p(1_000_000, -1_000_000), p(0, 1_000_000)],
+        holes: Vec::new(),
+        layers: vec![CopperSelector::Mounting],
+        disallow: vec![Restriction::Tracks],
+        allow_pad_nets: pads.iter().map(|pad| (*pad).to_owned()).collect(),
+    };
+    apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: vec![area(&["1"])] });
+    let draft = editor.snapshot();
+    assert_eq!(draft.format, PAD_NET_AREA_ITEM_FORMAT);
+    let native = draft.export_native().unwrap();
+    assert_eq!(native["format"], footprint::PAD_NET_AREA_FORMAT);
+    assert_eq!(native["rule_areas"][0]["allow_pad_nets"], json!(["1"]));
+    assert_eq!(Item::decode(&draft.encode().unwrap()).unwrap(), *draft);
+
+    // An explicit null height bound means no bound, as in format 13. Older formats have no such key.
+    let mut raised = (*draft).clone();
+    let graphic = Graphic { geometry: Geometry::Circle { center: p(0, 0), radius_nm: 2_000_000 }, stroke_nm: 50_000, fill: Fill::None };
+    let mut artwork = footprint::Artwork::new(footprint::GraphicPurpose::Courtyard, graphic);
+    artwork.height_min_nm = Some(1_000_000);
+    raised.allocation.object += 1;
+    raised.objects.insert(raised.allocation.object, Primitive::Artwork { artwork });
+    let text = serde_json::to_string(&raised).unwrap();
+    let with_null = text.replace("\"height_min_nm\":1000000", "\"height_min_nm\":1000000,\"height_max_nm\":null");
+    assert_ne!(with_null, text);
+    let mut encoded: Value = serde_json::from_str(&with_null).unwrap();
+    assert_eq!(Item::decode(&serde_json::to_vec(&encoded).unwrap()).unwrap(), raised);
+    encoded["format"] = json!(WINDOWED_PASTE_ITEM_FORMAT);
+    assert!(Item::decode(&serde_json::to_vec(&encoded).unwrap()).is_err());
+
+    let revision = editor.revision();
+    let error = editor.execute(revision, Action::SetFootprintRuleAreas { rule_areas: vec![area(&["1", "S1"])] }).unwrap_err();
+    assert!(error.contains("allows the net of pad \"S1\""), "{error}");
+    let pad = *draft.objects.iter().find(|(_, object)| matches!(object, Primitive::Pad { pad } if pad.number == "1")).unwrap().0;
+    let error = editor.execute(revision, Action::Delete { objects: vec![pad] }).unwrap_err();
+    assert!(error.contains("allows the net of pad \"1\""), "{error}");
+    assert_eq!(editor.revision(), revision);
+
+    apply(&mut editor, Action::SetFootprintRuleAreas { rule_areas: Vec::new() });
+    assert_eq!(editor.snapshot().format, before);
 }
 
 /// Assembly label settings belong to footprints only, in every symbol editor format: a wide

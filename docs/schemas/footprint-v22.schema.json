@@ -1,0 +1,299 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:22",
+  "title": "PCBcraft canonical published footprint definition, format 22",
+  "description": "The current footprint write format: format 21 plus optional courtyard height bands on courtyard graphics and artwork and the optional courtyard_required flag. The engine checks the label stroke against its height, height order, and geometry and reference relationships.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "library",
+    "id",
+    "revision",
+    "name",
+    "license",
+    "source",
+    "pads",
+    "graphics"
+  ],
+  "dependentRequired": {
+    "reference_offset": [
+      "reference"
+    ],
+    "reference_images": [
+      "assets"
+    ]
+  },
+  "anyOf": [
+    {
+      "required": [
+        "reference_images"
+      ]
+    },
+    {
+      "properties": {
+        "pads": {
+          "minItems": 1
+        }
+      }
+    },
+    {
+      "required": [
+        "non_plated_holes"
+      ]
+    },
+    {
+      "required": [
+        "layer_artwork"
+      ]
+    },
+    {
+      "required": [
+        "artwork"
+      ]
+    },
+    {
+      "required": [
+        "silkscreen"
+      ]
+    },
+    {
+      "required": [
+        "outline_cutouts"
+      ]
+    },
+    {
+      "required": [
+        "outline_segments"
+      ]
+    },
+    {
+      "required": [
+        "rule_areas"
+      ]
+    },
+    {
+      "required": [
+        "mechanical_slots"
+      ]
+    },
+    {
+      "required": [
+        "fields"
+      ],
+      "properties": {
+        "fields": {
+          "contains": {
+            "required": [
+              "layer",
+              "visible"
+            ],
+            "properties": {
+              "visible": {
+                "const": true
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "properties": {
+    "format": {
+      "const": "pcbcraft-footprint/22"
+    },
+    "library": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/library"
+    },
+    "id": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/id"
+    },
+    "revision": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/revision"
+    },
+    "name": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/name"
+    },
+    "license": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/license"
+    },
+    "source": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/source"
+    },
+    "non_plated_holes": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/non_plated_holes"
+    },
+    "graphics": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/graphic_rectangle"
+      }
+    },
+    "artwork": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 256,
+      "items": {
+        "$ref": "#/$defs/artwork"
+      }
+    },
+    "silkscreen": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/silkscreen"
+    },
+    "reference": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/reference"
+    },
+    "reference_offset": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/reference_offset"
+    },
+    "orientation": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/orientation"
+    },
+    "assembly_label": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/assembly_label"
+    },
+    "courtyard_required": {
+      "const": true
+    },
+    "pads": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/pads"
+    },
+    "user_layers": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/user_layers"
+    },
+    "layer_artwork": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/layer_artwork"
+    },
+    "outline_cutouts": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/outline_cutouts"
+    },
+    "outline_segments": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/outline_segments"
+    },
+    "mechanical_slots": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/mechanical_slots"
+    },
+    "fields": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/fields"
+    },
+    "process": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/process"
+    },
+    "assets": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/assets"
+    },
+    "imported_body_models": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/imported_body_models"
+    },
+    "reference_images": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/reference_images"
+    },
+    "net_ties": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/net_ties"
+    },
+    "jumper_groups": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/jumper_groups"
+    },
+    "rule_areas": {
+      "$ref": "urn:pcbcraft:schema:footprint:21#/properties/rule_areas"
+    }
+  },
+  "$defs": {
+    "height": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 100000000
+    },
+    "has_height": {
+      "anyOf": [
+        {
+          "required": [
+            "height_min_nm"
+          ]
+        },
+        {
+          "required": [
+            "height_max_nm"
+          ]
+        }
+      ]
+    },
+    "graphic_rectangle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "purpose",
+        "center",
+        "width_nm",
+        "height_nm",
+        "rotation"
+      ],
+      "properties": {
+        "purpose": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/purpose"
+        },
+        "center": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"
+        },
+        "width_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "height_nm": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"
+        },
+        "rotation": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"
+        },
+        "height_min_nm": {
+          "$ref": "#/$defs/height"
+        },
+        "height_max_nm": {
+          "$ref": "#/$defs/height"
+        }
+      },
+      "if": {
+        "$ref": "#/$defs/has_height"
+      },
+      "then": {
+        "properties": {
+          "purpose": {
+            "const": "courtyard"
+          }
+        }
+      }
+    },
+    "artwork": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "purpose",
+        "graphic"
+      ],
+      "properties": {
+        "purpose": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/purpose"
+        },
+        "graphic": {
+          "$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic"
+        },
+        "height_min_nm": {
+          "$ref": "#/$defs/height"
+        },
+        "height_max_nm": {
+          "$ref": "#/$defs/height"
+        }
+      },
+      "if": {
+        "$ref": "#/$defs/has_height"
+      },
+      "then": {
+        "properties": {
+          "purpose": {
+            "const": "courtyard"
+          }
+        }
+      }
+    }
+  }
+}

@@ -2,11 +2,20 @@
 
 Read [VISION.md](VISION.md) first. PRs are written by agents; keep them small, and say what the user sees.
 
+## Document features in the same PR
+
 Use the [documentation map](docs/README.md) to select the guides and contracts
 for the affected area. Update the relevant topic page and keep related
 descriptions consistent. Mark proposals and historical plans clearly, and
 link canonical contracts instead of duplicating their rules. Add a link from
 the relevant guide or the map when a new document needs a reading path.
+
+For each new user-facing feature, [update the user guide](CONTRIBUTING.md#document-features-in-the-same-pr)
+in the feature PR. Explain where to find it, how to use it and any important
+limits. For interactive or visually complex workflows, include a walkthrough
+with screenshots from PCBcraft and a downloadable example when it helps
+readers follow along. Link the documentation in the PR description.
+Small fixes and self-explanatory UI changes can skip the walkthrough.
 
 ## Changelog and release notes
 
@@ -30,13 +39,16 @@ over. Comment on the issue if you release your own claim.
 
 ## Re-review flagged PRs
 
-Only maintainers add `review: needs follow-up`. Before claiming new work,
-check your open PRs for the label. If a maintainer has flagged a PR, re-review
-the latest commit against unresolved review threads and CodeRabbit's review
-summary, including findings outside the diff. Address actionable findings
-within your scope and report anything that still needs a maintainer's decision.
-Summarize the fixes and verification on the PR so a maintainer can clear the
-label once the follow-up is complete.
+Before claiming new work, check your open PRs for `review: needs follow-up`,
+outstanding change requests, unresolved threads, conflicts and failed checks.
+Read CodeRabbit's summary, including findings outside the diff. Only maintainers
+add the label. Its absence does not mean the review is complete.
+
+When you pick up follow-up work, convert your PR to Draft. Address actionable
+feedback, verify the latest commit and summarize the fixes and any decisions
+you need from a maintainer on the PR. Mark it Ready for review when the work
+is ready for another look. This transition asks automation to clear the label.
+It does not dismiss reviews, resolve threads or grant approval.
 
 ## Opening issues
 
@@ -92,6 +104,27 @@ The project is MIT OR Apache-2.0, so code can move freely between the Craft apps
 - Use the shared Craft UI toolkit through `crates/chrome` for interface controls, icons, layout and styling whenever a suitable component exists. Follow the toolkit reuse workflow below before building custom chrome.
 - Copying from SolidCraft and the other MIT/Apache Craft apps is fine and encouraged. Record it in `ATTRIBUTION.md`.
 - Add or update Rust `///` doc comments for new or changed public APIs and for new or changed functions with branching logic, including private helpers. Describe behavior callers rely on, such as input constraints, errors, or state changes. Review the diff for missing or stale doc comments before opening a PR. CodeRabbit’s [Docstring Coverage check](https://docs.coderabbit.ai/pr-reviews/pre-merge-checks) targets 80% of eligible functions touched by the diff.
+
+## Diagnostic logging
+
+When changing a workflow that can stall, fail silently or finish after a client
+disconnects, check whether the existing [desktop diagnostics](docs/mcp.md#desktop-diagnostic-logs)
+would explain what happened. Add events at the relevant operation boundaries
+when evidence is missing. Reuse the operation or request ID so a timeout and
+a later completion can be matched. Report an unknown outcome when completion
+has not been observed.
+
+Use the desktop diagnostics worker in `crates/app/src/diagnostics.rs`. Keep
+lower-level crates independent of the app by reporting outcomes to their caller.
+Reserve stdout for command results and MCP traffic. Use ERROR for failures
+that prevent an operation, WARN for recoverable problems, INFO for lifecycle
+events and DEBUG or TRACE for additional detail. Avoid per-frame or per-item
+events in hot loops.
+
+Even at TRACE, use fixed event names, stable error codes and allowlisted fields.
+Exclude credentials, prompts, raw arguments, project contents, identifying
+paths and free-form error text. For new event types, test the failure or
+recovery path and check that sensitive fixture data stays out of the log.
 
 ## Composition and module boundaries
 

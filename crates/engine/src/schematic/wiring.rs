@@ -38,7 +38,7 @@ impl PinNumber {
 }
 
 /// An exact terminal on a symbol, including each member of a shared contact.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Terminal {
     pub(crate) symbol: u64,
     number: PinNumber,
@@ -82,7 +82,7 @@ impl Terminal {
 
 /// An explicit electrical endpoint. Ordinary coincident endpoints remain separate unless
 /// joined by a wire or an authored named contact marker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum WireEndpoint {
     Terminal(Terminal),
     Junction(u64),
@@ -138,6 +138,9 @@ pub struct Wire {
     pub(crate) ordinal: u64,
     pub(crate) endpoints: [WireEndpoint; 2],
     pub(crate) bends: Option<Vec<super::Point>>,
+    /// Reviewed-route intent: Clean Up Wires keeps a locked wire exactly as drawn. Other edits
+    /// do not check it yet; an edit that keeps the wire's ID keeps the lock.
+    pub(crate) locked: bool,
 }
 
 impl Wire {
@@ -172,12 +175,20 @@ impl Wire {
         self.bends.as_deref()
     }
 
+    /// Whether this wire is locked against Clean Up Wires.
+    pub fn locked(&self) -> bool {
+        self.locked
+    }
+
     /// Publish the persistent identity, endpoints and authored geometry without display caches.
     pub(crate) fn inspect(&self) -> Value {
         let [from, to] = self.endpoints;
         let mut out = json!({"id": self.id(), "from": from.inspect(), "to": to.inspect()});
         if let Some(bends) = &self.bends {
             out["bends"] = json!(bends);
+        }
+        if self.locked {
+            out["locked"] = json!(true);
         }
         out
     }
@@ -217,6 +228,7 @@ impl Connectivity {
     }
 
     /// Report terminal groups, junction/interface identities and any resolved authored names.
+    /// A group without an authored or generated name is marked `placeholder`.
     pub(crate) fn inspect(&self) -> Value {
         let nets: Vec<_> = self
             .nets
@@ -228,6 +240,11 @@ impl Connectivity {
                 let mut net = json!({"name":self.net_name(index),"terminals": group.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()});
                 if !self.names[index].is_empty() {
                     net["names"] = json!(self.names[index]);
+                }
+                // Its name is status text, not a net name: the netlist lists its terminals as
+                // unconnected, and an authored net may use the same literal.
+                if self.borrowed_net_name(index).is_none() {
+                    net["placeholder"] = json!(true);
                 }
                 if !junctions.is_empty() {
                     net["junctions"] = json!(junctions.iter().map(|id| format!("junction-{id}")).collect::<Vec<_>>());

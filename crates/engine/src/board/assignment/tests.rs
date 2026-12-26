@@ -1,4 +1,5 @@
 use super::*;
+mod placement_pose;
 mod schematic_only;
 use crate::{
     PLACE_RESISTOR,
@@ -255,9 +256,14 @@ fn mapping_capacity_and_numeric_looking_pad_names_are_preserved() {
 
 /// Build three pinned parts with one existing placement and an accepted update baseline.
 fn group_fixture() -> (Session, Vec<String>) {
+    group_fixture_of(3)
+}
+
+/// `count` assigned parts, the first placed and the rest unplaced, with the update baseline set.
+fn group_fixture_of(count: i64) -> (Session, Vec<String>) {
     let mut session = fixture();
     let mut components = Vec::new();
-    for index in 0..3 {
+    for index in 0..count {
         if index > 0 {
             session.apply(PLACE_RESISTOR, &json!({"x_nm":index*10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
         }
@@ -440,4 +446,239 @@ fn named_pin_defaults_use_revision_qualified_library_mappings() {
         );
         assert!(project.footprint_assignments().is_empty());
     }
+}
+
+/// Identical symmetric footprints keep the uniform grid pitch (twice the extent plus the gap),
+/// while one large footprint widens only its own column and row instead of every cell.
+#[test]
+fn group_grid_sizes_each_column_and_row_by_its_own_footprints() {
+    let square = |half: i64| Bounds { min_x: -half, max_x: half, min_y: -half, max_y: half };
+    let uniform = grid_offsets(&[square(1_000_000); 5]);
+    assert_eq!(uniform, vec![(0, 0), (4_000_000, 0), (8_000_000, 0), (0, 4_000_000), (4_000_000, 4_000_000)]);
+    // Nine parts in three columns; the first is 100 mm wide and 20 mm tall, off-center to the right.
+    let mut bounds = vec![square(500_000); 9];
+    bounds[0] = Bounds { min_x: -10_000_000, max_x: 90_000_000, min_y: -10_000_000, max_y: 10_000_000 };
+    let offsets = grid_offsets(&bounds);
+    assert_eq!(offsets[1], (90_000_000 + GROUP_GAP_NM + 500_000, 0));
+    assert_eq!(offsets[2].0 - offsets[1].0, 500_000 + GROUP_GAP_NM + 500_000);
+    assert_eq!(offsets[3], (0, 10_000_000 + GROUP_GAP_NM + 500_000));
+    assert_eq!(offsets[6].1 - offsets[3].1, 500_000 + GROUP_GAP_NM + 500_000);
+    // A uniform cell sized by the largest extent would put the third column 2 * 182 mm out.
+    assert!(offsets[2].0 < 100_000_000);
+}
+
+/// Graphic bounds cover the stroke's ink, not just its centreline, so thick off-centre artwork
+/// keeps the gap between neighbours.
+#[test]
+fn group_grid_spaces_stroked_graphics_by_their_ink() {
+    let mm = |v: i64| v * 1_000_000;
+    let at = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+    // A 20 mm line right of the origin, drawn 5 mm wide. By centreline alone the bounds are 0..20 mm
+    // and the second footprint lands 22 mm along, so the 5 mm strokes would overlap by 3 mm.
+    let line = [at(0, 0), at(mm(20), 0)];
+    let stroked = footprint_bounds([], [(&line[..], mm(5))]);
+    assert_eq!(stroked, Bounds { min_x: -mm(5) / 2, max_x: mm(20) + mm(5) / 2, min_y: -mm(5) / 2, max_y: mm(5) / 2 });
+    let offsets = grid_offsets(&[stroked; 2]);
+    assert_eq!(offsets[1], (mm(27), 0));
+    // The inked edges are exactly the gap apart.
+    let (first_right, second_left) = (stroked.max_x, offsets[1].0 + stroked.min_x);
+    assert_eq!(second_left - first_right, GROUP_GAP_NM);
+    // An odd stroke width rounds the half outward; no stroke and a non-positive one add nothing.
+    assert_eq!(footprint_bounds([], [(&line[..], 3)]).max_x, mm(20) + 2);
+    for stroke in [0, -4] {
+        assert_eq!(footprint_bounds([], [(&line[..], stroke)]), Bounds { min_x: 0, max_x: mm(20), min_y: 0, max_y: 0 });
+    }
+    // Pad lands count as given, alongside the graphics.
+    let with_pad = footprint_bounds([at(-mm(3), -mm(1)), at(-mm(1), mm(1))], [(&line[..], mm(5))]);
+    assert_eq!((with_pad.min_x, with_pad.min_y, with_pad.max_y), (-mm(3), -mm(5) / 2, mm(5) / 2));
+    // Identical symmetric footprints now grow by one stroke width over a centreline pitch.
+    let square = [at(-mm(1), -mm(1)), at(mm(1), -mm(1)), at(mm(1), mm(1)), at(-mm(1), mm(1))];
+    let outline = footprint_bounds([], [(&square[..], 200_000)]);
+    assert_eq!(grid_offsets(&[outline; 2])[1].0, mm(2) + GROUP_GAP_NM + 200_000);
+}
+
+/// `group_fixture` with every pinned footprint given a 20 mm silkscreen line to the right of
+/// its origin, drawn 5 mm wide: thick, off-centre ink.
+fn stroked_group_fixture() -> (Session, Vec<String>) {
+    let (mut session, components) = group_fixture();
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    for definition in board.definitions.values_mut() {
+        Arc::make_mut(definition).silkscreen =
+            vec![definition::SilkPath { points: vec![Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 20_000_000, y_nm: 0 }], closed: false }];
+    }
+    board.silkscreen = Some(super::super::silkscreen::Settings::new(10_000_000, 5_000_000, 250_000, Default::default()).unwrap());
+    session.open_snapshot(Arc::new(project));
+    (session, components)
+}
+
+/// The inked extent of one placed footprint in board coordinates, measured independently of
+/// the layout code: pad copper, and every technical graphic and projected user artwork point
+/// grown by half the width it is drawn with (the default silkscreen width when a silkscreen
+/// graphic has none).
+fn inked_box(footprint: &super::super::view::FootprintView<'_>) -> [i64; 4] {
+    let mut ink = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    let mut add = |point: Point, half: i64| {
+        ink = [ink[0].min(point.x_nm - half), ink[1].min(point.y_nm - half), ink[2].max(point.x_nm + half), ink[3].max(point.y_nm + half)];
+    };
+    for pad in &footprint.pads {
+        for land in pad.copper_lands() {
+            land.bounds_points().into_iter().for_each(|point| add(point, 0));
+        }
+    }
+    for graphic in &footprint.graphics {
+        let default = if graphic.purpose == definition::GraphicPurpose::Silkscreen { super::super::fabrication::DEFAULT_SILK_NM } else { 0 };
+        let half = (graphic.stroke_nm.unwrap_or(default) + 1) / 2;
+        graphic.points.iter().for_each(|&point| add(point, half));
+    }
+    for artwork in &footprint.user_graphics {
+        let half = (artwork.stroke_nm.max(0) + 1) / 2;
+        artwork.points.iter().for_each(|&point| add(point, half));
+    }
+    ink
+}
+
+/// The inked boxes of the group's footprints, in `components` order.
+fn group_ink(project: &Project, components: &[String]) -> Vec<[i64; 4]> {
+    let board = project.boards().next().unwrap();
+    components.iter().map(|component| inked_box(&board.footprints().find(|f| f.component.as_str() == component.as_str()).unwrap())).collect()
+}
+
+/// Off-centre footprints with thick strokes keep exactly the 2 mm gap between their inked outer
+/// edges, both in the canvas preview (the layout at the origin, which the canvas only turns and
+/// moves) and in the placed group at another anchor and rotation (review of #1821). By
+/// centrelines alone the 5 mm strokes would overlap by 3 mm.
+#[test]
+fn stroked_off_centre_group_keeps_the_gap_between_inked_edges_in_preview_and_placement() {
+    let (mut session, components) = stroked_group_fixture();
+    let group = &components[1..];
+    // The canvas preview: the engine layout at anchor (0, 0), unturned. Two parts form one row.
+    let origin = json!({"components":group,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+    let preview = session.preview_footprint_placement(&origin).unwrap();
+    let ink = group_ink(&preview, group);
+    assert!(ink[0][2] - ink[0][0] >= 25_000_000, "the thick line is inside the inked width: {ink:?}");
+    assert_eq!(ink[1][0] - ink[0][2], GROUP_GAP_NM, "preview: {ink:?}");
+    // The placed group, a quarter turn at another anchor: the row now runs up the board (-Y).
+    let (x, y) = (10_000_000, -5_000_000);
+    let turned = json!({"components":group,"x_nm":x,"y_nm":y,"rotation":90,"expected_revision":session.revision()});
+    session.apply(PLACE_ASSIGNED_FOOTPRINTS, &turned).unwrap();
+    let ink = group_ink(session.project().unwrap(), group);
+    assert_eq!(ink[0][1] - ink[1][3], GROUP_GAP_NM, "placed: {ink:?}");
+    // The placed group is the preview turned about the anchor and moved, as the canvas draws it.
+    let board = |project: &Project| {
+        let board = project.boards().next().unwrap();
+        group.iter().map(|c| board.footprints().find(|f| f.component.as_str() == c.as_str()).unwrap().position).collect::<Vec<_>>()
+    };
+    let moved: Vec<_> = board(&preview)
+        .into_iter()
+        .map(|p| {
+            let (dx, dy) = super::super::rotate(p.x_nm, p.y_nm, 90);
+            Point { x_nm: x + dx, y_nm: y + dy }
+        })
+        .collect();
+    assert_eq!(board(session.project().unwrap()), moved);
+}
+
+/// A group that runs past the coordinate range names its size, its anchor and the side it crossed.
+#[test]
+fn group_placement_out_of_range_names_size_and_direction() {
+    let (session, components) = group_fixture();
+    for (x, y, rotation, side) in [
+        (crate::MAX_CENTER_NM, 0, 0, "+X (right)"),
+        // A counterclockwise quarter turn sends the second column up (-Y), a half turn left.
+        (0, -crate::MAX_CENTER_NM, 90, "-Y (up)"),
+        (-crate::MAX_CENTER_NM, 0, 180, "-X (left)"),
+        (0, crate::MAX_CENTER_NM, 270, "+Y (down)"),
+    ] {
+        let params = json!({"components":components[1..],"x_nm":x,"y_nm":y,"rotation":rotation,"expected_revision":session.revision()});
+        let error = session.preview_footprint_placement(&params).unwrap_err().to_string();
+        assert!(error.contains("2 footprints from anchor") && error.contains(" mm span ") && error.contains(side), "{rotation}: {error}");
+    }
+}
+
+/// User layer artwork counts in a footprint's group bounds like its technical graphics: each
+/// pinned footprint carries a 20 mm fabrication line to the left of its origin, drawn 5 mm wide,
+/// and the inked edges of neighbours stay exactly 2 mm apart in the preview layout and in the
+/// placed group (review of #1821).
+#[test]
+fn group_bounds_include_projected_user_artwork() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let (mut session, components) = group_fixture();
+    // The artwork projects onto the board's fabrication layers.
+    session
+        .apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":session.revision()}))
+        .unwrap();
+    let mut project = (*session.snapshot().unwrap()).clone();
+    for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = USER_ARTWORK_FORMAT.to_owned();
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+            shape: Graphic {
+                geometry: Geometry::Line { from: Point { x_nm: 0, y_nm: 0 }, to: Point { x_nm: -20_000_000, y_nm: 0 } },
+                stroke_nm: 5_000_000,
+                fill: Fill::None,
+            },
+        });
+    }
+    session.open_snapshot(Arc::new(project));
+    let group = &components[1..];
+    let origin = json!({"components":group,"x_nm":0,"y_nm":0,"expected_revision":session.revision()});
+    let preview = session.preview_footprint_placement(&origin).unwrap();
+    let board = preview.boards().next().unwrap();
+    let artwork = |component: &String| board.footprints().find(|f| f.component.as_str() == component.as_str()).unwrap().user_graphics.len();
+    assert!(group.iter().all(|component| artwork(component) > 0), "the artwork is projected");
+    let ink = group_ink(&preview, group);
+    assert!(ink[0][2] - ink[0][0] >= 25_000_000, "the artwork is inside the inked width: {ink:?}");
+    assert_eq!(ink[1][0] - ink[0][2], GROUP_GAP_NM, "preview: {ink:?}");
+    let placed = json!({"components":group,"x_nm":-50_000_000,"y_nm":20_000_000,"expected_revision":session.revision()});
+    session.apply(PLACE_ASSIGNED_FOOTPRINTS, &placed).unwrap();
+    let ink = group_ink(session.project().unwrap(), group);
+    assert_eq!(ink[1][0] - ink[0][2], GROUP_GAP_NM, "placed: {ink:?}");
+}
+
+/// A group that crosses the coordinate range when laid out at the origin, as the Update PCB
+/// handoff first previews it, can start centred on the origin instead and keeps its layout
+/// there: 36 footprints with 200 mm wide outlines put six columns 202 mm apart, so the last
+/// column's origin would be at 1,010 mm from the origin (review of #1821).
+#[test]
+fn a_group_too_wide_for_the_origin_previews_centred_with_the_same_layout() {
+    let (mut session, components) = group_fixture_of(37);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    for definition in board.definitions.values_mut() {
+        Arc::make_mut(definition).silkscreen =
+            vec![definition::SilkPath { points: vec![Point { x_nm: -97_500_000, y_nm: 0 }, Point { x_nm: 97_500_000, y_nm: 0 }], closed: false }];
+    }
+    board.silkscreen = Some(super::super::silkscreen::Settings::new(10_000_000, 5_000_000, 250_000, Default::default()).unwrap());
+    session.open_snapshot(Arc::new(project));
+    let group = &components[1..];
+    let at = |x: i64, y: i64, revision: u64| json!({"components":group,"x_nm":x,"y_nm":y,"expected_revision":revision});
+    let error = session.preview_footprint_placement(&at(0, 0, session.revision())).unwrap_err().to_string();
+    assert!(error.contains("36 footprints from anchor") && error.contains("+X (right)"), "{error}");
+
+    let anchor = session.centred_group_anchor(&at(0, 0, session.revision())).unwrap();
+    assert_eq!(anchor.x_nm, -505_000_000, "half the 1,010 mm origin span");
+    assert!(anchor.y_nm < 0);
+    let relative = |project: &Project, anchor: Point| {
+        let board = project.boards().next().unwrap();
+        group
+            .iter()
+            .map(|c| board.footprints().find(|f| f.component.as_str() == c.as_str()).unwrap().position)
+            .map(|p| (p.x_nm - anchor.x_nm, p.y_nm - anchor.y_nm))
+            .collect::<Vec<_>>()
+    };
+    let centred = session.preview_footprint_placement(&at(anchor.x_nm, anchor.y_nm, session.revision())).unwrap();
+    let elsewhere = Point { x_nm: -600_000_000, y_nm: 0 };
+    let moved = session.preview_footprint_placement(&at(elsewhere.x_nm, elsewhere.y_nm, session.revision())).unwrap();
+    assert_eq!(relative(&centred, anchor), relative(&moved, elsewhere), "the layout doesn't depend on the anchor");
+    assert_eq!(relative(&centred, anchor)[5].0, 1_010_000_000);
+    session.apply(PLACE_ASSIGNED_FOOTPRINTS, &at(anchor.x_nm, anchor.y_nm, session.revision())).unwrap();
+    assert_eq!(relative(session.project().unwrap(), anchor), relative(&centred, anchor));
 }

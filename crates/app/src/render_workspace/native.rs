@@ -1,7 +1,13 @@
-use super::{gpu, raytrace};
+#[cfg(target_arch = "wasm32")]
+#[path = "browser.rs"]
+mod browser;
+#[cfg(target_arch = "wasm32")]
+use super::{components::Bodies, gpu};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{components::Bodies, gpu, pick, raytrace};
 use crate::{Dialog, PcbApp, ViewId, editor_layout::HostId, editor_windows};
 use eframe::egui_wgpu::RenderState;
-use egui::{Context, Rect, Ui, emath::GuiRounding};
+use egui::{Context, Rect, Ui};
 use pcbcraft_board_solid::Thickness;
 use pcbcraft_chrome::{
     Tokens, canvas_navigation,
@@ -17,17 +23,26 @@ use solidcraft_viewport_gpu::view::{GpuScene, SceneSlot};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex, mpsc},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use uuid::Uuid;
+#[cfg(not(target_arch = "wasm32"))]
+use {egui::emath::GuiRounding, pcbcraft_engine::board::view::BoardView, std::time::Instant};
+
+#[cfg(all(feature = "performance-harness", not(target_arch = "wasm32")))]
+pub(crate) mod bench;
 
 /// A job may publish only to the original view, board and immutable project revision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(target_arch = "wasm32", derive(serde::Serialize, serde::Deserialize))]
 pub(super) struct Request {
+    #[cfg_attr(target_arch = "wasm32", serde(skip))]
     pub(super) view: ViewId,
     pub(super) target: BoardTarget,
     pub(super) revision: u64,
+    pub(super) net_inspected: bool,
     pub(super) fill_generation: Option<u64>,
+    pub(super) library_generation: u64,
     pub(super) color_generation: u64,
     pub(super) visible_layers: u128,
     pub(super) visibility: Visibility,
@@ -37,10 +52,9 @@ impl Request {
     /// A pour can finish or be removed without changing the authored revision.
     fn source_is_current(self, session: &Session) -> bool {
         self.revision == session.revision()
+            && self.library_generation == session.libraries().generation()
             && self.fill_generation
-                == (self
-                    .visibility
-                    .pours
+                == ((self.visibility.pours || self.net_inspected)
                     .then(|| session.project()?.board_view(self.target)?.completed_zone_fill().map(|(generation, _)| generation))
                     .flatten())
     }
@@ -49,6 +63,10 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct SceneInput {
     pub(super) project: Arc<Project>,
+    #[cfg(not(target_arch = "wasm32"))]
+    catalog: Arc<pcbcraft_engine::library::sources::Catalog>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) bodies: Option<Arc<Bodies>>,
     pub(super) fill: Option<Arc<Fill>>,
     pub(super) colors: Arc<super::scene::Colors>,
 }
@@ -83,19 +101,54 @@ impl Progress {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct FrameSource {
+    inspection: super::inspection::Inspection,
+    project: Arc<Project>,
+    request: Request,
+    openings: Arc<pick::Openings>,
+}
+
 struct Mesh {
+    #[cfg(not(target_arch = "wasm32"))]
+    source: FrameSource,
+    #[cfg(target_arch = "wasm32")]
+    skipped: bool,
+    #[cfg(target_arch = "wasm32")]
+    net_applied: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    bodies: Option<Arc<Bodies>>,
     bounds: Bounds,
+    /// The substrate's box before centring, whose centre is the scene origin.
+    #[cfg(not(target_arch = "wasm32"))]
+    stock: Bounds,
     thickness: Thickness,
     scene: GpuScene,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
+    #[cfg(target_arch = "wasm32")]
+    skipped: bool,
+    #[cfg(target_arch = "wasm32")]
+    net_applied: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    bodies: Option<Arc<Bodies>>,
+    /// The immutable project snapshot and presentation request that produced the displayed mesh
+    /// (including partial frames while component loading or replacement work is under way).
+    #[cfg(not(target_arch = "wasm32"))]
+    frame_source: Option<FrameSource>,
+    #[cfg(not(target_arch = "wasm32"))]
+    copper_pass: pick::CopperPass,
     target: Option<BoardTarget>,
     layers: Option<BTreeSet<Uuid>>,
     surface_layers: BTreeSet<Uuid>,
     visibility: Visibility,
     use_layout_copper: bool,
+    inspection: super::inspection::Inspection,
+    inspector: super::inspection::Picker,
+    explicit_layers: BTreeSet<Uuid>,
     colors: Arc<super::scene::Colors>,
     color_generation: u64,
     filters_collapsed: bool,
@@ -104,16 +157,26 @@ pub(crate) struct State {
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
+    /// The displayed substrate's box before centring, for picking and highlighting parts.
+    #[cfg(not(target_arch = "wasm32"))]
+    stock: Bounds,
+    /// Parts to frame on the next paint that shows them. A partial preview may omit them.
+    frame: Option<BTreeSet<u64>>,
+    /// A missed zoom is transient pane feedback, not a failure of the displayed preview.
+    zoom_notice: Option<(f64, &'static str)>,
     empty: bool,
     error: Option<String>,
     pipeline: Option<gpu::Pipeline>,
     key: u64,
     camera: Camera,
     fit: bool,
+    partial_fit: Option<Camera>,
     compass_drag: Drag,
+    #[cfg(not(target_arch = "wasm32"))]
     trace: LiveTrace,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 struct LiveTrace {
     enabled: bool,
@@ -125,6 +188,7 @@ struct LiveTrace {
     error: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl LiveTrace {
     const SETTLE: Duration = Duration::from_millis(650);
 
@@ -165,6 +229,42 @@ impl State {
         self.target
     }
 
+    /// Preserve the pose at selection time so later user navigation takes priority.
+    pub(crate) fn reveal_camera(&self) -> Camera {
+        self.camera
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn cancel_reveal(&self) -> bool {
+        self.fit || self.frame.is_some() || self.error.is_some()
+    }
+
+    /// Only a completed frame for the current board and fill can confirm net emphasis.
+    pub(crate) fn preview_current(&self, session: &Session) -> bool {
+        self.displayed == self.request && self.displayed.is_some_and(|frame| frame.source_is_current(session))
+    }
+
+    /// Match the live probe against the last accepted frame. A pending replacement must
+    /// never inherit success or failure from the previous net.
+    fn net_emphasis(&self, requested: Option<usize>, session: &Session) -> super::inspection::NetEmphasis {
+        use super::inspection::NetEmphasis;
+        let Some(net) = requested else { return NetEmphasis::Off };
+        if self.colors.1.net != Some(net) {
+            return NetEmphasis::Pending;
+        }
+        if self.error.is_some() {
+            return NetEmphasis::Unavailable;
+        }
+        if !self.preview_current(session) {
+            return NetEmphasis::Pending;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let applied = self.frame_source.as_ref().is_some_and(|source| source.inspection.net == Some(net));
+        #[cfg(target_arch = "wasm32")]
+        let applied = self.net_applied;
+        if applied { NetEmphasis::Applied } else { NetEmphasis::Unavailable }
+    }
+
     /// Show the copper color applied through this pane's layer picker.
     pub(crate) fn show_layout_copper_colors(&mut self) {
         self.use_layout_copper = true;
@@ -175,6 +275,8 @@ impl State {
         Self {
             target: self.target,
             layers: self.layers.clone(),
+            inspection: self.inspection.clone(),
+            explicit_layers: self.explicit_layers.clone(),
             surface_layers: self.surface_layers.clone(),
             visibility: self.visibility,
             use_layout_copper: self.use_layout_copper,
@@ -193,12 +295,23 @@ impl State {
         let previous = self.target.replace(target);
         if previous != Some(target) {
             self.layers = None;
+            self.inspector = Default::default();
+            self.explicit_layers.clear();
             self.surface_layers.clear();
             self.request = None;
             self.displayed = None;
             self.mesh = None;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.bodies = None;
+                self.frame_source = None;
+                self.stock = Bounds::EMPTY;
+            }
+            self.frame = None;
+            self.partial_fit = None;
             self.error = None;
             if previous.is_some() {
+                self.inspection = Default::default();
                 self.visibility = Visibility::default();
                 self.camera = Camera::default();
             }
@@ -211,6 +324,7 @@ impl State {
     /// Change one row without changing another layer, the filters, or the camera.
     fn set_layer(&mut self, layer: Option<Uuid>, visible: bool) {
         let changed = if let Some(layer) = layer {
+            self.explicit_layers.insert(layer);
             let layers = self.layers.get_or_insert_default();
             if visible { layers.insert(layer) } else { layers.remove(&layer) }
         } else {
@@ -224,12 +338,23 @@ impl State {
         self.set_layer(layer, !visible);
     }
 
+    /// Refresh surface IDs and reveal inner copper during probing unless the user set its visibility.
     fn sync_layers(&mut self, catalog: &[pcbcraft_engine::board::setup::Layer]) {
         use pcbcraft_engine::board::setup::LayerPurpose;
         self.surface_layers = catalog.iter().filter(|layer| layer.purpose != LayerPurpose::Copper).map(|layer| layer.id).collect();
         self.layers
             .get_or_insert_with(|| catalog.iter().filter(|layer| layer.side.is_some()).map(|layer| layer.id).collect())
             .retain(|id| catalog.iter().any(|layer| layer.id == *id));
+        self.inspection.layers.retain(|id, _| catalog.iter().any(|layer| layer.id == *id));
+        if let Some(layers) = &mut self.layers {
+            for layer in catalog.iter().filter(|l| l.side.is_none() && l.purpose == LayerPurpose::Copper && !self.explicit_layers.contains(&l.id)) {
+                if self.inspection.net.is_some() {
+                    layers.insert(layer.id);
+                } else {
+                    layers.remove(&layer.id);
+                }
+            }
+        }
     }
 
     fn invalidate_scene_if(&mut self, changed: bool) {
@@ -242,10 +367,12 @@ impl State {
         let previous = self.camera;
         self.camera.set_view(orientation);
         if previous != self.camera {
+            #[cfg(not(target_arch = "wasm32"))]
             self.trace.clear_frames();
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn orientation(&self) -> Option<&'static str> {
         let mut iso = self.camera;
         iso.set_view(StandardView::Iso);
@@ -263,6 +390,7 @@ impl State {
         })
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_visibility(&mut self, filter: &str, visible: bool) -> Result<(), String> {
         let value = match filter {
             "substrate" => &mut self.visibility.substrate,
@@ -271,6 +399,7 @@ impl State {
             "smd" => &mut self.visibility.smd,
             "through_hole" => &mut self.visibility.through_hole,
             "vias" => &mut self.visibility.vias,
+            "components" => &mut self.visibility.components,
             "plating" => &mut self.visibility.plating,
             "layout_copper_colors" => &mut self.use_layout_copper,
             _ => return Err("Unknown 3D visibility filter.".into()),
@@ -280,6 +409,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
         let value = match card {
             "browser" => &mut self.browser_collapsed,
@@ -295,16 +425,118 @@ impl State {
     fn invalidate_scene(&mut self) {
         self.request = None;
         self.error = None;
+        #[cfg(not(target_arch = "wasm32"))]
         self.trace.clear_frames();
     }
 
     /// Fit the displayed board on the next paint with the pane's current aspect ratio.
     pub(crate) fn fit(&mut self) {
         self.fit = true;
+        self.frame = None;
+        self.zoom_notice = None;
+        #[cfg(not(target_arch = "wasm32"))]
         self.trace.clear_frames();
     }
 
+    /// The displayed substrate's box in the scene frame, once a board is displayed.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn substrate(&self) -> Option<Bounds> {
+        let center = self.stock.center();
+        (self.mesh.is_some() && !self.stock.is_empty()).then(|| Bounds { min: self.stock.min - center, max: self.stock.max - center })
+    }
+
+    /// The immutable board view and presentation of the frame currently on screen.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn displayed_frame(&self) -> Option<(BoardView<'_>, &FrameSource)> {
+        let source = self.frame_source.as_ref()?;
+        Some((source.project.board_view(source.request.target)?, source))
+    }
+
+    /// The footprint whose displayed part is under `pointer` on `canvas`, seen through this
+    /// pane's camera. Uses the displayed frame's snapshot, layer visibility and visibility
+    /// filters so picking matches what is on screen, including during partial frames and
+    /// replacement rebuilds. The substrate hides what is behind it unless it is hidden itself.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pick_at(&self, canvas: Rect, pointer: egui::Pos2) -> Option<u64> {
+        let substrate = self.substrate()?;
+        let (board, source) = self.displayed_frame()?;
+        let frame = source.request;
+        let (origin, direction) = self.camera.ray(
+            f64::from(pointer.x - canvas.left()),
+            f64::from(pointer.y - canvas.top()),
+            f64::from(canvas.width()),
+            f64::from(canvas.height()),
+        );
+        let bodied = self.bodies.as_deref().map(Bodies::footprints).unwrap_or_default();
+        let unbodied: BTreeSet<String> =
+            board.footprint_ids().filter(|id| pick::footprint_number(id).is_some_and(|footprint| !bodied.contains(&footprint))).collect();
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &unbodied);
+        pick::pick(
+            origin,
+            direction,
+            self.bodies.as_deref(),
+            &pads,
+            (frame.visibility.substrate && source.inspection.color(super::inspection::Tag::Substrate, None, [255; 4], None)[3] != 0)
+                .then_some(&substrate),
+            &source.openings,
+        )
+    }
+
+    /// The box around each of `footprints` as displayed: its bodies, or its visible lands
+    /// without one, resolved from the displayed frame's snapshot and presentation.
+    /// Avoids board geometry resolution when every highlighted footprint already has a body, and
+    /// resolves only unbodied highlighted footprints otherwise.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn selection_boxes(&self, footprints: &BTreeSet<u64>) -> Vec<Bounds> {
+        if footprints.is_empty() || self.substrate().is_none() {
+            return Vec::new();
+        }
+        let mut missing = BTreeSet::new();
+        let mut boxes = Vec::with_capacity(footprints.len());
+        for &footprint in footprints {
+            let bounds = self.bodies.as_deref().map_or(Bounds::EMPTY, |bodies| bodies.footprint_bounds(footprint));
+            if !bounds.is_empty() {
+                boxes.push(bounds);
+            } else {
+                missing.insert(pick::footprint_id(footprint));
+            }
+        }
+        if missing.is_empty() {
+            return boxes;
+        }
+        let Some((board, source)) = self.displayed_frame() else { return boxes };
+        let frame = source.request;
+        let pads = pick::pad_faces(board, &self.stock, self.copper_pass, frame.visible_layers, frame.visibility, &source.inspection, &missing);
+        pick::footprint_boxes(self.bodies.as_deref(), &pads, footprints)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn selection_frame(&self, highlight: &BTreeSet<u64>) -> Option<Bounds> {
+        let bounds = pick::union(&self.selection_boxes(highlight));
+        (!bounds.is_empty()).then_some(bounds)
+    }
+
+    /// The worker repaints on the next upload. Wait for it rather than losing a zoom
+    /// during import, but don't let a missing part trigger a surprise zoom on a later edit.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn take_selection_frame(&mut self, can_fit: bool) -> Result<Option<Bounds>, &'static str> {
+        let Some(parts) = &self.frame else { return Ok(None) };
+        if let Some(bounds) = self.selection_frame(parts) {
+            if !can_fit {
+                return Ok(None);
+            }
+            self.frame = None;
+            return Ok(Some(bounds));
+        }
+        if self.displayed.is_none() && self.error.is_none() {
+            return Ok(None);
+        }
+        self.frame = None;
+        Err("Cannot zoom: selection no longer visible")
+    }
+
     /// Describe this read-only presentation to live clients.
+    #[cfg(not(target_arch = "wasm32"))]
     fn inspect(&self, progress: Option<&str>) -> serde_json::Value {
         serde_json::json!({
             "board": self.target,
@@ -312,13 +544,14 @@ impl State {
             "visible_copper_layers": self.layers.as_ref().map(|layers| layers.difference(&self.surface_layers).collect::<Vec<_>>()),
             "visible_surface_layers": self.layers.as_ref().map(|layers| layers.intersection(&self.surface_layers).collect::<Vec<_>>()),
             "visibility": self.visibility,
+            "inspection":self.inspection,
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
             "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
-            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
+            "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
-            "ray_tracing": if !self.trace.enabled {"off"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
+            "ray_tracing": if !self.trace.enabled {"off"} else if self.inspection.active() {"paused"} else if self.trace.error.is_some() {"error"} else if self.trace.pending {"rendering"} else if self.trace.texture.is_none() {"settling"} else {"ready"},
             "ray_tracing_error": self.trace.error,
             "ray_tracing_progress": progress,
         })
@@ -338,6 +571,7 @@ type Built = Result<(Mesh, Option<gpu::Pipeline>), String>;
 struct PreviewJob {
     request: Request,
     receiver: mpsc::Receiver<(Built, Option<gpu::PreviewCache>)>,
+    partial: mpsc::Receiver<(Mesh, Option<gpu::Pipeline>)>,
     progress: Progress,
 }
 
@@ -348,6 +582,7 @@ pub(crate) struct Worker {
     render: Option<RenderState>,
     pending: Option<PreviewJob>,
     cache: Option<gpu::PreviewCache>,
+    #[cfg(not(target_arch = "wasm32"))]
     raytrace: raytrace::Worker,
 }
 
@@ -360,30 +595,59 @@ impl std::fmt::Debug for Worker {
 impl Worker {
     /// Retain the renderer device supplied by eframe without initializing any viewport shaders.
     pub(crate) fn new(render: Option<RenderState>) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
         let raytrace = raytrace::Worker::new(render.as_ref());
-        Self { render, raytrace, ..Self::default() }
+        Self {
+            render,
+            #[cfg(not(target_arch = "wasm32"))]
+            raytrace,
+            ..Self::default()
+        }
     }
 
     /// Start one job if the worker is idle. A busy pane retries against the latest snapshot.
-    fn start(&mut self, ctx: &Context, host: HostId, request: Request, input: SceneInput, needs_pipeline: bool) -> Result<bool, String> {
+    fn start(
+        &mut self,
+        ctx: &Context,
+        host: HostId,
+        request: Request,
+        input: SceneInput,
+        needs_pipeline: bool,
+        first_frame: bool,
+    ) -> Result<bool, String> {
         if self.pending.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
             return Ok(false);
         }
         let (tx, rx) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
         let render = self.render.clone().filter(|_| needs_pipeline);
         let progress = Progress::new(ctx, host, "Building board preview…");
         let background = progress.clone();
+        #[cfg(not(target_arch = "wasm32"))]
         let mut cache = self.cache.take();
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = browser::build(input, request, render, frames, &background, first_frame).await;
+            let _ = tx.send((result, None));
+            background.repaint();
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         std::thread::Builder::new()
             .name("pcbcraft-board-preview".into())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let mesh = build(&input, request, &mut cache)?;
                     let pipeline = render.as_ref().map(|render| {
                         background.report("Preparing 3D preview shaders…");
                         gpu::pipeline(render)
                     });
+                    background.report("Building board preview…");
+                    let mut publish = |mesh| {
+                        if frames.try_send((mesh, pipeline.clone())).is_ok() {
+                            background.report("Loading 3D components…");
+                        }
+                    };
+                    let mesh = build_progressive(&input, request, &mut cache, first_frame.then_some(&mut publish))?;
                     Ok((mesh, pipeline))
                 }))
                 .unwrap_or_else(|_| Err("The board render stopped before it completed.".into()));
@@ -391,7 +655,7 @@ impl Worker {
                 background.repaint();
             })
             .map_err(|error| format!("Could not start 3D rendering. {error}"))?;
-        self.pending = Some(PreviewJob { request, receiver: rx, progress });
+        self.pending = Some(PreviewJob { request, receiver: rx, partial, progress });
         Ok(true)
     }
 
@@ -401,24 +665,36 @@ impl Worker {
     }
 
     /// Release the worker after success, failure, or a job that exited before returning a result.
-    fn poll(&mut self) -> Option<(Request, Built)> {
+    fn poll(&mut self) -> Option<(Request, Built, bool)> {
         let pending = self.pending.as_ref()?;
         let result = match pending.receiver.try_recv() {
             Ok((result, cache)) => {
                 self.cache = cache;
                 result
             }
-            Err(mpsc::TryRecvError::Empty) => return None,
+            // A finished scene always wins over a queued intermediate frame.
+            Err(mpsc::TryRecvError::Empty) => return pending.partial.try_recv().ok().map(|frame| (pending.request, Ok(frame), false)),
             Err(mpsc::TryRecvError::Disconnected) => Err("The board render stopped before it completed.".into()),
         };
         let request = pending.request;
         self.pending = None;
-        Some((request, result))
+        Some((request, result, true))
     }
 }
 
-/// Resolve the captured board and keep SolidCore errors local to this preview.
+#[cfg(test)]
 fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCache>) -> Result<Mesh, String> {
+    build_progressive(input, request, cache, None)
+}
+
+/// Keep the complete scene in the worker. Partial frames own their upload buffers and
+/// never enter the geometry cache or become eligible for ray tracing.
+fn build_progressive(
+    input: &SceneInput,
+    request: Request,
+    cache: &mut Option<gpu::PreviewCache>,
+    publish: Option<&mut dyn FnMut(Mesh)>,
+) -> Result<Mesh, String> {
     let project = &input.project;
     let board = project.board_view(request.target).ok_or("This board is no longer available.")?;
     if cache.as_ref().is_none_or(|cache| !cache.matches(project, request)) {
@@ -426,15 +702,156 @@ fn build(input: &SceneInput, request: Request, cache: &mut Option<gpu::PreviewCa
     }
     let cache = cache.as_mut().ok_or("Board geometry is unavailable.")?;
     let (bounds, scene) = cache.scene(board, request, input.fill.as_deref(), &input.colors)?;
-    Ok(Mesh { bounds, thickness: cache.thickness, scene })
+    let thickness = cache.thickness;
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = publish;
+        Ok(Mesh { bounds, thickness, scene, skipped: false, net_applied: cache.inspection.net.is_some() })
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let mut publish = publish;
+        let stock = cache.stock_bounds();
+        let source =
+            FrameSource { inspection: cache.inspection.clone(), project: Arc::clone(project), request, openings: Arc::clone(&cache.openings) };
+        let mut last: Option<Instant> = None;
+        let bodies = request.visibility.components.then(|| {
+            cache.components(project, &input.catalog, input.bodies.as_deref(), |partial| {
+                let Some(send) = publish.as_mut() else { return };
+                if last.is_some_and(|time| time.elapsed() < Duration::from_millis(150)) {
+                    return;
+                }
+                send(pack_scene(source.clone(), bounds, stock, thickness, scene.clone(), Some(Arc::new(partial.clone()))));
+                last = Some(Instant::now());
+            })
+        });
+        Ok(pack_scene(source, bounds, stock, thickness, scene, bodies))
+    }
+}
+
+/// Append component geometry in the same order for intermediate and complete frames.
+/// Exclude fully transparent bodies from both bounds and picking so hits match the displayed mesh.
+fn pack_scene(
+    #[cfg(not(target_arch = "wasm32"))] source: FrameSource,
+    mut bounds: Bounds,
+    #[cfg(not(target_arch = "wasm32"))] stock: Bounds,
+    thickness: Thickness,
+    mut scene: GpuScene,
+    #[cfg(not(target_arch = "wasm32"))] bodies: Option<Arc<Bodies>>,
+    #[cfg(target_arch = "wasm32")] bodies: Option<&Bodies>,
+    #[cfg(target_arch = "wasm32")] net_applied: bool,
+) -> Mesh {
+    let slot = solidcraft_viewport_gpu::view::PaletteIndex(super::scene::Material::Component as u32);
+    let alpha = scene.palette.get(slot).map_or(255, |rgba| rgba[3]);
+    let bodies = bodies.filter(|_| alpha != 0);
+    if let Some(bodies) = &bodies {
+        bodies.visit(|points, normal, color| {
+            let slot = color.map_or(slot, |mut rgba| {
+                rgba[3] = alpha;
+                scene.color(rgba)
+            });
+            for p in points {
+                bounds.add(p);
+                match alpha {
+                    255 => scene.tri(gpu::vector(p), gpu::vector(normal), slot),
+                    _ => scene.trans_tri(gpu::vector(p), gpu::vector(normal), slot),
+                }
+            }
+        });
+    }
+    Mesh {
+        #[cfg(not(target_arch = "wasm32"))]
+        source,
+        #[cfg(not(target_arch = "wasm32"))]
+        stock,
+        #[cfg(not(target_arch = "wasm32"))]
+        bodies,
+        #[cfg(target_arch = "wasm32")]
+        net_applied,
+        #[cfg(target_arch = "wasm32")]
+        skipped: bodies.is_some_and(|b| b.skipped > 0),
+        bounds,
+        thickness,
+        scene,
+    }
 }
 
 impl PcbApp {
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn inspect_render_state(&self, state: &State) -> serde_json::Value {
         let progress = state.request.filter(|_| state.trace.pending).and_then(|request| self.render_worker.raytrace.progress(request));
         state.inspect(progress)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Describe 3D pane `id`, including the logical footprint selection projected to its board.
+    pub(crate) fn inspect_render(&self, id: ViewId, state: &State) -> serde_json::Value {
+        let mut inspection = self.inspect_render_state(state);
+        let requested = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership);
+        inspection["inspection"]["net"] = serde_json::json!(requested);
+        inspection["net_emphasis"] = serde_json::json!(state.net_emphasis(requested, &self.session));
+        inspection["selected_footprints"] = serde_json::json!(self.views.render_highlight(id, &self.session));
+        inspection
+    }
+
+    /// Select the part under `pointer` in the receiving PCB Layout pane. Shift adds the part
+    /// and Ctrl or Command toggles it in that pane's edit selection, not the schematic or report
+    /// highlights. A plain click selects only that part or clears the selection on empty space.
+    /// Selection is view state only and makes no undo step.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn click_render(
+        &mut self,
+        ctx: &Context,
+        id: ViewId,
+        canvas: Rect,
+        pointer: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> Result<(), String> {
+        let state = self.views.view(id).and_then(|view| view.render.as_ref()).ok_or("Choose a 3D render pane.")?;
+        // Pick at the displayed position, but a placement deleted during a rebuild is now empty space.
+        let hit = state.pick_at(canvas, pointer).filter(|&footprint| {
+            let board = state.target().and_then(|target| self.session.project()?.board_view(target));
+            board.and_then(|board| board.footprint_locked(&pick::footprint_id(footprint))).is_some()
+        });
+        // A modified miss stays a no-op even when there is no layout open.
+        let empty = BTreeSet::new();
+        let current = if hit.is_some() && (modifiers.shift || modifiers.ctrl || modifiers.command) {
+            self.views.render_edit_selection(id, &self.session)?
+        } else {
+            &empty
+        };
+        let Some(selection) = pick::clicked_selection(current, hit, modifiers) else {
+            return Ok(());
+        };
+        self.views.select_from_render(id, selection, &self.session, self.preferences.selection_follow)?;
+        self.repaint_editors(ctx);
+        Ok(())
+    }
+
+    /// Frame the parts 3D pane `id` highlights on its next paint, clear of the cards and the
+    /// navigation bar. The camera is view state only; the project and its history are unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn zoom_render_to_selection(&mut self, ctx: &Context, id: ViewId) -> Result<(), String> {
+        let highlight: BTreeSet<u64> = self.views.render_highlight(id, &self.session).iter().filter_map(|id| pick::footprint_number(id)).collect();
+        if highlight.is_empty() {
+            return Err("Select something in this view first".into());
+        }
+        let state = self.views.view_mut(id).and_then(|view| view.render.as_mut()).ok_or("The addressed view closed")?;
+        if state.selection_frame(&highlight).is_none() {
+            return Err("The 3D view has not shown the selected parts yet".into());
+        }
+        state.fit = false;
+        state.partial_fit = None;
+        state.frame = Some(highlight);
+        state.zoom_notice = None;
+        state.trace.clear_frames();
+        self.repaint_editors(ctx);
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Validate a live view command and invalidate changed preview settings. Busy editors,
+    /// unknown views and invalid presentation values return an error.
     pub(crate) fn set_render_presentation(&mut self, ctx: &Context, view: ViewId, command: &str, params: &serde_json::Value) -> Result<(), String> {
         if self.navigation_blocked() || self.files.busy() {
             return Err("Finish the current editor operation before changing the 3D presentation.".into());
@@ -448,6 +865,40 @@ impl PcbApp {
             "view.set_render_card" => {
                 state.set_card(params["card"].as_str().unwrap_or_default(), params["collapsed"].as_bool() == Some(true))?;
             }
+            "view.set_render_opacity" => {
+                let value = params["percent"].as_u64().filter(|n| *n <= 100).ok_or("Choose an opacity from 0 to 100.")? as u8;
+                let previous = state.inspection.clone();
+                match (params["layer"].as_str(), params["filter"].as_str()) {
+                    (Some(layer), None) => {
+                        let id = Uuid::parse_str(layer).map_err(|_| "Choose a renderable layer.")?;
+                        let board = state.target.and_then(|target| self.session.project()?.board_view(target)).ok_or("Choose a board to render.")?;
+                        if !super::scene::layers(board).iter().any(|layer| layer.id == id) {
+                            return Err("Unknown renderable layer on this view's board.".into());
+                        }
+                        if value == 100 {
+                            state.inspection.layers.remove(&id);
+                        } else {
+                            state.inspection.layers.insert(id, value);
+                        }
+                    }
+                    (None, Some(filter)) => {
+                        let o = &mut state.inspection.opacity;
+                        *match filter {
+                            "substrate" => &mut o.substrate,
+                            "tracks" => &mut o.tracks,
+                            "pours" => &mut o.pours,
+                            "smd" => &mut o.smd,
+                            "through_hole" => &mut o.through_hole,
+                            "vias" => &mut o.vias,
+                            "plating" => &mut o.plating,
+                            "components" => &mut o.components,
+                            _ => return Err("Unknown 3D visibility filter.".into()),
+                        } = value;
+                    }
+                    _ => return Err("Choose exactly one layer or filter.".into()),
+                }
+                state.invalidate_scene_if(previous != state.inspection);
+            }
             "view.set_render_visibility" => {
                 state.set_visibility(params["filter"].as_str().unwrap_or_default(), params["visible"].as_bool() == Some(true))?;
             }
@@ -457,6 +908,7 @@ impl PcbApp {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_render_layer(&mut self, ctx: &Context, view: ViewId, layer: &str, visible: bool) -> Result<(), String> {
         let project = self.session.project().ok_or("Open a project first.")?;
         let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D Render pane.")?;
@@ -530,8 +982,9 @@ impl PcbApp {
 
     /// Adopt only geometry that still matches the viewer and session. Retain camera on edits and undo.
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_image(ctx);
-        let Some((request, result)) = self.render_worker.poll() else { return };
+        let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
         {
@@ -540,8 +993,25 @@ impl PcbApp {
                 _ if !request.source_is_current(&self.session) => state.request = None,
                 Ok((mesh, pipeline)) => {
                     state.key = state.key.wrapping_add(1);
-                    state.displayed = Some(request);
-                    state.empty = mesh.scene.tris.is_empty();
+                    state.displayed = complete.then_some(request);
+                    if complete {
+                        // Refit the final bounds only if the user kept the automatic framing.
+                        state.fit |= state.partial_fit.take() == Some(state.camera);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        state.skipped = mesh.skipped;
+                        state.net_applied = mesh.net_applied;
+                    }
+                    state.empty = mesh.scene.tris.is_empty() && mesh.scene.trans.is_empty();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        // Picking and selection must follow the triangles on screen, even during import.
+                        state.bodies = mesh.bodies;
+                        state.stock = mesh.stock;
+                        state.frame_source = Some(mesh.source);
+                        state.copper_pass = pick::CopperPass::Raster;
+                    }
                     state.mesh = Some((mesh.bounds, mesh.thickness, Arc::new(Mutex::new(Some(mesh.scene)))));
                     state.error = None;
                     if let Some(pipeline) = pipeline {
@@ -551,6 +1021,13 @@ impl PcbApp {
                 Err(error) => {
                     state.displayed = None;
                     state.mesh = None;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        state.bodies = None;
+                        state.frame_source = None;
+                        state.stock = Bounds::EMPTY;
+                    }
+                    state.frame = None;
                     state.error = Some(error);
                 }
             }
@@ -560,6 +1037,7 @@ impl PcbApp {
 
     /// Enable or disable GPU tracing in the addressed pane. Navigation and history stay shared
     /// with the raster preview.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn board_image_action(&mut self, ctx: &Context, view: ViewId, action: &str) -> Result<(), String> {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before rendering.".into());
@@ -584,6 +1062,7 @@ impl PcbApp {
 
     /// Release the matching pane's pending frame when the worker exits. Publish images and
     /// errors only while tracing is enabled and the board and fill still match.
+    #[cfg(not(target_arch = "wasm32"))]
     fn poll_board_image(&mut self, ctx: &Context) {
         let Some(request) = self.render_worker.raytrace.request() else { return };
         let state = self
@@ -638,33 +1117,39 @@ impl PcbApp {
     }
 
     /// Paint the standard shell in a read-only host, with no PCB edit shortcuts.
-    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) {
+    pub(crate) fn render_frame(&mut self, ui: &mut Ui, integrated: bool) -> egui::Rect {
         let ctx = ui.ctx().clone();
         let enabled = matches!(self.dialog, Dialog::None) && !self.files.busy() && !self.project_action_pending();
         let previous = std::mem::replace(&mut self.integrated_titlebar, integrated);
         self.app_bar(ui, enabled);
         self.integrated_titlebar = previous;
+        #[cfg(not(target_arch = "wasm32"))]
         let main = self.views.host == self.views.main;
-        if main {
-            self.assistant_shortcuts(&ctx);
+        // Editor actions cannot run here, so their bindings never block the Assistant chords.
+        #[cfg(target_arch = "wasm32")]
+        let assistant_keys = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let assistant_keys = main && self.assistant_shortcuts(&ctx, &crate::keymap::inactive_outside_editors());
+        if enabled && !assistant_keys {
+            self.render_shortcuts(&ctx);
         }
-        ui.add_enabled_ui(enabled, |ui| {
-            self.render_ribbon(ui);
-            let area = ui.available_rect_before_wrap();
-            self.editor_workspace(ui, area);
-            if main {
-                self.host_assistant(&ctx, Some(area), false, self.session.project().is_some());
-            }
-        });
-        let dialog_host = self
-            .arrangement_dialog_host()
-            .or_else(|| self.rule_dialog_host())
-            .or_else(|| self.render_browse_host())
-            .or_else(|| self.window_dialog_host())
-            .unwrap_or(self.views.main);
+        let area = ui
+            .add_enabled_ui(enabled, |ui| {
+                self.render_ribbon(ui);
+                let area = ui.available_rect_before_wrap();
+                self.editor_workspace(ui, area);
+                #[cfg(not(target_arch = "wasm32"))]
+                if main {
+                    self.host_assistant(&ctx, Some(area), enabled, self.session.project().is_some());
+                }
+                area
+            })
+            .inner;
+        let dialog_host = self.dialog_host();
         if self.views.host == dialog_host {
             self.project_dialogs(&ctx);
         }
+        area
     }
 
     /// Offer board selection and Fit through the standard workspace ribbon.
@@ -673,8 +1158,11 @@ impl PcbApp {
         let id = self.views.active.id();
         let Some(state) = self.views.active.render.as_ref() else { return };
         let selected = state.target;
+        #[cfg(not(target_arch = "wasm32"))]
         let available = self.render_worker.raytrace.available();
+        #[cfg(not(target_arch = "wasm32"))]
         let enabled = state.trace.enabled;
+        #[cfg(not(target_arch = "wasm32"))]
         let toggle = RibbonTool {
             active: enabled,
             menu_check: Some(pcbcraft_chrome::menu::CheckKind::Toggle),
@@ -687,14 +1175,21 @@ impl PcbApp {
         };
         let tools = [
             tool(ToolIcon::Shared("folder"), "Browse…", "Choose a board in this project", self.session.project().is_some()),
-            tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()),
+            RibbonTool { shortcut: "F", ..tool(ToolIcon::Fit, "Fit", "Fit the board", state.mesh.is_some()) },
+            #[cfg(not(target_arch = "wasm32"))]
             toggle,
         ];
+        let search = self.command_search_shortcut();
         let mut action = None;
-        let response =
-            workspace::ribbon(ui, "3D render", &["View"], &mut 0, workspace::Workspaces { entries: &entries, ..crate::WORKSPACES }, &[], |ui, _| {
-                action = workspace::ribbon_group(ui, "Board", &tools)
-            });
+        let response = workspace::ribbon(
+            ui,
+            "3D render",
+            &["View"],
+            &mut 0,
+            workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
+            &[],
+            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+        );
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -711,6 +1206,7 @@ impl PcbApp {
                 });
             }
             Some(1) => self.fit_view(id),
+            #[cfg(not(target_arch = "wasm32"))]
             Some(2) => {
                 if let Err(error) = self.board_image_action(ui.ctx(), id, if enabled { "preview" } else { "render" })
                     && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
@@ -729,6 +1225,17 @@ impl PcbApp {
         let focused = self.views.active.id() == id;
         let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
         let mut bar_rect = Rect::NOTHING;
+        // The parts PCB Layout or the schematic selects on this board, and what the pointer asks
+        // of them; acted on once the pane's state is released.
+        #[cfg(not(target_arch = "wasm32"))]
+        let highlight: BTreeSet<u64> = self.views.render_highlight(id, &self.session).iter().filter_map(|id| pick::footprint_number(id)).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let follow = self.views.take_render_reveal(id, &self.session, self.preferences.selection_follow);
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut clicked = None;
+        let mut frame_selection = false;
+        let probe = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership.map(|index| (index, probe.name.clone())));
+        let mut net_choice = None;
         let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
@@ -743,11 +1250,17 @@ impl PcbApp {
         }
         let card_area = window_area.unwrap_or(canvas);
         let panel_id = ui.make_persistent_id(("3d_panels", host, id));
+        state.inspection.net = probe.as_ref().map(|(index, _)| *index);
         let mut browser = Rect::NOTHING;
         if focused {
             let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
             let (rect, toggle, board_choice) =
-                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target);
+                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
+                    if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
+                        let emphasis = state.net_emphasis(state.inspection.net, &self.session);
+                        net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);
+                    }
+                });
             browser = rect;
             state.browser_collapsed ^= toggle;
             if let Some(target) = board_choice {
@@ -779,15 +1292,24 @@ impl PcbApp {
             // Leave room for the filter card, then let the longer layer list use the rest.
             let filters_height = (available_height * 0.38).clamp(49., 214.);
             layer_area.max.y = layer_area.min.y + (available_height - filters_height).max(49.).min(available_height);
+            let mut opacity_menu = chrome::OpacityMenu {
+                modified: !state.inspection.layers.is_empty() || state.inspection.opacity != chrome::Opacity::default(),
+                reset: false,
+            };
             let visible_layers = state.layers.get_or_insert_default();
             let (rect, toggle, choice) = chrome::layers_card(
                 ui,
                 panel_id.with("layers"),
                 layer_area,
                 state.layers_collapsed,
-                visible_layers,
+                chrome::LayerSettings {
+                    menu: &mut opacity_menu,
+                    visible: visible_layers,
+                    substrate_visible: state.visibility.substrate,
+                    substrate_opacity: &mut state.inspection.opacity.substrate,
+                    opacity: &mut state.inspection.layers,
+                },
                 &layers,
-                state.visibility.substrate,
             );
             layers_panel = rect;
             state.layers_collapsed ^= toggle;
@@ -806,8 +1328,21 @@ impl PcbApp {
             let filters = &mut state.visibility;
             let previous = *filters;
             let previous_colors = state.use_layout_copper;
-            let (rect, toggle) =
-                chrome::visibility_card(ui, panel_id.with("filters"), panel_area, state.filters_collapsed, filters, &mut state.use_layout_copper);
+            let (rect, toggle) = chrome::visibility_card(
+                ui,
+                panel_id.with("filters"),
+                panel_area,
+                state.filters_collapsed,
+                filters,
+                &mut state.use_layout_copper,
+                &mut state.inspection.opacity,
+                &mut opacity_menu,
+            );
+            if opacity_menu.reset {
+                state.inspection.opacity = Default::default();
+                state.inspection.layers.clear();
+                ui.ctx().request_repaint();
+            }
             filters_panel = rect;
             state.filters_collapsed ^= toggle;
             if previous != *filters || previous_colors != state.use_layout_copper {
@@ -818,9 +1353,11 @@ impl PcbApp {
         let visible_layers = layers.iter().enumerate().fold(0, |visible, (index, (id, _, _))| {
             if state.layers.as_ref().is_some_and(|layers| layers.contains(id)) { visible | super::scene::layer_bit(index) } else { visible }
         });
-        let completed_fill = board.filter(|_| state.visibility.pours).and_then(|board| board.completed_zone_fill());
-        let colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
+        let completed_fill = board.filter(|_| state.visibility.pours || state.inspection.net.is_some()).and_then(|board| board.completed_zone_fill());
+        let mut colors = super::scene::Colors::from_layout(&catalog, &layers, state.use_layout_copper);
+        colors.1 = state.inspection.clone();
         if *state.colors != colors {
+            state.invalidate_scene();
             state.colors = Arc::new(colors);
             state.color_generation = state.color_generation.wrapping_add(1);
         }
@@ -828,12 +1365,19 @@ impl PcbApp {
             view: id,
             target,
             revision: self.session.revision(),
+            net_inspected: state.inspection.net.is_some(),
             fill_generation: completed_fill.as_ref().map(|(generation, _)| *generation),
+            library_generation: self.session.libraries().generation(),
             color_generation: state.color_generation,
             visible_layers,
             visibility: state.visibility,
         });
         let input = snapshot.as_ref().map(|project| SceneInput {
+            #[cfg(not(target_arch = "wasm32"))]
+            catalog: self.session.model_catalog(),
+            // Partial snapshots are for interaction only, not for reuse or ray tracing.
+            #[cfg(not(target_arch = "wasm32"))]
+            bodies: state.displayed.and(state.bodies.clone()),
             project: Arc::clone(project),
             fill: completed_fill.map(|(_, fill)| fill),
             colors: Arc::clone(&state.colors),
@@ -842,11 +1386,12 @@ impl PcbApp {
             && state.request != current
         {
             state.error = None;
+            #[cfg(not(target_arch = "wasm32"))]
             state.trace.clear_frames();
             if state.displayed == current {
                 state.request = current;
             } else {
-                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none()) {
+                match self.render_worker.start(ui.ctx(), host, request, input.clone(), state.pipeline.is_none(), state.mesh.is_none()) {
                     Ok(true) => state.request = current,
                     Ok(false) => {}
                     Err(error) => {
@@ -859,41 +1404,110 @@ impl PcbApp {
         let updating = current.is_some() && current != state.displayed;
         let tokens = Tokens::get();
         let painter = ui.painter().with_clip_rect(canvas);
-        solidcraft_viewport_egui::paint_background(&painter, canvas, tokens.canvas, tokens.board_canvas.lerp_to_gamma(tokens.canvas, 0.6));
+        solidcraft_viewport_egui::paint_background(
+            &painter,
+            canvas,
+            tokens.backdrop,
+            None,
+            pcbcraft_chrome::canvas_scheme::classic().background.lerp_to_gamma(tokens.backdrop, 0.6),
+        );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
-        // the view has no selection to frame. Fit and the notices keep above it.
-        let cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
-        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false);
+        // Zoom to Selection frames the parts the pane highlights. Fit and the notices keep above it.
+        let mut cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), cfg!(not(target_arch = "wasm32")));
+        cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
+        #[cfg(not(target_arch = "wasm32"))]
+        if follow
+            && !blocked
+            && !state.fit
+            && state.frame.is_none()
+            && let Some((bounds, _, _)) = &state.mesh
+        {
+            let boxes = state.selection_boxes(&highlight);
+            pan_to_selection(&mut state.camera, canvas, &cards, bounds, &boxes);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let selection_frame = if !state.fit && state.mesh.is_some() {
+            state.take_selection_frame(state.pipeline.is_some()).unwrap_or_else(|error| {
+                state.zoom_notice = Some((ui.input(|input| input.time) + 5.0, error));
+                None
+            })
+        } else {
+            None
+        };
+        let zoom_notice = state.zoom_notice.and_then(|(until, message)| {
+            let remaining = until - ui.input(|input| input.time);
+            if remaining <= 0.0 {
+                state.zoom_notice = None;
+                return None;
+            }
+            ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining));
+            Some(message)
+        });
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
             let nominal_thickness = *thickness == Thickness::NominalFallback;
+            #[cfg(not(target_arch = "wasm32"))]
+            let scene_bounds = *bounds;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
-            let dragging = navigate(ui, canvas, [browser, layers_panel, filters_panel, navigator], &mut state.camera);
+            let Gesture { dragging, click } = navigate(ui, canvas, &cards, &mut state.camera);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                clicked = click;
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = click;
             let compass_held = ui.is_enabled()
                 && ui.input(|input| input.pointer.primary_down() && input.pointer.press_origin().is_some_and(|origin| navigator.contains(origin)));
             let navigating = dragging || compass_held;
+            #[cfg(not(target_arch = "wasm32"))]
             let pixels_per_point = ui.ctx().pixels_per_point();
+            #[cfg(not(target_arch = "wasm32"))]
             let image_rect = canvas.round_to_pixels(pixels_per_point);
+            #[cfg(not(target_arch = "wasm32"))]
             let pixels = image_rect.size() * pixels_per_point;
             if std::mem::take(&mut state.fit) {
                 fit_clear(&mut state.camera, bounds, canvas, clear);
-            }
-            let pose = raytrace::Pose::for_viewport(state.camera, pixels);
-            if !navigating
-                && state.trace.submitted == Some(pose)
-                && let Some(texture) = &state.trace.texture
-            {
-                painter.image(texture.id(), image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                state.partial_fit = (state.displayed.is_none() && updating).then_some(state.camera);
             } else {
-                gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(frame) = selection_frame {
+                    fit_selection(&mut state.camera, &frame, canvas, &cards);
+                    state.partial_fit = None;
+                }
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            let pose = raytrace::Pose::for_viewport(state.camera, pixels);
+            #[cfg(not(target_arch = "wasm32"))]
+            let has_selection = {
+                state.copper_pass = if !state.inspection.active()
+                    && !navigating
+                    && state.trace.submitted == Some(pose)
+                    && let Some(texture) = &state.trace.texture
+                {
+                    painter.image(texture.id(), image_rect, Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+                    pick::CopperPass::Traced
+                } else {
+                    gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline);
+                    pick::CopperPass::Raster
+                };
+                let boxes = state.selection_boxes(&highlight);
+                for outline in selection_outlines(canvas, &state.camera, &scene_bounds, &boxes) {
+                    painter.add(egui::Shape::convex_polygon(outline, tokens.accent.gamma_multiply(0.2), egui::Stroke::new(1.5, tokens.accent)));
+                }
+                !boxes.is_empty()
+            };
+            #[cfg(target_arch = "wasm32")]
+            gpu::paint(ui, canvas, &state.camera, bounds, state.key, scene, pipeline, navigating);
+            #[cfg(target_arch = "wasm32")]
+            let has_selection = false;
             // Keep the same compass and input in both rendering modes.
             let (right, up, back) = state.camera.basis();
             let (view, orbit) = chrome::compass(ui, navigator, [array(right), array(up), array(back)], &mut state.compass_drag);
             if let Some(step) = orbit {
-                state.camera.orbit(step.dx, step.dy);
+                state.camera.orbit_unlimited(step.dx, step.dy);
                 ui.ctx().request_repaint();
             }
             if let Some(view) = view {
@@ -903,14 +1517,19 @@ impl PcbApp {
                         state.fit();
                     }
                     ViewAction::Snap { axis, .. } => snap_view(state, axis),
-                    // The compass offers Turn Around only with a hover label, and chrome passes none.
-                    ViewAction::TurnAround => {}
+                    ViewAction::TurnAround => {
+                        flip_board_view(&mut state.camera);
+                        #[cfg(not(target_arch = "wasm32"))]
+                        state.trace.clear_frames();
+                    }
                 }
                 ui.ctx().request_repaint();
             }
             bar_rect = bar.rect;
-            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
-                if navigate_bar(&mut state.camera, command) {
+            if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, has_selection, false) {
+                if command == canvas_navigation::Command::ZoomToSelection {
+                    frame_selection = true;
+                } else if navigate_bar(&mut state.camera, command) {
                     state.fit();
                 }
                 ui.ctx().request_repaint();
@@ -926,6 +1545,7 @@ impl PcbApp {
                     board.name(),
                     "",
                     [tokens.text, tokens.text_dim],
+                    None,
                 );
             }
             if nominal_thickness {
@@ -937,8 +1557,11 @@ impl PcbApp {
                     tokens.text_dim,
                 );
             }
+            #[cfg(not(target_arch = "wasm32"))]
             let trace = &mut state.trace;
+            #[cfg(not(target_arch = "wasm32"))]
             if trace.enabled
+                && !state.inspection.active()
                 && !updating
                 && !state.empty
                 && trace.error.is_none()
@@ -951,21 +1574,34 @@ impl PcbApp {
                 }
                 update_trace(ui.ctx(), &mut self.render_worker.raytrace, trace, host, request, input, now);
             }
-            if let Some(error) = &state.error {
+            if let Some(message) = zoom_notice {
+                paint_zoom_notice(ui, canvas, &cards, message);
+            } else if let Some(error) = &state.error {
                 chrome::render_notice(ui, notices, error, false);
             } else if updating {
                 let progress = self.render_worker.preview_progress(current).unwrap_or("Updating 3D preview…");
                 chrome::render_notice(ui, notices, progress, true);
             } else if state.empty {
                 chrome::render_notice(ui, notices, "No visible board geometry.", false);
-            } else if let Some(error) = &trace.error {
-                chrome::render_notice(ui, notices, error, false);
-            } else if trace.pending
-                && trace.submitted.is_some()
-                && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
-            {
-                chrome::render_notice(ui, notices, message, true);
+            } else {
+                #[cfg(target_arch = "wasm32")]
+                if state.skipped {
+                    chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(error) = &trace.error {
+                    chrome::render_notice(ui, notices, error, false);
+                } else if trace.pending
+                    && trace.submitted.is_some()
+                    && let Some(message) = current.and_then(|request| self.render_worker.raytrace.progress(request))
+                {
+                    chrome::render_notice(ui, notices, message, true);
+                } else if state.bodies.as_ref().is_some_and(|bodies| bodies.skipped > 0) {
+                    chrome::render_notice(ui, notices, "Some component models could not be displayed.", false);
+                }
             }
+        } else if let Some(message) = zoom_notice {
+            paint_zoom_notice(ui, canvas, &cards, message);
         } else {
             match (&state.error, state.target, &state.mesh) {
                 (Some(error), _, _) => chrome::render_notice(ui, canvas, error, false),
@@ -984,10 +1620,95 @@ impl PcbApp {
                 host.render_window_cards = Some((id, cards));
             }
         }
+        if let Some(choice) = net_choice {
+            if let Err(error) =
+                self.views.set_net_probe(id, &self.session, choice.map(crate::net_highlight::Source::Board), self.preferences.selection_follow)
+            {
+                self.message = Some(error);
+            }
+            self.repaint_editors(ui.ctx());
+        }
         if let Some(layer) = color_layer {
             self.begin_layer_color(id, layer.to_string());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some((pointer, modifiers)) = clicked
+            && let Err(error) = self.click_render(ui.ctx(), id, canvas, pointer, modifiers)
+        {
+            self.message = Some(error);
+        }
+        if frame_selection && let Err(error) = self.zoom_to_selection(ui.ctx(), id) {
+            self.message = Some(error);
+        }
         self.note_navigation_bar(bar_rect);
+    }
+}
+
+/// Unmodified keyboard shortcuts for the focused 3D render pane, matching [`StandardView`].
+const VIEW_SHORTCUTS: [(egui::Key, StandardView); 7] = [
+    (egui::Key::Num1, StandardView::Top),
+    (egui::Key::Num2, StandardView::Bottom),
+    (egui::Key::Num3, StandardView::Front),
+    (egui::Key::Num4, StandardView::Back),
+    (egui::Key::Num5, StandardView::Left),
+    (egui::Key::Num6, StandardView::Right),
+    (egui::Key::Num0, StandardView::Iso),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RenderShortcut {
+    Orient(StandardView),
+    Fit,
+}
+
+/// Consume one key press only when no modifier key is held (unlike `InputState::consume_key`,
+/// which ignores Shift on non-letter keys such as digits).
+fn consume_unmodified_key(input: &mut egui::InputState, key: egui::Key) -> bool {
+    let mut consumed = false;
+    input.events.retain(|event| {
+        if !consumed
+            && let egui::Event::Key { key: event_key, pressed: true, modifiers, .. } = event
+            && *event_key == key
+            && modifiers.matches_exact(egui::Modifiers::NONE)
+        {
+            consumed = true;
+            return false;
+        }
+        true
+    });
+    consumed
+}
+
+impl PcbApp {
+    /// Named-view and fit keyboard shortcuts for the focused 3D render pane.
+    fn render_shortcuts(&mut self, ctx: &Context) {
+        if !ctx.input(|input| input.focused) || self.navigation_blocked() || egui::Popup::is_any_open(ctx) || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let id = self.views.active.id();
+        let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
+        let action = ctx.input_mut(|input| {
+            if !input.modifiers.is_none() {
+                return None;
+            }
+            for (key, view) in VIEW_SHORTCUTS {
+                if consume_unmodified_key(input, key) {
+                    return Some(RenderShortcut::Orient(view));
+                }
+            }
+            consume_unmodified_key(input, egui::Key::F).then_some(RenderShortcut::Fit)
+        });
+        match action {
+            Some(RenderShortcut::Orient(view)) => {
+                state.orient(view);
+                self.repaint_editors(ctx);
+            }
+            Some(RenderShortcut::Fit) => {
+                state.fit();
+                self.repaint_editors(ctx);
+            }
+            None => {}
+        }
     }
 }
 
@@ -997,6 +1718,7 @@ fn tool(icon: ToolIcon, label: &'static str, description: &'static str, enabled:
 }
 
 /// Schedule at most one GPU frame while retaining the newest camera and canvas aspect.
+#[cfg(not(target_arch = "wasm32"))]
 fn update_trace(
     ctx: &Context,
     worker: &mut raytrace::Worker,
@@ -1028,6 +1750,58 @@ fn update_trace(
     }
 }
 
+/// Window-edge cards can cover a whole split pane. Paint above them without taking input.
+fn paint_zoom_notice(ui: &Ui, canvas: Rect, cards: &[Rect], message: &str) {
+    let pane = canvas.intersect(ui.clip_rect());
+    if !pane.is_positive() {
+        return;
+    }
+    let layer = egui::LayerId::new(egui::Order::Foreground, ui.make_persistent_id("zoom_notice"));
+    let painter = ui.ctx().layer_painter(layer).with_clip_rect(pane);
+    let t = Tokens::get();
+    let font = egui::FontId::proportional(t.font_body);
+    let text = painter.layout(message.to_owned(), font, t.text, (pane.width() - 24.0).max(1.0));
+    let size = text.size() + egui::vec2(20.0, 12.0);
+    let clear = workspace::catalog::uncovered(pane, cards);
+    let area = if clear.width() >= size.x && clear.height() >= size.y { clear } else { pane };
+    let y = (area.bottom() - 12.0 - size.y / 2.0).max(area.center().y);
+    let panel = Rect::from_center_size(egui::pos2(area.center().x, y), size);
+    painter.rect_filled(panel, t.radius_lg, t.panel);
+    painter.galley(panel.min + egui::vec2(10.0, 6.0), text, t.text);
+}
+
+/// Unlike board Fit, a selection can move off the canvas centre to clear floating controls.
+#[cfg(not(target_arch = "wasm32"))]
+fn fit_selection(camera: &mut Camera, bounds: &Bounds, canvas: Rect, cards: &[Rect]) {
+    let clear = workspace::catalog::uncovered(canvas, cards);
+    let frame = if clear.is_positive() { clear } else { canvas };
+    if !frame.is_positive() || !camera.fit_aspect(bounds, f64::from(frame.width() / frame.height())) {
+        return;
+    }
+    let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
+    let offset = frame.center() - canvas.center();
+    camera.zoom_at(h / f64::from(frame.height()), None);
+    // In perspective, near corners move farther than the target when panning. Check the
+    // projected box and widen the centred fit if the pan would clip a corner.
+    for _ in 0..4 {
+        let mut shifted = *camera;
+        shifted.pan(f64::from(offset.x), f64::from(offset.y), h);
+        let mut scale = 1.0_f64;
+        for corner in super::components::corners(bounds) {
+            if let Some((x, y, _)) = shifted.to_screen(corner, w, h, bounds.diagonal().max(1.0)) {
+                let delta = canvas.min + egui::vec2(x as f32, y as f32) - frame.center();
+                scale = scale.max(f64::from(2.0 * (delta.x.abs() / frame.width()).max(delta.y.abs() / frame.height())));
+            }
+        }
+        if scale <= 1.0 {
+            *camera = shifted;
+            return;
+        }
+        camera.zoom_at(scale * 1.05, None);
+    }
+    camera.pan(f64::from(offset.x), f64::from(offset.y), h);
+}
+
 /// Fit `bounds` inside `clear`, the part of `canvas` the navigation bar leaves free. The board's
 /// centre stays the camera target in the middle of the canvas, the orbit pivot, so the
 /// bounds are framed in the largest canvas-centred area inside `clear` and the view is widened
@@ -1043,8 +1817,33 @@ fn fit_clear(camera: &mut Camera, bounds: &Bounds, canvas: Rect, clear: Rect) {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+mod reveal;
+#[cfg(not(target_arch = "wasm32"))]
+use reveal::pan_to_selection;
+
+/// The screen outlines of `boxes` in the scene frame, seen through `camera` on `canvas`. A box
+/// with a corner behind the camera is left out; `scene` sizes the depth range only.
+#[cfg(not(target_arch = "wasm32"))]
+fn selection_outlines(canvas: Rect, camera: &Camera, scene: &Bounds, boxes: &[Bounds]) -> Vec<Vec<egui::Pos2>> {
+    let (w, h) = (f64::from(canvas.width()), f64::from(canvas.height()));
+    let radius = scene.diagonal().max(1.0);
+    boxes
+        .iter()
+        .filter_map(|bounds| {
+            let points = super::components::corners(bounds)
+                .into_iter()
+                .map(|corner| camera.to_screen(corner, w, h, radius).map(|(x, y, _)| canvas.min + egui::vec2(x as f32, y as f32)))
+                .collect::<Option<Vec<_>>>()?;
+            let outline = pick::hull(points);
+            (!outline.is_empty()).then_some(outline)
+        })
+        .collect()
+}
+
 /// Step the orbit camera's distance by the editors' zoom step for a navigation bar command;
 /// true when the command asks for Fit, which needs the displayed bounds and the pane's aspect.
+/// Zoom to Selection is the pane's own: it frames the highlighted parts.
 fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> bool {
     let step = f64::from(crate::canvas_camera::ZOOM_STEP);
     match command {
@@ -1056,12 +1855,22 @@ fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> boo
     false
 }
 
-/// Read pointer motion from this canvas only. Left drag orbits, middle drag pans.
-fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> bool {
+/// What the pointer did on the canvas in one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Gesture {
+    /// A canvas drag is under way, so the view is moving.
+    dragging: bool,
+    /// Where a primary click landed clear of the controls, with the modifiers held.
+    click: Option<(egui::Pos2, egui::Modifiers)>,
+}
+
+/// Read pointer motion from this canvas only. Left drag orbits, middle drag pans, and a left
+/// click that does not move past the drag threshold is reported for picking.
+fn navigate(ui: &Ui, canvas: Rect, controls: &[Rect], camera: &mut Camera) -> Gesture {
     if !ui.is_enabled() {
-        return false;
+        return Gesture::default();
     }
-    let response = ui.interact(canvas, ui.scope_id().with("orbit_board"), egui::Sense::drag());
+    let response = ui.interact(canvas, ui.scope_id().with("orbit_board"), egui::Sense::click_and_drag());
     let (origin, hovered, scroll, button_held) = ui.input(|input| {
         (
             input.pointer.press_origin(),
@@ -1075,7 +1884,7 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if canvas_gesture {
         let d = response.drag_delta();
         if response.dragged_by(egui::PointerButton::Primary) {
-            camera.orbit(f64::from(d.x), f64::from(d.y));
+            camera.orbit_unlimited(f64::from(d.x), f64::from(d.y));
         } else if response.dragged_by(egui::PointerButton::Middle) {
             camera.pan(f64::from(d.x), f64::from(d.y), f64::from(canvas.height()));
         }
@@ -1083,7 +1892,20 @@ fn navigate(ui: &Ui, canvas: Rect, controls: [Rect; 4], camera: &mut Camera) -> 
     if response.contains_pointer() && hovered.is_some_and(|point| !over_controls(point)) && scroll != 0.0 {
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
-    button_held && response.is_pointer_button_down_on() && canvas_gesture
+    // egui clears press_origin on release. The response owns the click; exclude overlays
+    // at its interaction position rather than requiring a button still held down.
+    let click = response
+        .clicked_by(egui::PointerButton::Primary)
+        .then(|| response.interact_pointer_pos())
+        .flatten()
+        .filter(|&point| !over_controls(point))
+        .map(|point| (point, ui.input(|input| input.modifiers)));
+    Gesture { dragging: button_held && response.is_pointer_button_down_on() && canvas_gesture, click }
+}
+
+/// Look from the opposite side without changing the pivot, magnification or screen up.
+fn flip_board_view(camera: &mut Camera) {
+    camera.rotate_in_view(solidcore_record::Vec3::new(0., std::f64::consts::PI, 0.));
 }
 
 /// Match the shared compass gesture by reversing when the selected axis already faces the camera.
@@ -1112,9 +1934,12 @@ pub(crate) fn wait_for_preview(h: &mut egui_kittest::Harness<'_, PcbApp>) {
 }
 
 /// Wait for the requested presentation when an older result is already on screen.
+///
+/// Panics after 30 s. The deadline only guards against a hung worker; fill previews take
+/// several seconds while the full app suite runs in parallel.
 #[cfg(test)]
 fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches: impl Fn(Request) -> bool) {
-    let until = Instant::now() + Duration::from_secs(5);
+    let until = Instant::now() + Duration::from_secs(30);
     loop {
         h.step();
         let app = h.state();
@@ -1135,6 +1960,7 @@ fn wait_for_preview_matching(h: &mut egui_kittest::Harness<'_, PcbApp>, matches:
 
 #[cfg(test)]
 mod tests {
+    mod populated;
     use super::super::copper;
     use super::*;
     use crate::tests::{click, click_canvas_at, harness, queue_click, resistor_at_origin, resistor_with_board_at_origin};
@@ -1150,6 +1976,21 @@ mod tests {
     use serde_json::json;
     use solidcore_record::Vec3;
 
+    #[test]
+    fn flip_view_reverses_the_camera_and_preserves_screen_up() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        for view in [StandardView::Top, StandardView::Iso, StandardView::Bottom] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            let (_, up, back) = camera.basis();
+            flip_board_view(&mut camera);
+            let (_, flipped_up, flipped_back) = camera.basis();
+            assert!(up.dot(flipped_up) > 0.99999 && back.dot(flipped_back) < -0.99999);
+            flip_board_view(&mut camera);
+            assert!(back.dot(camera.basis().2) > 0.99999);
+        }
+    }
+
     /// The bar's zoom steps move the orbit camera by the editors' step and back; Fit is left to
     /// the pane, which knows the displayed bounds.
     #[test]
@@ -1162,6 +2003,56 @@ mod tests {
         assert!((camera.distance - 10.0).abs() < 1e-9, "{}", camera.distance);
         assert!(navigate_bar(&mut camera, Command::Fit));
         assert!((camera.distance - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn zoom_notice_wraps_above_filters_in_a_narrow_split() {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 300.0));
+        let pane = Rect::from_min_max(egui::pos2(780.0, 0.0), screen.max);
+        let layers = Rect::from_min_max(egui::pos2(700.0, 0.0), egui::pos2(960.0, 150.0));
+        let filters = Rect::from_min_max(egui::pos2(700.0, 150.0), screen.max);
+        let message = "Cannot zoom: selection no longer visible";
+        let input = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+        let mut output = Context::default().run_ui(input, |ui| {
+            paint_zoom_notice(ui, pane, &[layers, filters], message);
+            let layer = egui::LayerId::new(egui::Order::Middle, ui.make_persistent_id("filters"));
+            ui.ctx().layer_painter(layer).rect_filled(filters, 0.0, egui::Color32::RED);
+        });
+        // This shape-only pass has no renderer to consume the font atlas update.
+        output.textures_delta.clear();
+        let mut saw_card = false;
+        for shape in &output.shapes {
+            match &shape.shape {
+                egui::Shape::Rect(rect) if rect.rect == filters => saw_card = true,
+                egui::Shape::Text(text) if text.galley.text() == message => {
+                    let bounds = text.visual_bounding_rect();
+                    assert!(saw_card && filters.contains_rect(bounds));
+                    assert!(pane.contains_rect(shape.clip_rect) && shape.clip_rect.contains_rect(bounds));
+                    assert!(text.galley.rows.len() > 1);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("missing zoom notice");
+    }
+
+    #[test]
+    fn selection_frames_beside_a_card_covering_the_canvas_center() {
+        let canvas = Rect::from_min_size(egui::pos2(100., 50.), egui::vec2(800., 600.));
+        let card = Rect::from_min_max(canvas.min, egui::pos2(550., 650.));
+        let bar = Rect::from_min_max(egui::pos2(550., 570.), canvas.max);
+        let overlay = Rect::from_min_max(egui::pos2(700., 50.), egui::pos2(900., 150.));
+        let cards = [card, bar, overlay];
+        let clear = workspace::catalog::uncovered(canvas, &cards);
+        let bounds = Bounds { min: Vec3::new(-2., -1., 0.), max: Vec3::new(2., 1., 4.) };
+        for view in [StandardView::Top, StandardView::Bottom, StandardView::Iso] {
+            let mut camera = Camera::default();
+            camera.set_view(view);
+            fit_selection(&mut camera, &bounds, canvas, &cards);
+            let outline = selection_outlines(canvas, &camera, &bounds, &[bounds]);
+            assert!(clear.contains_rect(Rect::from_points(&outline[0])));
+        }
     }
 
     /// Fit frames the board inside the area the bar leaves clear, not behind the bar, and keeps
@@ -1232,17 +2123,19 @@ mod tests {
         for (id, params) in [
             ("view.center", json!({"view":view,"at":{"x_nm":0,"y_nm":0}})),
             ("view.zoom", json!({"view":view,"zoom_percent":200})),
-            ("view.zoom_to_selection", json!({"view":view})),
             ("view.set_render_orientation", json!({"view":schematic.0,"orientation":"top"})),
         ] {
             assert!(run(app, id, params).is_err(), "{id} should refuse the addressed workspace");
         }
+        // The pane frames its highlighted parts; with nothing selected it refuses like a canvas.
+        assert_eq!(run(app, "view.zoom_to_selection", json!({"view":view})), Err("Select something in this view first".to_owned()));
+        assert!(app.views.view(render).unwrap().render.as_ref().unwrap().frame.is_none());
         assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().camera, camera);
         for card in ["browser", "layers", "visibility_filters"] {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
-        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "plating"] {
+        for filter in ["substrate", "tracks", "pours", "smd", "through_hole", "vias", "components", "plating"] {
             run(app, "view.set_render_visibility", json!({"view":view,"filter":filter,"visible":false})).unwrap();
         }
         run(app, "view.set_render_visibility", json!({"view":view,"filter":"layout_copper_colors","visible":true})).unwrap();
@@ -1262,7 +2155,7 @@ mod tests {
         assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
         assert_eq!(
             inspected["visibility"],
-            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false})
+            json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})
         );
         assert_eq!(inspected["layout_copper_colors"], true);
         assert_eq!(inspected["orientation"], "right");
@@ -1271,7 +2164,9 @@ mod tests {
             view: render,
             target,
             revision: app.session.revision(),
+            net_inspected: false,
             fill_generation: None,
+            library_generation: 0,
             color_generation: 0,
             visible_layers: 0,
             visibility: Visibility::default(),
@@ -1293,6 +2188,484 @@ mod tests {
         assert_eq!(app.session.inspect(), project_before);
     }
 
+    /// The nearest pan brings the whole outline to the viewport edge rather than centring it.
+    #[test]
+    fn render_follow_pans_only_to_the_nearest_clear_edge() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
+        let bar = Rect::from_min_max(egui::pos2(0., 240.), canvas.max);
+        let bounds = Bounds { min: Vec3::new(-2., -1., 0.), max: Vec3::new(2., 1., 2.) };
+        let mut camera = Camera { distance: 50., ..Camera::default() };
+        camera.pan(800., 600., 300.);
+        pan_to_selection(&mut camera, canvas, &[bar], &bounds, &[bounds]);
+        let outline = selection_outlines(canvas, &camera, &bounds, &[bounds]);
+        let rect = Rect::from_points(&outline[0]);
+        assert!(canvas.expand(0.01).contains_rect(rect));
+        assert!((rect.right() - canvas.right()).abs() < 0.01);
+        assert!((rect.bottom() - bar.top()).abs() < 0.01);
+    }
+
+    #[test]
+    fn render_follow_uses_the_space_beside_partial_overlays() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 600.));
+        let compass = Rect::from_min_max(egui::pos2(870., 8.), egui::pos2(992., 130.));
+        let bar = Rect::from_min_max(egui::pos2(350., 540.), egui::pos2(650., 600.));
+        let bounds = Bounds { min: Vec3::new(-1., -1., 0.), max: Vec3::new(1., 1., 0.) };
+        let mut camera = Camera { distance: 100., ..Camera::default() };
+        camera.set_view(StandardView::Top);
+        camera.pan(600., 0., 600.);
+        pan_to_selection(&mut camera, canvas, &[compass, bar], &bounds, &[bounds]);
+        let rect = Rect::from_points(&selection_outlines(canvas, &camera, &bounds, &[bounds])[0]);
+        assert!((rect.right() - canvas.right()).abs() < 0.01);
+        assert!((rect.center().y - canvas.center().y).abs() < 0.01);
+
+        let other = Bounds { min: Vec3::new(-11., -1., 0.), max: Vec3::new(-9., 1., 0.) };
+        let parts = [bounds, other];
+        let outlines = selection_outlines(canvas, &camera, &bounds, &parts);
+        let left = Rect::from_points(&outlines[1]);
+        let between = Rect::from_min_max(egui::pos2(left.right() + 1., 0.), egui::pos2(rect.left() - 1., 600.));
+        assert!(between.is_positive() && canvas.contains_rect(left));
+        let before = camera;
+        pan_to_selection(&mut camera, canvas, &[between], &bounds, &parts);
+        assert_eq!(camera, before);
+    }
+
+    #[test]
+    fn render_follow_ignores_empty_corners_of_an_oblique_outline() {
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000., 600.));
+        let bounds = Bounds { min: Vec3::new(-4., -4., 0.), max: Vec3::new(4., 4., 0.) };
+        let mut away = Camera { distance: 100., ..Camera::default() };
+        away.set_view(StandardView::Iso);
+        away.pan(800., 0., 600.);
+        let mut visible = away;
+        pan_to_selection(&mut visible, canvas, &[], &bounds, &[bounds]);
+        assert_ne!(visible, away);
+        let outline = &selection_outlines(canvas, &visible, &bounds, &[bounds])[0];
+        let rect = Rect::from_points(outline);
+        // A floating control clips the top right of the enclosing rectangle, not the diamond.
+        let corner = rect.right_top() + egui::vec2(-0.1 * rect.width(), 0.1 * rect.height());
+        let card = Rect::from_min_max(egui::pos2(corner.x, canvas.top()), egui::pos2(canvas.right(), corner.y));
+        assert!(rect.intersect(card).is_positive());
+        assert!(outline.iter().all(|p| p.x < corner.x || p.y > corner.y));
+        let mut camera = visible;
+        pan_to_selection(&mut camera, canvas, &[card], &bounds, &[bounds]);
+        assert_eq!(camera, visible);
+        pan_to_selection(&mut away, canvas, &[card], &bounds, &[bounds]);
+        assert_eq!(away, visible, "no extra displacement beyond the nearest canvas edge");
+    }
+
+    #[test]
+    fn render_follow_waits_for_a_restored_placement_in_the_replacement_preview() {
+        use crate::{editor_view::Workspace, preferences::SelectionFollow};
+        let mut h = harness();
+        h.state_mut().start_new_project_in(Workspace::Board);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        populated::populate(&mut app.session);
+        let [front, _] = populated::placements(&app.session);
+        let delete = json!({"footprints":[pick::footprint_id(front)],"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::DELETE_FOOTPRINTS, &delete).unwrap();
+        let layout = app.views.active.id();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        wait_for_preview(&mut h);
+        let app = h.state_mut();
+        let render = app.views.active.id();
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.camera.set_view(StandardView::Top);
+        state.camera.pan(4000., 0., 600.);
+        let away = state.camera;
+        assert!(state.selection_boxes(&BTreeSet::from([front])).is_empty());
+        app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        app.preferences.selection_follow = SelectionFollow::Both;
+        let params = json!({"view":layout.0,"footprints":[pick::footprint_id(front)]});
+        app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        assert_eq!(app.zoom_render_to_selection(&ctx, render).unwrap_err(), "The 3D view has not shown the selected parts yet");
+        assert!(app.views.active.render.as_ref().unwrap().frame.is_none());
+        assert!(app.views.reveal_needs_repaint(), "wake a recipient painted before its source");
+        for _ in 0..2 {
+            assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+            assert_ne!(app.views.pending_reveals(), 0);
+            assert!(!app.views.reveal_needs_repaint(), "waiting for the worker must not wake unrelated hosts");
+        }
+        app.views.active.render.as_mut().unwrap().camera.pan(100., 0., 600.);
+        assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+        assert_eq!(app.views.pending_reveals(), 0, "manual navigation cancels the deferred pan");
+        app.views.active.render.as_mut().unwrap().camera = away;
+        app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        assert!(app.views.reveal_needs_repaint(), "a new selection needs its own wake");
+        assert!(!app.views.take_render_reveal(render, &app.session, SelectionFollow::Both));
+        assert!(!app.views.reveal_needs_repaint());
+        wait_for_preview(&mut h);
+        let state = h.state_mut().views.active.render.as_mut().unwrap();
+        assert_ne!(state.camera, away);
+        state.camera = away;
+        h.step();
+        assert_eq!(h.state().views.active.render.as_ref().unwrap().camera, away);
+    }
+
+    /// A PCB or schematic selection may reveal the part once, not lock the camera to it.
+    #[test]
+    fn render_follows_selection_once_without_zoom_or_focus_changes() {
+        use crate::{editor_view::Workspace, preferences::SelectionFollow::*};
+        let mut h = harness();
+        h.state_mut().start_new_project_in(Workspace::Board);
+        populated::populate(&mut h.state_mut().session);
+        let ctx = h.ctx.clone();
+        let layout = h.state().views.active.id();
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let render = h.state().views.active.id();
+        wait_for_preview(&mut h);
+        let [front, _] = populated::placements(&h.state().session);
+        let camera = |app: &PcbApp| app.views.view(render).unwrap().render.as_ref().unwrap().camera;
+        let app = h.state_mut();
+        let state = app.views.active.render.as_mut().unwrap();
+        let bounds = state.bodies.as_ref().unwrap().footprint_bounds(front);
+        state.camera.set_view(StandardView::Top);
+        state.camera.target = bounds.center();
+        state.camera.distance = 100.0;
+        state.fit = false;
+        let centered = state.camera;
+        let mut away = centered;
+        away.pan(4000., 0., 600.);
+        let select = |app: &mut PcbApp| {
+            let params = json!({"view":layout.0,"footprints":[pick::footprint_id(front)]});
+            app.run_window_command(&ctx, "view.select_footprints", &params).unwrap();
+        };
+        assert_eq!(app.views.primary(), layout);
+        app.activate_editor(&ctx, layout);
+        let set_camera = |app: &mut PcbApp, camera| app.views.view_mut(render).unwrap().render.as_mut().unwrap().camera = camera;
+        for (policy, follows) in [(Off, false), (PrimaryFollowsSecondary, false), (SecondaryFollowsPrimary, true), (Both, true)] {
+            let app = h.state_mut();
+            app.preferences.selection_follow = policy;
+            set_camera(app, away);
+            select(app);
+            h.step();
+            let after = camera(h.state());
+            assert_eq!(after != away, follows, "{policy:?}");
+            assert_eq!(Camera { target: away.target, ..after }, away);
+            assert_eq!(h.state().views.active.id(), layout);
+
+            set_camera(h.state_mut(), away);
+            h.step();
+            assert_eq!(camera(h.state()), away, "{policy:?}: no second pan without another selection");
+            set_camera(h.state_mut(), centered);
+            select(h.state_mut());
+            h.step();
+            assert_eq!(camera(h.state()), centered, "{policy:?}: already visible");
+        }
+
+        let app = h.state_mut();
+        set_camera(app, away);
+        let symbol = app.session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        let params = json!({"view":layout.0,"items":{"symbols":[symbol],"wires":[]}});
+        app.run_window_command(&ctx, "view.select", &params).unwrap();
+        h.step();
+        assert_ne!(camera(h.state()), away);
+        assert_eq!(Camera { target: away.target, ..camera(h.state()) }, away);
+        assert_eq!(h.state().views.active.id(), layout);
+    }
+
+    /// Inspecting a pin without a footprint must not reveal the symbol selected beside it.
+    #[test]
+    fn render_follow_does_not_fall_back_to_a_kept_symbol_during_inspection() {
+        use crate::{editor_view::Workspace, preferences::SelectionFollow};
+        use pcbcraft_engine::board::correspondence::{Source, TerminalTarget};
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.start_new_project_in(Workspace::Board);
+        populated::populate(&mut app.session);
+        let symbol = app.session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        let add = json!({"definition":"resistor","x_nm":20000000,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_SYMBOL, &add).unwrap();
+        let project = app.session.project().unwrap();
+        let terminal = project.symbols().last().unwrap().terminals()[0];
+        let pin = Source::Terminal(TerminalTarget { sheet: project.sheet_target(), terminal });
+        let layout = app.views.active.id();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        wait_for_preview(&mut h);
+        let app = h.state_mut();
+        app.activate_editor(&ctx, layout);
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        app.set_selection_filters(layout, &json!({"symbols":true,"pins":true})).unwrap();
+        app.preferences.selection_follow = SelectionFollow::Both;
+        let params = json!({"view":layout.0,"items":{"symbols":[symbol],"wires":[]}});
+        app.run_window_command(&ctx, "view.select", &params).unwrap();
+        h.step();
+        let app = h.state_mut();
+        let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+        state.fit = false;
+        state.camera.set_view(StandardView::Top);
+        state.camera.pan(4000., 0., 600.);
+        let away = state.camera;
+        let camera = |app: &PcbApp| app.views.view(render).unwrap().render.as_ref().unwrap().camera;
+        app.select_inspection(layout, vec![pin], "add").unwrap();
+        h.step();
+        assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+        assert_eq!(camera(h.state()), away);
+
+        // An additive pick restores the prior inspection after scheduling the edit selection.
+        let app = h.state_mut();
+        let inspection = app.views.active.inspection.clone();
+        assert_eq!(inspection, [pin]);
+        app.run_window_command(&ctx, "view.select", &params).unwrap();
+        app.views.active.inspection = inspection;
+        h.step();
+        assert_eq!(camera(h.state()), away);
+        h.state_mut().select_inspection(layout, vec![pin], "toggle").unwrap();
+        h.step();
+        assert_eq!(camera(h.state()), away);
+        h.state_mut().run_window_command(&ctx, "view.select", &params).unwrap();
+        h.step();
+        assert_ne!(camera(h.state()), away);
+        h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap().camera = away;
+        h.step();
+        assert_eq!(camera(h.state()), away);
+    }
+
+    /// Clicking a part in the 3D view selects its footprint in PCB Layout as view state only; the
+    /// pane highlights and frames what PCB Layout or the schematic selects on its board, and
+    /// agents reach the same selection through `view.select_footprints` on the pane.
+    #[test]
+    fn render_clicks_select_footprints_in_pcb_layout() {
+        use crate::editor_view::Workspace;
+        let mut h = harness();
+        h.state_mut().start_new_project_in(Workspace::Board);
+        populated::populate(&mut h.state_mut().session);
+        let ctx = h.ctx.clone();
+        let layout = h.state().views.active.id();
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let render = h.state().views.active.id();
+        assert_ne!(render, layout);
+        wait_for_preview(&mut h);
+        let [front, back] = populated::placements(&h.state().session);
+        let app = h.state_mut();
+        let (project_before, revision) = (app.session.inspect(), app.session.revision());
+        let canvas = Rect::from_min_size(egui::pos2(100., 50.), egui::vec2(800., 600.));
+        // Where the centre of a part's face toward the camera shows when looking from `view`.
+        let aim = |app: &mut PcbApp, footprint: u64, view: StandardView| {
+            let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+            let bounds = state.mesh.as_ref().unwrap().0;
+            state.camera.set_view(view);
+            fit_clear(&mut state.camera, &bounds, canvas, canvas);
+            let part = state.bodies.as_ref().unwrap().footprint_bounds(footprint);
+            let z = if state.camera.basis().2.z > 0. { part.max.z } else { part.min.z };
+            let (x, y, _) = state.camera.to_screen(Vec3::new(part.center().x, part.center().y, z), 800., 600., bounds.diagonal()).unwrap();
+            canvas.min + egui::vec2(x as f32, y as f32)
+        };
+        let ids = |numbers: &[u64]| numbers.iter().map(|&number| pick::footprint_id(number)).collect::<BTreeSet<_>>();
+        let selected = |app: &PcbApp| app.views.view(layout).unwrap().board.probe_footprints();
+
+        let top = aim(app, front, StandardView::Top);
+        let input_ctx = Context::default();
+        let mut pointer_frame = |events, controls: &[Rect]| {
+            let mut click = None;
+            let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
+            let mut output = input_ctx.run_ui(input, |ui| {
+                let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+                click = navigate(ui, canvas, controls, &mut state.camera).click;
+            });
+            output.textures_delta.clear();
+            click
+        };
+        let button =
+            |pressed| egui::Event::PointerButton { pos: top, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        // Register the canvas, then press and release on separate frames, first under a card.
+        let card = [Rect::from_center_size(top, egui::vec2(20., 20.))];
+        assert!(pointer_frame(vec![egui::Event::PointerMoved(top)], &card).is_none());
+        assert!(pointer_frame(vec![button(true)], &card).is_none());
+        assert!(pointer_frame(vec![button(false)], &card).is_none());
+        assert!(pointer_frame(vec![button(true)], &[]).is_none());
+        let (point, modifiers) = pointer_frame(vec![button(false)], &[]).expect("a canvas click on release");
+        app.click_render(&ctx, render, canvas, point, modifiers).unwrap();
+        assert_eq!(selected(app), ids(&[front]));
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        let bottom = aim(app, back, StandardView::Bottom);
+        app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::SHIFT).unwrap();
+        assert_eq!(selected(app), ids(&[front, back]), "Shift adds the part under the pointer");
+        app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::COMMAND).unwrap();
+        assert_eq!(selected(app), ids(&[front]), "Command removes a selected part");
+        // From below the board hides the top part, so a plain click there selects nothing.
+        let hidden = aim(app, front, StandardView::Bottom);
+        app.click_render(&ctx, render, canvas, hidden, egui::Modifiers::NONE).unwrap();
+        assert!(selected(app).is_empty());
+        assert_eq!((app.session.inspect(), app.session.revision()), (project_before.clone(), revision), "selection is view state");
+
+        let run = |app: &mut PcbApp, id: &str, params: serde_json::Value| app.run_window_command(&ctx, id, &params);
+        run(app, "view.select_footprints", json!({"view":render.0,"footprints":[pick::footprint_id(back)]})).unwrap();
+        assert_eq!(selected(app), ids(&[back]));
+        let inspection = crate::window_commands::inspect_editor(app);
+        let inspected = &inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == render.0).unwrap()["render"];
+        assert_eq!(inspected["selected_footprints"], json!([pick::footprint_id(back)]));
+        let unknown = json!(["footprint-999999"]);
+        assert_eq!(
+            run(app, "view.select_footprints", json!({"view":render.0,"footprints":unknown})),
+            run(app, "view.select_footprints", json!({"view":layout.0,"footprints":unknown})),
+            "the pane refuses as PCB Layout does"
+        );
+        let reference = run(app, "view.select_footprints", json!({"view":render.0,"footprints":[pick::footprint_id(back)],"element":"reference"}));
+        assert!(reference.unwrap_err().contains("needs a PCB view"));
+        assert_eq!(selected(app), ids(&[back]));
+
+        // Zoom to Selection frames the highlighted part's box on the pane's next paint, and a
+        // subsequent Fit or compass Home clears the pending selection frame (and vice versa).
+        let camera = app.views.view(render).unwrap().render.as_ref().unwrap().camera;
+        run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.frame, Some(BTreeSet::from([back])));
+        assert_eq!(state.selection_frame(state.frame.as_ref().unwrap()), Some(state.bodies.as_ref().unwrap().footprint_bounds(back)));
+        assert!(!state.fit);
+        assert_eq!(state.camera, camera);
+        run(app, "view.fit", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit, "view.fit must request a board fit");
+        assert!(state.frame.is_none(), "view.fit must clear a pending Zoom to Selection frame");
+        run(app, "view.zoom_to_selection", json!({"view":render.0})).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.frame, Some(BTreeSet::from([back])));
+        assert!(!state.fit, "view.zoom_to_selection must clear a pending board fit");
+        assert!(state.partial_fit.is_none());
+        // Direct State::fit (used by compass Home, nav bar Fit and F key) also clears state.frame.
+        app.views.view_mut(render).unwrap().render.as_mut().unwrap().fit();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit);
+        assert!(state.frame.is_none());
+
+        // The highlight keeps its part through a move and its undo.
+        let moved = json!({"footprint":pick::footprint_id(back),"x_nm":0,"y_nm":20000000,"rotation":0,"side":"back","expected_revision":app.session.revision()});
+        app.session.apply("pcb.set_footprint_transform", &moved).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
+        app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[back]));
+        assert_eq!(app.session.inspect()["project"], project_before["project"]);
+
+        // Delete the front placement without repainting: the old frame still hits it.
+        let top = aim(app, front, StandardView::Top);
+        let delete = json!({"footprints":[pick::footprint_id(front)],"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::DELETE_FOOTPRINTS, &delete).unwrap();
+        let state = app.views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.pick_at(canvas, top), Some(front));
+        for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::CTRL, egui::Modifiers::COMMAND] {
+            app.click_render(&ctx, render, canvas, top, modifier).unwrap();
+            assert_eq!(selected(app), ids(&[back]));
+        }
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE).unwrap();
+        assert!(selected(app).is_empty());
+        app.session.execute("edit.undo", &serde_json::Value::Null).unwrap();
+        assert_eq!(app.session.inspect()["project"], project_before["project"]);
+        run(app, "view.select_footprints", json!({"view":render.0,"footprints":[pick::footprint_id(back)]})).unwrap();
+
+        // A schematic selection highlights its parts on the pane's board; clicking a highlighted
+        // part in 3D still selects it in PCB Layout, and with no PCB Layout of that board open
+        // a click on any part explains how to select from 3D.
+        let symbol = app.session.inspect()["project"]["schematic"]["symbols"][0]["id"].clone();
+        let schematic = app.views.open_beside(layout).unwrap();
+        app.views.bind(schematic);
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        app.views.bind(render);
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        assert_eq!(selected(app), ids(&[back]), "schematic cross-probe does not change PCB selection");
+        let before = (app.session.inspect(), app.session.revision());
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::SHIFT).unwrap();
+        assert_eq!(selected(app), ids(&[front, back]), "Shift extends the edit selection, not the schematic highlight");
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::CTRL).unwrap();
+        assert_eq!(selected(app), ids(&[back]), "Ctrl leaves the other selected placement alone");
+        assert_eq!((app.session.inspect(), app.session.revision()), before);
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[],"wires":[]}})).unwrap();
+        assert!(app.views.render_highlight(render, &app.session).is_empty());
+        let empty = aim(app, front, StandardView::Bottom);
+        app.click_render(&ctx, render, canvas, empty, egui::Modifiers::SHIFT).unwrap();
+        assert_eq!(selected(app), ids(&[back]));
+        app.click_render(&ctx, render, canvas, empty, egui::Modifiers::NONE).unwrap();
+        assert!(selected(app).is_empty(), "a plain miss clears PCB selection even without a highlight");
+        run(app, "view.select", json!({"view":schematic.0,"items":{"symbols":[symbol.clone()],"wires":[]}})).unwrap();
+        let top = aim(app, front, StandardView::Top);
+        app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE).unwrap();
+        assert_eq!(selected(app), ids(&[front]), "clicking a schematic-highlighted part selects it in PCB Layout");
+        app.views.bind(layout);
+        app.views.active.switch(Workspace::Schematic, &app.session);
+        app.views.bind(render);
+        run(app, "view.select", json!({"view":layout.0,"items":{"symbols":[symbol],"wires":[]}})).unwrap();
+        assert_eq!(app.views.render_highlight(render, &app.session), ids(&[front]));
+        let top = aim(app, front, StandardView::Top);
+        assert_eq!(
+            app.click_render(&ctx, render, canvas, top, egui::Modifiers::NONE),
+            Err("Open PCB Layout for this board to select its parts from 3D.".to_owned())
+        );
+        let bottom = aim(app, back, StandardView::Bottom);
+        assert_eq!(
+            app.click_render(&ctx, render, canvas, bottom, egui::Modifiers::NONE),
+            Err("Open PCB Layout for this board to select its parts from 3D.".to_owned())
+        );
+    }
+
+    #[test]
+    fn render_clicks_do_not_import_report_highlights_into_the_edit_selection() {
+        use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents, encode_documents, project_board_path};
+
+        let mut h = harness();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.start_new_project_in(crate::editor_view::Workspace::Board);
+        populated::populate(&mut app.session);
+        let [front, back] = populated::placements(&app.session);
+        // There is no footprint lock command. Open a split board with the front part locked.
+        let mut docs = encode_documents(app.session.snapshot().unwrap()).unwrap();
+        let path = project_board_path(&docs[ENTRY_POINT]).unwrap().unwrap();
+        let mut document: serde_json::Value = serde_json::from_slice(&docs[&path]).unwrap();
+        document["format"] = json!("pcbcraft-board/34");
+        let footprints = document["footprints"].as_array_mut().unwrap();
+        footprints.iter_mut().find(|part| part["id"] == front).unwrap()["locked"] = json!(true);
+        docs.insert(path, serde_json::to_vec(&document).unwrap());
+        app.session.open_snapshot(decode_documents(&docs).unwrap());
+        app.views.sync(&app.session);
+        let layout = app.views.active.id();
+        let board = app.views.active.board.target.unwrap();
+        let part = app.session.project().unwrap().board_view(board).unwrap().footprint_part(&pick::footprint_id(front)).unwrap();
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        wait_for_preview(&mut h);
+        let app = h.state_mut();
+        let before = (app.session.inspect(), app.session.revision());
+        let canvas = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+        let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
+        let bounds = state.mesh.as_ref().unwrap().0;
+        state.camera.set_view(StandardView::Bottom);
+        fit_clear(&mut state.camera, &bounds, canvas, canvas);
+        let body = state.bodies.as_ref().unwrap().footprint_bounds(back);
+        let (x, y, _) = state.camera.to_screen(body.center(), 800., 600., bounds.diagonal()).unwrap();
+        let point = egui::pos2(x as f32, y as f32);
+        assert_eq!(state.pick_at(canvas, point), Some(back));
+        for include_locked in [true, false] {
+            app.views.view_mut(layout).unwrap().filters.include_locked = include_locked;
+            for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::COMMAND] {
+                app.views.probe_update_parts(layout, board, &BTreeSet::from([part]), &app.session);
+                assert_eq!(app.views.render_highlight(render, &app.session), BTreeSet::from([pick::footprint_id(front)]));
+                app.click_render(&ctx, render, canvas, point, modifier).unwrap();
+                let expected = if modifier.shift { BTreeSet::from([pick::footprint_id(back)]) } else { BTreeSet::new() };
+                assert_eq!(app.views.view(layout).unwrap().board.selection, expected);
+            }
+        }
+        let locked = json!({"view":render.0,"footprints":[pick::footprint_id(front)]});
+        assert_eq!(
+            app.run_window_command(&ctx, "view.select_footprints", &locked).unwrap_err(),
+            "Locked footprint selection is disabled in this view"
+        );
+        app.views.view_mut(layout).unwrap().filters.footprints = false;
+        assert_eq!(
+            app.click_render(&ctx, render, canvas, point, egui::Modifiers::SHIFT).unwrap_err(),
+            "Footprint selection is disabled in this view"
+        );
+        assert!(app.views.view(layout).unwrap().board.selection.is_empty());
+        assert_eq!((app.session.inspect(), app.session.revision()), before);
+    }
+
+    /// First targeting preserves filter opacity, visibility, orientation and collapsed cards.
     #[test]
     fn presentation_before_the_first_board_survives_paint_and_layer_changes() {
         for layer_first in [false, true] {
@@ -1303,6 +2676,7 @@ mod tests {
             app.place_render(&ctx, Placement::Here).unwrap();
             let view = app.views.active.id();
             assert!(app.views.active.render.as_ref().unwrap().target.is_none());
+            app.run_window_command(&ctx, "view.set_render_opacity", &json!({"view":view.0,"filter":"tracks","percent":35})).unwrap();
             app.run_window_command(&ctx, "view.set_render_orientation", &json!({"view":view.0,"orientation":"top"})).unwrap();
             app.run_window_command(&ctx, "view.set_render_visibility", &json!({"view":view.0,"filter":"tracks","visible":false})).unwrap();
             app.run_window_command(&ctx, "view.set_render_card", &json!({"view":view.0,"card":"browser","collapsed":true})).unwrap();
@@ -1322,6 +2696,7 @@ mod tests {
             assert_eq!(state.target, Some(target));
             assert_eq!(state.orientation(), Some("top"));
             assert!(!state.visibility.tracks);
+            assert_eq!(state.inspection.opacity.tracks, 35);
             assert!(state.browser_collapsed);
             if let Some(layer) = changed_layer {
                 assert!(!state.layers.as_ref().unwrap().contains(&layer));
@@ -1382,6 +2757,44 @@ mod tests {
         }
     }
 
+    /// Resetting a row or both cards must preserve layer visibility and unrelated row settings on single resets.
+    #[test]
+    fn opacity_menus_reset_one_or_all_without_touching_visibility() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1280., 980.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers":2,"expected_revision":app.session.revision()})).unwrap();
+        app.place_render(&ctx, Placement::Here).unwrap();
+        let id = app.views.active.id();
+        let board = app.session.project().unwrap().boards().next().unwrap();
+        let layer = super::super::scene::layers(board)[0].id;
+        for params in [json!({"view":id.0,"layer":layer,"percent":50}), json!({"view":id.0,"filter":"tracks","percent":35})] {
+            app.run_window_command(&ctx, "view.set_render_opacity", &params).unwrap();
+        }
+        h.run_steps(5);
+        let before = h.state().views.active.render.as_ref().unwrap().layers.clone();
+        h.get_by_label("Tracks opacity").click();
+        h.run_steps(4);
+        h.get_by_label("Reset").click();
+        h.run_steps(3);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspection.opacity.tracks, 100);
+        assert_eq!(state.inspection.layers[&layer], 50);
+        assert!(state.visibility.tracks);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(3);
+        h.get_by_label("Layers options").click();
+        h.run_steps(4);
+        h.get_by_label("Reset all opacity").click();
+        h.run_steps(4);
+        let state = h.state().views.active.render.as_ref().unwrap();
+        assert_eq!(state.layers, before);
+        assert!(!state.layers_collapsed);
+        assert!(!state.inspection.active());
+    }
+
     /// A 3D swatch edits the shared palette while its row and eye retain their visibility.
     #[test]
     fn layer_swatches_open_the_shared_picker_and_recolor_the_preview() {
@@ -1432,6 +2845,53 @@ mod tests {
         assert_eq!(state.empty, expected_empty);
     }
 
+    /// Intermediate uploads keep the worker busy and never signal readiness to live clients.
+    #[test]
+    fn progressive_preview_prefers_the_complete_frame() {
+        let mut h = crate::tests::fill_harness();
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        wait_for_preview_matching(&mut h, |request| request.fill_generation.is_some());
+        let app = h.state_mut();
+        let request = app.views.active.render.as_ref().unwrap().request.unwrap();
+        let project = app.session.snapshot().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (frames, partial) = mpsc::sync_channel(1);
+        app.render_worker.pending =
+            Some(PreviewJob { request, receiver, partial, progress: Progress::new(&ctx, app.views.host, "Loading 3D components…") });
+        let frame = || {
+            (
+                Mesh {
+                    source: FrameSource { inspection: Default::default(), project: Arc::clone(&project), request, openings: Arc::default() },
+                    bodies: None,
+                    bounds: Bounds::EMPTY,
+                    stock: Bounds::EMPTY,
+                    thickness: Thickness::NominalFallback,
+                    scene: GpuScene::default(),
+                },
+                None,
+            )
+        };
+        frames.send(frame()).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "building");
+        assert!(app.render_worker.pending.is_some());
+        let key = state.key;
+        let state = app.views.active.render.as_mut().unwrap();
+        state.fit = false;
+        state.partial_fit = Some(state.camera);
+        frames.send(frame()).unwrap();
+        sender.send((Ok(frame()), None)).unwrap();
+        app.poll_render(&ctx);
+        let state = app.views.active.render.as_ref().unwrap();
+        assert_eq!(state.inspect(None)["status"], "ready");
+        assert_eq!(state.key, key + 1);
+        assert!(state.fit);
+        assert!(state.partial_fit.is_none());
+        assert!(app.render_worker.pending.is_none());
+    }
+
     /// A stale result must release its request even when fill state returns to that request before the pane draws.
     #[test]
     fn rejected_fill_preview_can_be_requested_again() {
@@ -1443,11 +2903,18 @@ mod tests {
         let state = app.views.active.render.as_mut().unwrap();
         let request = Request { fill_generation: None, ..state.request.unwrap() };
         assert!(!request.source_is_current(&app.session), "the fill finished before the preview");
+        let hidden = Request { visibility: Visibility { pours: false, ..request.visibility }, ..request };
+        assert!(hidden.source_is_current(&app.session));
+        assert!(!(Request { net_inspected: true, ..hidden }).source_is_current(&app.session));
         state.request = Some(request);
         let (sender, receiver) = mpsc::channel();
         sender.send((Err("superseded preview".into()), None)).unwrap();
-        app.render_worker.pending =
-            Some(PreviewJob { request, receiver, progress: Progress::new(&ctx, app.views.host, "Building board preview…") });
+        app.render_worker.pending = Some(PreviewJob {
+            request,
+            receiver,
+            partial: mpsc::channel().1,
+            progress: Progress::new(&ctx, app.views.host, "Building board preview…"),
+        });
         app.poll_render(&ctx);
         app.queue_zone_unfill(&ctx, &json!({"board":request.target.board})).unwrap();
         assert!(request.source_is_current(&app.session));
@@ -1481,7 +2948,16 @@ mod tests {
         app.place_render(&ctx, Placement::Here).unwrap();
         let state = app.views.active.render.as_mut().unwrap();
         state.layers = Some(BTreeSet::from([layer]));
-        state.visibility = Visibility { substrate: false, tracks: false, pours: true, smd: false, through_hole: false, vias: false, plating: false };
+        state.visibility = Visibility {
+            substrate: false,
+            tracks: false,
+            pours: true,
+            smd: false,
+            through_hole: false,
+            vias: false,
+            plating: false,
+            components: false,
+        };
         wait_for_preview_matching(&mut h, |request| request.fill_generation == Some(generation));
         assert_preview_empty(&h, false);
 
@@ -1638,7 +3114,7 @@ mod tests {
         let on_arc = 3. * std::f64::consts::FRAC_1_SQRT_2;
         for (layer_mask, tracks, visible) in [(1, true, true), (2, true, false), (1, false, false)] {
             let mut triangles = Vec::new();
-            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, layer_mask, selection(tracks), |layer, t| {
+            copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, layer_mask, selection(tracks), |layer, t, _| {
                 assert_eq!(layer, Some(front));
                 triangles.push(t);
             })
@@ -1828,12 +3304,20 @@ mod tests {
         assert_eq!(h.state().session.inspect(), before);
         let board = h.state().session.project().unwrap().boards().next().unwrap();
         let mut depths = Vec::new();
-        copper::visit(board, 1_600_000, copper::RASTER_OFFSET_MM, copper::CHORD_NM, 3, Visibility { vias: false, ..Visibility::ALL }, |_, points| {
-            depths.push(points[0].z)
-        })
+        copper::visit(
+            board,
+            1_600_000,
+            copper::RASTER_OFFSET_MM,
+            copper::CHORD_NM,
+            3,
+            Visibility { vias: false, ..Visibility::ALL },
+            |_, points, _| depths.push(points[0].z),
+        )
         .unwrap();
         assert!(depths.iter().any(|&z| (z - copper::RASTER_OFFSET_MM).abs() < 1e-8));
-        assert!(depths.iter().any(|&z| (z + 1.6 / 3.).abs() < 1e-8));
+        let inner_nm = pcbcraft_board_solid::copper_depths_nm(board, 1_600_000).into_iter().find(|(id, _)| *id == inner.0).map(|(_, nm)| nm).unwrap();
+        assert!(inner_nm > 0 && inner_nm < 1_600_000, "inner copper lies inside the board");
+        assert!(depths.iter().any(|&z| (z + inner_nm as f64 * 1e-6).abs() < 1e-8), "inner copper follows the stackup depth");
     }
 
     /// Check the left Browser's board choices independently of the current single-board engine.
@@ -1843,7 +3327,7 @@ mod tests {
             |ui, selected| {
                 let bounds = ui.available_rect_before_wrap();
                 let (rect, _, choice) =
-                    chrome::boards_card(ui, ui.scope_id().with("browser"), bounds, false, &[(1, "Board A"), (2, "Board B")], Some(*selected));
+                    chrome::boards_card(ui, ui.scope_id().with("browser"), bounds, false, &[(1, "Board A"), (2, "Board B")], Some(*selected), |_| {});
                 assert!(rect.right() < bounds.center().x);
                 if let Some(board) = choice {
                     *selected = board;
@@ -1997,5 +3481,109 @@ mod tests {
         let state = h.state().views.active.render.as_ref().unwrap();
         assert!(state.mesh.is_some());
         assert_eq!(state.camera, camera);
+    }
+
+    /// Named-view and fit keyboard shortcuts orient or fit only the focused 3D render pane
+    /// matching `StandardView`, ignore modified chords, dialogs, text fields and unfocused panes,
+    /// and never edit the project.
+    #[test]
+    fn named_view_and_fit_shortcuts_match_standard_views_and_respect_focus_gates() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1280., 850.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": app.session.revision()})).unwrap();
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        let pcb = app.views.active.id();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        let render = app.views.active.id();
+        assert_ne!(render, pcb);
+        wait_for_preview(&mut h);
+        let project_before = h.state().session.inspect();
+
+        let cases = [
+            (egui::Key::Num1, StandardView::Top, "top"),
+            (egui::Key::Num2, StandardView::Bottom, "bottom"),
+            (egui::Key::Num3, StandardView::Front, "front"),
+            (egui::Key::Num4, StandardView::Back, "back"),
+            (egui::Key::Num5, StandardView::Left, "left"),
+            (egui::Key::Num6, StandardView::Right, "right"),
+            (egui::Key::Num0, StandardView::Iso, "isometric"),
+        ];
+        for (key, view, label) in cases {
+            h.key_press(key);
+            h.run();
+            let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+            let mut expected = state.camera;
+            expected.set_view(view);
+            assert_eq!(state.camera, expected, "{label} camera should match StandardView::{view:?}");
+            assert_eq!(state.orientation(), Some(label));
+        }
+
+        // Fit shortcut requests a fit without changing the current orientation.
+        h.key_press(egui::Key::Num3);
+        h.run();
+        let before_fit = {
+            let state = h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap();
+            state.fit = false;
+            state.camera
+        };
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert!(state.fit, "F should request a 3D view fit");
+        assert_eq!(state.camera, before_fit, "Fit should preserve orientation");
+        assert_eq!(state.orientation(), Some("front"));
+
+        // Modified chords must not trigger named-view or fit shortcuts.
+        h.state_mut().views.view_mut(render).unwrap().render.as_mut().unwrap().fit = false;
+        for (modifiers, key) in [
+            (egui::Modifiers::COMMAND, egui::Key::Num1),
+            (egui::Modifiers::SHIFT, egui::Key::Num2),
+            (egui::Modifiers::ALT, egui::Key::Num0),
+            (egui::Modifiers::COMMAND, egui::Key::F),
+            (egui::Modifiers::SHIFT, egui::Key::F),
+        ] {
+            h.key_press_modifiers(modifiers, key);
+            h.run();
+            let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+            assert_eq!(state.orientation(), Some("front"), "{modifiers:?}+{key:?} must not change orientation");
+            assert!(!state.fit, "{modifiers:?}+{key:?} must not trigger fit");
+        }
+
+        // Open dialogs and focused text inputs must block 3D view shortcuts.
+        click(&mut h, "Choose a board in this project");
+        assert!(matches!(h.state().dialog, Dialog::BrowseRenderBoard(_)));
+        h.key_press(egui::Key::Num1);
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+        click(&mut h, "Cancel");
+
+        click(&mut h, "Assistant");
+        h.get_by_role(egui::accesskit::Role::MultilineTextInput).click();
+        h.run();
+        h.key_press(egui::Key::Num2);
+        h.key_press(egui::Key::F);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+        click(&mut h, "Close Assistant");
+
+        // Focusing the sibling PCB pane leaves the 3D render pane untouched by 3D view keys.
+        h.state_mut().activate_editor(&ctx, pcb);
+        h.run();
+        h.key_press(egui::Key::Num1);
+        h.run();
+        let state = h.state().views.view(render).unwrap().render.as_ref().unwrap();
+        assert_eq!(state.orientation(), Some("front"));
+        assert!(!state.fit);
+
+        assert_eq!(h.state().session.inspect(), project_before);
     }
 }

@@ -122,9 +122,12 @@ the claim by commenting on the issue. Someone else can claim the work once the
 release is recorded. If you stop working on a claimed issue, leave a comment
 releasing it so someone else can pick it up.
 
-Check your open PRs for `review: needs follow-up` before claiming new work.
-Follow the [re-review instructions](AGENTS.md#re-review-flagged-prs) on any PR a
-maintainer has labeled.
+Before claiming new work, [check your open PRs](AGENTS.md#re-review-flagged-prs)
+for outstanding feedback even if `review: needs follow-up` is absent. Convert
+your PR to Draft as you start fixes, then mark it Ready for review after
+verification. Automation clears the earlier label so you can request another
+look without label permissions. Maintainers still decide whether the feedback
+has been addressed.
 
 ### Keep the change focused
 
@@ -161,6 +164,28 @@ assets separately, retain notices, and record permitted adaptations with source,
 revision, license and changes in ATTRIBUTION.md. Unknown provenance stays out
 pending clarification; this contribution guide does not lift existing source
 exposure pauses.
+
+## Document features in the same PR
+
+When adding a user-facing feature, update the relevant guide or add a chapter
+to the [documentation book](docs/book/README.md) in the same PR. Explain
+where to find the feature, how to use it and any important limits. Link the
+updated guide in the PR description.
+
+For interactive or visually complex features, walk through a practical task
+with screenshots captured in PCBcraft. Show the steps where readers need to
+make a choice or check the result. Include a downloadable project when it
+helps readers follow along. The [track group walkthrough in #1768](https://github.com/tangency-labs/pcbcraft/blob/ccd14f052f1b782b8d638ec18f8593e5f34a8e36/docs/pcb/track-group-spacing.md)
+uses the same board throughout so readers can see which tracks move as they
+adjust the gap.
+
+Small fixes and self-explanatory UI changes can skip the walkthrough. Keep
+the affected guide or capability page accurate and update the
+[quickstart](docs/quickstart.md) when the first-session workflow changes.
+Add links to the [documentation map](docs/README.md) and
+[book navigation](docs/book/SUMMARY.md) where readers would look for the
+feature. Keep independent features in separate paragraphs or list entries
+so unrelated edits can merge.
 
 ## Verify and submit
 
@@ -213,8 +238,9 @@ The `ci` profile keeps debug assertions and overflow checks, uses line-table deb
 information for workspace code and optimizes dependencies. It leaves ordinary
 development/debugger builds unchanged. [Continuous integration](docs/testing/continuous-integration.md)
 describes the PR stages, Windows coverage, cache ownership and optional runner
-labels. Draft PRs skip CI. Ordinary code PR pushes receive repository checks and
-a quick compile; after review, `approved-for-ci` enables affected native packages
+labels. Draft PRs skip CI. Ordinary code PRs run repository checks, formatting and
+Clippy across all native workspace targets with warnings treated as errors.
+After review, `approved-for-ci` enables tests for affected native packages
 and their dependents. Passing selected checks report success without an approval
 error. Windows, browser packaging, WASI, doctests and the opt-in harness are
 deferred to main, merge groups and manual CI runs. Manifest/lockfile changes
@@ -244,11 +270,7 @@ Temporary rendering modules, dependency features and generated screenshots must
 not accidentally enter the implementation diff. Native window behavior needs
 native-window verification in addition to headless UI tests.
 
-Document user-visible changes in the guide or capability page for the affected
-area. Update the [quickstart](docs/quickstart.md) when the first-session workflow
-changes. Link to the guide or contract for details. Keep independent features in
-separate paragraphs or list entries so unrelated edits can merge. Verify
-documentation commands and local links, and distinguish
+Verify documentation commands and local links, and distinguish
 an automated smoke test from an independent person's onboarding run. Describe
 the concrete behavior, issue scope, tests, visual evidence and remaining limits
 in the PR. For the failure-path review, separate cases exercised by tests from

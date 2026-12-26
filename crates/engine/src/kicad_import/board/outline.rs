@@ -20,7 +20,16 @@ use std::{
 };
 
 /// Place one closed drawing per validated exterior or cutout on the native outline layer.
-pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, report: &mut Report) -> Result<(), CommandError> {
+/// When `allow_open` is true, also place each open path as an open drawing.
+/// Drawings are published only after validation succeeds. `ids` gives each drawing an ID from
+/// its path.
+pub(super) fn import(
+    project: &mut Project,
+    edges: &[Edge],
+    allow_open: bool,
+    ids: &mut super::record_ids::RecordIds,
+    report: &mut Report,
+) -> Result<(), CommandError> {
     if edges.is_empty() {
         return Ok(());
     }
@@ -33,11 +42,11 @@ pub(super) fn import(project: &mut Project, edges: &[Edge], allow_open: bool, re
         .id;
     let LocalOutline { closed: contours, open } = contours(edges, allow_open, report)?;
     let mut drawings = Drawings::default();
-    for contour in contours {
-        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points: contour, closed: true, filled: false, stroke_nm: None, text: None });
-    }
-    for points in open {
-        drawings.items.push(Drawing { id: crate::fresh_id()?, layer, points, closed: false, filled: false, stroke_nm: None, text: None });
+    for (points, closed) in contours.into_iter().map(|points| (points, true)).chain(open.into_iter().map(|points| (points, false))) {
+        let mut drawing =
+            Drawing { id: uuid::Uuid::nil(), layer, points, closed, filled: false, stroke_nm: None, arcs: Vec::new(), text: None, code: None };
+        drawing.id = ids.drawing("outline", &drawing)?;
+        drawings.items.push(drawing);
     }
     drawings.validate(project).map_err(|reason| invalid(&reason))?;
     Arc::make_mut(&mut project.board).drawings = Some(drawings);

@@ -409,8 +409,7 @@ fn candidate_bounds_cover_long_diagonals_and_coordinate_extremes() {
 /// Direct pad contact also carries intended memberships to routed copper, even when that track
 /// reaches only the outer side of one pad. Logical renaming creates the pre-existing short via
 /// commands after the originally legal placement and route, without modifying project files.
-#[test]
-fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
+fn routed_pad_contact_short() -> Session {
     let mut s = coincident_named_pads(2, "global", false);
     s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"board":view(&s).target.board,"expected_revision":s.revision()})).unwrap();
     let snapshot = s.snapshot().unwrap();
@@ -443,9 +442,45 @@ fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
     s.apply(crate::board::update::PREVIEW_UPDATE, &json!({"board":view(&s).target.board,"expected_revision":s.revision()})).unwrap();
     let token = s.cached_board_update().unwrap().plan_token;
     s.apply(crate::board::update::APPLY_UPDATE, &json!({"board":view(&s).target.board,"plan_token":token,"expected_revision":s.revision()})).unwrap();
+    s
+}
+
+/// Clearance must report both memberships on the track reached through directly touching pads.
+#[test]
+fn routed_membership_includes_conflicts_reached_through_direct_pad_contact() {
+    let s = routed_pad_contact_short();
     let q = query(&s, 0);
     assert_eq!(q.objects().iter().find(|item| item.name.parse::<Uuid>().is_ok()).unwrap().intended_nets.len(), 2);
     compare(&s, 0);
+}
+
+/// A conflicted track matches neither intended net, regardless of unrelated via intent.
+#[test]
+fn board_net_query_omits_pad_contact_short_with_or_without_assigned_via() {
+    let mut s = routed_pad_contact_short();
+    let target = view(&s).target;
+    let track = view(&s).tracks()[0].id;
+    assert!(s.query_board_objects(target, "kind = \"track\"").unwrap().objects.iter().any(|object| object.id == track));
+    assert!(view(&s).vias().is_empty());
+    for expected_via in [false, true] {
+        if expected_via {
+            let registry = s.project().unwrap().inspect_net_registry().unwrap();
+            let local = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "LOCAL").unwrap();
+            s.apply(
+                crate::ADD_VIA,
+                &json!({"board":target.board,"at":p(-30_000_000,-30_000_000),
+                "target":{"kind":"derived","anchor":local["anchor"]},"expected_revision":s.revision()}),
+            )
+            .unwrap();
+        }
+        for name in ["LOCAL", "OTHER"] {
+            let result = s.query_board_objects(target, &format!("net = {}", json!(name))).unwrap();
+            assert!(!result.objects.iter().any(|object| object.id == track), "shorted track matched {name} (remote via: {expected_via})");
+            if expected_via && name == "LOCAL" {
+                assert!(result.objects.iter().any(|object| object.id == view(&s).vias()[0].id));
+            }
+        }
+    }
 }
 
 /// Bounded per-object exhaustive findings must match the full exhaustive pair set filtered to
