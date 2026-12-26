@@ -216,16 +216,13 @@ fn draw(
     };
     if text.is_none_or(|text| text.visible) {
         let label_at = text.and_then(|t| t.offset).map_or_else(|| transform(offset), |offset| at + offset);
-        let align = text.map_or_else(
-            || {
-                if matches!(style, Style::Local | Style::Bus) {
-                    if rotation == 180 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
-                } else {
-                    Align2::CENTER_CENTER
-                }
-            },
-            |t| Align2([t.align, egui::Align::Center]),
-        );
+        let align = if let Some(t) = text {
+            Align2([t.align, egui::Align::Center])
+        } else if matches!(style, Style::Local | Style::Bus) {
+            if rotation == 180 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
+        } else {
+            Align2::CENTER_CENTER
+        };
         let size = text.map_or(step, |t| t.height);
         let name = if text.is_some_and(|t| t.show_name) { format!("Net name: {name}") } else { name.to_owned() };
         let galley = crate::canvas_text::layout_no_wrap(painter, name, FontId::proportional(size.max(1.)), color);
