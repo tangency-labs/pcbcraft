@@ -1037,8 +1037,9 @@ It takes the destination `documents` (including `library.json`, as for
   as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
-  stem, and a taken name gets a `-N` suffix, so use the returned key rather
-  than building it from `name`),
+  stem when the new file name fits the 128-character limit, and otherwise
+  takes the stem made from `name`; a taken name gets a `-N` suffix, so use
+  the returned key rather than building it from `name`),
   `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
   `size_bytes`, `inspection`, and `saved: false`. The bytes are not echoed; the
   result is kept with `inspect: false`.
@@ -1065,7 +1066,7 @@ It takes the destination `documents` (including `library.json`, as for
   | `body_count` | Distinct bodies read. A surface model gives one body for each closed shell and one for its remaining shells |
   | `length_units` | Each distinct length unit the bodies were read in, smallest first, as millimetres per unit. `name` is `micrometre`, `millimetre`, `centimetre`, `inch`, `foot` or `metre`, and `null` for any other scale |
   | `bounding_box` | The axis-aligned box of every placed body in the [model frame](../design/3d-model-records.md#model-frame), in nanometres |
-  | `bounding_box_problem` | `null` with a box. When the kernel cannot bound a body, or a placed body reaches more than 1 km from the origin, the box is `null` and this names the reason; the import is still prepared |
+  | `bounding_box_problem` | `null` with a box. When the kernel cannot bound a body, or a coordinate of the box lies more than 1 km from zero, the box is `null` and this names the reason; the import is still prepared. Each of `x_nm`, `y_nm` and `z_nm` is checked on its own, first in the file's frame and then in the model frame |
 
   The box is always in nanometres, whatever unit the file uses. It follows the
   file's assembly placements and then the record's source frame, so `up_axis`
