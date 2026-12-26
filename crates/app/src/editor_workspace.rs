@@ -2203,6 +2203,14 @@ impl PcbApp {
             };
         }
         cards[BROWSER] = covered[0];
+        let mut docked_tree = None;
+        if project_focus && !board {
+            let rect = self.power_tree_card(ui, area, &covered);
+            covered.push(rect);
+            if self.power_tree.is_docked() && rect.is_positive() {
+                docked_tree = Some(rect);
+            }
+        }
         // Everything appended after the movable cards is reserved workspace UI.
         let reserved_start = covered.len();
 
@@ -2321,6 +2329,7 @@ impl PcbApp {
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        docked.extend(docked_tree);
         if let Some((_, rect)) = catalog {
             docked.push(rect);
         }

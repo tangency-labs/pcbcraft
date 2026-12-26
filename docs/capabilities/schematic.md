@@ -241,6 +241,8 @@ or a conflicting driver. The `pin_conflict` rule also reports each conflicting t
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
+follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).

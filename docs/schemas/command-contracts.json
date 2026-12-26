@@ -38961,6 +38961,14 @@
         "type": "object"
       }
     },
+    "schematic.power_tree": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.prepare_text_paste": {
       "params": {
         "additionalProperties": false,

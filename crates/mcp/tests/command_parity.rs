@@ -682,6 +682,7 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
             ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
+            ("schematic.power_tree", Read, json!({})),
             (
                 "schematic.prepare_text_paste",
                 PreparedClipboard { board: false },

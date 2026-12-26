@@ -6741,6 +6741,7 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "schematic.power_tree"(options: Record<string, never>): unknown;
   "schematic.prepare_text_paste"(options: {
     "expected_revision": number;
     "net_name_suffix"?: string;

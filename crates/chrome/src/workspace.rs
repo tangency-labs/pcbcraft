@@ -1124,7 +1124,7 @@ fn browser_pointer_focus(ui: &Ui, response: &Response, clicked: bool) {
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.
-fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+pub(crate) fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;

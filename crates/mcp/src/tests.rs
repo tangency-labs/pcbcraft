@@ -652,6 +652,181 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert!(finding.get("parent").is_none());
 }
 
+/// `schematic.power_tree` returns deterministic byte-identical JSON through MCP matching
+/// `Project::power_tree`, without mutating authored state or undo history.
+#[test]
+fn power_tree_command_returns_deterministic_read_only_json_through_mcp() {
+    use pcbcraft_engine::{
+        CONNECT_PINS,
+        authoring::{Item, Kind, Primitive, publishing::new_library},
+        erc::power_tree,
+        library::{
+            parts::{Package, Reference},
+            sources,
+        },
+        net_labels, nets,
+        part_authoring::Record as Draft,
+        part_instances::PLACE_PART,
+        schematic::{ElectricalType, Point},
+    };
+    use std::collections::BTreeMap;
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": false})).unwrap();
+    let lib = "mcp-power-tree";
+    let mut docs = sources::Documents::from([("library.json".into(), new_library(lib, "MCP power tree", "MIT OR Apache-2.0").unwrap())]);
+    let mut fp = Item::new(Kind::Footprint).unwrap();
+    fp.id = "fp".into();
+    if let Some(Primitive::Pad { mut pad }) = fp.objects.get(&2).cloned() {
+        pad.number = "3".into();
+        pad.center = Point { x_nm: 1_500_000, y_nm: 0 };
+        fp.objects.insert(3, Primitive::Pad { pad });
+    }
+    let prep = s.execute(sources::PREPARE_PUBLICATION, &json!({"item": fp, "documents": &docs})).unwrap();
+    docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+
+    type McpPinSpec<'a> = (&'a str, &'a str, ElectricalType, Option<(&'a str, &'a str)>);
+    let register = |s: &mut Session, docs: &mut sources::Documents, id: &str, pins: &[McpPinSpec<'_>]| {
+        let mut sym = Item::new(Kind::Symbol).unwrap();
+        sym.id = id.into();
+        sym.name = id.into();
+        sym.objects.clear();
+        for (idx, (num, name, et, _)) in pins.iter().enumerate() {
+            sym.objects.insert(
+                (idx + 1) as u64,
+                Primitive::Pin {
+                    number: (*num).into(),
+                    name: Some((*name).into()),
+                    electrical_type: *et,
+                    alternates: Vec::new(),
+                    at: Point { x_nm: 0, y_nm: (idx as i64) * 2_540_000 },
+                    appearance: None,
+                },
+            );
+        }
+        let prep = s.execute(sources::PREPARE_PUBLICATION, &json!({"item": sym, "documents": &*docs})).unwrap();
+        docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+        s.execute(sources::LOAD, &json!({"source": lib, "documents": &*docs})).unwrap();
+        let mut draft = Draft::new_part(Reference { library: lib.into(), id: id.into(), revision: 1 }).unwrap();
+        let Draft::Part(part) = &mut draft else { panic!("expected generic part draft") };
+        part.id = id.into();
+        part.name = id.into();
+        let mut mapping = BTreeMap::new();
+        let mut mapped_pads = std::collections::BTreeSet::new();
+        for (idx, (num, _, _, range)) in pins.iter().enumerate() {
+            if let Some((min, max)) = range {
+                part.set_supply_range(num, min, max).unwrap();
+            }
+            let pad = (idx + 1).to_string();
+            mapped_pads.insert(pad.clone());
+            mapping.insert((*num).into(), vec![pad]);
+        }
+        let unconnected_pads = ["1", "2", "3"].into_iter().filter(|pad| !mapped_pads.contains(*pad)).map(str::to_owned).collect();
+        part.packages.insert(
+            "pkg".into(),
+            Package {
+                model: None,
+                name: "Pkg".into(),
+                footprint: Reference { library: lib.into(), id: "fp".into(), revision: 1 },
+                mapping,
+                unconnected_pads,
+            },
+        );
+        let prep = s.execute(sources::PREPARE_PART_PUBLICATION, &json!({"record": draft, "documents": &*docs})).unwrap();
+        docs.extend(serde_json::from_value::<sources::Documents>(prep["documents"].clone()).unwrap());
+        s.execute(sources::LOAD, &json!({"source": lib, "documents": &*docs})).unwrap();
+    };
+
+    register(&mut s, &mut docs, "src", &[("1", "OUT", ElectricalType::PowerOut, None)]);
+    register(&mut s, &mut docs, "buck", &[("1", "IN", ElectricalType::PowerIn, Some(("6 V", "36 V"))), ("2", "OUT", ElectricalType::PowerOut, None)]);
+    register(&mut s, &mut docs, "ld", &[("1", "IN", ElectricalType::PowerIn, Some(("4.5 V", "5.5 V")))]);
+
+    let sheet = s.project().unwrap().sheet_target();
+    let place = |s: &mut Session, id: &str, x_nm: i64| -> String {
+        let resolved = s.execute(sources::RESOLVE_PART, &json!({"library": lib, "definition": id, "definition_revision": 1})).unwrap();
+        let rev = s.revision();
+        s.apply(
+            PLACE_PART,
+            &json!({"library": lib, "definition": id, "definition_revision": 1, "definition_digest": resolved["digest"], "sheet": sheet.id(), "x_nm": x_nm, "y_nm": 0, "expected_revision": rev}),
+        )
+        .unwrap();
+        s.project().unwrap().symbols().last().unwrap().id()
+    };
+    let j1 = place(&mut s, "src", 0);
+    let u1 = place(&mut s, "buck", 25_400_000);
+    let u2 = place(&mut s, "ld", 50_800_000);
+    let rev = s.revision();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"sheet": sheet.id(), "from": {"symbol": j1, "terminal": "1"}, "to": {"symbol": u1, "terminal": "1"}, "expected_revision": rev}),
+    )
+    .unwrap();
+    let rev = s.revision();
+    s.apply(
+        CONNECT_PINS,
+        &json!({"sheet": sheet.id(), "from": {"symbol": u1, "terminal": "2"}, "to": {"symbol": u2, "terminal": "1"}, "expected_revision": rev}),
+    )
+    .unwrap();
+
+    for (sym_id, pin, label, volts) in [(&j1, "1", "+24V", "24"), (&u1, "2", "+5V", "5")] {
+        let pt = {
+            let p = s.project().unwrap();
+            let sym = p.symbols().iter().find(|sym| sym.id() == *sym_id).unwrap();
+            sym.pins()[sym.definition.pin_index(pin).unwrap()]
+        };
+        let rev = s.revision();
+        s.apply(
+            net_labels::ADD,
+            &json!({"sheet": sheet.id(), "name": label, "style": "global", "x_nm": pt.x_nm, "y_nm": pt.y_nm, "expected_revision": rev}),
+        )
+        .unwrap();
+        let rev = s.revision();
+        s.apply(nets::PROMOTE, &json!({"sheet": sheet.id(), "anchor": {"symbol": sym_id, "terminal": pin}, "expected_revision": rev})).unwrap();
+        let (project_id, scope, net_id) = {
+            let p = s.project().unwrap();
+            let tree = p.power_tree(s.revision()).unwrap();
+            let rail = tree.rails.iter().find(|r| r.name == label).unwrap();
+            (p.id(), p.net_scope(), rail.net_id.unwrap())
+        };
+        let rev = s.revision();
+        s.apply(
+            nets::intent::SET,
+            &json!({
+                "version": 1,
+                "target": {"kind": "net", "address": {"project": project_id, "scope": scope, "net": net_id}},
+                "intent": {"working_voltage": {"magnitude": {"value": volts, "unit": "V"}, "basis": "dc", "reference": {"kind": "earth"}}},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    }
+
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let call = |s: &mut Session| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": power_tree::POWER_TREE, "params": {}, "inspect": false})).unwrap()
+    };
+    let first = call(&mut s);
+    let second = call(&mut s);
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    let direct = s.project().unwrap().power_tree(revision).unwrap();
+    assert_eq!(first["power_tree"], serde_json::to_value(direct).unwrap());
+    assert_eq!(
+        first["power_tree"]["summary"],
+        json!({
+            "rails": 2,
+            "converters": 1,
+            "loads": 1,
+            "sources": 1,
+            "reference_nets": 0,
+            "unresolved": 0,
+            "voltage_warnings": 0
+        })
+    );
+}
+
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`
 /// discards the previous project's ERC report so `schematic.erc_report` returns `not_run`.
 #[test]

@@ -77,6 +77,7 @@ enum Action {
     MirrorVertical,
     Rules,
     Erc,
+    PowerTree,
     Annotate,
     Bom,
     Components,
@@ -301,6 +302,7 @@ const ANALYZE: &[Group] = &[
         title: "Electrical",
         tools: &[
             tool(Action::Erc, "ERC", Icon::Erc, "Run electrical rules check", None),
+            tool(Action::PowerTree, "Power Tree", Icon::Power, "Inspect the schematic power tree", None),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", None),
             tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", None),
         ],
@@ -351,6 +353,7 @@ impl Action {
             self,
             Self::NoConnect
                 | Self::Erc
+                | Self::PowerTree
                 | Self::Components
                 | Self::Bom
                 | Self::Variants
@@ -661,6 +664,7 @@ impl PcbApp {
             Action::BusEntry => self.begin_bus_entry(),
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
+            Action::PowerTree => self.open_power_tree(),
             Action::Components => self.open_component_table(),
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),

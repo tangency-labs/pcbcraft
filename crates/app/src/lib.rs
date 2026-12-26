@@ -137,6 +137,7 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod power_tree;
 mod precision;
 mod preferences;
 mod project_browser;
@@ -653,6 +654,7 @@ pub struct PcbApp {
     fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     comments: comments::Comments,
+    power_tree: power_tree::View,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,

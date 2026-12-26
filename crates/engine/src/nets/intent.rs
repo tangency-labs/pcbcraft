@@ -443,6 +443,27 @@ impl IntentV1 {
         json!({"working_voltage": voltage})
     }
 
+    /// Read one authored working voltage with its review state, without guessing inheritance.
+    pub(crate) fn working_voltage_view(&self, project: &Project, owner_net: Option<Uuid>) -> Option<WorkingVoltageView> {
+        let voltage = self.voltage.as_ref()?;
+        let reasons = voltage.review_reasons(project, owner_net);
+        let basis = match voltage.basis {
+            VoltageBasis::Dc => "dc",
+            VoltageBasis::PeakAc => "peak_ac",
+        };
+        let reference = match voltage.reference {
+            Reference::Earth {} => VoltageReference::Earth,
+            Reference::Net { net } => VoltageReference::Net(net),
+        };
+        Some(WorkingVoltageView {
+            magnitude_volts: voltage.magnitude_volts.0.clone(),
+            basis,
+            reference,
+            review: if reasons.is_empty() { "current" } else { "needs_review" },
+            reasons,
+        })
+    }
+
     /// Report where an authored requirement came from and whether it still describes current
     /// nets. Nothing verifies the value yet. An owner or reference that was split (even when
     /// one branch kept its UUID), merged, left ambiguous, retired by resolution or removed
@@ -474,6 +495,24 @@ impl IntentV1 {
             Reference::Earth {} => None,
         }
     }
+}
+
+/// Read-only projection of one authored working voltage for internal consumers such as the
+/// power tree, reusing the exact review rules of [`IntentV1::requirement`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkingVoltageView {
+    pub magnitude_volts: String,
+    pub basis: &'static str,
+    pub reference: VoltageReference,
+    pub review: &'static str,
+    pub reasons: Vec<String>,
+}
+
+/// Voltage reference identity without formatting it into a full command address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum VoltageReference {
+    Earth,
+    Net(Uuid),
 }
 
 /// Validate a presented net address against the project's current authority, without attaching it.
