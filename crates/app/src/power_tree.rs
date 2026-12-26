@@ -38,6 +38,8 @@ struct BuiltTree {
     json: String,
     /// The hierarchy in drawing order.
     rows: Vec<TreeRow>,
+    /// Keep the same column spacing across branches, even when one is folded.
+    depth: usize,
     /// Converters without a connected input, which no rail leads to.
     unfed: Vec<TreeRow>,
     /// Parts over their voltage rating that have no row in the tree, such as capacitors.
@@ -69,7 +71,8 @@ impl BuiltTree {
                 TreeRow::part(Kind::Note, path, Vec::new(), &warning.component, &warning.reference, String::new(), &warnings)
             })
             .collect();
-        Ok(Self { json, rows, unfed, others, tree })
+        let depth = rows.iter().map(|row| row.lines.len()).max().unwrap_or(0);
+        Ok(Self { json, rows, depth, unfed, others, tree })
     }
 }
 
@@ -243,6 +246,10 @@ impl View {
         self.cached.as_ref()?.result.as_ref().ok().map(|built| built.json.as_str())
     }
 
+    pub(super) fn is_docked(&self) -> bool {
+        self.panel.position() != Position::Floating
+    }
+
     /// Put a card that is being dragged or resized back where it was.
     pub(super) fn cancel_drag(&mut self) -> bool {
         self.panel.cancel_drag()
@@ -339,14 +346,14 @@ fn body(ui: &mut Ui, built: &BuiltTree, folded: &BTreeSet<String>, selected: Opt
     if !built.rows.is_empty() || !built.unfed.is_empty() {
         supply_tree::legend(ui);
         ui.add_space(4.);
-        rows(ui, &built.rows, folded, selected, request);
-        rows(ui, &built.unfed, folded, selected, request);
+        rows(ui, &built.rows, built.depth, folded, selected, request);
+        rows(ui, &built.unfed, 0, folded, selected, request);
     } else if tree.reference_nets.is_empty() && tree.unresolved.is_empty() {
         ui.label(shell::dim("No declared power rails, reference nets or power pins in this schematic."));
     }
     if !built.others.is_empty() {
         heading(ui, "Other parts over their voltage rating");
-        rows(ui, &built.others, folded, selected, request);
+        rows(ui, &built.others, 0, folded, selected, request);
     }
     if s.voltage_warnings > tree.voltage_warnings.len() {
         ui.label(shell::dim(format!("{} more parts over their voltage rating are not listed.", s.voltage_warnings - tree.voltage_warnings.len())));
@@ -377,7 +384,7 @@ fn heading(ui: &mut Ui, title: &str) {
 }
 
 /// Draw the rows that no folded row hides. A rail folds when clicked, a part is found.
-fn rows(ui: &mut Ui, rows: &[TreeRow], folded: &BTreeSet<String>, selected: Option<&str>, request: &mut Request) {
+fn rows(ui: &mut Ui, rows: &[TreeRow], tree_depth: usize, folded: &BTreeSet<String>, selected: Option<&str>, request: &mut Request) {
     ui.scope(|ui| {
         // The connecting lines of neighbouring rows meet only without a gap.
         ui.spacing_mut().item_spacing.y = 0.;
@@ -391,6 +398,7 @@ fn rows(ui: &mut Ui, rows: &[TreeRow], folded: &BTreeSet<String>, selected: Opti
             hidden_below = (row.parent && !open).then_some(depth);
             let drawn = supply_tree::Row {
                 lines: &row.lines,
+                tree_depth,
                 fold: row.parent.then_some(open),
                 kind: row.kind,
                 name: &row.name,
@@ -426,7 +434,12 @@ impl PcbApp {
     /// Draw the open Power Tree card and find the part picked in it on the schematic. The card,
     /// its folds and its scroll position stay as they are. Returns the area the card covers.
     pub(super) fn power_tree_card(&mut self, ui: &Ui, area: Rect, covered: &[Rect]) -> Rect {
-        let free = crate::workspace_panels::verification_space(area, covered).unwrap_or(area);
+        let free = if self.power_tree.open && self.power_tree.is_docked() {
+            pcbcraft_chrome::workspace::catalog::uncovered_where(area, covered, |r| r.width() >= 240. && r.height() >= 180.)
+        } else {
+            crate::workspace_panels::verification_space(area, covered)
+        }
+        .unwrap_or(area);
         let picked = self.power_tree.show(ui, self.session.snapshot(), self.session.revision(), area, free);
         if let Some(component) = picked
             && !self.home

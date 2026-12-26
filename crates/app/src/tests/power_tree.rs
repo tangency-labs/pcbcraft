@@ -548,6 +548,33 @@ fn a_part_on_another_sheet_is_brought_into_view() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// Only a docked tree moves the schematic navigation bar out of its way.
+#[test]
+fn power_tree_docking_keeps_the_navigation_bar_clear() {
+    let mut h = fixture_editor();
+    h.state_mut().browser.open = false;
+    h.set_size(egui::vec2(1400., 640.));
+    h.run();
+    open_power_tree(&mut h);
+    let bar = |h: &Harness<'_, PcbApp>| {
+        // The navigation bar is the last area added to the pane's canvas coverage.
+        let rect = *h.state().views.active.canvas_cards.last().unwrap();
+        assert!(rect.contains(h.get_by_label("Zoom in (Schematic canvas)").rect().center()));
+        rect
+    };
+    let floating = bar(&h);
+    for (side, direction) in [("Dock left", 1.), ("Dock right", -1.)] {
+        click(&mut h, "Power Tree position");
+        click(&mut h, side);
+        let docked = bar(&h);
+        let tree = h.state().power_tree.rect;
+        assert!(!docked.intersects(tree), "{side}: {docked:?} {tree:?}");
+        assert!((docked.center().x - floating.center().x) * direction > 100., "{side}: {docked:?} {floating:?}");
+    }
+    click(&mut h, "Close Power Tree");
+    assert_eq!(bar(&h), floating);
+}
+
 /// The card moves and resizes, and a taller card shows more of the tree.
 #[test]
 fn the_card_moves_and_gives_the_tree_its_extra_height() {

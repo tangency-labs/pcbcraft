@@ -74,6 +74,8 @@ pub struct Row<'a> {
     /// One entry per level above this row: whether that level's line continues below it, because
     /// the ancestor there, or for the last entry the row itself, has a later sibling.
     pub lines: &'a [bool],
+    /// Maximum number of levels in the tree, including folded branches.
+    pub tree_depth: usize,
     /// `Some(open)` for a row with children.
     pub fold: Option<bool>,
     pub kind: Kind,
@@ -108,6 +110,13 @@ pub fn legend(ui: &mut Ui) {
     });
 }
 
+/// Reserve the disclosure, marker and a readable label even on the deepest row.
+/// Scale all columns together so connecting lines still meet between rows.
+fn column_width(width: f32, depth: usize) -> f32 {
+    let available = (width - ARROW - MARKER - 80.0).max(0.0);
+    INDENT.min(available / depth.max(1) as f32)
+}
+
 /// Draw one row across the available width. The disclosure arrow folds without clicking the row.
 /// The row is published for automation as `handle` and its arrow as `handle:fold`. A row that is
 /// scrolled out of view only takes up its space.
@@ -117,7 +126,8 @@ pub fn row(ui: &mut Ui, id: egui::Id, row: &Row<'_>, handle: &str) -> RowRespons
     if !ui.is_rect_visible(rect) {
         return RowResponse::default();
     }
-    let left = rect.left() + row.lines.len() as f32 * INDENT;
+    let indent = column_width(rect.width(), row.tree_depth.max(row.lines.len()));
+    let left = rect.left() + row.lines.len() as f32 * indent;
     let arrow_rect = Rect::from_min_max(pos2(left, rect.top()), pos2(left + ARROW, rect.bottom()));
     let body = Rect::from_min_max(pos2(arrow_rect.right(), rect.top()), rect.max);
     let response = ui.interact(body, id, Sense::click());
@@ -135,7 +145,7 @@ pub fn row(ui: &mut Ui, id: egui::Id, row: &Row<'_>, handle: &str) -> RowRespons
     if response.has_focus() {
         p.rect_stroke(body, t.radius_sm, Stroke::new(1.0, t.accent), StrokeKind::Inside);
     }
-    paint_lines(p, rect, body.left(), row, Stroke::new(1.0, t.text_dim.gamma_multiply(0.6)));
+    paint_lines(p, rect, indent, body.left(), row, Stroke::new(1.0, t.text_dim.gamma_multiply(0.6)));
 
     let cy = rect.center().y;
     row.kind.paint(p, pos2(body.left() + MARKER / 2.0, cy));
@@ -189,8 +199,8 @@ fn paint_warning_sign(p: &egui::Painter, center: Pos2, t: Tokens) {
 }
 
 /// Join a row to its parent and siblings, and an open row to its first child.
-fn paint_lines(p: &egui::Painter, rect: Rect, body_left: f32, row: &Row<'_>, stroke: Stroke) {
-    let trunk = |level: usize| rect.left() + level as f32 * INDENT + ARROW / 2.0;
+fn paint_lines(p: &egui::Painter, rect: Rect, indent: f32, body_left: f32, row: &Row<'_>, stroke: Stroke) {
+    let trunk = |level: usize| rect.left() + level as f32 * indent + ARROW / 2.0;
     let cy = rect.center().y;
     let depth = row.lines.len();
     for (level, continues) in row.lines.iter().enumerate() {
@@ -200,10 +210,25 @@ fn paint_lines(p: &egui::Painter, rect: Rect, body_left: f32, row: &Row<'_>, str
         }
         if own {
             let end = if row.fold.is_some() { trunk(depth) - 5.0 } else { body_left };
-            p.hline(trunk(level)..=end, cy, stroke);
+            if end > trunk(level) {
+                p.hline(trunk(level)..=end, cy, stroke);
+            }
         }
     }
     if row.fold == Some(true) {
         p.vline(trunk(depth), cy + 6.0..=rect.bottom(), stroke);
+    }
+}
+
+#[test]
+fn power_tree_columns_leave_deep_rows_reachable() {
+    // Allow for frame padding and the scrollbar inside a 240-point card.
+    let width = 200.;
+    for depth in [0, 1, 12, 16] {
+        let indent = column_width(width, depth);
+        assert!(indent > 0. && indent <= INDENT);
+        let label = depth as f32 * indent + ARROW + MARKER;
+        assert!(width - label >= 80., "depth {depth}: {label}");
+        assert_eq!(column_width(520., depth), INDENT);
     }
 }
