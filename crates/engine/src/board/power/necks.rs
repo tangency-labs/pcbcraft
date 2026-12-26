@@ -21,7 +21,7 @@ use crate::{
     nets::{ClassTarget, State},
     schematic::Point,
 };
-use pcbcraft_geometry::planar::{Operation, Regions};
+use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -147,56 +147,86 @@ fn erode(region: &Regions, radius: i64) -> Result<Regions, String> {
     region.offset_line_arc(-radius).or_else(|_| region.offset(-radius)).map_err(|error| error.to_string())
 }
 
-/// Center of the bounding box of the largest-area island in `region`.
-fn largest_island_center(region: &Regions) -> Option<Point> {
-    let mut best: Option<(f64, [f64; 4])> = None;
-    for island in region.islands() {
-        let Some(bounds) = island.bounds_nm() else { continue };
-        let area = island.area().map(|a| a.value_nm2).unwrap_or(0.0);
-        if best.is_none_or(|(best_area, _)| area > best_area) {
-            best = Some((area, bounds));
-        }
+/// A point on the surviving core or disappearing bridge, checked after rounding against
+/// the original copper. The envelope's center can be in a hole or outside a bent strip.
+fn material_point(part: &Regions, core: &Regions) -> Option<Point> {
+    let [x0, y0, x1, y1] = core.bounds_nm()?;
+    let center = [x0.midpoint(x1).round() as i64, y0.midpoint(y1).round() as i64];
+    let on_copper = |[x_nm, y_nm]| (part.contains([x_nm, y_nm]).ok()? == Some(true)).then_some(Point { x_nm, y_nm });
+    if core.contains(center).ok()? == Some(true) {
+        return on_copper(center);
     }
-    best.map(|(_, [x0, y0, x1, y1])| Point { x_nm: ((x0 + x1) * 0.5).round() as i64, y_nm: ((y0 + y1) * 0.5).round() as i64 })
+    // The core boundary is already inset from the original edge by the measured radius.
+    let boundary = core.boundaries().ok()?.into_iter().next()?;
+    let start_nm = match boundary.outer.first()? {
+        Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+    };
+    on_copper(start_nm.map(|v| v.round() as i64))
 }
 
-/// Locate the connecting throat that disappeared between `last_ok` (1 component) and
-/// `first_split` (0 or 2+ components). Subtracting a slightly grown `first_split` from
-/// `last_ok` isolates the disappearing bridge filament even when it is off-center.
-fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions, gap: i64) -> Option<Point> {
-    if !first_split.is_empty() {
-        let grow = gap.max(1) + 100;
-        if let Ok(grown) = first_split.offset_line_arc(grow).or_else(|_| first_split.offset(grow))
-            && let Ok(bridge) = last_ok.boolean(&grown, Operation::Difference)
-            && let Some(point) = largest_island_center(&bridge)
-        {
-            return Some(point);
+/// A collapsing core itself locates the measurement. For a split, remove the slightly
+/// regrown survivors and require the disappearing strip to reach two distinct survivors:
+/// an unrelated vanishing tip is not a bridge.
+fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> Option<Point> {
+    if first_split.is_empty() {
+        return material_point(part, last_ok);
+    }
+    const GROW_NM: i64 = 101;
+    let grown = first_split.offset_line_arc(GROW_NM).or_else(|_| first_split.offset(GROW_NM)).ok()?;
+    let disappeared = last_ok.boolean(&grown, Operation::Difference).ok()?;
+    if disappeared.region_count().saturating_mul(first_split.region_count()) > 256 {
+        return None;
+    }
+    for strip in disappeared.islands() {
+        let mut contacts = 0;
+        for survivor in first_split.islands() {
+            if strip.material_gap_nm(&survivor).ok()?? <= GROW_NM as f64 + 1.0 {
+                contacts += 1;
+                if contacts == 2 {
+                    return material_point(part, &strip);
+                }
+            }
         }
     }
-    largest_island_center(last_ok).or_else(|| largest_island_center(part))
+    None
 }
 
 /// Detect whether a filled pour island has a connecting throat (or whole-island width) narrower
 /// than `required_nm`.
 ///
-/// Probe the largest whole-nanometre radius with diameter strictly below the requirement,
-/// so an exact-width bridge survives. A split or collapse at that radius gives a bracket for
-/// estimating the bottleneck width in 2 nm increments. A failed probe is not a measurement.
+/// A split can be temporary: the smaller lobe can disappear before the requested erosion.
+/// Probe opposing-boundary contacts in order, then the largest radius strictly below the
+/// requirement. Only refine the first detected event, never bisect across later lobe loss.
 fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>, String> {
     let check_radius = (required_nm - 1) / 2;
-    if check_radius <= 0 || region.is_empty() {
+    if region.is_empty() {
+        return Err("No filled material to measure".into());
+    }
+    if check_radius <= 0 {
         return Ok(None);
     }
     let mut narrowest: Option<(i64, Point)> = None;
     for part in region.islands() {
-        let at_required = erode(&part, check_radius)?;
-        if at_required.region_count() == 1 {
-            continue;
+        let mut probes = BTreeSet::from([check_radius]);
+        if !part.is_convex() {
+            for radius in part.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
+                // A zero-width contact can still be joined at kernel tolerance. Check just beyond it too.
+                probes.extend([radius, radius + 1]);
+            }
         }
-        let mut lo = 0i64;
-        let mut hi = check_radius;
+        let mut lo = 0;
         let mut last_ok = part.clone();
-        let mut first_split = at_required;
+        let mut event = None;
+        for radius in probes {
+            let core = erode(&part, radius)?;
+            if core.region_count() != 1 {
+                event = Some((radius, core));
+                break;
+            }
+            lo = radius;
+            last_ok = core;
+        }
+        let Some((mut hi, mut first_split)) = event else { continue };
         for _ in 0..POUR_WIDTH_SEARCH_STEPS {
             if hi - lo <= 1 {
                 break;
@@ -212,7 +242,7 @@ fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>,
             }
         }
         let actual_width_nm = (2 * hi).clamp(1, required_nm - 1);
-        let location = throat_location(&part, &last_ok, &first_split, hi - lo).ok_or("Cannot locate the pour bottleneck")?;
+        let location = throat_location(&part, &last_ok, &first_split).ok_or("Cannot locate the pour bottleneck")?;
         if narrowest.is_none_or(|(best_width, _)| actual_width_nm < best_width) {
             narrowest = Some((actual_width_nm, location));
         }
@@ -228,7 +258,9 @@ impl Session {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-        let presentation = view.copper_presentation(false).map_err(CommandError::Unavailable)?;
+        // A fill job can publish while we scan. Use the same snapshot for connectivity and widths.
+        let fill = view.completed_zone_fill().map(|(_, fill)| fill);
+        let presentation = view.copper_presentation_from(fill.as_deref()).map_err(CommandError::Unavailable)?;
         let setup = view.setup();
         let facts = StackFacts::collect(setup);
         let stack: Vec<Uuid> = setup.map(|setup| setup.copper_stack().map(|layer| layer.layer).collect()).unwrap_or_default();
@@ -375,16 +407,18 @@ impl Session {
         // Pad entry: pads on an island the net is routed on, compared on the routed layers.
         for footprint in view.footprints() {
             for pad in &footprint.pads {
+                // Legacy markers have logical membership but never appear in the physical island map.
+                if pad.copper.is_none() {
+                    if let Some(&index) = pad.net_membership.and_then(|membership| by_membership.get(&membership)) {
+                        rows[index].pads_unchecked += 1;
+                    }
+                    continue;
+                }
                 let Some(&island) = presentation.copper.pads.get(&(footprint.id.clone(), pad.number.clone())) else { continue };
                 let Some(layers) = island_layers.get(&island) else { continue };
                 let Some(Some(membership)) = presentation.net_memberships.get(island) else { continue };
                 let Some(&index) = by_membership.get(membership) else { continue };
                 let row = &mut rows[index];
-                // A center-only marker has no manufactured copper to compare: counted, never passed.
-                if pad.copper.is_none() {
-                    row.pads_unchecked += 1;
-                    continue;
-                }
                 row.pads_checked += 1;
                 for &layer in layers {
                     let (Some(land), Some(&(Some(required), _))) = (pad.copper_land_on(layer), row.layers.get(&layer)) else { continue };
@@ -422,8 +456,8 @@ impl Session {
         // Filled pours: check applicable current filled copper by net and layer, and mark
         // authored zones whose current fill is unavailable so they never pass cleanly.
         let by_net: BTreeMap<Uuid, usize> = rows.iter().enumerate().filter(|(_, row)| row.scanned()).map(|(index, row)| (row.net, index)).collect();
-        match view.completed_zone_fill() {
-            Some((_, fill)) => {
+        match fill {
+            Some(fill) => {
                 for zone in &fill.zones {
                     let Some(&index) = by_net.get(&zone.net) else { continue };
                     if zone.islands.is_empty() {
