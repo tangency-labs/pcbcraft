@@ -109,9 +109,11 @@ other layers are not substrate inputs.
 A circular arc of a closed Board Outline drawing, including a cut-out, stays a
 true arc in the exact solid: its wall is a cylindrical face with the authored
 centre and radius, and STEP output writes it as a cylinder, not as a row of flat
-faces. The display mesh samples the same arcs into chords for drawing only. A
-curved outline that is left as open paths, or whose contours cross or touch, is
-refused with `invalid_params`; the exact solid never falls back to chords.
+faces. The display mesh samples the same arcs into chords for drawing only. When
+any Board Outline drawing has an arc, every Board Outline path must be closed:
+an open path, straight or curved, or contours that cross or touch, are
+refused with `invalid_params`; the exact solid never falls back to chords. An
+entirely straight outline may still use open paths.
 Footprint-owned outline paths on a board with a curved outline are still
 refused.
 Round through pad and via drills are removed at their resolved

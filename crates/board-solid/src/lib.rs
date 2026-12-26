@@ -60,8 +60,9 @@ impl BoardSolid {
     /// The solid is in the shared board/1 frame: the origin at board zero, +X along board X, +Y
     /// along board −Y, and Z = 0 at the finished top surface, so the body spans −thickness..0.
     /// A circular arc of a closed Board Outline drawing, cut-outs included, stays a true arc: its
-    /// wall is a cylinder, never a row of chords. A curved outline must be made of closed
-    /// drawings; one left as open paths is refused. An invalid outline or unavailable kernel is
+    /// wall is a cylinder, never a row of chords. When any outline drawing has an arc, every
+    /// Board Outline path must be closed: an open one, straight or curved, is refused. An
+    /// entirely straight outline may still use open paths. An invalid outline or unavailable kernel is
     /// returned to the caller without changing board state or undo.
     pub fn build(board: BoardView<'_>) -> Result<Self> {
         let invalid = |message: String| GeometryError::new(ErrorCode::InvalidParams, message);

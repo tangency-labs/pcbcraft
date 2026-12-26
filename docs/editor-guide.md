@@ -1329,8 +1329,9 @@ and silkscreen to the same profile. A circle inside a larger outline leaves
 a through cutout. If a footprint contributes any outline path, even a closed
 cutout, all open and closed Board Outline drawings must be straight. Exact STEP substrate
 generation keeps the circular arcs of closed curved outlines and cut-outs as
-true arcs. It refuses a curved outline left as open paths, or one whose
-contours cross or touch. Fabrication export plots closed
+true arcs. When any Board Outline drawing has an arc, every Board Outline
+path must be closed, straight ones included, and contours must not cross or
+touch. An entirely straight outline may still use open paths. Fabrication export plots closed
 outlines, cut-outs, mask, paste, adhesive and silkscreen curves as native
 Gerber arcs (`G02`/`G03` with `G75*`). Export omits documentation layers.
 Without footprint outline paths, it also omits open Board Outline paths.

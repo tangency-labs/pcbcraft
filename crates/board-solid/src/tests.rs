@@ -804,7 +804,8 @@ fn rounded_outline_and_round_cutout_keep_exact_arcs_in_the_board1_frame() {
 }
 
 /// An exact solid never falls back to chords: a curved cut-out that reaches across the board
-/// edge and a curved outline left as open paths are both refused, on every build.
+/// edge, a curved outline left as open paths, and a closed curved outline beside an open
+/// straight path are all refused, on every build.
 #[test]
 fn curved_outlines_that_cross_or_stay_open_are_refused() {
     let arcs = |x: i64, y: i64| [0, 1].map(|edge| json!({"edge":edge,"center":{"x_nm":x,"y_nm":y},"direction":"clockwise"}));
@@ -834,6 +835,27 @@ fn curved_outlines_that_cross_or_stay_open_are_refused() {
         json!({"layer":layer,"points":[{"x_nm":0,"y_nm":0},{"x_nm":10_000_000,"y_nm":0}],"closed":false,
         "arcs":[{"edge":0,"center":{"x_nm":5_000_000,"y_nm":0},"direction":"clockwise"}]}),
     );
+    let error = BoardSolid::build(view(&session)).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.message().contains("closed Board Outline drawings"), "{error}");
+
+    // A valid closed outline with a round cut-out is still refused while an unrelated straight
+    // Board Outline path stays open.
+    let mut session = board(Some(1_600_000));
+    add_rectangle(&mut session);
+    let layer = view(&session).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    apply(
+        &mut session,
+        ADD_DRAWING,
+        json!({
+            "layer":layer,
+            "points":[{"x_nm":15_000_000,"y_nm":10_000_000},{"x_nm":25_000_000,"y_nm":10_000_000}],
+            "arcs":arcs(20_000_000, 10_000_000),
+            "closed":true
+        }),
+    );
+    assert!(view(&session).exact_outline_material().is_ok());
+    draw(&mut session, &[[35_000_000, 5_000_000], [45_000_000, 5_000_000]], false);
     let error = BoardSolid::build(view(&session)).unwrap_err();
     assert_eq!(error.code(), ErrorCode::InvalidParams);
     assert!(error.message().contains("closed Board Outline drawings"), "{error}");
