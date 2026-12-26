@@ -46,6 +46,7 @@ pub(super) struct PinIndex<'a> {
 }
 
 impl<'a> PinIndex<'a> {
+    /// Index logical pins by component and number, and map placed symbols on all sheets to their components.
     pub(super) fn new(project: &'a Project) -> Self {
         let mut pins = BTreeMap::new();
         for part in project.components() {

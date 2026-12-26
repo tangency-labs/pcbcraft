@@ -89,6 +89,7 @@ pub enum Finding {
     VoltageRating(super::voltage_rating::Finding),
     /// A reversed polarized capacitor finding.
     CapacitorPolarity(super::capacitor_polarity::Finding),
+    /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
     MissingPull(super::missing_pull::Finding),
 }
 

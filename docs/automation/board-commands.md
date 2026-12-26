@@ -422,9 +422,11 @@ The rules, in this order, are:
   supply is held by it. A pull resistor is a part with exactly two `passive`
   pins and positive resistor identity — either an explicit `simulation` binding
   with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
-  from `basic-components` (including legacy `starter` saves; an explicit
-  non-resistor `simulation` binding disqualifies the part) — with one pin on the
-  net and the other on a net with a declared supply. A declared supply is a
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. An explicit non-resistor model disqualifies the part.
+  A declared supply is a
   power symbol's terminal or a `power_out` pin, never a net or label name.
   Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
   fuses and switches), custom symbols without a `resistor` simulation binding,

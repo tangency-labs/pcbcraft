@@ -1096,6 +1096,8 @@ fn erc_dialog_navigates_to_open_collectors_without_a_pull() {
     check_driver_row("open_collector", "2 open-collector/emitter pin(s) without a pull resistor (warning)");
 }
 
+/// Check Show navigation for a pair of `input` pins (undriven input), `output` pins (multiple
+/// drivers) or `open_collector` pins (missing pull), using the corresponding report's net name.
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 

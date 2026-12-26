@@ -564,6 +564,38 @@ fn bundled_capacitor_and_other_non_resistor_passives_to_supply_still_warn() {
     }
 }
 
+/// The saved definition, not its library address, decides whether an unmodelled part is a bundled pull.
+#[test]
+fn changed_pinned_resistor_at_a_bundled_address_still_warns() {
+    let (mut session, _, resistor) = open_pin_with_resistor(ElectricalType::OpenCollector);
+    let far = pin_position(&session, None, &resistor, 1);
+    place_rail(&mut session, "vcc", far, None);
+    let mut documents = encode_documents(session.snapshot().unwrap()).unwrap();
+    let original = decode_documents(&documents).unwrap();
+    assert_eq!(check(&original, session.revision()).total_findings, 0);
+
+    let revision = library::basic_components().symbol("resistor").unwrap().revision();
+    let path = format!("library/symbols/basic-components/resistor.r{revision}.json");
+    let mut saved: Value = serde_json::from_slice(&documents[&path]).unwrap();
+    saved["default_value"] = json!("100nF");
+    documents.insert(path, serde_json::to_vec(&saved).unwrap());
+    let changed = decode_documents(&documents).unwrap();
+    let report = erc::run(&changed, session.revision());
+    assert_eq!(report.missing_pull().unwrap().total_findings, 1);
+}
+
+/// A no-connect marker on an already wired open output conflicts without hiding the missing pull.
+#[test]
+fn connected_marker_does_not_suppress_missing_pull() {
+    let (mut session, _, _) = open_pin_with_resistor(ElectricalType::OpenEmitter);
+    let project = session.project().unwrap();
+    let target = project.no_connect_target(project.symbols()[0].terminals()[0]).unwrap();
+    apply(&mut session, crate::no_connect::SET, json!({"target": target, "marked": true}));
+    let report = erc::run(session.project().unwrap(), session.revision());
+    assert_eq!(report.no_connect().unwrap().markers[0].issues, ["no_connect_connected"]);
+    assert_eq!(report.missing_pull().unwrap().total_findings, 1);
+}
+
 /// Custom symbols qualify as pull resistors only when they declare `simulation.model = "resistor"`
 /// with two passive terminals; reference prefixes, display names, non-resistor models and
 /// undecorated custom IDs never qualify.

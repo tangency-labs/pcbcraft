@@ -57,14 +57,21 @@ pub const fn is_push_pull(electrical_type: ElectricalType) -> bool {
 /// Whether a symbol definition carries positive machine-checked resistor identity.
 ///
 /// An explicit `simulation` binding is authoritative (`SimulationModel::Resistor` accepts and any
-/// other model rejects). Without one, only the bundled resistor definitions (`resistor` and
-/// `resistor-iec` in `basic-components`, including legacy `starter` saves) qualify. Display names,
-/// reference prefixes and bare two-terminal passive pin types never qualify on their own.
+/// other model rejects). Without one, the entire saved definition must match the pinned revision
+/// of a bundled resistor. A project can retain a different symbol at the same library address.
 fn is_resistor_definition(definition: &SymbolDefinition) -> bool {
     if let Some(binding) = &definition.simulation {
         return binding.model == SimulationModel::Resistor;
     }
-    library::compatibility::current_id(&definition.library) == "basic-components" && matches!(definition.id.as_str(), "resistor" | "resistor-iec")
+    if !matches!(definition.id.as_str(), "resistor" | "resistor-iec") {
+        return false;
+    }
+    let bundled = match definition.library.as_str() {
+        "basic-components" => library::basic_components(),
+        "starter" => library::compatibility::starter(),
+        _ => return false,
+    };
+    bundled.symbol_revision(&definition.id, definition.revision()).is_some_and(|stock| stock.as_ref() == definition)
 }
 
 /// One missing-pull finding covering a single resolved electrical net.

@@ -171,6 +171,7 @@ fn reversed_capacitor_matches_read_only_headless_mcp() {
     }
 }
 
+/// Wire two open collectors together and check that their single warning is printed and trips the warning threshold.
 #[test]
 fn missing_pull_is_listed_in_the_erc_summary() {
     use pcbcraft_engine::library::sources;
