@@ -246,6 +246,12 @@ impl EditorViews {
         self.pending_reveal.len()
     }
 
+    /// The document displayed by the pane holding `id`: `id` itself, or the pane's active
+    /// document while `id` is one of its cached tabs. `None` for a view no window holds.
+    pub(super) fn displayed(&self, id: ViewId) -> Option<ViewId> {
+        self.hosts.get(&self.owner(id)?)?.layout.group(id)?.visible_views().first().copied()
+    }
+
     /// Every cached document in the pane holding a view, and the one that pane displays.
     #[cfg(test)]
     pub(super) fn pane(&self, id: ViewId) -> (Vec<ViewId>, ViewId) {

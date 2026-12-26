@@ -76,9 +76,21 @@ holds them when its own sheet has none. Zoom, focus, every selection and
 inspection, the project revision and Undo/Redo stay as they were. When the
 view highlights nothing, or the counterpart is unavailable, the command
 succeeds and nothing moves; for an inspected pin or pad the reply's `message`
-carries the same state as the status bar. Compare the view's `center` in
-`inspect_editor` before and after to see whether it moved. A closed or unknown
-view ID is refused, as is a 3D Render, Manufacturing or library pane.
+carries the same state as the status bar. A closed or unknown view ID is
+refused, as is a 3D Render, Manufacturing or library pane.
+
+The reply does not say what moved; `inspect_editor` does. A schematic pane
+shows another sheet as another view ID and keeps the addressed view as a
+cached document with its own camera, so the addressed view's `center` alone
+can stay the same after a successful reveal. Read the addressed view's
+`displayed_view`, the ID of the document its pane displays, before and after:
+
+- `displayed_view` changed: the pane shows another sheet. Address that ID from
+  now on; its `sheet_id` names the sheet. Its pan to the counterpart lands
+  with the sheet's next paint, so read its `center` from a later inspection.
+- `displayed_view` is the same and that view's `center` changed: the view
+  panned.
+- Neither changed: nothing moved.
 
 ## Live commands
 

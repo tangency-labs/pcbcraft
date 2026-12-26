@@ -1636,7 +1636,7 @@ mod live {
         WindowCommand {
             id: "view.reveal_counterpart",
             title: "Reveal Highlighted Counterpart",
-            summary: "Pan a schematic or PCB view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row, as Analyze › Reveal highlighted counterpart does. Keeps the zoom, focus, selections and history. A schematic view may show the first sheet with a match. Nothing moves when the view highlights no counterpart; an inspected pin or pad without one reports its state in `message`.",
+            summary: "Pan a schematic or PCB view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row, as Analyze › Reveal highlighted counterpart does. Keeps the zoom, focus, selections and history. A schematic view may show the first sheet with a match as another view ID, which the addressed view's `displayed_view` in `inspect_editor` then names. Nothing moves when the view highlights no counterpart; an inspected pin or pad without one reports its state in `message`.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -2717,6 +2717,8 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                // A pane lists its cached documents too; this names the one it displays.
+                entry["displayed_view"] = json!(app.views.displayed(id).map(|shown| shown.0));
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("force_vectors_visible".into(), json!(view.board.force_vectors_visible()));
