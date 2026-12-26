@@ -4150,6 +4150,83 @@ fn drc_large_island_crossing_and_reverse_wrap() {
     assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
 }
 
+/// Two concentric lands on one pad have different rings but the same displayed width.
+/// Restore the later measurement before falling back to the pad if its geometry changes.
+#[test]
+fn drc_rerun_retains_measured_land_across_one_row_pages_and_reorder() {
+    use engine::board::definition::PadShape;
+    use engine::board::padstack::{LandGeometry, SET_PAD_PROPERTIES};
+    let mut h = routable_with("header-1x02-254");
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().next().unwrap().id;
+    let mut pad = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+    pad.shape = PadShape::Circle;
+    pad.drill_nm = Some(850_000);
+    pad.width_nm = 950_000;
+    pad.height_nm = 950_000;
+    let opposite = LandGeometry { width_nm: 950_020, height_nm: 950_020, rotation: 0, shape: PadShape::Circle, corner_radius_nm: 0 };
+    pad.opposite_copper = Some(Box::new(opposite));
+    let save = |h: &mut Harness<'_, PcbApp>, pad: &engine::board::definition::RectPad| {
+        let revision = h.state().session.revision();
+        h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":pad,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    save(&mut h, &pad);
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    let first = &h.state().views.active.board.drc.report().unwrap().violations[0];
+    assert_eq!(first.kind, engine::board::drc::Kind::AnnularRing);
+    assert_eq!(first.measure.unwrap().value, 50_000);
+    let items = first.items.clone();
+    let at = first.at;
+    let check = |h: &Harness<'_, PcbApp>, index, value| {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.offset, drc.focused()), (index, Some(index)));
+        let row = &page.violations[0];
+        assert_eq!(row.kind, engine::board::drc::Kind::AnnularRing);
+        assert_eq!(row.items, items);
+        assert_eq!(row.at, at);
+        assert_eq!(row.measure.unwrap().value, value);
+    };
+    for _ in 0..2 {
+        h.key_press(Key::F3);
+        h.run();
+        finish_drc(&mut h);
+    }
+    check(&h, 1, 50_010);
+    let rerun = |h: &mut Harness<'_, PcbApp>| {
+        h.state_mut().run_drc();
+        for _ in 0..8 {
+            finish_drc(h);
+            if h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+    rerun(&mut h);
+    check(&h, 1, 50_010);
+    let layer = layer_named(&h, "Top");
+    let points = [30_000_000, 35_000_000].map(|x_nm| Point { x_nm, y_nm: 30_000_000 });
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    rerun(&mut h);
+    check(&h, 2, 50_010);
+
+    // Without an exact match, return from the last page to the surviving pad.
+    pad.opposite_copper = None;
+    pad.width_nm = 970_000;
+    pad.height_nm = 970_000;
+    save(&mut h, &pad);
+    rerun(&mut h);
+    check(&h, 1, 60_000);
+}
+
 /// A pair of tracks can break several limits at the same place. Keep the selected rule,
 /// not the first match, its saved slot, or the last-page fallback when the rules move.
 #[test]

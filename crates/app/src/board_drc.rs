@@ -125,11 +125,25 @@ struct Bookmark {
     opening: u64,
     filter: Filter,
     identity: Identity,
+    value: Option<i64>,
+    /// First matching object in the current rerun, in case its measurement changed.
+    fallback: Option<usize>,
 }
 
 impl Bookmark {
-    fn find(&self, report: &Report) -> Option<usize> {
-        report.violations.iter().position(|row| Identity::of(report, row) == self.identity).map(|i| report.offset + i)
+    /// Concentric lands can share a pad and location. Prefer the exact measurement
+    /// even on a later page, without depending on rounded labels or old row numbers.
+    fn find(&mut self, report: &Report) -> Option<usize> {
+        for (i, row) in report.violations.iter().enumerate() {
+            if Identity::of(report, row) == self.identity {
+                let index = report.offset + i;
+                if row.measure.map(|m| m.value) == self.value {
+                    return Some(index);
+                }
+                self.fallback.get_or_insert(index);
+            }
+        }
+        None
     }
 }
 
@@ -431,6 +445,8 @@ impl Drc {
         self.restoring = self.bookmark.as_ref().is_some_and(|b| b.board == target && b.opening == self.opening && b.filter == filter);
         if !self.restoring {
             self.bookmark = None;
+        } else if let Some(bookmark) = &mut self.bookmark {
+            bookmark.fallback = None;
         }
         self.request(session, target, Vec::new(), filter)
     }
@@ -544,16 +560,17 @@ impl Drc {
                 Ok(Some(report)) => {
                     self.destination = destination.filter(|&index| index < report.total);
                     if self.restoring {
-                        self.destination = self.bookmark.as_ref().and_then(|b| b.find(&report));
-                        if self.destination.is_some() || report.next.is_none() || report.next_offset.is_none() {
-                            self.restoring = false;
+                        self.destination = self.bookmark.as_mut().and_then(|b| b.find(&report));
+                        self.restoring = self.destination.is_none() && report.next.is_some() && report.next_offset.is_some();
+                        if self.restoring {
+                            // Continue through the existing page action, one job at a time.
+                            self.destination = report.next_offset;
+                        } else if self.destination.is_none() {
+                            self.destination = self.bookmark.as_ref().and_then(|b| b.fallback);
                             if self.destination.is_none() {
                                 self.bookmark = None;
                                 self.destination = (report.total > 0).then_some(report.offset);
                             }
-                        } else {
-                            // Continue through the existing page action, one job at a time.
-                            self.destination = report.next_offset;
                         }
                     }
                     self.reset_scroll = true;
@@ -586,7 +603,8 @@ impl Drc {
         self.bookmark = self.result.as_ref().and_then(|ran| {
             let row = ran.report.violations.get(index.checked_sub(ran.report.offset)?)?;
             let identity = Identity::of(&ran.report, row);
-            Some(Bookmark { board: ran.source.target(), opening: self.opening, filter: ran.report.filter.clone(), identity })
+            let value = row.measure.map(|m| m.value);
+            Some(Bookmark { board: ran.source.target(), opening: self.opening, filter: ran.report.filter.clone(), identity, value, fallback: None })
         });
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
@@ -1021,10 +1039,10 @@ impl Drc {
                             // A backwards wrap from the first page may not have a last-page cursor
                             // yet. Follow one bounded request at a time until that row is listed.
                             let mut trail = ran.trail.clone();
-                            if index == 0 {
-                                trail.clear();
-                            } else if index < report.offset {
-                                trail.pop();
+                            if index < report.offset {
+                                // The fixed-size cursor pages already include the route back to a
+                                // changed measurement, even if the search ended several pages later.
+                                trail.truncate(index / report.limit);
                             } else if let Some(next) = &report.next {
                                 trail.push(next.clone());
                             } else {
