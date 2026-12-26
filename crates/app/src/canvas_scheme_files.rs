@@ -97,9 +97,15 @@ pub(crate) fn file_name(name: &str) -> String {
 /// Bytes read from a picked file as scheme text, refusing an oversized or non-UTF-8 file.
 fn text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_BYTES {
-        return Err(format!("A color scheme file is at most {} KiB.", MAX_BYTES / 1024));
+        return Err(too_large());
     }
     String::from_utf8(bytes).map_err(|_| "Not a color scheme file.".into())
+}
+
+/// Why a colour scheme file over [`MAX_BYTES`] is refused, in the same words on the desktop and
+/// in the browser.
+fn too_large() -> String {
+    format!("A color scheme file is at most {} KiB.", MAX_BYTES / 1024)
 }
 
 /// Text of at most [`MAX_BYTES`] from a regular file.
@@ -147,7 +153,7 @@ fn native(export: Option<(String, String)>) -> Done {
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(inline_js = "
-export function pickSchemeFile(limit){return new Promise((resolve,reject)=>{const input=document.createElement('input');input.type='file';input.accept='.json,application/json';input.oncancel=()=>resolve(null);input.onchange=async()=>{try{const file=input.files[0];if(!file)return resolve(null);if(file.size>limit)throw new Error('A color scheme file is at most '+(limit/1024)+' KiB.');resolve(await file.arrayBuffer());}catch(error){reject(error);}};input.click();});}
+export function pickSchemeFile(limit){return new Promise((resolve,reject)=>{const input=document.createElement('input');input.type='file';input.accept='.json,application/json';input.oncancel=()=>resolve(null);input.onchange=async()=>{try{const file=input.files[0];if(!file)return resolve(null);if(file.size>limit)return resolve(file.size);resolve(await file.arrayBuffer());}catch(error){reject(error);}};input.click();});}
 export function downloadSchemeFile(text,name){const url=URL.createObjectURL(new Blob([text],{type:'application/json'}));const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);}
 ")]
 extern "C" {
@@ -157,7 +163,9 @@ extern "C" {
     fn download(text: &str, name: &str) -> Result<(), JsValue>;
 }
 
-/// The browser's picker or download.
+/// The browser's picker or download. A picked file over [`MAX_BYTES`] comes back as its size,
+/// unread, and is refused in the desktop's words; a read the browser could not finish reports the
+/// browser's own message.
 #[cfg(target_arch = "wasm32")]
 async fn web(export: Option<(String, String)>, picker: Option<js_sys::Promise>) -> Done {
     if let Some((name, text)) = export {
@@ -165,9 +173,12 @@ async fn web(export: Option<(String, String)>, picker: Option<js_sys::Promise>) 
         return Ok(Outcome::Exported);
     }
     let picker = picker.ok_or("The color scheme picker was not started.")?;
-    let data = wasm_bindgen_futures::JsFuture::from(picker).await.map_err(|e| format!("Color scheme import failed: {e:?}"))?;
+    let data = wasm_bindgen_futures::JsFuture::from(picker).await.map_err(|e| crate::project_files::browser_error_message(&e))?;
     if data.is_null() {
         return Ok(Outcome::Cancelled);
+    }
+    if data.as_f64().is_some() {
+        return Err(too_large());
     }
     text(js_sys::Uint8Array::new(&data).to_vec()).map(Outcome::Imported)
 }
@@ -179,7 +190,8 @@ mod tests {
     #[test]
     fn oversized_or_binary_files_are_refused_before_parsing() {
         assert_eq!(text(b"{}".to_vec()), Ok("{}".into()));
-        assert!(text(vec![b' '; MAX_BYTES + 1]).is_err());
+        assert_eq!(text(vec![b' '; MAX_BYTES + 1]), Err("A color scheme file is at most 64 KiB.".into()));
+        assert_eq!(text(vec![b' '; MAX_BYTES + 1]), Err(too_large()));
         assert!(text(vec![0xff, 0xfe]).is_err());
     }
 

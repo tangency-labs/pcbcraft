@@ -167,6 +167,12 @@ them. Recovery needs the Web Locks API, which browsers offer only on HTTPS or
 `localhost` pages. The desktop Assistant and
 local MCP listener are not available in the browser build.
 
+Preferences → Appearance works the same in the browser build as on the desktop: the same theme
+cards, filters and previews, live switching with Cancel, Apply and OK, and theme file import and
+removal. The browser keeps the choice and the imported themes in the profile's local storage for
+the site, so they return after a reload. **System** follows the browser's light or dark setting.
+A theme or color scheme file that is too large is refused with the same message in both.
+
 The board walkthrough, polished demo and fresh-user onboarding acceptance in [#90](https://github.com/tangency-labs/pcbcraft/issues/90)
 remain pending their dependencies. Documentation command checks and automated UI
 tests do not substitute for a new person's end-to-end acceptance run.

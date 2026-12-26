@@ -112,6 +112,7 @@ jobs:
           python -B scripts/check-library-schemas.py
           python -B scripts/check-footprint-schemas.py
           node scripts/test-native-library-picker.cjs
+          node scripts/test-appearance-file-pickers.cjs
       - name: Full Linux workspace tests and Clippy
         if: matrix.platform == 'linux'
         run: python -B scripts/ci/native.py
