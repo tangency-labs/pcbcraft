@@ -29,6 +29,7 @@ impl AdoptionState {
         }
     }
 
+    /// A refusal must preserve snapshot and review identity, the edit revision and both history stacks.
     fn assert_unchanged(&self, session: &Session) {
         assert!(Arc::ptr_eq(&self.project, &session.snapshot().unwrap()));
         assert_eq!(self.revision, session.revision());
@@ -2148,15 +2149,18 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     assert!(sync_err.to_string().contains("changes part semantics or exact dependencies"), "{sync_err}");
     state.assert_unchanged(&session);
 
-    let mut job = session.prepare_library_adoption(PREVIEW_ADOPTION, preview_params.clone()).unwrap().into_preparation();
-    let cancel = AtomicBool::new(false);
-    let coop_err = loop {
-        match job.step(1, &cancel) {
-            Poll::Pending => continue,
-            Poll::Ready(Err(err)) => break err,
-            Poll::Ready(Ok(_)) => panic!("expected polarity-swap refusal, got Ok"),
+    let stepped_refusal = |session: &Session, command: &str, params: Value| {
+        let mut job = session.prepare_library_adoption(command, params).unwrap().into_preparation();
+        let cancel = AtomicBool::new(false);
+        loop {
+            match job.step(1, &cancel) {
+                Poll::Pending => continue,
+                Poll::Ready(Err(err)) => break err,
+                Poll::Ready(Ok(_)) => panic!("expected {command} to refuse the polarity swap"),
+            }
         }
     };
+    let coop_err = stepped_refusal(&session, PREVIEW_ADOPTION, preview_params.clone());
     assert!(coop_err.to_string().contains("changes part semantics or exact dependencies"), "{coop_err}");
     state.assert_unchanged(&session);
 
@@ -2173,10 +2177,13 @@ fn adoption_and_stale_preview_catch_capacitor_polarity_swap() {
     replace_source(&mut session, &docs_r2_renamed_swapped);
 
     let before_apply = AdoptionState::capture(&session);
-    let stale_err = session
-        .execute(APPLY_ADOPTION, &json!({"instances": [instance], "expected_revision": session.revision(), "preview": preview["preview"]}))
-        .unwrap_err();
-    assert!(matches!(stale_err, CommandError::StaleRevision { .. }) || stale_err.to_string().contains("changed"), "{stale_err}");
+    assert_eq!(preview["revision"], session.revision());
+    let apply_params = json!({"instances": [instance], "expected_revision": preview["revision"], "preview": preview["preview"]});
+    let stale_err = session.execute(APPLY_ADOPTION, &apply_params).unwrap_err();
+    assert!(stale_err.to_string().contains("library sources changed after review"), "{stale_err}");
+    before_apply.assert_unchanged(&session);
+    let stepped_err = stepped_refusal(&session, APPLY_ADOPTION, apply_params);
+    assert!(stepped_err.to_string().contains("library sources changed after review"), "{stepped_err}");
     before_apply.assert_unchanged(&session);
 
     let repreview_err = session.execute(PREVIEW_ADOPTION, &preview_params).unwrap_err();
