@@ -392,6 +392,7 @@ impl ClearanceQuery {
                 items,
                 lands: Vec::new(),
                 members: Vec::new(),
+                intent: Default::default(),
                 fill_unknown_nodes: Vec::new(),
                 shorted_pads: BTreeSet::new(),
                 tie_clearance: self.geometry.tie_clearance.clone(),
@@ -768,6 +769,8 @@ pub(super) struct BoardGeometry {
     pub(crate) items: Vec<Object>,
     pub(super) lands: Vec<Land>,
     pub(crate) members: Vec<Vec<usize>>,
+    /// The already-resolved membership names used to project this copper geometry.
+    pub(super) intent: super::via_nets::Memberships,
     fill_unknown_nodes: Vec<bool>,
     /// Source pads on multi-net contact groups, before each pad retains only its own intent.
     pub(super) shorted_pads: BTreeSet<usize>,
@@ -923,6 +926,7 @@ mod tie_clearance_tests {
             items,
             lands: Vec::new(),
             members: Vec::new(),
+            intent: Default::default(),
             fill_unknown_nodes: Vec::new(),
             shorted_pads: BTreeSet::new(),
             tie_clearance: Arc::new(TieClearance {
@@ -1206,7 +1210,7 @@ impl BoardGeometry {
         arcs: Vec<ArcGeometry>,
     ) -> Self {
         let project = view.project();
-        let intent = project.board_intent_memberships();
+        let mut intent = project.board_intent_memberships();
         let tracks = view.tracks();
         let vias = view.vias();
         let via_start = lands.len() + tracks.len();
@@ -1384,6 +1388,13 @@ impl BoardGeometry {
                 }
             }
         }
+        // Keep accepted/logical membership names from the same pad projection even on
+        // via-free boards. A conflicting track deliberately has no single island name.
+        for (land, member) in lands.iter().zip(intrinsic) {
+            if let (Some(member), Some(name)) = (member, &land.net) {
+                intent.names.entry(member).or_insert_with(|| name.clone());
+            }
+        }
         for (object, net) in items[lands.len()..].iter().zip(resolved_routes) {
             if let Some(net) = net {
                 tie_clearance.resolved_routes.insert(object.name.clone(), net);
@@ -1408,6 +1419,7 @@ impl BoardGeometry {
             items,
             lands,
             members,
+            intent,
             fill_unknown_nodes,
             shorted_pads,
             tie_clearance: Arc::new(tie_clearance),
@@ -1444,12 +1456,15 @@ impl BoardGeometry {
             None
         })
     }
-    /// Free at most `budget` objects, lands, islands or net-tie entries, returning the unused
+    /// Free at most `budget` objects, lands, islands, intent or net-tie entries, returning the unused
     /// budget, for a job that owns the geometry after its last query. What stays for the final
     /// drop is one allocation per emptied list and the lazily built query index, which holds one
     /// group per copper layer plus the spanning group.
     pub(in crate::board) fn release(&mut self, mut budget: usize) -> usize {
         while budget > 0 && (self.items.pop().is_some() || self.lands.pop().is_some() || self.members.pop().is_some()) {
+            budget -= 1;
+        }
+        while budget > 0 && (self.intent.ids.pop_first().is_some() || self.intent.names.pop_first().is_some()) {
             budget -= 1;
         }
         if let Some(ties) = Arc::get_mut(&mut self.tie_clearance) {

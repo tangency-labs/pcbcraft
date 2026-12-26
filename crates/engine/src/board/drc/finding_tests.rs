@@ -331,6 +331,66 @@ fn fixtures() -> Vec<Report> {
     reports
 }
 
+/// Ring navigation must not alter the report, waiver measurement or fingerprint, even
+/// when class rules rather than the board supply the minimum.
+#[test]
+fn ring_land_survives_rule_identification_without_changing_the_wire_finding() {
+    let layer = Uuid::from_u128(23);
+    let rules = Rules::default();
+    for (limit, source) in [(rules.min_annular_ring_nm, "sources"), (rules.min_annular_ring_nm + 1, "class_rules")] {
+        let mut base = Violation {
+            origin: Origin::Standard,
+            kind: Kind::AnnularRing,
+            message: "Plated pad annular ring".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure::new(50_000., limit)),
+        };
+        let mut other = Violation { origin: Origin::Land { layer, class: false }, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(other.land_layer(), Some(layer));
+        assert_eq!(other.measure.unwrap().layer, None);
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(base), json!(other));
+        let mut first = Fingerprint::default();
+        let mut second = Fingerprint::default();
+        first.add(&base);
+        second.add(&other);
+        assert_eq!(first, second);
+    }
+}
+
+/// A pad override and a class can each supply the clearance. Equal board limits still
+/// use the board source. No navigation detail may leak into the wire or waiver comparison.
+#[test]
+fn clearance_land_survives_board_pad_and_class_attribution() {
+    let layer = Uuid::from_u128(23);
+    let rules = Rules::default();
+    for (pad, extra, source) in [(false, 0, "sources"), (true, 0, "sources"), (true, 1, "pad"), (false, 1, "class_rules")] {
+        let mut base = Violation {
+            origin: if pad { Origin::Pad(None) } else { Origin::Standard },
+            kind: Kind::Clearance,
+            message: "Copper clearance".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into(), "footprint-2:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure::new(50_000., rules.clearance_nm + extra)),
+        };
+        let origin = if pad { Origin::Pad(Some(layer)) } else { Origin::Land { layer, class: false } };
+        let mut other = Violation { origin, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(other.land_layer(), Some(layer));
+        assert_eq!(other.measure.unwrap().layer, None);
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(other), json!(base));
+    }
+}
+
 /// A stronger class supplies the actual operand while source references retain both the
 /// weaker baseline and exact class revision; a still-stronger request wins pair clearance.
 #[test]
@@ -577,8 +637,9 @@ mod draft2020_12 {
     }
 
     fn resolve_ref<'a>(root: &'a Value, pointer: &str) -> &'a Value {
-        let name = pointer.strip_prefix("#/$defs/").unwrap_or_else(|| panic!("unsupported $ref: {pointer}"));
-        root.get("$defs").and_then(Value::as_object).and_then(|defs| defs.get(name)).unwrap_or_else(|| panic!("missing $ref target: {pointer}"))
+        let defs = root.get("$defs").expect("missing schema definitions");
+        let path = pointer.strip_prefix("#/$defs").filter(|p| p.starts_with('/')).unwrap_or_else(|| panic!("unsupported $ref: {pointer}"));
+        defs.pointer(path).unwrap_or_else(|| panic!("missing $ref target: {pointer}"))
     }
 
     /// Check nested schemas and reject keywords the fixture validator cannot enforce.

@@ -2283,6 +2283,7 @@ export interface CommandSignatures {
     "fingerprint"?: string;
     "hole_to_copper_nm"?: number;
     "hole_to_hole_nm"?: number;
+    "kinds"?: Array<("zone_net_unavailable" | "zone_disconnected" | "thermal_spokes" | "zone_fill_unavailable" | "zone_fabrication" | "net_class_conflict" | "via_net_unresolved" | "unsupported_net_classes" | "unsupported_geometry" | "short" | "clearance" | "track_width" | "via_diameter" | "via_drill" | "plated_drill" | "plated_slot_width" | "non_plated_drill" | "non_plated_slot_width" | "annular_ring" | "hole_to_hole" | "hole_to_copper" | "unconnected" | "unconnected_unavailable" | "no_outline" | "ambiguous_outline" | "outside_board" | "edge_clearance" | "courtyard_overlap" | "silkscreen_clearance" | "silkscreen_unavailable" | "solder_mask_bridge" | "mask_sliver" | "mask_sliver_unavailable" | "parallel_run" | "parallel_run_unavailable" | "decoupling_distance" | "decoupling_unavailable" | "rule_area" | "jumper_nets")>;
     "limit"?: number;
     "max_non_plated_drill_nm"?: number;
     "max_non_plated_slot_width_nm"?: number;
@@ -2299,7 +2300,9 @@ export interface CommandSignatures {
     "min_track_width_nm"?: number;
     "min_via_diameter_nm"?: number;
     "min_via_drill_nm"?: number;
+    "nets"?: Array<string>;
     "offset"?: number;
+    "severities"?: Array<("error" | "warning")>;
   }): unknown;
   "pcb.check_fabrication_connectivity"(options: ({
     "board"?: string;

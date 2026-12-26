@@ -139,7 +139,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         &h.state().views.active.panels,
         [true, true, true, false, false, false, false],
         false,
-        0.,
+        [0.; 2],
         None,
     );
     assert!(slots[LAYERS].bottom() <= slots[PROPERTIES].top());
@@ -186,6 +186,175 @@ fn compact_drc_card_stacks_below_right_docked_selection_filters() {
     assert!((filters.top() - properties.bottom()).abs() < 1.0, "filters stay under Properties: {properties:?} {filters:?}");
     assert!(!drc.intersects(filters.shrink(0.5)), "DRC must not cover Selection filters: {filters:?} {drc:?}");
     assert!((drc.top() - filters.bottom()).abs() < 1.0, "DRC starts right under the filters: {filters:?} {drc:?}");
+}
+
+#[test]
+fn drc_left_shares_the_column_with_full_height_layers() {
+    let mut h = fixture(true);
+    h.state_mut().preferences.panel_style = PanelStyle::Compact;
+    h.state_mut().views.active.board.drc.open = true;
+    h.state_mut().views.active.panels[LAYERS].want_full_height();
+    h.run();
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock left");
+    for height in [900., 640., 820.] {
+        h.set_size(egui::vec2(1200., height));
+        h.run();
+        let layers = card_rect(&h, "Move Layers");
+        let drc = card_rect(&h, "Collapse DRC");
+        assert!((layers.left() - drc.left()).abs() < 1.);
+        assert!(layers.height() > 100. && drc.height() > 100.);
+        assert!(layers.bottom() <= drc.top() + 0.5, "{layers:?} {drc:?}");
+        assert!(drc.contains_rect(h.get_by_label("Run again").rect()));
+        assert!(drc.contains_rect(h.get_by_label("DRC position").rect()));
+    }
+}
+
+/// The same per-view inspector follows the available pane, not the monitor.
+#[test]
+fn drc_embedded_lower_sash_and_explicit_dock_survive_workspace_resize() {
+    let mut h = fixture(true);
+    h.state_mut().preferences.panel_style = PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().views.active.board.drc.open = true;
+    h.run();
+    let wide = card_rect(&h, "Collapse DRC");
+    assert!(wide.width() < 400.);
+    let board = h.state().views.active.id();
+    h.state_mut().views.open_at(board, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(board);
+    h.set_size(egui::vec2(1160., 940.));
+    h.run();
+    let lower = card_rect(&h, "Collapse DRC");
+    assert!(lower.width() > wide.width());
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(lower.top() > canvas.center().y - 0.11 * canvas.height());
+    assert!((lower.bottom() - canvas.bottom()).abs() < 1.);
+    h.get_by_label("Resize DRC height").focus();
+    h.run();
+    h.key_press(egui::Key::ArrowDown);
+    h.run();
+    let resized = card_rect(&h, "Collapse DRC");
+    assert!(resized.height() < lower.height());
+    click(&mut h, "Collapse DRC");
+    assert!(card_rect(&h, "Expand DRC").height() < resized.height());
+    click(&mut h, "Expand DRC");
+    assert_eq!(card_rect(&h, "Collapse DRC"), resized);
+    click(&mut h, "DRC position");
+    click(&mut h, "Dock right");
+    h.set_size(egui::vec2(1100., 900.));
+    h.run();
+    assert_eq!(card_rect(&h, "Collapse DRC").width(), wide.width());
+}
+
+/// Both the visible card and the strip it reserves must follow the top sash, even with frame gaps.
+#[test]
+fn drc_lower_sash_tracks_keys_and_small_drags_in_both_styles() {
+    for style in [PanelStyle::Floating, PanelStyle::Compact] {
+        let mut h = fixture(true);
+        h.set_size(egui::vec2(660., 980.));
+        let app = h.state_mut();
+        app.preferences.panel_style = style;
+        app.browser.open = false;
+        app.properties_open = false;
+        app.views.active.board.properties_panel_hidden = true;
+        app.views.active.filters_open = false;
+        app.views.active.board.drc.open = true;
+        h.run();
+        let initial = card_rect(&h, "Collapse DRC");
+        let canvas = h.state().views.active.board.drc.canvas;
+        let check = |h: &Harness<'_, PcbApp>, delta: f32| {
+            let strip = h.state().views.active.board.drc.lower_strip(canvas).unwrap();
+            let card = card_rect(h, "Collapse DRC");
+            assert!((strip - 320. - delta).abs() < 1., "{style:?}: {strip}");
+            assert!((card.height() - initial.height() - delta).abs() < 1., "{style:?}: {initial:?} -> {card:?}");
+            assert!((card.bottom() - initial.bottom()).abs() < 1.);
+        };
+        check(&h, 0.);
+        h.get_by_label("Resize DRC height").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        check(&h, 16.);
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        check(&h, 0.);
+
+        let start = h.get_by_label("Resize DRC height").rect().center();
+        let end = start - egui::vec2(0., 12.);
+        h.drag_at(start);
+        h.step();
+        h.hover_at(end);
+        h.step();
+        h.drop_at(end);
+        h.run();
+        check(&h, 12.);
+    }
+}
+
+/// Dragging the responsive right DRC card past its lower-strip breakpoint keeps the width
+/// sash alive through reversal or release, clears resize state on release, and prevents a
+/// later Escape from rolling back the committed resize.
+#[test]
+fn drc_responsive_width_drag_across_breakpoint_and_escape_after_release() {
+    let mut h = fixture(true);
+    h.state_mut().preferences.panel_style = PanelStyle::Compact;
+    h.state_mut().views.active.board.drc.open = true;
+    h.set_size(egui::vec2(860., 700.));
+    h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(canvas.width() > 684., "{canvas:?}");
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+    let start_rect = card_rect(&h, "Collapse DRC");
+    let start = h.get_by_label("Resize DRC width from left").rect().center();
+    let beyond_delta = (canvas.width() - 340. - start_rect.width()).max(0.) + 40.;
+    let beyond = start - egui::vec2(beyond_delta, 0.);
+    let back = start + egui::vec2(20., 0.);
+
+    // Drag across the breakpoint, hold another frame, then drag back and release.
+    h.drag_at(start);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    assert!(h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+    assert!(card_rect(&h, "Collapse DRC").width() > canvas.width() - 340.);
+    h.hover_at(back);
+    h.step();
+    h.step();
+    assert!(h.state().views.active.board.drc.panel.is_dragging());
+    assert!(card_rect(&h, "Collapse DRC").width() < start_rect.width(), "dragging back must shrink width");
+    h.drop_at(back);
+    h.run();
+    assert!(!h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+
+    // Drag past the breakpoint again, hold, and release beyond it.
+    let start = h.get_by_label("Resize DRC width from left").rect().center();
+    let beyond = start - egui::vec2(beyond_delta + 20., 0.);
+    h.drag_at(start);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    h.hover_at(beyond);
+    h.step();
+    assert!(h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_none());
+    h.drop_at(beyond);
+    h.run();
+    assert!(!h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "reflows after release");
+    let committed = h.state().views.active.board.drc.panel.saved_state().size.unwrap()[0];
+    assert!(committed > canvas.width() - 340., "{committed}");
+
+    // Escape after release must not roll back the committed width or lower-strip state.
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.drc.panel.is_dragging());
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some());
+    assert!((h.state().views.active.board.drc.panel.saved_state().size.unwrap()[0] - committed).abs() <= 0.5);
 }
 
 /// The whole card around the header control labelled `label`: the smallest visible area holding it.
@@ -1026,4 +1195,24 @@ fn docked_router_settings_keeps_drag_until_release() {
     assert!(!panel.is_dragging());
     assert_eq!(panel.saved_state().position, Position::Floating);
     assert!(panel.saved_state().at.is_some());
+}
+
+#[test]
+fn canvas_navigation_bar_sits_above_lower_drc_strip() {
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(660., 760.));
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.properties_open = false;
+    app.views.active.board.properties_panel_hidden = true;
+    app.views.active.filters_open = false;
+    app.views.active.panels[LAYERS].set_position(Position::Floating, Some([20., 20.]));
+    app.views.active.board.drc.open = true;
+    h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "{canvas:?}");
+    let drc = h.state().views.active.board.drc.rect;
+    assert!(drc.is_positive(), "{drc:?}");
+    let zoom = h.get_by_label("Zoom in (PCB canvas)").rect();
+    assert!(zoom.bottom() <= drc.top() + 1., "canvas navigation bar {zoom:?} must sit above lower DRC strip {drc:?}");
 }

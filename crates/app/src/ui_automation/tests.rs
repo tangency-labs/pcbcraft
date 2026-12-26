@@ -1792,6 +1792,23 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     assert_eq!(h.state().message, None);
     assert_eq!(h.state().views.active.board.tracks.selected, tracks);
 
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("{MAX_LISTED} of {total}")).is_some());
+    let last_row = format!("{prefix}finding:{}", MAX_LISTED - 1);
+    assert_eq!(enabled(&mut h, &last_row), Some(true));
+    click_handle(&mut h, "board_drc:collapse");
+    click_handle(&mut h, "board_drc:collapse");
+    assert_eq!(enabled(&mut h, &last_row), Some(true), "reopening preserves the scrolled page");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(MAX_LISTED - 1));
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert_eq!(h.state().views.active.board.tracks.selected, tracks);
+
     click_handle(&mut h, &previous);
     finish_card_check(&mut h);
     assert_eq!(listed(&h), (0, total, Some(MAX_LISTED), first["violations"].clone()));
@@ -1804,6 +1821,30 @@ fn named_drc_pages_list_every_finding_with_global_row_targets() {
     finish_card_check(&mut h);
     assert_eq!(listed(&h).0, MAX_LISTED, "Enter on the focused Next page button pages");
     assert_eq!(state(&h), before, "paging and focusing edit nothing");
+
+    // Exclude the missing-outline warning. Start over at the first match, then wrap
+    // backwards and forwards across the filtered pages without using a page button.
+    h.get_by_label("Finding filters").click();
+    h.run();
+    h.get_by_label("Error").click();
+    h.run();
+    h.get_by_label("Apply filters").click();
+    h.run();
+    finish_card_check(&mut h);
+    let filtered = h.state().session.check_design(&json!({"board":board,"severities":["error"]})).unwrap();
+    let matches = filtered["total"].as_u64().unwrap() as usize;
+    assert!(matches > MAX_LISTED && matches < total);
+    assert_eq!(listed(&h), (0, matches, Some(MAX_LISTED), filtered["violations"].clone()));
+    h.key_press_modifiers(egui::Modifiers::SHIFT, egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, MAX_LISTED);
+    assert!(h.query_by_label(&format!("{matches} of {matches}")).is_some());
+    h.key_press(egui::Key::F3);
+    h.run();
+    finish_card_check(&mut h);
+    assert_eq!(listed(&h).0, 0);
+    assert!(h.query_by_label(&format!("1 of {matches}")).is_some());
 
     let revision = h.state().session.revision();
     let ends = [Point { x_nm: 0, y_nm: 60_000_000 }, Point { x_nm: 5_000_000, y_nm: 60_000_000 }];

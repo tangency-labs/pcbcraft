@@ -398,7 +398,7 @@ impl BoardView<'_> {
         }
         if rules.clearance_nm > 0 {
             for decision in geometry.clearance_pairs(rules.clearance_nm, None) {
-                if let Some(finding) = clearance_finding(&geometry.items, decision) {
+                if let Some(finding) = clearance_finding(&geometry, decision) {
                     found.push(finding);
                 }
             }
@@ -408,7 +408,7 @@ impl BoardView<'_> {
             Self::add_zone_problems(super::super::fill::diagnostics_with_fill(self, &geometry, rules).1, &mut found);
         }
         if edge {
-            Self::check_outline(&self.outline_edges(), &geometry.items, rules, None, &mut found);
+            Self::check_outline(&self.outline_edges(), &geometry, 0..geometry.items.len(), rules, None, &mut found);
         }
         if let Some(clearance) = get(Limit::SilkscreenClearance) {
             let mut silk = silkscreen::Capture::new(self);

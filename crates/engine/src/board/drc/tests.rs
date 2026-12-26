@@ -179,6 +179,281 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
 }
 
+/// Two tracks between pairs of pads produce two matching and two other clearances,
+/// alongside width and unrouted findings. Both checker paths partition the same two rows.
+#[test]
+fn filtered_clearance_pages_match_across_reruns() {
+    let mut s = routed_fixture();
+    let label = s.project().unwrap().net_labels()[0].clone();
+    s.apply(
+        crate::net_labels::SET,
+        &json!({"id":label.object_id(),"name":"N1","style":"global","x_nm":label.at.x_nm,"y_nm":label.at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    super::short_tests::accept_update(&mut s);
+    outline(&mut s);
+    let front = copper_layers(&s)[0];
+    let centers: Vec<_> = view(&s)
+        .footprints()
+        .filter(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net)
+        .map(|f| ((f.pads[0].center.x_nm + f.pads[1].center.x_nm) / 2, f.pads[0].center.y_nm))
+        .collect();
+    assert_eq!(centers.len(), 2);
+    for (x, y) in centers {
+        s.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":y - 2_000_000},{"x_nm":x,"y_nm":y + 2_000_000}],"expected_revision":s.revision()})).unwrap();
+    }
+    let run = |params: Value| {
+        let report = s.check_design(&params).unwrap();
+        let mut job = s.design_check_job(&params).unwrap();
+        assert!((0..100_000).any(|_| job.step(3)));
+        assert!(job.completed_source().is_none(), "a filtered total cannot certify a fabrication run");
+        assert_eq!(json!(job.take_report()), report);
+        report
+    };
+    assert_eq!(run(json!({"kinds":["clearance"]}))["total"], 4);
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
+    let all = run(filter.clone());
+    super::finding_tests::validate_report(&all);
+    assert_eq!(all["filter"], filter);
+    assert_eq!(all["violations"][0]["rule_id"], "clearance_nm");
+    assert_eq!(all["violations"][0]["rule_source"], "sources");
+    let whole = s.check_design(&json!({})).unwrap();
+    assert_eq!(all["overall"]["total"], whole["total"]);
+    assert_eq!(all["overall"]["counts"], whole["counts"]);
+    assert_eq!(all["overall"]["passed"], false);
+    let hidden = run(json!({"severities":["warning"],"kinds":["clearance"],"nets":["N1"]}));
+    super::finding_tests::validate_report(&hidden);
+    assert_eq!(hidden["overall"], all["overall"]);
+    assert_eq!(hidden["total"], 0);
+    assert!(hidden["next"].is_null());
+    assert_eq!(all["counts"], json!({"clearance":2}));
+    assert_eq!(all["total"], 2);
+    assert_eq!(all["violations"].as_array().unwrap().len(), 2);
+    for _ in 0..2 {
+        let mut params = filter.clone();
+        params["limit"] = json!(1);
+        let first = run(params.clone());
+        assert_eq!(first["next_offset"], 1);
+        params["fingerprint"] = first["fingerprint"].clone();
+        params["after"] = first["next"].clone();
+        let last = run(params.clone());
+        assert_eq!(last["overall"], whole["overall"]);
+        assert_eq!(last["total"], 2);
+        assert_eq!(last["stale"], false);
+        assert_eq!(last["offset"], 1);
+        assert!(last["next"].is_null());
+        assert_eq!(json!([first["violations"][0], last["violations"][0]]), all["violations"]);
+        params.as_object_mut().unwrap().remove("after");
+        params["offset"] = json!(1);
+        assert_eq!(run(params), last);
+    }
+    let empty = run(json!({"kinds":["clearance"],"nets":["n1"]}));
+    assert_eq!(empty["total"], 0);
+    assert_eq!(empty["violations"], json!([]));
+    assert_eq!(run(json!({"kinds":["clearance","short"],"nets":["missing","N1"]}))["violations"], all["violations"]);
+}
+
+/// Identical coordinates and a long common item prefix must not conflate
+/// two islands, nor two rows distinguished only by discovery order.
+#[test]
+fn compact_unconnected_boundaries_restore_item_and_ordinal_ties() {
+    let s = routed_fixture();
+    let board = view(&s);
+    let stream = |page| {
+        let mut found = Findings::new(page);
+        found.filter.kinds.insert(Kind::Unconnected);
+        for (ordinal, suffix) in ["b", "a", "a", "c"].into_iter().enumerate() {
+            let mut items: Vec<_> = (0..400).map(|i| Uuid::from_u128(i).to_string()).collect();
+            items.push(suffix.into());
+            found.push(Violation {
+                origin: Origin::Standard,
+                kind: Kind::Unconnected,
+                message: ordinal.to_string(),
+                at: Point { x_nm: 0, y_nm: 0 },
+                items,
+                clearance: None,
+                nets: vec![],
+                measure: None,
+            });
+        }
+        found
+    };
+    let offset_page = stream(Page { offset: 1, ..Page::default() }).finish(board, board.effective_rules(), None);
+    assert_eq!(offset_page.tie_index(0), Some(1));
+    assert_eq!(offset_page.tie_index(1), Some(0));
+    let mut page = Page { limit: 1, ..Page::default() };
+    for (offset, expected) in [1, 2, 0, 3].into_iter().enumerate() {
+        let mut found = stream(page);
+        if offset > 0 {
+            assert!(found.listed.is_empty());
+            found = stream(found.replay().unwrap());
+        }
+        let report = found.finish(board, board.effective_rules(), None);
+        assert_eq!(report.offset, offset);
+        assert_eq!(report.tie_index(0), Some(usize::from(offset == 1)));
+        assert_eq!(report.violations[0].message, expected.to_string());
+        assert_eq!(report.next.is_none(), offset == 3);
+        page = report.next.map_or_else(Page::default, |next| Page::from_params(&json!({"limit":1,"after":next})).unwrap());
+    }
+}
+
+/// The short's UUIDs alone would overflow the wire limit. The continuation must
+/// recover its full key, not compare a digest or truncated prefix against item IDs.
+#[test]
+fn filtered_large_short_cursor_replays_in_command_and_job() {
+    use super::short_tests::{Bridge, bridged_split_with};
+    let s = bridged_split_with(Bridge::Track, |s, start| {
+        let layer = copper_layers(s)[0];
+        for chunk in 0..2 {
+            let points: Vec<_> = (0..=200)
+                .map(|i| {
+                    let step = chunk * 200 + i;
+                    Point { x_nm: start.x_nm + step * 500_000, y_nm: start.y_nm + (step % 2) * 500_000 }
+                })
+                .collect();
+            s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
+        }
+    });
+    let mut params = json!({"kinds":["short","track_width"],"min_track_width_nm":300_000});
+    let all = s.check_design(&params).unwrap();
+    let rows = all["violations"].as_array().unwrap();
+    assert_eq!(rows[0]["kind"], "short");
+    assert!(rows[0]["items"].as_array().unwrap().len() >= 400);
+    params["limit"] = json!(1);
+    let first = s.check_design(&params).unwrap();
+    assert!(first["next"].as_str().unwrap().len() <= MAX_CURSOR_LEN);
+    params["after"] = first["next"].clone();
+    params["limit"] = json!(MAX_LISTED);
+    let rest = s.check_design(&params).unwrap();
+    assert_eq!(rest["offset"], 1);
+    assert_eq!(rest["violations"], json!(&rows[1..]));
+    assert!(rest["next"].is_null());
+    let mut job = s.design_check_job(&params).unwrap();
+    while !job.step(4096) {}
+    assert_eq!(json!(job.take_report()), rest);
+}
+
+/// A width row names only a via-free track, but either accepted shorted membership matches.
+#[test]
+fn exact_net_matches_both_memberships_of_a_via_free_track() {
+    use super::short_tests::{Bridge, bridged_split};
+    let mut session = bridged_split(Bridge::Track);
+    let board = view(&session);
+    assert!(board.vias().is_empty());
+    assert_eq!(board.tracks().len(), 1);
+    let track = board.tracks()[0].id;
+    let revision = session.revision();
+    let short = session.check_design(&json!({"kinds":["short"]})).unwrap();
+    let names: BTreeSet<_> = short["violations"][0]["nets"].as_array().unwrap().iter().map(|n| n["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 2, "fixture must have two distinct accepted names");
+    let base = json!({"kinds":["track_width"],"min_track_width_nm":300_000});
+    let unfiltered = session.execute(CHECK_DESIGN, &base).unwrap();
+    let expected = &unfiltered["design_check"];
+    assert_eq!(expected["total"], 1);
+    assert_eq!(expected["violations"][0]["items"], json!([track]));
+    assert!(expected["violations"][0].get("nets").is_none());
+    for (name, total) in names.into_iter().map(|name| (name, 1)).chain([("THIS_NET_DOES_NOT_EXIST", 0)]) {
+        let mut params = base.clone();
+        params["nets"] = json!([name]);
+        let report = session.execute(CHECK_DESIGN, &params).unwrap();
+        assert_eq!(report["design_check"]["total"], total);
+        if total == 1 {
+            assert_eq!(report["design_check"]["violations"], expected["violations"]);
+        }
+        let mut job = session.design_check_job(&params).unwrap();
+        assert!((0..10_000).any(|_| job.step(1)));
+        assert_eq!(json!(job.take_report()), report["design_check"]);
+    }
+    assert_eq!(session.revision(), revision);
+}
+
+/// An explicitly unfilled zone on a board with a single active net.
+fn unfilled_zone(name: &str) -> Session {
+    use crate::board::{fill::UNFILL_ZONES, zones::ADD_ZONE};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let nets = s.project().unwrap().inspect_net_registry().unwrap();
+    let target = &nets["nets"][0]["anchor"];
+    let layer = copper_layers(&s)[0];
+    let points = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    s.apply(ADD_ZONE, &json!({"layer":layer,"target":{"kind":"derived","anchor":target},"points":points,"expected_revision":s.revision()})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    s
+}
+
+/// Zone checks and width checks run in opposite orders in the two checkers. A mixed
+/// filtered page must still resume in either checker, regardless of the job's step budget.
+#[test]
+fn filtered_mixed_kind_cursors_cross_between_command_and_job() {
+    let mut s = unfilled_zone("ZoneNet");
+    let layer = copper_layers(&s)[0];
+    let points = [20_000_000, 25_000_000].map(|x_nm| Point { x_nm, y_nm: 0 });
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    s.execute(crate::board::fill::UNFILL_ZONES, &json!({})).unwrap();
+    let job_report = |params: &Value, budget| {
+        let mut job = s.design_check_job(params).unwrap();
+        assert!((0..2000).any(|_| job.step(budget)));
+        json!(job.take_report().unwrap())
+    };
+    let mut params = json!({"kinds":["zone_fill_unavailable","track_width"],"limit":1});
+    let first = s.check_design(&params).unwrap();
+    let stepped = job_report(&params, 1);
+    assert_eq!(first["violations"][0]["kind"], "zone_fill_unavailable");
+    assert!(first["next"].is_string());
+    assert_eq!(first, stepped);
+    params["after"] = first["next"].clone();
+    params["fingerprint"] = first["fingerprint"].clone();
+    let last = job_report(&params, 256);
+    params["after"] = stepped["next"].clone();
+    params["fingerprint"] = stepped["fingerprint"].clone();
+    assert_eq!(s.check_design(&params).unwrap(), last);
+    assert_eq!(last["stale"], false);
+    assert_eq!(last["offset"], 1);
+    assert_eq!(last["total"], 2);
+    assert_eq!(last["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(last["violations"][0]["kind"], "track_width");
+    assert!(last["next"].is_null());
+}
+
+/// A zone-only unavailable finding uses its active UUID even with no assigned via. Both
+/// checker paths reject the wrong case and never rebind a retired UUID to the same text.
+#[test]
+fn exact_net_matches_unfilled_zone_without_vias() {
+    use crate::board::fill::UNFILL_ZONES;
+    let name = "ZoneNet";
+    let mut s = unfilled_zone(name);
+    let zone = &view(&s).zones()[0];
+    let (id, net) = (zone.id, zone.net);
+    assert!(view(&s).vias().is_empty());
+    let check = |s: &Session, params: Value, total: usize| {
+        let expected = s.check_design(&params).unwrap();
+        assert_eq!(expected["total"], total, "{expected}");
+        if total == 1 {
+            assert_eq!(expected["violations"][0]["items"], json!([id]));
+        }
+        for budget in [1, 256] {
+            let mut job = s.design_check_job(&params).unwrap();
+            assert!(job.browser_zone_request().is_none());
+            assert!((0..2000).any(|_| job.step(budget)));
+            assert_eq!(json!(job.take_report()), expected);
+        }
+    };
+    let filter = |name| json!({"kinds":["zone_fill_unavailable"],"nets":[name]});
+    check(&s, json!({"kinds":["zone_fill_unavailable"]}), 1);
+    check(&s, filter(name), 1);
+    check(&s, filter("zonenet"), 0);
+
+    let label = s.project().unwrap().net_labels()[0].object_id();
+    s.apply(crate::net_labels::DELETE, &json!({"id":label,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(view(&s).zone_net_state(net), "retired");
+    check(&s, json!({"kinds":["zone_fill_unavailable"]}), 1);
+    check(&s, filter(name), 0);
+}
+
 /// A gap 1 nm below the 0.2 mm clearance reads `0.199 mm`, not the rule value rounded up
 /// (#1871). The track sits 24 999 nm nearer the second pad than in the edge-to-edge test, so
 /// the first pad's gap grows from 175 000 nm to 199 999 nm.

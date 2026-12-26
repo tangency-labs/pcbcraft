@@ -147,6 +147,9 @@ pub(crate) fn assign(project: &Project, graph: &mut Connectivity) {
         addresses.push(format!("{:x}", Sha256::digest(address)));
         primaries.push(name);
     }
+    if let Some(plan) = numbering {
+        graph.active_net_rows = plan.active_networks.into();
+    }
     graph.display_names =
         qualify(primaries, paths, addresses, &fallback).into_iter().zip(fallback).map(|(name, fallback)| (!fallback).then_some(name)).collect();
 }

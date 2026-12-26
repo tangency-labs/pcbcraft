@@ -1,21 +1,61 @@
 //! Reporting only: keep the comparison and the policy that supplied it distinct.
-use super::{Kind, Rules, Violation};
+use super::{Kind, Land, Rules, Violation};
 use crate::net_classes::Property;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
-/// Extra authority that cannot be recovered from kind and measurement alone.
+/// Rule provenance and navigation details not recoverable from kind and measurement alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Origin {
     #[default]
     Standard,
     Class,
-    Pad,
+    Pad(Option<uuid::Uuid>),
+    /// A layer-specific land, distinct from the pad's default group even at equal measurements.
+    Land {
+        layer: uuid::Uuid,
+        class: bool,
+    },
     Parallel(usize),
     Project,
     Tie,
 }
 
+impl Origin {
+    /// Group numbers may shift as overrides change. Only the layer UUID survives that edit.
+    pub(super) fn land(land: Option<&Land>) -> Self {
+        match land.map(|land| (land.group, land.layers.as_slice())) {
+            Some((1.., [layer])) => Self::Land { layer: *layer, class: false },
+            _ => Self::Standard,
+        }
+    }
+
+    /// A clearance pair shares copper layers. If either member is an override, its single
+    /// layer identifies the pair, including when both members are overrides on that layer.
+    pub(super) fn pair(a: Option<&Land>, b: Option<&Land>, pad_limit: bool) -> Self {
+        let origin = match Self::land(a) {
+            Self::Standard => Self::land(b),
+            other => other,
+        };
+        if pad_limit { Self::Pad(origin.layer()) } else { origin }
+    }
+
+    /// Keep navigation independent of which policy supplied the measured limit.
+    fn layer(self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Land { layer, .. } => Some(layer),
+            Self::Pad(layer) => layer,
+            _ => None,
+        }
+    }
+}
+
 impl Violation {
+    /// Layer of a pad-stack override that produced this finding. Default groups and other
+    /// objects return `None`. This navigation cue is not a waiver or wire measurement.
+    pub fn land_layer(&self) -> Option<uuid::Uuid> {
+        self.origin.layer()
+    }
+
     /// Via and hole dimensions are integral. Compare with the endpoint actually
     /// missed, even when class bounds conflict.
     fn below_limit(&self) -> bool {
@@ -46,11 +86,13 @@ impl Violation {
     /// bounds still have a valid board source; all contributions remain in class_rules.
     pub(super) fn identify(&mut self, rules: Rules) {
         let (Some(property), Some(m)) = (self.property(), self.measure) else { return };
-        if m.limit == property.value(&rules) {
-            self.origin = Origin::Standard;
-        } else if self.origin != Origin::Pad {
-            self.origin = Origin::Class;
-        }
+        let class_limit = m.limit != property.value(&rules);
+        self.origin = match (class_limit, self.origin, self.land_layer()) {
+            (true, pad @ Origin::Pad(_), _) => pad,
+            (_, _, Some(layer)) => Origin::Land { layer, class: class_limit },
+            (true, _, None) => Origin::Class,
+            (false, _, None) => Origin::Standard,
+        };
     }
 
     fn rule(&self) -> Option<(&'static str, &'static str)> {
@@ -60,8 +102,8 @@ impl Violation {
         Some(match self.kind {
             Clearance | EdgeClearance | TrackWidth | AnnularRing | ViaDiameter | ViaDrill | PlatedDrill | PlatedSlotWidth => {
                 let source = match self.origin {
-                    Origin::Pad => "pad",
-                    Origin::Class => "class_rules",
+                    Origin::Pad(_) => "pad",
+                    Origin::Class | Origin::Land { class: true, .. } => "class_rules",
                     _ if self.measure.is_none() => "zone_region",
                     _ => "sources",
                 };

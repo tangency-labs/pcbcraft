@@ -60,6 +60,8 @@ struct Drag {
 
 #[derive(Debug)]
 struct Resize {
+    lower: bool,
+    lower_height: Option<f32>,
     pointer: Pos2,
     size: egui::Vec2,
     before: PanelState,
@@ -91,6 +93,10 @@ enum CardKind<'a> {
 #[derive(Debug, Default)]
 pub struct Panel {
     state: PanelState,
+    explicit: bool,
+    lower: bool,
+    lower_height: Option<f32>,
+    collapsed_height: Option<f32>,
     drag: Option<Drag>,
     dropped: bool,
     column: bool,
@@ -106,19 +112,26 @@ impl Clone for Panel {
     /// A copied view starts from the current placement and measured height without taking the
     /// source's drag or resize.
     fn clone(&self) -> Self {
-        Self { wanted: self.wanted, full_height: self.full_height, ..Self::from_state(self.state) }
+        Self {
+            explicit: self.explicit,
+            lower_height: self.lower_height,
+            collapsed_height: self.collapsed_height,
+            wanted: self.wanted,
+            full_height: self.full_height,
+            ..Self::from_state(self.state)
+        }
     }
 }
 
 impl Panel {
     /// Start at an edge without a machine-specific absolute window position.
     pub fn new(position: Position) -> Self {
-        Self::from_state(PanelState { position, dock_last: false, dock_index: None, at: None, size: None })
+        Self { state: PanelState { position, dock_last: false, dock_index: None, at: None, size: None }, ..Self::default() }
     }
 
     /// Restore placement after the caller validates its local arrangement record.
     pub fn from_state(state: PanelState) -> Self {
-        Self { state, drag: None, dropped: false, column: false, insertion: None, resize: None, wanted: None, full_height: false }
+        Self { state, explicit: true, ..Self::default() }
     }
 
     /// Checkpoints taken during a gesture must restore its last committed placement.
@@ -147,6 +160,7 @@ impl Panel {
             return false;
         }
         self.state = next;
+        self.explicit = true;
         self.drag = None;
         self.resize = None;
         true
@@ -161,6 +175,7 @@ impl Panel {
     pub fn cancel_drag(&mut self) -> bool {
         if let Some(resize) = self.resize.take() {
             self.state = resize.before;
+            self.lower_height = resize.lower_height;
             true
         } else if let Some(drag) = self.drag.take() {
             self.state = drag.before;
@@ -173,19 +188,27 @@ impl Panel {
     /// Floating workspace cards reuse the toolkit's accessible edge sashes. Changes
     /// are bounded to this host and cancel through the same lifecycle as header dragging.
     /// A floating card resizes from its left, right and bottom edges; a docked card resizes
-    /// only its width, from the edge that faces the canvas.
-    fn resize_edges(&mut self, ui: &mut Ui, id: Id, title: &str, rect: Rect, canvas: Rect) {
+    /// only its width, except for a lower panel whose top sash resizes the entire dock strip.
+    fn resize_edges(&mut self, ui: &mut Ui, id: Id, title: &str, rect: Rect, canvas: Rect, dock: Rect) {
         let t = Tokens::get();
+        // Hit-test the visible frame, but measure lower resizes from the strip including both style gaps.
+        let mut current = rect.size();
+        if self.lower {
+            current.y = dock.height();
+        }
         let bounds = canvas.shrink(FLOATING_GAP);
         let min = vec2(240.0, 180.0).min(bounds.size());
         let max = bounds.size();
         let edges: &[(bool, bool)] = match self.state.position {
             Position::Floating => &[(false, true), (false, false), (true, false)],
+            Position::Right if self.lower => &[(true, true)],
             Position::Right => &[(false, true)],
             Position::Left => &[(false, false)],
         };
         for &(horizontal, leading) in edges {
-            let bounds = if horizontal {
+            let bounds = if horizontal && leading {
+                Rect::from_min_max(rect.left_top(), rect.right_top() + vec2(0., t.space_6))
+            } else if horizontal {
                 Rect::from_min_max(rect.left_bottom() - vec2(0.0, t.space_6), rect.right_bottom())
             } else if leading {
                 Rect::from_min_max(
@@ -215,7 +238,7 @@ impl Panel {
                 bounds,
                 &label,
                 if horizontal { solidcraft_ui_kit::SashAxis::Horizontal } else { solidcraft_ui_kit::SashAxis::Vertical },
-                if horizontal { rect.height() } else { rect.width() },
+                if horizontal { current.y } else { current.x },
                 true,
             );
             if response.clicked() || response.drag_started() {
@@ -224,17 +247,32 @@ impl Panel {
             if response.drag_started()
                 && let Some(pointer) = ui.input(|i| i.pointer.press_origin())
             {
-                self.resize = Some(Resize { pointer, size: rect.size(), before: self.state, horizontal, leading });
+                self.resize = Some(Resize {
+                    lower: self.lower,
+                    lower_height: self.lower_height,
+                    pointer,
+                    size: current,
+                    before: self.state,
+                    horizontal,
+                    leading,
+                });
             }
             let mut next = None;
-            if response.dragged()
+            if (response.dragged() || response.drag_stopped())
                 && let Some(resize) = &self.resize
                 && resize.horizontal == horizontal
                 && resize.leading == leading
                 && let Some(pointer) = response.interact_pointer_pos()
             {
                 let delta = pointer - resize.pointer;
-                next = Some(resize.size + if horizontal { vec2(0.0, delta.y) } else { vec2(delta.x * if leading { -1.0 } else { 1.0 }, 0.0) });
+                next = Some(
+                    resize.size
+                        + if horizontal {
+                            vec2(0.0, if leading { -delta.y } else { delta.y })
+                        } else {
+                            vec2(delta.x * if leading { -1.0 } else { 1.0 }, 0.0)
+                        },
+                );
             }
             if response.has_focus() {
                 let delta = ui.input_mut(|i| {
@@ -243,21 +281,33 @@ impl Panel {
                     (i.consume_key(egui::Modifiers::NONE, more) as i8 - i.consume_key(egui::Modifiers::NONE, less) as i8) as f32 * t.space_16
                 });
                 if delta != 0.0 {
-                    next = Some(rect.size() + if horizontal { vec2(0.0, delta) } else { vec2(delta * if leading { -1.0 } else { 1.0 }, 0.0) });
+                    next = Some(
+                        current
+                            + if horizontal {
+                                vec2(0.0, if leading { -delta } else { delta })
+                            } else {
+                                vec2(delta * if leading { -1.0 } else { 1.0 }, 0.0)
+                            },
+                    );
                 }
             }
             if let Some(size) = next {
                 let mut size = size.clamp(min, max);
-                // A docked sash changes only width. The column owns the current height.
-                if self.state.position != Position::Floating {
-                    size.y = self.state.size.map_or(DEFAULT_FLOATING_HEIGHT, |size| size[1]);
-                }
-                if self.state.size != Some([size.x, size.y]) {
-                    self.state.size = Some([size.x, size.y]);
-                    if leading && self.state.position == Position::Floating {
-                        self.state.at = Some([rect.right() - size.x - canvas.left(), rect.top() - canvas.top()]);
-                    }
+                if self.lower {
+                    self.lower_height = Some(size.y);
                     ui.ctx().request_repaint();
+                } else {
+                    // A docked sash changes only width. The column owns the current height.
+                    if self.state.position != Position::Floating {
+                        size.y = self.state.size.map_or(DEFAULT_FLOATING_HEIGHT, |size| size[1]);
+                    }
+                    if self.state.size != Some([size.x, size.y]) {
+                        self.state.size = Some([size.x, size.y]);
+                        if leading && self.state.position == Position::Floating {
+                            self.state.at = Some([rect.right() - size.x - canvas.left(), rect.top() - canvas.top()]);
+                        }
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
             if response.drag_stopped() && self.resize.take().is_some() {
@@ -309,6 +359,7 @@ impl Panel {
             self.state.at = Some([at.x, at.y]);
         }
         if response.drag_stopped() && self.drag.take().is_some() {
+            self.explicit = true;
             if !response.ctx.input(|i| i.modifiers.shift)
                 && let Some(pointer) = response.interact_pointer_pos()
             {
@@ -380,7 +431,7 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, |_| {}, add);
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, &[], |_| {}, add);
         (rect, toggle)
     }
 
@@ -397,7 +448,7 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, &[], |_| {}, add)
     }
 
     /// Show a contextual card the user can resize. Floating, it keeps its own width and height
@@ -433,7 +484,68 @@ impl Panel {
         collapse_alias: Option<&str>,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), &[], |_| {}, add)
+    }
+
+    /// Reserve the whole lower strip before laying out competing columns.
+    /// An active resize keeps its starting orientation until release or cancellation so the
+    /// live sash stays alive through responsive breakpoints.
+    pub fn lower_strip(&self, canvas: Rect, width: f32, collapsed: bool) -> Option<f32> {
+        let lower = match &self.resize {
+            Some(resize) => resize.lower,
+            None => !self.explicit && self.position() == Position::Right && canvas.width() < self.state.size.map_or(width, |s| s[0]) + 340.,
+        };
+        if !lower {
+            return None;
+        }
+        Some(if collapsed {
+            let header = super::card_header_height();
+            self.collapsed_height.unwrap_or(header).clamp(header, (canvas.height() * 0.4).max(header)) + 2. * FLOATING_GAP
+        } else {
+            self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6)
+        })
+    }
+
+    /// A responsive inspector uses a bottom sash until the user chooses an anchor.
+    /// Keep bottom height independent of dock width across workspace resizes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_responsive(
+        &mut self,
+        ui: &Ui,
+        id: Id,
+        title: &str,
+        canvas: Rect,
+        mut dock: Rect,
+        collapsed: bool,
+        width: f32,
+        alias: &str,
+        summary: Option<String>,
+        collapsed_summary: &[String],
+        add: impl FnOnce(&mut Ui),
+    ) -> (Rect, bool, bool) {
+        let strip = self.lower_strip(canvas, width, collapsed);
+        self.lower = strip.is_some();
+        if let Some(height) = strip {
+            dock.min.y = dock.bottom() - height;
+        }
+        self.show_card(
+            ui,
+            id,
+            title,
+            canvas,
+            dock,
+            collapsed,
+            width,
+            0.0,
+            CardKind::Resizable(Some(alias)),
+            collapsed_summary,
+            |ui| {
+                if let Some(summary) = summary {
+                    ui.label(summary);
+                }
+            },
+            add,
+        )
     }
 
     /// Browser keeps its view-specific collapse handle alongside the standard panel controls.
@@ -458,6 +570,7 @@ impl Panel {
             card_width(canvas, false),
             0.0,
             CardKind::Browser(&format!("browser:{view}:collapse")),
+            &[],
             |_| {},
             add,
         )
@@ -505,7 +618,7 @@ impl Panel {
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, toolbar, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, &[], toolbar, add)
     }
 
     /// Use an exact, reserved dock slot for a workspace column. Floating remains opt-in
@@ -522,7 +635,7 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, |_| {}, add);
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, &[], |_| {}, add);
         (rect, toggle)
     }
 
@@ -541,6 +654,7 @@ impl Panel {
         width: f32,
         toolbar_min_height: f32,
         kind: CardKind<'_>,
+        collapsed_summary: &[String],
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
@@ -553,7 +667,7 @@ impl Panel {
         let mut close = false;
         let cancel = !ui.is_enabled()
             || ui.ctx().input(|i| i.key_pressed(egui::Key::Escape) || i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))));
-        if cancel && self.cancel_drag() {
+        if (cancel || (collapsed && self.resize.is_some())) && self.cancel_drag() {
             ui.ctx().request_repaint();
         }
         let floating = self.state.position == Position::Floating;
@@ -583,7 +697,13 @@ impl Panel {
             [width, DEFAULT_FLOATING_HEIGHT]
         };
         let room = (canvas.size() - vec2(2.0 * gap, 2.0 * gap)).max(vec2(1.0, 1.0));
-        let width = if own_width { requested[0].clamp(240.0_f32.min(room.x), room.x) } else { requested[0].min(room.x) };
+        let width = if self.lower {
+            room.x
+        } else if own_width {
+            requested[0].clamp(240.0_f32.min(room.x), room.x)
+        } else {
+            requested[0].min(room.x)
+        };
         let height = if resizable && floating {
             requested[1].clamp(180.0_f32.min(room.y), room.y)
         } else if floating {
@@ -600,12 +720,13 @@ impl Panel {
         } else {
             pos2(if self.state.position == Position::Left { area.left() + gap } else { area.right() - width - gap }, area.top() + gap)
         };
+        let header_height = if compact { margins.y + FLOATING_HEADER } else { super::card_header_height() };
         let visible_height = if resizable && floating && !collapsed {
             height
-        } else if compact {
-            margins.y + FLOATING_HEADER
+        } else if collapsed && let Some(collapsed_height) = self.collapsed_height {
+            collapsed_height.max(header_height)
         } else {
-            super::card_header_height()
+            header_height
         };
         let at = pos2(
             desired.x.clamp(bounds.left(), (bounds.right() - width).max(bounds.left())),
@@ -622,10 +743,12 @@ impl Panel {
             .constrain(false)
             .fade_in(false)
             .show(ui.ctx(), |ui| {
-                ui.set_max_height(height);
+                if !collapsed {
+                    ui.set_max_height(height);
+                }
                 let frame = frame.show(ui, |ui| {
                     ui.set_width(width - margins.x);
-                    let fill = slot || (resizable && floating);
+                    let fill = slot || (resizable && floating) || self.lower;
                     if fill && !collapsed {
                         ui.set_min_height((height - margins.y).max(0.0));
                     }
@@ -675,7 +798,7 @@ impl Panel {
                                     ui.ctx().request_repaint();
                                 }
                             }
-                            if (resizable && floating) || (inspector && self.state.size.is_some()) {
+                            if (resizable && floating) || (inspector && (self.state.size.is_some() || self.lower_height.is_some())) {
                                 menu::separator(ui);
                                 if floating && MenuItem::new(&format!("Expand {title}")).named(&format!("{scope}:expand")).show(ui) {
                                     self.state.size = Some([bounds.width(), bounds.height()]);
@@ -684,6 +807,7 @@ impl Panel {
                                 }
                                 if MenuItem::new(&format!("Reset {title} size")).named(&format!("{scope}:reset_size")).show(ui) {
                                     self.state.size = None;
+                                    self.lower_height = None;
                                     ui.ctx().request_repaint();
                                 }
                             }
@@ -703,7 +827,15 @@ impl Panel {
                     });
                     // How much taller the body would need to be to show everything.
                     let mut hidden = None;
-                    if !collapsed && body_height > 0.0 {
+                    if collapsed && let Some(fallback) = collapsed_summary.last() {
+                        let inner_width = (width - margins.x).max(1.0);
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let chosen = collapsed_summary
+                            .iter()
+                            .find(|text| ui.painter().layout_no_wrap((*text).clone(), font.clone(), t.text).size().x <= inner_width)
+                            .unwrap_or(fallback);
+                        ui.add(egui::Label::new(chosen).wrap());
+                    } else if !collapsed && body_height > 0.0 {
                         ui.separator();
                         let scrolled = if body_height < toolbar_min_height {
                             egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]).show(ui, |ui| {
@@ -727,11 +859,18 @@ impl Panel {
                 });
                 let (collapse, hidden) = frame.inner;
                 let sizing = ui.is_sizing_pass();
+                let shown = frame.response.rect.height();
+                if collapsed {
+                    let measured = (!collapsed_summary.is_empty()).then(|| shown.ceil());
+                    if !sizing && self.collapsed_height != measured {
+                        self.collapsed_height = measured;
+                        relayout(ui.ctx());
+                    }
+                }
                 // Docked cards report the slot height that would show their whole body, so a
                 // shared column can give spare room to the cards that need it. Cards that fill
                 // their slot take whatever the column offers.
                 if !floating && !slot {
-                    let shown = frame.response.rect.height();
                     let slot_wanted = |height: f32| Some((height + 2.0 * gap).ceil().max(super::panel_min_height(compact)));
                     let wanted = if collapsed {
                         slot_wanted(shown)
@@ -758,7 +897,7 @@ impl Panel {
                     }
                 }
                 if resizable && !collapsed && (floating || !slot) {
-                    self.resize_edges(ui, id, title, frame.response.rect, canvas);
+                    self.resize_edges(ui, id, title, frame.response.rect, canvas, dock);
                 }
                 if compact {
                     let right = self.state.position == Position::Right;
@@ -797,6 +936,137 @@ impl Panel {
 mod tests {
     use super::*;
     use crate::workspace::PanelStyle;
+
+    #[test]
+    fn responsive_inspector_switches_edges_without_losing_resize_or_explicit_placement() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let mut panel = Panel::new(Position::Right);
+        let draw = |panel: &mut Panel, width, collapsed| {
+            let canvas = Rect::from_min_size(pos2(40., 80.), vec2(width, 700.));
+            let mut rect = Rect::NOTHING;
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    PanelStyle::Compact.publish(ui.ctx());
+                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, &[], |_| {}).0;
+                });
+                output.textures_delta.clear();
+            }
+            rect
+        };
+        assert_eq!(draw(&mut panel, 1100., false).width(), 344.);
+        let lower = draw(&mut panel, 520., false);
+        assert_eq!(lower.width(), 520.);
+        assert_eq!(lower.bottom(), 780.);
+        panel.lower_height = Some(240.);
+        assert!(draw(&mut panel, 520., true).height() < 240.);
+        assert_eq!(draw(&mut panel, 520., false).height(), 240.);
+        assert!(panel.set_position(Position::Right, None));
+        assert_eq!(draw(&mut panel, 520., false).width(), 344.);
+        assert!(panel.set_position(Position::Left, None));
+        assert_eq!(draw(&mut panel, 520., false).left(), 40.);
+    }
+
+    /// Dragging the responsive right card across its lower-strip breakpoint must keep the
+    /// width sash alive through reversal or release, clear resize state on release, and only
+    /// then evaluate the responsive default so a later Escape cannot revert the resize.
+    #[test]
+    fn responsive_width_drag_survives_breakpoint_and_clears_on_release() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let canvas = Rect::from_min_size(pos2(0., 0.), vec2(800., 700.));
+        let mut panel = Panel::new(Position::Right);
+        let step = |panel: &mut Panel, events: Vec<egui::Event>| {
+            let mut rect = Rect::NOTHING;
+            let raw = egui::RawInput { screen_rect: Some(canvas), events, ..egui::RawInput::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                PanelStyle::Compact.publish(ui.ctx());
+                rect = panel
+                    .show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui| {
+                        ui.allocate_space(vec2(100., 240.));
+                    })
+                    .0;
+            });
+            output.textures_delta.clear();
+            rect
+        };
+        let press = |at: Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let move_to = |at: Pos2| vec![egui::Event::PointerMoved(at)];
+        let release = |at: Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        let escape =
+            || vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }];
+
+        let mut rect = Rect::NOTHING;
+        for _ in 0..3 {
+            rect = step(&mut panel, Vec::new());
+        }
+        assert!((rect.width() - 344.).abs() <= 1., "{rect:?}");
+        assert!(rect.height() >= 200., "{rect:?}");
+        assert!(panel.lower_strip(canvas, 344., false).is_none());
+        assert!(!panel.is_dragging());
+
+        // 1. Drag from 344 to 480 (800 < 480 + 340), hold for another frame, then drag back to 320 and release.
+        let start = pos2(rect.left() + 2., rect.center().y);
+        let wide = pos2(start.x - 136., start.y);
+        let narrow = pos2(start.x + 24., start.y);
+        step(&mut panel, press(start));
+        step(&mut panel, move_to(wide));
+        rect = step(&mut panel, move_to(wide));
+        assert!(panel.is_dragging(), "width sash stays active past the breakpoint");
+        assert!(panel.lower_strip(canvas, 344., false).is_none(), "must not flip to lower strip mid-drag");
+        assert!((rect.width() - 480.).abs() <= 2., "expected ~480 wide while dragging: {rect:?}");
+        // Hold another frame past the breakpoint, then shrink back.
+        rect = step(&mut panel, move_to(wide));
+        assert!(panel.is_dragging());
+        assert!((rect.width() - 480.).abs() <= 2., "{rect:?}");
+        step(&mut panel, move_to(narrow));
+        rect = step(&mut panel, move_to(narrow));
+        assert!(panel.is_dragging());
+        assert!((rect.width() - 320.).abs() <= 2., "dragging back must shrink width: {rect:?}");
+        step(&mut panel, release(narrow));
+        rect = step(&mut panel, Vec::new());
+        assert!(!panel.is_dragging(), "release clears resize state");
+        assert!(panel.lower_strip(canvas, 344., false).is_none());
+        assert!((rect.width() - 320.).abs() <= 2., "{rect:?}");
+        step(&mut panel, escape());
+        rect = step(&mut panel, Vec::new());
+        assert!((rect.width() - 320.).abs() <= 2., "Escape after release must not revert width: {rect:?}");
+
+        // 2. Drag past the breakpoint to 480, hold, and release beyond it.
+        let start = pos2(rect.left() + 2., rect.center().y);
+        let beyond = pos2(start.x - 160., start.y);
+        step(&mut panel, press(start));
+        step(&mut panel, move_to(beyond));
+        rect = step(&mut panel, move_to(beyond));
+        assert!(panel.is_dragging());
+        assert!(panel.lower_strip(canvas, 344., false).is_none());
+        assert!((rect.width() - 480.).abs() <= 2., "{rect:?}");
+        step(&mut panel, release(beyond));
+        assert!(!panel.is_dragging(), "release beyond breakpoint must observe drag_stopped");
+        rect = step(&mut panel, Vec::new());
+        assert!(panel.lower_strip(canvas, 344., false).is_some(), "responsive default evaluates after release");
+        assert!((rect.width() - 800.).abs() <= 1., "card reflows to lower strip after release: {rect:?}");
+        let committed_width = panel.saved_state().size.expect("committed width")[0];
+        assert!((committed_width - 480.).abs() <= 2., "{committed_width}");
+
+        // Escape after release must not roll back the committed resize.
+        step(&mut panel, escape());
+        rect = step(&mut panel, Vec::new());
+        assert!(!panel.is_dragging());
+        assert!(panel.lower_strip(canvas, 344., false).is_some());
+        assert!((rect.width() - 800.).abs() <= 1., "{rect:?}");
+        assert!((panel.saved_state().size.unwrap()[0] - committed_width).abs() <= 0.5);
+    }
 
     /// The contextual renderer must not lift a bottom-aligned Compact header above its short dock.
     #[test]
@@ -888,5 +1158,124 @@ mod tests {
         assert!((header.top() - 700.).abs() <= 1., "{header:?}");
         let (expanded, _) = show(&mut panel, false);
         assert!(expanded.bottom() <= canvas.bottom() && (expanded.height() - 500.).abs() <= 1., "{expanded:?}");
+    }
+
+    #[test]
+    fn responsive_lower_strip_reset_size_clears_lower_height() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        ctx.enable_accesskit();
+        let canvas = Rect::from_min_size(pos2(0., 0.), vec2(520., 700.));
+        let mut panel = Panel::new(Position::Right);
+        panel.lower_height = Some(260.);
+        let step = |panel: &mut Panel, events: Vec<egui::Event>| {
+            let mut rect = Rect::NOTHING;
+            let raw = egui::RawInput { screen_rect: Some(canvas), events, ..egui::RawInput::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                PanelStyle::Compact.publish(ui.ctx());
+                rect = panel
+                    .show_responsive(ui, Id::unique("lower_reset"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui| {
+                        ui.label("body");
+                    })
+                    .0;
+            });
+            let nodes: Vec<(String, Rect)> = output
+                .platform_output
+                .accesskit_update
+                .take()
+                .map(|update| {
+                    update
+                        .nodes
+                        .into_iter()
+                        .filter_map(|(_, node)| {
+                            let label = node.label()?.to_owned();
+                            let b = node.bounds()?;
+                            Some((label, Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            output.textures_delta.clear();
+            (rect, nodes)
+        };
+        let click = |at: Pos2| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+
+        let (mut rect, mut nodes) = (Rect::NOTHING, Vec::new());
+        for _ in 0..3 {
+            (rect, nodes) = step(&mut panel, Vec::new());
+        }
+        assert!((rect.height() - 260.).abs() <= 1., "{rect:?}");
+
+        let pos_btn = nodes.iter().find(|(l, _)| l == "DRC position").expect("position button").1.center();
+        let (_, _) = step(&mut panel, click(pos_btn));
+        let (_, nodes) = step(&mut panel, Vec::new());
+        let reset_btn = nodes.iter().find(|(l, _)| l == "Reset DRC size").expect("Reset DRC size menu item").1.center();
+        step(&mut panel, click(reset_btn));
+        let (reset_rect, _) = step(&mut panel, Vec::new());
+        assert_eq!(panel.lower_height, None);
+        assert!((reset_rect.height() - 320.).abs() <= 1., "expected lower strip to return to default height: {reset_rect:?}");
+    }
+
+    #[test]
+    fn responsive_collapsed_summary_picks_width_aware_candidate_and_reserves_lower_strip_height() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let mut panel = Panel::new(Position::Right);
+        let candidates = vec![
+            "Not passed · incomplete · 0 matches · 15 total · 12 errors · 3 warnings".to_owned(),
+            "Not passed · incomplete · 0 matches · 15 total".to_owned(),
+            "Not passed · incomplete · 0/15".to_owned(),
+        ];
+        let draw = |panel: &mut Panel, width: f32, summary: &[String]| {
+            let canvas = Rect::from_min_size(pos2(0., 0.), vec2(width, 600.));
+            let mut rect = Rect::NOTHING;
+            let mut texts = Vec::new();
+            for _ in 0..3 {
+                let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..egui::RawInput::default() }, |ui| {
+                    PanelStyle::Compact.publish(ui.ctx());
+                    rect = panel
+                        .show_responsive(ui, Id::unique("collapsed_summary"), "DRC", canvas, canvas, true, 344., "collapse", None, summary, |_| {})
+                        .0;
+                });
+                output.textures_delta.clear();
+                texts = output
+                    .shapes
+                    .iter()
+                    .filter_map(|clipped| match &clipped.shape {
+                        egui::Shape::Text(text) => {
+                            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                            (!text.galley.elided && clipped.clip_rect.contains_rect(bounds) && rect.contains_rect(bounds))
+                                .then(|| text.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+            }
+            (rect, texts)
+        };
+
+        // Narrow lower strip fits compact candidate without elision and grows lower_strip height.
+        let (narrow_rect, narrow_texts) = draw(&mut panel, 280., &candidates);
+        let narrow_canvas = Rect::from_min_size(pos2(0., 0.), vec2(280., 600.));
+        assert!(panel.lower_strip(narrow_canvas, 344., true).unwrap() > super::super::card_header_height() + 2. * FLOATING_GAP);
+        assert!(narrow_texts.iter().any(|t| t == "Not passed · incomplete · 0/15"), "expected compact candidate: {narrow_texts:?}");
+        assert!(narrow_rect.height() > super::super::card_header_height(), "{narrow_rect:?}");
+
+        // Wide lower strip picks the full candidate without elision.
+        let (_, wide_texts) = draw(&mut panel, 620., &candidates);
+        assert!(
+            wide_texts.iter().any(|t| t == "Not passed · incomplete · 0 matches · 15 total · 12 errors · 3 warnings"),
+            "expected full candidate: {wide_texts:?}"
+        );
+
+        // Clearing the collapsed summary resets collapsed_height back to header-only height.
+        let _ = draw(&mut panel, 280., &[]);
+        assert_eq!(panel.collapsed_height, None);
     }
 }

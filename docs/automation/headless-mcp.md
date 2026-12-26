@@ -131,8 +131,19 @@ project inspection disabled. `dry_run` and `all_or_nothing` are supported. See
 `pcb.check_design` checks the addressed board without editing it; `execute` returns
 `design_check` with the `rules` used, `violations` (each with a `kind`, `message`,
 representative `at` point and `items`), `counts` per kind and the `total`.
-[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted. `counts` and
-`total` always cover every finding, while `violations` lists one page of them in a
+[Waived findings](../pcb/waivers.md) are listed in `waived` and are not counted.
+Optional `severities`, `kinds` and `nets` arrays restrict the report, not the checks.
+For example, `{"severities":["error"],"kinds":["clearance"],"nets":["N1"]}` shows
+clearances involving N1. `warning` marks incomplete checks (for example, a missing
+outline); other findings are `error`. Neither category counts as a pass. An empty or
+omitted list allows all values. A finding must match each list, but any one value
+within a list suffices. Net names match exactly, including case and sheet qualifiers,
+against a finding's named nets, involved copper memberships or active zone net.
+The reply's `filter` gives all three lists without duplicates. `overall` gives the board's
+unfiltered `counts`, `total`, `errors`, `warnings` and `passed` (true only at zero
+overall findings). Zero matches does not mean the board is clean. Keep the same filters when paging; start again without a cursor
+when changing them. `counts`, `total` and `fingerprint` cover all matching findings,
+while `violations` lists one page of them in a
 deterministic order (kind, then position, then items). `limit` (1–1000, default 1000)
 sets the page size. The report gives `next`, an opaque cursor for the last listed finding,
 or `null` once the page reaches the last finding. Repeat the request with `after` set to
@@ -141,14 +152,15 @@ however late the page is. `offset` (0–9000, default 0) is also accepted and th
 echoes `offset`, the position of its first listed finding, and `limit`, and gives
 `next_offset`. An offset page keeps its whole prefix in memory, so offsets above 9000 are
 refused and point to `after`; `offset` and `after` cannot be combined. Pages of the same
-revision and rules never overlap or skip while the copper pours stay as they are. Each
-report also gives `fingerprint`, 32 hex digits that digest every finding, listed or not,
+revision, rules and filters never overlap or skip while the copper pours stay as they are. Each
+report also gives `fingerprint`, 32 hex digits that digest every match, listed or not,
 so all pages of one finding set share it. `pcb.unfill_zones` and `pcb.refill_zones` keep
 the revision but can change the findings: pass the first page's `fingerprint` with each
 later page request, and the report adds `stale`, which is `true` when this check's
-findings differ from that page's. A solder-mask bridge or jumper-net cursor also returns `stale: true`
-if its compact lookup index no longer identifies the same finding, even without a requested
-fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
+findings differ from that page's. A solder-mask bridge, jumper-net, or large item list uses a
+compact cursor. A large list can require an extra checker pass to recover the exact
+ordering key. If the compact position no longer identifies the same finding, the
+report returns `stale: true` even without a requested fingerprint. Discard a stale page and read again from the first page. A `fingerprint`
 that is not 32 lowercase hex digits, or an `after` that is not an earlier report's
 `next`, is refused as `invalid_params`. A page at or past `total` is empty. A
 non-integer, negative or out-of-range `offset` or `limit` is

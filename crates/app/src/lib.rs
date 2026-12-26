@@ -3637,6 +3637,7 @@ impl PcbApp {
             }
         } else if !assistant_keys && !egui::Popup::is_any_open(ctx) && self.views.active.workspace == Workspace::Board {
             self.consume_inspection_edit_keys(ctx);
+            self.views.active.board.drc.shortcuts(ctx, &self.keymap);
             if self.views.active.board.drc.pending() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
                 if self.views.active.board.drc.cancel() {
                     self.views.active.cancel_board_pending_frame();

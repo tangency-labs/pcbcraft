@@ -2072,7 +2072,11 @@ impl PcbApp {
         let focused_pane = self.preferences.panel_placement == crate::preferences::PanelPlacement::FocusedPane;
         let panel_rects: Vec<_> = panes.iter().filter(|(id, _)| !focused_pane || *id == self.views.active.id()).map(|(_, rect)| *rect).collect();
         let panel_bounds = if focused_pane { panel_rects.first().copied().unwrap_or(area) } else { area };
-        let area = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let panel_canvas = editor::panel_area(panel_bounds, &panel_rects, headers, ui.spacing().item_spacing.y);
+        let mut area = panel_canvas;
+        if board && let Some(height) = self.views.active.board.drc.lower_strip(panel_canvas) {
+            area.max.y -= height;
+        }
         self.refresh_comments();
         use crate::workspace_panels::BROWSER;
         for panel in &mut self.views.active.panels {
@@ -2092,7 +2096,7 @@ impl PcbApp {
                     &slot_panels,
                     [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
                     true,
-                    0.,
+                    [0.; 2],
                     catalog,
                 )
             },
@@ -2212,11 +2216,15 @@ impl PcbApp {
         let mut compare_focus = None;
         if board && board_panel.is_some() {
             use pcbcraft_chrome::workspace::panels::Position;
-            let mut drc_area = area;
+            // Respect the same window-edge vs focused-pane preference as the other cards.
+            let drc = &mut self.views.active.board.drc;
+            drc.canvas = panel_canvas;
+            let side = drc.panel.position();
+            let mut drc_area = panel_canvas;
             let bottom = slot_panels
                 .iter()
                 .zip(cards)
-                .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
+                .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
                 .map(|(_, rect)| rect.bottom())
                 .reduce(f32::max);
             if let Some(bottom) = bottom {
@@ -2323,6 +2331,12 @@ impl PcbApp {
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
         if let Some((_, rect)) = catalog {
             docked.push(rect);
+        }
+        if board
+            && self.views.active.board.drc.panel.position() != pcbcraft_chrome::workspace::panels::Position::Floating
+            && self.views.active.board.drc.rect.is_positive()
+        {
+            docked.push(self.views.active.board.drc.rect);
         }
         let mut previous_render_cards = None;
         if let Some(host) = self.views.hosts.get_mut(&self.views.host) {
@@ -2464,7 +2478,29 @@ impl PcbApp {
                         if invalidated {
                             view.cancel_board_pending_frame();
                         }
+                        let drc = &mut view.board.drc;
+                        // Match Camera::set_uncovered: a stationary floating card can leave the same
+                        // clear strip on screen while a resize moves the canvas projection origin.
+                        let relative = uncovered.translate(-canvas.center().to_vec2());
+                        let changed = drc.uncovered.replace(relative).is_some_and(|old| old != relative);
+                        let pending = view.camera.has_pending_frame();
                         let settled = view.camera.set_uncovered(canvas, uncovered);
+                        // Reframe only when layout changes; ordinary pan and zoom stay under user control.
+                        if changed
+                            && !pending
+                            && uncovered.is_positive()
+                            && let Some(index) = drc.focused()
+                            && let Some(target) = view.board.target
+                            && let Some(items) = drc.finding_items(&self.session, target, index)
+                            && let Some(board) = self.session.project().and_then(|p| p.board_view(target))
+                        {
+                            let bounds = view.camera.board_finding_bounds(board, items);
+                            if bounds.is_finite() {
+                                view.camera.frame_bounds(bounds);
+                            } else if let Some((at, _)) = drc.markers(Some(target), &self.session).into_iter().find(|(_, focus)| *focus) {
+                                view.camera.center_on(at);
+                            }
+                        }
                         let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
                         if invalidated || settled || cleared {
                             ui.ctx().request_repaint();

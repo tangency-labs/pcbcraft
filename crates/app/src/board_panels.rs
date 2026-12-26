@@ -133,8 +133,21 @@ impl PcbApp {
         let preset_layers = ordered_layers(target);
         let (mut show_all, mut isolate) = (false, false);
         let slot_panels = self.views.active.panels.clone();
-        // DRC, Reference Copper and Compare Boards share the space below the right dock.
-        let reserve = if state.drc.open { (area.height() / 3.).min(280.) } else { 0. };
+        // Reserve space on the chosen edge before Layers or Properties can fill it.
+        let drc = if state.drc.open && state.drc.lower_strip(area).is_none() {
+            // The leading Browser is measured before slot allocation. Split only the
+            // remaining column, otherwise Browser and DRC can squeeze Layers out.
+            let browser_on_edge = browser.is_positive() && slot_panels[crate::workspace_panels::BROWSER].position() == state.drc.panel.position();
+            let top = if browser_on_edge { browser.bottom() } else { area.top() };
+            ((area.bottom() - top).max(0.) / 2.).min(380.)
+        } else {
+            0.
+        };
+        let (left, reserve) = match state.drc.panel.position() {
+            workspace::panels::Position::Left => (drc, 0.),
+            workspace::panels::Position::Right => (0., drc),
+            workspace::panels::Position::Floating => (0., 0.),
+        };
         // Reference Copper has layer and net selectors above its scrollable findings.
         #[cfg(not(target_arch = "wasm32"))]
         let reserve = if (state.reference_check.open || state.compare.open) && area.width() < crate::workspace_panels::WIDE_VERIFICATION {
@@ -156,7 +169,7 @@ impl PcbApp {
                 state.pour_inspector.open,
             ],
             false,
-            reserve,
+            [left, reserve],
             None,
         );
         let mut cards = [Rect::NOTHING; crate::workspace_panels::PANEL_COUNT];

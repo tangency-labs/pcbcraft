@@ -2014,6 +2014,7 @@ impl EditorView {
             || board.tracks.has_pending_edit()
             || board.dimension.first_name().is_some()
             || self.panels.iter().any(pcbcraft_chrome::workspace::panels::Panel::is_dragging)
+            || board.drc.panel.is_dragging()
             || self.library.as_ref().is_some_and(crate::library_workspace::State::is_resizing)
             || self.schematic.clipboard.active()
             || self.schematic.text_edit.is_some()
@@ -2071,6 +2072,7 @@ impl EditorView {
         for panel in &mut self.panels {
             panel.cancel_drag();
         }
+        self.board.drc.panel.cancel_drag();
         if let Some(library) = &mut self.library {
             library.cancel_resize();
         }

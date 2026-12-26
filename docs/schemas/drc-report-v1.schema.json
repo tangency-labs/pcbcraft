@@ -662,6 +662,28 @@
     "report": {
       "type": "object",
       "properties": {
+        "filter": {
+          "type": "object",
+          "properties": {
+            "severities": {"type": "array", "items": {"enum": ["error", "warning"]}, "uniqueItems": true},
+            "kinds": {"type": "array", "items": {"$ref": "#/$defs/kind"}, "uniqueItems": true},
+            "nets": {"type": "array", "items": {"type": "string"}, "uniqueItems": true}
+          },
+          "additionalProperties": false,
+          "required": ["severities", "kinds", "nets"]
+        },
+        "overall": {
+          "type": "object",
+          "properties": {
+            "counts": {"$ref": "#/$defs/report/properties/counts"},
+            "total": {"type": "integer", "minimum": 0},
+            "errors": {"type": "integer", "minimum": 0},
+            "warnings": {"type": "integer", "minimum": 0},
+            "passed": {"type": "boolean"}
+          },
+          "additionalProperties": false,
+          "required": ["counts", "total", "errors", "warnings", "passed"]
+        },
         "rules": {"$ref": "#/$defs/rules"},
         "sources": {"$ref": "#/$defs/sources"},
         "class_rules": {
@@ -740,7 +762,7 @@
         "relations": {"type": "array", "items": {"type": "object"}}
       },
       "additionalProperties": false,
-      "required": ["rules", "sources", "violations", "counts", "total", "offset", "limit", "next_offset", "next", "fingerprint"]
+      "required": ["filter", "overall", "rules", "sources", "violations", "counts", "total", "offset", "limit", "next_offset", "next", "fingerprint"]
     }
   }
 }
