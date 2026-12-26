@@ -314,6 +314,22 @@ use the open board geometry, including edits before Save.
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
 - [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
 
+## Place a footprint array
+
+Select 1–64 unlocked footprints linked to schematic parts, then choose **Modify › Place Array…**.
+The original selection occupies the first slot. Choose 2–256 slots and add at most 512 footprints
+in total. For example, one footprint in a 2 × 3 grid adds five new parts.
+
+- **Grid:** Choose the corner occupied by the original selection. Enter rows and columns,
+  then set the row and column pitch. A repeated axis needs a nonzero pitch. Copies keep their orientation.
+- **Circular:** Enter the count and center relative to board zero or the saved placement origin.
+  Choose the direction and either even spacing or an angle step. Copies rotate with the step by
+  default; change **Copy rotation** to keep the original orientation instead.
+
+Check the preview and courtyard warnings. **Cancel** leaves the project unchanged. **Place**
+adds the footprints and their new schematic counterparts with new references. Undo once to
+remove both sets of copies.
+
 ## Place a via array
 
 Through headless or live MCP, `pcb.add_via_array` places a row or ring of new
