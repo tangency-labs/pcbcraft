@@ -170,6 +170,13 @@ fn retained_connectivity_canvas_matches_on_native_and_worker_refill() {
     assert_eq!(native_canvas.0, ["Floating copper", "Split / unanchored"]);
     assert_eq!(native_canvas.1.len(), 2);
     assert_ne!(native_canvas.1[0].texture_id, native_canvas.1[1].texture_id);
+    // No rectangular warning masks: the warning mesh must use exactly the original
+    // retained triangles, including the holes around foreign pads.
+    let warned = native.zones[0].islands.iter().zip(&statuses).filter(|(_, info)| info.status != IslandStatus::Connected);
+    for ((island, _), painted) in warned.zip(&native_canvas.1) {
+        assert_eq!(painted.vertices.len(), island.mesh.vertices_nm.len());
+        assert!(painted.indices.iter().eq(island.mesh.triangles.iter().flatten()));
+    }
     h.run();
     assert_eq!(shown(&h), native_canvas);
     let mut job = h.state().session.prepare_zone_fill(target, true).unwrap();

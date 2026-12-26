@@ -88,6 +88,22 @@ fn retained_connectivity_counts_off_fill_terminals_and_not_track_contacts() {
     assert!(!isolated.direct_pad);
 }
 
+/// A real, unassigned track stub cut out of the orphan cannot supply any terminal path.
+#[test]
+fn retained_connectivity_does_not_promote_a_stub_inside_an_orphan() {
+    let mut s = two_islands(false);
+    let layer = view(&s).zones()[0].layers[0];
+    let points = [42_000_000, 48_000_000].map(|x_nm| Point { x_nm, y_nm: 10_000_000 });
+    crate::board::track::tests::route(&mut s, layer, &points).unwrap();
+    let fill = view(&s).fill_for_check().unwrap();
+    let index = fill.zones[0].islands.iter().position(|island| island.region.bounds_nm().unwrap()[0] > 30_000_000.).unwrap();
+    let island = &fill.zones[0].islands[index];
+    assert_eq!(island.region.contains([45_000_000, 10_000_000]).unwrap(), Some(false));
+    let info = fill.island_connectivity(0, index).unwrap();
+    assert_eq!(info.status, IslandStatus::Floating);
+    assert!(info.no_direct_pad_or_via());
+}
+
 /// Neither a plausible but substituted component nor malformed source addresses may publish.
 #[test]
 fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
