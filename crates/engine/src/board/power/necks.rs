@@ -163,29 +163,27 @@ fn largest_island_center(region: &Regions) -> Option<Point> {
 /// Locate the connecting throat that disappeared between `last_ok` (1 component) and
 /// `first_split` (0 or 2+ components). Subtracting a slightly grown `first_split` from
 /// `last_ok` isolates the disappearing bridge filament even when it is off-center.
-fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions, gap: i64) -> Point {
+fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions, gap: i64) -> Option<Point> {
     if !first_split.is_empty() {
         let grow = gap.max(1) + 100;
         if let Ok(grown) = first_split.offset_line_arc(grow).or_else(|_| first_split.offset(grow))
             && let Ok(bridge) = last_ok.boolean(&grown, Operation::Difference)
             && let Some(point) = largest_island_center(&bridge)
         {
-            return point;
+            return Some(point);
         }
     }
-    largest_island_center(last_ok).or_else(|| largest_island_center(part)).unwrap_or(Point { x_nm: 0, y_nm: 0 })
+    largest_island_center(last_ok).or_else(|| largest_island_center(part))
 }
 
 /// Detect whether a filled pour island has a connecting throat (or whole-island width) narrower
 /// than `required_nm`.
 ///
-/// Eroding a connected island by `r = (required_nm - 2) / 2` preserves connectivity
-/// (`region_count() == 1`) when a disc of diameter `required_nm` can pass continuously through
-/// it, and splits (`region_count() >= 2`) or empties (`region_count() == 0`) it when a throat
-/// or the whole island is narrower. When a bottleneck is found, a bounded binary search finds
-/// its width to 1 nm and locates the disappearing throat.
+/// Probe the largest whole-nanometre radius with diameter strictly below the requirement,
+/// so an exact-width bridge survives. A split or collapse at that radius gives a bracket for
+/// estimating the bottleneck width in 2 nm increments. A failed probe is not a measurement.
 fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>, String> {
-    let check_radius = (required_nm - 2) / 2;
+    let check_radius = (required_nm - 1) / 2;
     if check_radius <= 0 || region.is_empty() {
         return Ok(None);
     }
@@ -204,20 +202,17 @@ fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>,
                 break;
             }
             let mid = lo + (hi - lo) / 2;
-            match erode(&part, mid) {
-                Ok(eroded) if eroded.region_count() == 1 => {
-                    lo = mid;
-                    last_ok = eroded;
-                }
-                Ok(eroded) => {
-                    hi = mid;
-                    first_split = eroded;
-                }
-                Err(_) => break,
+            let eroded = erode(&part, mid)?;
+            if eroded.region_count() == 1 {
+                lo = mid;
+                last_ok = eroded;
+            } else {
+                hi = mid;
+                first_split = eroded;
             }
         }
         let actual_width_nm = (2 * hi).clamp(1, required_nm - 1);
-        let location = throat_location(&part, &last_ok, &first_split, hi - lo);
+        let location = throat_location(&part, &last_ok, &first_split, hi - lo).ok_or("Cannot locate the pour bottleneck")?;
         if narrowest.is_none_or(|(best_width, _)| actual_width_nm < best_width) {
             narrowest = Some((actual_width_nm, location));
         }
@@ -427,8 +422,8 @@ impl Session {
         // Filled pours: check applicable current filled copper by net and layer, and mark
         // authored zones whose current fill is unavailable so they never pass cleanly.
         let by_net: BTreeMap<Uuid, usize> = rows.iter().enumerate().filter(|(_, row)| row.scanned()).map(|(index, row)| (row.net, index)).collect();
-        match view.filled_zones() {
-            Some(Ok(fill)) => {
+        match view.completed_zone_fill() {
+            Some((_, fill)) => {
                 for zone in &fill.zones {
                     let Some(&index) = by_net.get(&zone.net) else { continue };
                     if zone.islands.is_empty() {
@@ -474,7 +469,7 @@ impl Session {
                     }
                 }
             }
-            None | Some(Err(_)) => {
+            None => {
                 for zone in view.zones() {
                     if let Some(&index) = by_net.get(&zone.net) {
                         rows[index].zones_unchecked += zone.layers.len().max(1);
