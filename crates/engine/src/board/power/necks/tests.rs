@@ -219,9 +219,7 @@ fn one_scan_uses_each_nets_own_current() {
         .unwrap();
     let second = net_of(&session, other.net_membership.unwrap());
     let end = Point { x_nm: other.center.x_nm, y_nm: other.center.y_nm - 3_000_000 };
-    session
-        .apply(ADD_TRACKS, &json!({"layer":layer,"points":[other.center,end],"width_nm":200_000,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":[other.center,end],"width_nm":200_000,"expected_revision":session.revision()})).unwrap();
     for (net, current) in [(first, "0.5"), (second, "1")] {
         let target = net_target(&session, net);
         set_intent(&mut session, target, inputs(current, "10"));
