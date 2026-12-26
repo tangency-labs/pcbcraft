@@ -152,7 +152,7 @@ fn erode(region: &Regions, radius: i64) -> Result<Regions, String> {
 fn material_point(part: &Regions, core: &Regions) -> Option<Point> {
     let [x0, y0, x1, y1] = core.bounds_nm()?;
     let center = [x0.midpoint(x1).round() as i64, y0.midpoint(y1).round() as i64];
-    let on_copper = |[x_nm, y_nm]| (part.contains([x_nm, y_nm]).ok()? == Some(true)).then_some(Point { x_nm, y_nm });
+    let on_copper = |[x_nm, y_nm]: [i64; 2]| (part.contains([x_nm, y_nm]).ok()? == Some(true)).then_some(Point { x_nm, y_nm });
     if core.contains(center).ok()? == Some(true) {
         return on_copper(center);
     }
