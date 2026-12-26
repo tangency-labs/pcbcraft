@@ -13175,6 +13175,9 @@ impl Session {
                 Arc::make_mut(&mut project.board).local_nets = Arc::new(nets);
             }
             board::track::protect_locked(previous, &project)?;
+            if !Arc::ptr_eq(&previous.board, &project.board) {
+                board::footprint_rule_area::refuse_collapsed_placements(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
+            }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
                 && !Arc::ptr_eq(&previous.board, &project.board)

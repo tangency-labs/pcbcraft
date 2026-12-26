@@ -265,7 +265,15 @@ Rule areas belong to the footprint and resolve their local polygons and
 copper selectors after placement. Footprint rule areas with a pour
 exclusion now follow the component through a move or a flip. Their copper
 selectors resolve against the placed stackup, and refill clips around the
-area while allowing copper through its enclosed openings. The
+area while allowing copper through its enclosed openings. A turn that is
+not a quarter turn rounds each turned vertex to a whole nanometre, which can
+merge vertices that are a nanometre or two apart or leave a ring without area.
+Placing, turning or flipping a footprint into such an orientation is refused,
+and so is a rule-area change that an already turned footprint cannot hold. The
+message names the footprint, the rule area, the angle and the side, for example
+`Footprint 12 rule area Shield cannot be placed at 45 degrees on the front`,
+and nothing changes. A board saved with such a placement still opens: refill
+names the footprint, and turning it to a valid angle repairs it. The
 `set_footprint_rule_areas` action replaces the authored areas in one
 revision-checked edit. Tracks and vias participate in the design check and
 reject intersecting route proposals. `pcb.add_tracks` and `pcb.add_via` refuse
