@@ -4258,11 +4258,8 @@ fn drc_rerun_retains_tied_outline_and_clearance_lands() {
         pad.drill_nm = Some(850_000);
         pad.width_nm = 950_000;
         pad.height_nm = 950_000;
-        let (width_nm, height_nm, shape) = if kind == Kind::OutsideBoard {
-            (970_000, 970_000, PadShape::Circle)
-        } else {
-            (950_000, 1_050_000, PadShape::Rectangle)
-        };
+        let (width_nm, height_nm, shape) =
+            if kind == Kind::OutsideBoard { (970_000, 970_000, PadShape::Circle) } else { (950_000, 1_050_000, PadShape::Rectangle) };
         pad.opposite_copper = Some(Box::new(LandGeometry { width_nm, height_nm, rotation: 0, shape, corner_radius_nm: 0 }));
         let save = |h: &mut Harness<'_, PcbApp>, pad: &engine::board::definition::RectPad| {
             let revision = h.state().session.revision();
