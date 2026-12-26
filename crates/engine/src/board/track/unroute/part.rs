@@ -657,6 +657,7 @@ async fn one_junction(
     // Pad IDs precede copper IDs in the ordered boundary. Only a land actually
     // contacted by this arm can certify its cap contact on the arm's layer.
     let mut arm_lands = BTreeMap::new();
+    let mut selected_lands = Vec::new();
     let mut boundary_layers = BTreeSet::<Option<Vec<Uuid>>>::new();
     for (&node, hits) in boundary {
         yield_unit().await;
@@ -664,26 +665,27 @@ async fn one_junction(
         let pad = lands.get(node);
         let junction = via(node);
         if let Some(pad) = pad {
+            if landings.contains(&node) {
+                // A short segment can have both ends inside the pad. Let the
+                // copper junction determine the site, not segment orientation.
+                selected_lands.push(node);
+                for &hit in hits {
+                    yield_unit().await;
+                    arm_lands.insert(hit, &contacts.contours[node]);
+                }
+                continue;
+            }
+            let at = pad.center;
+            if site.is_some_and(|site| site != at) {
+                return false;
+            }
             for &hit in hits {
                 yield_unit().await;
-                let contour = &contacts.contours[node];
-                let landing = landings.contains(&node);
-                let accepts = |p| p == pad.center || (landing && contour.covers_point(p));
-                let at = if let Some(arm) = track(hit) {
-                    if landing {
-                        arm_lands.insert(hit, contour);
-                    }
-                    [arm.start, arm.end].into_iter().find(|&p| accepts(p))
-                } else {
-                    via(hit).map(|v| v.at).filter(|&p| accepts(p))
-                };
-                let Some(at) = at else { return false };
-                if site.is_some_and(|site| site != at) {
+                if track(hit).is_none_or(|arm| arm.start != at && arm.end != at) && via(hit).is_none_or(|arm| arm.at != at) {
                     return false;
                 }
-                site = Some(at);
             }
-            let Some(at) = site else { return false };
+            site = Some(at);
             boundary_layers.insert(Some(pad_junction_layers(contacts, lands, node, at).await));
             continue;
         }
@@ -725,7 +727,23 @@ async fn one_junction(
             site = Some(at);
         }
     }
-    if site.is_none() || boundary_layers.is_empty() {
+    // With no copper boundary, only projections of one surviving physical
+    // pad can form a single attachment. A second pad is a possible bypass.
+    let mut landing_key = None;
+    for node in selected_lands {
+        yield_unit().await;
+        let pad = &lands[node];
+        if landing_key.is_some_and(|key| key != &pad.key) {
+            return false;
+        }
+        landing_key = Some(&pad.key);
+        let at = *site.get_or_insert(pad.center);
+        if !contacts.contours[node].covers_point(at) {
+            return false;
+        }
+        boundary_layers.insert(Some(pad_junction_layers(contacts, lands, node, at).await));
+    }
+    if boundary_layers.is_empty() {
         return false;
     }
     // Coincident items on separate layers need retained copper at the exact site to

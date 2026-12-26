@@ -2471,11 +2471,15 @@ fn unroute_part_removes_unlocked_back_arm_on_tht_pad_with_locked_front_track() {
 
 #[test]
 fn unroute_part_removes_unlocked_arm_from_selected_pad_on_retained_trunk() {
-    check_trunk_exit("0");
-    check_trunk_exit("0.2");
+    check_trunk_exit("0", false);
+    check_trunk_exit("0.2", false);
+    check_trunk_exit("0.2", true);
 }
 
-fn check_trunk_exit(y: &str) {
+fn check_trunk_exit(y: &str, split: bool) {
+    // Reversing a segment with both endpoints inside the land must not move the junction.
+    let exit = if split { "0.5" } else { y };
+    let stub = if split { format!(r#"(segment (start 10 {exit}) (end 10 {y}) (width 0.25) (layer "F.Cu") (net 1))"#) } else { String::new() };
     let source = format!(
         r#"(kicad_pcb (version 20260206)
         (net 1 "joined")
@@ -2487,14 +2491,17 @@ fn check_trunk_exit(y: &str) {
             (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
             (pad "2" smd circle (at 0 8) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
         (segment (start 0 {y}) (end 20 {y}) (width 0.25) (layer "F.Cu") (net 1))
-        (segment (start 10 {y}) (end 10 8) (width 0.25) (layer "F.Cu") (net 1)))"#
+        {stub}
+        (segment (start 10 {exit}) (end 10 8) (width 0.25) (layer "F.Cu") (net 1)))"#
     );
     let mut session = import_standalone_session(&source);
     let board = view(&session);
     let target = board.target.board;
     let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
     let trunk = board.tracks().iter().find(|t| t.start.x_nm == 0).unwrap().id;
-    let arm = board.tracks().iter().find(|t| t.id != trunk).unwrap().id;
+    let mut arm: Vec<_> = board.tracks().iter().filter(|t| t.id != trunk).map(|t| t.id).collect();
+    arm.sort_unstable();
+    assert_eq!(arm.len(), if split { 2 } else { 1 });
     let net = board.project().board.local_nets.copper(trunk).unwrap();
 
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -2503,7 +2510,7 @@ fn check_trunk_exit(y: &str) {
     let preview = session.execute(UNROUTE_PART, &args).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     assert_eq!(session.revision(), rev);
-    assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": [arm], "vias": []}]));
+    assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": arm, "vias": []}]));
     assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": [trunk], "vias": []}]));
     assert_eq!(preview["lock_blocked"], json!([]));
 
