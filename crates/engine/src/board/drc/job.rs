@@ -205,6 +205,7 @@ impl CheckJob {
             zone_worker: None,
             zone_problems: Some(zone_problems),
             zone_fill: fill,
+            matching_check: None,
         }
     }
 
