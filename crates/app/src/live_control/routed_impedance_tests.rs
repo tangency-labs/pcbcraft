@@ -1,5 +1,5 @@
-//! Exercise the authenticated socket and off-UI-thread deferred worker for `pcb.solve_routed_net`
-//! on a large multi-group board.
+//! Exercise the authenticated socket and deferred queue for `pcb.solve_routed_net` on a large
+//! multi-group board. The performance harness runs the queue on the desktop worker thread.
 use super::*;
 use craft_control::loopback::Connection;
 use pcbcraft_engine::{
@@ -111,11 +111,16 @@ fn admit(app: &mut PcbApp, ctx: &egui::Context, params: &Value) -> Connection {
     }
 }
 
-/// Native live `pcb.solve_routed_net` runs off the UI thread on the deferred check worker,
-/// returns the exact paged report as headless execution, and leaves the project untouched.
+/// Deferred live pages match direct execution and leave the project untouched.
 #[test]
-fn deferred_routed_impedance_pages_large_board_off_ui_thread() {
+fn deferred_routed_impedance_pages_large_board() {
     let (mut app, ctx, base_params) = large_board_fixture();
+    // Unit tests normally step the queue from poll(). Exercise the actual desktop worker
+    // when available, sharing its capacity lock with the other native worker tests.
+    #[cfg(feature = "performance-harness")]
+    let _worker_lock = jobs::native_test_lock();
+    #[cfg(feature = "performance-harness")]
+    app.remote_check.queue.enable_native_worker();
     let before = app.session.snapshot().unwrap();
     // No direct call has run yet, so the worker must build the board geometry itself.
     let mut client0 = admit(&mut app, &ctx, &base_params);

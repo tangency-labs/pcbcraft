@@ -69,12 +69,12 @@ pub const DEFAULT_GROUP_LIMIT: usize = 100;
 /// Maximum accepted `limit` for groups per page.
 pub const MAX_GROUP_LIMIT: usize = 200;
 
-/// Maximum track or arc UUIDs emitted in one group row so a single group stays well below the
-/// live transport frame limit. Exact counts are always reported in `track_count` / `arc_count`.
+/// Maximum UUIDs in each of the track and arc lists. `track_count` and `arc_count` include
+/// segments omitted from the lists.
 pub const MAX_GROUP_SEGMENT_IDS: usize = 1_024;
 
-/// Maximum serialized bytes for one `pcb.solve_routed_net` reply payload, leaving headroom below
-/// the 16 MiB live MCP frame limit (`pcbcraft_mcp::live::MAX_REPLY_BYTES`).
+/// Page budget for adding groups after the first. Live MCP separately checks the complete
+/// reply against its 16 MiB frame limit, including when one group alone exceeds this budget.
 pub const MAX_REPLY_BYTES: usize = 12 << 20;
 
 /// Each visit includes at most one exact contour gap. Shared across all groups in a page.

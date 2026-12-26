@@ -189,9 +189,9 @@ headless MCP (`inspect: false`) and the live editor.
   describe the returned page. In the live editor, board-net resolution,
   geometry preparation, grouping, hatched-reference checks, solving and
   proximity scans run on the deferred snapshot worker off the UI thread.
-  Repeated reads and pages on the same snapshot reuse the session's clearance
-  geometry cache. If clearance queries don't support the board, each page
-  rebuilds the geometry on the worker instead. Compare `revision` between
+  Repeated reads on the same snapshot can reuse cached clearance geometry.
+  If the cache is busy or clearance queries don't support the board, the
+  worker rebuilds the geometry instead. Compare `revision` between
   pages: if it changed, start again from `offset: 0`.
 - **Per-group model dispatch:**
   - Outer copper layers with an adjacent reference plane (from an explicit
@@ -227,4 +227,3 @@ headless MCP (`inspect: false`) and the live editor.
 - **Not checked:** Differential impedance, via/pad discontinuities, reference
   plane fill coverage and return-path continuity, dispersion/loss and coupled
   impedance remain explicitly listed in `not_checked`.
-

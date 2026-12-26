@@ -840,6 +840,23 @@ fn large_board_oversized_group_list_pages_within_budget_and_reuses_cache() {
     assert!((1..50).contains(&returned), "tight byte budget should stop before limit=50, got {returned}");
     assert_eq!(rt["next_offset"], returned);
     assert_eq!(rt["truncated"], true);
+
+    // Even the envelope cannot fit in one byte. The first available group still advances
+    // the cursor; reaching the end must not invent another page or repeat the last group.
+    for offset in [0, total_groups - 1, total_groups] {
+        let params = json!({"board": f.board, "target": f.net_a, "offset": offset});
+        let page = f.session.solve_routed_net_query_within(&params, 1).unwrap();
+        let report = &page["routed_impedance"];
+        let groups = report["groups"].as_array().unwrap();
+        if offset < total_groups {
+            assert_eq!(groups.len(), 1);
+            assert_eq!(groups[0]["width_nm"], seen_widths[offset]);
+        } else {
+            assert!(groups.is_empty());
+        }
+        assert_eq!(report["next_offset"], json!((offset + 1 < total_groups).then_some(offset + 1)));
+        assert_eq!(report["truncated"], offset + 1 < total_groups);
+    }
 }
 
 /// A single group with more than `MAX_GROUP_SEGMENT_IDS` tracks caps its emitted `tracks` array,
