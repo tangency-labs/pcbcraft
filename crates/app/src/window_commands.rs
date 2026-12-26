@@ -2787,7 +2787,7 @@ mod live {
 
     impl PcbApp {
         /// The window that shows `id`, or a reason naming the stale ID.
-        fn view_window(&self, id: ViewId) -> Result<HostId, String> {
+        pub(crate) fn view_window(&self, id: ViewId) -> Result<HostId, String> {
             self.views.owner(id).ok_or_else(|| format!("There is no open view {}. Inspect the editor for the current view IDs.", id.0))
         }
 
