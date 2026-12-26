@@ -1,0 +1,746 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pcbcraft.dev/schemas/drc-report-v1.schema.json",
+  "title": "pcb.check_design result v1",
+  "type": "object",
+  "properties": {"revision": {"type": "integer", "minimum": 0}, "design_check": {"$ref": "#/$defs/report"}},
+  "additionalProperties": false,
+  "required": ["revision", "design_check"],
+  "$defs": {
+    "point": {
+      "type": "object",
+      "properties": {"x_nm": {"type": "integer"}, "y_nm": {"type": "integer"}},
+      "additionalProperties": false,
+      "required": ["x_nm", "y_nm"]
+    },
+    "terminal": {
+      "type": "object",
+      "properties": {"component": {"type": "integer", "minimum": 0}, "terminal": {"type": "string"}},
+      "additionalProperties": false,
+      "required": ["component", "terminal"]
+    },
+    "digest": {
+      "type": "array",
+      "items": {"type": "integer", "minimum": 0, "maximum": 255},
+      "minItems": 32,
+      "maxItems": 32
+    },
+    "net": {
+      "type": "object",
+      "properties": {
+        "net": {"type": "integer", "minimum": 0},
+        "name": {"type": "string"},
+        "terminals": {"type": "array", "items": {"$ref": "#/$defs/terminal"}},
+        "pads": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+        "network": {"$ref": "#/$defs/digest"}
+      },
+      "additionalProperties": false,
+      "required": ["net", "name", "terminals"]
+    },
+    "length": {
+      "type": "object",
+      "properties": {"value": {"type": "integer"}, "limit": {"type": "integer", "minimum": 0}},
+      "additionalProperties": false,
+      "required": ["value", "limit"],
+      "title": "Length in nm; minimum except max_* properties"
+    },
+    "edge": {
+      "type": "object",
+      "properties": {"value": {"type": "integer"}, "limit": {"type": "integer", "minimum": 0}, "crosses": {"const": true}},
+      "additionalProperties": false,
+      "required": ["value", "limit"],
+      "title": "Minimum edge gap in nm; crossing fails independently"
+    },
+    "spokes": {
+      "type": "object",
+      "properties": {"value": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 0}, "layer": {"type": "string", "format": "uuid"}},
+      "additionalProperties": false,
+      "required": ["value", "limit", "layer"],
+      "title": "Spoke counts; minimum per pad and layer"
+    },
+    "parallel": {
+      "type": "object",
+      "properties": {"value": {"type": "integer", "minimum": 0}, "limit": {"type": "integer", "minimum": 0}, "gap_limit": {"type": "integer", "minimum": 0}},
+      "additionalProperties": false,
+      "required": ["value", "limit", "gap_limit"],
+      "title": "Maximum parallel length in nm for gaps below gap_limit in nm"
+    },
+    "kind": {
+      "enum": [
+        "zone_net_unavailable",
+        "zone_disconnected",
+        "zone_fill_unavailable",
+        "zone_fabrication",
+        "net_class_conflict",
+        "via_net_unresolved",
+        "unsupported_net_classes",
+        "unsupported_geometry",
+        "short",
+        "unconnected",
+        "unconnected_unavailable",
+        "no_outline",
+        "ambiguous_outline",
+        "outside_board",
+        "courtyard_overlap",
+        "silkscreen_unavailable",
+        "solder_mask_bridge",
+        "mask_sliver_unavailable",
+        "decoupling_unavailable",
+        "rule_area",
+        "jumper_nets",
+        "thermal_spokes",
+        "clearance",
+        "edge_clearance",
+        "track_width",
+        "via_diameter",
+        "via_drill",
+        "plated_drill",
+        "plated_slot_width",
+        "non_plated_drill",
+        "non_plated_slot_width",
+        "annular_ring",
+        "hole_to_hole",
+        "hole_to_copper",
+        "mask_sliver",
+        "silkscreen_clearance",
+        "parallel_run",
+        "parallel_run_unavailable",
+        "decoupling_distance"
+      ]
+    },
+    "finding": {
+      "type": "object",
+      "properties": {
+        "kind": {"$ref": "#/$defs/kind"},
+        "message": {"type": "string"},
+        "items": {"type": "array", "items": {"type": "string"}},
+        "at": {"$ref": "#/$defs/point"},
+        "nets": {"type": "array", "items": {"$ref": "#/$defs/net"}, "minItems": 1},
+        "rule_id": {"type": "string"},
+        "rule_source": {"type": "string"},
+        "rule_index": {"type": "integer", "minimum": 0},
+        "measure": {"type": "object"}
+      },
+      "additionalProperties": false,
+      "required": ["kind", "message", "items", "at", "rule_id", "rule_source"],
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {"const": "zone_net_unavailable"},
+            "rule_id": {"const": "zone_net_resolution"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "zone_disconnected"},
+            "rule_id": {"const": "zone_pad_connectivity"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "zone_fill_unavailable"},
+            "rule_id": {"const": "zone_fill_completion"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "zone_fabrication"},
+            "rule_id": {"const": "zone_fabrication"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "net_class_conflict"},
+            "rule_id": {"const": "class_consistency"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "via_net_unresolved"},
+            "rule_id": {"const": "via_net_resolution"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "unsupported_net_classes"},
+            "rule_id": {"const": "class_resolution"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "unsupported_geometry"},
+            "rule_id": {"const": "geometry_support"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "short"},
+            "rule_id": {"const": "island_net_consistency"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "unconnected"},
+            "rule_id": {"const": "net_connectivity"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "unconnected_unavailable"},
+            "rule_id": {"const": "connectivity_availability"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "no_outline"},
+            "rule_id": {"const": "outline_presence"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "ambiguous_outline"},
+            "rule_id": {"const": "outline_nesting"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "outside_board"},
+            "rule_id": {"const": "board_containment"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "courtyard_overlap"},
+            "rule_id": {"const": "courtyard_separation"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "silkscreen_unavailable"},
+            "rule_id": {"const": "silkscreen_availability"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "solder_mask_bridge"},
+            "rule_id": {"const": "mask_net_separation"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "mask_sliver_unavailable"},
+            "rule_id": {"const": "sliver_availability"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "decoupling_unavailable"},
+            "rule_id": {"const": "decoupling_availability"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "rule_area"},
+            "rule_id": {"const": "rule_area_restriction"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "jumper_nets"},
+            "rule_id": {"const": "jumper_net_consistency"},
+            "rule_source": {"const": "implicit"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "thermal_spokes"},
+            "rule_id": {"const": "min_thermal_spokes"},
+            "rule_source": {"const": "implicit"},
+            "measure": {"$ref": "#/$defs/spokes"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "clearance"},
+            "rule_id": {"const": "clearance_nm"},
+            "rule_source": {"enum": ["sources", "class_rules", "pad"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "clearance"},
+            "rule_id": {"const": "clearance_nm"},
+            "rule_source": {"const": "zone_region"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "edge_clearance"},
+            "rule_id": {"const": "edge_clearance_nm"},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/edge"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "edge_clearance"},
+            "rule_id": {"const": "edge_clearance_nm"},
+            "rule_source": {"const": "zone_region"},
+            "measure": false,
+            "rule_index": false
+          }
+        },
+        {
+          "properties": {
+            "kind": {"const": "track_width"},
+            "rule_id": {"const": "min_track_width_nm"},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "via_diameter"},
+            "rule_id": {"enum": ["min_via_diameter_nm", "max_via_diameter_nm"]},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "via_drill"},
+            "rule_id": {"enum": ["min_via_drill_nm", "max_via_drill_nm"]},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "plated_drill"},
+            "rule_id": {"enum": ["min_plated_drill_nm", "max_plated_drill_nm"]},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "plated_slot_width"},
+            "rule_id": {"enum": ["min_plated_slot_width_nm", "max_plated_slot_width_nm"]},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "non_plated_drill"},
+            "rule_id": {"enum": ["min_non_plated_drill_nm", "max_non_plated_drill_nm"]},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "non_plated_slot_width"},
+            "rule_id": {"enum": ["min_non_plated_slot_width_nm", "max_non_plated_slot_width_nm"]},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "annular_ring"},
+            "rule_id": {"const": "min_annular_ring_nm"},
+            "rule_source": {"enum": ["sources", "class_rules"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "hole_to_hole"},
+            "rule_id": {"const": "hole_to_hole_nm"},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "hole_to_copper"},
+            "rule_id": {"const": "hole_to_copper_nm"},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "mask_sliver"},
+            "rule_id": {"const": "min_mask_sliver_nm"},
+            "rule_source": {"const": "sources"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "silkscreen_clearance"},
+            "rule_id": {"const": "pad_clearance_nm"},
+            "rule_source": {"const": "silkscreen"},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "parallel_run"},
+            "rule_id": {"const": "length_nm"},
+            "rule_source": {"const": "parallel_runs"},
+            "measure": {"$ref": "#/$defs/parallel"},
+            "rule_index": {"type": "integer", "minimum": 0}
+          },
+          "required": ["measure", "rule_index"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "parallel_run_unavailable"},
+            "rule_id": {"const": "parallel_class_resolution"},
+            "rule_source": {"const": "parallel_runs"},
+            "measure": false,
+            "rule_index": {"type": "integer", "minimum": 0}
+          },
+          "required": ["rule_index"]
+        },
+        {
+          "properties": {
+            "kind": {"const": "decoupling_distance"},
+            "rule_id": {"const": "max_distance_nm"},
+            "rule_source": {"enum": ["project", "tie"]},
+            "measure": {"$ref": "#/$defs/length"},
+            "rule_index": false
+          },
+          "required": ["measure"]
+        }
+      ]
+    },
+    "waived": {
+      "type": "object",
+      "properties": {"waiver": {"type": "string", "format": "uuid"}, "reason": {"type": "string"}, "finding": {"$ref": "#/$defs/finding"}},
+      "additionalProperties": false,
+      "required": ["waiver", "reason", "finding"]
+    },
+    "waiver": {
+      "type": "object",
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "kind": {"$ref": "#/$defs/kind"},
+        "items": {"type": "array", "items": {"type": "string"}},
+        "at": {"$ref": "#/$defs/point"},
+        "reason": {"type": "string"},
+        "measure": {"type": "object"},
+        "jumper_conflict": {"$ref": "#/$defs/digest"}
+      },
+      "additionalProperties": false,
+      "required": ["id", "kind", "items", "at", "reason"]
+    },
+    "stale": {
+      "type": "object",
+      "properties": {
+        "status": {"enum": ["worse", "limit_changed", "moved", "nets_changed", "object_missing", "resolved", "not_checked"]},
+        "waiver": {"$ref": "#/$defs/waiver"}
+      },
+      "additionalProperties": false,
+      "required": ["status", "waiver"]
+    },
+    "source": {
+      "oneOf": [
+        {"type": "object", "properties": {"kind": {"enum": ["builtin", "request"]}}, "additionalProperties": false, "required": ["kind"]},
+        {
+          "type": "object",
+          "properties": {"kind": {"const": "board"}, "rule": {"type": "string", "format": "uuid"}},
+          "additionalProperties": false,
+          "required": ["kind", "rule"]
+        }
+      ]
+    },
+    "rules": {
+      "type": "object",
+      "properties": {
+        "clearance_nm": {"type": "integer", "minimum": 0},
+        "min_track_width_nm": {"type": "integer", "minimum": 0},
+        "edge_clearance_nm": {"type": "integer", "minimum": 0},
+        "min_annular_ring_nm": {"type": "integer", "minimum": 0},
+        "min_via_diameter_nm": {"type": "integer", "minimum": 0},
+        "max_via_diameter_nm": {"type": "integer", "minimum": 0},
+        "min_via_drill_nm": {"type": "integer", "minimum": 0},
+        "max_via_drill_nm": {"type": "integer", "minimum": 0},
+        "min_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "max_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "min_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "max_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "min_non_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "max_non_plated_drill_nm": {"type": "integer", "minimum": 0},
+        "min_non_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "max_non_plated_slot_width_nm": {"type": "integer", "minimum": 0},
+        "preferred_track_width_nm": {"type": "integer", "minimum": 0},
+        "preferred_via_diameter_nm": {"type": "integer", "minimum": 0},
+        "preferred_via_drill_nm": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false,
+      "required": [
+        "clearance_nm",
+        "min_track_width_nm",
+        "edge_clearance_nm",
+        "min_annular_ring_nm",
+        "min_via_diameter_nm",
+        "max_via_diameter_nm",
+        "min_via_drill_nm",
+        "max_via_drill_nm",
+        "preferred_track_width_nm",
+        "preferred_via_diameter_nm",
+        "preferred_via_drill_nm",
+        "min_plated_drill_nm",
+        "max_plated_drill_nm",
+        "min_plated_slot_width_nm",
+        "max_plated_slot_width_nm",
+        "min_non_plated_drill_nm",
+        "max_non_plated_drill_nm",
+        "min_non_plated_slot_width_nm",
+        "max_non_plated_slot_width_nm"
+      ]
+    },
+    "sources": {
+      "type": "object",
+      "properties": {
+        "clearance_nm": {"$ref": "#/$defs/source"},
+        "min_track_width_nm": {"$ref": "#/$defs/source"},
+        "edge_clearance_nm": {"$ref": "#/$defs/source"},
+        "min_annular_ring_nm": {"$ref": "#/$defs/source"},
+        "min_via_diameter_nm": {"$ref": "#/$defs/source"},
+        "max_via_diameter_nm": {"$ref": "#/$defs/source"},
+        "min_via_drill_nm": {"$ref": "#/$defs/source"},
+        "max_via_drill_nm": {"$ref": "#/$defs/source"},
+        "min_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "max_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "min_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "max_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "min_non_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "max_non_plated_drill_nm": {"$ref": "#/$defs/source"},
+        "min_non_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "max_non_plated_slot_width_nm": {"$ref": "#/$defs/source"},
+        "preferred_track_width_nm": {"$ref": "#/$defs/source"},
+        "preferred_via_diameter_nm": {"$ref": "#/$defs/source"},
+        "preferred_via_drill_nm": {"$ref": "#/$defs/source"},
+        "hole_to_hole_nm": {"$ref": "#/$defs/source"},
+        "hole_to_copper_nm": {"$ref": "#/$defs/source"},
+        "min_mask_sliver_nm": {"$ref": "#/$defs/source"}
+      },
+      "additionalProperties": false,
+      "required": [
+        "clearance_nm",
+        "min_track_width_nm",
+        "edge_clearance_nm",
+        "min_annular_ring_nm",
+        "min_via_diameter_nm",
+        "max_via_diameter_nm",
+        "min_via_drill_nm",
+        "max_via_drill_nm",
+        "preferred_track_width_nm",
+        "preferred_via_diameter_nm",
+        "preferred_via_drill_nm",
+        "min_plated_drill_nm",
+        "max_plated_drill_nm",
+        "min_plated_slot_width_nm",
+        "max_plated_slot_width_nm",
+        "min_non_plated_drill_nm",
+        "max_non_plated_drill_nm",
+        "min_non_plated_slot_width_nm",
+        "max_non_plated_slot_width_nm"
+      ]
+    },
+    "run": {
+      "type": "object",
+      "properties": {
+        "classes": {"type": "array", "items": {"oneOf": [{"type": "string", "format": "uuid"}, {"const": null}]}, "minItems": 2, "maxItems": 2},
+        "layers": {"enum": ["same", "neighboring"]},
+        "gap_nm": {"type": "integer", "minimum": 0},
+        "length_nm": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false,
+      "required": ["classes", "layers", "gap_nm", "length_nm"]
+    },
+    "report": {
+      "type": "object",
+      "properties": {
+        "rules": {"$ref": "#/$defs/rules"},
+        "sources": {"$ref": "#/$defs/sources"},
+        "class_rules": {
+          "type": "object",
+          "properties": {"objects": {"type": "object"}, "policies": {"type": "array", "items": {"type": "object"}}},
+          "additionalProperties": false,
+          "required": ["objects", "policies"]
+        },
+        "parallel_runs": {"type": "array", "items": {"$ref": "#/$defs/run"}, "maxItems": 64},
+        "hole_spacing": {
+          "type": "object",
+          "properties": {"hole_to_hole_nm": {"type": "integer", "minimum": 0}, "hole_to_copper_nm": {"type": "integer", "minimum": 0}},
+          "additionalProperties": false
+        },
+        "solder_mask": {
+          "type": "object",
+          "properties": {"min_mask_sliver_nm": {"type": "integer", "minimum": 0}},
+          "additionalProperties": false,
+          "required": ["min_mask_sliver_nm"]
+        },
+        "violations": {"type": "array", "items": {"$ref": "#/$defs/finding"}, "maxItems": 1000},
+        "counts": {
+          "type": "object",
+          "properties": {
+            "zone_net_unavailable": {"type": "integer", "minimum": 0},
+            "zone_disconnected": {"type": "integer", "minimum": 0},
+            "zone_fill_unavailable": {"type": "integer", "minimum": 0},
+            "zone_fabrication": {"type": "integer", "minimum": 0},
+            "net_class_conflict": {"type": "integer", "minimum": 0},
+            "via_net_unresolved": {"type": "integer", "minimum": 0},
+            "unsupported_net_classes": {"type": "integer", "minimum": 0},
+            "unsupported_geometry": {"type": "integer", "minimum": 0},
+            "short": {"type": "integer", "minimum": 0},
+            "unconnected": {"type": "integer", "minimum": 0},
+            "unconnected_unavailable": {"type": "integer", "minimum": 0},
+            "no_outline": {"type": "integer", "minimum": 0},
+            "ambiguous_outline": {"type": "integer", "minimum": 0},
+            "outside_board": {"type": "integer", "minimum": 0},
+            "courtyard_overlap": {"type": "integer", "minimum": 0},
+            "silkscreen_unavailable": {"type": "integer", "minimum": 0},
+            "solder_mask_bridge": {"type": "integer", "minimum": 0},
+            "mask_sliver_unavailable": {"type": "integer", "minimum": 0},
+            "decoupling_unavailable": {"type": "integer", "minimum": 0},
+            "rule_area": {"type": "integer", "minimum": 0},
+            "jumper_nets": {"type": "integer", "minimum": 0},
+            "thermal_spokes": {"type": "integer", "minimum": 0},
+            "clearance": {"type": "integer", "minimum": 0},
+            "edge_clearance": {"type": "integer", "minimum": 0},
+            "track_width": {"type": "integer", "minimum": 0},
+            "via_diameter": {"type": "integer", "minimum": 0},
+            "via_drill": {"type": "integer", "minimum": 0},
+            "plated_drill": {"type": "integer", "minimum": 0},
+            "plated_slot_width": {"type": "integer", "minimum": 0},
+            "non_plated_drill": {"type": "integer", "minimum": 0},
+            "non_plated_slot_width": {"type": "integer", "minimum": 0},
+            "annular_ring": {"type": "integer", "minimum": 0},
+            "hole_to_hole": {"type": "integer", "minimum": 0},
+            "hole_to_copper": {"type": "integer", "minimum": 0},
+            "mask_sliver": {"type": "integer", "minimum": 0},
+            "silkscreen_clearance": {"type": "integer", "minimum": 0},
+            "parallel_run": {"type": "integer", "minimum": 0},
+            "parallel_run_unavailable": {"type": "integer", "minimum": 0},
+            "decoupling_distance": {"type": "integer", "minimum": 0}
+          },
+          "additionalProperties": false
+        },
+        "total": {"type": "integer", "minimum": 0},
+        "waived": {"type": "array", "items": {"$ref": "#/$defs/waived"}, "maxItems": 1000},
+        "stale_waivers": {"type": "array", "items": {"$ref": "#/$defs/stale"}, "maxItems": 1000},
+        "offset": {"type": "integer", "minimum": 0},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+        "next_offset": {"oneOf": [{"type": "integer", "minimum": 0}, {"const": null}]},
+        "next": {"oneOf": [{"type": "string"}, {"const": null}]},
+        "fingerprint": {"type": "string"},
+        "stale": {"type": "boolean"},
+        "relations": {"type": "array", "items": {"type": "object"}}
+      },
+      "additionalProperties": false,
+      "required": ["rules", "sources", "violations", "counts", "total", "offset", "limit", "next_offset", "next", "fingerprint"]
+    }
+  }
+}

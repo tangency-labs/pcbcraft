@@ -343,15 +343,15 @@ fn check_lane(
         // combined, so a bump crossing the other side's old track does not merge its net into
         // the probe and report a short against copper that stays.
         let probe = query.probe_membership_excluding(&contour, &[track.layer], &lane.nets, |index| pair_indexes.contains(&index))?;
+        if let Some(decision) = single::blocking(query, &probe.decisions, &lane.nets) {
+            return Err(CommandError::InvalidParams(format!(
+                "the {} track's meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side or tune another run",
+                lane.role,
+                single::approach(decision.gap_nm, &single::describe(view, &query.objects()[decision.second])),
+                decision.clearance_nm
+            )));
+        }
         for decision in probe.decisions {
-            if decision.conflicting_nets || decision.clearance_violation {
-                return Err(CommandError::InvalidParams(format!(
-                    "the {} track's meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side or tune another run",
-                    lane.role,
-                    single::approach(decision.gap_nm, &single::describe(view, &query.objects()[decision.second])),
-                    decision.clearance_nm
-                )));
-            }
             // As for one track: a pad or via the track already joins would join a bump that
             // reaches into it, and the route would bypass part of the meander.
             let object = &query.objects()[decision.second];

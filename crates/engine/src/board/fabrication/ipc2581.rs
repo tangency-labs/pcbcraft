@@ -29,7 +29,7 @@ use crate::{
         assembly::{self, BomRow, Tables},
         definition::{FootprintDefinition, GraphicPurpose, Key, PadShape},
         materials::{Construction, Material, MaterialRef},
-        origin::Frame,
+        origin::{Frame, OriginRecord},
         setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, ThicknessBasis},
         slot::ResolvedPlatedSlot,
         via_protection::ViaProtection,
@@ -58,11 +58,14 @@ const NO_TIME: &str = "1970-01-01T00:00:00Z";
 /// Half the side of the square that stands for a package without any outline or pads.
 const EMPTY_PACKAGE_NM: i64 = 50_000;
 
-/// One generated file, the findings for content it renames or leaves out, and its counts.
+/// One generated file, its recorded coordinate origin, the findings for content it renames or
+/// leaves out, and its counts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Export {
     /// The XML file, named `<project>-<board>.xml`, with the variant's name before the extension.
     pub file: Output,
+    /// Canonical coordinate origin recorded for this export.
+    pub origin: OriginRecord,
     pub findings: Vec<Value>,
     /// Written layers, components, packages, nets, holes and BOM lines.
     pub counts: Value,
@@ -480,6 +483,8 @@ impl BoardView<'_> {
     fn ipc2581(self, variant: Option<&assembly::variants::Variant>) -> Result<Export, CommandError> {
         let project = self.project();
         assembly::unsynchronized(project)?;
+        // The drill layers below cross the whole board, so they cannot hold a blind or buried hole.
+        self.require_through_vias("IPC-2581 export").map_err(CommandError::Unavailable)?;
         let mut plots = Vec::new();
         let fabrication = self.plotted_fabrication(Selection::default(), variant, Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let frame = fabrication.origin.frame();
@@ -600,7 +605,12 @@ impl BoardView<'_> {
         sheet.left_out(&plots, &mut findings);
         let counts = json!({"layers":surfaces.len() + dielectrics.len() + 1,"components":sheet.components.len(),"packages":sheet.packages.len(),
             "nets":logical,"holes":holes,"bom_lines":bom_lines});
-        Ok(Export { file: Output { name: format!("{stem}.xml"), contents: xml.text }, findings, counts })
+        Ok(Export {
+            file: Output { name: format!("{stem}.xml"), contents: xml.text },
+            origin: fabrication.origin.record().map_err(CommandError::Unavailable)?,
+            findings,
+            counts,
+        })
     }
 
     /// The board material as one outline with its cut-outs, in output coordinates.
@@ -1378,7 +1388,7 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let variant = project.selected_variant(params)?;
         self.pour_missing_fill(view, Selection::default())?;
-        let Export { file, findings, counts } = view.ipc2581(variant)?;
-        Ok(json!({"revision":self.revision(),"ipc2581":{"board":target.board,"files":[file],"counts":counts,"findings":findings}}))
+        let Export { file, origin, findings, counts } = view.ipc2581(variant)?;
+        Ok(json!({"revision":self.revision(),"ipc2581":{"board":target.board,"origin":origin,"files":[file],"counts":counts,"findings":findings}}))
     }
 }

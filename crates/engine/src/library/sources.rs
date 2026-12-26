@@ -5,6 +5,7 @@ mod export;
 pub mod inventory;
 pub mod lifecycle;
 mod local_footprint;
+mod local_symbol;
 mod model_assets;
 pub use model_assets::ModelAssetError;
 mod read_symbol;
@@ -65,6 +66,12 @@ pub const PREVIEW_FOOTPRINT_REVISION: &str = "library.preview_footprint_revision
 pub const PREVIEW_LOCAL_FOOTPRINT: &str = "library.preview_local_footprint";
 /// Apply a validated project-local footprint variant to one part instance in one undo step.
 pub const APPLY_LOCAL_FOOTPRINT: &str = "library.apply_local_footprint";
+/// Validate a forked symbol variant for selected part instances without editing the project.
+pub const PREVIEW_LOCAL_SYMBOL: &str = "library.preview_local_symbol";
+/// Apply a validated Project-only symbol variant to selected part instances in one undo step.
+pub const APPLY_LOCAL_SYMBOL: &str = "library.apply_local_symbol";
+const LOCAL_SYMBOL_INSTANCES: Param =
+    Param { name: "instances", summary: "Unique part instance IDs that share the forked symbol", required: true, kind: ParamKind::PartIds };
 /// Resolve a part's exact dependencies and validate its typed values and complete package maps.
 pub const RESOLVE_PART: &str = "library.resolve_part";
 /// Read the terminal map of a specific package on an exact published generic part.
@@ -126,7 +133,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 27] = [
+pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -626,20 +633,67 @@ pub(crate) const COMMANDS: [Command; 27] = [
             crate::EXPECTED_REVISION,
         ],
     },
+    Command {
+        id: PREVIEW_LOCAL_SYMBOL,
+        title: "Preview Project-only symbol variant",
+        summary: "Preview a Project-only symbol variant. Validates a forked symbol draft for part instances sharing its symbol without editing the project or any external library.",
+        params: &[
+            LOCAL_SYMBOL_INSTANCES,
+            Param { name: "item", summary: "Captured native symbol authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            Param {
+                name: "expected_revision",
+                summary: "Optional project revision check before previewing",
+                required: false,
+                kind: ParamKind::Revision,
+            },
+        ],
+    },
+    Command {
+        id: APPLY_LOCAL_SYMBOL,
+        title: "Apply Project-only symbol variant",
+        summary: "Apply a Project-only symbol variant. Pins a local symbol (and derived local parts when applicable) to part instances sharing its symbol in one undoable edit.",
+        params: &[
+            LOCAL_SYMBOL_INSTANCES,
+            Param { name: "item", summary: "Captured native symbol authoring envelope", required: true, kind: ParamKind::AuthoringItem },
+            crate::EXPECTED_REVISION,
+        ],
+    },
 ];
 
-/// Attribution pinned with an external symbol. Personal source IDs and machine paths stay out.
+/// Attribution pinned with an external or project-local symbol. Personal source IDs and machine paths stay out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub library_name: String,
     pub license: String,
+    /// Origin symbol identity and revision recorded when this symbol is a project-local variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Reference>,
 }
 impl Provenance {
+    /// Reject non-object containers, explicit null origins and unknown fields before adopting provenance.
+    pub(super) fn from_json(value: Value) -> Result<Self, String> {
+        let Some(object) = value.as_object() else {
+            return Err("symbol provenance must be a JSON object".into());
+        };
+        if let Some(origin) = object.get("origin")
+            && !origin.is_object()
+        {
+            return Err("symbol provenance origin must be a JSON object".into());
+        }
+        let provenance: Self = serde_json::from_value(value).map_err(|error| error.to_string())?;
+        provenance.validate()?;
+        Ok(provenance)
+    }
+
     /// Match the manifest's single-line bounds before adopting a saved attribution record.
     pub(super) fn validate(&self) -> Result<(), String> {
         super::check_text("library name", &self.library_name, 64)?;
-        super::check_text("license", &self.license, 128)
+        super::check_text("license", &self.license, 128)?;
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
+        }
+        Ok(())
     }
 }
 
@@ -708,6 +762,9 @@ impl Item {
             "format":self.canonical["format"]});
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
+            if let Some(origin) = symbol.provenance.as_ref().and_then(|provenance| provenance.origin.as_ref()) {
+                value["origin"] = json!(origin);
+            }
         }
         if let Some(record) = self.manufacturer_part() {
             value["manufacturer_part"] = json!(record.as_ref());
@@ -845,8 +902,8 @@ const GIT_RESTORE_ROUNDS: usize = 2;
 /// most D passes. One pass stages at most `GIT_RESTORE_CHECKS * D` libraries and makes at most
 /// `GIT_RESTORE_CHECKS * D` `validate_git` calls: each library is staged and validated at most
 /// [`GIT_RESTORE_ROUNDS`] times in the batch of step 1, once alone in step 2, and at most
-/// [`GIT_RESTORE_ROUNDS`] times when the libraries picked in step 2 are published together.
-const GIT_RESTORE_CHECKS: usize = 2 * GIT_RESTORE_ROUNDS + 1;
+/// [`GIT_RESTORE_ROUNDS`] times each for the step 2 picks and the two step 3 priority orders.
+const GIT_RESTORE_CHECKS: usize = 4 * GIT_RESTORE_ROUNDS + 1;
 
 /// The work of one offline restore pass, counted against [`GIT_RESTORE_CHECKS`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -1149,7 +1206,7 @@ impl NativeSource {
         let (definition, key, name, license, canonical) = if file.starts_with("symbols/") {
             let mut symbol = parse_symbol(text)?;
             symbol.library = self.library.clone();
-            symbol.provenance = Some(Provenance { library_name: self.name.clone(), license: self.license.clone() });
+            symbol.provenance = Some(Provenance { library_name: self.name.clone(), license: self.license.clone(), origin: None });
             let canonical = serde_json::to_value(saved_copy(&symbol)).map_err(|e| e.to_string())?;
             let key = Key { library: self.library.clone(), kind: Kind::Symbol, id: symbol.id.clone(), revision: symbol.revision() };
             let name = symbol.name.clone();
@@ -2235,8 +2292,7 @@ impl Session {
         Arc::make_mut(&mut self.libraries).install(id, source)
     }
 
-    /// Restore cached Git libraries that did not load on their own, with one fixed rule that never
-    /// chooses between libraries that dispute each other:
+    /// Restore cached Git libraries that did not load on their own. Prefer uncontested progress:
     ///
     /// 1. All of them are tried together as one batch on the live catalog. A library that breaks a
     ///    part, symbol category or manufacturer record that already resolves is taken out. When
@@ -2246,8 +2302,10 @@ impl Session {
     ///    dispute each other, either both stay or both leave, so the batch never chooses one of them.
     /// 2. Each library still left is tried alone on the resulting catalog. It is installed when it
     ///    validates alone and no other library that validates alone in the same pass disputes it.
-    ///    Two such libraries that dispute each other both stay out.
-    /// 3. Passes repeat while one installs anything, so a provider restored in one pass lets its
+    /// 3. If neither step installed anything, greedily keep non-disputing libraries in ascending
+    ///    source ID order and try that batch. If nothing installs, try descending order instead.
+    ///    This is not a maximum-set search. Both orders use the same validation as step 1.
+    /// 4. Passes repeat while one installs anything, so a provider restored in one pass lets its
     ///    dependents restore in the next pass of the same call.
     ///
     /// Every library that is not installed stays in `deferred`, and the result says why. Only fully
@@ -2283,10 +2341,11 @@ impl Session {
             let mut alone_errors = BTreeMap::new();
             let batch = self.restore_git_batch(deferred, &mut batch_errors, &mut work);
             let alone = self.restore_git_alone(deferred, &mut alone_errors, &mut work);
+            let progress = batch || alone || self.restore_git_rivals(deferred, &mut work);
             debug_assert!(work.stagings.max(work.validations) <= GIT_RESTORE_CHECKS * libraries, "{work:?}");
             busiest.stagings = busiest.stagings.max(work.stagings);
             busiest.validations = busiest.validations.max(work.validations);
-            if !(batch || alone) || deferred.is_empty() {
+            if !progress || deferred.is_empty() {
                 for id in deferred.keys() {
                     let message = match (batch_errors.remove(id), alone_errors.remove(id)) {
                         (Some(joint), Some(alone)) if joint.starts_with("Conflicting") && !alone.starts_with("Conflicting") => {
@@ -2398,6 +2457,31 @@ impl Session {
         // The second round failed too: the libraries that validated in it stay deferred.
         for id in ids {
             errors.insert(id, format!("Not restored: cached library {beside} failed beside it. Refresh or remove one of them."));
+        }
+        false
+    }
+
+    /// Only break ties after ordinary restore stalls. Each order visits each pair at most once,
+    /// checking both directions. Keep the original diagnostics on failure; after publication the
+    /// next pass explains exclusions against the actual winners, not a hypothetical subset.
+    fn restore_git_rivals(&mut self, deferred: &mut BTreeMap<String, Arc<NativeSource>>, work: &mut RestoreWork) -> bool {
+        let mut order: Vec<_> = deferred.keys().cloned().collect();
+        for _ in 0..2 {
+            let mut picks: Vec<String> = Vec::new();
+            for id in &order {
+                let source = &deferred[id];
+                let dispute = source.git_dispute();
+                if !picks.iter().any(|peer| dispute(&deferred[peer]).is_some() || deferred[peer].git_dispute()(source).is_some()) {
+                    picks.push(id.clone());
+                }
+            }
+            if picks.len() == order.len() {
+                return false; // No disputes: step 1 already tried this set.
+            }
+            if self.restore_git_together(picks, deferred, &mut BTreeMap::new(), work) {
+                return true;
+            }
+            order.reverse();
         }
         false
     }
@@ -2603,6 +2687,7 @@ impl Session {
                 updates::preview_footprint(project, &self.libraries, self.revision(), params)
             }
             PREVIEW_LOCAL_FOOTPRINT | APPLY_LOCAL_FOOTPRINT => local_footprint::run(self, params, id == APPLY_LOCAL_FOOTPRINT),
+            PREVIEW_LOCAL_SYMBOL | APPLY_LOCAL_SYMBOL => local_symbol::run(self, params, id == APPLY_LOCAL_SYMBOL),
             PARSE_QUANTITY => {
                 let quantity: super::parts::Quantity =
                     serde_json::from_value(params["quantity"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
