@@ -1775,6 +1775,12 @@ mod live {
             params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
+            id: "view.set_force_vectors",
+            title: "Force Vectors",
+            summary: "Show or hide force vectors in one PCB view. Draws an arrow from each footprint to where its connections would be shortest, as the Layers card does; advice only, project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "visible", summary: "Draw force vectors", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_net_color",
             title: "Net Color",
             summary: "Set or reset a personal color for an active persistent net's zones and connected copper on a board.",
@@ -2693,6 +2699,7 @@ mod live {
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                    board.insert("force_vectors_visible".into(), json!(view.board.force_vectors_visible()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
                     board.insert("test_points_visible".into(), json!(view.board.test_points_visible()));
@@ -3162,6 +3169,23 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
+                }
+                ("view.set_force_vectors", Some((view, _)), _) => {
+                    let state =
+                        self.views.view(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    let board = state
+                        .board
+                        .target
+                        .and_then(|target| self.session.project().and_then(|project| project.board_view(target)))
+                        .ok_or("The view's board is unavailable")?;
+                    if !board.has_accepted_connectivity() {
+                        return Err("This board has no accepted connectivity".into());
+                    }
+                    self.views
+                        .view_mut(view)
+                        .ok_or("The addressed view closed")?
+                        .board
+                        .set_force_vectors_visible(params["visible"].as_bool() == Some(true));
                 }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;

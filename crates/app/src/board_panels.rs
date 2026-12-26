@@ -166,6 +166,7 @@ impl PcbApp {
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
         let mut dim_inactive = state.dim_inactive_layers();
+        let mut force_vectors = state.force_vectors_visible();
         let current_preset = state.view_preset.as_ref().and_then(|preset| preset.current(state, filters)).map(str::to_owned);
         let width = workspace::panels::card_width(area, false);
         let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
@@ -253,6 +254,14 @@ impl PcbApp {
                             }
                         },
                     );
+                    if target.has_accepted_connectivity() {
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut force_vectors,
+                            "Force vectors",
+                            format!("board_layers:{}:force_vectors", view_id.0),
+                        );
+                    }
                     ui.separator();
                     layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
                 },
@@ -269,6 +278,7 @@ impl PcbApp {
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
         state.set_dim_inactive_layers(dim_inactive);
+        state.set_force_vectors_visible(force_vectors);
         if show_all || isolate {
             state.set_layer_visibility(target.layers().iter().map(|layer| layer.id.to_string()), isolate);
         }

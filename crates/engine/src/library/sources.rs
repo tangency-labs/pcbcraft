@@ -359,8 +359,9 @@ pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &Foot
         && same_slice_cooperative(&a.silkscreen, &b.silkscreen, meter).await
 }
 
-/// Adoption reviews name, symbol and package models separately; the format follows those bindings.
-/// Inventory comparisons must still check the complete record.
+/// Inventory compares the complete record. Adoption allows a new revision and reviews the name,
+/// symbol and package models separately; the format follows those bindings. Neither mode permits
+/// a change to capacitor polarity, even if the terminal IDs and package mappings stay the same.
 pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition, adoption: bool, meter: &WorkMeter) -> bool {
     if std::ptr::eq(a, b) {
         meter.charge(1).await;
