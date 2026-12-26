@@ -111,6 +111,8 @@ pub use tune::TUNE_TRACK_LENGTH;
 pub(crate) use tune::default_tune_track;
 mod tune_pair;
 pub use tune_pair::TUNE_PAIR_LENGTH;
+mod parallel_fix;
+pub use parallel_fix::PROPOSE_PARALLEL_RUN_FIX;
 mod pair_route;
 pub use pair_route::{
     BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SavedPair, SidewaysStep, pair_centerline, pair_for_membership, run_direction, saved_pairs,

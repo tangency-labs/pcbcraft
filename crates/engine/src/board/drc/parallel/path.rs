@@ -477,3 +477,93 @@ impl Coverage {
         None
     }
 }
+
+/// Total-order wrapper for `f64` span starts in [`CoverageBuilder`].
+#[derive(Clone, Copy, Debug)]
+struct OrdF64(f64);
+
+impl PartialEq for OrdF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0).is_eq()
+    }
+}
+
+impl Eq for OrdF64 {}
+
+impl PartialOrd for OrdF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OrdF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+type SpanGroup = BTreeMap<(OrdF64, usize), [f64; 2]>;
+
+/// Resumable coverage length accumulator producing the same `(length, noise)` as
+/// `Coverage::new(...).length()` while charging one unit per stretch placement and span merge.
+#[derive(Default)]
+pub(super) struct CoverageBuilder {
+    spans: BTreeMap<(usize, Support), SpanGroup>,
+    active: Option<(SpanGroup, Option<[f64; 2]>)>,
+    length: f64,
+    count: usize,
+    seq: usize,
+}
+
+impl CoverageBuilder {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Place one stretch onto its support, ignoring stretches no longer than `EPSILON_NM`.
+    pub(super) fn push(&mut self, layer: usize, path: Path, stretch: [f64; 2]) {
+        let support = Path::support(&path);
+        let mut placed = Vec::with_capacity(2);
+        Path::place(&path, &support, stretch, &mut placed);
+        for span in placed {
+            if span[1] - span[0] > EPSILON_NM {
+                let seq = self.seq;
+                self.seq += 1;
+                self.spans.entry((layer, support)).or_default().insert((OrdF64(span[0]), seq), span);
+            }
+        }
+    }
+
+    /// Advance merging by at most `*remaining` units, returning `(length, noise)` when complete.
+    pub(super) fn step_merge(&mut self, remaining: &mut usize) -> Option<(f64, f64)> {
+        while *remaining > 0 {
+            if let Some((group, last)) = &mut self.active {
+                if let Some((_, span)) = group.pop_first() {
+                    *remaining -= 1;
+                    match last {
+                        Some(prev) if span[0] - prev[1] <= EPSILON_NM => prev[1] = prev[1].max(span[1]),
+                        Some(prev) => {
+                            self.length += prev[1] - prev[0];
+                            self.count += 1;
+                            *last = Some(span);
+                        }
+                        None => *last = Some(span),
+                    }
+                } else {
+                    if let Some(prev) = last.take() {
+                        self.length += prev[1] - prev[0];
+                        self.count += 1;
+                    }
+                    self.active = None;
+                }
+            } else {
+                let Some((_, group)) = self.spans.pop_first() else {
+                    return Some((self.length, EPSILON_NM * self.count as f64));
+                };
+                *remaining -= 1;
+                self.active = Some((group, None));
+            }
+        }
+        None
+    }
+}

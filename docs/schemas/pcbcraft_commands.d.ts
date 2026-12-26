@@ -4361,6 +4361,71 @@ export interface CommandSignatures {
       "relation": string;
     }>;
   }): unknown;
+  "pcb.propose_parallel_run_fix"(options: ({
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "layer"?: string;
+    "move_net"?: ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+    "nets"?: Array<({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    })>;
+    "tracks"?: Array<string>;
+  } & ({
+    "nets": unknown;
+    "tracks"?: never;
+  } | {
+    "nets"?: never;
+    "tracks": unknown;
+  }))): unknown;
   "pcb.refill_zones"(options: {
     "board"?: string;
   }): unknown;

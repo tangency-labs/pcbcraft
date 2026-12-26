@@ -3894,7 +3894,9 @@ mod copper_tests {
     /// editor thread only publishes them.
     #[test]
     fn route_pair_and_bundle_previews_and_applies_run_on_the_copper_worker() {
-        for command in [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE, pcbcraft_engine::TUNE_PAIR_LENGTH] {
+        for command in
+            [pcbcraft_engine::ROUTE_PAIR, pcbcraft_engine::ROUTE_BUNDLE, pcbcraft_engine::TUNE_PAIR_LENGTH, pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX]
+        {
             for dry_run in [true, false] {
                 let body = json!({"method":"engine.execute","params":{"command":command,"params":{"dry_run":dry_run}}});
                 assert!(is_copper_job(&body), "{command}, dry_run {dry_run}");

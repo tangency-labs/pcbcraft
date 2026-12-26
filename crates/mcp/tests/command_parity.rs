@@ -1555,6 +1555,10 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &["pcb.route_bundle"],
     ),
     (
+        "no parallel-run limit or violating pair in the board fixture; crates/mcp/src/tests.rs checks headless and live parity for dry run and apply, and headless undo",
+        &["pcb.propose_parallel_run_fix"],
+    ),
+    (
         "desktop defers matching-group edits to its own edit worker; this harness does not compare that path",
         &["matching_groups.create", "matching_groups.remove", "matching_groups.update"],
     ),
