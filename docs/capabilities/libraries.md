@@ -58,7 +58,8 @@
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
   `pcb.inspect_model_states` reports the
   [model state](../design/3d-model-records.md#model-states) of each placed footprint
-  through MCP, reading the bytes and running the STEP reader off the editor thread.
+  through MCP and in the 3D view's Models panel, reading the bytes and running the
+  STEP reader off the editor thread.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.

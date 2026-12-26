@@ -162,6 +162,24 @@ hidden; cut-outs in the outline don't let a click through. Selection is view
 state only: it doesn't change the project or add an undo step. To select from
 3D, open a PCB Layout pane for the same board.
 
+## Model coverage
+
+In the desktop app, **Check models** in the 3D ribbon opens the **Models** panel under the Browser
+and reports the [3D model state](../design/3d-model-records.md#model-states) of
+each placed footprint on the shown board. The check runs
+`pcb.inspect_model_states` on a background worker, so reading library bytes and
+STEP files never blocks the editor. The panel counts footprints by state and
+lists each one without a usable body. When the check knows why, the reason
+appears on hover; `no_body` and `unbound` need none. An edit marks the result as
+changed since the check until **Check again**. The panel is hidden until opened,
+and Close gives its space back to the canvas and stops a check still running;
+reopening it shows the last result without checking again. The browser build does not offer the panel.
+
+Live MCP clients open it through the `toolbar:Models:Check models` target, check
+again with `render_models:check` and close it with `panel:Models:close`.
+`view.set_render_card` with `models` collapses it, and the render inspection
+reports `models_open`. Headless clients call `pcb.inspect_model_states` directly.
+
 ## Headless CLI and MCP snapshots
 
 Headless snapshots reuse `crates/app/src/render_workspace/scene.rs` and the CPU

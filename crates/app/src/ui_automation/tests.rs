@@ -5025,3 +5025,73 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
 }
+
+/// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and
+/// checks the board on the background queue; the panel lists each footprint without a usable
+/// body, marks the result stale after an edit, and collapses through the window command. Close
+/// gives the space back to the canvas, and the ribbon reopens it with the last result without
+/// checking again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn models_panel_opens_from_the_ribbon_checks_and_closes() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    {
+        let app = h.state_mut();
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        app.automation.observing = true;
+    }
+    h.run();
+    let check = pcbcraft_chrome::render_workspace::CHECK_MODELS_HANDLE;
+    let ribbon = "toolbar:Models:Check models";
+    let open =
+        |h: &Harness<'_, PcbApp>| h.state().inspect_render_state(h.state().views.active.render.as_ref().unwrap())["models_open"] == json!(true);
+    let listed = |h: &mut Harness<'_, PcbApp>, handle: &str| command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok();
+    assert!(!open(&h), "the panel should start hidden");
+    assert!(!listed(&mut h, check));
+    assert!(listed(&mut h, ribbon), "the ribbon does not offer Check models");
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h));
+    for _ in 0..200 {
+        if h.query_by_label("R1  unbound").is_some() {
+            break;
+        }
+        tick(&mut h);
+    }
+    assert!(h.query_by_label("R1  unbound").is_some(), "the check did not list the footprint");
+    assert!(h.query_by_label_contains("Check again").is_some());
+    assert!(listed(&mut h, check));
+    assert!(h.query_by_label_contains("changed since").is_none());
+
+    let app = h.state_mut();
+    app.session
+        .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":app.session.revision()}))
+        .unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("changed since").is_some(), "an edit did not mark the result stale");
+
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_render_card", &json!({"view":view,"card":"models","collapsed":true})).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Check again").is_none(), "the collapsed panel still shows its body");
+
+    click_handle(&mut h, "panel:Models:close");
+    assert!(!open(&h), "Close did not hide the panel");
+    assert!(!listed(&mut h, check));
+    assert!(!listed(&mut h, "panel:Models:close"));
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h), "the ribbon did not reopen the panel");
+    // Reopening shows the kept result at once, still marked stale, without starting a check.
+    assert!(h.query_by_label("R1  unbound").is_some(), "the reopened panel lost its result");
+    assert!(h.query_by_label_contains("changed since").is_some());
+    assert!(h.query_by_label_contains("models read").is_none(), "reopening started another check");
+    assert!(h.query_by_label_contains("Check again").is_some());
+}

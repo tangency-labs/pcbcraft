@@ -154,6 +154,9 @@ pub(crate) struct State {
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
+    models_collapsed: bool,
+    /// The Models panel is hidden until **Check models** opens it, and Close hides it again.
+    models_open: bool,
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
@@ -283,6 +286,8 @@ impl State {
             filters_collapsed: self.filters_collapsed,
             layers_collapsed: self.layers_collapsed,
             browser_collapsed: self.browser_collapsed,
+            models_collapsed: self.models_collapsed,
+            models_open: self.models_open,
             camera: self.camera,
             fit: self.fit,
             ..Self::default()
@@ -409,12 +414,15 @@ impl State {
         Ok(())
     }
 
+    /// Collapse or expand one card: `browser`, `layers`, `visibility_filters` or `models`.
+    /// Any other name is refused without changing a card.
     #[cfg(not(target_arch = "wasm32"))]
     fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
         let value = match card {
             "browser" => &mut self.browser_collapsed,
             "layers" => &mut self.layers_collapsed,
             "visibility_filters" => &mut self.filters_collapsed,
+            "models" => &mut self.models_collapsed,
             _ => return Err("Unknown 3D Render card.".into()),
         };
         *value = collapsed;
@@ -547,7 +555,8 @@ impl State {
             "inspection":self.inspection,
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
-            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
+            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed,"models":self.models_collapsed},
+            "models_open": self.models_open,
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
@@ -984,6 +993,8 @@ impl PcbApp {
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_image(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_render_models(ctx);
         let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
@@ -1152,6 +1163,20 @@ impl PcbApp {
         area
     }
 
+    /// Show and expand the Models panel of render view `id`. Check `target` only when the panel
+    /// has nothing to show for it yet, so reopening keeps the last result and a second press
+    /// never restarts the reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_render_models(&mut self, id: ViewId, target: BoardTarget) {
+        if let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) {
+            state.models_open = true;
+            state.models_collapsed = false;
+        }
+        if self.render_models.needs_check(&self.session, target) {
+            self.render_models.check(&self.session, target);
+        }
+    }
+
     /// Offer board selection and Fit through the standard workspace ribbon.
     fn render_ribbon(&mut self, ui: &mut Ui) {
         let entries = self.workspace_entries();
@@ -1179,8 +1204,13 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             toggle,
         ];
+        #[cfg(not(target_arch = "wasm32"))]
+        let models =
+            [tool(ToolIcon::Shared("box"), "Check models", "Check each placed footprint's 3D model and show the results", selected.is_some())];
         let search = self.command_search_shortcut();
         let mut action = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut check_models = false;
         let response = workspace::ribbon(
             ui,
             "3D render",
@@ -1188,8 +1218,19 @@ impl PcbApp {
             &mut 0,
             workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
-            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+            |ui, _| {
+                action = workspace::ribbon_group(ui, "Board", &tools);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    workspace::ribbon_separator(ui);
+                    check_models = workspace::ribbon_group(ui, "Models", &models).is_some();
+                }
+            },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if check_models && let Some(target) = selected {
+            self.open_render_models(id, target);
+        }
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -1253,9 +1294,16 @@ impl PcbApp {
         state.inspection.net = probe.as_ref().map(|(index, _)| *index);
         let mut browser = Rect::NOTHING;
         if focused {
+            // An open Models panel keeps room for its header under the Browser.
+            #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+            let mut browser_area = card_area;
+            #[cfg(not(target_arch = "wasm32"))]
+            if state.models_open && state.target.is_some() {
+                browser_area.max.y = (browser_area.max.y - chrome::models_panel_min_height(ui.ctx())).max(browser_area.min.y);
+            }
             let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
             let (rect, toggle, board_choice) =
-                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
+                chrome::boards_card(ui, panel_id.with("browser"), browser_area, state.browser_collapsed, &boards, state.target, |ui| {
                     if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
                         let emphasis = state.net_emphasis(state.inspection.net, &self.session);
                         net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);
@@ -1268,6 +1316,27 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
         }
+        // Model coverage, once opened from the ribbon, sits under the Browser on the same edge.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut models = Rect::NOTHING;
+        #[cfg(not(target_arch = "wasm32"))]
+        if focused
+            && state.models_open
+            && let Some(target) = state.target
+        {
+            let mut area = card_area;
+            if browser.is_positive() {
+                area.min.y = browser.bottom().min(area.bottom());
+            }
+            let response = self.render_models.panel(&self.session, ui, panel_id.with("models"), area, state.models_collapsed, target);
+            models = response.rect;
+            state.models_collapsed ^= response.toggle;
+            if response.close {
+                // Closing also stops a check still running, which frees its worker slot.
+                state.models_open = false;
+                self.render_models.cancel();
+            }
+        }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
         let catalog = board.map_or_else(Vec::new, super::scene::layers);
         let layers = board.map_or_else(Vec::new, |board| {
@@ -1277,8 +1346,10 @@ impl PcbApp {
             state.sync_layers(&catalog);
         }
         let mut navigation_area = canvas;
-        if browser.intersects(canvas) {
-            navigation_area.min.x = browser.right().max(canvas.left());
+        for card in [browser, models] {
+            if card.intersects(canvas) {
+                navigation_area.min.x = navigation_area.min.x.max(card.right());
+            }
         }
         let navigator = chrome::compass_rect(navigation_area);
         let mut layers_panel = Rect::NOTHING;
@@ -1413,7 +1484,7 @@ impl PcbApp {
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // Zoom to Selection frames the parts the pane highlights. Fit and the notices keep above it.
-        let mut cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let mut cards = [browser, models, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), cfg!(not(target_arch = "wasm32")));
         cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
@@ -1614,7 +1685,7 @@ impl PcbApp {
             }
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
-            let cards = [browser, layers_panel, filters_panel];
+            let cards = [browser, models, layers_panel, filters_panel];
             host.workspace_cards.extend(cards.into_iter().filter(Rect::is_positive));
             if window_area.is_some() {
                 host.render_window_cards = Some((id, cards));
@@ -2095,6 +2166,9 @@ mod tests {
             .unwrap();
     }
 
+    /// Live orientation, fit, card, visibility and layer commands change only the addressed
+    /// render pane, refuse other workspaces, leave the project untouched, and are reported
+    /// back through the editor inspection.
     #[test]
     fn live_render_controls_address_only_the_render_pane() {
         let mut h = harness();
@@ -2131,7 +2205,7 @@ mod tests {
         assert_eq!(run(app, "view.zoom_to_selection", json!({"view":view})), Err("Select something in this view first".to_owned()));
         assert!(app.views.view(render).unwrap().render.as_ref().unwrap().frame.is_none());
         assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().camera, camera);
-        for card in ["browser", "layers", "visibility_filters"] {
+        for card in ["browser", "layers", "visibility_filters", "models"] {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
@@ -2152,7 +2226,7 @@ mod tests {
         }
         let inspection = crate::window_commands::inspect_editor(app);
         let inspected = &inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap()["render"];
-        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
+        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true,"models":true}));
         assert_eq!(
             inspected["visibility"],
             json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})

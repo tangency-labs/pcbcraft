@@ -7565,7 +7565,7 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "view.set_render_card"(options: {
-    "card": ("browser" | "layers" | "visibility_filters");
+    "card": ("browser" | "layers" | "visibility_filters" | "models");
     "collapsed": boolean;
     "view": number;
   }): unknown;
