@@ -1350,7 +1350,6 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                         | pcbcraft_engine::board::impedance::SOLVE_ROUTED_NET
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
                         | pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC
-        }
                         | pcbcraft_engine::EXPORT_TEST_POINT_PLOT
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                         | pcbcraft_engine::PLACE_FOOTPRINT_ARRAY
