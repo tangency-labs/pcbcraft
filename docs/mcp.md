@@ -926,11 +926,15 @@ affected nets and saving after the preceding proposals. Check `complete` and the
 include estimates for routed pins. The command is read-only, headless or live; it
 never changes copper.
 
-On desktop, live requests share the board-check worker slot. Connectivity checks,
-copper preparation and estimation run on a snapshot, even for one footprint or
-one row. A second check can return `busy` while the first finishes or cancels.
-A disconnect or timeout cancels the read; a changed project or invalidated fill
-can return `stale_revision`. Retry against the current board. See
+On desktop, live swap proposals have a separate queue and one worker slot per
+process. They do not occupy the board-check queue or either shared snapshot
+worker slot, so a proposal does not block starting a ticketed design check.
+Connectivity checks, copper preparation and estimation run on a snapshot, even
+for one footprint or one row. A disconnect or timeout requests cancellation;
+connectivity reconstruction already in progress can finish before cancellation
+takes effect. Another swap request can return `busy` until the first read drains.
+A changed project or invalidated fill can return `stale_revision`. Retry against
+the current board. See
 [Swap proposals](pcb/board-ratsnest.md#swap-proposals).
 
 ## Desktop diagnostic logs
