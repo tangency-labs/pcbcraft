@@ -54,8 +54,14 @@ pub(super) struct SavedPanels {
     net_inspector: PanelState,
     comments: PanelState,
     pour_inspector: PanelState,
-    /// Absent from records saved while Voltage Drop had no place of its own; it takes the default.
+    /// Left out while it has its default place, so builds without this panel still read the record.
+    #[serde(skip_serializing_if = "is_default_right")]
     voltage_drop: PanelState,
+}
+
+/// Whether a card that starts docked right was never placed elsewhere.
+fn is_default_right(state: &PanelState) -> bool {
+    *state == Panel::new(Position::Right).saved_state()
 }
 
 impl Default for SavedPanels {

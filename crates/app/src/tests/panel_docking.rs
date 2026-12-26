@@ -1042,6 +1042,9 @@ fn voltage_drop_docks_floats_and_resizes_beside_the_other_cards() {
     let before = document(&h);
     let ctx = h.ctx.clone();
     let view = h.state().views.active.id().0;
+    let untouched = crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels);
+    let record = serde_json::to_value(&untouched).unwrap();
+    assert!(record.get("voltage_drop").is_none(), "a build without the panel reads this record: {record}");
     h.state_mut().views.active.board.voltage_drop.open = true;
     h.run();
     let canvas = h.get_by_label("PCB canvas").rect();
