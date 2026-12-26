@@ -3,8 +3,15 @@
 `craft-control` owns bounded line framing and the native loopback connection.
 The peer puts its token on the first JSON request. The receiving app
 authenticates that request before dispatch and gets the request back without
-the token. Each socket read has a frame deadline. The framing used by the MCP
-stdio server also builds for WebAssembly.
+the token. Each socket read stage uses one absolute frame deadline. The framing
+used by the MCP stdio server also builds for WebAssembly.
+
+For a protocol that declares a separate body length, the native connection can
+read exactly that many bytes of single-line JSON followed by LF. The caller
+supplies a trusted byte limit, excluding the LF; following bytes remain
+available for the caller's trailing-input check. The sender can write an already
+serialized body plus LF using a single write deadline. These opt-in operations
+do not change legacy authentication, newline-delimited reads, or stdio framing.
 
 PCBCraft uses the framing in its existing MCP server. The live desktop
 integration can use the listener and client for that same command service.

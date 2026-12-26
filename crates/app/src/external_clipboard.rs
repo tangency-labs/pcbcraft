@@ -113,7 +113,8 @@ impl PcbApp {
             ui.horizontal(|ui| {
                 apply = pcbcraft_chrome::controls::button(ui, if draft.workspace == Workspace::Schematic { "Paste labels" } else { "Paste outline" })
                     .clicked();
-                cancel = pcbcraft_chrome::controls::button(ui, "Cancel").clicked();
+                cancel =
+                    pcbcraft_chrome::controls::named_button(ui, true, "Cancel", crate::dialog_target!("external_paste_options", "cancel")).clicked();
             });
         });
         if apply {

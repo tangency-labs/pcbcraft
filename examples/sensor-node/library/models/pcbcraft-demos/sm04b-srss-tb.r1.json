@@ -1,0 +1,19 @@
+{
+  "format": "pcbcraft-model/1",
+  "library": "pcbcraft-demos",
+  "id": "sm04b-srss-tb",
+  "revision": 1,
+  "name": "JST SH SM04B-SRSS-TB",
+  "license": "CC-BY-SA-4.0 WITH KiCad library exception",
+  "source": {
+    "kind": "external",
+    "reference": "https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Connector_JST.3dshapes/JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal.step",
+    "locator": "KiCad 3D library 10.0.0, unmodified model. See file header."
+  },
+  "redistribution": "allowed",
+  "geometry": {
+    "kind": "step",
+    "sha256": "4b0f89a75d3758add0041ca9e5ded3a780c23ef4e3e99bcc398b41177dff5d0f",
+    "size_bytes": 72004
+  }
+}

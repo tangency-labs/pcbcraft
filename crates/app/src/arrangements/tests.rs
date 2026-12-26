@@ -326,12 +326,14 @@ fn browser_sheet_switches_the_pane_without_adding_tabs_or_changing_arrangements(
     let board = h.state().views.active.id();
     assert_ne!(board, original);
     assert_ne!(board, companion);
-    crate::tests::open_browser_row(&mut h, "Main", "Open in Schematic");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
     assert_eq!(h.state().views.active.id(), original);
     assert_eq!(h.state().arrangements.active(), arrangement);
     let group = h.state().views.hosts[&h.state().views.main].layout.group(original).unwrap().views();
     assert_eq!(group, vec![original, board]);
     assert_eq!(h.state().views.view(companion).unwrap().camera.saved_state(), companion_camera);
+    crate::tests::hover_focused_header(&mut h);
     assert_eq!(h.query_all_by_label("Close view Arrangement test › Main").count(), 1);
     assert_eq!(h.query_all_by_label("Close view Arrangement test › Board").count(), 1);
     assert_eq!(h.state().session.revision(), revision);
@@ -341,8 +343,10 @@ fn browser_sheet_switches_the_pane_without_adding_tabs_or_changing_arrangements(
     click(&mut h, "PCB Layout");
     assert_eq!(h.state().views.active.id(), board);
     assert!(h.query_by_label("Close view Arrangement test › Main").is_none());
+    crate::tests::hover_focused_header(&mut h);
     assert_eq!(h.query_all_by_label("Close view Arrangement test › Board").count(), 2);
-    crate::tests::open_browser_row(&mut h, "Main", "Open in Schematic");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
     assert_eq!(h.state().views.hosts[&h.state().views.main].layout.group(original).unwrap().views(), group);
 }
 
@@ -360,7 +364,8 @@ fn workspace_switches_keep_single_views_clear_and_split_actions_address_whole_pa
     assert!(h.query_by_label("Close view Arrangement test › Main").is_none());
     assert!(h.query_by_label("Close view Arrangement test › Board").is_none());
     assert_eq!(h.get_by_label("PCB canvas").rect().top(), canvas_top);
-    crate::tests::open_browser_row(&mut h, "Main", "Open in Schematic");
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Schematic");
     assert_eq!(h.get_by_label("Schematic canvas").rect().top(), canvas_top);
     assert!(h.query_by_label("Close view Arrangement test › Main").is_none());
     click(&mut h, "Choose workspace");
@@ -370,6 +375,7 @@ fn workspace_switches_keep_single_views_clear_and_split_actions_address_whole_pa
     let group = h.state().views.hosts[&h.state().views.main].layout.group(board).unwrap().views();
     assert_eq!(group, vec![sheet, board]);
     let companion = h.state().views.hosts[&h.state().views.main].layout.visible_views()[1];
+    crate::tests::hover_focused_header(&mut h);
     assert_eq!(h.query_all_by_label("Close view Arrangement test › Main").count(), 1);
     assert_eq!(h.query_all_by_label("Close view Arrangement test › Board").count(), 1);
     h.state_mut().split_editors(&egui::Context::default(), false);
@@ -391,6 +397,7 @@ fn workspace_switches_keep_single_views_clear_and_split_actions_address_whole_pa
     assert!(!h.state().views.hosts.contains_key(&detached));
     assert_eq!(h.state().views.hosts[&h.state().views.main].layout.group(board).unwrap().views(), group);
     assert!(h.state().arrangement_snapshot().unwrap().valid());
+    crate::tests::hover_focused_header(&mut h);
     click(&mut h, "Close view Arrangement test › Board");
     assert!(h.state().views.view(board).is_none());
     assert!(h.state().views.view(sheet).is_none());
@@ -830,4 +837,25 @@ fn large_layout_menu_keeps_last_layout_and_new_action_reachable() {
         assert_eq!(h.state().arrangements.tabs().len(), 24);
         assert_eq!(h.state().session.inspect(), before);
     }
+}
+
+#[test]
+fn invalid_project_entry_recovers_earlier_layout_without_overwriting_it() {
+    let mut h = harness();
+    let dir = tempfile::tempdir().unwrap();
+    save(&mut h, &dir.path().join("recover"), false);
+    let id = h.state().arrangements.active();
+    action(&mut h, Action::Rename { id, name: "Earlier setup".into() });
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let key = app.arrangements.key.clone().unwrap();
+    app.arrangements.legacy = app.arrangements.storage_text();
+    let rejected = json!({"version":999});
+    app.arrangements.store.projects.insert(key.clone(), rejected.clone());
+    app.arrangements.release_project();
+    app.sync_arrangements(&ctx);
+    assert!(app.arrangements.protected_record);
+    assert_eq!(app.arrangements.tabs(), vec![(id, "Earlier setup".to_owned())]);
+    app.checkpoint_arrangements();
+    assert_eq!(app.arrangements.store.projects[&key], rejected);
 }

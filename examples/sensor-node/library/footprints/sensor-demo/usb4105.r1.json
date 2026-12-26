@@ -1,0 +1,266 @@
+{
+  "format": "pcbcraft-footprint/5",
+  "library": "sensor-demo",
+  "id": "usb4105",
+  "revision": 1,
+  "name": "usb4105",
+  "license": "MIT OR Apache-2.0",
+  "source": {
+    "kind": "original",
+    "reference": "https://mm.digikey.com/Volume0/opasdata/d220001/medias/docus/5492/USB4105.pdf",
+    "locator": "GCT USB4105 B3 recommended PCB layout, common lands A1/B12, A4/B9, A9/B4, A12/B1. Mouth faces right."
+  },
+  "pads": [
+    {
+      "number": "A1",
+      "center": {
+        "x_nm": -25000,
+        "y_nm": 3200000
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A4",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 2400000
+      },
+      "width_nm": 1150000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "B8",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 1750000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A5",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 1250000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "B7",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 750000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A6",
+      "center": {
+        "x_nm": 0,
+        "y_nm": 250000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A7",
+      "center": {
+        "x_nm": 0,
+        "y_nm": -250000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "B6",
+      "center": {
+        "x_nm": 0,
+        "y_nm": -750000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A8",
+      "center": {
+        "x_nm": 0,
+        "y_nm": -1250000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "B5",
+      "center": {
+        "x_nm": 0,
+        "y_nm": -1750000
+      },
+      "width_nm": 1150000,
+      "height_nm": 300000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A9",
+      "center": {
+        "x_nm": 0,
+        "y_nm": -2400000
+      },
+      "width_nm": 1150000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "A12",
+      "center": {
+        "x_nm": -25000,
+        "y_nm": -3200000
+      },
+      "width_nm": 1100000,
+      "height_nm": 600000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "component_side"
+    },
+    {
+      "number": "S1",
+      "center": {
+        "x_nm": 575000,
+        "y_nm": -4320000
+      },
+      "width_nm": 2100000,
+      "height_nm": 1000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "all_copper",
+      "plated_slot": {
+        "width_nm": 600000,
+        "length_nm": 1700000,
+        "rotation_mdeg": 0
+      }
+    },
+    {
+      "number": "S2",
+      "center": {
+        "x_nm": 575000,
+        "y_nm": 4320000
+      },
+      "width_nm": 2100000,
+      "height_nm": 1000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "all_copper",
+      "plated_slot": {
+        "width_nm": 600000,
+        "length_nm": 1700000,
+        "rotation_mdeg": 0
+      }
+    },
+    {
+      "number": "S3",
+      "center": {
+        "x_nm": 4755000,
+        "y_nm": -4320000
+      },
+      "width_nm": 1800000,
+      "height_nm": 1000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "all_copper",
+      "plated_slot": {
+        "width_nm": 600000,
+        "length_nm": 1400000,
+        "rotation_mdeg": 0
+      }
+    },
+    {
+      "number": "S4",
+      "center": {
+        "x_nm": 4755000,
+        "y_nm": 4320000
+      },
+      "width_nm": 1800000,
+      "height_nm": 1000000,
+      "rotation": 0,
+      "shape": "rectangle",
+      "copper": "all_copper",
+      "plated_slot": {
+        "width_nm": 600000,
+        "length_nm": 1400000,
+        "rotation_mdeg": 0
+      }
+    }
+  ],
+  "non_plated_holes": [
+    {
+      "center": {
+        "x_nm": 1075000,
+        "y_nm": -2890000
+      },
+      "diameter_nm": 650000
+    },
+    {
+      "center": {
+        "x_nm": 1075000,
+        "y_nm": 2890000
+      },
+      "diameter_nm": 650000
+    }
+  ],
+  "graphics": [
+    {
+      "purpose": "fabrication",
+      "center": {
+        "x_nm": 3350000,
+        "y_nm": 0
+      },
+      "width_nm": 8000000,
+      "height_nm": 9640000,
+      "rotation": 0
+    },
+    {
+      "purpose": "courtyard",
+      "center": {
+        "x_nm": 3350000,
+        "y_nm": 0
+      },
+      "width_nm": 8500000,
+      "height_nm": 10140000,
+      "rotation": 0
+    }
+  ],
+  "reference": "pcbcraft-technical-1"
+}

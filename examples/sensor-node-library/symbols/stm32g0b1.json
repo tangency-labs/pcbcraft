@@ -1,0 +1,738 @@
+{
+  "format": "pcbcraft-symbol/6",
+  "id": "stm32g0b1",
+  "revision": 1,
+  "name": "STM32G0B1KET6",
+  "reference_prefix": "U",
+  "default_value": "STM32G0B1KET6",
+  "terminals": [
+    {
+      "id": "1",
+      "name": "PB9",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "2",
+      "name": "PC14",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "3",
+      "name": "PC15",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "4",
+      "name": "VDD/VDDA",
+      "electrical_type": "power_in"
+    },
+    {
+      "id": "5",
+      "name": "VSS/VSSA",
+      "electrical_type": "power_in"
+    },
+    {
+      "id": "6",
+      "name": "NRST",
+      "electrical_type": "input"
+    },
+    {
+      "id": "7",
+      "name": "PA0",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "8",
+      "name": "PA1",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "9",
+      "name": "PA2",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "10",
+      "name": "PA3",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "11",
+      "name": "PA4",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "12",
+      "name": "PA5",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "13",
+      "name": "PA6",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "14",
+      "name": "PA7",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "15",
+      "name": "PB0",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "16",
+      "name": "PB1",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "17",
+      "name": "PB2",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "18",
+      "name": "PA8",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "19",
+      "name": "PA9",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "20",
+      "name": "PC6",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "21",
+      "name": "PA10",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "22",
+      "name": "PA11/DM",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "23",
+      "name": "PA12/DP",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "24",
+      "name": "SWDIO",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "25",
+      "name": "SWCLK",
+      "electrical_type": "input"
+    },
+    {
+      "id": "26",
+      "name": "PA15",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "27",
+      "name": "PB3",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "28",
+      "name": "PB4",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "29",
+      "name": "PB5",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "30",
+      "name": "PB6/SCL",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "31",
+      "name": "PB7/SDA",
+      "electrical_type": "bidirectional"
+    },
+    {
+      "id": "32",
+      "name": "PB8",
+      "electrical_type": "bidirectional"
+    }
+  ],
+  "units": [
+    {
+      "id": "main",
+      "drawing": [
+        {
+          "type": "rect",
+          "min_nm": [
+            -12700000,
+            -27940000
+          ],
+          "max_nm": [
+            12700000,
+            27940000
+          ]
+        }
+      ],
+      "pins": [
+        {
+          "terminal": "1",
+          "at_nm": [
+            -16510000,
+            -25400000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "2",
+          "at_nm": [
+            -16510000,
+            -22860000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "3",
+          "at_nm": [
+            16510000,
+            -11430000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "4",
+          "at_nm": [
+            -16510000,
+            -19050000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "5",
+          "at_nm": [
+            -16510000,
+            -15240000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "6",
+          "at_nm": [
+            -16510000,
+            10160000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "7",
+          "at_nm": [
+            -16510000,
+            15240000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "8",
+          "at_nm": [
+            -16510000,
+            17780000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "9",
+          "at_nm": [
+            -16510000,
+            20320000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "10",
+          "at_nm": [
+            -16510000,
+            22860000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "11",
+          "at_nm": [
+            -16510000,
+            25400000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "12",
+          "at_nm": [
+            16510000,
+            25400000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "13",
+          "at_nm": [
+            16510000,
+            3810000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "14",
+          "at_nm": [
+            16510000,
+            10160000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "15",
+          "at_nm": [
+            16510000,
+            22860000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "16",
+          "at_nm": [
+            16510000,
+            20320000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "17",
+          "at_nm": [
+            16510000,
+            17780000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "18",
+          "at_nm": [
+            16510000,
+            15240000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "19",
+          "at_nm": [
+            -16510000,
+            6350000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "20",
+          "at_nm": [
+            -16510000,
+            3810000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "21",
+          "at_nm": [
+            -16510000,
+            1270000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "22",
+          "at_nm": [
+            -16510000,
+            -2540000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "23",
+          "at_nm": [
+            -16510000,
+            -6350000
+          ],
+          "appearance": {
+            "orientation": "right",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "24",
+          "at_nm": [
+            -5080000,
+            31750000
+          ],
+          "appearance": {
+            "orientation": "up",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "25",
+          "at_nm": [
+            5080000,
+            31750000
+          ],
+          "appearance": {
+            "orientation": "up",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "26",
+          "at_nm": [
+            16510000,
+            -1270000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "27",
+          "at_nm": [
+            16510000,
+            -3810000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "28",
+          "at_nm": [
+            16510000,
+            -17780000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "29",
+          "at_nm": [
+            16510000,
+            -20320000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "30",
+          "at_nm": [
+            16510000,
+            -8890000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "31",
+          "at_nm": [
+            16510000,
+            -13970000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        },
+        {
+          "terminal": "32",
+          "at_nm": [
+            16510000,
+            -24130000
+          ],
+          "appearance": {
+            "orientation": "left",
+            "length_nm": 3810000,
+            "style": "line",
+            "show_name": true,
+            "show_number": true,
+            "name_height_nm": 820000,
+            "number_height_nm": 710000
+          }
+        }
+      ]
+    }
+  ],
+  "defaults": {
+    "metadata": {
+      "fields": {},
+      "attributes": {
+        "do_not_populate": false,
+        "exclude_from_bom": false,
+        "exclude_from_board": false,
+        "exclude_from_simulation": false,
+        "exclude_from_position_files": false
+      }
+    },
+    "field_layout": {
+      "reference": {
+        "offset": {
+          "x_nm": 0,
+          "y_nm": -33020000
+        },
+        "visible": true,
+        "show_name": false,
+        "rotation": 0,
+        "align": "middle",
+        "height_nm": 1000000
+      },
+      "value": {
+        "offset": {
+          "x_nm": 0,
+          "y_nm": -30480000
+        },
+        "visible": true,
+        "show_name": false,
+        "rotation": 0,
+        "align": "middle",
+        "height_nm": 1000000
+      }
+    }
+  }
+}

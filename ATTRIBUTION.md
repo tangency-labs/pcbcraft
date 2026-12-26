@@ -2,6 +2,115 @@
 
 PCBCraft's own code is MIT OR Apache-2.0. This file lists what came from elsewhere. Add to it in the same PR whenever you bring something in: source, revision, license, and what changed.
 
+## Browser board viewport
+
+The browser's board shaders and render passes in `crates/app/src/native_viewport/`
+adapt the plain triangle lighting, vertex layout, depth bias and supersampling
+resolve from SolidCraft's `crates/viewport-gpu/shaders/viewport.wgsl` and
+`crates/viewport-gpu/src/view.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). The browser draws the shared board mesh without preparing
+the studio lighting tables used for material finishes.
+
+## Electronics icons
+
+The five SVGs in `crates/chrome/assets/electronics` are original artwork by
+@travle1 and Codex for the [Electronics preview](https://github.com/travle1/solidcraft/blob/deab64b67ad0518819d02b0777b48cda2cbafeb2/attribution/pending/electronics-preview.md)
+(MIT OR Apache-2.0). PCBcraft registers the unchanged workspace and copper tool
+masters from `crates/look/icons/design/svg/{workspace,model}` through the pinned
+toolkit's icon extension because its standard set lacks these electronics symbols.
+
+## Split view presentation
+
+The focused canvas, compact view label and inset peer cards adapt the layout
+in SolidCraft's `crates/ui-egui/src/view_tiles.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09`
+(MIT OR Apache-2.0). PCBcraft uses its existing view identities, canvas grids,
+panel placement and window transfer logic with the shared toolkit's panel surfaces.
+
+## SolidCraft v0.62.0 library consolidation
+
+The shared UI, viewport/rendering, vendored egui/winit patches and six direct
+SolidCore dependencies use [SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09`. This replaces the split
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` UI and
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` kernel dependency pins. Historical
+source ports and independently copied assets below retain their recorded revisions.
+
+Board outline dimensions use the unmodified `solidcraft-sketch` (MIT OR Apache-2.0) and
+`cad-values` (Apache-2.0) libraries at the same revision. PCBcraft
+maps board geometry to sketch dimension frames and paints the resulting
+lines, arrows and labels with the board theme. The sketch dependency uses
+no default features. Corner rounds use the same revision’s unmodified
+`cad-geom` (Apache-2.0) sketch corner construction through the planar adapter.
+The sketch solver maintains tangent joins during radius edits.
+
+The release's Rust UI code, theme tokens and icon parser are MIT OR Apache-2.0;
+SolidCore retains its Apache-2.0 NVIDIA notices. `solidcraft-look` includes MIT/Apache
+code, interface SVG artwork under `LicenseRef-SolidCraft-Brand`, and IBM Plex fonts
+under OFL-1.1. The exact [Brand Licence](https://github.com/tangency-labs/solidcraft/blob/v0.62.0/LICENSE-BRAND)
+is retained in `crates/chrome/assets/shared-ui/SOLIDCRAFT-BRAND-LICENSE` and shown
+in About alongside the previous shared-UI licence and font notices. PCBcraft's
+locally authorized official Tangency Labs adoption, recorded below, continues to
+apply; the unanswered external request #14690 is not described as a grant.
+PCBcraft keeps its own branding. No SolidCraft executable or mechanical document
+engine becomes a prerequisite for PCB editing.
+
+The local egui-winit patch also carries the release's macOS
+`TitlebarButtonsHidden` viewport-command handler from
+`vendor/egui/crates/egui-winit/src/lib.rs` (MIT OR Apache-2.0). Its original empty
+clipboard completion and test seams are retained. PCBcraft's narrative update
+log composes the shared list frame and scroll area because the release's
+`report_list` owns table columns. Ribbon overflow adapts the shared `Item` model
+while keeping host command identities and icon painters.
+
+## Centralized keyboard shortcut registry and editor UI
+
+The keymap core and interactive Preferences → Shortcuts editor in
+`crates/app/src/keymap.rs` (sparse override model, `MAX_KEYS` cap, canonical
+chord parsing and formatting, Windows AltGr normalization, workspace-scoped
+conflict rules, reserved-key guards, binding mutations, sparse JSON persistence,
+`Recorder` click-to-record state machine, and grouped `keymap::page` UI) and
+its Preferences snapshot/footer lifecycle in `crates/app/src/preferences.rs`
+are ported from [SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`crates/ui-egui/src/keymap.rs` and `crates/ui-egui/src/prefs.rs`) at commit
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0), using the already-pinned `solidcraft-ui-kit`
+exports (now the v0.62.0 release pin above,
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`) through
+`crates/chrome/src/shortcuts.rs`. PCBCraft adapts the scopes to `Everywhere`,
+`Schematic`, `Board`, and `LibraryEditor`, supplies its own shortcut catalog
+and `pcbcraft.shortcuts` storage key, omits SolidCraft's CAD keyboard profiles,
+profile import/export, and CAD-only options, and copies no `LICENSE-BRAND`
+artwork or SVGs.
+
+## Blacksmith sponsorship banner
+
+The README uses the unmodified [Blacksmith sponsorship banner from SolidCraft](https://github.com/tangency-labs/solidcraft/blob/66951921a15d8b184251416b96c3262ae7c2c133/docs/sponsors/blacksmith-ci-powered.png).
+The banner is used to recognize PCBcraft's CI sponsorship. The Blacksmith logo
+and brand remain Blacksmith's.
+
+## Bottom-right frame-rate counter and frame-time details
+
+The bottom-right FPS readout, EWMA smoothing, zero-wake idle repaint discipline,
+pane-avoidance layout (`beside_panes`), 240-frame bar graph and 9-bucket
+frame-time histogram in `crates/chrome/src/frame_rate.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) at revision
+`7cfef2ea6af42414ab48dc1e182523439ec364c3` (`crates/ui-egui/src/frame_rate.rs`,
+MIT OR Apache-2.0, copyright 2026 SolidCraft contributors), alongside the
+`show_frame_rate` and `frame_rate_details` preference semantics from
+`crates/ui-egui/src/prefs/fields/graphics.rs` and `crates/ui-egui/src/prefs/graphics.rs`.
+PCBCraft adapts the module to `crates/chrome` with explicit workspace, card,
+navigation-bar and telemetry inputs; removes SolidCraft's 3D triangle,
+line-segment, draw-call and scene-build rows; wires Preferences under
+Appearance; and publishes PCBCraft UI automation handles (`viewport:frame_rate`,
+`viewport:frame_details`, `prefs:show_frame_rate`, `prefs:frame_rate_details`).
+No SolidCraft brand assets, icons or dependency pin changes were imported.
+
+## Planar copper intersections
+
+PCBcraft uses the segment intersection, spatial index and parallel offset APIs of [Cavalier Contours 0.9.0](https://github.com/jbuckmccready/cavalier_contours) (MIT OR Apache-2.0) to intersect and offset straight lines and circular arcs. PCBcraft owns the material classification, contour assembly and SolidCore fallback in its geometry adapter.
+
+Native copper fills use [Rayon 1.12.0](https://github.com/rayon-rs/rayon) (MIT OR Apache-2.0) to share a bounded worker pool across independent geometry calculations.
+
 ## Mouse drag navigation
 
 The optional middle-button drag zoom and right-button drag pan in
@@ -66,6 +175,12 @@ uses Y down, places items from a paper corner so one template fits every paper
 size, stores JSON, and fixes the value columns instead of measuring label widths.
 The zone band, its markers, the frame renderer and the Browser Frame menu are
 original PCBcraft work.
+
+## QR code encoding
+
+[QR code drawings](docs/pcb/qr-codes.md) are encoded with `qrcodegen` 1.8.0 (MIT, Project Nayuki),
+an unmodified crates.io dependency pinned by Cargo.lock. It has no dependencies of its own. The
+merging of squares into printed rectangles is original PCBcraft work.
 
 ## Layer-aware spatial queries
 
@@ -265,8 +380,19 @@ flat-bar treatment; no external source, artwork or dependency was added.
 | `crates/mcp/src/server.rs` | `crates/mcp/src/server.rs` | Kept the JSON-RPC framing and MCP lifecycle. Replaced the instructions and resources. Dropped file path scoping, since no tool touches files yet. |
 | `crates/mcp/src/backend.rs`, `crates/mcp/src/tools.rs` | same paths | Kept the `Backend` seam and tool annotations. Wrote new tools over PCBCraft's commands. |
 | `apps/pcbcraft-web/` | `apps/solidcraft-web/` | Kept the Trunk setup, page layout and web runner start. Dropped offline use, installing, files and URL launch options. |
+| `apps/pcbcraft-web/index.html` loading screen, `dismiss_loading` in `apps/pcbcraft-web/src/main.rs` | `assets/styles/web/loading.css`, `dismiss_loading` in `apps/solidcraft-web/src/main.rs` at `de3c68956eebed3aa0ac0ba26e91492fa6adaea8` | Kept the fade-out class, the minimum time before dismissal and the timed removal. Inlined PCBCraft's own animated logo; SolidCraft's artwork is not used. |
+| `crates/engine/src/board/dxf/writer.rs` | `crates/io/src/dxf_out.rs` at `dd93d97dabb9425838c3523bcd2a2a827ea37c09` | Kept the AutoCAD 2000 file skeleton: classes, symbol tables, blocks and objects. Entities, layers, units and number formatting are PCBCraft's own. |
 | `.github/workflows/`, `deny.toml`, `rustfmt.toml`, `clippy.toml` | same paths | Cut down to what PCBCraft needs. `deny.toml` adds the license allow list. |
 | `crates/storage/src/recovery.rs` | `crates/engine/src/recovery.rs` at `73bdb6cdd39efc3899fb54e7217289a630a89efe` | Kept the per-user recovery folder rules, the override variable and the `<id>` entry with its held lock. Added the edit journal; dropped the legacy folder copy and reopen marker. |
+
+The sheet stage in `crates/chrome/src/paper.rs` (`stage_and_paper`, `stand_off`,
+`toward`, `lightness` and `STAND_OFF`) ports SolidCraft's drawing sheet colours in
+`crates/ui-egui/src/drawing_sheet_page.rs` at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright 2026
+SolidCraft contributors). Kept the lightness measure, the stand-off distance and
+the order in which the stage, then the paper, moves. PCBcraft applies it to a
+shared theme's sheet paper and viewport when it builds its drawing tokens, and
+draws its own offset shadow instead of the toolkit's popup shadow.
 
 The Floating and Compact **Panel style** in `crates/chrome/src/workspace.rs`,
 `crates/chrome/src/workspace/panels.rs` and
@@ -282,6 +408,45 @@ drag, resize and collapse behavior, and applies the style to the ribbon,
 workspace tile and edge-anchored cards; SolidCraft's application panel runtime
 and saved workspace layouts are not imported. The toolkit revision was already a dependency, so this adds no
 package or third-party content.
+
+The canvas navigation bar in `crates/chrome/src/canvas_navigation.rs` (#773)
+follows SolidCraft's bottom navigation bar in `crates/ui-kit/src/nav_bar.rs` and
+its catalogue in `crates/ui-egui/src/navigation_slots.rs` at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). It measures the bar with the pinned toolkit's
+`nav_bar_layout::measure` and draws its surface, buttons and More menu with the
+toolkit's navigation components. PCBcraft adapts the hover delay and placement
+from `crates/ui-kit/src/navigation_menu.rs` and uses the standard toolkit tooltip
+frame. The per-slot loop gives disabled buttons the proper input state. PCBcraft supplies its own four
+zoom slots and leaves out the customisable bar and its context menu. The
+`zoom_in`, `zoom_out` and `zoom_selection` masters in
+`crates/chrome/assets/navigation/` keep the magnifier of SolidCraft's
+`crates/look/icons/design/svg/flat/zoom.svg` at the same revision and add a
+plus, a minus or a filled square. The toolkit and look revision was already a
+dependency, so this adds no package.
+
+The theme picker in `crates/chrome/src/theme_picker.rs` (#1035) follows the
+host composition of SolidCraft's Appearance theme browser in
+`crates/ui-egui/src/prefs/theme_picker.rs` and its import handling in
+`crates/ui-egui/src/prefs.rs` (`import_theme`, `remove_theme`) at revision
+`de3c68956eebed3aa0ac0ba26e91492fa6adaea8` (MIT OR Apache-2.0, copyright (c)
+2026 SolidCraft contributors). Kept: cards drawn from each theme's resolved
+tokens, the 20:1 high-contrast mark, revealing the theme in use when the picker
+comes back into view, importing through `theme_files::parse` and `add`, and an
+imported theme's removal handing over to its base. PCBcraft offers System, Dark
+and Light as cards, leaves out the Day/Night slots, filters, carousel, export,
+paste, drop, follow and theme options, and keeps its own canvas and layer
+colours. The built-in theme files and the picker parts come from the pinned
+`solidcraft-look` and `solidcraft-ui-kit`, already dependencies under the
+licence recorded in [the shared UI migration notes](docs/design/shared-ui-migration.md#source-and-licence-record),
+so this adds no package.
+
+The theme-matched PCB canvas schemes in `crates/chrome/src/canvas_scheme_themes.rs`
+(#1074) copy no colours into PCBcraft's source. At first use they read the
+built-in theme files of the pinned `solidcraft-look`
+(`solidcraft_look::themes::BUILTIN`, same revision and licence as above) and map
+named theme colours to canvas items; the scheme names and IDs are the themes'.
+No theme file, palette or other asset is added.
 
 `crates/craft-agents/` recreates SolidCraft's agent chat core from
 `crates/ui-egui/src/agent_chat/` at `c553365a2197a689e749389a6fbf707a38df9b61`
@@ -316,6 +481,18 @@ and [control protocol](https://github.com/tangency-labs/solidcraft/blob/ffc84dbe
 at `ffc84dbe2e35af7d2eae302d42953271ef7a72b7`, copyright (c) 2026 SolidCraft
 contributors, MIT OR Apache-2.0. The crate reuses PCBCraft's stdio framing
 and leaves token distribution, discovery, and command dispatch to its callers.
+
+The `ui.screenshot` queue in `crates/app/src/ui_automation/screenshot.rs` follows
+the timing of `Shots` in SolidCraft's
+[`crates/control-egui/src/screenshot.rs`](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/control-egui/src/screenshot.rs)
+at `ec363a78f39eb341e27e6a25d32a25fc31c239c9`, copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0: a frame is asked of the window no sooner than
+150 ms and three paints after the request, a view still moving is taken half a
+second later, and a request with no frame by its deadline is answered with why
+(eight seconds there, four here). PCBCraft captures the main editor window only,
+fixes the crop and model mapping from the same paint's geometry, crops, scales
+and encodes off the editor thread, and returns the PNG inline instead of saving
+it to a path.
 
 The desktop live MCP setup follows the explicit per-window connection and
 copyable configuration in PCBcraft Next's `docs/mcp.md` at the revision below.
@@ -408,8 +585,13 @@ the drawing glyph from `assets/icons/ui/design/svg/workspace/ws_drawing.svg`
 at that same revision, rendered with theme colors in `crates/chrome/src/workspace.rs`.
 
 The application bar follows the brand, quick actions and document title in
-PCBcraft Next's `src/desktop/mod.rs` at the revision above. The mark in
-`crates/chrome/src/shell.rs` adapts its original `assets/original/pcbcraft.svg`.
+PCBcraft Next's `src/desktop/mod.rs` at the revision above. The former title-bar
+mark adapted its original `assets/original/pcbcraft.svg`. The current logo in
+`assets/branding/pcbcraft.svg` is original PCBcraft vector artwork selected by
+@travle1 on December 7, 2026, under MIT OR Apache-2.0. It depicts three rounded
+green/gold boards without traces. The title bar embeds that master; the desktop
+SVG, 256 px PNG, macOS ICNS and Windows ICO are generated from it. No external artwork or
+SolidCraft brand mark is included. See [the asset guide](assets/branding/README.md).
 The right-side utilities follow SolidCraft's `toolbar.rs::app_bar`. The File
 popup follows PCBcraft Next's `src/desktop/controls.rs` and `src/desktop/mod.rs`.
 The glyphs in `crates/chrome/src/menu/icons.rs` are simplified,
@@ -533,6 +715,13 @@ same pinned GitHub artifact upload/download actions used by that reference.
 
 `Cargo.lock` lists them, and `deny.toml` is the list of licenses allowed. `epaint_default_fonts`, which egui bundles as its fallback, is `(MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0`. The desktop preview packager generates `THIRD-PARTY-LICENSES.txt` from the platform-specific Cargo metadata and dependency license files. `webpki-root-certs`, the Mozilla root-certificate list that the desktop Assistant's HTTPS uses, is CDLA-Permissive-2.0 data. It allows use, changes and redistribution, places no conditions on PCBCraft's own code, and asks only that its license text ship with the data, so the packager includes its license text when the platform dependency graph contains that crate.
 
+The circuit simulation library uses Dune v0.8.3, derived from Berkeley
+SPICE3f5 and portions of ngspice. The Dune package's LICENSE and NOTICE record
+its upstream attributions. This build uses the BSD engine without the optional
+BSIM3 and BSIM4 models. The pinned `dune-core` package declares ECL-2.0 alongside
+BSD-3-Clause, and its scoped allowlist entry reflects the published metadata.
+No manufacturer models are bundled.
+
 The workspace picker on the ribbon's workspace tile (`crates/chrome/src/workspace.rs`,
 `picker` and `workspace_row`) follows SolidCraft's `workspace_menu` in
 `crates/ui-egui/src/ui_kit/menu.rs` at `c553365a2197a689e749389a6fbf707a38df9b61`
@@ -601,6 +790,14 @@ The Parts collapse control uses the chevron and accessible naming of the
 collapsing card header in Next's `src/desktop/panels.rs` at the same revision.
 Applying that control to the Parts card, preserving its search/view/position,
 and expanding it on **A** are upstream additions.
+
+## Windows executable icon
+
+`apps/pcbcraft/build.rs` follows SolidCraft's `apps/solidcraft/build.rs` at revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (MIT OR Apache-2.0, SolidCraft contributors):
+it writes a one-line `.rc` naming the icon and compiles it into the desktop executable
+with the `embed-resource` build dependency (MIT), only for Windows targets. The icon is
+PCBcraft's own logo; no SolidCraft artwork, stack size or version resource is included.
 
 ## Box selection and group editing
 
@@ -1124,6 +1321,14 @@ the notice's SHA-256 is
 This preserves the emoji coverage supplied by egui before 0.37 moved it to
 platform providers. Fonts are data, and no egui 0.36 code dependency is retained.
 
+The shortcut symbol fallback uses John Slegers’ Emoji Icon Font from
+`epaint_default_fonts` 0.37.0 in the pinned SolidCraft revision
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`. The unmodified
+`emoji-icon-font.ttf` (SHA-256
+`f426bec371f484646d002717e2c555a95cd5145e635d83a48bbef83f3abf18ca`)
+is provided by the crate. Its [MIT notice](crates/chrome/assets/fonts/emoji-icon-font-mit-license.txt)
+is also available in the About dialog.
+
 Shared Preferences dropdowns draw their chevron from `solidcraft-look`'s
 embedded icon set at the same pinned revision, under the licence recorded above.
 
@@ -1404,6 +1609,15 @@ The #658 pin moves the shared UI and kernel crates to `de3c68956eebed3aa0ac0ba26
 The retained Brand and Interface Licence and icon parser hashes are unchanged.
 The shared UI kit now also depends on `solidcraft-panel-layout` (MIT OR Apache-2.0).
 
+Generic ribbon commands (#1163), such as Select, Line, Rectangle, Circle,
+Chamfer, Delete, Fit, Grid, Settings, Browser, New window, Measure, Align and
+Outputs, draw the pinned look's own masters (`select`, `line`, `rect`, `circle`,
+`sketch_chamfer`, `delete`, `fit`, `grid`, `settings`, `document_browser`,
+`window_other`, `measure`, `align`, `export_tray`) through the toolkit's icon
+renderer at the revision above. No artwork was copied into PCBcraft; the
+retained Brand and Interface notice continues to apply. EDA-specific glyphs keep
+PCBcraft's original artwork.
+
 ## UI automation adapter
 
 The native UI automation adapter uses the existing pinned
@@ -1631,7 +1845,8 @@ PCBcraft's original `indicator_demo` implementation from `557f333` and are reuse
 by both generators. No alternate project writer, production router or dependency
 was introduced.
 
-The ATtiny402/TMP102 sensor-node circuit, symbol/footprint records, placement and
+For the current Sensor node, see the [component drawings and pin assignments](examples/README.md#sources-and-native-library).
+The earlier ATtiny402/TMP102 sensor-node circuit, symbol/footprint records, placement and
 routing plan are original PCBcraft work under MIT OR Apache-2.0. Factual pinouts
 and package dimensions follow Microchip DS40002318A (2021), pp. 13, 17 and
 496–498, including C04-2057-SN Rev F lands:
@@ -1645,6 +1860,11 @@ bundled. No external EDA implementation, symbol/footprint library or firmware
 was incorporated. Existing passive/LED/package notices remain with the pinned
 records. Project documents and archives are generated through shared native
 commands and production codecs; the tests independently state the intended nets.
+
+The revised SOT-23 body outline and the SOT-563 pin-one mark, in the sensor-node
+library and in Basic components revision 2, are original PCBcraft silkscreen
+drawings under MIT OR Apache-2.0. These revisions retain the previous land
+geometry and its source notices.
 
 The ferrite bead redraw follows @travle1's further visual feedback. Its tilted
 rectangular outline and leads ending at the body follow the schematic convention
@@ -1935,6 +2155,19 @@ implementation, dependency or saved-format change was introduced.
 
 ## Board substrate preview
 
+The saved-model Parts Library preview reuses the existing qualified STEP reader
+and SolidCore display mesher (`solidcore-step` and `solidcore-tess`) at revision
+`f8c2d0d9db0c64e53e885526fed3247143da1c09` (Apache-2.0). It uses the SolidCraft
+camera and GPU viewport at revision `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`
+(MIT OR Apache-2.0).
+The pane-local GPU callback is extracted from PCBcraft's existing board preview;
+asset verification, worker lifecycle and source-frame conversion are original
+PCBcraft work. Header controls use existing Craft chrome buttons and tokens.
+The toolkit has no library-asset loader; that read-only boundary belongs to
+PCBcraft storage. Regression STEP assets are the repository's original,
+script-generated geometry fixtures. No dependency, external model asset,
+EDA implementation source or saved format was added.
+
 The desktop 3D render workspace uses the SolidCraft camera, shaded GPU
 viewport and egui background painter at
 `73bdb6cdd39efc3899fb54e7217289a630a89efe` (MIT OR Apache-2.0, copyright
@@ -1988,3 +2221,179 @@ with the KiCad 10.0.8 CLI and inspecting the resulting board file.
 The native footprint conversion was checked against the project owner's private
 board and KiCad's IPC-2581 export. The conversion regressions use an original
 board specimen and the existing original divider schematic.
+
+The board-only placement conversion uses the published [footprint attributes](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/)
+to identify footprints kept outside the schematic. The mounting hole, fiducial
+and logo used in the regression are original PCBcraft fixtures.
+
+The routed copper reader uses the published [KiCad board track syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#tracks-section).
+The converter was checked against an original routed divider and the project
+owner’s private KiCad 10 board. The private board is used for local verification
+only.
+
+Board Outline conversion uses the published [KiCad graphical item syntax](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-items).
+Its outline and cutout fixture is original. The project owner's private board
+was used locally to verify a rounded outline.
+
+Physical stackup conversion follows the published [KiCad stackup layer format](https://dev-docs.kicad.org/en/file-formats/sexpr-pcb/#stack-up-layer-settings).
+The stack fixture was independently authored. The project owner's private
+four-layer board was used for local verification only.
+
+The board silkscreen converter uses the published [graphical polygon format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#graphical-polygon).
+The regression geometry is original. The private project board was used locally
+to verify filled artwork on both faces.
+
+Board zone intent follows the published [KiCad zone format](https://dev-docs.kicad.org/en/file-formats/sexpr-intro/#zone).
+The regression fixture was independently authored. The project owner's private
+board is used for local import verification.
+
+## Altium ASCII schematic test excerpt
+
+The 5-line `Advanced Schematic ascii` test excerpt in
+`crates/altium-ascii/src/framing/tests.rs` (cited in
+`docs/formats/altium-ascii-reader.md`) is taken verbatim from 1-based lines 1–5
+of [`samples/Altium Designer/Sample Schematic Sheet.SchDoc`](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/samples/Altium%20Designer/Sample%20Schematic%20Sheet.SchDoc)
+in `github-linguist/linguist` at commit
+`4e8c36402612d0a9bb83f42fdd5da2c9764fad06`
+([PR #4538](https://github.com/github-linguist/linguist/pull/4538), authored by
+Jeremy Blum `@sciguy14` in Altium Designer 19, [MIT License](https://github.com/github-linguist/linguist/blob/4e8c36402612d0a9bb83f42fdd5da2c9764fad06/LICENSE)).
+Only lines 1–5 (the header and the first four records, 997 bytes with CR LF line
+endings) are included; nothing else from that file was copied or imported.
+
+```text
+Copyright (c) 2017 GitHub, Inc.
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+```
+
+
+## Desktop updates and Linux AppImage
+
+The in-app update workflow references the [SolidCraft update guide](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/docs/book/src/guide/updates.md)
+and [installer behavior](https://github.com/tangency-labs/solidcraft/blob/ec363a78f39eb341e27e6a25d32a25fc31c239c9/crates/ui-egui/src/update/install.rs),
+revision `ec363a78f39eb341e27e6a25d32a25fc31c239c9` (MIT OR Apache-2.0,
+SolidCraft contributors). PCBcraft implements the workflow independently
+against its own release assets and desktop shell.
+
+The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
+(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+The AppImage includes the runtime and app dependency notices in
+`usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
+
+## Coated microstrip interpolation
+
+The cover term of the impedance estimate in `crates/engine/src/board/impedance/microstrip.rs`
+follows the reference script `coated_microstrip_reference.py` on the data-only branch
+[Warmbird/pcbcraft@878bb70f](https://github.com/Warmbird/pcbcraft/blob/878bb70f1c188b90a9f34a998c452634da684a1b/coated_microstrip_reference.py),
+posted on [#257](https://github.com/tangency-labs/pcbcraft/issues/257) (a PCBcraft fork,
+MIT OR Apache-2.0). PCBcraft reimplements the formula in Rust and uses four rows of that
+branch's `GRID.csv` (script and FEM impedances) as test references. The base formulas are
+Hammerstad and Jensen (1980), cited in the module.
+
+## Numeric-radius copper routing
+
+The #261 start/tangent/sweep geometry, captured canvas gesture and shared
+`pcb.route_radius` command are original PCBcraft work under MIT OR Apache-2.0.
+They reuse the existing exact arc contours, routing preparation queue, class
+resolver and guarded transaction publication. Controls compose the pinned Craft
+length field, action menu and panel adapters in `crates/chrome`; the toolkit has
+no electronics radius-routing gesture, so canvas geometry remains in the host.
+No external EDA implementation, asset, dependency or native format was added.
+
+The addressed circular-hole/graphic guide resolver, analytic tangent connections and
+Follow circle gesture are original PCBcraft MIT OR Apache-2.0 work requested by
+@travle1. They reuse native footprint transforms, circular copper, revision-checked
+copper preparation and existing Craft menu/field/painter adapters. The demonstration
+fixture is built through PCBcraft authoring/library/project commands. No external
+EDA implementation, artwork, dependency or native format was added; curved board
+drawing authoring reuses the model merged in #1097.
+
+## Shared Craft plugin host
+
+`craft-plugin` and `craft-plugin-wasm` are consumed from
+[SolidCraft v0.62.0](https://github.com/tangency-labs/solidcraft/releases/tag/v0.62.0),
+release-branch commit `dd93d97dabb9425838c3523bcd2a2a827ea37c09` (tag `v0.62.0`,
+the revision `main` already uses for every other SolidCraft crate above; merges
+SolidCraft `main` commit `b46c34ecec520f849c120f0b5d47cd61f6e505a7` with an
+identical tree `7eafa4c255912d1cc992c3370628103d60691ffa`, descending from
+`de3c68956eeb` and `c8d28cfcfd7d`), copyright (c) 2026 SolidCraft contributors,
+under `MIT OR Apache-2.0`, used unmodified. They are wired behind the opt-in
+`plugins` Cargo feature on `pcbcraft-engine` (`craft-plugin-wasm` on x86-64 and
+AArch64 only), with no vendoring.
+
+## Example project component models
+
+[Sensor node](examples/sensor-node.pc), [Dual LED flasher](examples/dual-led.pc)
+and [STM32 LED Controller](examples/stm32-led-controller.pc) embed unmodified STEP files from
+KiCad's 3D package library. Each file retains its original notice and is
+licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)
+with the [KiCad library exception](#kicad-libraries-license).
+The schematics, boards, native part definitions and simplified package bodies
+for Sensor node J1, J4, U2 and U4 are original PCBCraft work under MIT OR Apache-2.0.
+The table lists each external model once, including models shared by several projects.
+
+| Model and release | Copyright | SHA-256 |
+| --- | --- | --- |
+| [C_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Capacitor_SMD.3dshapes/C_0603_1608Metric.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `4857b3dc717675bf1fb22edda622ac3b3ae03cf44d81eefaf3fa3ba3a86d84c1` |
+| [LED_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/LED_SMD.3dshapes/LED_0603_1608Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `98343205ec260ec165026ba2d44329a23096779ac36c553ea84aa7b370242e6d` |
+| [LQFP-32_7x7mm_P0.8mm](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_QFP.3dshapes/LQFP-32_7x7mm_P0.8mm.step)  10.0.0 | Copyright (C) 2025, KiCAD | `be0e412f1c66fee70039b0e109e0cc7c823161dda97593718afa97569bc61ce3` |
+| [PinHeader_1x05_P2.54mm_Vertical](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x05_P2.54mm_Vertical.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `f03b716e453f6d4f2a111a227c671d96f92708e72a5a663cd4889296d021f4c3` |
+| [R_0603_1608Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Resistor_SMD.3dshapes/R_0603_1608Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `1875571c326d0d9e96f36b4efeb8094068ef7619f0a449c781caf0b49c2e5861` |
+| [SOT-23-5](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23-5.step)  10.0.0 | Copyright (C) 2025, KiCAD | `720a6eab0024069bbee68e7cb4c3ff1149468a34611225cdc852662c5d0ec2b7` |
+| [SOT-23](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Package_TO_SOT_SMD.3dshapes/SOT-23.step)  10.0.0 | Copyright (C) 2025, KiCAD | `dd5d1711204e1d8d26cd11490923bd84340820baa69538c385a4300ec2539bc0` |
+| [LED_0402_1005Metric](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/LED_SMD.3dshapes/LED_0402_1005Metric.step)  9.0.0 | Copyright (C) 2018, kicad StepUp | `401a17c0a337a26edbde24f58dabfc1560d6cb1bfb8c8fc5c31b8692e321eb12` |
+| [PinHeader_1x02_P2.54mm_Vertical](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/9.0.0/Connector_PinHeader_2.54mm.3dshapes/PinHeader_1x02_P2.54mm_Vertical.step)  9.0.0 | Copyright (C) 2017, kicad StepUp | `ea4d0799007ebdd3945072bf255d673d2fe87eb05fda85fd8d7993ad9397da41` |
+| [JST SH SM04B-SRSS-TB](https://gitlab.com/kicad/libraries/kicad-packages3D/-/raw/10.0.0/Connector_JST.3dshapes/JST_SH_SM04B-SRSS-TB_1x04-1MP_P1.00mm_Horizontal.step)  10.0.0 | Copyright (C) 2025, KiCAD | `4b0f89a75d3758add0041ca9e5ded3a780c23ef4e3e99bcc398b41177dff5d0f` |
+
+### KiCad Libraries License
+
+The KiCad libraries are licensed under the [Creative Commons CC-BY-SA 4.0 License](https://creativecommons.org/licenses/by-sa/4.0/legalcode), with the following exception:
+
+---------
+
+_To the extent that the creation of electronic designs that use 'Licensed Material' can be considered to be 'Adapted Material', then the copyright holder waives article 3 of the license with respect to these designs and any generated files which use data provided as part of the 'Licensed Material'._
+
+---------
+
+You can read more about KiCad library licensing [here](http://kicad.org/libraries/license).
+
+**What does this mean?**
+
+KiCad libraries are licensed in such a way to ensure free use of library data for commercial, closed, and non-commercial projects without restriction. KiCad does not wish to exert any control over designs produced using the library data, or force users to reveal proprietary information contained in their designs. Neither do we wish to force users to attribute the KiCad libraries _within their design_.
+
+Use of the library data in a project does not (by itself) require that the design or any files generated from the design are licensed under the CC-BY-SA 4.0 License. You are free to use the library data in your own projects without the obligation to share your project files under this or any other license agreement.
+
+However, if you wish to redistribute the KiCad libraries, or parts thereof (including in modified form) as a collection then the exception above does not apply. Redistributed library collections must be shared under the same license agreement. Under these circumstances, the libraries must also retain attribution information, including the license documents which are distributed with the library files.
+
+----------------------
+
+**Warranty**
+
+The KiCad libraries are provided in the hope that they will be useful, but are provided without warranty of any kind, express or implied.
+
+The KiCad libraries are compiled by the KiCad community - if you find an error in the library data, please help the community and contribute a fix!
+
+## Windows bundled CLI lifetime
+
+The Windows launcher uses [win32job 2.1.0](https://crates.io/crates/win32job/2.1.0)
+(MIT OR Apache-2.0) to create a Windows job that terminates the headless editor
+when the launcher exits. The crate is used unmodified and only on Windows.

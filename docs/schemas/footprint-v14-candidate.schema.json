@@ -1,0 +1,783 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:footprint:14-candidate",
+  "title": "PCBcraft footprint definition format 14 candidate",
+  "description": "Schema planned for PCBcraft footprint layers, artwork, pad intent and assets. Contract under review; the native editor does not yet adopt this version.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {"const": "pcbcraft-footprint/14"},
+    "library": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/library"},
+    "id": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/id"},
+    "revision": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/revision"},
+    "name": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/name"},
+    "license": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/license"},
+    "source": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/source"},
+    "non_plated_holes": {"$ref": "urn:pcbcraft:schema:footprint:14#/properties/non_plated_holes"},
+    "graphics": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/graphics"},
+    "artwork": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/artwork"},
+    "silkscreen": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/silkscreen"},
+    "reference": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/reference"},
+    "reference_offset": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/reference_offset"},
+    "orientation": {"$ref": "urn:pcbcraft:schema:footprint:10#/properties/orientation"},
+    "pads": {"type": "array", "minItems": 0, "maxItems": 1024, "items": {"$ref": "#/$defs/pad"}},
+    "user_layers": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/user_layer"}},
+    "layer_artwork": {"type": "array", "minItems": 1, "maxItems": 512, "items": {"$ref": "#/$defs/artwork"}},
+    "fields": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/field"}},
+    "outline_segments": {"$ref": "urn:pcbcraft:schema:footprint:14#/properties/outline_segments"},
+    "outline_cutouts": {"$ref": "urn:pcbcraft:schema:footprint:14#/properties/outline_cutouts"},
+    "mechanical_slots": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/mechanical_slot"}},
+    "process": {"$ref": "#/$defs/process"},
+    "net_ties": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/pad_group"}},
+    "jumper_groups": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/pad_group"}},
+    "jumper_duplicate_numbers": {"const": true},
+    "rule_areas": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/rule_area"}},
+    "assets": {"type": "array", "minItems": 1, "maxItems": 128, "items": {"$ref": "#/$defs/asset"}},
+    "imported_body_models": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/model"}},
+    "reference_images": {"type": "array", "minItems": 1, "maxItems": 32, "items": {"$ref": "#/$defs/reference_image"}}
+  },
+  "required": ["format", "library", "id", "revision", "name", "license", "source", "pads", "graphics"],
+  "dependentRequired": {
+    "reference_offset": ["reference"],
+    "reference_images": ["assets"]
+  },
+  "anyOf": [
+    {"required": ["reference_images"]},
+    {"properties": {"pads": {"minItems": 1}}},
+    {"required": ["non_plated_holes"]},
+    {"required": ["mechanical_slots"]},
+    {"required": ["outline_cutouts"]},
+    {"required": ["outline_segments"]},
+    {"required": ["rule_areas"]},
+    {"required": ["layer_artwork"]},
+    {
+      "required": ["fields"],
+      "properties": {"fields": {"contains": {"required": ["layer", "visible"], "properties": {"visible": {"const": true}}}}}
+    },
+    {"required": ["artwork"]},
+    {"required": ["silkscreen"]},
+    {"properties": {"graphics": {"minItems": 1}}}
+  ],
+  "$defs": {
+    "layer": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "user"}, "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"}},
+          "required": ["kind", "id"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "technical"},
+            "purpose": {"enum": ["fabrication", "silkscreen", "courtyard", "mask", "paste", "adhesive"]},
+            "side": {"enum": ["mounting", "opposite"]}
+          },
+          "required": ["kind", "purpose", "side"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "copper"}, "layer": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"}},
+          "required": ["kind", "layer"]
+        },
+        {"$ref": "urn:pcbcraft:schema:footprint:14#/$defs/outer_copper_layer"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "outline"}},
+          "required": ["kind"]
+        }
+      ]
+    },
+    "physical_pad_id": {
+      "anyOf": [
+        {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"}
+      ]
+    },
+    "user_layer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 64},
+        "visibility": {"enum": ["board", "footprint_only"]}
+      },
+      "required": ["id", "name", "visibility"]
+    },
+    "text_style": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "height_nm": {"type": "integer", "minimum": 100000, "maximum": 10000000},
+        "width_nm": {"type": "integer", "minimum": 100000, "maximum": 10000000},
+        "stroke_nm": {"type": "integer", "minimum": 1, "maximum": 5000000},
+        "rotation_mdeg": {"type": "integer", "minimum": 0, "maximum": 359999},
+        "horizontal": {"enum": ["start", "middle", "end"]},
+        "vertical": {"enum": ["top", "middle", "bottom"]},
+        "mirrored": {"type": "boolean"},
+        "bold": {"type": "boolean"},
+        "italic": {"type": "boolean"},
+        "font": {"type": "string", "minLength": 1, "maxLength": 128}
+      },
+      "required": ["height_nm", "width_nm", "stroke_nm"]
+    },
+    "text_content": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "literal"}, "value": {"type": "string", "minLength": 1, "maxLength": 2048}},
+          "required": ["kind", "value"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "reference"}},
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "value"}},
+          "required": ["kind"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"kind": {"const": "field"}, "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"}},
+          "required": ["kind", "id"]
+        }
+      ]
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "at": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+        "style": {"$ref": "#/$defs/text_style"},
+        "content": {"$ref": "#/$defs/text_content"},
+        "box_size": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "width_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"},
+            "height_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"}
+          },
+          "required": ["width_nm", "height_nm"]
+        }
+      },
+      "required": ["at", "style", "content"]
+    },
+    "dimension": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "aligned"},
+            "from": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "to": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "offset_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000}
+          },
+          "required": ["kind", "from", "to", "offset_nm"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "orthogonal"},
+            "from": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "to": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "axis": {"enum": ["horizontal", "vertical"]},
+            "offset_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000}
+          },
+          "required": ["kind", "from", "to", "axis", "offset_nm"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "radial"},
+            "center": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "end": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "leader_end": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"}
+          },
+          "required": ["kind", "center", "end", "leader_end"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "leader"},
+            "from": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "to": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "label": {"type": "string", "minLength": 1, "maxLength": 2048}
+          },
+          "required": ["kind", "from", "to", "label"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "center"},
+            "at": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "size_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"}
+          },
+          "required": ["kind", "at", "size_nm"]
+        }
+      ]
+    },
+    "shape_art": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "geometry": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/artwork/properties/graphic/properties/geometry"},
+        "stroke_nm": {"type": "integer", "minimum": 0, "maximum": 100000000},
+        "fill": {"enum": ["none", "solid"]}
+      },
+      "required": ["geometry", "stroke_nm", "fill"],
+      "allOf": [
+        {"not": {"properties": {"geometry": {"properties": {"type": {"const": "text"}}}}}},
+        {
+          "if": {"properties": {"fill": {"const": "solid"}}},
+          "then": {
+            "properties": {
+              "geometry": {
+                "anyOf": [
+                  {"properties": {"type": {"enum": ["rectangle", "circle"]}}},
+                  {"properties": {"type": {"const": "polyline"}, "closed": {"const": true}}, "required": ["closed"]}
+                ]
+              }
+            }
+          },
+          "else": {"properties": {"stroke_nm": {"minimum": 1}}}
+        }
+      ]
+    },
+    "artwork": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "shape"},
+            "layer": {"$ref": "#/$defs/layer"},
+            "shape": {"$ref": "#/$defs/shape_art"},
+            "pad": {"$ref": "#/$defs/physical_pad_id"},
+            "net_tie": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"}
+          },
+          "required": ["kind", "layer", "shape"],
+          "allOf": [
+            {
+              "if": {"required": ["layer"], "properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["kind"]}}},
+              "then": {"oneOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]},
+              "else": {"not": {"anyOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]}}
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "text"},
+            "layer": {"$ref": "#/$defs/layer"},
+            "text": {"$ref": "#/$defs/text"},
+            "pad": {"$ref": "#/$defs/physical_pad_id"},
+            "net_tie": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"}
+          },
+          "required": ["kind", "layer", "text"],
+          "allOf": [
+            {
+              "if": {"required": ["layer"], "properties": {"layer": {"properties": {"kind": {"const": "copper"}}, "required": ["kind"]}}},
+              "then": {"oneOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]},
+              "else": {"not": {"anyOf": [{"required": ["pad"]}, {"required": ["net_tie"]}]}}
+            }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "dimension"},
+            "layer": {"allOf": [{"$ref": "#/$defs/layer"}, {"properties": {"kind": {"enum": ["technical", "user"]}}}]},
+            "dimension": {"$ref": "#/$defs/dimension"},
+            "style": {"$ref": "#/$defs/text_style"},
+            "units": {"enum": ["automatic", "mm", "mil", "inch"]},
+            "precision": {"type": "integer", "minimum": 0, "maximum": 6},
+            "label_at": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+            "prefix": {"type": "string", "minLength": 1, "maxLength": 128},
+            "suffix": {"type": "string", "minLength": 1, "maxLength": 128},
+            "override_text": {"type": "string", "minLength": 1, "maxLength": 128}
+          },
+          "required": ["kind", "layer", "dimension"]
+        }
+      ]
+    },
+    "field": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "value": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "layer": {
+          "allOf": [
+            {"$ref": "#/$defs/layer"},
+            {
+              "properties": {
+                "kind": {"enum": ["technical", "user"]},
+                "purpose": {"enum": ["silkscreen", "fabrication", "courtyard"]}
+              }
+            }
+          ]
+        },
+        "at": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+        "style": {"$ref": "#/$defs/text_style"},
+        "visible": {"type": "boolean"},
+        "role": {"enum": ["reference", "value", "custom"]}
+      },
+      "required": ["id", "name", "value", "visible", "role"],
+      "dependentRequired": {"at": ["layer", "style"], "layer": ["at", "style"], "style": ["at", "layer"]}
+    },
+    "shape": {
+      "oneOf": [
+        {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/land/properties/shape"},
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "chamfered": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "corners": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 4,
+                  "items": {"enum": ["top_left", "top_right", "bottom_left", "bottom_right"]},
+                  "uniqueItems": true
+                },
+                "cut_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"},
+                "other_corner_radius_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"}
+              },
+              "required": ["corners", "cut_nm"]
+            }
+          },
+          "required": ["chamfered"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "trapezoid": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"const": "x"},
+                    "delta_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000}
+                  },
+                  "required": ["kind", "delta_nm"]
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "kind": {"const": "y"},
+                    "delta_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000}
+                  },
+                  "required": ["kind", "delta_nm"]
+                }
+              ]
+            }
+          },
+          "required": ["trapezoid"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "compound": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "anchor": {"enum": ["circle", "rectangle"]},
+                "primitives": {"type": "array", "minItems": 1, "maxItems": 64, "items": {"$ref": "#/$defs/shape_art"}},
+                "pad_number_box": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "min": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+                    "max": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"}
+                  },
+                  "required": ["min", "max"]
+                },
+                "thermal_spokes": {
+                  "type": "array",
+                  "minItems": 1,
+                  "maxItems": 16,
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                      "from": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+                      "to": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"}
+                    },
+                    "required": ["from", "to"]
+                  }
+                }
+              },
+              "required": ["anchor", "primitives"]
+            }
+          },
+          "required": ["compound"]
+        }
+      ]
+    },
+    "land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width_nm", "height_nm", "rotation", "shape"],
+      "properties": {
+        "width_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "height_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "rotation": {"type": "integer", "minimum": 0, "maximum": 359},
+        "shape": {"$ref": "#/$defs/shape"},
+        "corner_radius_nm": {"type": "integer", "minimum": 1, "maximum": 50000000}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"shape": {"const": "rounded_rectangle"}}},
+          "then": {"required": ["corner_radius_nm"]},
+          "else": {"not": {"required": ["corner_radius_nm"]}}
+        }
+      ]
+    },
+    "offset_land": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["geometry", "offset"],
+      "properties": {
+        "geometry": {"$ref": "#/$defs/land"},
+        "offset": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"}
+      }
+    },
+    "feature": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind"],
+          "properties": {"kind": {"const": "omitted"}}
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "land"],
+          "properties": {"kind": {"const": "shape"}, "land": {"$ref": "#/$defs/offset_land"}}
+        }
+      ]
+    },
+    "pad_stack": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "copper": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["layer", "feature"],
+            "properties": {
+              "layer": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"},
+              "feature": {"$ref": "#/$defs/feature"}
+            }
+          }
+        },
+        "mounting_mask": {"$ref": "#/$defs/feature"},
+        "mounting_paste": {"$ref": "#/$defs/feature"},
+        "opposite_mask": {"$ref": "#/$defs/feature"},
+        "opposite_paste": {"$ref": "#/$defs/feature"}
+      },
+      "minProperties": 1
+    },
+    "pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["number", "center", "width_nm", "height_nm", "rotation", "shape", "copper"],
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "number": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"},
+        "center": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+        "width_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"},
+        "height_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"},
+        "rotation": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/rotation"},
+        "shape": {"$ref": "#/$defs/shape"},
+        "copper": {"enum": ["component_side", "all_copper"]},
+        "corner_radius_nm": {"type": "integer", "minimum": 0, "maximum": 50000000},
+        "drill_nm": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/size"},
+        "pad_stack": {"$ref": "#/$defs/pad_stack"},
+        "plated_slot": {"$ref": "urn:pcbcraft:schema:footprint:5#/$defs/slotted_pad/properties/plated_slot"},
+        "opposite_copper": {"$ref": "#/$defs/land"},
+        "fabrication_property": {
+          "enum": [
+            "bga",
+            "board_fiducial",
+            "footprint_fiducial",
+            "test_point",
+            "heatsink",
+            "castellated",
+            "edge_connector",
+            "mechanical"
+          ]
+        },
+        "process": {"$ref": "#/$defs/process"},
+        "machining": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"$ref": "#/$defs/machining"}},
+        "unused_copper": {"enum": ["keep", "remove_unconnected", "remove_unconnected_keep_ends"]}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"shape": {"const": "rounded_rectangle"}}},
+          "then": {"required": ["corner_radius_nm"], "properties": {"corner_radius_nm": {"minimum": 1}}},
+          "else": {"properties": {"corner_radius_nm": {"const": 0}}}
+        },
+        {"not": {"required": ["pad_stack", "opposite_copper"]}},
+        {"not": {"required": ["drill_nm", "plated_slot"]}},
+        {
+          "if": {"anyOf": [{"required": ["drill_nm"]}, {"required": ["plated_slot"]}]},
+          "then": {"properties": {"copper": {"const": "all_copper"}}}
+        },
+        {"if": {"required": ["machining"]}, "then": {"required": ["drill_nm"]}}
+      ]
+    },
+    "machining": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "backdrill"},
+            "side": {"enum": ["mounting", "opposite"]},
+            "stop_layer": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"},
+            "diameter_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+            "stub_nm": {"type": "integer", "minimum": 0, "maximum": 100000000}
+          },
+          "required": ["kind", "side", "stop_layer", "diameter_nm"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "counterbore"},
+            "side": {"enum": ["mounting", "opposite"]},
+            "depth_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+            "diameter_nm": {"type": "integer", "minimum": 1, "maximum": 100000000}
+          },
+          "required": ["kind", "side", "depth_nm", "diameter_nm"]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {"const": "countersink"},
+            "side": {"enum": ["mounting", "opposite"]},
+            "diameter_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+            "angle_mdeg": {"type": "integer", "minimum": 1, "maximum": 179999}
+          },
+          "required": ["kind", "side", "diameter_nm", "angle_mdeg"]
+        }
+      ]
+    },
+    "process": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "clearance_nm": {"type": "integer", "minimum": 0, "maximum": 100000000},
+        "mask_margin_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000},
+        "paste_margin_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000},
+        "paste_ratio_ppm": {"type": "integer", "minimum": -1000000, "maximum": 1000000},
+        "zone_connection": {"enum": ["solid", "thermal", "none", "thermal_through_hole"]},
+        "thermal_gap_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "thermal_spoke_width_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "thermal_spoke_angle_mdeg": {"type": "integer", "minimum": 0, "maximum": 359999},
+        "zone_knockout": {"enum": ["exact", "convex_hull"]}
+      },
+      "minProperties": 1
+    },
+    "mechanical_slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "center": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+        "length_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "width_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "rotation_mdeg": {"type": "integer", "minimum": 0, "maximum": 359999},
+        "mounting_mask": {"type": "boolean"},
+        "opposite_mask": {"type": "boolean"},
+        "machining": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 2,
+          "items": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const": "counterbore"},
+                  "side": {"enum": ["mounting", "opposite"]},
+                  "depth_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+                  "diameter_nm": {"type": "integer", "minimum": 1, "maximum": 100000000}
+                },
+                "required": ["kind", "side", "depth_nm", "diameter_nm"]
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "kind": {"const": "countersink"},
+                  "side": {"enum": ["mounting", "opposite"]},
+                  "diameter_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+                  "angle_mdeg": {"type": "integer", "minimum": 1, "maximum": 179999}
+                },
+                "required": ["kind", "side", "diameter_nm", "angle_mdeg"]
+              }
+            ]
+          }
+        }
+      },
+      "required": ["center", "length_nm", "width_nm", "rotation_mdeg"]
+    },
+    "pad_group": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "pads": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 1024,
+          "items": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/terminal_id"},
+          "uniqueItems": true
+        }
+      },
+      "required": ["id", "pads"]
+    },
+    "rule_area": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "name": {"type": "string", "minLength": 1, "maxLength": 128},
+        "boundary": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 256,
+          "items": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+          "uniqueItems": true
+        },
+        "holes": {
+          "type": "array",
+          "maxItems": 84,
+          "items": {"$ref": "urn:pcbcraft:schema:footprint:14#/$defs/rule_area_ring"}
+        },
+        "layers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {"$ref": "urn:pcbcraft:schema:footprint:10#/$defs/selector"},
+          "uniqueItems": true
+        },
+        "disallow": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 5,
+          "items": {"enum": ["tracks", "vias", "pads", "pours", "footprints"]},
+          "uniqueItems": true
+        }
+      },
+      "required": ["id", "boundary", "layers", "disallow"]
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}(?![\\s\\S])"},
+        "media_type": {"enum": ["model/step", "model/vrml", "model/idf", "image/png", "image/jpeg"]},
+        "storage": {"enum": ["packaged", "library_relative"]},
+        "path": {
+          "type": "string",
+          "maxLength": 512,
+          "pattern": "^(?!.*\\.(?:/|$))[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*(?![\\s\\S])"
+        }
+      },
+      "required": ["id", "sha256", "media_type", "storage", "path"]
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "asset": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "source_path": {"type": "string", "minLength": 1, "maxLength": 2048},
+        "offset": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "x_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000},
+            "y_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000},
+            "z_nm": {"type": "integer", "minimum": -100000000, "maximum": 100000000}
+          },
+          "required": ["x_nm", "y_nm", "z_nm"]
+        },
+        "rotation_mdeg": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "x": {"type": "integer", "minimum": 0, "maximum": 359999},
+            "y": {"type": "integer", "minimum": 0, "maximum": 359999},
+            "z": {"type": "integer", "minimum": 0, "maximum": 359999}
+          },
+          "required": ["x", "y", "z"]
+        },
+        "scale_ppm": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "x": {"type": "integer", "minimum": 1, "maximum": 100000000},
+            "y": {"type": "integer", "minimum": 1, "maximum": 100000000},
+            "z": {"type": "integer", "minimum": 1, "maximum": 100000000}
+          },
+          "required": ["x", "y", "z"]
+        },
+        "opacity_ppm": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "visible": {"type": "boolean"}
+      },
+      "anyOf": [{"required": ["asset"]}, {"required": ["source_path"]}]
+    },
+    "reference_image": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_layer": {"type": "string", "minLength": 1, "maxLength": 64},
+        "asset": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/library_id"},
+        "center": {"$ref": "urn:pcbcraft:schema:footprint:1#/$defs/point"},
+        "width_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "height_nm": {"type": "integer", "minimum": 1, "maximum": 100000000},
+        "rotation_mdeg": {"type": "integer", "minimum": 0, "maximum": 359999},
+        "opacity_ppm": {"type": "integer", "minimum": 0, "maximum": 1000000},
+        "visible": {"type": "boolean"}
+      },
+      "required": ["asset", "center", "width_nm", "height_nm"]
+    }
+  }
+}

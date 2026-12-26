@@ -17,6 +17,19 @@ pub fn is_invisible_or_minimized(window: &Window) -> bool {
     window.is_visible() == Some(false) || window.is_minimized() == Some(true)
 }
 
+/// Record a window's occlusion in its viewport info.
+///
+/// A window that is no longer occluded is on screen, so it is not minimized either. On macOS
+/// egui-winit reads `minimized` only when the window is created, so without this a window
+/// minimized by `ViewportCommand::Minimized(true)` and restored from the Dock keeps
+/// `minimized == Some(true)`, counts as invisible and is never painted again (PCBcraft #1006).
+pub fn record_occlusion(info: &mut egui::ViewportInfo, occluded: bool) {
+    info.occluded = Some(occluded);
+    if !occluded {
+        info.minimized = Some(false);
+    }
+}
+
 /// On Mac, a minimized window uses up all CPU:
 /// <https://github.com/emilk/egui/issues/325>
 ///
@@ -213,5 +226,21 @@ pub(crate) fn on_accesskit_window_event(
             // so there's no need to repaint.
             EventResult::Wait
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::record_occlusion;
+
+    /// A window minimized from the title bar and restored from the Dock is shown again, so the
+    /// occlusion event that reports it on screen also clears the recorded minimize.
+    #[test]
+    fn showing_a_window_clears_a_recorded_minimize() {
+        let mut info = egui::ViewportInfo { minimized: Some(true), ..Default::default() };
+        record_occlusion(&mut info, true);
+        assert_eq!((info.minimized, info.occluded, info.visible()), (Some(true), Some(true), Some(false)));
+        record_occlusion(&mut info, false);
+        assert_eq!((info.minimized, info.occluded, info.visible()), (Some(false), Some(false), Some(true)));
     }
 }
