@@ -304,8 +304,9 @@
   [Track current capacity](../pcb/track-capacity.md).
 - `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
   tracks, arcs, entered pads and filled zones narrower than the IPC-2221A width that intent
-  requires, with actual and required widths. Conflicts, split nets, unavailable fill and unknown
-  thickness are statuses, never passes; vias are named as not checked; see
+  requires, with actual and required widths. It estimates required parallel vias per layer
+  change and flags shortfalls. Conflicts, split nets, unavailable fill, unsupported via checks
+  and unknown thickness are reported rather than passed; see
   [Current necks](../pcb/track-capacity.md#current-necks).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose

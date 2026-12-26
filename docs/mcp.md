@@ -679,10 +679,12 @@ net resolution.
 current and allowed temperature rise, net intent over class intent, and
 reports routed straight and arc tracks, entered pads and filled zone pours
 narrower than the IPC-2221A width that intent requires on their layer.
-Findings carry `actual_width_nm` and `required_width_nm` with the item and its
-location. Conflicting class targets, incomplete intent, split nets, missing
-board copper, unavailable zone fill and unknown copper thickness are per-net
-statuses, never passes. Vias are named as not checked. The command takes only
+Width findings carry `actual_width_nm` and `required_width_nm` with the item
+and its location. Version 2 also lists `via_transitions` with `actual_vias`
+and `required_vias` per parallel group and emits `via_count` for shortfalls
+at the thin plating assumption. Conflicting class targets, incomplete intent,
+split nets, missing board copper, unavailable zone fill, unsupported via checks
+and unknown copper thickness are reported, not passes. The command takes only
 an optional `board`, is read-only, and keeps its report with `inspect: false`.
 See
 [Current necks](pcb/track-capacity.md#current-necks).

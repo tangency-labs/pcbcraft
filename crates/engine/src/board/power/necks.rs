@@ -8,7 +8,7 @@
 //! layer's requirement is a `current_neck` finding, a pad on the same copper island whose land
 //! is narrower than the requirement on a layer that island is routed on is a `pad_entry`
 //! finding, and a filled pour island of the net with a throat narrower than the requirement on
-//! its layer is a `pour_neck` finding.
+//! its layer is a `pour_neck` finding. Parallel vias are sized together at each layer change.
 //!
 //! Unknowns stay unknown: a split net, conflicting class targets, incomplete intent, a missing
 //! board counterpart, unavailable zone fill and a layer without usable copper thickness are
@@ -26,11 +26,13 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
-/// Report routed tracks, pads and filled pours narrower than each net's authored-current width.
+mod vias;
+
+/// Report undersized routed copper and via groups for nets with authored current.
 pub const CURRENT_NECKS: &str = "pcb.analyze_current_necks";
 
 /// Version of the current-neck report contract, raised when the report shape changes.
-pub(crate) const NECK_REPORT_VERSION: u8 = 1;
+pub(crate) const NECK_REPORT_VERSION: u8 = 2;
 
 /// Maximum binary-search iterations when narrowing down a pour throat's actual width.
 /// 32 halvings cover any valid board width down to 1 nm.
@@ -64,16 +66,17 @@ struct NetRow {
     zones_unchecked: usize,
     zones_unknown: usize,
     pour_necks: usize,
+    vias: vias::Summary,
 }
 
 impl NetRow {
     /// The single status of the row. Findings outrank unknowns because they are actionable,
     /// and the unknown/unchecked counts stay in the row, so a net is `ok` only when every
-    /// routed segment, entered pad and authored zone was compared and none is narrower.
+    /// supported copper element was compared and none was undersized.
     fn status(&self) -> String {
         if let Some((status, _)) = self.blocked {
             status.to_owned()
-        } else if self.necks + self.pad_entries + self.pour_necks > 0 {
+        } else if self.necks + self.pad_entries + self.pour_necks + self.vias.shortfalls > 0 {
             "necks".to_owned()
         } else if let Some(status) = &self.unknown_status {
             status.clone()
@@ -81,7 +84,9 @@ impl NetRow {
             "zones_unchecked".to_owned()
         } else if self.pads_unchecked > 0 {
             "pads_unchecked".to_owned()
-        } else if self.segments_checked == 0 && self.zones_checked == 0 {
+        } else if self.vias.unchecked.is_some() {
+            "vias_unchecked".to_owned()
+        } else if self.segments_checked == 0 && self.zones_checked == 0 && self.vias.checked == 0 {
             "unrouted".to_owned()
         } else {
             "ok".to_owned()
@@ -128,6 +133,9 @@ impl NetRow {
             "zones_unchecked": self.zones_unchecked,
             "zones_unknown": self.zones_unknown,
             "pour_necks": self.pour_necks,
+            "via_transitions_checked": self.vias.checked,
+            "via_shortfalls": self.vias.shortfalls,
+            "vias_unchecked_reason": self.vias.unchecked,
         })
     }
 }
@@ -336,6 +344,7 @@ impl Session {
                 zones_unchecked: 0,
                 zones_unknown: 0,
                 pour_necks: 0,
+                vias: vias::Summary::default(),
             };
             match probe["status"].as_str() {
                 // Complete inputs: a requirement exists once a layer is chosen.
@@ -492,6 +501,8 @@ impl Session {
         // Filled pours: check applicable current filled copper by net and layer, and mark
         // authored zones whose current fill is unavailable so they never pass cleanly.
         let by_net: BTreeMap<Uuid, usize> = rows.iter().enumerate().filter(|(_, row)| row.scanned()).map(|(index, row)| (row.net, index)).collect();
+        let transitions = vias::scan(view, &presentation, fill.clone(), &by_membership, &mut rows, &mut findings);
+        let transition_count = rows.iter().map(|row| row.vias.checked).sum::<usize>();
         match fill {
             Some(fill) => {
                 for zone in &fill.zones {
@@ -562,6 +573,9 @@ impl Session {
             "zones_unknown": rows.iter().map(|row| row.zones_unknown).sum::<usize>(),
             "pour_necks": rows.iter().map(|row| row.pour_necks).sum::<usize>(),
             "nets_without_intent": nets_without_intent,
+            "via_transitions_checked": transition_count,
+            "via_shortfalls": rows.iter().map(|row| row.vias.shortfalls).sum::<usize>(),
+            "nets_with_unchecked_vias": rows.iter().filter(|row| row.vias.unchecked.is_some()).count(),
         });
         // Findings are the actionable rows, so they are listed first from half the shared
         // budget and net rows fill the remainder, matching the track-capacity report.
@@ -586,10 +600,13 @@ impl Session {
                         "https://www.smps.us/pcb-calculator.html",
                         "https://projectslearner.com/pcb-design/trace-width-current-ipc2221"
                     ],
-                    "checked": ["tracks", "arc_tracks", "pad_entry", "filled_zones"],
-                    "not_checked": ["vias"],
-                    "assumption": "every routed segment, entered pad and filled zone island of a net carries the net's full authored current; an estimate that does not establish ampacity"
+                    "checked": ["tracks", "arc_tracks", "pad_entry", "filled_zones", "vias"],
+                    "not_checked": ["branch_currents", "thermal_coupling"],
+                    "via_barrel": vias::method(),
+                    "assumption": "each routed segment, entered pad, filled zone island and layer change carries the net's full authored current; an estimate that does not establish ampacity"
                 },
+                "via_transitions_omitted": transition_count - transitions.len(),
+                "via_transitions": transitions,
                 "nets": nets,
                 "net_total": total_nets,
                 "nets_omitted": total_nets - listed_nets,

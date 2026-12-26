@@ -6988,7 +6988,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::power::CURRENT_NECKS,
         title: "Analyze Current Necks",
-        summary: "Report routed copper narrower than authored current needs. Checks straight tracks, arcs, entered pads and filled zones against the IPC-2221A width each net's authored current and temperature rise require. Net intent wins over class intent; conflicts, split nets, unavailable fill and unknown copper thickness are statuses, never passes. Edits nothing. Vias are not checked, and the estimate does not establish ampacity.",
+        summary: "Check copper widths and via counts against current intent. Estimates IPC-2221A widths for tracks, arcs, entered pads and filled pours, and counts parallel vias per layer change from the net's current and temperature rise. Net intent wins over class intent; conflicts, split nets, unavailable fill and unsupported geometry are reported. Edits nothing and does not establish ampacity.",
         params: &[BOARD],
     },
     Command {

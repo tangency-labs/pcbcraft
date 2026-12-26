@@ -685,6 +685,44 @@ impl Topology {
         source_island.into_iter().chain(groups.into_values()).collect()
     }
 
+    /// Collapse planar routes, but not barrels, for the current-intent count. Unlike
+    /// the resistance graph this needs neither finished foil nor dielectric heights.
+    /// A pad can draw current; a two-port intermediate stub without a pad cannot.
+    pub(crate) fn via_transitions(mut self) -> BTreeMap<(Uuid, Uuid, usize, usize), Vec<Uuid>> {
+        let pads = self.raw_pads();
+        let mut barrels = Vec::new();
+        for edge in self.edges {
+            if edge.kind == EdgeKind::ViaBarrel {
+                barrels.push(edge);
+            } else {
+                self.builder.join(edge.from, edge.to);
+            }
+        }
+        let mut ports = vec![0usize; self.builder.parent.len()];
+        for node in pads.into_values() {
+            ports[self.builder.root(node)] += 1;
+        }
+        for edge in &mut barrels {
+            edge.from = self.builder.root(edge.from);
+            edge.to = self.builder.root(edge.to);
+            ports[edge.from] += 1;
+            ports[edge.to] += 1;
+        }
+        let mut groups = BTreeMap::<_, Vec<Uuid>>::new();
+        let mut barrels = barrels.into_iter().peekable();
+        while let Some(first) = barrels.next() {
+            let (mut to, mut layer) = (first.to, first.barrel_to);
+            while let Some(next) = barrels.next_if(|edge| edge.object == first.object && edge.from == to && ports[to] == 2) {
+                to = next.to;
+                layer = next.barrel_to;
+            }
+            if let Some(layer) = layer {
+                groups.entry((first.layer, layer, first.from, to)).or_default().push(first.object);
+            }
+        }
+        groups
+    }
+
     /// Model refusals found while placing contacts; see [`RoutedGraph::refusals`].
     pub(crate) fn refusals(&self) -> &[String] {
         &self.builder.refusals
@@ -869,6 +907,11 @@ pub(crate) struct BoardCopper<'a> {
 impl<'a> BoardCopper<'a> {
     /// Build the board geometry and indexes once; refuses a board whose geometry is invalid.
     pub(crate) fn prepare(view: BoardView<'a>) -> Result<Self, CommandError> {
+        Self::prepare_from(view, view.filled_zones().and_then(Result::ok))
+    }
+
+    /// Prepare against the caller's captured fill, even when that snapshot has no fill.
+    pub(crate) fn prepare_from(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
         #[cfg(test)]
         PREPARED.with(|count| count.set(count.get() + 1));
         let geometry = BoardGeometry::try_with_arcs(view).map_err(CommandError::InvalidParams)?;
@@ -880,7 +923,7 @@ impl<'a> BoardCopper<'a> {
         }
         Ok(Self {
             view,
-            fill: view.filled_zones().and_then(|result| result.ok()),
+            fill,
             tracks: view.tracks().iter().map(|track| (track.id, track)).collect(),
             arcs: view.arc_tracks().iter().map(|arc| (arc.id, arc)).collect(),
             vias: view.vias().iter().map(|via| (via.id, via)).collect(),
@@ -888,6 +931,28 @@ impl<'a> BoardCopper<'a> {
             by_membership,
             outlines: OnceCell::new(),
         })
+    }
+
+    /// Include the entire routed island behind a filled contact, not just its first
+    /// touched track. Return the memberships with vias so a batch scan can skip the rest.
+    pub(crate) fn index_via_nets(&mut self, memberships: &BTreeMap<Uuid, usize>) -> BTreeSet<usize> {
+        if let Some(fill) = &self.fill {
+            let mut seen = BTreeSet::new();
+            for (z, zone) in fill.zones.iter().enumerate() {
+                let Some(&net) = memberships.get(&zone.net) else { continue };
+                for i in 0..zone.islands.len() {
+                    if let Some(fill::IslandComponent::Copper(root)) = fill.island_component(z, i)
+                        && seen.insert((net, root))
+                    {
+                        self.by_membership.entry(net).or_default().extend(&fill.members[root]);
+                    }
+                }
+            }
+        }
+        self.by_membership
+            .iter()
+            .filter_map(|(&net, nodes)| nodes.iter().any(|&node| self.geometry.items[node].kind == ObjectKind::Via).then_some(net))
+            .collect()
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused
