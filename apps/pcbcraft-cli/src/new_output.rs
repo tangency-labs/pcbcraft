@@ -65,7 +65,10 @@ impl<'a> NewOutput<'a> {
                 // replacing anything, so a failed write leaves no partial file to block a retry.
                 let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
                 let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| format!("could not create {}: {error}", path.display()))?;
-                staged.write_all(bytes).and_then(|()| staged.flush()).map_err(|error| format!("could not write {}: {error}", path.display()))?;
+                staged
+                    .write_all(bytes)
+                    .and_then(|()| staged.as_file().sync_all())
+                    .map_err(|error| format!("could not write {}: {error}", path.display()))?;
                 staged.persist_noclobber(path).map(drop).map_err(|error| match error.error.kind() {
                     ErrorKind::AlreadyExists => exists(),
                     _ => format!("could not write {}: {}", path.display(), error.error),
