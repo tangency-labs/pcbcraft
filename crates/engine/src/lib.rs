@@ -13796,7 +13796,14 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
         } else {
             param.kind.validate(value).map_err(str::to_owned)
         };
-        checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))?;
+        checked.map_err(|message| {
+            // Match the side prefix used by diff_rule_sets when a document fails decoding.
+            if command.id == rule_set::DIFF && matches!(param.kind, ParamKind::RuleSet) {
+                CommandError::InvalidParams(format!("{}: {message}", param.name))
+            } else {
+                CommandError::InvalidParams(format!("`{}` {message}", param.name))
+            }
+        })?;
     }
     Ok(())
 }

@@ -1074,15 +1074,37 @@ fn diff_refuses_invalid_documents() {
     bad["format"] = json!("pcbcraft-rule-set/99");
 
     let mut session = Session::default();
-    let err_before = session.execute(DIFF, &json!({"before":bad,"after":valid})).unwrap_err();
-    assert!(matches!(err_before, CommandError::InvalidParams(_)), "{err_before}");
-    let err_after = session.execute(DIFF, &json!({"before":valid,"after":bad})).unwrap_err();
-    assert!(matches!(err_after, CommandError::InvalidParams(_)), "{err_after}");
+    for invalid in [Value::Null, json!(false), json!(1), json!("text"), json!([]), bad] {
+        for side in ["before", "after"] {
+            let mut params = json!({"before":valid,"after":valid});
+            params[side] = invalid.clone();
+            let prefix = format!("{side}:");
+            for err in [session.execute(DIFF, &params).unwrap_err(), session.apply(DIFF, &params).unwrap_err()] {
+                assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.starts_with(&prefix)), "{err}");
+            }
+        }
+    }
 
     let mut wrong_version = valid.clone();
     wrong_version["board"]["values"]["min_plated_drill_nm"] = json!(300_000);
     let err_ver = session.execute(DIFF, &json!({"before":valid,"after":wrong_version})).unwrap_err();
     assert!(matches!(err_ver, CommandError::InvalidParams(ref msg) if msg.starts_with("after:")), "{err_ver}");
+}
+
+/// Missing and unknown parameters remain catalog errors, not document errors.
+#[test]
+fn diff_preserves_parameter_checks() {
+    let valid = export(&mut source());
+    let mut session = Session::default();
+    for (params, expected) in [
+        (json!({"after":valid}), "`rules.diff` needs `before`"),
+        (json!({"before":valid}), "`rules.diff` needs `after`"),
+        (json!({"before":valid,"after":valid,"extra":true}), "`rules.diff` has no parameter `extra`"),
+    ] {
+        for err in [session.execute(DIFF, &params).unwrap_err(), session.apply(DIFF, &params).unwrap_err()] {
+            assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg == expected), "{err}");
+        }
+    }
 }
 
 /// A class paired by name has another ID in each document. A reference in one document to the ID
