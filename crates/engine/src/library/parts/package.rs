@@ -443,14 +443,8 @@ impl Package {
         }
     }
 
-    /// Work-metered package validation: checks the exact same invariants as [`Self::validate_definitions`]
-    /// while yielding between bounded chunks of terminals and pads.
-    pub(crate) async fn validate_definitions_cooperative(
-        &self,
-        terminals: &BTreeSet<&str>,
-        footprint: &FootprintDefinition,
-        meter: &crate::library::sources::WorkMeter,
-    ) -> Result<(), String> {
+    /// Meter local checks even before resolving the footprint. Return pad claims for the exact comparison.
+    pub(super) async fn validate_local_cooperative(&self, meter: &crate::library::sources::WorkMeter) -> Result<BTreeSet<&str>, String> {
         crate::library::check_text("package name", &self.name, 64)?;
         self.footprint.validate()?;
         if self.mapping.len() > MAX_TERMINALS {
@@ -467,6 +461,10 @@ impl Package {
                 return Err(format!("A package's `mapping` for terminal {terminal} requires 1–{MAX_PADS} pads, not {}.", numbers.len()));
             }
             pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
             for pad in numbers {
                 crate::library::check_pin_number(pad)?;
                 if !pads.insert(pad.as_str()) {
@@ -477,10 +475,6 @@ impl Package {
                     meter.charge(pending).await;
                     pending = 0;
                 }
-            }
-            if pending >= 32 {
-                meter.charge(pending).await;
-                pending = 0;
             }
         }
         for pad in &self.unconnected_pads {
@@ -496,16 +490,28 @@ impl Package {
         }
         if pending > 0 {
             meter.charge(pending).await;
-            pending = 0;
         }
         if pads.len() > MAX_PADS {
             return Err(format!("A package has at most {MAX_PADS} pads, not {}.", pads.len()));
         }
         self.model.as_ref().map_or(Ok(()), ModelBinding::validate)?;
+        Ok(pads)
+    }
+
+    /// Work-metered package validation: checks the exact same invariants as [`Self::validate_definitions`]
+    /// while yielding between bounded chunks of terminals and pads.
+    pub(crate) async fn validate_definitions_cooperative(
+        &self,
+        terminals: &BTreeSet<&str>,
+        footprint: &FootprintDefinition,
+        meter: &crate::library::sources::WorkMeter,
+    ) -> Result<(), String> {
+        let pads = self.validate_local_cooperative(meter).await?;
         if self.footprint != (Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision }) {
             return Err("Package footprint identity/revision does not match.".into());
         }
         let mut mapped = BTreeSet::new();
+        let mut pending = 0usize;
         for terminal in self.mapping.keys() {
             mapped.insert(terminal.as_str());
             pending += 1;

@@ -1989,7 +1989,7 @@ impl Catalog {
             .map(|reference| self.exact(reference, Kind::Symbol)?.symbol().ok_or_else(|| "Expected a symbol record.".to_owned()))
             .transpose()?;
         let category = part.category.as_ref().map(|binding| self.category(&binding.definition)).transpose()?;
-        part.validate_category(category.as_deref())?;
+        part.validate_category_cooperative(category.as_deref(), meter).await?;
         part.validate_rating_terminals(symbol.as_deref())?;
         let terminals = if let Some(symbol) = &symbol {
             let mut set = BTreeSet::new();
