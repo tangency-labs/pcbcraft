@@ -591,7 +591,7 @@ mod tests {
         let title = "Unrouted connections not checked · Warning · 2 on this page of 14 matches";
         let mut id = None;
         for open in [false, true] {
-            let output = ctx.run_ui(
+            let mut output = ctx.run_ui(
                 egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(220., 200.))), ..Default::default() },
                 |ui| {
                     egui::CentralPanel::default().show(ui, |ui| {
@@ -602,6 +602,7 @@ mod tests {
                     });
                 },
             );
+            output.textures_delta.clear();
             let update = output.platform_output.accesskit_update.unwrap();
             let (_, node) = update.nodes.iter().find(|(_, node)| node.label() == Some(title)).unwrap();
             assert_eq!(node.role(), egui::Role::DisclosureTriangle);
