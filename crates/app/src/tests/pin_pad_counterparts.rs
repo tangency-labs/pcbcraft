@@ -16,7 +16,7 @@ fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: Value) {
 
 /// R1 maps pin 1 to two lands (pads 1 and 3), pin 2 to pad 2 and leaves pad 4 unconnected.
 /// R2 has no footprint. A schematic pane (inspecting pins) sits beside a PCB pane (pads).
-fn fixture<'a>() -> (Harness<'a, PcbApp>, ViewId, ViewId) {
+pub(super) fn fixture<'a>() -> (Harness<'a, PcbApp>, ViewId, ViewId) {
     let mut h = harness();
     h.set_size(egui::vec2(1600., 900.));
     h.state_mut().run("project.new", &json!({"create_board":true}));
@@ -51,7 +51,7 @@ fn fixture<'a>() -> (Harness<'a, PcbApp>, ViewId, ViewId) {
 }
 
 /// The qualified address and schematic position of `pin` on the symbol with `reference`.
-fn terminal(h: &Harness<'_, PcbApp>, reference: &str, pin: &str) -> (Source, pcbcraft_engine::schematic::Point) {
+pub(super) fn terminal(h: &Harness<'_, PcbApp>, reference: &str, pin: &str) -> (Source, pcbcraft_engine::schematic::Point) {
     let project = h.state().session.project().unwrap();
     let symbol = project.symbols().iter().find(|symbol| project.reference(symbol) == reference).unwrap();
     let terminal = *symbol.terminals().iter().find(|terminal| terminal.number() == pin).unwrap();
@@ -59,7 +59,7 @@ fn terminal(h: &Harness<'_, PcbApp>, reference: &str, pin: &str) -> (Source, pcb
 }
 
 /// The qualified address of R1's land `number` on the board.
-fn pad(h: &Harness<'_, PcbApp>, number: &str) -> Source {
+pub(super) fn pad(h: &Harness<'_, PcbApp>, number: &str) -> Source {
     let board = h.state().session.project().unwrap().boards().next().unwrap();
     let footprint = board.footprints().next().unwrap();
     Source::Pad(PadTarget {
@@ -69,7 +69,7 @@ fn pad(h: &Harness<'_, PcbApp>, number: &str) -> Source {
 }
 
 /// R1's lands, in pad-number order, whose filled copper the PCB pane paints in the emphasis ink.
-fn lit_pads(h: &Harness<'_, PcbApp>, pcb: ViewId) -> Vec<String> {
+pub(super) fn lit_pads(h: &Harness<'_, PcbApp>, pcb: ViewId) -> Vec<String> {
     let app = h.state();
     let board = app.session.project().unwrap().boards().next().unwrap();
     let footprint = board.footprints().next().unwrap();
@@ -158,7 +158,7 @@ fn unavailable_counterparts_show_their_state_in_the_status_bar() {
 }
 
 /// Open one more pane of `workspace` beside `from`.
-fn open_pane(h: &mut Harness<'_, PcbApp>, from: ViewId, workspace: Workspace) -> ViewId {
+pub(super) fn open_pane(h: &mut Harness<'_, PcbApp>, from: ViewId, workspace: Workspace) -> ViewId {
     let app = h.state_mut();
     let id = app.views.open_beside(from).unwrap();
     app.views.switch_workspace(id, workspace, &app.session);
@@ -223,7 +223,7 @@ fn pads_mid(h: &Harness<'_, PcbApp>, a: &str, b: &str) -> pcbcraft_engine::schem
 }
 
 /// Pan `view` far from every object, so a reveal has to move it.
-fn park(h: &mut Harness<'_, PcbApp>, view: ViewId) {
+pub(super) fn park(h: &mut Harness<'_, PcbApp>, view: ViewId) {
     let far = pcbcraft_engine::schematic::Point { x_nm: 200_000_000, y_nm: 200_000_000 };
     h.state_mut().views.view_mut(view).unwrap().camera.center_on(far);
     h.run();
@@ -236,13 +236,13 @@ fn camera(h: &Harness<'_, PcbApp>, view: ViewId) -> (pcbcraft_engine::schematic:
 }
 
 /// Where `view`'s pan puts the model origin, and its zoom, whatever panels cover the canvas.
-fn placement(h: &Harness<'_, PcbApp>, view: ViewId) -> (egui::Pos2, f32) {
+pub(super) fn placement(h: &Harness<'_, PcbApp>, view: ViewId) -> (egui::Pos2, f32) {
     let camera = &h.state().views.view(view).unwrap().camera;
     (camera.screen(pcbcraft_engine::schematic::Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO), camera.zoom())
 }
 
 /// Press Reveal in the focused PCB pane: the Analyze tab, then its Cross-probe button.
-fn reveal(h: &mut Harness<'_, PcbApp>) {
+pub(super) fn reveal(h: &mut Harness<'_, PcbApp>) {
     click(h, "Analyze");
     click(h, "Reveal highlighted counterpart");
 }

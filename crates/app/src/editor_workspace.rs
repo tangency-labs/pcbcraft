@@ -12,12 +12,19 @@ use pcbcraft_engine::{
     Session, SheetTarget,
     board::{
         clipboard::BoardSelection,
-        correspondence::{Source, Status},
+        correspondence::{Counterparts, Source, Status},
         view::{BoardTarget, BoardView},
     },
     schematic::Point,
     selection::Selection,
 };
+
+/// The exact endpoints of one resolver result: its terminals, then its lands. An unavailable
+/// mapping keeps its source side in the result, which is not a counterpart, so it gives none.
+fn exact_endpoints(found: Counterparts) -> impl Iterator<Item = Source> {
+    let resolved = found.status == Status::Resolved;
+    found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+}
 
 /// A physical click whose widget ownership cannot be inferred from egui's shared drag.
 #[derive(Clone, Copy)]
@@ -1031,11 +1038,43 @@ impl EditorViews {
     /// Only identities the resolver returns are used, so an unavailable mapping gives nothing
     /// and no owner or other pad stands in.
     fn inspection_resolved<'a>(&'a self, id: ViewId, session: &'a Session) -> impl Iterator<Item = Source> + 'a {
-        self.probe_inspection(id, session).iter().flat_map(|target| {
-            let found = session.resolve_counterparts(*target, session.revision());
-            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
-            let resolved = found.status == Status::Resolved;
-            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+        self.probe_inspection(id, session).iter().flat_map(|target| exact_endpoints(session.resolve_counterparts(*target, session.revision())))
+    }
+
+    /// What view `id` receives from the latest inspection source, for `inspect_editor`: the
+    /// `source_view`, one entry per inspected target with the resolver's `status` and its exact
+    /// `terminals` and `pads` on any sheet or board, and the `highlighted` addresses this view
+    /// paints. Both come from the endpoints the canvases use, so an unavailable target lists no
+    /// address. `null` when the view is not a schematic or PCB editor pane or receives nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn inspect_counterparts(&self, id: ViewId, session: &Session) -> serde_json::Value {
+        let received = self.view(id).filter(|view| !view.auxiliary()).zip(self.probe_source(id, session));
+        let Some((view, (source, _))) = received.filter(|(_, (source, _))| !source.inspection.is_empty()) else {
+            return serde_json::Value::Null;
+        };
+        let mut exact = Vec::new();
+        let targets: Vec<_> = source
+            .inspection
+            .iter()
+            .map(|target| {
+                let found = session.resolve_counterparts(*target, session.revision());
+                let status = found.status;
+                let (terminals, pads): (Vec<_>, Vec<_>) = exact_endpoints(found).partition(|endpoint| matches!(endpoint, Source::Terminal(_)));
+                let entry = serde_json::json!({
+                    "source": target.inspect(),
+                    "status": status,
+                    "terminals": crate::inspection_selection::inspect(&terminals),
+                    "pads": crate::inspection_selection::inspect(&pads),
+                });
+                exact.extend(terminals.into_iter().chain(pads));
+                entry
+            })
+            .collect();
+        let highlighted = crate::inspection_selection::shown_among(view, session, exact);
+        serde_json::json!({
+            "source_view": source.id().0,
+            "targets": targets,
+            "highlighted": crate::inspection_selection::inspect(&highlighted),
         })
     }
 
