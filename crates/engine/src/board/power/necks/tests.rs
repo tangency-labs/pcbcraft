@@ -681,10 +681,13 @@ fn narrow_bridge_is_found_before_the_smaller_lobe_disappears() {
 
 #[test]
 fn collapsed_ring_location_is_on_copper_not_in_the_hole() {
-    let ring = pcbcraft_geometry::planar::Regions::circular_ring([0, 0], 1_000_000.0, 50_000.0).unwrap();
-    let (width, point) = super::pour_neck(&ring, 500_000).unwrap().unwrap();
-    assert!((99_998..=100_002).contains(&width));
-    assert_eq!(ring.contains([point.x_nm, point.y_nm]).unwrap(), Some(true));
+    for center in [[0, 0], [-7_000_000, 3_000_000]] {
+        let ring = pcbcraft_geometry::planar::Regions::circular_ring(center, 1_000_000.0, 50_000.0).unwrap();
+        let (width, point) = super::pour_neck(&ring, 500_000).unwrap().unwrap();
+        assert_eq!(width, 100_000);
+        assert_eq!(ring.contains([point.x_nm, point.y_nm]).unwrap(), Some(true));
+        assert!(super::pour_neck(&ring, width).unwrap().is_none());
+    }
 }
 
 /// A filled pour whose connecting bridge is wider than the required width passes cleanly.

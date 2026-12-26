@@ -191,6 +191,33 @@ fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> 
     None
 }
 
+/// A concentric ring collapses along an entire circle. Measure that circle directly,
+/// avoiding a degenerate offset with coincident inner and outer loops.
+fn annulus(part: &Regions) -> Option<(i64, Point)> {
+    let boundaries = part.boundaries().ok()?;
+    let [boundary] = boundaries.as_slice() else { return None };
+    let [hole] = boundary.holes.as_slice() else { return None };
+    let circle = |edges: &[Edge]| {
+        let Edge::Arc { center_nm, radius_nm, .. } = *edges.first()? else { return None };
+        let mut sweep = 0.0;
+        for &edge in edges {
+            let Edge::Arc { center_nm: c, radius_nm: r, sweep_rad, .. } = edge else { return None };
+            if c != center_nm || r != radius_nm {
+                return None;
+            }
+            sweep += sweep_rad;
+        }
+        ((sweep.abs() - std::f64::consts::TAU).abs() < 1e-9).then_some((center_nm, radius_nm))
+    };
+    let ([x, y], outer) = circle(&boundary.outer)?;
+    let (center, inner) = circle(hole)?;
+    if center != [x, y] {
+        return None;
+    }
+    let point = Point { x_nm: (x + inner.midpoint(outer)).round() as i64, y_nm: y.round() as i64 };
+    Some(((outer - inner).round() as i64, point))
+}
+
 /// Detect whether a filled pour island has a connecting throat (or whole-island width) narrower
 /// than `required_nm`.
 ///
@@ -207,6 +234,15 @@ fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>,
     }
     let mut narrowest: Option<(i64, Point)> = None;
     for part in region.islands() {
+        if let Some((width, point)) = annulus(&part) {
+            if width <= 0 || part.contains([point.x_nm, point.y_nm]).map_err(|e| e.to_string())? != Some(true) {
+                return Err("Cannot locate the annular pour centerline".into());
+            }
+            if is_neck(width, required_nm) && narrowest.is_none_or(|(best, _)| width < best) {
+                narrowest = Some((width, point));
+            }
+            continue;
+        }
         let mut probes = BTreeSet::from([check_radius]);
         if !part.is_convex() {
             for radius in part.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
