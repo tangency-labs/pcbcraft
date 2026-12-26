@@ -2,6 +2,7 @@
 use super::*;
 use egui_kittest::{Harness, kittest::Queryable};
 
+mod auto_heal_preference;
 #[cfg(target_os = "linux")]
 mod native;
 #[cfg(target_os = "linux")]

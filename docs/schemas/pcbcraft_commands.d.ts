@@ -334,6 +334,7 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "app.set_preferences"(options: {
+    "auto_heal_wires"?: boolean;
     "autosave_minutes"?: (0 | 1 | 5 | 10);
     "board_grid_style"?: ("off" | "dots" | "lines");
     "board_grid_visible"?: boolean;

@@ -2128,6 +2128,11 @@ mod live {
                 setting("schematic_grid_outside_paper", "Continue the schematic grid on the canvas outside the sheet's paper", Kind::Bool),
                 setting("schematic_paper_background", "Uniform canvas, shaded paper, or a custom sheet color", Kind::Choice(PAPER_BACKGROUNDS)),
                 setting(
+                    "auto_heal_wires",
+                    "Clean up overlaps, returns and replaced loops when the editor draws, places, moves or attaches wires, as the Auto-heal wires toggle does; MCP commands take auto_heal instead",
+                    Kind::Bool,
+                ),
+                setting(
                     "keep_wires_on_delete",
                     "Keep a deleted symbol's wires, ending at its former pins, when the editor deletes it; MCP delete commands take keep_wires instead",
                     Kind::Bool,
@@ -2385,6 +2390,7 @@ mod live {
             "grid_opacity_percent": preferences.grid_opacity_percent,
             "schematic_grid_visible": preferences.schematic_grid_visible,
             "schematic_grid_outside_paper": preferences.schematic_grid_outside_paper,
+            "auto_heal_wires": preferences.auto_heal_wires,
             "keep_wires_on_delete": preferences.keep_wires_on_delete,
             "schematic_paper_background": match preferences.schematic_paper_background { PaperBackground::Uniform => "uniform", PaperBackground::Shaded => "shaded", PaperBackground::Custom => "custom" },
             "schematic_canvas_color_light": preferences.schematic_canvas_color_light.map(|[r,g,b]|crate::board_appearance::hex(egui::Color32::from_rgb(r,g,b))),
@@ -2482,6 +2488,9 @@ mod live {
         }
         if let Some(outside) = params.get("schematic_grid_outside_paper").and_then(Value::as_bool) {
             preferences.schematic_grid_outside_paper = outside;
+        }
+        if let Some(heal) = params.get("auto_heal_wires").and_then(Value::as_bool) {
+            preferences.auto_heal_wires = heal;
         }
         if let Some(keep) = params.get("keep_wires_on_delete").and_then(Value::as_bool) {
             preferences.keep_wires_on_delete = keep;
@@ -4209,6 +4218,8 @@ mod live {
             for bad in [json!({"theme": "blue"}), json!({"scale_percent": 126}), json!({"zoom_speed_percent": 40}), json!({"other": 1}), json!([])] {
                 assert!(preferences.check(&bad).is_err(), "{bad}");
             }
+            assert!(preferences.check(&json!({"auto_heal_wires": false})).is_ok());
+            assert_eq!(preferences.check(&json!({"auto_heal_wires": "off"})).unwrap_err(), "`auto_heal_wires` must be true or false");
             let center = CATALOG.iter().find(|command| command.id == "view.center").unwrap();
             assert!(center.check(&json!({"view": 0, "at": {"x_nm": 0, "y_nm": 5}})).is_ok());
             assert!(center.check(&json!({"view": 0, "at": {"x_nm": 0}})).is_err());
@@ -4467,6 +4478,12 @@ mod live {
             assert_eq!(inspected["right_drag_pan"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);
             assert_eq!(inspected["keep_wires_on_delete"], false);
+            assert_eq!(inspected["auto_heal_wires"], true);
+            let unhealed = update(&changed, &json!({"auto_heal_wires": false}));
+            assert!(changed.auto_heal_wires && !unhealed.auto_heal_wires);
+            assert_eq!(inspect_preferences(&unhealed)["auto_heal_wires"], false);
+            assert!(!update(&Preferences::default(), &inspect_preferences(&unhealed)).auto_heal_wires);
+            assert!(update(&unhealed, &json!({"auto_heal_wires": true})).auto_heal_wires);
             assert_eq!(inspected["schematic_paper_background"], "custom");
             assert_eq!(inspected["schematic_canvas_color_dark"], "#202832");
             assert_eq!(inspected["schematic_paper_color_light"], "#FFFDF0");
