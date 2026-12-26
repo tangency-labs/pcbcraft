@@ -93,6 +93,13 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
+      - name: Check the version embedded in the Windows program
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          $embedded = (Get-Item target/release/pcbcraft.exe).VersionInfo.ProductVersion
+          $reported = "$(./target/release/pcbcraft-cli.exe --version)".Trim()
+          if ("pcbcraft-cli $embedded" -ne $reported) { throw "pcbcraft.exe carries version '$embedded', but the CLI reports '$reported'" }
       - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview
         env:
           PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
