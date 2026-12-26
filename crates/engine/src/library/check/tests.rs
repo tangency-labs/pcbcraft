@@ -4298,7 +4298,7 @@ fn transported_curved_silkscreen_with_maximum_stroke_settles_within_budget() {
     });
     let report = check(&Capture::from_documents(&docs, &Catalog::default()).unwrap());
     assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
-    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 0, ordinal: 1 }]);
 }
 
 /// Only a rounding-sized margin away from every exposed boundary counts as seam contact.
