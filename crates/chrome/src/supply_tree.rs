@@ -10,6 +10,7 @@ pub const ROW_HEIGHT: f32 = 26.0;
 const INDENT: f32 = 20.0;
 const ARROW: f32 = 18.0;
 const MARKER: f32 = 18.0;
+const WARNING_SIGN_WIDTH: f32 = 16.0;
 
 /// What a row stands for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,12 +151,14 @@ pub fn row(ui: &mut Ui, id: egui::Id, row: &Row<'_>, handle: &str) -> RowRespons
     let cy = rect.center().y;
     row.kind.paint(p, pos2(body.left() + MARKER / 2.0, cy));
     let right = body.right() - t.space_6;
-    let mut x = body.left() + MARKER + t.space_4;
-    x = paint_text(p, pos2(x, cy), right, row.name, fonts::interface_heading(ui, t.font_body), t.text);
+    // Leave the gap after the name, the warning sign and at least one text slot for the warning.
+    let name_right = if row.warning.is_some() { right - t.space_8 - t.space_24.max(WARNING_SIGN_WIDTH + t.space_16) } else { right };
+    let start = body.left() + MARKER + t.space_4;
+    let mut x = paint_text(p, pos2(start, cy), name_right, row.name, fonts::interface_heading(ui, t.font_body), t.text);
     if let Some(warning) = row.warning {
         if right - x >= t.space_24 {
             paint_warning_sign(p, pos2(x + 6.0, cy), t);
-            x += 16.0;
+            x += WARNING_SIGN_WIDTH;
         }
         x = paint_text(p, pos2(x, cy), right, warning, FontId::proportional(t.font_body), t.error);
     }
@@ -185,7 +188,8 @@ fn paint_text(p: &egui::Painter, at: Pos2, right: f32, text: &str, font: FontId,
         return at.x;
     }
     let galley = elided(p, text, font, color, room);
-    let width = galley.size().x;
+    // Pixel rounding must not advance the next item into its reserved space.
+    let width = galley.size().x.min(room);
     p.galley(pos2(at.x, at.y - galley.size().y / 2.0), galley, color);
     at.x + width + t.space_8
 }
@@ -231,4 +235,50 @@ fn power_tree_columns_leave_deep_rows_reachable() {
         assert!(width - label >= 80., "depth {depth}: {label}");
         assert_eq!(column_width(520., depth), INDENT);
     }
+}
+
+#[test]
+fn power_tree_long_name_leaves_room_for_the_warning_on_a_deep_row() {
+    const NAME: &str = "U12345678901234567890";
+    const WARNING: &str = "Over 4.8 V rating: 5 V applied";
+    let ctx = egui::Context::default();
+    crate::install(&ctx);
+    let paint = |warning| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            ui.set_width(200.0);
+            let load = Row {
+                lines: &[false; 15],
+                tree_depth: 15,
+                fold: None,
+                kind: Kind::Load,
+                name: NAME,
+                detail: "",
+                warning,
+                accessibility_label: NAME,
+                tip: "",
+                selected: false,
+            };
+            row(ui, egui::Id::new(NAME), &load, "load");
+        });
+        output.textures_delta.clear();
+        let mut name = None;
+        let mut sign = None;
+        let mut message = None;
+        for paint in output.shapes {
+            match &paint.shape {
+                Shape::Text(text) if text.galley.text() == NAME && text.galley.elided => name = Some(paint.shape.visual_bounding_rect()),
+                Shape::Path(path) if path.closed && path.points.len() == 3 => sign = Some(paint.shape.visual_bounding_rect()),
+                Shape::Text(text) if text.galley.text() == WARNING => message = Some(text.pos.x),
+                _ => {}
+            }
+        }
+        (name.expect("the long name is elided"), sign, message)
+    };
+    let (name, sign, message) = paint(Some(WARNING));
+    let sign = sign.expect("warning triangle");
+    assert!(name.right() <= sign.left());
+    assert!(sign.right() <= message.expect("warning text"));
+    let (plain_name, sign, message) = paint(None);
+    assert!(plain_name.width() > name.width());
+    assert!(sign.is_none() && message.is_none());
 }
