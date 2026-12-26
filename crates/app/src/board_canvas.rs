@@ -953,11 +953,16 @@ pub(super) fn show(
         || live_routing
         || live_moving
         || highlighted_net.is_some()
-        || state.tracks.route_contact().is_some())
-    // Routing always requests IDs, a superset of either render request. Keep errors too:
-    // transient clipboard and move previews have no revision-keyed cache.
-    .then(|| route_connectivity.cloned().unwrap_or_else(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires)))
-    .transpose();
+        || state.tracks.route_contact().is_some()
+        || state.tracks.tune.tool)
+        // Routing always requests IDs, a superset of either render request. Keep errors too:
+        // transient clipboard and move previews have no revision-keyed cache.
+        .then(|| {
+            route_connectivity
+                .cloned()
+                .unwrap_or_else(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires || state.tracks.tune.tool))
+        })
+        .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
         Err(error) => {

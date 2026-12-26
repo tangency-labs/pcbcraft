@@ -110,7 +110,7 @@ pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
 pub(crate) use tune::default_tune_track;
 mod tune_pair;
-pub use tune_pair::TUNE_PAIR_LENGTH;
+pub use tune_pair::{TUNE_PAIR_LENGTH, coupled_gap_nm, widest_coupled_gap_nm};
 mod pair_route;
 pub use pair_route::{
     BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SavedPair, SidewaysStep, pair_centerline, pair_for_membership, run_direction, saved_pairs,

@@ -33034,6 +33034,16 @@
     "pcb.tune_pair_length": {
       "params": {
         "additionalProperties": false,
+        "if": {
+          "properties": {
+            "at_most": {
+              "const": true
+            }
+          },
+          "required": [
+            "at_most"
+          ]
+        },
         "oneOf": [
           {
             "not": {
@@ -33119,6 +33129,9 @@
             "maximum": 987300000,
             "minimum": 0,
             "type": "integer"
+          },
+          "at_most": {
+            "type": "boolean"
           },
           "board": {
             "format": "uuid",
@@ -33218,6 +33231,11 @@
           "negative_track",
           "amplitude_max_nm"
         ],
+        "then": {
+          "required": [
+            "add_length_nm"
+          ]
+        },
         "type": "object"
       }
     },
@@ -33230,6 +33248,16 @@
           ],
           "to": [
             "from"
+          ]
+        },
+        "if": {
+          "properties": {
+            "at_most": {
+              "const": true
+            }
+          },
+          "required": [
+            "at_most"
           ]
         },
         "oneOf": [
@@ -33348,6 +33376,9 @@
             "maximum": 987300000,
             "minimum": 0,
             "type": "integer"
+          },
+          "at_most": {
+            "type": "boolean"
           },
           "board": {
             "format": "uuid",
@@ -33643,6 +33674,11 @@
           "expected_revision",
           "amplitude_max_nm"
         ],
+        "then": {
+          "required": [
+            "add_length_nm"
+          ]
+        },
         "type": "object"
       }
     },
