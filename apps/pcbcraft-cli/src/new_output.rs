@@ -1,7 +1,6 @@
 //! A file this program creates from a project it only reads.
 
 use std::{
-    fs,
     io::{ErrorKind, Write},
     path::Path,
 };
@@ -34,19 +33,38 @@ impl<'a> NewOutput<'a> {
     /// Create the file with `bytes`. An existing file is refused and left as it is. See
     /// [`ExternalOutput::write_new`] for the platform concurrency contract on Windows vs Unix.
     pub fn write(self, bytes: &[u8]) -> Result<(), String> {
+        self.write_with(bytes, ExternalOutput::write_new)
+    }
+
+    /// Like [`Self::write`], but for a folder project too the file is staged and linked into
+    /// place, through [`ExternalOutput::publish_complete`]. That method writes directly when the
+    /// link is refused, where a failed write can leave a partial file.
+    pub fn write_complete(self, bytes: &[u8]) -> Result<(), String> {
+        self.write_with(bytes, ExternalOutput::publish_complete)
+    }
+
+    /// Write through `bound_write` for a folder project, or stage and publish otherwise.
+    fn write_with(self, bytes: &[u8], bound_write: fn(ExternalOutput, &[u8]) -> std::io::Result<()>) -> Result<(), String> {
         let Self { path, bound, what } = self;
         let exists = || format!("{what} already exists: {}", path.display());
         match bound {
-            Some(bound) => bound.write_new(bytes).map_err(|error| match error.kind() {
+            Some(bound) => bound_write(bound, bytes).map_err(|error| match error.kind() {
                 ErrorKind::AlreadyExists => exists(),
                 _ => format!("could not write {}: {error}", path.display()),
             }),
             None => {
-                let mut file = fs::File::create_new(path).map_err(|error| match error.kind() {
+                if path.exists() {
+                    return Err(exists());
+                }
+                // Stage the bytes beside the destination and publish the finished file without
+                // replacing anything, so a failed write leaves no partial file to block a retry.
+                let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+                let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| format!("could not create {}: {error}", path.display()))?;
+                staged.write_all(bytes).and_then(|()| staged.flush()).map_err(|error| format!("could not write {}: {error}", path.display()))?;
+                staged.persist_noclobber(path).map(drop).map_err(|error| match error.error.kind() {
                     ErrorKind::AlreadyExists => exists(),
-                    _ => format!("could not create {}: {error}", path.display()),
-                })?;
-                file.write_all(bytes).map_err(|error| format!("could not write {}: {error}", path.display()))
+                    _ => format!("could not write {}: {}", path.display(), error.error),
+                })
             }
         }
     }

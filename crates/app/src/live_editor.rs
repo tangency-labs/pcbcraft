@@ -53,7 +53,7 @@ impl LiveEditor<'_> {
     /// the library item deletion and pin remap reviews let their own command act on their dialog.
     fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
         #[cfg(not(target_arch = "wasm32"))]
-        if command == crate::kicad_import_ui::CLOSE_REPORT {
+        if command == crate::kicad_import_ui::CLOSE_REPORT || command == crate::easyeda_import_ui::CLOSE_REPORT {
             return None;
         }
         if command == "file.abandon" {

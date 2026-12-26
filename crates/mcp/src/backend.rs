@@ -417,16 +417,20 @@ fn save_descriptor() -> Value {
     json!({
         "id": SAVE,
         "title": "Save",
-        "summary": "Write the session's current project back to the project folder or .pc archive it opened, through the same storage path as the desktop editor's File › Save, and return when the write is done. Documents the session did not change keep their exact bytes, and an unchanged project writes nothing. A project changed on disk since this session opened or last saved it is refused with `unavailable` and left as it was; use file.save_as to keep the session's edits. A session started without a project file has no saved location and refuses it. Edit-scope sessions only; read-only sessions refuse it.",
+        "summary": "Write the session's current project back to the project folder or .pc archive it opened, through the same storage path as the desktop editor's File › Save, and return when the write is done. Documents the session did not change keep their exact bytes, and an unchanged project writes nothing. A project changed on disk since this session opened or last saved it is refused with `unavailable` and left as it was; use file.save_as to keep the session's edits. A command that replaces the project (`project.new` or an import) retires this session's saved location even when a deterministic import regenerates the same project ID, so use file.save_as to write the replacement; undoing back to an edit of the opened project restores this command, which still checks that project's ID and unchanged disk baseline. A session started without a project file has no saved location and refuses it. Edit-scope sessions only; read-only sessions refuse it.",
         "params": {"type": "object", "properties": {}, "additionalProperties": false},
     })
 }
 
 /// Write `session`'s snapshot back through the host's in-place writer. Scope is checked before
 /// the parameters (none, or an empty object) and the parameters before the open project, so a
-/// read-only session never reaches the writer. On success the session adopts the saved
-/// snapshot's storage metadata without a new revision, and the written path, format and
-/// unchanged revision are reported; a failed write leaves the session as it was.
+/// read-only session never reaches the writer. While a project replacement is in effect, even
+/// one whose deterministic import keeps the opened project ID, `file.save` refuses `unavailable`
+/// before the writer runs; `file.save_as` writes the replacement. Undo back to an edit of the
+/// opened project clears that replacement state, and the host writer still checks the opened ID
+/// and disk baseline. On success the session adopts the saved snapshot's storage metadata without
+/// a new revision, and the written path, format and unchanged revision are reported; a failed
+/// write leaves the session as it was.
 fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Result<Value, Failure> {
     if session.scope() != SessionScope::Edit {
         return Err(Failure::from(CommandError::OutOfScope { command: SAVE }));
@@ -438,6 +442,12 @@ fn save_in_place(session: &mut Session, write: &mut Save, params: &Value) -> Res
     };
     if let Some(key) = unexpected {
         return Err(Failure::new(ErrorCode::InvalidParams, format!("`{SAVE}` has no parameter `{key}`")));
+    }
+    if session.project_was_replaced() {
+        return Err(Failure::new(
+            ErrorCode::Unavailable,
+            "The open project was replaced after this session opened it; use file.save_as to write the replacement as a new project.",
+        ));
     }
     let project = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
     let saved = (write.0)(std::sync::Arc::clone(&project))?;
@@ -1177,6 +1187,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
                 | pcbcraft_engine::altium_import::IMPORT
                 | pcbcraft_engine::kicad_import::IMPORT
+                | pcbcraft_engine::easyeda_import::IMPORT
                 | pcbcraft_engine::library::check::CHECK
         )
 }

@@ -98,7 +98,7 @@ in the browser.
 | Views | Workspace tabs in the title bar, with panes in columns, rows or a grid, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
 | 3D preview | The board with its copper, pours, solder mask and silkscreen, and placed parts from their pinned STEP models, in the desktop 3D render workspace; GPU ray tracing; PNG snapshots from the CLI and headless MCP | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
 | Libraries | Browse built-in, project-pinned and registered native libraries; see a part's symbol, footprint and STEP model together and import STEP models; author symbols and footprints, with plated slots, non-plated holes and separate pad mask and paste openings (non-plated slots over MCP), and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
-| Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
+| Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, desktop and CLI KiCad project import, and EasyEDA Pro `.epru`/`.epro2` board import | [Projects](docs/capabilities/projects.md) |
 | AI tools | Desktop Assistant with an installed agent or model endpoint, a live MCP connection to the open editor, or a headless MCP session | [AI and MCP](docs/mcp.md) |
 
 **Not there yet**
@@ -174,7 +174,7 @@ uses, so a person and an agent edit one project model.
 | `crates/geometry` · `crates/units` | Regions, solids and STEP behind a kernel-neutral API; units |
 | `crates/text` | Document text formatting and variable-token recognition |
 | `crates/board-solid` | Read-only board substrate geometry and the STEP assembly writer |
-| `crates/kicad` · `crates/altium-ascii` | KiCad schematic reader; read-only Altium ASCII schematic reader |
+| `crates/kicad` · `crates/altium-ascii` · `crates/easyeda` | KiCad schematic reader; read-only Altium ASCII schematic reader; read-only EasyEDA Pro board reader |
 | `crates/appimage` | Packs and launches the Linux AppImage |
 | `apps/` | Thin desktop, CLI and web launchers |
 

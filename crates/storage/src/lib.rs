@@ -13,6 +13,7 @@ use std::{
 mod bound;
 pub use bound::{ExternalOutput, PreviewFolder, output_filename};
 pub mod conversion;
+pub mod easyeda;
 mod folder;
 pub mod history;
 pub mod in_place;

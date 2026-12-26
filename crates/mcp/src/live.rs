@@ -84,6 +84,9 @@ fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: 
         pcbcraft_engine::board::fill::INSPECT_FILL => {
             "The zone fill inspection exceeds the 16 MiB live reply limit. Lower `max_points`, or narrow the query with `zones` or `region`."
         }
+        pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC => {
+            "EasyEDA Pro schematic export reply exceeds the 16 MiB live reply limit. Save the project and run schematic.export_easyeda_pro in a headless session."
+        }
         pcbcraft_engine::schematic_pdf::EXPORT_PDF => {
             "The schematic PDF exceeds the 16 MiB live reply limit. Export one sheet at a time with `sheet` or use the desktop export dialog."
         }
@@ -1038,6 +1041,7 @@ pub(crate) fn call_editor_with_commit_limit(
                 return match id {
                     pcbcraft_engine::netlist::EXPORT_BOARD_NETLIST => board_netlist_reply(result),
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => specctra_dsn_reply(result),
+                    pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO => easyeda_pro_reply(result),
                     pcbcraft_engine::board::fabrication::ipc2581::EXPORT_IPC2581 => ipc2581_reply(result),
                     pcbcraft_engine::netlist::COMPARE_NETLIST => comparison_netlist_reply(result),
                     pcbcraft_engine::board::dxf::EXPORT_DXF => dxf_reply(result),
@@ -1336,6 +1340,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     id,
                     pcbcraft_engine::board::fill::INSPECT_FILL
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
+                        | pcbcraft_engine::easyeda_export::EXPORT_SCHEMATIC
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                 ) {
                     let size_start = Instant::now();
@@ -1359,6 +1364,12 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                     pcbcraft_engine::board::specctra::EXPORT_SPECCTRA_DSN => {
                         let size_start = Instant::now();
                         let checked = specctra_dsn_reply(result);
+                        timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
+                        checked
+                    }
+                    pcbcraft_engine::board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                        let size_start = Instant::now();
+                        let checked = easyeda_pro_reply(result);
                         timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
                         checked
                     }
@@ -1429,6 +1440,16 @@ fn specctra_dsn_reply(result: Value) -> Result<Value, Failure> {
         result,
         MAX_REPLY_BYTES,
         "Specctra design reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_specctra_dsn in a headless session.",
+    )
+}
+
+/// Cap the live EasyEDA Pro reply with the board netlist's budget and point to the headless
+/// export for a board too large for the live editor.
+fn easyeda_pro_reply(result: Value) -> Result<Value, Failure> {
+    bounded_netlist_reply_with_limit(
+        result,
+        MAX_REPLY_BYTES,
+        "EasyEDA Pro export reply exceeds the live editor's 16 MiB limit. Save the project and run pcb.export_easyeda_pro in a headless session.",
     )
 }
 

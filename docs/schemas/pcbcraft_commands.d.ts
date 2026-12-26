@@ -635,7 +635,13 @@ export interface CommandSignatures {
   /** Window command. */
   "file.close"(options: Record<string, never>): unknown;
   /** Window command. */
+  "file.close_easyeda_import_report"(options: Record<string, never>): unknown;
+  /** Window command. */
   "file.close_import_report"(options: Record<string, never>): unknown;
+  /** Window command. */
+  "file.import_easyeda"(options: {
+    "path": string;
+  }): unknown;
   /** Window command. */
   "file.import_kicad"(options: {
     "board"?: string;
@@ -2958,6 +2964,9 @@ export interface CommandSignatures {
     });
     "separate_files"?: boolean;
     "units"?: ("mm" | "inch");
+  }): unknown;
+  "pcb.export_easyeda_pro"(options: {
+    "board"?: string;
   }): unknown;
   "pcb.export_fabrication"(options: {
     "board"?: string;
@@ -5694,6 +5703,17 @@ export interface CommandSignatures {
     "name"?: string;
     "text": string;
   }): unknown;
+  "project.import_easyeda_board"(options: ({
+    "archive"?: string;
+    "name"?: string;
+    "text"?: string;
+  } & ({
+    "archive"?: never;
+    "text": unknown;
+  } | {
+    "archive": unknown;
+    "text"?: never;
+  }))): unknown;
   "project.import_kicad_schematic"(options: {
     "name"?: string;
     "text": string;
@@ -6326,6 +6346,9 @@ export interface CommandSignatures {
     "y_nm": number;
   }): unknown;
   "schematic.erc_report"(options: Record<string, never>): unknown;
+  "schematic.export_easyeda_pro"(options: {
+    "sheet"?: string;
+  }): unknown;
   "schematic.export_pdf"(options: {
     "sheet"?: string;
     "style"?: ("monochrome" | "color");

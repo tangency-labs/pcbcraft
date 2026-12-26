@@ -508,6 +508,7 @@
             "type": "string"
           }
         },
+        "required": [],
         "type": "object"
       }
     },
@@ -15922,6 +15923,19 @@
               "mm",
               "inch"
             ],
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
+    "pcb.export_easyeda_pro": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
             "type": "string"
           }
         },
@@ -33274,7 +33288,7 @@
                     "label": {
                       "maxLength": 256,
                       "minLength": 1,
-                      "pattern": "^[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s\ufeff\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
+                      "pattern": "^[^\\s﻿\\x00-\\x1f\\x7f-\\x9f](?:[^\\x00-\\x1f\\x7f-\\x9f]*[^\\s﻿\\x00-\\x1f\\x7f-\\x9f])?(?![\\s\\S])",
                       "type": "string"
                     }
                   },
@@ -33698,6 +33712,49 @@
         "required": [
           "text"
         ],
+        "type": "object"
+      }
+    },
+    "project.import_easyeda_board": {
+      "params": {
+        "additionalProperties": false,
+        "oneOf": [
+          {
+            "not": {
+              "required": [
+                "archive"
+              ]
+            },
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "not": {
+              "required": [
+                "text"
+              ]
+            },
+            "required": [
+              "archive"
+            ]
+          }
+        ],
+        "properties": {
+          "archive": {
+            "maxLength": 11184812,
+            "minLength": 1,
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 8388608,
+            "type": "string"
+          }
+        },
+        "required": [],
         "type": "object"
       }
     },
@@ -36793,6 +36850,19 @@
       "params": {
         "additionalProperties": false,
         "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
+    "schematic.export_easyeda_pro": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "sheet": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
         "required": [],
         "type": "object"
       }
@@ -43118,11 +43188,37 @@
       },
       "scope": "window"
     },
+    "file.close_easyeda_import_report": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "file.close_import_report": {
       "params": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
+        "type": "object"
+      },
+      "scope": "window"
+    },
+    "file.import_easyeda": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
         "type": "object"
       },
       "scope": "window"

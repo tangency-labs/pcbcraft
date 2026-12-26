@@ -592,6 +592,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 }
                 continue;
             }
+            crate::easyeda_export::EXPORT_SCHEMATIC | board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                // A read: whether or not this fixture can be exported, both hosts answer alike.
+                // Successful exports are in each exporter's own tests.
+                let params = if id == board::easyeda_export::EXPORT_EASYEDA_PRO { json!({"board":board}) } else { json!({}) };
+                let answer = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = answer(control.execute(id, &params));
+                assert!(!matches!(&expected, Err((ErrorCode::OutOfScope, _))), "{id}: {expected:?}");
+                assert_eq!(answer(reader.execute(id, &params)), expected, "{id}");
+                continue;
+            }
             board::reference_check::CHECK => {
                 // A read: an absent track gives the same lookup failure on both hosts, never
                 // a scope refusal. The successful zone-only check is in reference_check's tests.

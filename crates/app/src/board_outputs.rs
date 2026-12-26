@@ -79,6 +79,12 @@ pub(super) enum Kind {
     Statistics,
     /// The schematic PDF from the File menu.
     Schematic,
+    /// The EasyEDA Pro schematic file from the File menu.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    EasyedaSchematic,
+    /// The EasyEDA Pro board file from the File menu.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    EasyedaBoard,
 }
 
 impl Kind {
@@ -96,6 +102,8 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing",
             Self::Statistics => "board statistics",
             Self::Schematic => "schematic PDF",
+            Self::EasyedaSchematic => "EasyEDA Pro schematic",
+            Self::EasyedaBoard => "EasyEDA Pro board",
         }
     }
 
@@ -113,6 +121,8 @@ impl Kind {
             Self::FabricationDrawing => "fabrication drawing export",
             Self::Statistics => "board statistics export",
             Self::Schematic => "schematic PDF export",
+            Self::EasyedaSchematic => "EasyEDA Pro schematic export",
+            Self::EasyedaBoard => "EasyEDA Pro board export",
         }
     }
 }
@@ -345,7 +355,8 @@ impl Exports {
         {
             self.captured = Some((name.clone(), archive.clone()));
         }
-        self.spawn(ctx, source.kind, Some(source), open_in_viewer && source.kind == Kind::Fabrication, name, archive.bytes().to_vec(), directory)
+        let review = open_in_viewer && source.kind == Kind::Fabrication;
+        self.spawn(ctx, source.kind, Some(source), review, name, archive.bytes().to_vec(), directory, None)
     }
 
     /// Save one BOM file, assembly drawing or DXF export (`kind`) under its suggested `name`, or request its
@@ -358,12 +369,26 @@ impl Exports {
         bytes: Vec<u8>,
         directory: Option<PathBuf>,
     ) -> Result<(), String> {
+        self.start_file_outside(ctx, kind, name, bytes, directory, None)
+    }
+
+    /// Like [`Exports::start_file`], but the save worker refuses a chosen destination inside
+    /// `excluded`, before writing anything.
+    pub(super) fn start_file_outside(
+        &mut self,
+        ctx: &egui::Context,
+        kind: Kind,
+        name: String,
+        bytes: Vec<u8>,
+        directory: Option<PathBuf>,
+        excluded: Option<PathBuf>,
+    ) -> Result<(), String> {
         self.idle()?;
         #[cfg(test)]
         {
             self.captured_file = Some((name.clone(), bytes.clone()));
         }
-        self.spawn(ctx, kind, None, false, name, bytes, directory)
+        self.spawn(ctx, kind, None, false, name, bytes, directory, excluded)
     }
 
     /// Publish one captured recipe run as an atomic folder on the native export worker,
@@ -472,13 +497,14 @@ impl Exports {
         name: String,
         bytes: Vec<u8>,
         directory: Option<PathBuf>,
+        excluded: Option<PathBuf>,
     ) -> Result<(), String> {
         let (send, receive) = mpsc::sync_channel(1);
         let bytes = std::sync::Arc::new(bytes);
         let review = open_in_viewer.then(|| bytes.clone());
         #[cfg(test)]
         {
-            let _ = (ctx, name, bytes, directory);
+            let _ = (ctx, name, bytes, directory, excluded);
             self.completion = Some(send);
         }
         #[cfg(not(test))]
@@ -487,10 +513,12 @@ impl Exports {
             #[cfg(not(target_arch = "wasm32"))]
             let latest = self.latest.as_ref().map(|saved| saved.path.clone());
             #[cfg(not(target_arch = "wasm32"))]
+            let working_folder = std::sync::Arc::clone(&self.working_folder);
+            #[cfg(not(target_arch = "wasm32"))]
             std::thread::Builder::new()
                 .name("fabrication-export".into())
                 .spawn(move || {
-                    let mut result = native(kind, &name, &bytes, directory.as_deref());
+                    let mut result = native(kind, &name, &bytes, directory.as_deref(), excluded.as_deref(), &working_folder);
                     if let Some(latest) = latest {
                         match &mut result {
                             Ok(Outcome::Saved(path)) if kind != Kind::Fabrication => match_destination(path, latest),
@@ -504,7 +532,7 @@ impl Exports {
                 .map_err(|e| e.to_string())?;
             #[cfg(target_arch = "wasm32")]
             {
-                let _ = directory;
+                let _ = (directory, excluded);
                 let _ = send.send(request_file_download(&name, &bytes, request_download).map_err(SaveError::from));
                 ctx.request_repaint();
             }
@@ -545,7 +573,14 @@ fn match_destination(path: &mut PathBuf, latest: PathBuf) {
 /// drawing is filtered by its own extension. Cancellation writes nothing; publication errors are reported
 /// rather than success.
 #[cfg(all(not(target_arch = "wasm32"), not(test)))]
-fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Result<Outcome, SaveError> {
+fn native(
+    kind: Kind,
+    name: &str,
+    bytes: &[u8],
+    directory: Option<&Path>,
+    excluded: Option<&Path>,
+    working_folder: &std::sync::RwLock<Option<PathBuf>>,
+) -> Result<Outcome, SaveError> {
     let extension = name.rsplit_once('.').map_or("zip", |(_, extension)| extension);
     let (title, filter) = match kind {
         Kind::Fabrication => ("Save fabrication outputs", "Zip archive"),
@@ -558,6 +593,8 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
         Kind::FabricationDrawing => ("Save fabrication drawing", "PDF document"),
         Kind::Statistics => ("Save board statistics", "Report file"),
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
+        Kind::EasyedaSchematic => ("Save EasyEDA Pro schematic", "EasyEDA Pro file"),
+        Kind::EasyedaBoard => ("Save EasyEDA Pro board", "EasyEDA Pro file"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {
@@ -566,7 +603,9 @@ fn native(kind: Kind, name: &str, bytes: &[u8], directory: Option<&Path>) -> Res
     let Some(path) = dialog.save_file() else {
         return Ok(Outcome::Cancelled);
     };
-    publish_archive_with_sync(&path, bytes, sync_directory)?;
+    // EasyEDA files must also stay out of a project opened while the picker was up.
+    let current = matches!(kind, Kind::EasyedaSchematic | Kind::EasyedaBoard).then_some(working_folder);
+    publish_outside(&path, bytes, excluded, current)?;
     Ok(Outcome::Saved(path))
 }
 
@@ -650,6 +689,23 @@ fn publish_package_at(
         }
         Err(package::PublishError::Failed(error)) => Err(error),
     }
+}
+
+/// Publish `bytes` at `path`, refusing a destination inside `excluded`, or inside the folder
+/// `current` names now, before anything is staged. The read guard on `current` is held through
+/// publication, so another project is not adopted in between.
+#[cfg(not(target_arch = "wasm32"))]
+fn publish_outside(
+    path: &Path,
+    bytes: &[u8],
+    excluded: Option<&Path>,
+    current: Option<&std::sync::RwLock<Option<PathBuf>>>,
+) -> Result<(), SaveError> {
+    let guard = current.map(|folder| folder.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    for root in [excluded, guard.as_ref().and_then(|guard| guard.as_deref())] {
+        check_package_destination(path, root).map_err(|_| "Nothing was saved: choose a destination outside the open project folder.".to_owned())?;
+    }
+    publish_archive_with_sync(path, bytes, sync_directory)
 }
 
 /// Stage, flush and rename before invoking the directory-sync boundary. Any earlier failure
