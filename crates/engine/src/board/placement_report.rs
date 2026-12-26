@@ -470,16 +470,14 @@ impl BoardView<'_> {
         let registered = super::route_length::signal_path::persistent_nets(self.project(), &counterparts);
         let mut totals = BTreeMap::<(ClassGroup, Option<uuid::Uuid>), (usize, usize, i64)>::new();
         for (net, &(airwires, length_nm, _)) in nets {
-            let groups: Vec<_> = match registered.get(net) {
-                // Older projects can match without a persistent record, which only a class needs.
-                None if matches!(counterparts.board_to_schematic(*net), super::view::NetCounterpart::Matched(_)) => {
-                    vec![(ClassGroup::Unclassified, None)]
-                }
-                None => vec![(ClassGroup::Unresolved, None)],
-                Some(&id) => match self.net_class_ids(id) {
-                    classes if classes.is_empty() => vec![(ClassGroup::Unclassified, None)],
-                    classes => classes.into_iter().map(|class| (ClassGroup::Class, Some(class))).collect(),
-                },
+            // Only a net that still matches the schematic has known classes. An older project can
+            // match without a persistent record, and then it has none.
+            let matched = matches!(counterparts.board_to_schematic(*net), super::view::NetCounterpart::Matched(_));
+            let classes = registered.get(net).map(|&id| self.net_class_ids(id)).unwrap_or_default();
+            let groups: Vec<_> = match (matched, classes.is_empty()) {
+                (false, _) => vec![(ClassGroup::Unresolved, None)],
+                (true, true) => vec![(ClassGroup::Unclassified, None)],
+                (true, false) => classes.into_iter().map(|class| (ClassGroup::Class, Some(class))).collect(),
             };
             for group in groups {
                 let total = totals.entry(group).or_default();
