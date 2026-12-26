@@ -64,7 +64,8 @@ mixed in, so each finding names one method.
 
 The board's straight and arc tracks are walked once through the shared power
 segment walker, and applicable current filled zone copper is checked by net and
-layer:
+layer. A single snapshot of the completed fill determines both pad connectivity
+and pour measurements, even if a new fill finishes during the scan:
 
 - A segment of a scanned net narrower than its layer's requirement is a
   `current_neck` finding. It reports `actual_width_nm`, `required_width_nm`,
@@ -76,16 +77,23 @@ layer:
   requirement is a `pad_entry` finding carrying `actual_width_nm` (also as
   `pad_min_dimension_nm`) and `required_width_nm`. This compares the land only;
   it does not model the track-to-pad junction. Center-only legacy markers have
-  no manufactured copper and are counted in `pads_unchecked`, never passed.
+  no manufactured copper. They count in `pads_unchecked` by logical net
+  membership, without connecting copper.
 - A filled pour island of a scanned net whose connecting throat (or whole
   island) is narrower than its layer's requirement is a `pour_neck` finding
   carrying the zone identifier, `actual_width_nm`, `required_width_nm`, layer
-  and class, and estimated throat `location`. The check erodes the island by
-  the largest whole-nanometre radius whose diameter is below the required
-  width. If the island splits or disappears, it estimates the width in 2 nm
-  steps by narrowing the radius interval. This detects separating necks, not
-  every local constriction: a parallel copper path can keep the island joined.
-  Unavailable board fill or a failed width calculation counts toward
+  and class, and estimated throat `location`. The check probes inward offsets
+  at opposing boundary contacts in increasing order, up to the largest whole-nanometre
+  radius whose diameter is below the requirement. This catches a split even
+  when one lobe disappears at a larger offset. Widths are estimated in 2 nm
+  steps; changes between whole-nanometre probes can be missed. A split needs
+  a disappearing bridge between survivors, a collapse uses the last surviving
+  core, and both locations are checked against the original copper. For a
+  concentric circular ring the check measures the radial thickness directly
+  and verifies a point on the ring's centerline instead of eroding it. A parallel
+  path can keep a local constriction from separating the island. Unavailable
+  fill, unsupported geometry, exceeded measurement budgets (including more than
+  64 distinct contact radii per part), or a missing location witness count toward
   `zones_unchecked` rather than passing cleanly.
 
 Each listed net row has a `status`:
@@ -96,7 +104,7 @@ Each listed net row has a `status`:
 | `necks` | At least one `current_neck`, `pad_entry` or `pour_neck` finding. |
 | `unknown_thickness`, `out_of_range` | A routed segment or filled zone island sits on a layer without a usable requirement. |
 | `zones_unchecked` | The net owns authored zones whose current fill is unavailable or could not be checked. |
-| `pads_unchecked` | An entered pad has no manufactured copper to compare. |
+| `pads_unchecked` | A marker on the net has no manufactured copper to compare. |
 | `unrouted` | The net has intent but no routed segments or filled zone islands. |
 | `conflicting_classes`, `incomplete_intent`, `needs_review` | The intent gives no single usable requirement: classes disagree, only the current or only the rise is authored, or the net was split since its intent was reviewed. Its copper is not compared. |
 | `no_board_counterpart`, `pending_update` | The net has no board copper to compare, or a board update must be reviewed first; `reason` explains. |

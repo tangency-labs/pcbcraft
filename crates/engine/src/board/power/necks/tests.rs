@@ -24,18 +24,7 @@ fn routed(thickness: bool) -> (Session, Uuid, Uuid) {
     let board = view(&session).target.board;
     let layer = copper_layers(&session)[0];
     if thickness {
-        let project = session.project().unwrap();
-        let mut setup = serde_json::to_value(project.board.setup.as_ref().unwrap()).unwrap();
-        for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
-            if stratum["kind"] == "copper" {
-                stratum["thickness_nm"] = json!(35_000);
-                stratum["thickness_basis"] = json!("nominal");
-            }
-        }
-        if setup["stackup"].get("layer_groups").is_none() {
-            setup["stackup"]["layer_groups"] = json!([]);
-        }
-        session.apply(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":session.revision()})).unwrap();
+        set_thickness(&mut session);
     }
     let start = routed_pad(&session).center;
     let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
@@ -44,6 +33,21 @@ fn routed(thickness: bool) -> (Session, Uuid, Uuid) {
         .unwrap();
     let net = net_of(&session, routed_pad(&session).net_membership.unwrap());
     (session, net, layer)
+}
+
+fn set_thickness(session: &mut Session) {
+    let board = view(session).target.board;
+    let mut setup = serde_json::to_value(session.project().unwrap().board.setup.as_ref().unwrap()).unwrap();
+    for stratum in setup["stackup"]["strata"].as_array_mut().unwrap() {
+        if stratum["kind"] == "copper" {
+            stratum["thickness_nm"] = json!(35_000);
+            stratum["thickness_basis"] = json!("nominal");
+        }
+    }
+    if setup["stackup"].get("layer_groups").is_none() {
+        setup["stackup"]["layer_groups"] = json!([]);
+    }
+    session.apply(SET_BOARD_SETUP, &json!({"board":board,"setup":setup,"expected_revision":session.revision()})).unwrap();
 }
 
 /// The pad the fixture routes from: the first pad on a connected net.
@@ -393,6 +397,27 @@ fn narrow_entered_pads_are_pad_entry_findings() {
     assert_eq!(report["totals"]["pads_unchecked"], 0);
 }
 
+#[test]
+fn legacy_marker_on_an_adequate_route_is_unchecked_not_conductive() {
+    let mut session = crate::board::ratsnest::tests::legacy_marker_fixture();
+    set_thickness(&mut session);
+    let layer = copper_layers(&session)[0];
+    let net = net_of(&session, routed_pad(&session).net_membership.unwrap());
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("0.5", "10"));
+    let points = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 0, y_nm: 10_000_000 }];
+    crate::board::track::tests::route(&mut session, layer, &points).unwrap();
+    let report = necks(&mut session);
+    let row = row(&report, net);
+    assert_eq!(row["status"], "pads_unchecked");
+    assert_eq!(row["pads_checked"], 2);
+    assert_eq!(row["pads_unchecked"], 1);
+    assert_eq!(row["segments_checked"], 1);
+    assert_eq!(report["totals"]["pads_unchecked"], 1);
+    assert_eq!(report["findings"], json!([]));
+    assert_eq!(view(&session).ratsnest().unwrap().lines.len(), 1);
+}
+
 /// Nets without any current intent are counted, not listed, and nothing is a finding.
 #[test]
 fn nets_without_intent_are_counted_not_listed() {
@@ -474,9 +499,7 @@ fn oversized_reports_totals_and_omissions() {
     assert_eq!(row(&report, net)["segments_checked"], 502);
 }
 
-/// Add a board outline and a solid dumbbell-shaped copper zone on `net` and `layer` with a
-/// connecting bridge of `bridge_width_nm`, returning the new zone's UUID.
-fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width_nm: i64) -> Uuid {
+fn add_outline(session: &mut Session) {
     let edge = view(session).layers().into_iter().find(|item| item.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
     session
         .apply(
@@ -487,6 +510,53 @@ fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width
                 "closed":true,"expected_revision":session.revision()}),
         )
         .unwrap();
+}
+
+/// Only the completed pour joins this wide, via-assigned route to the narrow land.
+#[test]
+fn fill_snapshot_controls_both_pad_entries_and_pour_checks() {
+    let mut session = routed_fixture();
+    set_thickness(&mut session);
+    add_outline(&mut session);
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let pad = routed_pad(&session);
+    let net = net_of(&session, pad.net_membership.unwrap());
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("2", "10"));
+    let width = required(&session, layer, "2");
+    assert!(width > pad_min(&session, layer));
+    let point = |x: i64, y: i64| Point { x_nm: pad.center.x_nm + x, y_nm: pad.center.y_nm + y };
+    let at = point(2_000_000, 2_000_000);
+    let end = point(2_000_000, 4_000_000);
+    let address = net_target(&session, net)["address"].clone();
+    let target = json!({"kind":"persistent","project":address["project"],"scope":address["scope"],"net":net});
+    session.apply(crate::ADD_VIA, &json!({"at":at,"target":target,"expected_revision":session.revision()})).unwrap();
+    session.apply(ADD_TRACKS, &json!({"layer":layer,"points":[at,end],"width_nm":width,"expected_revision":session.revision()})).unwrap();
+    let points = [point(0, -1_000_000), point(4_000_000, -1_000_000), point(4_000_000, 5_000_000), point(0, 5_000_000)];
+    let options = crate::board::zones::Options { connection: crate::board::zones::Connection::Solid, min_width_nm: 0, ..Default::default() };
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":net,"points":points,"options":options,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let pending = row(&necks(&mut session), net);
+    assert_eq!(pending["status"], "zones_unchecked");
+    assert_eq!(pending["segments_checked"], 1);
+    assert_eq!(pending["pads_checked"], 0);
+    assert_eq!(pending["zones_unchecked"], 1);
+    session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let ready = row(&necks(&mut session), net);
+    assert_eq!(ready["status"], "necks");
+    assert_eq!(ready["zones_checked"], 1);
+    assert_eq!(ready["segments_checked"], 1);
+    assert_eq!(ready["pad_entries"], 1);
+}
+
+/// Add a solid dumbbell with a 3 mm left lobe and a separately sized right lobe.
+fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width_nm: i64, right: i64) -> Uuid {
+    add_outline(session);
     let half = bridge_width_nm / 2;
     let cy = -18_500_000i64;
     let points = [
@@ -494,10 +564,10 @@ fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width
         [-17_000_000, -20_000_000],
         [-17_000_000, cy - half],
         [-16_000_000, cy - half],
-        [-16_000_000, -20_000_000],
-        [-13_000_000, -20_000_000],
-        [-13_000_000, -17_000_000],
-        [-16_000_000, -17_000_000],
+        [-16_000_000, cy - right / 2],
+        [-16_000_000 + right, cy - right / 2],
+        [-16_000_000 + right, cy + right / 2],
+        [-16_000_000, cy + right / 2],
         [-16_000_000, cy + half],
         [-17_000_000, cy + half],
         [-17_000_000, -17_000_000],
@@ -543,7 +613,7 @@ fn filled_pour_narrow_bridge_is_a_pour_neck_and_unfilled_is_unchecked() {
         )
         .unwrap();
 
-    let zone_id = add_dumbbell_zone(&mut session, net, layer, 200_000);
+    let zone_id = add_dumbbell_zone(&mut session, net, layer, 200_000, 3_000_000);
 
     // Before refilling zones, unavailable fill must not pass as ok.
     let before = necks(&mut session);
@@ -587,6 +657,39 @@ fn filled_pour_narrow_bridge_is_a_pour_neck_and_unfilled_is_unchecked() {
     assert!((-18_600_000..=-18_400_000).contains(&y), "bridge y={y} should lie near -18.5mm");
 }
 
+#[test]
+fn narrow_bridge_is_found_before_the_smaller_lobe_disappears() {
+    let (mut session, net, layer) = routed(true);
+    let board = view(&session).target.board;
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("2", "10"));
+    assert!(required(&session, layer, "2") > 300_000);
+    add_dumbbell_zone(&mut session, net, layer, 100_000, 300_000);
+    session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let fill = view(&session).completed_zone_fill().unwrap().1;
+    let region = &fill.zones[0].islands[0].region;
+    assert_eq!(super::erode(region, 249_999).unwrap().region_count(), 1);
+    let (width, point) = super::pour_neck(region, 500_000).unwrap().unwrap();
+    assert!((99_998..=100_002).contains(&width));
+    assert!((-17_000_000..=-16_000_000).contains(&point.x_nm));
+    assert!((-18_550_000..=-18_450_000).contains(&point.y_nm));
+    let report = necks(&mut session);
+    let pour = report["findings"].as_array().unwrap().iter().find(|item| item["kind"] == "pour_neck").unwrap();
+    assert_eq!(pour["detail"]["actual_width_nm"], width);
+    assert_eq!(pour["detail"]["location"], json!(point));
+}
+
+#[test]
+fn collapsed_ring_location_is_on_copper_not_in_the_hole() {
+    for center in [[0, 0], [-7_000_000, 3_000_000]] {
+        let ring = pcbcraft_geometry::planar::Regions::circular_ring(center, 1_000_000.0, 50_000.0).unwrap();
+        let (width, point) = super::pour_neck(&ring, 500_000).unwrap().unwrap();
+        assert_eq!(width, 100_000);
+        assert_eq!(ring.contains([point.x_nm, point.y_nm]).unwrap(), Some(true));
+        assert!(super::pour_neck(&ring, width).unwrap().is_none());
+    }
+}
+
 /// A filled pour whose connecting bridge is wider than the required width passes cleanly.
 #[test]
 fn adequate_filled_pour_bridge_passes() {
@@ -607,7 +710,7 @@ fn adequate_filled_pour_bridge_passes() {
         )
         .unwrap();
 
-    add_dumbbell_zone(&mut session, net, layer, need + 200_000);
+    add_dumbbell_zone(&mut session, net, layer, need + 200_000, 3_000_000);
     let refilled = session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
     assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
 
