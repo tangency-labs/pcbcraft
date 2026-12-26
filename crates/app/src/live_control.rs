@@ -15,7 +15,7 @@ use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
     CommandError, Session,
     board::{
-        drc,
+        drc, impedance,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
         model_states, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
@@ -53,6 +53,8 @@ mod logic_only_tests;
 mod model_states_tests;
 #[cfg(test)]
 mod reference_tests;
+#[cfg(test)]
+mod routed_impedance_tests;
 #[cfg(test)]
 mod setup_upload_tests;
 pub(super) use crate::live_editor::LiveEditor;
@@ -450,6 +452,7 @@ enum CheckKind {
     Design,
     Reference,
     Models,
+    RoutedImpedance,
 }
 
 impl CheckKind {
@@ -462,6 +465,7 @@ impl CheckKind {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
+            impedance::SOLVE_ROUTED_NET => Some(Self::RoutedImpedance),
             _ => None,
         }
     }
@@ -472,6 +476,7 @@ impl CheckKind {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
             Self::Models => model_states::INSPECT_MODEL_STATES,
+            Self::RoutedImpedance => impedance::SOLVE_ROUTED_NET,
         }
     }
 
@@ -481,6 +486,7 @@ impl CheckKind {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
             Self::Models => "Model state check",
+            Self::RoutedImpedance => "Routed net impedance solve",
         }
     }
 
@@ -493,6 +499,7 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
+            Self::RoutedImpedance => session.routed_impedance_job(params).map(|job| RemoteCheckJob::RoutedImpedance(Box::new(job))),
         }
     }
 }
@@ -771,12 +778,14 @@ enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
     Models(Box<model_states::Job>),
+    RoutedImpedance(Box<impedance::RoutedImpedanceJob>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
+    RoutedImpedance(impedance::RoutedImpedanceReport),
 }
 
 impl RemoteCheckReport {
@@ -786,6 +795,7 @@ impl RemoteCheckReport {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
+            Self::RoutedImpedance(report) => report.reply(source),
         }
     }
 }
@@ -800,6 +810,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
             Self::Models(job) => Work::source(job.as_ref()),
+            Self::RoutedImpedance(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -809,6 +820,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
             Self::Models(job) => Work::progress(job.as_ref()),
+            Self::RoutedImpedance(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -818,6 +830,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
             Self::Models(job) => Work::step(job.as_mut(), budget),
+            Self::RoutedImpedance(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -827,6 +840,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
+            Self::RoutedImpedance(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::RoutedImpedance)),
         }
     }
 
@@ -836,6 +850,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
+            Self::RoutedImpedance(job) => Work::cancellation(job.as_ref()),
         }
     }
 }
@@ -1558,9 +1573,19 @@ impl PcbApp {
                 Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision()))
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
-                    report
-                        .map(|report| report.reply(&completion.source))
-                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))
+                    let report = report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))?;
+                    let is_routed_impedance = matches!(report, RemoteCheckReport::RoutedImpedance(_));
+                    if let RemoteCheckReport::RoutedImpedance(ref routed) = report {
+                        self.session.cache_routed_impedance_geometry(routed);
+                    }
+                    let reply = report.reply(&completion.source);
+                    if is_routed_impedance && pcbcraft_mcp::live::check_reply_size(&reply).is_err() {
+                        return Err(Failure::new(
+                            ErrorCode::CapExceeded,
+                            "The routed-net impedance report exceeds the 16 MiB live reply limit. Lower `limit` and page with `offset`.",
+                        ));
+                    }
+                    Ok(reply)
                 })
             };
             if let Some(started) = prep_start {
