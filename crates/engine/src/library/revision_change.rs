@@ -135,15 +135,22 @@ fn is_release_format(format: &str) -> bool {
     format.starts_with(RECORD_FORMAT_PREFIX)
 }
 
-/// Recover only the document that declares a rejected item's identity. A bad reason or note
-/// must not hide the file diagnostic. Never use this lossy JSON view to accept an item.
+/// Recover the native identity for diagnostics only. Skip `change` entirely: an invalid
+/// Unicode escape in the note can prevent decoding the wrapper as a JSON value. Do not
+/// pick a winner if the wrapper declares more than one native document.
 pub(super) fn rejected_document(file: &str, text: &str) -> Option<serde_json::Value> {
-    let value: serde_json::Value = serde_json::from_str(text).ok()?;
-    if file.ends_with(SUFFIX) && value.get("format").and_then(serde_json::Value::as_str).is_some_and(is_release_format) {
-        serde_json::from_str(value.get("native")?.as_str()?).ok()
-    } else {
-        Some(value)
+    if file.ends_with(SUFFIX) {
+        #[derive(Deserialize)]
+        struct Envelope {
+            format: Option<String>,
+            native: Option<String>,
+        }
+        let Keyed(envelope): Keyed<Envelope> = serde_json::from_str(text).ok()?;
+        if envelope.format.as_deref().is_some_and(is_release_format) {
+            return serde_json::from_str(&envelope.native?).ok();
+        }
     }
+    serde_json::from_str(text).ok()
 }
 
 /// A suffix is not enough to opt in: older sources could use it for ordinary native items.

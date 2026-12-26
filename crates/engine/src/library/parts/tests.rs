@@ -1904,6 +1904,36 @@ fn noted_part_refusal_reports_same_reason_through_resolve_part() {
     }
 }
 
+/// A broken note must not mask a readable address, but two `native` fields do not identify
+/// one part. Keep the file error in both cases and attribute only the unambiguous one.
+#[test]
+fn noted_part_diagnostics_skip_invalid_unicode_without_guessing_between_documents() {
+    use crate::CommandError;
+
+    let mut docs = documents();
+    let native = serde_json::to_string(&docs.remove("parts/resistor.json").unwrap()).unwrap();
+    let path = "parts/resistor.pcrelease.json";
+    let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
+    let cases = [(r"\uD800", "", true), ("Two documents", r#""native":"{}","#, false)];
+    for (note, extra, attributed) in cases {
+        let wrapper = format!(r#"{{"format":"pcbcraft-library-release/1","change":{{"reason":"other","note":"{note}"}},{extra}"native":{native}}}"#);
+        docs.insert(path.into(), wrapper);
+        let mut session = crate::Session::default();
+        let loaded = session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs})).unwrap();
+        let source = loaded.as_array().unwrap().iter().find(|s| s["library"] == "parts-demo").unwrap();
+        let error = source["problems"][0].as_str().unwrap();
+        assert!(error.starts_with(path), "{error}");
+        let Err(CommandError::InvalidParams(resolve)) = session.execute("library.resolve_part", &reference) else {
+            panic!("malformed release must not resolve")
+        };
+        if attributed {
+            assert_eq!(resolve, format!("Unavailable Part parts-demo/resistor r1: {error}"));
+        } else {
+            assert_eq!(resolve, "Unavailable Part parts-demo/resistor r1.");
+        }
+    }
+}
+
 /// A model binding on the `0603` package, aligned with a quarter turn and a seating offset.
 fn bound_model() -> ModelBinding {
     serde_json::from_value(json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-0603-body","revision":1},
