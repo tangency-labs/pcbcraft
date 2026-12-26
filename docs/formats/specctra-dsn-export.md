@@ -16,8 +16,9 @@ was not derived from any other EDA tool's exporter.
   "board": "<board UUID>",
   "files": [{"name": "<project>-<board>.dsn", "contents": "(pcb ...)"}],
   "resolution": {"unit": "um", "steps_per_unit": 10},
-  "counts": {"layers": 2, "components": 2, "images": 1, "padstacks": 2, "nets": 3, "classes": 2},
-  "findings": [{"kind": "track", "count": 1, "message": "Not exported: 1 existing tracks."}]
+  "counts": {"layers": 2, "components": 2, "images": 1, "padstacks": 2, "nets": 3, "classes": 2,
+             "fixed_tracks": 0, "fixed_vias": 0},
+  "findings": [{"kind": "track", "count": 1, "message": "Not exported: 1 unlocked tracks."}]
 }}
 ```
 
@@ -43,7 +44,7 @@ their placement or pin, also with Y negated.
 | `placement` | One `place` per placed footprint, at its origin, on the `front` side at rotation 0 |
 | `library` | One `image` per distinct pin layout, named after the footprint definition, and one `padstack` per distinct set of pad lands |
 | `network` | One `net` per board net with at least two pads, listing `component-pin` references, then the `class` blocks |
-| `wiring` | Empty |
+| `wiring` | Locked tracks as `wire` and locked vias as `via`, each with its net and `(type fix)`; empty without locked copper |
 
 Each placement is written at rotation 0 on the front side, and its image already
 holds the pads in board orientation, with bottom-side pads on bottom copper. A
@@ -87,6 +88,23 @@ board-local nets. Each net's rules are resolved from its
 - A net whose class rules conflict is written in the `default` class and
   reported as `class_rules`.
 
+### Locked copper
+
+[Lock](../pcb/locks.md) the tracks and vias that an autorouter must keep, such as a
+power trunk, a crystal or a pair you routed by hand. Each locked track is written as a
+two-point `path` on its layer with its width, and each locked via as a reference to a
+padstack of its diameter and drill. In the Specctra language, a `fix` wire or via cannot
+be altered, and the router does not route to it. It still connects to the net's pads.
+Lock complete connections, therefore, and leave a stub that the router has to continue
+unlocked. `fixed_tracks` and `fixed_vias` in `counts` say how many
+were written.
+
+The net is the one that the track or via reaches through pads and other routed copper;
+zone fill is not considered. Locked copper on no exported net, such as an unconnected
+piece or one on a net with a single pad, is not written and is reported as
+`locked_copper`. On a board with teardrops this applies to all locked copper. The router
+does not see reported copper and may route across it.
+
 ### Names
 
 Names are written bare when they start with a letter or `_` and contain only
@@ -104,7 +122,9 @@ Nothing is dropped silently. A Board Outline with arc edges is refused. These ar
 
 | Kind | Content |
 | --- | --- |
-| `track`, `arc`, `via`, `teardrop` | Existing copper; the `wiring` section is empty, so locked copper is not written as fixed wiring yet |
+| `track`, `via` | Unlocked tracks and vias, which the router is free to replace |
+| `locked_copper` | Locked tracks and vias on no exported net, or on a board whose nets cannot be resolved because of teardrops |
+| `arc`, `teardrop` | Circular tracks, which cannot be locked, and teardrops |
 | `zone`, `pour_keepout`, `footprint_rule_area` | Zones and keepouts; Specctra keepouts are a follow-up |
 | `outline_contour`, `open_outline` | Further closed outline contours (cut-outs or separate pieces) and open outline paths |
 | `net_tie` | Copper bridges of net ties inside footprints, which belong to no pad |
@@ -120,4 +140,5 @@ Nothing is dropped silently. A Board Outline with arc edges is refused. These ar
 The text depends only on the board: the same board gives byte-identical
 output, including after saving and reopening it. Layers follow the stack order,
 placements and images follow the board's footprint order, nets follow the
-board's net order, and classes follow their rule values.
+board's net order, classes follow their rule values, and fixed wiring follows
+the board's track and via order.
