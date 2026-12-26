@@ -111,7 +111,8 @@ Whole-project inspection includes each bus label's name and range.
 `schematic.inspect_bus_members` takes its `id` and the sheet UUID when the
 project has multiple sheets. It returns the label's members in range order,
 with the net each one joins on that sheet. A member has a `null` net when no
-ordinary label, hierarchical label or power symbol of that name exists there.
+ordinary label, hierarchical label, power symbol or sheet pin of that name
+exists there.
 
 ### Bus wires and entries
 
@@ -133,7 +134,11 @@ placed on a wire end marked no-connect; remove the mark first.
 
 A bus never merges nets and never connects to a pin, wire, junction or label.
 Each entry reaches the member whose net its wire is on, so name the wire with an
-ordinary label such as D3, as for a bus label alone. Inspection and the
+ordinary label such as D3, as for a bus label alone, or run it to a sheet pin
+named D3 on that sheet. A sheet pin supplies the member only when no label,
+hierarchical label or power symbol on that sheet has the same name; otherwise
+that anchor's net is the member. If several sheet pins have the name, the first
+sheet symbol's pin is used. Inspection and the
 electrical rules check report what does not fit:
 
 | Rule | Severity | Meaning |
