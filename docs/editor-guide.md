@@ -219,7 +219,9 @@ filter buttons above the cards limit them: **Light** or **Dark**, **Standard** o
 leave with the other filters kept. Click a button again to turn it off. When no
 theme matches, the picker says so; **Clear filters** shows every theme again.
 Filters only change which cards show, never the theme in use, and they are not
-saved.
+saved. The two buttons beside
+the filters show the cards as a **Carousel**, one row with arrows, or as a **Grid**,
+which is the default. That choice lasts while the app runs.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
@@ -228,6 +230,7 @@ the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
 the live targets `preferences:theme:<id>` and `preferences:theme_import`. The
+layout buttons are `preferences:theme_layout:carousel` and `:grid`, and the
 filter buttons are `preferences:theme_filter:light`, `:dark`, `:standard`,
 `:high_contrast` and `:imported`.
 
