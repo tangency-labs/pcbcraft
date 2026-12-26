@@ -346,9 +346,12 @@ every setting is the default, and an empty record is refused.
 | `rotation` | Integer 0…359, counterclockwise degrees | 0 |
 | `size` | `height_nm` 1…10,000,000 and `stroke_width_nm` 1…half the height (so `height_nm` is at least 2) | 1.0 mm high, 0.15 mm stroke |
 
-The body centre is the centre of the bounding box of the definition's fabrication
-graphics and artwork, including shapes on the fabrication technical layers. Without
-fabrication geometry it is the centre of the pads, holes and non-plated slots, and otherwise the footprint origin, clamped within ±100 mm. A pad
+The body centre is the centre of the bounding box of the definition's mounting-side
+fabrication graphics and artwork, including shapes on the mounting-side fabrication
+technical layer (opposite-side fabrication artwork does not bound the body). Without
+mounting-side fabrication geometry it is the centre of the courtyard graphics and
+artwork. Without either it is the centre of the pads, holes and non-plated slots, and
+otherwise the footprint origin, clamped within ±100 mm. A pad
 counts with its copper outline, including the rounded ends of an oval and the
 rounded corners of a rounded rectangle at any rotation. The Footprint Editor
 canvas previews `REF` with the resolved settings on the fabrication layer. This
@@ -523,7 +526,11 @@ other fields or project state.
   dimension, a circular land has equal dimensions, and a plated drill is smaller
   than both land dimensions. A plated slot must have copper around its entire
   outline, including both ends; the board annular-ring rule checks the minimum
-  remaining margin.
+  remaining margin. Loading accepts any positive ring around a circular drill;
+  `library.check` warns about plated drill or slot rings below 0.050 mm, rings
+  around non-plated holes below 0.150 mm and resolved paste apertures with an
+  area ratio of 0.66 or less. Through-hole pads have no default paste aperture;
+  explicit paste shapes or windowed paste openings on either side are measured.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.

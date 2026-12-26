@@ -17,7 +17,9 @@ use serde_json::Value;
 
 #[cfg(test)]
 use crate::schematic::GRID_NM;
-use crate::schematic::{ElectricalType, PinDefinition, Point, Shape, SymbolDefinition, SymbolUnit, TextAlign, check_value, legacy_pin_offset};
+use crate::schematic::{
+    ElectricalType, PinDefinition, Point, Shape, SwapGroups, SymbolDefinition, SymbolUnit, TextAlign, check_value, legacy_pin_offset,
+};
 
 #[cfg(test)]
 mod bundled_tests;
@@ -97,6 +99,8 @@ pub const SYMBOL_FORMAT_V9: &str = "pcbcraft-symbol/9";
 pub const SYMBOL_FORMAT_V10: &str = "pcbcraft-symbol/10";
 /// Native symbol definitions with semiconductor models and ordered terminal mappings.
 pub const SYMBOL_FORMAT_V11: &str = "pcbcraft-symbol/11";
+/// Format 11 (and optional format 12 swap groups) for a saved Project-only symbol, which also records its exact origin address and revision.
+pub const SYMBOL_FORMAT_V13: &str = "pcbcraft-symbol/13";
 
 /// Solver-independent identity of a supported schematic primitive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +150,22 @@ pub struct SimulationBinding {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// Resolve legacy shipped models before a Project-only fork replaces their identity.
+/// From format 10 onward, only an explicit binding selects a model.
+pub fn simulation_binding(definition: &SymbolDefinition) -> Option<SimulationBinding> {
+    if definition.format_version >= 10 {
+        return definition.simulation.clone();
+    }
+    let model = match (definition.library.as_str(), definition.id.as_str(), definition.revision()) {
+        ("simulation", "voltage-source", 1) | ("simulation-demo", "voltage-pulse", 1) => SimulationModel::VoltageSource,
+        ("simulation", "current-source", 1) => SimulationModel::CurrentSource,
+        ("basic-components", "resistor" | "resistor-iec", _) => SimulationModel::Resistor,
+        ("basic-components", "capacitor", _) => SimulationModel::Capacitor,
+        _ => return None,
+    };
+    Some(SimulationBinding { model, terminals: vec!["1".into(), "2".into()], parameters: BTreeMap::new() })
+}
+
 pub const MAX_SIMULATION_PARAMETERS: usize = 128;
 
 /// Model parameters admit only names and finite SPICE scalars.
@@ -168,6 +188,10 @@ pub fn validate_simulation_parameters(parameters: &BTreeMap<String, String>) -> 
     }
     Ok(())
 }
+
+/// Native symbols with explicit groups of interchangeable pins or gates.
+pub const SWAP_GROUP_FORMAT: &str = "pcbcraft-symbol/12";
+pub(crate) const SWAP_GROUP_FORMAT_VERSION: u8 = 12;
 
 /// Electrical roles survive copying and never follow from an item or library name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +357,8 @@ struct SymbolFile {
     source: Option<crate::board::definition::Source>,
     #[serde(default, deserialize_with = "crate::persistence::present")]
     simulation: Option<SimulationBinding>,
+    #[serde(default)]
+    swap_groups: SwapGroups,
     terminals: Vec<TerminalFile>,
     units: Vec<UnitFile>,
 }
@@ -396,10 +422,10 @@ struct PinFile {
 
 /// Parse and check one symbol file.
 ///
-/// The file must use one of formats 1–11 with no unknown fields.
+/// The file must use one of formats 1–12 with no unknown fields.
 /// Version 2 validates explicit electrical roles and instance defaults; version 3 adds an explicit category binding.
 /// A symbol has up to 1,024 logical terminals, each with a unique ID of 1 to 8 letters, digits, `+`, `-` or `_`.
-/// Formats 1–3 contain one unit; formats 4–11 support up to 32 units sharing the logical terminal table.
+/// Formats 1–3 contain one unit; formats 4–12 support up to 32 units sharing the logical terminal table.
 /// Format 5 adds alternate functions. Each unit has at most one appearance per terminal.
 /// Formats 1–5 require a nonempty unit and pins on the 1.27 mm grid within 12.7 mm of the origin.
 /// Format 6 permits pinless units and exact pin coordinates within 100 mm of the origin.
@@ -407,22 +433,74 @@ struct PinFile {
 /// Format 8 widens the reach of pins, lead ends and drawings from 100 mm to 500 mm.
 /// Format 9 keeps format 8 and adds an optional `source` provenance record, validated as a
 /// footprint's; earlier formats refuse the field.
+/// Format 12 is format 11 plus required authored swap groups, checked against the logical terminals
+/// and unit drawings.
 /// Drawings have at most 256 strokes within
 /// that reach of the center. Errors name the first problem found.
 pub fn parse_symbol(text: &str) -> Result<SymbolDefinition, String> {
-    let value: Value = serde_json::from_str(text).map_err(|error| format!("invalid symbol JSON: {error}"))?;
-    parse_symbol_value(value)
+    let value = parse_symbol_json(text.as_bytes()).map_err(|error| format!("invalid symbol JSON: {error}"))?;
+    parse_symbol_mode(value, false, false)
 }
 
-/// [`parse_symbol`] for a symbol already read as JSON, such as a project's saved copy. The
-/// definition's `library` is left empty for the caller to fill in.
-fn parse_symbol_value(value: Value) -> Result<SymbolDefinition, String> {
-    parse_symbol_mode(value, false)
+/// Parse standalone and pinned symbol JSON without letting map normalization hide duplicate
+/// swap declarations. The typed pass leaves unrelated fields for the version-aware reader.
+pub(crate) fn parse_symbol_json(bytes: &[u8]) -> Result<Value, String> {
+    #[derive(Deserialize)]
+    struct Declaration<'a> {
+        #[serde(borrow)]
+        swap_groups: Option<&'a serde_json::value::RawValue>,
+    }
+    let declaration: Declaration<'_> = serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+    if let Some(raw) = declaration.swap_groups
+        && let Err(error) = serde_json::from_str::<SwapGroups>(raw.get())
+    {
+        // Keep the specific shape diagnostics, but never accept a failed typed parse.
+        let shape = serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
+        validate_swap_groups_json(&shape)?;
+        return Err(error.to_string());
+    }
+    serde_json::from_slice(bytes).map_err(|error| error.to_string())
+}
+
+/// Validate raw JSON shape for `swap_groups` so both symbol and editable-item decoders reject
+/// empty objects, positional arrays, and explicit empty `pins`/`gates` arrays before typed deserialization.
+pub(crate) fn validate_swap_groups_json(swap_groups: &Value) -> Result<(), String> {
+    let Some(object) = swap_groups.as_object() else {
+        return Err("`swap_groups` must be an object".into());
+    };
+    if object.is_empty() {
+        return Err("the swap-group format requires at least one declared group".into());
+    }
+    if let Some(pins) = object.get("pins") {
+        let Some(groups) = pins.as_array() else {
+            return Err("`swap_groups.pins` must be an array".into());
+        };
+        if groups.is_empty() {
+            return Err("`swap_groups.pins` must contain at least one group when present".into());
+        }
+    }
+    if let Some(gates) = object.get("gates") {
+        let Some(groups) = gates.as_array() else {
+            return Err("`swap_groups.gates` must be an array".into());
+        };
+        if groups.is_empty() {
+            return Err("`swap_groups.gates` must contain at least one group when present".into());
+        }
+        for group in groups {
+            if let Some(members) = group.as_array()
+                && members.iter().any(|member| !member.is_object())
+            {
+                return Err("each gate swap group member must be an object".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Legacy drafts may temporarily have no pins. Format 6 also allows published pinless units.
+/// Format 13 is reserved for a saved Project-only symbol with validated origin provenance.
 /// More than [`MAX_TERMINALS`] terminals is refused with the limit and the count.
-fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, String> {
+fn parse_symbol_mode(value: Value, draft: bool, project_origin: bool) -> Result<SymbolDefinition, String> {
     let format_version = match value["format"].as_str() {
         Some(SYMBOL_FORMAT) => 1,
         Some(SYMBOL_FORMAT_V2) => 2,
@@ -435,6 +513,9 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         Some(SYMBOL_FORMAT_V10) => 10,
         Some(SYMBOL_FORMAT_V11) => 11,
         Some(SYMBOL_FORMAT_V9) => 9,
+        Some(SWAP_GROUP_FORMAT) => SWAP_GROUP_FORMAT_VERSION,
+        Some(SYMBOL_FORMAT_V13) if project_origin => 13,
+        Some(SYMBOL_FORMAT_V13) => return Err("pcbcraft-symbol/13 requires saved Project-only origin provenance".into()),
         _ => return Err("unsupported symbol format".into()),
     };
     if format_version == 1 && (value.get("behavior").is_some() || value.get("defaults").is_some()) {
@@ -457,7 +538,16 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
     if format_version < 11 && value["simulation"].get("parameters").is_some() {
         return Err("Simulation model parameters require pcbcraft-symbol/11.".into());
     }
+    if let Some(swap_groups) = value.get("swap_groups") {
+        if format_version < SWAP_GROUP_FORMAT_VERSION {
+            return Err(format!("swap groups require {SWAP_GROUP_FORMAT}"));
+        }
+        validate_swap_groups_json(swap_groups)?;
+    }
     let file: SymbolFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    if format_version == SWAP_GROUP_FORMAT_VERSION && file.swap_groups.is_empty() {
+        return Err("the swap-group format requires at least one declared group".into());
+    }
     if format_version == 3 && file.category.is_none() {
         return Err("pcbcraft-symbol/3 requires an explicit category binding".into());
     }
@@ -525,7 +615,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         }
     }
     if file.units.is_empty() || file.units.len() > 32 || (format_version < 4 && file.units.len() != 1) {
-        return Err("formats 1–3 require one unit; formats 4–11 support 1 to 32 units".into());
+        return Err("formats 1–3 require one unit; formats 4–13 support 1 to 32 units".into());
     }
     let reach_nm = symbol_reach_nm(format_version);
     let mut unit_ids = BTreeSet::new();
@@ -600,6 +690,9 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
                 .ok_or_else(|| format!("terminal {} needs exactly one pin in at least one unit", terminal.id))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if !file.swap_groups.is_empty() {
+        file.swap_groups.validate(&pins, &units)?;
+    }
     Ok(SymbolDefinition {
         format_version,
         behavior: file.behavior,
@@ -616,6 +709,7 @@ fn parse_symbol_mode(value: Value, draft: bool) -> Result<SymbolDefinition, Stri
         value: file.default_value,
         pins,
         units,
+        swap_groups: file.swap_groups,
     })
 }
 
@@ -650,11 +744,12 @@ fn read_saved_mode(value: Value, draft: bool) -> Result<Arc<SymbolDefinition>, S
         _ => return Err("a saved symbol definition needs its `library` ID".to_owned()),
     };
     check_id(&library).map_err(|error| format!("library {error}"))?;
-    let provenance = fields.remove("provenance").map(serde_json::from_value::<sources::Provenance>).transpose().map_err(|e| e.to_string())?;
-    if let Some(provenance) = &provenance {
-        provenance.validate()?;
+    let provenance = fields.remove("provenance").map(sources::Provenance::from_json).transpose()?;
+    let project_origin = provenance.as_ref().is_some_and(|record| record.origin.is_some());
+    if project_origin && fields.get("format").and_then(Value::as_str) != Some(SYMBOL_FORMAT_V13) {
+        return Err("Project-only origin provenance requires pcbcraft-symbol/13".into());
     }
-    let mut definition = parse_symbol_mode(Value::Object(fields), draft)?;
+    let mut definition = parse_symbol_mode(Value::Object(fields), draft, project_origin)?;
     definition.provenance = provenance;
     definition.library = library;
     let basic = if definition.library == "starter" { compatibility::starter() } else { basic_components() };
@@ -680,6 +775,7 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
         category,
         source,
         simulation,
+        swap_groups,
         terminals,
         units,
     } = saved_copy(definition);
@@ -697,6 +793,7 @@ pub(crate) fn write_saved_copy(bytes: &mut Vec<u8>, definition: &SymbolDefinitio
         category,
         source,
         simulation,
+        swap_groups,
     })?;
     // The header object stays open so the lists below continue it.
     let header = header.strip_suffix('}').unwrap_or(&header);
@@ -749,6 +846,8 @@ struct SavedHeader<'a> {
     source: Option<&'a crate::board::definition::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     simulation: Option<&'a SimulationBinding>,
+    #[serde(skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: &'a SwapGroups,
 }
 
 /// The saved form of a symbol in a project: its library ID, then the same fields as its
@@ -769,6 +868,7 @@ pub(crate) fn saved_copy(definition: &SymbolDefinition) -> SavedSymbol<'_> {
         name: &definition.name,
         reference_prefix: &definition.reference_prefix,
         default_value: &definition.value,
+        swap_groups: definition.swap_groups(),
         terminals: definition
             .pins
             .iter()
@@ -828,6 +928,8 @@ pub(crate) struct SavedSymbol<'a> {
     source: Option<&'a crate::board::definition::Source>,
     #[serde(skip_serializing_if = "Option::is_none")]
     simulation: Option<&'a SimulationBinding>,
+    #[serde(skip_serializing_if = "SwapGroups::is_empty")]
+    swap_groups: &'a SwapGroups,
     terminals: Vec<SavedTerminal<'a>>,
     units: Vec<SavedUnit<'a>>,
 }
@@ -916,7 +1018,7 @@ fn shape(file: ShapeFile, reach_nm: i64) -> Result<Shape, String> {
 
 /// IDs are 1 to 64 lowercase letters, digits and inner hyphens, so they read well in project
 /// files and command parameters.
-fn check_id(id: &str) -> Result<(), String> {
+pub(crate) fn check_id(id: &str) -> Result<(), String> {
     let valid = (1..=64).contains(&id.len())
         && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         && !id.starts_with('-')

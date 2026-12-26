@@ -24,7 +24,7 @@
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
 - edit references, values, component fields and footprint assignments on several components as
   one undo step, with a dry run listing every change (`part.set_fields`).
-- a component table (Analyze → Reports → Fields) with one row per physical component,
+- a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
 - mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
@@ -117,6 +117,9 @@
 - `schematic.route_wire` (MCP) joins two pins with a wire routed around symbol bodies, labels,
   other pins and wires, reports each crossing it makes and whether it joins two named nets, and
   refuses when no clear route exists near the pins; `dry_run` previews the report.
+- Placing or moving a part connects pins that land exactly on another part's pin, with the pins
+  marked while dragging. Joining two nets asks first (`connect_pins` and `join_nets` in MCP), and
+  so does moving or resizing a sheet symbol, or moving a sheet pin, onto another net.
 - **Join at Crossing** on two selected wires connects them at one ordinary crossing with a
   junction, after a preview of the nets that join (`schematic.join_wires`, with `dry_run`).
 - A selected wire’s **Net appearance** in Properties sets the color and width for all wires on
@@ -227,23 +230,24 @@ findings, including unmarked dangling wire ends. Marker edits preserve the actua
 netlist and physical DRC findings. Marked targets block new wires and endpoint
 attachments through both GUI and MCP until the mark is removed; automatic wire
 hover/start is suppressed throughout their magnetic target area. The on-demand ERC report
-(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs a shared rule registry
-covering unconnected pins, dangling wire ends and no-connect markers on both (`no_connect`),
-[bus names and entries](../schematic/net-labels.md#bus-wires-and-entries) (`bus`),
-[unmatched hierarchical labels](../schematic/hierarchical-sheets.md) on sheets without a
-parent placement (`hierarchy_pairing`), wired or named inputs without a driver
-(`undriven_input`), conflicting physical drivers (`multiply_driven`), connected pins whose effective electrical type is
-`no_connect` (`no_connect_pin_connected`), and nets carrying more than one authored label
-or power name (`net_names`), showing the resolved name and rule with jump links to each
-listed location. It also reports case-only differences and exact local/global label reuse
-(`label_names`). The same check can report a global label with no matching global
-label or power symbol as a warning or error (ignored by default). Driver conflicts use the symmetric default
-[pin-type conflict table](../schematic/erc-pin-conflict-table.md), reporting the highest
-severity per net. Use **Show** to navigate to a receiver or conflicting driver.
-Independent parent sheet-pin mismatch checks, other type-conflict and
-power-driver evaluation, boundary direction checks, duplicate child sheet-name checks,
-project storage and GUI grid editing remain follow-up work
-(#47/#245/#243).
+(**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
+[bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries), an
+[unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
+without a parent placement. It also warns once per wired or named net with input pins but no
+[driving pin](../automation/board-commands.md#electrical-rules-check), and checks pairs of physical driver types
+against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
+one warning or error per conflicting net. Use **Show** to navigate to a receiver
+or a conflicting driver. The `pin_conflict` rule also reports each conflicting type
+pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
+[part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
+[one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+It also flags connected library `no_connect` pins, nets with multiple authored labels or power names,
+and case-only differences or exact local/global label reuse (`label_names`).
+The same check can report a global label with no matching global label or power symbol as a warning or error (ignored by default).
+Each net-name warning shows the resolved name and offers navigation to the listed placements.
+Independent parent sheet-pin mismatch checks, missing power drivers,
+boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
+and incremental rechecking remain follow-up work (#47/#245/#243).
 
 [Shared readable net names](../schematic/net-labels.md#generated-names-and-copper-labels)
 cover schematic browsing, Rules, PCB inspection and fitted pad/via/track overlays.

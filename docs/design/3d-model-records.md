@@ -203,6 +203,35 @@ R(a, b, c) = Rx(a) · Ry(b) · Rz(c)        (column vectors, p' = R · p)
 This is the same rotation as Z, then Y, then X about fixed axes. It is not X,
 then Y, then Z about fixed axes.
 
+### Imported footprint bodies
+
+A footprint's `imported_body_models` entries (set with the `library_edit`
+operation `set_footprint_assets`) also take `rotation_mdeg` as
+`{ "x", "y", "z" }`, each a whole number of millidegrees from 0 to 359,999,
+and turn the body about all three axes. Which order applies depends on the
+body:
+
+- **The linked library default** (asset `pcbcraft-default-step`, written by the
+  footprint's 3D model chooser) uses the native rotation above,
+  `Rx(a) · Ry(b) · Rz(c)`.
+- **Every other imported body**, such as one imported from a KiCad footprint or
+  added directly with `set_footprint_assets`, stores the inverse rotation:
+
+  ```text
+  R = Rz(−c) · Ry(−b) · Rx(−a)        (column vectors, p' = R · p)
+  ```
+
+  This is X, then Y, then Z about the fixed model axes, each turned clockwise
+  as seen from the positive end of its axis. It is the transpose of the native
+  rotation with the same angles.
+
+`offset` is applied after the rotation in both cases, as `A = T(offset) · R`.
+For example, a connector drawn lying with its mating axis along model +X
+stands up, mating axis away from the board, with `{ "x": 0, "y": 90000, "z": 0 }`
+on an imported body and `{ "x": 0, "y": 270000, "z": 0 }` on the linked default.
+The 3D model chooser converts between the two forms with the exact inverse
+rotation, so a compound turn previews as the board shows it.
+
 ### Component pose
 
 A placed footprint at board position `(x, y)`, with rotation `r` whole degrees
@@ -334,10 +363,13 @@ they are mutually exclusive:
 | `hash_mismatch` | Bytes are present but their SHA-256 or size differs |
 | `kernel_unavailable` | The bytes match, but this build has no geometry kernel to read them, as in the browser |
 | `unreadable` | The bytes match, but the STEP reader refused the file or at least one solid in it; the report names each refused entity |
-| `bound` | The bytes match and the reader accepted every solid: the geometry is usable |
+| `bound` | The bytes match and the reader accepted every solid: the 3D views can show it |
 
 A partial read is never used: if any solid is refused, the model is
-`unreadable` and contributes no body.
+`unreadable` and contributes no body. The verdict comes from the display reader
+(`read_step_preview`), which fits an edge that has no closed-form curve on its
+surface within the file's tolerance. The exact reader can still refuse such a
+model, so an export reads it again, as the consumer table below describes.
 
 `pcb.inspect_model_states` reports these states for one board, in board order:
 each row names the footprint, its component and reference, the state, the bound
@@ -353,7 +385,7 @@ the libraries, as Embed leaves it linked.
 | Consumer | Behaviour |
 | --- | --- |
 | 3D view | Draws `bound` bodies only. Every other component is listed in the coverage report with its state and drawn without a body |
-| STEP export, `board/1` | Check [redistribution](#redistribution) first: a `not_allowed` or `unknown` model is listed with its pose and that reason, and its bytes are neither read nor verified, so a mismatch in them never affects the output. For the remaining models, `bound` bodies are written and every other component is listed with its pose and state without a body. A `hash_mismatch` in a model that would be written refuses the whole output, as RFC #444 section 6.7 describes for `board/1`, and leaves any previous file in place |
+| STEP export, `board/1` | Check [redistribution](#redistribution) first: a `not_allowed` or `unknown` model is listed with its pose and that reason, and its bytes are neither read nor verified, so a mismatch in them never affects the output. The remaining `bound` models are read again with the exact reader (`read_step`), and the bodies of each model it reads without refusing a solid are written. A `bound` model it refuses, such as a pin cut at an angle that only the display reader can fit, is listed with its pose, the state `bound` and the exact reader's reason, without a body; the rest of the output is still written. Every other component is listed with its pose and state without a body. A `hash_mismatch` in a model that would be written refuses the whole output, as RFC #444 section 6.7 describes for `board/1`, and leaves any previous file in place |
 | Without a kernel | STEP export and `board/1` refuse the whole output with `kernel_unavailable` rather than write a file without bodies |
 
 An embedded project reopens offline with all its models. A linked project reopens

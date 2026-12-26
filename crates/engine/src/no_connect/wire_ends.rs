@@ -204,7 +204,9 @@ impl Project {
 
     /// Report each unmarked free end separately. Marking an end suppresses only that warning;
     /// actual pin connectivity and other ERC/DRC rules remain authoritative.
-    pub(super) fn check_wire_no_connects(&self, report: &mut Report) {
+    /// Findings `screen` covers are left out.
+    pub(super) fn check_wire_no_connects(&self, report: &mut Report, screen: &mut Screen) {
+        let graph = self.borrowed_electrical_connectivity();
         for (index, sheet_doc) in self.sheets.iter().enumerate() {
             if sheet_doc.junctions.is_empty() {
                 continue;
@@ -229,8 +231,36 @@ impl Project {
                     continue;
                 }
                 let Some(wire) = owners.get(&id) else { continue };
+                let target = WireTarget { junction: format!("junction-{id}") };
+                let appearance = WireAppearance { sheet, wire: wire.clone(), at };
                 // A bus entry connects the end it touches, so a mark there conflicts.
-                report.wire_end(id, marked, free && !view.on_bus_entry(at), WireAppearance { sheet, wire: wire.clone(), at });
+                let rule = if marked { (!free || view.on_bus_entry(at)).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
+                if marked {
+                    report.total_markers += 1;
+                    if report.markers.len() + report.wire_markers.len() < MAX_FINDINGS {
+                        report.wire_markers.push(WireMarker {
+                            target: target.clone(),
+                            appearance: appearance.clone(),
+                            issues: rule.into_iter().collect(),
+                        });
+                    }
+                }
+                if let Some(rule) = rule {
+                    let key = format!("{rule}/{}", target.junction);
+                    let circuit = || {
+                        let net = graph.net_index_for_endpoint(WireEndpoint::Junction(id));
+                        net.map(|net| waivers::counted(graph.net_names(net), waivers::pins_on_net(self, graph, net))).unwrap_or_default()
+                    };
+                    let finding = WireFinding { key: key.clone(), rule, severity: if marked { "error" } else { "warning" }, target, appearance };
+                    if screen.covers(&key, None, circuit, || waivers::Finding::WireEnd(finding.clone())) {
+                        continue;
+                    }
+                    report.total_findings += 1;
+                    report.total_errors += usize::from(marked);
+                    if report.findings.len() + report.wire_findings.len() < MAX_FINDINGS {
+                        report.wire_findings.push(finding);
+                    }
+                }
             }
         }
     }

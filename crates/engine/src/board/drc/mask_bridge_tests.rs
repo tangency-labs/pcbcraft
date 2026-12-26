@@ -26,6 +26,15 @@ use std::{collections::BTreeSet, sync::Arc};
 
 const MM: i64 = 1_000_000;
 
+/// A merged mask opening on two nets for the report schema inventory.
+pub(super) fn report_board() -> Session {
+    let mut s = resistors_board(2, 2, 4 * MM, false);
+    let a = pad_info(&s, 0, 0).2;
+    let b = pad_info(&s, 1, 0).2;
+    add_mask_strip(&mut s, Side::Front, a, b, 400_000);
+    s
+}
+
 /// Find a board layer UUID by purpose and optional side.
 fn layer_id(s: &Session, purpose: LayerPurpose, side: Option<Side>) -> Uuid {
     view(s).layers().into_iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id
@@ -735,4 +744,37 @@ fn resumable_job_matches_sync_across_budgets_and_preserves_source() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
     let reopened = decode_documents(&before).unwrap();
     assert_eq!(serde_json::to_value(reopened.board_view(view(&s).target).unwrap().check_design(Rules::default())).unwrap(), sync);
+}
+
+/// A waived bridge leaves the counts like other findings, on the synchronous check and on every
+/// job budget, while a second bridge still counts. Undo brings the waived bridge back.
+#[test]
+fn a_waived_bridge_leaves_the_count_and_another_still_counts() {
+    let mut s = resistors_board(4, 2, 4 * MM, false);
+    let pads: Vec<Point> = (0..4).map(|index| pad_info(&s, index, 0).2).collect();
+    add_mask_strip(&mut s, Side::Front, pads[0], pads[1], 400_000);
+    add_mask_strip(&mut s, Side::Front, pads[2], pads[3], 400_000);
+    let board = view(&s).target.board;
+    let before = s.check_design(&json!({"board":board})).unwrap();
+    assert_eq!(before["counts"]["solder_mask_bridge"], 2, "{before:#}");
+    let bridge = before["violations"].as_array().unwrap().iter().find(|finding| finding["kind"] == "solder_mask_bridge").unwrap().clone();
+
+    s.apply(
+        super::waivers::WAIVE_FINDING,
+        &json!({"board":board,"finding":bridge,"reason":"Gang opening agreed with the assembler","expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let after = s.check_design(&json!({"board":board})).unwrap();
+    assert_eq!(after["counts"]["solder_mask_bridge"], 1, "{after:#}");
+    assert_eq!(after["total"].as_u64(), before["total"].as_u64().map(|total| total - 1));
+    assert_eq!(after["waived"][0]["finding"], bridge);
+    assert!(after.get("stale_waivers").is_none(), "{after:#}");
+    for budget in [1, 7, 4096] {
+        let mut job = s.design_check_job(&json!({"board":board})).unwrap();
+        while !job.step(budget) {}
+        assert_eq!(json!(job.take_report().unwrap()), after, "budget {budget}");
+    }
+
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.check_design(&json!({"board":board})).unwrap(), before);
 }

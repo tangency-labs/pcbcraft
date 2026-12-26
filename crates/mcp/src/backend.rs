@@ -22,8 +22,11 @@ use pcbcraft_engine::{
 use serde_json::{Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::timing::{EditorTiming, elapsed_ns};
-use crate::{Failure, timing::PhaseDetails};
+use crate::timing::{EditorTiming, duration_ns, elapsed_ns};
+use crate::{
+    Failure,
+    timing::{PhaseDetails, StepTiming},
+};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -166,7 +169,7 @@ impl Catalog {
 }
 
 /// Something that answers `engine.commands`, `engine.execute`, `project.inspect`,
-/// `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
+/// `project.inspect_page`, `project.cross_probe`, `project.resolve_counterparts` and `editor.inspect`.
 pub trait Backend {
     /// Run an engine or project operation and return its result or a coded tool error.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure>;
@@ -204,11 +207,24 @@ pub trait Backend {
         }
         self.call("engine.execute", request).map(|result| (result, Vec::new()))
     }
+    /// Whether this backend offers the headless ordered-batch tool (`engine.execute_batch`).
+    fn supports_execute_batch(&self) -> bool {
+        false
+    }
+    /// Run an ordered list of allowlisted commands as one transaction (`engine.execute_batch`),
+    /// returning the batch outcome alongside any publication warnings (such as `model_not_embedded`).
+    fn execute_batch(&mut self, _params: Value, _cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in headless sessions in this release"))
+    }
     /// Enable or disable per-phase backend timing. Off by default.
     fn set_timing_enabled(&mut self, _enabled: bool) {}
     /// Take and clear the phase timings recorded during the most recent backend call, if any.
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         None
+    }
+    /// Take and clear per-step timings from the most recent `engine.execute_batch` call.
+    fn take_step_timings(&mut self) -> Vec<StepTiming> {
+        Vec::new()
     }
 }
 
@@ -639,12 +655,15 @@ pub struct Headless {
     session: Session,
     api_version: u32,
     deprecations: &'static [Deprecation],
+    #[cfg(not(target_arch = "wasm32"))]
+    check: crate::design_check::HeadlessJob,
     save_as: Option<SaveAs>,
     save: Option<Save>,
     versions: Option<ProjectVersions>,
     read_copy: Option<ReadCopy>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
+    last_step_timings: Vec<StepTiming>,
 }
 
 impl Default for Headless {
@@ -653,12 +672,15 @@ impl Default for Headless {
             session: Session::default(),
             api_version: COMMAND_API_VERSION,
             deprecations: DEPRECATIONS,
+            #[cfg(not(target_arch = "wasm32"))]
+            check: Default::default(),
             save_as: None,
             save: None,
             versions: None,
             read_copy: None,
             timing_enabled: false,
             last_timing: None,
+            last_step_timings: Vec::new(),
         }
     }
 }
@@ -789,6 +811,15 @@ impl Headless {
 impl Backend for Headless {
     /// Apply the requested command and return either inspection or the resulting revision.
     fn call(&mut self, method: &str, params: Value) -> Result<Value, Failure> {
+        self.last_step_timings.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.check.discard_expired();
+            if method == crate::design_check::METHOD {
+                self.last_timing = None;
+                return self.check.call(&self.session, &params);
+            }
+        }
         if !self.timing_enabled {
             return self.call_untimed(method, params);
         }
@@ -806,6 +837,55 @@ impl Backend for Headless {
         }
     }
 
+    fn supports_execute_batch(&self) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+    }
+
+    fn execute_batch(&mut self, params: Value, cancelled: Arc<std::sync::atomic::AtomicBool>) -> Result<(Value, Vec<Value>), Failure> {
+        self.last_timing = None;
+        self.last_step_timings.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use pcbcraft_engine::plugin_host::{self, BatchFailure, BatchOutcome, BatchTimings};
+            let map_result = |res: Result<BatchOutcome, BatchFailure>| match res {
+                Ok(outcome) => {
+                    let body = outcome.to_json();
+                    Ok((body, outcome.warnings))
+                }
+                Err(err) => Err(Failure::new(err.code, err.message).with_details(err.details)),
+            };
+            if self.timing_enabled {
+                let total_start = Instant::now();
+                let mut batch_timings = BatchTimings::default();
+                let result = plugin_host::execute_batch_cancellable(&mut self.session, &params, Some(&mut batch_timings), cancelled);
+                let total_ns = elapsed_ns(total_start);
+                let batch_begin_ns = duration_ns(batch_timings.begin);
+                let batch_steps_ns = duration_ns(batch_timings.steps_total);
+                let batch_commit_ns = duration_ns(batch_timings.commit);
+                let phases_sum = batch_begin_ns.saturating_add(batch_steps_ns).saturating_add(batch_commit_ns);
+                self.last_timing = Some(PhaseDetails {
+                    execute_ns: total_ns.saturating_sub(phases_sum),
+                    batch_begin_ns,
+                    batch_steps_ns,
+                    batch_commit_ns,
+                    ..PhaseDetails::default()
+                });
+                self.last_step_timings = batch_timings
+                    .steps
+                    .into_iter()
+                    .map(|step| StepTiming { index: step.index, command: step.command, ns: duration_ns(step.duration), ok: step.ok })
+                    .collect();
+                return map_result(result);
+            }
+            map_result(plugin_host::execute_batch_cancellable(&mut self.session, &params, None, cancelled))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (params, cancelled);
+            Err(Failure::new(ErrorCode::Unavailable, "ordered batches (`engine.execute_batch`) run only in native headless sessions in this release"))
+        }
+    }
+
     fn command_catalog(&mut self) -> Result<(Value, Value), Failure> {
         self.call("engine.commands", json!({})).map(|commands| (commands, api_metadata(self.api_version)))
     }
@@ -813,6 +893,8 @@ impl Backend for Headless {
     /// Execute as [`Headless::execute_unwarned`] does; an edit adds its warnings about models it
     /// newly pins in Embed without their bytes.
     fn execute(&mut self, request: Value) -> Result<(Value, Vec<Value>), Failure> {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.check.discard_expired();
         let revision = self.session.revision();
         let (result, mut warnings) = self.execute_unwarned(request)?;
         if self.session.revision() != revision {
@@ -826,12 +908,18 @@ impl Backend for Headless {
         self.timing_enabled = enabled;
         if !enabled {
             self.last_timing = None;
+            self.last_step_timings.clear();
         }
     }
 
     /// Take and clear the phase timings captured during the previous headless call.
     fn take_timing(&mut self) -> Option<PhaseDetails> {
         self.last_timing.take()
+    }
+
+    /// Take and clear per-step timings captured during the previous `engine.execute_batch` call.
+    fn take_step_timings(&mut self) -> Vec<StepTiming> {
+        std::mem::take(&mut self.last_step_timings)
     }
 
     /// Report the engine's fixed scope, not a client-provided preference.
@@ -939,9 +1027,20 @@ fn read_command_keeps_result(id: &str) -> bool {
 /// Previews, read commands and the commands listed below answer with their own report, such as
 /// [`pcbcraft_engine::STRAIGHTEN_TRACKS`]'s per-net change, so `inspect: false` keeps that report.
 fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
+    // Removal and assignment previews carry command data even when inspection is disabled.
+    let command_preview = matches!(
+        id,
+        pcbcraft_engine::net_classes::REMOVE
+            | pcbcraft_engine::part_groups::REMOVE
+            | pcbcraft_engine::nets::SET_CLASSES
+            | pcbcraft_engine::nets::SET_CLASSES_BULK
+            | pcbcraft_engine::part_groups::SET_GROUPS
+            | pcbcraft_engine::part_groups::SET_GROUPS_BULK
+    ) && params["params"]["dry_run"].as_bool() == Some(true);
     let pair_preview = matches!(id, pcbcraft_engine::nets::CREATE_PAIR | pcbcraft_engine::nets::UPDATE_PAIR | pcbcraft_engine::nets::REMOVE_PAIR)
         && params["params"]["dry_run"].as_bool() == Some(true);
     params["inspect"].as_bool() == Some(false)
+        && !command_preview
         && !pair_preview
         && !pcbcraft_engine::is_document_preview(id, &params["params"])
         && !(id == pcbcraft_engine::clipboard::blocks::INSERT && params["params"]["dry_run"].as_bool() == Some(true))
@@ -961,13 +1060,16 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::page_references::LIST
                 | pcbcraft_engine::nets::INSPECT_APPEARANCE
                 | pcbcraft_engine::board::class_rules::ROUTE_RULES
+                | pcbcraft_engine::board::preroute::PREROUTE_CHECK
                 | pcbcraft_engine::board::replication::MATCH_BLOCK_TARGETS
                 | pcbcraft_engine::board::power::TRACK_CAPACITY
                 | pcbcraft_engine::board::region::INSPECT_REGION
                 | pcbcraft_engine::board::matching_objects::FIND_MATCHING
                 | pcbcraft_engine::board::power::VOLTAGE_DROP
+                | pcbcraft_engine::board::placement_forces::PLACEMENT_FORCES
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::statistics::STATISTICS
+                | pcbcraft_engine::board::mass::BOARD_MASS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
                 | pcbcraft_engine::board::route_length::MEASURE_SIGNAL_PATH
@@ -1005,6 +1107,10 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::wire::route::ROUTE_WIRE
                 | pcbcraft_engine::no_connect::CHECK
                 | pcbcraft_engine::pin_functions::SET
+                | pcbcraft_engine::decoupling::EDIT
+                | pcbcraft_engine::decoupling::INSPECT
+                | pcbcraft_engine::erc::voltage_rating::SET
+                | pcbcraft_engine::erc::voltage_rating::INSPECT
                 | pcbcraft_engine::CHECK_DESIGN
                 | pcbcraft_engine::CHECK_ASSEMBLY
                 | pcbcraft_engine::CHECK_HEIGHTS
@@ -1013,11 +1119,13 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::UNFILL_ZONES
                 | pcbcraft_engine::board::fill::INSPECT_FILL
                 | pcbcraft_engine::EXPORT_FABRICATION
+                | pcbcraft_engine::board::dxf::EXPORT_DXF
                 | pcbcraft_engine::INSPECT_PAD_OPENINGS
                 | pcbcraft_engine::board::arc::SET_ARCS
                 | pcbcraft_engine::board::arc::TRANSFORM_ARCS
                 | pcbcraft_engine::board::round_corners::ROUND_CORNERS
                 | pcbcraft_engine::MERGE_TRACKS
+                | pcbcraft_engine::SET_OUTLINE_FROM_DRAWINGS
                 | pcbcraft_engine::EDIT_OUTLINE_CORNERS
                 | pcbcraft_engine::CHOOSE_TEST_POINTS
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
@@ -1054,15 +1162,20 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::review_comments::DELETE
                 | pcbcraft_engine::library::sources::PREVIEW_LOCAL_FOOTPRINT
                 | pcbcraft_engine::library::sources::APPLY_LOCAL_FOOTPRINT
+                | pcbcraft_engine::library::sources::PREVIEW_LOCAL_SYMBOL
+                | pcbcraft_engine::library::sources::APPLY_LOCAL_SYMBOL
                 | pcbcraft_engine::library::sources::RESOLVE_PART
+                | pcbcraft_engine::library::sources::PART_PIN_MAP
                 | pcbcraft_engine::library::sources::REVIEW_PACKAGE_MAP
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                 | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
+                | pcbcraft_engine::library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE
                 | pcbcraft_engine::library::sources::CHECK_LAND_PATTERN_DEVIATION
                 | pcbcraft_engine::library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
+                | pcbcraft_engine::altium_import::IMPORT
                 | pcbcraft_engine::kicad_import::IMPORT
                 | pcbcraft_engine::library::check::CHECK
         )
@@ -1102,6 +1215,7 @@ fn serve_session(session: &mut Session, method: &str, params: &Value, api_versio
             let (projection, effective_fields) = inspect_options(params)?;
             Ok(session.inspect_with(projection, effective_fields))
         }
+        "project.inspect_page" => session.inspect_page(params).map_err(Failure::from),
         "project.cross_probe" => cross_probe(session, params),
         "project.resolve_counterparts" => {
             let source = pcbcraft_engine::board::correspondence::Source::parse(&params["source"])
@@ -1205,6 +1319,12 @@ fn serve_session_timed(session: &mut Session, method: &str, params: &Value, api_
 
             let started = Instant::now();
             let result = Ok(session.inspect_with(projection, effective_fields));
+            timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
+            result
+        }
+        "project.inspect_page" => {
+            let started = Instant::now();
+            let result = session.inspect_page(params).map_err(Failure::from);
             timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(started));
             result
         }

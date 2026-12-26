@@ -41,6 +41,13 @@ pub(super) struct Options {
     error: Option<String>,
 }
 
+/// The objects and sheet symbols on a sheet before a paste.
+#[derive(Debug)]
+pub(crate) struct Existing {
+    objects: pcbcraft_engine::selection::Selection,
+    blocks: std::collections::BTreeSet<u64>,
+}
+
 impl PcbApp {
     /// Capture a delayed menu read before any text widget can receive its response. A modal,
     /// new tool, stale opening or changed focus invalidates the original canvas authority.
@@ -495,9 +502,26 @@ impl PcbApp {
             self.views.active.schematic.clipboard.paste = None;
             return false;
         };
-        let (candidate, selection, block, error) = match preview.at(at, placement.options.quarter_turns) {
-            Ok(p) => (p, preview.selection().clone(), preview.sheet_symbol(), None),
-            Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Some(error.to_string())),
+        let (candidate, selection, block, preview_hierarchy, error) = match preview.at(at, placement.options.quarter_turns) {
+            Ok(p) => {
+                let mut pasted = std::collections::BTreeSet::new();
+                if self.preferences.hatch_unconfirmed_previews {
+                    let existing_labels: std::collections::BTreeSet<u64> = project.hierarchical_labels().iter().map(|l| l.id).collect();
+                    let existing_sheets: std::collections::BTreeSet<u64> = project.sheet_symbols().iter().map(|s| s.id).collect();
+                    for label in p.hierarchical_labels() {
+                        if !existing_labels.contains(&label.id) {
+                            pasted.insert((crate::hierarchy::Kind::Label, label.id));
+                        }
+                    }
+                    for sheet in p.sheet_symbols() {
+                        if !existing_sheets.contains(&sheet.id) {
+                            pasted.insert((crate::hierarchy::Kind::Sheet, sheet.id));
+                        }
+                    }
+                }
+                (p, preview.selection().clone(), preview.sheet_symbol(), pasted, None)
+            }
+            Err(error) => (std::sync::Arc::new(project.clone()), Default::default(), None, Default::default(), Some(error.to_string())),
         };
         let sources = self.views.active.source_labels(&candidate);
         crate::schematic_canvas::show(
@@ -532,7 +556,10 @@ impl PcbApp {
             None,
             &self.keymap,
             None,
+            true,
+            &preview_hierarchy,
         );
+        crate::schematic_canvas::landing::paint_paste(ui.painter(), rect, &self.views.active.camera, project, &candidate, &selection);
         if input_enabled && pointer.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             if ui.input(|i| i.pointer.secondary_clicked()) {
@@ -550,26 +577,45 @@ impl PcbApp {
 
     /// Submit a captured revision and explicit sheet, then select only the newly created objects.
     /// The engine performs the authoritative whole-project validation and creates one history entry.
+    /// A paste that would join nets opens their review instead.
     fn commit_schematic_clipboard(&mut self, placement: &Placement, at: Point) -> Result<(), String> {
         if !self.views.active.accepts(placement.source, &self.session) {
             return Err("Paste destination changed; paste again.".into());
         }
         let project = self.views.active.snapshot(&self.session).ok_or("No schematic is open.")?;
-        let before = pcbcraft_engine::selection::Selection {
-            symbols: project.symbols().iter().map(|s| s.id()).collect(),
-            wires: project.wires().iter().map(|w| w.id()).collect(),
-            net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
-            texts: project.texts().iter().map(|t| t.object_id()).collect(),
-            graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
-            ..Default::default()
+        let existing = Existing {
+            objects: pcbcraft_engine::selection::Selection {
+                symbols: project.symbols().iter().map(|s| s.id()).collect(),
+                wires: project.wires().iter().map(|w| w.id()).collect(),
+                net_labels: project.net_labels().iter().map(|l| l.object_id()).collect(),
+                texts: project.texts().iter().map(|t| t.object_id()).collect(),
+                graphics: project.graphics().iter().map(|g| g.object_id()).collect(),
+                ..Default::default()
+            },
+            blocks: project.sheet_symbols().iter().map(|s| s.id).collect(),
         };
-        let blocks: std::collections::BTreeSet<_> = project.sheet_symbols().iter().map(|s| s.id).collect();
         let params = json!({"text":placement.text,"x_nm":at.x_nm,"y_nm":at.y_nm,"sheet":project.sheet_target().id(),
             "expected_revision":placement.source.revision,"reuse_sheets":placement.options.reuse_sheets,"rotation":u16::from(placement.options.quarter_turns)*90,
             "references":if placement.options.preserve_references {"preserve"}else{"renumber"},"net_name_suffix":placement.options.net_name_suffix});
-        self.session.apply(engine::PASTE, &params).map_err(|e| e.to_string())?;
+        if let Err(error) = self.session.apply(engine::PASTE, &params) {
+            self.review_net_joins(engine::PASTE, &params, &error);
+            if let Dialog::NetJoin(review) = &mut self.dialog {
+                review.then(crate::net_join::Then::SelectPasted(Box::new(existing)));
+                self.views.active.schematic.clipboard = State::default();
+                return Ok(());
+            }
+            return Err(error.to_string());
+        }
         self.views.active.schematic.clipboard = State::default();
         self.views.sync(&self.session);
+        self.select_pasted(&existing)?;
+        self.message = None;
+        Ok(())
+    }
+
+    /// Select what a paste added to the active sheet, which is everything that is not in `existing`:
+    /// the objects, or the sheet symbol when it added nothing else.
+    pub(crate) fn select_pasted(&mut self, Existing { objects: before, blocks }: &Existing) -> Result<(), String> {
         let project = self.views.active.snapshot(&self.session).ok_or("Schematic unavailable after paste.")?;
         let selected = pcbcraft_engine::selection::Selection {
             symbols: project.symbols().iter().map(|s| s.id()).filter(|id| !before.symbols.contains(id)).collect(),
@@ -585,7 +631,6 @@ impl PcbApp {
         if flat {
             self.views.active.schematic.selected_hierarchy = block.map(|id| (crate::hierarchy::Kind::Sheet, id));
         }
-        self.message = None;
         Ok(())
     }
 }

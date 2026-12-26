@@ -95,3 +95,73 @@ fn cli_mcp_timing_env_and_timing_summary_subcommand() {
     // No call's measured phases exceeded its total, so nothing was scaled to fit.
     assert!(!summary_text.contains("Clamped"), "{summary_text}");
 }
+
+/// Recursively copy `src` into `dst`, creating missing directories and panicking on I/O errors.
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Headless `pcbcraft-cli mcp` lists `engine.execute_batch`, commits two edits as one Undo step,
+/// and records disjoint batch phases without changing stdout.
+#[test]
+fn cli_mcp_execute_batch_lists_tool_and_commits_one_undo_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let timing_file = dir.path().join("batch.jsonl");
+    let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/app/tests/fixtures/split/two-resistors");
+    let project_dir = dir.path().join("project");
+    copy_dir_all(&fixture_dir, &project_dir);
+    let fixture = project_dir.join("project.json");
+    let mut transcript = String::new();
+    for line in [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":pcbcraft_mcp::EXECUTE_BATCH,"arguments":{"steps":[
+            {"command":"project.rename","args":{"name":"CliBatch"}},
+            {"command":"schematic.place_symbol","args":{"definition":"resistor","x_nm":0,"y_nm":0}}
+        ]}}}),
+    ] {
+        transcript.push_str(&line.to_string());
+        transcript.push('\n');
+    }
+
+    let run = |timing: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
+        cmd.args(["mcp", "--project"]).arg(&fixture).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        match timing {
+            Some(path) => {
+                cmd.env(pcbcraft_mcp::TIMING_ENV, path);
+            }
+            None => {
+                cmd.env_remove(pcbcraft_mcp::TIMING_ENV);
+            }
+        }
+        let mut child = cmd.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(transcript.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "mcp failed: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+
+    let untimed = run(None);
+    let timed = run(Some(&timing_file));
+    assert_eq!(timed, untimed);
+
+    let replies: Vec<Value> = std::str::from_utf8(&untimed).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert!(replies[0]["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == pcbcraft_mcp::EXECUTE_BATCH));
+    let batch: Value = serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(batch["committed"], true);
+    assert_eq!(batch["steps"].as_array().unwrap().len(), 2);
+
+    let records: Vec<Value> = std::fs::read_to_string(&timing_file).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(records[1]["tool"], pcbcraft_mcp::EXECUTE_BATCH);
+    assert_eq!(records[1]["clamped_ns"], 0);
+    assert_eq!(records[1]["steps"].as_array().unwrap().len(), 2);
+}

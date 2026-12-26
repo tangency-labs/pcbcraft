@@ -1,6 +1,6 @@
 //! Cooperative net-name conflict evaluation for [`super::ErcJob`].
 //!
-//! Runs only when the project has at least two distinct authored names (local labels, global
+//! Conflict detail runs only for at least two distinct authored names (local labels, global
 //! labels or power symbol terminals). Every loop over project- and net-sized collections yields
 //! through `meter.visit().await`, and all working indexes and in-progress buffers live on
 //! [`NetNamesWork`] so an interrupted or completed job retires them one entry at a time without
@@ -127,8 +127,9 @@ pub(super) struct NetNamesWork {
     sheet_parents: BTreeMap<Uuid, Uuid>,
     endpoint_positions: BTreeMap<WireEndpoint, Point>,
     contacts: BTreeMap<(i64, i64), Vec<WireEndpoint>>,
-    point_rep: BTreeMap<(i64, i64), WireEndpoint>,
-    point_rep_yx: BTreeMap<(i64, i64), WireEndpoint>,
+    joined_contacts: BTreeSet<(i64, i64)>,
+    route_xy: BTreeSet<(i64, i64, WireEndpoint)>,
+    route_yx: BTreeSet<(i64, i64, WireEndpoint)>,
     vert_markers: RailMarkers,
     horiz_markers: RailMarkers,
     wire_path_buf: Vec<Point>,
@@ -137,7 +138,8 @@ pub(super) struct NetNamesWork {
     endpoint_names: BTreeMap<WireEndpoint, (u8, String)>,
     adjacency: BTreeMap<WireEndpoint, Vec<WireEndpoint>>,
     by_point: BTreeMap<(i64, i64), WireEndpoint>,
-    logical: BTreeMap<(u64, PinNumber), Vec<Terminal>>,
+    sheet_local: bool,
+    logical: BTreeMap<(Option<Uuid>, u64, PinNumber), Vec<Terminal>>,
     current_logical: Vec<Terminal>,
     dfs_pending: Vec<WireEndpoint>,
     dfs_group: BTreeSet<Terminal>,
@@ -201,8 +203,9 @@ impl NetNamesWork {
             || self.sheet_parents.pop_first().is_some()
             || self.endpoint_positions.pop_first().is_some()
             || pop_vec_map(&mut self.contacts)
-            || self.point_rep.pop_first().is_some()
-            || self.point_rep_yx.pop_first().is_some()
+            || self.joined_contacts.pop_first().is_some()
+            || self.route_xy.pop_first().is_some()
+            || self.route_yx.pop_first().is_some()
             || pop_vec_map(&mut self.vert_markers)
             || pop_vec_map(&mut self.horiz_markers)
             || self.wire_path_buf.pop().is_some()
@@ -264,20 +267,17 @@ impl NetNamesWork {
         if let Some(previous) = self.local_names.insert(name.to_owned(), end) {
             self.link(previous, end);
         }
-        if global && let Some(previous) = self.globals.insert(name.to_owned(), end) {
+        if global
+            && !self.sheet_local
+            && let Some(previous) = self.globals.insert(name.to_owned(), end)
+        {
             self.link(previous, end);
         }
         let key = (at.x_nm, at.y_nm);
-        if let Some(prev) = self.point_rep.get_mut(&key) {
-            let previous = *prev;
-            if previous != end {
-                *prev = end;
-                self.link(end, previous);
-            }
+        if !self.joined_contacts.insert(key) {
             return;
         }
-        self.point_rep.insert(key, end);
-        self.point_rep_yx.insert((at.y_nm, at.x_nm), end);
+        self.route_marker(at, end);
         let contact_len = self.contacts.get(&key).map_or(0, Vec::len);
         let mut prev = end;
         for i in 0..contact_len {
@@ -288,6 +288,13 @@ impl NetNamesWork {
                 prev = other;
             }
         }
+    }
+
+    // Keep coincident ports separate until a wire covers their coordinate. The rail
+    // sweep then links the whole covered range, including equal-coordinate entries.
+    fn route_marker(&mut self, at: Point, end: WireEndpoint) {
+        self.route_xy.insert((at.x_nm, at.y_nm, end));
+        self.route_yx.insert((at.y_nm, at.x_nm, end));
     }
 
     fn link_rail_leg(rail_map: &mut RailMarkers, rail: i64, lo: i64, hi: i64) -> Option<WireEndpoint> {
@@ -325,6 +332,11 @@ impl NetNamesWork {
 
     pub(super) fn net_names(&self, index: usize) -> &[String] {
         self.net_names.get(index).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) async fn build_local(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
+        self.sheet_local = true;
+        self.ensure_graph(project, contacts, meter).await;
     }
 
     pub(super) async fn ensure_graph(&mut self, project: &Project, contacts: &Contacts<'_>, meter: &Meter) {
@@ -379,8 +391,18 @@ impl NetNamesWork {
                 meter.visit().await;
                 let label = observe(label);
                 let end = WireEndpoint::Label(label.id);
+                self.route_marker(label.at, end);
                 self.endpoint_positions.insert(end, label.at);
-                self.contacts.entry((label.at.x_nm, label.at.y_nm)).or_default().push(end);
+                let key = (label.at.x_nm, label.at.y_nm);
+                let contact_len = self.contacts.get(&key).map_or(0, Vec::len);
+                for i in 0..contact_len {
+                    meter.visit().await;
+                    let other = observe(self.contacts[&key][i]);
+                    if matches!(other, WireEndpoint::Terminal(_)) {
+                        self.link(end, other);
+                    }
+                }
+                self.contacts.entry(key).or_default().push(end);
                 self.ensure_node(end);
                 let resolved = contacts.expressions.get(sheet_target, &label.name).into_owned();
                 self.endpoint_names.insert(end, (1, resolved.clone()));
@@ -406,7 +428,9 @@ impl NetNamesWork {
                     let end = WireEndpoint::SheetPin(pin.label.id);
                     self.endpoint_positions.insert(end, pin.at);
                     self.contacts.entry((pin.at.x_nm, pin.at.y_nm)).or_default().push(end);
-                    self.link(end, WireEndpoint::Label(pin.label.id));
+                    if !self.sheet_local {
+                        self.link(end, WireEndpoint::Label(pin.label.id));
+                    }
                 }
             }
             for (&id, &at) in sheet.junctions.iter() {
@@ -442,11 +466,14 @@ impl NetNamesWork {
                 );
                 self.link_marker(end, &resolved, at, true, meter).await;
             }
-            while let Some(((x, y), rep)) = self.point_rep.pop_first() {
+            while self.joined_contacts.pop_first().is_some() {
+                meter.visit().await;
+            }
+            while let Some((x, y, rep)) = self.route_xy.pop_first() {
                 meter.visit().await;
                 self.vert_markers.entry(x).or_default().push((y, observe(rep), 0));
             }
-            while let Some(((y, x), rep)) = self.point_rep_yx.pop_first() {
+            while let Some((y, x, rep)) = self.route_yx.pop_first() {
                 meter.visit().await;
                 self.horiz_markers.entry(y).or_default().push((x, observe(rep), 0));
             }
@@ -460,10 +487,9 @@ impl NetNamesWork {
                     self.wire_path_buf = crate::wire::wire_path(wire, from, to);
                     let target = wire.endpoints()[0];
                     if let Some(&first) = self.wire_path_buf.first()
-                        && let Some(markers) = self.vert_markers.get(&first.x_nm)
-                        && let Ok(idx) = markers.binary_search_by_key(&first.y_nm, |&(y, _, _)| y)
+                        && let Some(rep) = Self::link_rail_leg(&mut self.vert_markers, first.x_nm, first.y_nm, first.y_nm)
                     {
-                        self.link(target, markers[idx].1);
+                        self.link(target, rep);
                     }
                     let leg_count = self.wire_path_buf.len().saturating_sub(1);
                     for i in 0..leg_count {
@@ -552,7 +578,10 @@ impl NetNamesWork {
                     for pin in symbol.unit_definition().pins() {
                         meter.visit().await;
                         let Some(number) = PinNumber::new(&observe(pin).number) else { continue };
-                        self.logical.entry((symbol.component, number)).or_default().push(Terminal::with_number(symbol.ordinal, number));
+                        self.logical
+                            .entry((self.sheet_local.then_some(sheet.sheet_id), symbol.component, number))
+                            .or_default()
+                            .push(Terminal::with_number(symbol.ordinal, number));
                     }
                 }
             }

@@ -1,4 +1,4 @@
-use super::*;
+use super::{assembly_export::live_click, *};
 use pcbcraft_engine::{PLACE_SYMBOL, no_connect, persistence::encode_documents};
 
 /// Original multi-pin connector exercises several unused terminals at desktop and compact sizes.
@@ -1000,6 +1000,51 @@ fn erc_dialog_current_state_lists_the_session_report() {
     h.get_by_label("No-connect markers: 1 · Findings: 3");
 }
 
+/// A pair of outputs is visible from Analyze without opening MCP. Editing hides the stale conflict.
+#[test]
+fn erc_dialog_shows_current_pin_conflicts_only() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    for x in [0, 50_800_000] {
+        app.run(PLACE_SYMBOL, &json!({"definition":"op-amp","x_nm":x,"y_nm":0,"expected_revision":app.session.revision()}));
+    }
+    let project = app.session.project().unwrap();
+    let output = |index: usize| project.symbols()[index].terminals().into_iter().find(|pin| pin.number() == "OUT").unwrap().inspect();
+    app.run(pcbcraft_engine::CONNECT_PINS, &json!({"from":output(0),"to":output(1),"expected_revision":app.session.revision()}));
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (ran, _) = h.state().session.erc_report().unwrap();
+    let conflicts = ran.pin_conflict().unwrap();
+    assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
+    let revision = ran.revision;
+    h.get_by_label(&format!("Checked revision {revision}"));
+    let label = format!("error · output:output · {}", conflicts.findings[0].net);
+    h.get_by_label_contains(&label);
+    h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
+    assert!(h.query_by_label("No problems found.").is_none());
+    let pcbcraft_engine::erc::pin_conflict::Endpoint::Pin { appearances, .. } = &conflicts.findings[0].members[0].endpoint else {
+        panic!("expected an output pin");
+    };
+    let expected = &appearances[0];
+    click(&mut h, "Show pin conflict 1");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let active = &h.state().views.active;
+    assert_eq!(active.target(), Some(crate::editor_view::DocumentTarget::Sheet(expected.sheet)));
+    assert!(active.schematic.selection.symbols.contains(&expected.symbol));
+    let center = active.camera.center();
+    assert!(center.x_nm.abs_diff(expected.at.x_nm) < 100 && center.y_nm.abs_diff(expected.at.y_nm) < 100);
+    assert_eq!(h.state().session.revision(), revision);
+    open_erc(&mut h);
+    h.state_mut().run("project.rename", &json!({"name":"Changed"}));
+    h.run();
+    assert!(h.query_by_label_contains(&label).is_none());
+    assert!(h.query_by_label("Show pin conflict 1").is_none());
+    h.get_by_label("The schematic changed since this check. Run again to refresh.");
+}
+
 /// An edit while the dialog is open makes the report stale: no finding rows, navigation or
 /// removal remain, the dialog says in dim ink that the schematic changed, and Run again stays
 /// the one action, as on the board DRC card.
@@ -1089,13 +1134,14 @@ fn check_driver_row(kind: &str, summary: &str) {
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
-    assert_eq!(report.total_findings, 1);
+    let expected = if kind == "input" { 1 } else { 2 };
+    assert_eq!(report.total_findings, expected);
     let name = if kind == "input" {
         &report.undriven_input().unwrap().findings[0].net_name
     } else {
         &report.multiply_driven().unwrap().findings[0].net_name
     };
-    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label(&format!("No-connect markers: 0 · Findings: {expected}"));
     h.get_by_label(&format!("{name} · {summary}"));
     assert!(h.query_by_label("No problems found.").is_none());
     click(&mut h, &format!("Show {name}"));
@@ -1118,6 +1164,44 @@ fn erc_dialog_empty_state_says_no_problems_found() {
     assert_eq!((report.total_findings, report.no_connect().unwrap().total_markers), (0, 0));
     assert!(h.query_by_label("Remove marker").is_none());
     h.get_by_label("Run again");
+}
+
+/// Verify the ERC dialog displays the reversed capacitor message, matches live MCP `erc.report`,
+/// and selects the affected symbol when Show is clicked.
+#[test]
+fn capacitor_polarity_dialog_and_live_report_navigate_to_the_part() {
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"capacitor-polarized","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}));
+    let symbol = &app.session.project().unwrap().symbols()[0];
+    let (id, pins) = (symbol.id(), symbol.pins());
+    for ((name, value), pin) in [("GND", "0"), ("VCC", "12")].into_iter().zip(pins) {
+        app.run(
+            pcbcraft_engine::net_labels::ADD,
+            &json!({"name":name,"style":"local","x_nm":pin.x_nm,"y_nm":pin.y_nm,"expected_revision":app.session.revision()}),
+        );
+        let project = app.session.project().unwrap();
+        let registry = project.inspect_net_registry().unwrap();
+        let net = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == name).unwrap();
+        let address = json!({"project":project.id(),"scope":registry["scope"],"net":net["id"]});
+        let voltage = json!({"magnitude":{"value":value,"unit":"V"},"reference":{"kind":"earth"},"basis":"dc"});
+        app.run("electrical_intent.set", &json!({"expected_revision":app.session.revision(),"version":1,"target":{"kind":"net","address":address},"intent":{"working_voltage":voltage}}));
+    }
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (shown, _) = h.state().session.erc_report().unwrap();
+    let finding = &shown.capacitor_polarity().unwrap().findings[0];
+    h.get_by_label(&finding.message);
+    let ctx = h.ctx.clone();
+    let request = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::erc::REPORT,"params":{},"inspect":false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read["erc_report"], json!(&*shown));
+    click(&mut h, &format!("Show {}", finding.reference));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(id.as_str()));
 }
 
 /// Live MCP can read the revision and findings shown in the open ERC dialog without rerunning
@@ -1256,8 +1340,8 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through findings, the severity choice, Run again and Close. Escape closes
-/// the dialog and keeps the session's report.
+/// Tab moves through findings, the severity choice, Run again, Voltage ratings and Close.
+/// Escape closes the dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     let mut h = marked_editor();
@@ -1266,23 +1350,112 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.get_by_label("Show J1 pin 2").focus();
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
-    for next in ["Show J1 pin 3", "Show J1 pin 4", "Show J1 pin 1", "Remove marker"] {
+    let waive = "Waive…";
+    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker"] {
         h.key_press(Key::Tab);
         h.run();
-        assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
+        assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
     }
     h.key_press(Key::Tab);
     h.run();
     assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").is_focused());
-    for next in ["Run again", "Close"] {
+    for next in ["Run again", "Voltage ratings…", "Close"] {
         h.key_press(Key::Tab);
         h.run();
-        assert!(h.get_by_label(next).is_focused(), "Tab reaches {next}");
+        assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
     }
     h.key_press(Key::Escape);
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "Escape keeps the report");
+}
+
+/// Waive… asks for a reason and takes the finding out of the count, and the waived finding can be
+/// shown or counted again. Connecting the pin makes the waiver stale. Cancel changes nothing.
+#[test]
+fn an_erc_finding_is_waived_with_a_reason_and_restored() {
+    let mut h = marked_editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    open_erc(&mut h);
+    let key = h.state().session.erc_report().unwrap().0.no_connect().unwrap().findings[0].key.clone();
+    let waive = format!("dialog:no_connect_check:waive:{key}");
+    let revision = h.state().session.revision();
+
+    live_click(&mut h, &waive);
+    h.get_by_label("J1 pin 2 · Unconnected pin");
+    assert!(h.get_by_label("Waive").accesskit_node().is_disabled(), "a reason is required");
+    live_click(&mut h, "dialog:waive_erc_finding:cancel");
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert_eq!(h.state().session.revision(), revision);
+
+    live_click(&mut h, &waive);
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    h.get_by_label("No-connect markers: 1 · Findings: 2");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label("Waived · J1 pin 2 · Unconnected pin");
+    h.get_by_label("Spare pin");
+    h.get_by_label("Show J1 pin 2");
+    assert_eq!(h.state().session.revision(), revision + 1);
+
+    live_click(&mut h, &format!("dialog:no_connect_check:remove_waiver:{key}"));
+    h.get_by_label("No-connect markers: 1 · Findings: 3");
+    assert!(h.query_by_label_contains("Waived").is_none());
+
+    // Marking the pin ends its finding, so the waiver restored by Undo has nothing to accept.
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    click(&mut h, "Run again");
+    h.run();
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    let target = h.state().session.erc_report().unwrap().0.waived[0].finding.clone();
+    let pcbcraft_engine::erc::waivers::Finding::Pin(finding) = target else { panic!("a pin was waived") };
+    let mark = json!({"target":finding.target,"marked":true,"expected_revision":h.state().session.revision()});
+    h.state_mut().run(pcbcraft_engine::no_connect::SET, &mark);
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Run again");
+    h.run();
+    h.get_by_label("Waived: 0 · Stale waivers: 1");
+    h.get_by_label("Waived finding no longer found · J1 pin 2 · Unconnected pin");
+    h.get_by_label("Spare pin");
+}
+
+/// A save that renames the project changes the net name of a `${PROJECTNAME}` label and drops the
+/// check. An open Waive form is then refused, without an edit, instead of binding its reason to a
+/// circuit that was not reviewed.
+#[test]
+fn a_waiver_is_refused_after_a_save_changes_net_names() {
+    let mut h = marked_editor();
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let label =
+        json!({"sheet":sheet,"name":"${PROJECTNAME}","style":"local","x_nm":0,"y_nm":40_000_000,"expected_revision":h.state().session.revision()});
+    h.state_mut().run(pcbcraft_engine::net_labels::ADD, &label);
+    assert_eq!(h.state().message, None);
+    h.run();
+    open_erc(&mut h);
+    let key = h.state().session.erc_report().unwrap().0.no_connect().unwrap().findings[0].key.clone();
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+
+    let original = h.state().session.snapshot().unwrap();
+    let saved = Arc::new(original.renamed("Saved copy").unwrap());
+    assert!(h.state_mut().session.adopt_saved_name(&original, &saved));
+    assert!(h.state().session.erc_report().is_none(), "the renamed label drops the check");
+    let revision = h.state().session.revision();
+    // The dialog behind the form redraws without the report, so publish the new handles first.
+    h.run();
+    live_click(&mut h, "dialog:waive_erc_finding:waive");
+    assert!(h.query_by_label_contains("The check results changed since this finding was listed").is_some());
+    assert_eq!(h.state().session.revision(), revision);
+    assert!(h.state().session.project().unwrap().erc_waivers().is_empty());
 }
 
 /// Showing the dialog before any run says "Not run" and offers Run again.
@@ -1354,7 +1527,8 @@ fn erc_dialog_reports_wired_no_connect_pin_and_clears_when_unwired() {
 
     open_erc(&mut h);
     h.get_by_label(&format!("Checked revision {}", h.state().session.revision()));
-    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    h.get_by_label("Pin conflicts · Errors: 1 · Warnings: 0");
     h.get_by_label("U1 pin 2 · No-connect pin is connected");
     assert!(h.query_by_label("Remove marker").is_none(), "library no_connect pin error has no marker to remove");
     click(&mut h, "Show U1 pin 2");
@@ -2200,4 +2374,86 @@ fn erc_dialog_reruns_with_the_selected_lone_label_severity() {
     assert_eq!(h.state().views.active.schematic.selection.single_net_label(), Some(id));
     assert_eq!(h.state().session.revision(), revision);
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
+}
+
+/// Rerunning ERC after submitting a waiver or saving Voltage Ratings keeps the lone global label
+/// severity that the ERC dialog ran with instead of resetting it to Ignore.
+#[test]
+fn erc_dialog_keeps_lone_label_severity_across_waiver_and_rating_reruns() {
+    use pcbcraft_engine::{erc::Severity, net_labels};
+    let mut h = marked_editor();
+    let sheet = h.state().session.project().unwrap().sheet_target().id();
+    let rev = h.state().session.revision();
+    h.state_mut().run(net_labels::ADD, &json!({"sheet":sheet,"name":"SPARE","style":"global","x_nm":0,"y_nm":10_160_000,"expected_revision":rev}));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+
+    click(&mut h, "Analyze");
+    queue_click(&mut h, "Run electrical rules check");
+    h.step();
+    finish_erc(&mut h);
+    assert_eq!(h.state().session.erc_report().unwrap().0.severities.lone_global_label, Severity::Ignore);
+    assert!(h.query_by_label("name SPARE · Warning: Global label used only once").is_none());
+
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").click();
+    h.run();
+    click(&mut h, "Warning");
+    queue_click(&mut h, "Run again");
+    h.step();
+    finish_erc(&mut h);
+    let raised = h.state().session.erc_report().unwrap().0;
+    assert_eq!(raised.severities.lone_global_label, Severity::Warning);
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+
+    let key = raised.no_connect().unwrap().findings[0].key.clone();
+    live_click(&mut h, &format!("dialog:no_connect_check:waive:{key}"));
+    h.event(egui::Event::Text("Spare pin".into()));
+    h.run();
+    queue_click(&mut h, "Waive");
+    h.step();
+    finish_erc(&mut h);
+    let after_waive = h.state().session.erc_report().unwrap().0;
+    assert_eq!(after_waive.severities.lone_global_label, Severity::Warning);
+    assert_eq!(after_waive.waived.len(), 1);
+    assert!(after_waive.label_names().unwrap().findings.iter().any(|f| f.key == "lone_global_label/SPARE"));
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+
+    click(&mut h, "Voltage ratings…");
+    queue_click(&mut h, "OK");
+    h.step();
+    finish_erc(&mut h);
+    let after_ratings = h.state().session.erc_report().unwrap().0;
+    assert_eq!(after_ratings.severities.lone_global_label, Severity::Warning);
+    assert!(after_ratings.label_names().unwrap().findings.iter().any(|f| f.key == "lone_global_label/SPARE"));
+    h.get_by_label("name SPARE · Warning: Global label used only once");
+}
+
+/// A run whose only finding a waiver accepts says how many findings were waived instead of
+/// claiming that nothing was found.
+#[test]
+fn erc_dialog_counts_waived_findings_instead_of_no_problems() {
+    use pcbcraft_engine::{erc, hierarchy::ADD_LABEL, sheets::CREATE_SHEET};
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name": "Sub", "expected_revision": app.session.revision()}));
+    let sub = app.session.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    app.run(ADD_LABEL, &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": app.session.revision()}));
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.hierarchy_pairing().unwrap().findings[0].key.clone();
+    app.run(
+        erc::waivers::WAIVE,
+        &json!({"finding": {"key": key}, "reason": "Driven by the test fixture", "expected_revision": app.session.revision()}),
+    );
+    assert_eq!(app.message, None);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 0");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label("No problems found.").is_none(), "an accepted finding is still reported");
+    assert_eq!(h.state().session.erc_report().unwrap().0.waived[0].reason, "Driven by the test fixture");
 }

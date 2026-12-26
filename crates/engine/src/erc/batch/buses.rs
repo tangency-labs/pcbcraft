@@ -552,6 +552,18 @@ impl BusWork {
             let resolved = contacts.expressions.get(target, component.value()).into_owned();
             self.member_anchors.entry(resolved).or_insert(end);
         }
+        // A sheet pin is the fallback after labels and power symbols. Resolve in the child,
+        // retaining the first matching pin in sheet-symbol order without joining pins by name.
+        for block in sheet.subsheets.iter() {
+            meter.visit().await;
+            let Some(&ci) = contacts.sheets.get(&observe(block).child) else { continue };
+            let child = SheetTarget { project: project.id(), sheet: block.child };
+            for label in project.sheets[ci].labels.iter() {
+                meter.visit().await;
+                let resolved = contacts.expressions.get(child, &observe(label).name).into_owned();
+                self.member_anchors.entry(resolved).or_insert(WireEndpoint::SheetPin(label.id));
+            }
+        }
         for g in 0..group_count {
             meter.visit().await;
             observe(g);

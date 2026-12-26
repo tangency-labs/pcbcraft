@@ -11,6 +11,7 @@
 //! or several members, or whose wire end touches several nets, is reported by inspection and by the electrical rules check, as are a
 //! bus without a label and a bus whose labels name different members.
 
+use crate::erc::waivers::{self, Screen};
 use crate::net_labels::{Style, bus};
 use crate::schematic::{GRID_NM, MirrorAxis, Point, WireEndpoint};
 use crate::*;
@@ -276,6 +277,10 @@ pub struct EntryState {
     /// order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub names: Vec<String>,
+    /// Every name on the nets its wire end touches, in ascending order, whatever its status: what
+    /// a waiver of its finding depends on beside its bus. Not part of the inspected result.
+    #[serde(skip)]
+    pub wire_names: Vec<String>,
 }
 
 /// Every bus group and entry assignment on one sheet, worked out from one snapshot.
@@ -390,6 +395,13 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
         i = parent[i];
     }
     i
+}
+
+/// What a waiver of a bus finding depends on: the finding's names, then the `carried` text such as
+/// the bus members or labels. The count of names comes first, so moving a name from one list to
+/// the other gives another circuit even when the joined lists are the same.
+pub(crate) fn waiver_circuit(names: &[String], carried: Vec<String>) -> Vec<String> {
+    waivers::counted(names, carried)
 }
 
 impl Project {
@@ -550,7 +562,19 @@ impl Project {
                     status: EntryStatus::Connected,
                     member: None,
                     names: Vec::new(),
+                    wire_names: Vec::new(),
                 };
+                // The wire side first, so that every status records the names a waiver depends on.
+                let ends: Vec<WireEndpoint> = routes
+                    .iter()
+                    .filter(|(_, route)| wire::path_contains_point(route, end))
+                    .map(|(first, _)| *first)
+                    .chain(contacts.iter().filter(|(_, at)| *at == end).map(|(contact, _)| *contact))
+                    .collect();
+                let connected = !ends.is_empty();
+                let nets: BTreeSet<usize> = ends.into_iter().filter_map(net_of).collect();
+                let names: BTreeSet<String> = nets.iter().flat_map(|&net| graph.net_names(net).iter().cloned()).collect();
+                state.wire_names = names.iter().cloned().collect();
                 let on = touching(entry.at);
                 let group = match on.as_slice() {
                     [] => {
@@ -564,18 +588,10 @@ impl Project {
                     }
                 };
                 state.group = Some(group);
-                let ends: Vec<WireEndpoint> = routes
-                    .iter()
-                    .filter(|(_, route)| wire::path_contains_point(route, end))
-                    .map(|(first, _)| *first)
-                    .chain(contacts.iter().filter(|(_, at)| *at == end).map(|(contact, _)| *contact))
-                    .collect();
-                if ends.is_empty() {
+                if !connected {
                     state.status = EntryStatus::Unconnected;
                     return state;
                 }
-                let nets: BTreeSet<usize> = ends.into_iter().filter_map(net_of).collect();
-                let names: BTreeSet<String> = nets.iter().flat_map(|&net| graph.net_names(net).iter().cloned()).collect();
                 // Touching several nets, the entry reaches no single member, whatever they carry.
                 if nets.len() > 1 {
                     state.status = EntryStatus::SeveralNets;
@@ -655,22 +671,15 @@ impl Project {
     }
 
     /// Evaluate the bus rule on every sheet in project order, then by bus group and entry
-    /// identity. Read-only.
-    pub(crate) fn check_buses(&self) -> Report {
+    /// identity, leaving out the findings `screen` covers. Read-only.
+    pub(crate) fn check_buses(&self, screen: &mut Screen) -> Report {
         let mut report = Report::default();
-        for sheet in self.sheets() {
-            self.check_buses_sheet(sheet.target, &mut report);
-        }
-        report
-    }
-
-    /// Append one sheet's bus and entry findings to `report`. Read-only.
-    pub(crate) fn check_buses_sheet(&self, target: SheetTarget, report: &mut Report) {
-        let Some(view) = self.for_sheet(target) else { return };
-        if view.buses.is_empty() && view.bus_entries.is_empty() {
-            return;
-        }
-        let mut add = |finding: Finding| {
+        // `carried` is the text a waiver depends on beside the names in the finding.
+        let mut add = |finding: Finding, carried: &dyn Fn() -> Vec<String>| {
+            let circuit = || waiver_circuit(&finding.names, carried());
+            if screen.covers(&finding.key, Some(finding.sheet.sheet), circuit, || waivers::Finding::Bus(finding.clone())) {
+                return;
+            }
             report.total_findings += 1;
             report.total_errors += usize::from(finding.severity == "error");
             if report.findings.len() < MAX_FINDINGS {
@@ -679,45 +688,65 @@ impl Project {
                 report.truncated = true;
             }
         };
-        let analysis = view.bus_analysis();
-        for (group, indices) in analysis.groups.iter().zip(view.bus_groups()) {
-            let (rule, severity, names, message) = match group.status {
-                BusStatus::Named => continue,
-                BusStatus::Unnamed => ("bus_unnamed", "warning", Vec::new(), None),
-                BusStatus::LabelConflict => {
-                    let mut conflict = WidthConflict::default();
-                    for id in &group.labels {
-                        let parsed = schematic::wiring::parse_id(id, "net-label-");
-                        if let Some(label) = view.net_labels().iter().find(|label| Some(label.id) == parsed) {
-                            conflict.record(&label.name);
-                        } else {
-                            conflict = WidthConflict::Other;
-                            break;
+        for sheet in self.sheets() {
+            let Some(view) = self.for_sheet(sheet.target) else { continue };
+            if view.buses.is_empty() && view.bus_entries.is_empty() {
+                continue;
+            }
+            let analysis = view.bus_analysis();
+            for (group, indices) in analysis.groups.iter().zip(view.bus_groups()) {
+                let (rule, severity, names, message) = match group.status {
+                    BusStatus::Named => continue,
+                    BusStatus::Unnamed => ("bus_unnamed", "warning", Vec::new(), None),
+                    BusStatus::LabelConflict => {
+                        let mut conflict = WidthConflict::default();
+                        for id in &group.labels {
+                            let parsed = schematic::wiring::parse_id(id, "net-label-");
+                            if let Some(label) = view.net_labels().iter().find(|label| Some(label.id) == parsed) {
+                                conflict.record(&label.name);
+                            } else {
+                                conflict = WidthConflict::Other;
+                                break;
+                            }
                         }
+                        ("bus_label_conflict", "error", group.labels.clone(), conflict.into_message())
                     }
-                    ("bus_label_conflict", "error", group.labels.clone(), conflict.into_message())
-                }
-            };
-            let Some(&first) = indices.first() else { continue };
-            let bus = &view.buses[first];
-            let object = bus.object_id();
-            let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
-            add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: target, object, at, names, message });
+                };
+                let Some(&first) = indices.first() else { continue };
+                let bus = &view.buses[first];
+                let object = bus.object_id();
+                let at = bus.points.first().copied().unwrap_or(Point { x_nm: 0, y_nm: 0 });
+                let labels = || {
+                    let labels = view.net_labels().iter().filter(|label| group.labels.contains(&label.object_id()));
+                    group.buses.iter().cloned().chain(labels.map(|label| label.name.clone())).collect()
+                };
+                add(Finding { key: format!("{rule}/{object}"), rule, severity, sheet: sheet.target, object, at, names, message }, &labels);
+            }
+            for entry in analysis.entries {
+                let Some((rule, severity)) = entry.status.finding() else { continue };
+                let at = if matches!(entry.status, EntryStatus::OffBus | EntryStatus::SeveralBuses) { entry.at } else { entry.wire_end };
+                // The wire's names and the bus members, each list counted so neither can pass for the other.
+                let wire_names = entry.wire_names.clone();
+                let members = || {
+                    let members = entry.group.and_then(|group| analysis.groups.get(group)).map(|group| group.members.clone()).unwrap_or_default();
+                    waiver_circuit(&wire_names, members)
+                };
+                add(
+                    Finding {
+                        key: format!("{rule}/{}", entry.id),
+                        rule,
+                        severity,
+                        sheet: sheet.target,
+                        object: entry.id,
+                        at,
+                        names: entry.names,
+                        message: None,
+                    },
+                    &members,
+                );
+            }
         }
-        for entry in analysis.entries {
-            let Some((rule, severity)) = entry.status.finding() else { continue };
-            let at = if matches!(entry.status, EntryStatus::OffBus | EntryStatus::SeveralBuses) { entry.at } else { entry.wire_end };
-            add(Finding {
-                key: format!("{rule}/{}", entry.id),
-                rule,
-                severity,
-                sheet: target,
-                object: entry.id,
-                at,
-                names: entry.names,
-                message: None,
-            });
-        }
+        report
     }
 }
 

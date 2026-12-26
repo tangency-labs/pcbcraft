@@ -24,6 +24,7 @@ struct Candidate {
 #[derive(Default)]
 pub(super) struct Drivers {
     pins: BTreeMap<PinId, (usize, ElectricalType)>,
+    prepared: bool,
     inputs: usize,
     drivers: usize,
     logical: BTreeMap<Order, ElectricalType>,
@@ -126,7 +127,8 @@ impl Drivers {
         let mut total_errors = 0;
         let table = ConflictTable::defaults();
         if self.needs_graph(kind) {
-            if inputs || self.inputs == 0 {
+            if !self.prepared {
+                self.prepared = true;
                 self.prepare(project, graph, meter).await;
             }
             for (row, terminals) in graph.nets.iter().enumerate() {
@@ -138,7 +140,13 @@ impl Drivers {
                 for terminal in observe(terminals) {
                     meter.visit().await;
                     let Some((s, i)) = index.location(observe(terminal).symbol) else { continue };
-                    let component = project.sheets[s].symbols[i].component;
+                    let symbol = &project.sheets[s].symbols[i];
+                    // A power symbol names the net, not a physical source for contention.
+                    // The undriven-input rule still uses the declared electrical type.
+                    if !inputs && symbol.definition.power_terminal() == Some(terminal.number()) {
+                        continue;
+                    }
+                    let component = symbol.component;
                     let Some(number) = PinNumber::new(terminal.number()) else { continue };
                     let Some(&(order, ty)) = self.pins.get(&(component, number)) else { continue };
                     if self.logical.insert((component, order), ty).is_none() && is_driver(ty) {

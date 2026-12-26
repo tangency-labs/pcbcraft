@@ -122,6 +122,43 @@ fn wire_contacts_and_moving_pins_rebuild_named_connectivity() {
     assert_eq!(s.project().unwrap().connectivity().nets.len(), n - 1);
 }
 
+/// Coincident contact markers share a net and join a wire through their coordinate, while a
+/// separate coordinate stays distinct until a route connects them.
+#[test]
+fn coincident_markers_join_each_other_and_indexed_wire_contacts() {
+    let mut s = session();
+    for (name, y) in [("A", 0), ("B", 0), ("C", 5 * G)] {
+        apply(&mut s, ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y}));
+    }
+    let check = |p: &Project, wire_joined: bool, vertical_joined: bool| {
+        let ends = p.net_labels().iter().map(|l| WireEndpoint::NetLabel(l.id)).collect::<Vec<_>>();
+        for graph in [p.electrical_connectivity(), p.sheet_local_named_connectivity()] {
+            let a = graph.net_index_for_endpoint(ends[0]).unwrap();
+            let b = graph.net_index_for_endpoint(ends[1]).unwrap();
+            let c = graph.net_index_for_endpoint(ends[2]).unwrap();
+            assert_eq!(a, b);
+            assert_eq!(a == c, vertical_joined);
+            if wire_joined {
+                let wire_end = p.wires()[0].endpoints()[0];
+                assert_eq!(graph.net_index_for_endpoint(wire_end), Some(a));
+            }
+        }
+    };
+    check(s.project().unwrap(), false, false);
+    apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":-5*G,"y_nm":0},"to":{"x_nm":5*G,"y_nm":0},"bends":[]}));
+    check(s.project().unwrap(), true, false);
+    // A paste trial can isolate just one of the two coincident markers from the host wire.
+    let project = s.project().unwrap();
+    let isolated = WireEndpoint::NetLabel(project.net_labels()[1].id);
+    let host = WireEndpoint::NetLabel(project.net_labels()[0].id);
+    let graph = project.topology_with_contacts(None, |a, b| a != isolated && b != isolated);
+    let wire_net = graph.net_index_for_endpoint(project.wires()[0].endpoints()[0]).unwrap();
+    assert_eq!(graph.net_index_for_endpoint(host), Some(wire_net));
+    assert_ne!(graph.net_index_for_endpoint(isolated).unwrap(), wire_net);
+    apply(&mut s, DRAW_WIRE, json!({"from":{"x_nm":0,"y_nm":-2*G},"to":{"x_nm":0,"y_nm":8*G},"bends":[]}));
+    check(s.project().unwrap(), true, true);
+}
+
 /// Adding a named anchor updates the watermark and the owning sheet. Other documents
 /// stay byte-identical, and the current format round-trips in folders and archives.
 #[test]

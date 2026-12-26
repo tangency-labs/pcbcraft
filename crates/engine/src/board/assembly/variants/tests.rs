@@ -413,6 +413,42 @@ fn overrides_drive_the_variant_bom_cells_and_grouping() {
     );
 }
 
+/// The matrix lists the parts the BOM or the placement file can list, in the BOM's natural
+/// reference order rather than component order. A power symbol has no row, nor does a part
+/// excluded from both the BOM and the placement file; a part left out of the BOM alone is still
+/// placed, so it keeps its row, and a part the build does not fit is listed as not fitted.
+#[test]
+fn the_matrix_lists_assembly_parts_in_reference_order() {
+    let mut f = valued();
+    let [_, _, r1, r2, r3] = f.symbols.clone();
+    let root = f.s.project().unwrap().sheet_target();
+    let definition = f.s.libraries().latest_symbol("power", "3v3").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut f.s,
+        crate::PLACE_SYMBOL,
+        json!({"sheet":root.id(),"library":"power","definition":"3v3","definition_revision":definition.revision(),
+            "definition_digest":digest,"value":"+3V3","x_nm":0,"y_nm":-30_000_000}),
+    );
+    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r1,"reference":"R10"}));
+    metadata(&mut f.s, &r2, json!({}), &["exclude_from_bom"]);
+    metadata(&mut f.s, &r3, json!({}), &["exclude_from_bom", "exclude_from_position_files"]);
+    let r10 = component_of(&f.s, &r1);
+    create(&mut f.s, LITE, "Lite");
+    populate(&mut f.s, LITE, json!({r10.clone(): false}));
+    let project = f.s.project().unwrap();
+    let power = project.components().find(|part| part.value() == "+3V3").unwrap();
+    assert!(power.metadata.attributes.exclude_from_board, "the bundled power symbol starts off the board");
+    let matrix = project.variant_matrix();
+    let references: Vec<_> = matrix.rows.iter().map(|(_, cells)| cells[0].as_str()).collect();
+    assert_eq!(references, ["R2", "R10", "U1"]);
+    assert!(matrix.rows.iter().any(|(key, _)| key == &r10));
+    let csv = project.variant_matrix_csv().unwrap();
+    assert!(csv.contains("R10,10k,Fitted,Not fitted\r\n"), "{csv}");
+    assert!(csv.contains("R2,10k,Fitted,Fitted (Base)\r\n"), "{csv}");
+    assert!(!csv.contains("+3V3") && !csv.contains("R3,"), "{csv}");
+}
+
 /// A not-fitted part keeps its overrides and lists them, but stays DNP, out of the grouped
 /// quantities and out of the placement file.
 #[test]
@@ -428,6 +464,9 @@ fn a_not_fitted_part_keeps_its_overrides() {
     let placement = file(&lite, "-Placement.csv");
     assert!(!placement.contains(&r2) && placement.contains(&r1), "{placement}");
     assert_eq!(inspect(&mut f.s)[0]["overrides"][0]["fields"], json!({"value":"4k7"}));
+    let csv = f.s.project().unwrap().variant_matrix_csv().unwrap();
+    assert_eq!(csv.matches("U1,Dual amplifier,").count(), 1);
+    assert!(csv.contains("R2,10k,Fitted,Not fitted; Value=4k7\r\n"), "{csv}");
     populate(&mut f.s, LITE, json!({r2.clone(): null}));
     let lite = export(&mut f.s, json!(LITE)).unwrap();
     assert!(lines(&file(&lite, "-BOM.csv")).contains(&format!("R2,4k7,{R0402},,,,,,{r2},1").as_str()));
@@ -614,6 +653,10 @@ mod substitution {
     const FOOTPRINT: &str = include_str!("../../../../../../examples/native-parts/footprints/resistor-0603.json");
     const MPN: &str = include_str!("../../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json");
 
+    /// The native library the substitution tests resolve: the demo resistor with its
+    /// manufacturer record, and copies of it that each differ in one respect, such as the maker,
+    /// the rating, a category with a Mass field, the description, fixed parameters, the pad map,
+    /// the terminals, the footprint or alternate pin functions.
     fn documents() -> sources::Documents {
         let mut documents: sources::Documents = [
             ("library.json", include_str!("../../../../../../examples/native-parts/library.json")),
@@ -650,6 +693,19 @@ mod substitution {
             part
         };
         put("parts/resistor-alt.json", part("resistor-alt"));
+        // A resistor in a category with a Mass field, and an orderable of it that supplies 5 mg.
+        let mut weighed = json(include_str!("../../../../../../examples/native-parts/categories/resistor.json"));
+        weighed["id"] = json!("resistor-weighed");
+        weighed["fields"]["parts-demo:mass"] = json!({"name":"Mass","value_type":{"type":"text"}});
+        put("categories/resistor-weighed.json", weighed);
+        let mut heavy = part("resistor-weighed");
+        heavy["category"]["definition"]["id"] = json!("resistor-weighed");
+        put("parts/resistor-weighed.json", heavy);
+        let mut record = json(MPN);
+        record["id"] = json!("test-resistor-weighed");
+        record["part"]["id"] = json!("resistor-weighed");
+        record["specifications"]["parts-demo:mass"] = json!({"type":"text","value":"5 mg"});
+        put("manufacturer-parts/test-resistor-weighed.json", record);
         // The same resistor with a library description.
         let mut described = part("resistor-described");
         described["format"] = json!("pcbcraft-part/6");
@@ -807,6 +863,12 @@ mod substitution {
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
         substitute(&mut s, &component, alternative).unwrap();
         assert_eq!(s.undo.len(), steps + 1);
+        let project = s.project().unwrap();
+        let matrix = project.variant_matrix();
+        let cell = &matrix.rows.iter().find(|(key, _)| key == &component).unwrap().1[3];
+        assert!(cell.contains("Other Maker OTHER-R100M-0603") && cell.contains("; mapping-compatible; electrical suitability not verified"));
+        let part = project.components().find(|part| part.id() == component).unwrap();
+        assert_eq!(project.assembly_variants()[0].preview_mark(part), Some("Substitute"));
         let row = &rows(&mut s)[0];
         assert_eq!(row["Manufacturer"], "Other Maker", "{row:?}");
         assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
@@ -1196,6 +1258,43 @@ mod substitution {
         assert!(base["rows"].to_string().contains("CRCW060310R0FKEA"), "{base}");
     }
 
+    /// The mass typed on the Base part is not the substitute's. The variant gives its own.
+    #[test]
+    fn a_substitute_needs_its_own_mass() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a551";
+        let (mut s, component) = fixture();
+        let symbol = s.project().unwrap().symbols()[0].id();
+        metadata(&mut s, &symbol, json!({MASS:{"name":"Mass","value":"2 mg"}}), &[]);
+        let alternative = request(&s, "resistor", Some("test-resistor-alt"));
+        substitute(&mut s, &component, alternative).unwrap();
+        let mut part = |variant: Value| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":variant})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(part(Value::Null)["mass_mg"]["value"], 2.);
+        assert_eq!(part(json!(LITE))["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"3 mg"}}));
+        let reply = s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap();
+        assert_eq!(reply["mass"]["parts"][0]["mass_mg"]["value"], 3.);
+    }
+
+    /// A Mass the substitute's library alone supplies cannot be overridden, because a variant
+    /// overrides only fields Base has: the reason says to add one to Base, and once Base has it
+    /// the override counts.
+    #[test]
+    fn a_library_mass_on_a_substitute_asks_for_a_base_field() {
+        const MASS: &str = "00000000-0000-4000-8000-00000000a552";
+        let (mut s, component) = fixture();
+        let weighed = request(&s, "resistor-weighed", Some("test-resistor-weighed"));
+        substitute(&mut s, &component, weighed).unwrap();
+        let part = |s: &mut Session| s.execute(crate::board::mass::BOARD_MASS, &json!({"variant":LITE})).unwrap()["mass"]["parts"][0].clone();
+        assert_eq!(
+            part(&mut s)["mass_mg"]["unavailable"],
+            "The variant substitutes this part. Add a Mass field to the Base part, then override it in the variant."
+        );
+        set_base_fields(&mut s, &component, json!({MASS: {"name":"Mass","value":"2 mg"}}));
+        assert_eq!(part(&mut s)["mass_mg"]["unavailable"], "The variant substitutes this part. Override its Mass field.");
+        set_overrides(&mut s, LITE, json!({component:{MASS:"5 mg"}}));
+        assert_eq!(part(&mut s)["mass_mg"]["value"], 5.);
+    }
+
     /// A substituted row orders the substitute: its manufacturer and MPN replace Base's, even
     /// when Base's MPN text was edited, and a substitute without a manufacturer record lists
     /// none. Base keeps its edited MPN; explicit overrides still win.
@@ -1229,9 +1328,13 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {sku: "SKU-LITE"}}}));
         assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([]));
         assert_eq!(rows(&mut s)[0]["Supplier SKU"], "SKU-LITE");
+        let csv = s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap();
+        let text = csv["file"]["contents"].as_str().unwrap();
+        assert!(text.contains("Supplier SKU=SKU-LITE") && !text.contains(sku), "{text}");
         set_base_fields(&mut s, &component, json!({sku: null}));
         let listed = inspect(&mut s)[0]["overrides"][0].clone();
         assert_eq!(listed["missing_fields"], json!([sku]), "{listed}");
+        assert!(s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).is_err());
         assert_eq!(listed["fields"][sku], "SKU-LITE", "{listed}");
         let refusals = [
             s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),

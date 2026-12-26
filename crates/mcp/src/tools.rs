@@ -7,7 +7,7 @@ use pcbcraft_engine::{
     command_search::{TOP_SEARCH_DETAIL_LIMIT, search_descriptors},
     error_codes::ErrorCode,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::timing::elapsed_ns;
@@ -23,6 +23,12 @@ use std::time::Instant;
 /// Most command IDs accepted in one `describe_commands` call.
 pub const MAX_DESCRIBE_COMMANDS: usize = 64;
 
+/// Tool name for ordered command batches (RFC `docs/RFC/plugin-host.md` §11 question 8).
+pub const EXECUTE_BATCH: &str = "engine.execute_batch";
+
+/// Most steps accepted in one `engine.execute_batch` call.
+pub const MAX_BATCH_STEPS: usize = 256;
+
 /// What a tool may do, for the client's approval prompts (MCP tool annotations). Clients that
 /// auto-approve on these hints must not be told less than the truth.
 #[derive(Clone, Copy)]
@@ -33,15 +39,19 @@ enum Effect {
     Edits,
 }
 
-fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+fn tool_with_schema(name: &str, title: &str, desc: &str, input_schema: Value, effect: Effect) -> Value {
     let read_only = matches!(effect, Effect::ReadOnly);
     json!({
         "name": name,
         "title": title,
         "description": desc,
-        "inputSchema": {"type": "object", "properties": props, "required": required, "additionalProperties": false},
+        "inputSchema": input_schema,
         "annotations": {"title": title, "readOnlyHint": read_only, "destructiveHint": !read_only, "idempotentHint": read_only, "openWorldHint": false},
     })
+}
+
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    tool_with_schema(name, title, desc, json!({"type": "object", "properties": props, "required": required, "additionalProperties": false}), effect)
 }
 
 /// Every tool, as `tools/list` gives them.
@@ -79,10 +89,18 @@ pub fn tool_definitions() -> Vec<Value> {
             &["command"],
             Effect::Edits,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        tool_with_schema(
+            crate::design_check::METHOD,
+            "Run a cancellable PCB design check",
+            "Start pcb.check_design with optional command params, then poll or cancel with the returned job ticket. Poll reports the current stage or the finished design_check. Nothing is saved or edited.",
+            crate::design_check::input_schema(),
+            Effect::ReadOnly,
+        ),
         tool(
             "cross_probe",
             "Find the linked schematic pin or board pad",
-            "Provide either terminal or pad using the address shown by inspect_project.",
+            "Provide either terminal or pad using the address shown by inspect_project. From a paged terminal row pass its endpoint as terminal, without the sheet.",
             json!({"terminal": {"type":"object"}, "pad": {"type":"object"}}),
             &[],
             Effect::ReadOnly,
@@ -107,6 +125,18 @@ pub fn tool_definitions() -> Vec<Value> {
             Effect::ReadOnly,
         ),
         tool(
+            "inspect_project_page",
+            "Read one project inspection page",
+            "Select a collection with kind, or use summary for fixed-size hex chunks without page_size. Pass next_cursor unchanged to continue.",
+            json!({
+                "kind": {"type": "string", "enum": ["summary", "terminal", "track", "via"]},
+                "page_size": {"type": "integer", "minimum": 1, "maximum": pcbcraft_engine::inspection_page::MAX_PAGE_SIZE},
+                "cursor": {"type": "object"}
+            }),
+            &["kind"],
+            Effect::ReadOnly,
+        ),
+        tool(
             "inspect_editor",
             "Inspect the editor",
             "The open editor's windows, views (with the IDs window commands take), panels, selection, camera and settings. Needs a live editor.",
@@ -117,14 +147,54 @@ pub fn tool_definitions() -> Vec<Value> {
     ]
 }
 
+/// The headless-only ordered batch tool, listed only when the serving backend supports it.
+pub(crate) fn batch_tool_definition() -> Value {
+    tool(
+        EXECUTE_BATCH,
+        "Run a command batch",
+        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). `annotate.preview` is display-only (`display_only: true`, no approval token) and `annotate.apply` is excluded; run both via `execute` to apply annotation changes. Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}` (plus `warnings` in a second text part and `structuredContent.warnings` when models cannot be embedded); each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
+        json!({
+            "expected_revision": {"type": "integer", "minimum": 0},
+            "dry_run": {"type": "boolean", "default": false},
+            "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": MAX_BATCH_STEPS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"},
+                        "args": {"type": "object"}
+                    },
+                    "required": ["command"],
+                    "additionalProperties": false
+                }
+            }
+        }),
+        &["steps"],
+        Effect::Edits,
+    )
+}
+
 /// Check a call against its tool's schema: no unknown arguments, required ones there, right types.
 pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
     let tools = tool_definitions();
-    let tool = tools.iter().find(|t| t["name"] == name).ok_or_else(|| format!("unknown tool `{name}`"))?;
+    let batch_tool = (name == EXECUTE_BATCH).then(batch_tool_definition);
+    let tool = tools.iter().find(|t| t["name"] == name).or(batch_tool.as_ref()).ok_or_else(|| format!("unknown tool `{name}`"))?;
     let args = args.as_object().ok_or("arguments must be an object")?;
     let schema = &tool["inputSchema"];
     for (key, value) in args {
-        let kind = schema["properties"][key]["type"].as_str().ok_or_else(|| format!("`{name}` has no argument `{key}`"))?;
+        let kind = schema["properties"][key]["type"].as_str().ok_or_else(|| {
+            if name == EXECUTE_BATCH && key.len() > 128 {
+                let mut end = 128;
+                while end > 0 && !key.is_char_boundary(end) {
+                    end -= 1;
+                }
+                format!("`{name}` has no argument `{}`", &key[..end])
+            } else {
+                format!("`{name}` has no argument `{key}`")
+            }
+        })?;
         let fits = match kind {
             "string" => value.is_string(),
             "object" => value.is_object(),
@@ -138,6 +208,9 @@ pub(crate) fn check_arguments(name: &str, args: &Value) -> Result<(), String> {
         }
         if name == "execute" && key == "version" && value.as_u64().is_none_or(|version| version == 0) {
             return Err("`version` must be a positive integer".into());
+        }
+        if name == EXECUTE_BATCH && key == "expected_revision" && value.as_u64().is_none() {
+            return Err("`expected_revision` must be a non-negative integer".into());
         }
         if name == "describe_commands" && key == "commands" {
             parse_command_ids(value)?;
@@ -213,12 +286,385 @@ pub(crate) fn mark_refused(command: &mut Value, admits: &dyn Fn(&str) -> bool) {
 /// stays the first text part as clients have always read it; the second part and the
 /// structured result carry the stable code and details.
 pub(crate) fn failure(failure: &Failure) -> Value {
-    let error = json!({"error": failure.to_json()});
+    failure_content(failure.message(), &json!({"error": failure.to_json()}))
+}
+
+fn failure_content(message: &str, error: &Value) -> Value {
     json!({
         "isError": true,
-        "content": [{"type": "text", "text": failure.message()}, {"type": "text", "text": error.to_string()}],
+        "content": [{"type": "text", "text": message}, {"type": "text", "text": error.to_string()}],
         "structuredContent": error,
     })
+}
+
+/// Maximum compact JSON-encoded size of one `engine.execute_batch` step `result` or `error` (4 KiB).
+const BATCH_STEP_RESULT_LIMIT: usize = 4096;
+/// Maximum compact JSON-encoded size of an `engine.execute_batch` MCP tool result (256 KiB).
+const BATCH_REPLY_LIMIT: usize = 256 * 1024;
+/// Maximum JSON-encoded byte length kept for a bounded batch error message.
+const BATCH_ERROR_MESSAGE_LIMIT: usize = 1024;
+/// Maximum JSON-encoded byte length kept for short scalar/text batch fields during fallback bounding.
+const BATCH_SHORT_FIELD_LIMIT: usize = 128;
+/// Maximum JSON-encoded byte length kept for `changes` counters before substituting a truncation marker.
+const BATCH_CHANGES_LIMIT: usize = 1024;
+
+fn json_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn truncate_json_str(text: &str, max_json_bytes: usize) -> String {
+    let Some(content_budget) = max_json_bytes.checked_sub(2) else {
+        return String::new();
+    };
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let ch_len = json_char_len(ch);
+        if used.saturating_add(ch_len) > content_budget {
+            break;
+        }
+        used += ch_len;
+        end = idx + ch.len_utf8();
+    }
+    text[..end].to_owned()
+}
+
+fn bound_json_str(text: &str, max_json_bytes: usize) -> Option<String> {
+    if Value::String(text.to_owned()).to_string().len() <= max_json_bytes {
+        return None;
+    }
+    const SUFFIX: &str = "...";
+    if max_json_bytes < SUFFIX.len() + 2 {
+        return Some(truncate_json_str(text, max_json_bytes));
+    }
+    let mut shortened = truncate_json_str(text, max_json_bytes - SUFFIX.len());
+    shortened.push_str(SUFFIX);
+    Some(shortened)
+}
+
+fn is_truncation_marker(value: &Value) -> bool {
+    value["truncated"] == true && value["bytes"].is_u64() && value.as_object().is_some_and(|obj| obj.len() == 2)
+}
+
+fn truncation_marker(value: &Value) -> Value {
+    if is_truncation_marker(value) {
+        return value.clone();
+    }
+    json!({"truncated": true, "bytes": value.to_string().len()})
+}
+
+fn render_batch_reply(body: &Value, warnings: &[Value], message: Option<&str>) -> Value {
+    match message {
+        Some(message) => failure_content(message, body),
+        None => text_with_warnings(body, warnings.to_vec()),
+    }
+}
+
+fn batch_steps_mut(body: &mut Value, is_error: bool) -> Option<&mut Vec<Value>> {
+    let steps = if is_error { body.pointer_mut("/error/details/steps") } else { body.get_mut("steps") };
+    steps.and_then(Value::as_array_mut)
+}
+
+fn shrink_non_step_fields(target: &mut Value, is_error: bool, drop_extra_keys: bool) {
+    let Some(map) = target.as_object_mut() else {
+        *target = truncation_marker(target);
+        return;
+    };
+    let preserved: &[&str] = if is_error {
+        &["committed", "failed_step", "stopped_at", "current_revision", "limit", "reason", "steps", "truncated_fields"]
+    } else {
+        &["revision", "committed", "dry_run", "changes", "steps", "truncated_fields"]
+    };
+    let mut dropped_count = 0usize;
+    let mut dropped_bytes = 0usize;
+    let mut to_remove = Vec::new();
+    for (key, value) in map.iter_mut() {
+        if key == "steps" {
+            if !value.is_array() && !value.is_u64() {
+                *value = truncation_marker(value);
+            }
+            continue;
+        }
+        let is_preserved = preserved.contains(&key.as_str());
+        if drop_extra_keys && !is_preserved {
+            dropped_count += 1;
+            let value_bytes = if is_truncation_marker(value) {
+                value["bytes"].as_u64().and_then(|n| usize::try_from(n).ok()).unwrap_or_else(|| value.to_string().len())
+            } else {
+                value.to_string().len()
+            };
+            dropped_bytes = dropped_bytes.saturating_add(key.len().saturating_add(value_bytes));
+            to_remove.push(key.clone());
+            continue;
+        }
+        let limit = if !is_error && key == "changes" { BATCH_CHANGES_LIMIT } else { BATCH_SHORT_FIELD_LIMIT };
+        if value.to_string().len() > limit {
+            *value = truncation_marker(value);
+        }
+    }
+    for key in to_remove {
+        map.remove(&key);
+    }
+    if dropped_count > 0 {
+        map.insert("truncated_fields".into(), json!({"truncated": true, "count": dropped_count, "bytes": dropped_bytes}));
+    }
+}
+
+fn bound_step_error_value(error: &mut Value, compact: bool) {
+    let raw_bytes = error.to_string().len();
+    let Some(map) = error.as_object() else {
+        *error = json!({"truncated": true, "bytes": raw_bytes});
+        return;
+    };
+    let code = map.get("code").and_then(Value::as_str).map(|c| bound_json_str(c, BATCH_SHORT_FIELD_LIMIT).unwrap_or_else(|| c.to_owned()));
+    if compact {
+        *error = match code {
+            Some(code) => json!({"code": code, "truncated": true, "bytes": raw_bytes}),
+            None => json!({"truncated": true, "bytes": raw_bytes}),
+        };
+        return;
+    }
+    if raw_bytes <= BATCH_ERROR_MESSAGE_LIMIT {
+        return;
+    }
+    let mut bounded = Map::new();
+    if let Some(code) = code {
+        bounded.insert("code".into(), Value::String(code));
+    } else if let Some(raw_code) = map.get("code") {
+        bounded.insert("code".into(), truncation_marker(raw_code));
+    }
+    if let Some(msg) = map.get("message") {
+        let bounded_msg = match msg.as_str() {
+            Some(text) => Value::String(bound_json_str(text, BATCH_ERROR_MESSAGE_LIMIT).unwrap_or_else(|| text.to_owned())),
+            None => truncation_marker(msg),
+        };
+        bounded.insert("message".into(), bounded_msg);
+    }
+    if let Some(details) = map.get("details") {
+        let bounded_details = if details.to_string().len() > BATCH_SHORT_FIELD_LIMIT { truncation_marker(details) } else { details.clone() };
+        bounded.insert("details".into(), bounded_details);
+    }
+    if map.keys().any(|k| !matches!(k.as_str(), "code" | "message" | "details")) {
+        bounded.insert("truncated".into(), Value::Bool(true));
+    }
+    *error = Value::Object(bounded);
+}
+
+fn bound_step_entry(step: &mut Value, compact_error: bool) {
+    let Some(map) = step.as_object() else {
+        *step = truncation_marker(step);
+        return;
+    };
+    let mut bounded = Map::new();
+    if let Some(index) = map.get("index") {
+        let kept = if index.is_u64() || index.is_i64() { index.clone() } else { truncation_marker(index) };
+        bounded.insert("index".into(), kept);
+    }
+    if let Some(command) = map.get("command") {
+        let kept = match command.as_str() {
+            Some(text) => Value::String(bound_json_str(text, BATCH_SHORT_FIELD_LIMIT).unwrap_or_else(|| text.to_owned())),
+            None => truncation_marker(command),
+        };
+        bounded.insert("command".into(), kept);
+    }
+    for flag in ["ok", "not_run"] {
+        if let Some(value) = map.get(flag) {
+            let kept = if value.is_boolean() { value.clone() } else { truncation_marker(value) };
+            bounded.insert(flag.into(), kept);
+        }
+    }
+    if let Some(result) = map.get("result") {
+        let kept = if is_truncation_marker(result) || result.to_string().len() <= 48 { result.clone() } else { truncation_marker(result) };
+        bounded.insert("result".into(), kept);
+    }
+    if let Some(mut error) = map.get("error").cloned() {
+        bound_step_error_value(&mut error, compact_error);
+        bounded.insert("error".into(), error);
+    }
+    *step = Value::Object(bounded);
+}
+
+fn select_steps_subset(steps: &[Value], keep: usize, highlight: Option<usize>) -> Vec<Value> {
+    let total = steps.len();
+    if keep >= total {
+        return steps.to_vec();
+    }
+    let mut selected = Vec::with_capacity(keep.saturating_add(1));
+    let include_highlight = highlight.filter(|&idx| idx < total && keep > 0 && idx >= keep);
+    let prefix = if include_highlight.is_some() { keep - 1 } else { keep };
+    selected.extend(steps.iter().take(prefix).cloned());
+    if let Some(step) = include_highlight.and_then(|idx| steps.get(idx)) {
+        selected.push(step.clone());
+    }
+    let omitted = total.saturating_sub(selected.len());
+    selected.push(json!({"truncated": true, "omitted_steps": omitted, "total_steps": total}));
+    selected
+}
+
+fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
+    let Some(steps) = batch_steps_mut(body, is_error) else {
+        return;
+    };
+    for step in steps.iter_mut() {
+        let Some(map) = step.as_object_mut() else {
+            continue;
+        };
+        if let Some(result) = map.get_mut("result")
+            && !is_truncation_marker(result)
+            && result.to_string().len() > BATCH_STEP_RESULT_LIMIT
+        {
+            *result = truncation_marker(result);
+        }
+        if let Some(error) = map.get_mut("error")
+            && error.to_string().len() > BATCH_STEP_RESULT_LIMIT
+        {
+            bound_step_error_value(error, false);
+        }
+    }
+}
+
+/// Charge the actual MCP tool result, not just the engine body. First enforce the 4 KiB per-step
+/// `result`/`error` cap across every backend (including custom backends) before any early return.
+/// Replacing a JSON subtree then saves its escaped size in text plus its compact size when
+/// structured content is present. When a custom backend still exceeds 256 KiB via error messages,
+/// non-step fields, oversized step errors, or oversized step lists, progressively bound those fields
+/// while preserving error/status and step-identity fields.
+fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
+    let (mut body, mut warnings, mut message) = match result {
+        Ok((body, warnings)) => (body, warnings, None),
+        Err(error) => (json!({"error": error.to_json()}), Vec::new(), Some(error.message().to_owned())),
+    };
+    let is_error = message.is_some();
+    enforce_step_payload_limits(&mut body, is_error);
+    let reply = render_batch_reply(&body, &warnings, message.as_deref());
+    let mut excess = reply.to_string().len().saturating_sub(BATCH_REPLY_LIMIT);
+    if excess == 0 {
+        return reply;
+    }
+
+    if let Some(ref mut msg) = message {
+        let mut changed = false;
+        if let Some(short) = bound_json_str(msg, BATCH_ERROR_MESSAGE_LIMIT) {
+            *msg = short;
+            body["error"]["message"] = Value::String(msg.clone());
+            changed = true;
+        }
+        if let Some(code) = body.pointer("/error/code").and_then(Value::as_str)
+            && let Some(short) = bound_json_str(code, BATCH_SHORT_FIELD_LIMIT)
+        {
+            body["error"]["code"] = Value::String(short);
+            changed = true;
+        }
+        if changed {
+            let reply = render_batch_reply(&body, &warnings, message.as_deref());
+            excess = reply.to_string().len().saturating_sub(BATCH_REPLY_LIMIT);
+            if excess == 0 {
+                return reply;
+            }
+        }
+    }
+
+    let duplicated = is_error || !warnings.is_empty();
+    let cost = |raw: &str| Value::String(raw.to_owned()).to_string().len() + if duplicated { raw.len() } else { 0 };
+    if let Some(steps) = batch_steps_mut(&mut body, is_error) {
+        for step in steps.iter_mut().rev() {
+            let Some(result) = step.get_mut("result") else { continue };
+            if is_truncation_marker(result) {
+                continue;
+            }
+            let raw = result.to_string();
+            let marker = json!({"truncated": true, "bytes": raw.len()});
+            let saved = cost(&raw).saturating_sub(cost(&marker.to_string()));
+            if saved > 0 {
+                *result = marker;
+                excess = excess.saturating_sub(saved);
+                if excess == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let reply = render_batch_reply(&body, &warnings, message.as_deref());
+    if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+        return reply;
+    }
+
+    if !warnings.is_empty() {
+        warnings = vec![json!({"truncated": true, "count": warnings.len()})];
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    for (drop_extra_keys, compact_error) in [(false, false), (true, true)] {
+        let target = if is_error { body.pointer_mut("/error/details") } else { Some(&mut body) };
+        if let Some(target) = target {
+            shrink_non_step_fields(target, is_error, drop_extra_keys);
+        }
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+
+        if let Some(steps) = batch_steps_mut(&mut body, is_error) {
+            for step in steps.iter_mut() {
+                bound_step_entry(step, compact_error);
+            }
+        }
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    if !is_error
+        && let Some(changes) = body.get_mut("changes")
+        && !is_truncation_marker(changes)
+    {
+        *changes = truncation_marker(changes);
+        let reply = render_batch_reply(&body, &warnings, message.as_deref());
+        if reply.to_string().len() <= BATCH_REPLY_LIMIT {
+            return reply;
+        }
+    }
+
+    let highlight_target = body
+        .pointer("/error/details/failed_step")
+        .and_then(Value::as_u64)
+        .or_else(|| body.pointer("/error/details/stopped_at").and_then(Value::as_u64));
+    if let Some(steps) = batch_steps_mut(&mut body, is_error) {
+        let original_steps = std::mem::take(steps);
+        let highlight_pos = highlight_target.and_then(|target| {
+            original_steps
+                .iter()
+                .position(|step| step["index"].as_u64() == Some(target))
+                .or_else(|| usize::try_from(target).ok().filter(|&idx| idx < original_steps.len()))
+        });
+        let mut lo = 0usize;
+        let mut hi = original_steps.len().saturating_sub(1).min(MAX_BATCH_STEPS);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            let candidate = select_steps_subset(&original_steps, mid, highlight_pos);
+            if let Some(slot) = batch_steps_mut(&mut body, is_error) {
+                *slot = candidate;
+            }
+            if render_batch_reply(&body, &warnings, message.as_deref()).to_string().len() <= BATCH_REPLY_LIMIT {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let final_steps = select_steps_subset(&original_steps, lo, highlight_pos);
+        if let Some(slot) = batch_steps_mut(&mut body, is_error) {
+            *slot = final_steps;
+        }
+    }
+    render_batch_reply(&body, &warnings, message.as_deref())
 }
 
 /// Validate a bounded, non-empty array of command ID strings for `describe_commands`.
@@ -337,6 +783,21 @@ fn screenshot(mut result: Value, warnings: Vec<Value>) -> Value {
     json!({"content": [{"type": "image", "data": data, "mimeType": mime}, {"type": "text", "text": result.to_string()}], "structuredContent": result})
 }
 
+/// Format a successful tool result as MCP text content. When `warnings` is non-empty,
+/// append `{"warnings": [...]}` as a second text part and return
+/// `{"result": ..., "warnings": [...]}` as `structuredContent` (#860).
+fn text_with_warnings(result: &Value, warnings: Vec<Value>) -> Value {
+    if warnings.is_empty() {
+        return text(result);
+    }
+    let metadata = json!({"warnings": warnings});
+    let structured = json!({"result": result, "warnings": metadata["warnings"]});
+    json!({
+        "content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}],
+        "structuredContent": structured,
+    })
+}
+
 /// Run `execute` on the backend. A screenshot or headless board or sheet picture becomes image content.
 /// Otherwise the first text part is the command's result. A warned success appends
 /// `{"warnings": [...]}` as a second text part and returns `{"result": ..., "warnings": [...]}`
@@ -353,12 +814,7 @@ fn execute(backend: &mut dyn Backend, args: &Value, recorder: &mut Recorder<'_>)
     let executed = on_backend(backend, recorder, |backend| backend.execute(request));
     measure(recorder, serialize_slot, || match executed {
         Ok((result, warnings)) if picture => screenshot(result, warnings),
-        Ok((result, warnings)) if warnings.is_empty() => text(&result),
-        Ok((result, warnings)) => {
-            let metadata = json!({"warnings": warnings});
-            let structured = json!({"result": result, "warnings": metadata["warnings"]});
-            json!({"content": [{"type": "text", "text": result.to_string()}, {"type": "text", "text": metadata.to_string()}], "structuredContent": structured})
-        }
+        Ok((result, warnings)) => text_with_warnings(&result, warnings),
         Err(error) => failure(&error),
     })
 }
@@ -513,18 +969,37 @@ fn listed_commands(all: &[Value], args: &Value, backend: &dyn Backend) -> Vec<Va
 /// refuses, and `allowed_only` drops them from the list. With a `recorder`, the same dispatch
 /// also adds backend execution, argument checks, catalog revision hashing and tool-result
 /// formatting to it; `None` runs the call untimed.
-pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, mut recorder: Option<&mut PhaseDetails>) -> Value {
+pub fn call_tool(backend: &mut dyn Backend, name: &str, args: &Value, recorder: Option<&mut PhaseDetails>) -> Value {
+    call_tool_with_cancel(backend, name, args, recorder, None)
+}
+
+/// Dispatch a tool whose arguments have already passed [`check_arguments`], forwarding an
+/// optional request-scoped cancellation flag to `engine.execute_batch` (defaulting to an
+/// uncancelled flag when `None`). Unknown tool names return an `invalid_request` tool failure.
+pub(crate) fn call_tool_with_cancel(
+    backend: &mut dyn Backend,
+    name: &str,
+    args: &Value,
+    mut recorder: Option<&mut PhaseDetails>,
+    cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+) -> Value {
     let recorder = &mut recorder;
     match name {
         "list_commands" => list_commands(backend, args, recorder),
         "describe_command" => describe_command(backend, args["command"].as_str().unwrap_or_default(), recorder),
         "describe_commands" => describe_commands(backend, args, recorder),
         "execute" => execute(backend, args, recorder),
-        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_editor" => {
+        EXECUTE_BATCH => {
+            let result = on_backend(backend, recorder, |backend| backend.execute_batch(args.clone(), cancelled.unwrap_or_default()));
+            measure(recorder, serialize_slot, || batch_reply(result))
+        }
+        "cross_probe" | "resolve_counterparts" | "inspect_project" | "inspect_project_page" | "design_check_job" | "inspect_editor" => {
             let (method, params) = match name {
                 "cross_probe" => ("project.cross_probe", args.clone()),
                 "resolve_counterparts" => ("project.resolve_counterparts", args.clone()),
                 "inspect_project" => ("project.inspect", args.clone()),
+                "inspect_project_page" => ("project.inspect_page", args.clone()),
+                "design_check_job" => ("design_check_job", args.clone()),
                 _ => ("editor.inspect", json!({})),
             };
             let result = on_backend(backend, recorder, |backend| backend.call(method, params));

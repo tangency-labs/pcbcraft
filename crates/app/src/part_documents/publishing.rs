@@ -56,7 +56,7 @@ impl PcbApp {
         };
         let kind = doc.session.record().kind();
         let base = doc.session.published();
-        let dirty = doc.dirty();
+        let dirty = doc.session.dirty();
         let verifying = self.library_editors.publisher.unconfirmed() == Some(draft.document);
         let destinations = self.writable_libraries();
         let loaded = self.session.libraries().inspect();

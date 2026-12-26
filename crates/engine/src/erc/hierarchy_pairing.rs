@@ -7,6 +7,7 @@
 //! Each finding identifies the unparented sheet and label with a navigable position. Finding keys
 //! are deterministic and independent of iteration order, and the check does not modify the project.
 
+use super::waivers::{self, Screen};
 use crate::{Project, SheetTarget, hierarchy::Direction, schematic::Point};
 use serde::Serialize;
 use std::{collections::BTreeSet, sync::Arc};
@@ -64,6 +65,11 @@ pub struct Report {
 
 /// Report hierarchical labels on sheets without a parent sheet-symbol placement. Read-only.
 pub fn check(project: &Project, revision: u64) -> Report {
+    screen(project, revision, &mut Screen::default())
+}
+
+/// The same check, leaving out the findings `screen` covers.
+pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> Report {
     let parented: BTreeSet<Uuid> = project.sheets.iter().flat_map(|sheet| sheet.subsheets.iter().map(|block| block.child)).collect();
 
     let mut all_findings = Vec::new();
@@ -89,6 +95,10 @@ pub fn check(project: &Project, revision: u64) -> Report {
     }
 
     all_findings.sort_by(|a, b| a.key.cmp(&b.key));
+    all_findings.retain(|finding| {
+        let circuit = || vec![finding.name.clone(), serde_json::json!(finding.direction).to_string()];
+        !screen.covers(&finding.key, None, circuit, || waivers::Finding::HierarchyPairing(finding.clone()))
+    });
     let total_findings = all_findings.len();
     let truncated = total_findings > MAX_FINDINGS;
     all_findings.truncate(MAX_FINDINGS);

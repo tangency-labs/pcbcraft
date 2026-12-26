@@ -72,15 +72,16 @@ commands](../automation/board-commands.md#intentional-no-connect-targets)).
 including when MCP requests `inspect:false`; both commands use project-owned
 terminal or junction addresses. GUI and MCP share the same engine edits and
 check implementation. The check is also the first rule of the ERC rule registry:
-`schematic.run_erc` evaluates it unchanged, with the same finding keys, followed
-by `bus` (checking bus names and bus entries; see
-[bus wires and entries](net-labels.md#bus-wires-and-entries)),
-`hierarchy_pairing` (reporting unmatched hierarchical labels on sheets without a
-parent placement; see [hierarchical sheets](hierarchical-sheets.md)),
-`undriven_input`, `multiply_driven`, `no_connect_pin_connected` (reporting an error when a pin whose effective type
-is `no_connect` is connected to any net, which a marker never suppresses),
-`net_names` and `label_names`. `schematic.check_no_connects` evaluates only the `no_connect` rule
-with its original response. Both `no_connect` and `no_connect_pin_connected` use
+`schematic.run_erc` evaluates it with the same finding keys, and
+`schematic.check_no_connects` evaluates only that rule with its original response.
+`schematic.run_erc` leaves out findings that an [ERC waiver](erc-waivers.md) accepts;
+`schematic.check_no_connects` ignores waivers and reports them.
+The second rule, `bus`, checks bus names and bus entries; see
+[bus wires and entries](net-labels.md#bus-wires-and-entries).
+The remaining rules are `hierarchy_pairing`, `undriven_input`, `multiply_driven`, `pin_conflict`,
+`voltage_rating`, `capacitor_polarity`, `no_connect_pin_connected` (reporting an error when a pin
+whose effective type is `no_connect` is connected to any net, which a marker never suppresses), `net_names`, and
+`label_names`. Both `no_connect` and `no_connect_pin_connected` use
 the selected alternate pin function's electrical type when one is selected and
 the primary library type otherwise.
 
@@ -115,7 +116,7 @@ unmarked unconnected terminals and dangling wire ends, connected marked targets,
 missing targets and incompatible electrical types. The **Analyze → ERC** dialog shows
 the session's ERC report, the same one MCP reads (covering no-connect markers,
 bus names and entries, unmatched hierarchical labels, connected library
-`no_connect` pins, multiple authored net names and label-name conflicts), and hides
+`no_connect` pins and multiple authored net names), and hides
 its rows once the schematic changes until it is rerun. It does not claim the
 complete type-conflict or power-driver checks tracked by #47, or incremental
 scheduling under #245/#243.

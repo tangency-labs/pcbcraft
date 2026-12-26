@@ -2,8 +2,8 @@
 //! separate enabling for live and full checks. Each rule keeps a stable UUID across edits. Rules
 //! live beside the net-class catalog, so class rules can be authored before a board exists.
 //!
-//! This module stores and edits rules only. Choosing a winner among matching rules, explaining the
-//! choice and reporting rule ids on check results are separate resolver and checker concerns.
+//! Unary resolution ranks enabled matches by scope, priority and finally stable identity.
+//! Applying the result to routing and checks is separate from inspecting the winner.
 use crate::{CommandError, Project, Session, net_classes::Property};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +12,9 @@ use uuid::Uuid;
 
 /// Versioned vocabulary of the saved `design_rules` record.
 pub const FORMAT: &str = "pcbcraft-design-rules/1";
+/// The record vocabulary that adds the persistent-net `nets` scope term. It is written only when
+/// a rule uses that term, so projects without net-scoped rules stay readable by builds that read `/1`.
+pub const NET_FORMAT: &str = "pcbcraft-design-rules/2";
 /// Bound the saved list and the work of every later resolver independently of design size.
 pub const MAX_RULES: usize = 1024;
 /// Create a rule with a fresh stable identity.
@@ -27,6 +30,23 @@ pub const KINDS: &str = "rules.kinds";
 
 mod kinds;
 pub use kinds::catalogue;
+
+/// The kinds a rule may set: the net-class properties of the `pcbcraft-design-rules/1` vocabulary,
+/// in [`Property::ALL`] order. Plated drill and slot limits stay board and net-class rules until
+/// a later rule format adds them, so builds that know only this format never meet them.
+pub const RULE_KINDS: [Property; 11] = [
+    Property::ClearanceNm,
+    Property::MinTrackWidthNm,
+    Property::EdgeClearanceNm,
+    Property::MinAnnularRingNm,
+    Property::MinViaDiameterNm,
+    Property::MaxViaDiameterNm,
+    Property::MinViaDrillNm,
+    Property::MaxViaDrillNm,
+    Property::PreferredTrackWidthNm,
+    Property::PreferredViaDiameterNm,
+    Property::PreferredViaDrillNm,
+];
 
 /// Decode a record only from a JSON object; derived Serde struct decoders also accept positional arrays.
 fn object<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
@@ -71,7 +91,7 @@ impl<'de> Deserialize<'de> for Enabled {
 pub const MAX_SCOPE_IDS: usize = 256;
 
 /// The objects a rule applies to: the AND of its present terms; each term is an OR of its ids. An
-/// empty scope is the whole project. Later terms (layers, nets, part groups, regions) are added
+/// empty scope is the whole project. Later terms (layers, part groups, regions) are added
 /// as further optional fields.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Scope {
@@ -81,6 +101,9 @@ pub struct Scope {
     /// Objects whose net belongs to any of these net classes, as ascending class UUIDs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub net_classes: Option<Vec<Uuid>>,
+    /// Objects on any of these persistent project nets, as ascending UUIDs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nets: Option<Vec<Uuid>>,
 }
 
 impl<'de> Deserialize<'de> for Scope {
@@ -92,9 +115,11 @@ impl<'de> Deserialize<'de> for Scope {
             boards: Option<Vec<Uuid>>,
             #[serde(default, deserialize_with = "crate::persistence::present")]
             net_classes: Option<Vec<Uuid>>,
+            #[serde(default, deserialize_with = "crate::persistence::present")]
+            nets: Option<Vec<Uuid>>,
         }
-        let Raw { boards, net_classes } = object(deserializer)?;
-        Ok(Self { boards, net_classes })
+        let Raw { boards, net_classes, nets } = object(deserializer)?;
+        Ok(Self { boards, net_classes, nets })
     }
 }
 
@@ -108,12 +133,16 @@ pub enum Level {
     Board,
     /// Objects selected through a class set.
     Class,
+    /// Objects selected by persistent net identity.
+    Net,
 }
 
 impl Scope {
     /// The specificity level of this scope; a resolver compares levels before priorities.
     pub fn level(&self) -> Level {
-        if self.net_classes.is_some() {
+        if self.nets.is_some() {
+            Level::Net
+        } else if self.net_classes.is_some() {
             Level::Class
         } else if self.boards.is_some() {
             Level::Board
@@ -128,8 +157,8 @@ impl Scope {
     }
 
     /// Put set terms in canonical order; repeated ids are left for validation to refuse.
-    fn normalize(&mut self) {
-        for ids in [&mut self.boards, &mut self.net_classes].into_iter().flatten() {
+    pub(crate) fn normalize(&mut self) {
+        for ids in [&mut self.boards, &mut self.net_classes, &mut self.nets].into_iter().flatten() {
             ids.sort();
         }
     }
@@ -142,12 +171,20 @@ impl Scope {
         if let Some(classes) = &self.net_classes {
             check_ids("net-class", classes)?;
         }
+        if let Some(nets) = &self.nets {
+            check_ids("net", nets)?;
+        }
         Ok(())
     }
 
     /// A present term is nonempty, bounded, ascending without repeats and names existing objects.
     fn validate(&self, project: &Project) -> Result<(), String> {
         self.validate_shape()?;
+        if let Some(nets) = &self.nets
+            && let Some(missing) = nets.iter().find(|net| project.net_registry.canonical_record(**net).is_none())
+        {
+            return Err(format!("Rule scope names an unknown net {missing}."));
+        }
         if let Some(boards) = &self.boards
             && let Some(missing) = boards.iter().find(|board| !project.boards().any(|view| view.target.board == **board))
         {
@@ -190,10 +227,11 @@ pub struct Draft {
     pub enabled: Enabled,
 }
 
-// The wire format is a string, not Serde's alternate externally tagged unit-variant object.
-fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
+/// Read a kind by its name. The wire format is a string, not Serde's alternate externally tagged
+/// unit-variant object.
+pub(crate) fn rule_kind<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Property, D::Error> {
     let name = String::deserialize(deserializer)?;
-    Property::ALL.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
+    RULE_KINDS.into_iter().find(|kind| kind.as_str() == name).ok_or_else(|| serde::de::Error::custom("unknown design rule kind"))
 }
 
 impl<'de> Deserialize<'de> for Draft {
@@ -214,14 +252,27 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+fn validate_kind(kind: Property) -> Result<(), String> {
+    if !RULE_KINDS.contains(&kind) {
+        return Err(format!("{} is not a design rule kind.", kind.as_str()));
+    }
+    Ok(())
+}
+
+fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
+    validate_kind(kind)?;
+    let (min, max) = kind.range();
+    if !(min..=max).contains(&value_nm) {
+        return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", kind.as_str()));
+    }
+    Ok(())
+}
+
 impl Draft {
     /// Validate fields that do not depend on the open project's board and class catalogs.
-    fn validate_fields(&self) -> Result<(), String> {
+    pub(crate) fn validate_fields(&self) -> Result<(), String> {
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
-        if !(min..=max).contains(&self.value_nm) {
-            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
-        }
+        validate_value(self.kind, self.value_nm)?;
         self.scope.validate_shape()
     }
 }
@@ -269,7 +320,7 @@ impl<'de> Deserialize<'de> for Rule {
 
 impl Rule {
     /// Build a rule from its identity, revision and authored fields.
-    fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
+    pub(crate) fn from_draft(id: Uuid, revision: u32, draft: Draft) -> Self {
         Self {
             id,
             revision,
@@ -283,7 +334,7 @@ impl Rule {
     }
 
     /// The authored fields, for comparison with a requested replacement.
-    fn draft(&self) -> Draft {
+    pub(crate) fn draft(&self) -> Draft {
         Draft {
             name: self.name.clone(),
             kind: self.kind,
@@ -300,10 +351,7 @@ impl Rule {
             return Err("A design rule needs a non-nil identity and a positive revision.".into());
         }
         crate::named_catalog::validate_name("design rule", &self.name)?;
-        let (min, max) = self.kind.range();
-        if !(min..=max).contains(&self.value_nm) {
-            return Err(format!("{} rule value must be integer nanometres from {min} to {max}.", self.kind.as_str()));
-        }
+        validate_value(self.kind, self.value_nm)?;
         self.scope.validate(project)
     }
 }
@@ -311,7 +359,7 @@ impl Rule {
 /// The saved `design_rules` record of a project. A project without rules omits it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Record {
-    /// Supported vocabulary, currently `pcbcraft-design-rules/1`.
+    /// The oldest supported vocabulary that expresses the rules: [`FORMAT`] or [`NET_FORMAT`].
     pub format: String,
     /// Rules in ascending identity order.
     pub rules: Vec<Arc<Rule>>,
@@ -341,17 +389,32 @@ pub(crate) fn validate(project: &Project, rules: &[Arc<Rule>]) -> Result<(), Str
     rules.iter().try_for_each(|rule| rule.validate(project))
 }
 
+/// The oldest record vocabulary that expresses the rules: a `nets` term needs [`NET_FORMAT`].
+pub fn content_format(rules: &[Arc<Rule>]) -> &'static str {
+    if rules.iter().any(|rule| rule.scope.nets.is_some()) { NET_FORMAT } else { FORMAT }
+}
+
 /// Decode a saved record; the caller validates it once the project's catalogs are loaded.
+/// The stored vocabulary must match its content, as for the net-class catalog.
 pub(crate) fn decode(record: Record) -> Result<Vec<Arc<Rule>>, String> {
-    if record.format != FORMAT || record.rules.is_empty() {
+    if ![FORMAT, NET_FORMAT].contains(&record.format.as_str()) || record.rules.is_empty() {
         return Err("Unsupported design-rule format, or an empty rule list.".into());
+    }
+    let required = content_format(&record.rules);
+    if record.format != required {
+        return Err(if required == NET_FORMAT {
+            format!("A nets rule scope requires {NET_FORMAT}.")
+        } else {
+            format!("Unsupported design-rule format: {NET_FORMAT} requires a nets rule scope.")
+        });
     }
     Ok(record.rules)
 }
 
 /// Encode a nonempty list as one JSON value, one rule per line, for diffable saves.
 pub(crate) fn encode(rules: &[Arc<Rule>]) -> Result<String, String> {
-    let mut text = format!("{{\"format\":\"{FORMAT}\",\"rules\":[\n");
+    let format = content_format(rules);
+    let mut text = format!("{{\"format\":\"{format}\",\"rules\":[\n");
     for (index, rule) in rules.iter().enumerate() {
         text.push_str("    ");
         text.push_str(&serde_json::to_string(rule).map_err(|error| error.to_string())?);
@@ -373,10 +436,10 @@ fn scope_set_schema() -> Value {
 
 /// The command-catalog schema of a draft, with the same bounds as native validation.
 pub(crate) fn draft_schema() -> Value {
-    let kinds: Vec<_> = Property::ALL.iter().map(|property| property.as_str()).collect();
-    let min_value = Property::ALL.iter().map(|property| property.range().0).min().unwrap_or(0);
-    let max_value = Property::ALL.iter().map(|property| property.range().1).max().unwrap_or(0);
-    let kind_ranges: Vec<_> = Property::ALL
+    let kinds: Vec<_> = RULE_KINDS.iter().map(|property| property.as_str()).collect();
+    let min_value = RULE_KINDS.iter().map(|property| property.range().0).min().unwrap_or(0);
+    let max_value = RULE_KINDS.iter().map(|property| property.range().1).max().unwrap_or(0);
+    let kind_ranges: Vec<_> = RULE_KINDS
         .iter()
         .map(|property| {
             let (min, max) = property.range();
@@ -391,7 +454,7 @@ pub(crate) fn draft_schema() -> Value {
         "properties":{
             "name":{"type":"string","minLength":1,"maxLength":200},
             "kind":{"type":"string","enum":kinds},
-            "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema()},"additionalProperties":false},
+            "scope":{"type":"object","properties":{"boards":scope_set_schema(),"net_classes":scope_set_schema(),"nets":scope_set_schema()},"additionalProperties":false},
             "value_nm":{"type":"integer","minimum":min_value,"maximum":max_value},
             "priority":{"type":"integer","minimum":0,"maximum":u32::MAX},
             "enabled":{"type":"object","properties":{"live":{"type":"boolean"},"full":{"type":"boolean"}},"required":["live","full"],"additionalProperties":false}
@@ -409,6 +472,10 @@ pub(crate) fn parse_draft(value: &Value) -> Result<Draft, String> {
     draft.validate_fields()?;
     Ok(draft)
 }
+
+mod resolve;
+pub use resolve::{Conflict, Contributor, Mode, Resolution};
+pub(crate) use resolve::{parse_query, query_schema};
 
 impl Project {
     /// The project's rules in ascending identity order.
@@ -468,9 +535,23 @@ impl Session {
         self.change(candidate)
     }
 
-    /// Return the project's rules and the current revision, without changing history.
-    pub(crate) fn design_rule_query(&self) -> Result<Value, CommandError> {
+    /// Read the project's rules without changing history.
+    ///
+    /// Without `resolve`, return `{revision, rules}` with the rules in ascending id order.
+    /// With `resolve` (`board`, optional `net`, `kind` and `mode`), return
+    /// `{revision, winner, level, contributors, conflicts}` from [`Project::resolve_design_rule`].
+    /// No match gives null winner and level; an unresolved match retains its level and conflicts.
+    ///
+    /// Errors: `Unavailable` when no project is open or the net is not active; `InvalidParams`
+    /// for a malformed `resolve` object; `NotFound` for an unknown board or net.
+    pub(crate) fn design_rule_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
+        if let Some(value) = params.get("resolve") {
+            let query = parse_query(value).map_err(CommandError::InvalidParams)?;
+            let mut result = json!(project.resolve_design_rule(query.board, query.net, query.kind, query.mode)?);
+            result["revision"] = json!(self.revision());
+            return Ok(result);
+        }
         Ok(json!({"revision":self.revision(),"rules":project.design_rules()}))
     }
 }

@@ -197,10 +197,11 @@ pub fn check_size(len: usize) -> Result<(), String> {
 }
 
 /// Read the STEP bytes and refuse a file the reader rejects, one with no solid, or one with any
-/// refused solid (the contract's `unreadable`: a partial read is never used). Slow on large
+/// refused solid (the contract's `unreadable`: a partial read is never used). It is the reader the
+/// 3D views use, so an edge trim may be fitted within the file's tolerance. Slow on large
 /// files; never call it on the editor loop.
 fn check_step(bytes: &[u8]) -> Result<(), String> {
-    let read = pcbcraft_geometry::read_step(bytes).map_err(|error| format!("The STEP file cannot be imported ({error})."))?;
+    let read = pcbcraft_geometry::read_step_preview(bytes).map_err(|error| format!("The STEP file cannot be imported ({error})."))?;
     if let Some(first) = read.refused.first() {
         return Err(format!(
             "The STEP file cannot be imported (unreadable): {} solid item(s) were refused, the first #{} ({}: {}).",
@@ -214,6 +215,34 @@ fn check_step(bytes: &[u8]) -> Result<(), String> {
         return Err("The STEP file cannot be imported (unreadable): it contains no solid.".into());
     }
     Ok(())
+}
+
+/// Refuse an import into `library` that would silently become a new revision of an existing
+/// model: with `latest > 0` an ID derived from the name is refused (pass `id`), and an explicit
+/// `id` needs a `base_revision` of at least `latest`, or `allow_older`. A `base_revision` newer
+/// than `latest` also passes, and the import still becomes revision `latest + 1`. Each refusal names the
+/// parameter to pass and the revision the import would become. Cheap; hosts may run it before
+/// reading the file, against the revisions they know of.
+pub fn check_revision(metadata: &Metadata, library: &str, latest: u32, base: Option<u32>, allow_older: bool) -> Result<(), String> {
+    let id = metadata.item_id();
+    if metadata.id.is_none() && latest > 0 {
+        return Err(format!(
+            "A model with ID {id:?} already exists in {library}. Pass `id` to publish a new revision of it, or choose another name."
+        ));
+    }
+    if latest == 0 || allow_older {
+        return Ok(());
+    }
+    let next = latest.saturating_add(1);
+    match base {
+        None => Err(format!(
+            "Model {id:?} already has revision {latest} in {library}, so this import would be revision {next}. Pass `base_revision: {latest}` to confirm it is based on revision {latest}, or `allow_older: true` to import it anyway."
+        )),
+        Some(base) if base < latest => Err(format!(
+            "`base_revision` {base} is older than revision {latest} of model {id:?} in {library}; importing may omit its changes. Pass `base_revision: {latest}`, or `allow_older: true` to import it anyway as revision {next}."
+        )),
+        Some(_) => Ok(()),
+    }
 }
 
 /// Validate `bytes` and `metadata` and allocate the next revision in the library that
@@ -238,14 +267,7 @@ pub fn prepare(
         return Err("The destination documents do not match the library manifest.".into());
     }
     let id = metadata.item_id();
-    if metadata.id.is_none() && latest > 0 {
-        return Err(format!(
-            "A model with ID {id:?} already exists in {library}. Pass `id` to publish a new revision of it, or choose another name."
-        ));
-    }
-    if latest > 0 && base.is_none_or(|base| latest > base) && !allow_older {
-        return Err(format!("Revision {latest} is available. Importing without basing on it may omit its changes; confirm before importing."));
-    }
+    check_revision(metadata, &library, latest, base, allow_older)?;
     let revision = latest.checked_add(1).filter(|revision| *revision < u32::MAX - 1).ok_or("Library revision limit reached.")?;
     let record = ModelRecord {
         format: MODEL_FORMAT.into(),
