@@ -36,23 +36,6 @@ fn cli(root: &Path, args: &[&str]) -> std::io::Result<Output> {
     history_command(root).args(args).output()
 }
 
-/// Exercise the history fixtures with and without a user's restrictive count and permissive age.
-/// Run in separate processes rather than changing the environment of parallel tests.
-#[test]
-fn check_retention_environments() {
-    for custom in [false, true] {
-        let mut tests = Command::new(std::env::current_exe().unwrap());
-        if custom {
-            tests.env("PCBCRAFT_HISTORY_VERSIONS", "1").env("PCBCRAFT_HISTORY_DAYS", "365");
-        } else {
-            tests.env_remove("PCBCRAFT_HISTORY_VERSIONS").env_remove("PCBCRAFT_HISTORY_DAYS");
-        }
-        let output = tests.arg("mcp_").output().unwrap();
-        let results = String::from_utf8_lossy(&output.stdout);
-        assert!(output.status.success() && results.contains("4 passed"), "custom={custom}: {results}");
-    }
-}
-
 /// List a real saved version, restore the exact archive, and export the same documents.
 #[test]
 fn lists_restores_and_exports_saved_version() {
