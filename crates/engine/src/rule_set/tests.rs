@@ -270,6 +270,21 @@ fn template_preserves_relationships_without_source_objects() {
 }
 
 #[test]
+fn template_omits_default_drill_and_slot_limits_and_preserves_overrides() {
+    let template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    for &field in crate::board::rules::HOLE_DRILL_LIMIT_FIELDS {
+        // Default limits are absent, so insert a key rather than replacing an existing value.
+        assert!(template["board"]["values"].get(field).is_none(), "{field}");
+        let mut document = template.clone();
+        document["board"]["values"][field] = json!(if field.starts_with("min_") { 0 } else { 100_000_000 });
+        assert!(RuleTemplate::decode(document.to_string().as_bytes()).is_err(), "{field}");
+        document["board"]["values"][field] = json!(250_000);
+        let decoded = RuleTemplate::decode(document.to_string().as_bytes()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), document, "{field}");
+    }
+}
+
+#[test]
 fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     let mut session = source();
     let template = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
@@ -278,7 +293,6 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/board/values/clearance_nm", json!(-1)),
         ("/board/parallel_runs/0/classes", json!([2, null])),
         ("/net_classes/0", json!({"rules":{},"name":"Power"})),
-        ("/board/values/min_plated_drill_nm", json!(0)),
         ("/board/hole_spacing", json!({})),
         ("/board/solder_mask", json!({})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
