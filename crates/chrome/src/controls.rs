@@ -228,6 +228,20 @@ pub fn bounded_button(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, width: 
     .inner
 }
 
+/// Lay out a dialog footer's actions from the right edge. Add the primary action first, then the
+/// one that dismisses the dialog, so every dialog ends in the same order.
+pub fn footer_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
+}
+
+/// One action in a [`footer_row`] with a stable automation `handle`. A disabled action stays
+/// visible and cannot be clicked.
+pub fn footer_action(ui: &mut Ui, enabled: bool, label: &str, primary: bool, handle: impl Into<String>) -> Response {
+    let response = ui.add_enabled(enabled, action(label, primary));
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Supply a shared action for sized/enabled layouts, retaining their minimum control height.
 pub fn action(label: &str, primary: bool) -> impl Widget + '_ {
     move |ui: &mut Ui| {

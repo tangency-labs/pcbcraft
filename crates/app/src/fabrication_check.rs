@@ -329,7 +329,7 @@ impl PcbApp {
         edit.poll(ctx, &mut self.fabrication_run);
         let unit = self.preferences.units;
         let (mut asked, mut open, mut remove, mut close) = (Asked::default(), false, false, false);
-        let closing = shell::dialog_width(ctx, "fabrication_check", "Fabrication check", 680., |ui| {
+        let body = |ui: &mut egui::Ui, edit: &mut Box<Edit>| {
             let t = Tokens::get();
             let reserved = t.control_height * 6. + t.space_16 * 6.;
             let height = (ctx.content_rect().height() - reserved).clamp(t.control_height * 8., t.control_height * 20.);
@@ -359,13 +359,16 @@ impl PcbApp {
             if let Some(error) = &edit.error {
                 controls::warning(ui, "fabrication_check_error", error);
             }
-            ui.horizontal(|ui| {
+        };
+        let closing = shell::form_dialog_width(ctx, "fabrication_check", "Fabrication check", 680., &mut edit, body, |ui, edit| {
+            controls::footer_row(ui, |ui| {
                 let handle = crate::dialog_target!("fabrication_check", "open");
-                open = controls::named_button(ui, edit.picker.is_none(), "Open profile…", handle).clicked();
+                open = controls::footer_action(ui, edit.picker.is_none(), "Open profile…", true, handle).clicked();
                 if !edit.profiles.is_empty() {
-                    remove = controls::named_button(ui, true, "Close profile", crate::dialog_target!("fabrication_check", "remove")).clicked();
+                    let handle = crate::dialog_target!("fabrication_check", "remove");
+                    remove = controls::footer_action(ui, true, "Close profile", false, handle).clicked();
                 }
-                close = controls::named_button(ui, true, "Close", crate::dialog_target!("fabrication_check", "close")).clicked();
+                close = controls::footer_action(ui, true, "Close", false, crate::dialog_target!("fabrication_check", "close")).clicked();
             });
         });
         if let Some(limit) = asked.limit {
