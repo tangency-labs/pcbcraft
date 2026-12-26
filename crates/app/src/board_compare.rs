@@ -732,6 +732,7 @@ impl PcbApp {
     /// Pan and zoom work; nothing can be selected or edited. Returns whether the pane was drawn.
     pub(super) fn earlier_board_canvas(&mut self, ui: &mut Ui, id: ViewId, navigation_enabled: bool, label: &str) -> bool {
         let navigation = self.group_pan_navigation();
+        let nav_mode_enabled = navigation_enabled && self.views.active.id() == id;
         let Some(view) = self.views.view_mut(id) else { return false };
         if !view.board.compare.shows_earlier() {
             return false;
@@ -761,6 +762,8 @@ impl PcbApp {
                     &self.board_appearance,
                     false,
                     navigation_enabled,
+                    &mut view.nav_toggle,
+                    nav_mode_enabled,
                     navigation,
                     self.preferences.grid_opacity(true),
                     self.preferences.board_grid_style,

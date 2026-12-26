@@ -151,6 +151,9 @@ impl PcbApp {
     /// Open command search over every command the live connection lists now, with the field
     /// focused and the first match highlighted.
     pub(super) fn open_command_search(&mut self, ctx: &Context) {
+        for view in self.views.all_mut() {
+            view.nav_toggle.clear();
+        }
         match call_editor(&mut LiveEditor { app: self, ctx }, &json!({"method": "engine.commands"})) {
             Ok(listed) => {
                 let entries = listed.as_array().into_iter().flatten().filter_map(Entry::from_descriptor).collect();

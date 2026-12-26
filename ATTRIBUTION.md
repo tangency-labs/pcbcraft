@@ -62,6 +62,26 @@ log composes the shared list frame and scroll area because the release's
 `report_list` owns table columns. Ribbon overflow adapts the shared `Item` model
 while keeping host command identities and icon painters.
 
+## Pan, Orbit & Zoom navigation modes
+
+The toggleable pointer-motion Pan, Orbit, and Zoom navigation modes in
+`crates/app/src/nav_mode.rs`, their shortcut and `Escape` dispatch in
+`crates/app/src/lib.rs`, their per-view toggle state on `EditorView`, their
+2D/3D camera integration in `crates/app/src/canvas_camera.rs` and
+`crates/app/src/render_workspace/native.rs`, their `view.pan_mode`,
+`view.orbit_mode`, and `view.zoom_mode` window commands in
+`crates/app/src/window_commands.rs`, and their headless test coverage in
+`crates/app/tests/nav_modes.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) PR `#17749` (merge
+`5289c54ad9c645cd8babc68cdd191de520ed05a7`, unchanged at
+`03d0ab931e0c443e036e8c33328d01dd95cb34a1`, Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0). PCBCraft adapts the modes across Schematic,
+PCB Layout, Symbol/Footprint Library Editor, Fabrication/Manufacturing preview,
+and 3D Render panes, honors PCBCraft's `Preferences::navigation` zoom
+direction, speed, and anchor settings, keeps Orbit Mode a no-op on 2D canvases,
+leaves all default shortcuts unassigned, and copies no `LICENSE-BRAND` artwork
+or SVGs.
+
 ## Centralized keyboard shortcut registry and editor UI
 
 The keymap core and interactive Preferences → Shortcuts editor in
