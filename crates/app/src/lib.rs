@@ -606,6 +606,8 @@ pub struct PcbApp {
     views: EditorViews,
     windows: EditorWindows,
     integrated_titlebar: bool,
+    /// The OS draws the window buttons over integrated title bars (macOS).
+    system_window_buttons: bool,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -937,8 +939,10 @@ impl PcbApp {
     }
 
     /// Configure window controls in place, avoiding a whole-app move during desktop startup.
+    /// On macOS the system's own window buttons take the place of the bar's.
     pub fn set_integrated_titlebar(&mut self, enabled: bool) {
         self.integrated_titlebar = enabled;
+        self.system_window_buttons = enabled && cfg!(target_os = "macos");
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -4734,6 +4738,7 @@ impl PcbApp {
         let before = self.frame_state();
         self.end_library_pin_highlight();
         self.sync_style(&ctx);
+        shell::set_system_window_buttons(&ctx, self.system_window_buttons);
         // The window showing open command search draws it in place of its ribbon control.
         pcbcraft_chrome::controls::set_command_search_window(
             &ctx,
