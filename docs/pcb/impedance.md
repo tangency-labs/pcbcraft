@@ -198,6 +198,12 @@ headless MCP (`inspect: false`) and the live editor.
     board-local `profile` or an inward non-`signal` stackup copper stratum,
     excluding hatched zones) delegate to the same Hammerstad–Jensen
     coated/uncoated microstrip solver as `pcb.estimate_impedance`.
+    If the adjacent material reports different Dk values, the group stays
+    `missing_input`: `selector` applies only to inner-layer stripline. Update
+    the stackup to supply an unambiguous Dk, or use `pcb.estimate_impedance`
+    with `side` from the group's `result.side`, the group's `width_nm` and
+    `section.dk_millionths` for the frequency of interest.
+    `pcb.solve_routed_net` does not accept `section`.
   - Inner copper layers with bracketing reference planes (from an explicit
     board-local `profile` or adjacent non-`signal` stackup copper strata,
     excluding hatched zones) delegate to the same Cohn symmetric/asymmetric

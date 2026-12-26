@@ -716,7 +716,28 @@ fn explicit_reference_profile_and_asymmetric_stripline() {
             }),
         )
         .unwrap();
-    let inner_group = &with_sel["routed_impedance"]["groups"][1];
+    // The selector applies only to stripline. The outer group must point to a command that accepts section.
+    let routed = &with_sel["routed_impedance"];
+    let outer = &routed["groups"][0];
+    assert_eq!(routed["status"], "partial");
+    assert_eq!(outer["status"], "missing_input");
+    assert_eq!(outer["result"]["status"], "missing_input");
+    assert!(outer["result"].get("estimate").is_none());
+    let reason = outer["result"]["inputs"]["substrate_dk"]["reason"].as_str().unwrap();
+    assert!(reason.contains("update the stackup or use pcb.estimate_impedance with section.dk_millionths"), "{reason}");
+    assert!(outer["result"]["reasons"][0].as_str().unwrap().contains(reason));
+    assert!(routed["not_solved"][0].as_str().unwrap().contains(reason));
+    let params = json!({
+        "board": f.board,
+        "side": outer["result"]["side"],
+        "width_nm": outer["width_nm"],
+        "section": {"dk_millionths": 4_200_000},
+    });
+    let direct_outer = f.session.execute(ESTIMATE_IMPEDANCE, &params).unwrap();
+    assert_eq!(direct_outer["impedance"]["status"], "estimated");
+    assert_eq!(direct_outer["impedance"]["inputs"]["substrate_dk"]["source"], "request");
+
+    let inner_group = &routed["groups"][1];
     assert_eq!(inner_group["topology"], "asymmetric_stripline");
     assert_eq!(inner_group["status"], "estimated");
     let direct_asym = f

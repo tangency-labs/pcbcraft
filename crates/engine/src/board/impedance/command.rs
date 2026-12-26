@@ -298,7 +298,7 @@ fn stackup_dk(setup: &BoardSetup, dielectric: &Stratum) -> Result<(u32, Value), 
     };
     if reports.iter().any(|report| report.dk_millionths != first.dk_millionths) {
         return Err(format!(
-            "material {} has {} Dk reports with different values; pass section.dk_millionths for the frequency of interest",
+            "material {} has {} Dk reports with different values; update the stackup or use pcb.estimate_impedance with section.dk_millionths for the frequency of interest",
             material.name,
             reports.len()
         ));
@@ -528,7 +528,7 @@ pub(super) fn estimate_outer_report(view: BoardView<'_>, setup: &BoardSetup, opt
         overrides.height_nm,
         *thickness_nm,
         *thickness_tolerance_nm,
-        "the dielectric next to the outer copper has no thickness; set it in the stackup or pass section.height_nm",
+        "the dielectric next to the outer copper has no thickness; set it in the stackup or use pcb.estimate_impedance with section.height_nm",
         json!({"dielectric": dielectric_id}),
     );
     let finished = setup.copper(outer.copper).and_then(|facts| facts.finished);
@@ -536,7 +536,7 @@ pub(super) fn estimate_outer_report(view: BoardView<'_>, setup: &BoardSetup, opt
         overrides.copper_thickness_nm,
         finished.map(|finished| finished.thickness_nm),
         finished.and_then(|finished| finished.tolerance_nm),
-        "the outer copper has no finished thickness; set it in the stackup or pass section.copper_thickness_nm",
+        "the outer copper has no finished thickness; set it in the stackup or use pcb.estimate_impedance with section.copper_thickness_nm",
         json!({"basis": finished.and_then(|finished| finished.basis)}),
     );
     let (dk, dk_report, dk_missing) = match overrides.dk_millionths {
