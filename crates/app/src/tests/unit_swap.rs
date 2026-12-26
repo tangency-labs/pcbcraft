@@ -2,7 +2,7 @@
 use super::*;
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, PLACE_UNIT, library::sources, selection::Selection};
 
-/// A dual amplifier whose two units are declared equivalent and share pin 8.
+/// A dual amplifier whose two units are declared equivalent.
 fn dual_symbol() -> Value {
     let unit = |id: &str, out: &str, input: &str| {
         json!({"id":id,"drawing":[{"type":"rect","min_nm":[-2_540_000,-2_540_000],"max_nm":[2_540_000,2_540_000]}],

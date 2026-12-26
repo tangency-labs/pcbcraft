@@ -164,6 +164,7 @@ impl PackageCompletionJob {
             None
         } else {
             let (next, terminals) = transfer(before, &moves);
+            next.validate_simulation_setups().map_err(CommandError::InvalidParams)?;
             if is_cancelled() {
                 return Ok(None);
             }
@@ -470,7 +471,7 @@ fn transfer(before: &Project, moves: &[Move<'_>]) -> (Project, BTreeMap<Terminal
 }
 
 /// Give each placed symbol in `slots` its new component and unit slot, and move the wires,
-/// generated legs and review comments on a renumbered pin to its new terminal. Drawings, poses
+/// generated legs, review comments and simulation probes on a renumbered pin to its new terminal. Drawings, poses
 /// and wire geometry stay. Every old unit address is released before the new ones are taken, so
 /// two units of one component can trade places. The caller reconciles net identities.
 pub(crate) fn rebind_units(next: &mut Project, slots: &BTreeMap<u64, (u64, usize)>, terminals: &BTreeMap<Terminal, Terminal>) {
@@ -506,4 +507,5 @@ pub(crate) fn rebind_units(next: &mut Project, slots: &BTreeMap<u64, (u64, usize
         sheet.connectivity = Arc::default();
     }
     crate::review_comments::follow_terminals(&mut next.review_comments, terminals);
+    crate::simulation_setup::follow_terminals(&mut next.simulation_setups, terminals);
 }

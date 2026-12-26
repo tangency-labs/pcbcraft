@@ -57,6 +57,9 @@ struct Plan {
     report: Report,
     slots: BTreeMap<u64, (u64, usize)>,
     terminals: BTreeMap<Terminal, Terminal>,
+    /// The same exchange by pin number, for records that name the component's pins.
+    pins: BTreeMap<String, String>,
+    component: u64,
 }
 
 /// Why a swap that the symbol allows cannot run on this component, naming the pin concerned.
@@ -134,6 +137,14 @@ impl Project {
                 part.reference()
             )));
         }
+        let moves: BTreeMap<_, _> = rows
+            .0
+            .terminals
+            .iter()
+            .zip(&rows.1.terminals)
+            .filter(|(from, to)| from != to)
+            .flat_map(|(from, to)| [(from.clone(), to.clone()), (to.clone(), from.clone())])
+            .collect();
         let (shared, changed): (Vec<_>, Vec<_>) = rows.0.terminals.iter().zip(&rows.1.terminals).partition(|(from, to)| from == to);
         let moved: Vec<_> = changed.iter().flat_map(|(from, to)| [from.as_str(), to.as_str()]).collect();
         if let Some(reason) = refusal(self, part, &moved) {
@@ -175,6 +186,8 @@ impl Project {
             },
             slots: BTreeMap::from([(a.1.ordinal, (a.1.component, b.1.unit_index)), (b.1.ordinal, (a.1.component, a.1.unit_index))]),
             terminals,
+            pins: moves,
+            component: a.1.component,
         })
     }
 }
@@ -182,7 +195,8 @@ impl Project {
 impl Session {
     /// Swap two units as one undo step, or with `dry_run` report the same change without
     /// editing. The whole candidate is prepared either way, so a preview meets every refusal the
-    /// edit would. Each net keeps its name, identity and class with its wires.
+    /// edit would. Each net keeps its name, identity and class with its wires, and
+    /// comments, probes, accepted open pins and decoupling ties follow the drawn pin.
     pub(crate) fn swap_units(&mut self, params: &Value) -> Result<Value, CommandError> {
         self.authorize_command(SWAP_UNITS)?;
         self.refuse_stale(SWAP_UNITS, params)?;
@@ -193,6 +207,10 @@ impl Session {
         let plan = before.unit_swap_plan(symbol("symbol"), symbol("with"))?;
         let mut next = (*before).clone();
         rebind_units(&mut next, &plan.slots, &plan.terminals);
+        // Records by component pin follow the drawing too, as its wires do.
+        crate::no_connect::follow_open_pins(&mut next.erc_waivers, &plan.report.component, &plan.pins);
+        crate::decoupling::follow_pins(&mut next.decoupling, plan.component, &plan.pins);
+        next.validate_simulation_setups().map_err(CommandError::InvalidParams)?;
         let prepared = self.prepare_with_reconcile(next, &crate::board::relations::RelationInput::default(), |candidate, _| {
             candidate.rekey_nets(&before, &plan.terminals, "Swapping these units")
         })?;

@@ -17,7 +17,9 @@ alike are not offered.
 
 ![The Swap Unit form lists the pins of both drawings before and after the swap](images/swap-units.png)
 
-Nets keep their names and classes with their wires. The board does not change until you review the
+Nets keep their names and classes with their wires. Review comments, simulation probes, accepted
+open-pin findings and decoupling ties stay with the drawn pin too. Other accepted ERC findings on
+the changed pins count again until you review them. The board does not change until you review the
 new pad nets in **Update PCB**.
 
 ## What prevents a swap
@@ -27,6 +29,7 @@ The form names the reason and leaves the project unchanged:
 - The component's designator is locked.
 - A pin that would change has a no-connect mark or a selected alternate function.
 - The two units are drawn differently, so the wires could not stay on their pins.
+- A board relation refers to a pin that would change. Delete the relation, swap, and add it again.
 
 A pin that both units share, such as a common supply, keeps its number. A mark or alternate function
 on it does not prevent a swap.

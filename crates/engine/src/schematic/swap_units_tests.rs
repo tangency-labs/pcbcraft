@@ -300,3 +300,46 @@ fn units_drawn_differently_are_refused() {
     let error = swap(&mut session, &a, &b, true).unwrap_err().to_string();
     assert!(error.contains("drawn differently"), "{error}");
 }
+
+/// Probes, accepted open pins and decoupling ties stay with the drawn pin and its net, and Undo
+/// restores them.
+#[test]
+fn probes_waivers_and_ties_follow_the_drawn_pin() {
+    let mut session = session();
+    let part = session.project().unwrap().components().next().unwrap().id();
+    let (a, b) = (unit(&session, "a"), unit(&session, "b"));
+    let sheet = session.project().unwrap().sheet_target().id();
+    let pin = |symbol: &str, number: &str| json!({"symbol":symbol,"number":number});
+    let configuration = json!({"probes":[
+        {"anchor":{"Pin":pin(&a, "1")},"reading":{"PinCurrent":pin(&a, "1")}},
+        {"anchor":{"Pin":pin(&b, "5")},"reading":{"Differential":[{"Pin":pin(&a, "2")},{"Pin":pin(&a, "13")}]}}
+    ]});
+    apply(&mut session, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":configuration}));
+    let key = |pin: &str| format!("unconnected_pin/{part}/{pin}");
+    apply(&mut session, crate::erc::waivers::WAIVE, json!({"finding":{"key":key("3")},"reason":"Spare input"}));
+    let capacitor = session.project().unwrap().components().last().unwrap().id();
+    apply(&mut session, crate::decoupling::EDIT, json!({"ties":[{"capacitor":capacitor,"part":part,"pins":["1","13"]}]}));
+    let before = encode_documents(session.snapshot().unwrap()).unwrap();
+
+    swap(&mut session, &a, &b, false).unwrap();
+    let project = session.snapshot().unwrap();
+    let probes = serde_json::to_value(&project.simulation_setup().unwrap().probes).unwrap();
+    assert_eq!(
+        probes,
+        json!([
+            {"anchor":{"Pin":pin(&a, "4")},"reading":{"PinCurrent":pin(&a, "4")}},
+            {"anchor":{"Pin":pin(&b, "2")},"reading":{"Differential":[{"Pin":pin(&a, "5")},{"Pin":pin(&a, "13")}]}}
+        ])
+    );
+    let waived: Vec<_> = project.erc_waivers.iter().map(|waiver| waiver.finding.key.clone()).collect();
+    assert_eq!(waived, [key("6")]);
+    session.apply(crate::erc::RUN, &json!({})).unwrap();
+    let report = session.execute(crate::erc::REPORT, &json!({})).unwrap().to_string();
+    assert!(report.contains("Spare input") && !report.contains("not_found"), "the waiver still applies: {report}");
+    assert_eq!(project.decoupling.ties[0].pins, ["13", "4"]);
+    let after = encode_documents(project).unwrap();
+    assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
+
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
+}
