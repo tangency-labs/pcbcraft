@@ -1065,7 +1065,7 @@ It takes the destination `documents` (including `library.json`, as for
   | `body_count` | Distinct bodies read. A surface model gives one body for each closed shell and one for its remaining shells |
   | `length_units` | Each distinct length unit the bodies were read in, smallest first, as millimetres per unit. `name` is `micrometre`, `millimetre`, `centimetre`, `inch`, `foot` or `metre`, and `null` for any other scale |
   | `bounding_box` | The axis-aligned box of every placed body in the [model frame](../design/3d-model-records.md#model-frame), in nanometres |
-  | `bounding_box_problem` | `null` with a box. When the kernel cannot bound a body, the box is `null` and this names the reason; the import is still prepared |
+  | `bounding_box_problem` | `null` with a box. When the kernel cannot bound a body, or a placed body reaches more than 1 km from the origin, the box is `null` and this names the reason; the import is still prepared |
 
   The box is always in nanometres, whatever unit the file uses. It follows the
   file's assembly placements and then the record's source frame, so `up_axis`
@@ -1083,7 +1083,9 @@ It takes the destination `documents` (including `library.json`, as for
   not reported. The measuring work is bounded: a placement that only moves a
   body, turns it by quarter turns or mirrors it is measured from the body's own
   box, and at most 1,000 other placements, each of which moves its body first,
-  are measured. A file with more of those reports no box and says so.
+  are measured. A file with more of those reports no box and says so. The
+  measuring finishes before the reply, so a large model delays the commands
+  that follow it in the same session.
 
 It runs in headless and read-only sessions. An open editor refuses it with
 `unavailable`, because reading STEP would block the editor.

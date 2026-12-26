@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{authoring::publishing::Publication, board::definition::Source};
 use pcbcraft_geometry::{BoundingBox, StepRead};
+use pcbcraft_units::MAX_LENGTH_NM;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -77,6 +78,10 @@ const MAX_TURNED_PLACEMENTS: usize = 1_000;
 /// How far a placement axis entry may be from 0 or ±1 and still count as on the axes.
 const AXIS_TOLERANCE: f64 = 1e-12;
 
+/// Most that the residue of a placement on the axes may move a point of its body, in nanometres,
+/// for the body's own box to stand for the placed body.
+const MAX_AXIS_DRIFT_NM: f64 = 0.5;
+
 /// What the STEP reader saw in the file of a [`Prepared`] import, kept from the one read that
 /// validates the file, so a caller can check the body before binding it.
 #[derive(Clone, Debug, PartialEq)]
@@ -94,12 +99,13 @@ struct Inspection {
 impl Inspection {
     /// Summarise a completed read for a record with source frame `frame`. It measures the bodies
     /// the read holds, with the bounded work of [`world_bounds`], and never reads the file again.
+    /// A box the source frame carries out of the supported range gives the reason instead.
     fn of(read: &StepRead, frame: Option<SourceFrame>) -> Self {
         Self {
             solids: read.placements.len(),
             bodies: read.bodies.len(),
             length_units_mm: read.length_units_mm.clone(),
-            bounds: world_bounds(read, MAX_TURNED_PLACEMENTS).map(|bounds| model_frame(bounds, frame)),
+            bounds: world_bounds(read, MAX_TURNED_PLACEMENTS).map(|bounds| model_frame(bounds, frame)).and_then(in_range),
         }
     }
 
@@ -146,23 +152,52 @@ fn axis_map(axes: &[[f64; 3]; 3]) -> Option<[(usize, bool); 3]> {
     Some(map)
 }
 
+/// How far, in nanometres, the residue of a placement [`axis_map`] accepts can move a point of a
+/// body whose own box is `measured`: each axis entry's distance from 0 or ±1 times the body's
+/// reach along that axis, summed for each world axis, and the largest of the three sums. Zero
+/// for exact axes, whatever the body.
+fn axis_drift_nm(axes: &[[f64; 3]; 3], measured: &BoundingBox) -> f64 {
+    let reach = |body: usize| measured.min_nm[body].unsigned_abs().max(measured.max_nm[body].unsigned_abs()) as f64;
+    let residue = |entry: f64| entry.abs().min((entry.abs() - 1.0).abs());
+    let drift = |world: usize| axes.iter().enumerate().map(|(body, axis)| residue(axis[world]) * reach(body)).sum::<f64>();
+    (0..3).map(drift).fold(0.0, f64::max)
+}
+
+/// `bounds` when every corner lies in the range the geometry layer holds, [`MAX_LENGTH_NM`]
+/// either side of zero: the range a body moved in the kernel is held to.
+///
+/// # Errors
+///
+/// The reason in words when a corner lies outside that range.
+fn in_range(bounds: BoundingBox) -> Result<BoundingBox, String> {
+    if bounds.min_nm.iter().chain(&bounds.max_nm).all(|value| value.unsigned_abs() <= MAX_LENGTH_NM.unsigned_abs()) {
+        Ok(bounds)
+    } else {
+        Err("A placed solid reaches outside the supported range of 1 km from the origin, so the box is not measured.".into())
+    }
+}
+
 /// The box of every placed body in the file's world frame, with bounded work. A placement that
 /// keeps a box on the axes is measured from the body's own box, which is measured once for each
 /// body; the result is within a nanometre of moving the body first. Any other placement moves
 /// its body in the kernel and measures the turned surfaces, and at most `turned_limit` of those
-/// are measured.
+/// are measured. A placement whose axis residue could move its body more than
+/// [`MAX_AXIS_DRIFT_NM`] is one of those, which only a body hundreds of metres from its own
+/// origin reaches.
 ///
 /// # Errors
 ///
 /// The reason in words when nothing is placed, when more than `turned_limit` placements need
-/// the kernel, or when the kernel cannot move or bound a body.
+/// the kernel, when the kernel cannot move or bound a body, or when the box reaches outside the
+/// supported range.
 fn world_bounds(read: &StepRead, turned_limit: usize) -> Result<BoundingBox, String> {
     let mut own: Vec<Option<BoundingBox>> = vec![None; read.bodies.len()];
     let mut turned = 0_usize;
     let mut out: Option<BoundingBox> = None;
     for placement in &read.placements {
         let body = read.bodies.get(placement.body).ok_or("A placement names no body of the file.")?;
-        let placed = if let Some(map) = axis_map(&placement.transform.axes) {
+        let mut on_axes = None;
+        if let Some(map) = axis_map(&placement.transform.axes) {
             let measured = match own.get(placement.body).copied().flatten() {
                 Some(measured) => measured,
                 None => body.bounding_box().map_err(|error| error.to_string())?,
@@ -170,6 +205,11 @@ fn world_bounds(read: &StepRead, turned_limit: usize) -> Result<BoundingBox, Str
             if let Some(slot) = own.get_mut(placement.body) {
                 *slot = Some(measured);
             }
+            if axis_drift_nm(&placement.transform.axes, &measured) <= MAX_AXIS_DRIFT_NM {
+                on_axes = Some((map, measured));
+            }
+        }
+        let placed = if let Some((map, measured)) = on_axes {
             let mut placed = measured;
             for (world, (axis, negated)) in map.into_iter().enumerate() {
                 let (low, high) = if negated {
@@ -192,7 +232,7 @@ fn world_bounds(read: &StepRead, turned_limit: usize) -> Result<BoundingBox, Str
         };
         out = Some(out.map_or(placed, |so_far| so_far.union(&placed)));
     }
-    out.ok_or_else(|| "The reader placed no body to measure.".into())
+    in_range(out.ok_or_else(|| String::from("The reader placed no body to measure."))?)
 }
 
 /// Move a box from the file's world frame into the model frame, `F = T(origin_offset) · U`. The

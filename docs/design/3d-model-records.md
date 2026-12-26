@@ -276,8 +276,11 @@ A native library names a new model record like its other records: `<stem>` is
 the [readable file name](../libraries/native-library-sources.md#edit-and-publish-native-items)
 made from the record's display name (lowercase ASCII letters and digits, other
 runs joined by `-`, at most 48 characters), not its `id`. A later revision
-keeps the stem of the model's existing file, and a stem another record uses
-gets a `-2`, `-3`, ... suffix. Readers never take identity from the file name;
+keeps the stem of the model's existing file while the new file name fits the
+128-character limit; a longer one takes the stem made from the display name.
+A stem another record uses gets a `-2`, `-3`, ... suffix, so use the document
+path the import returns instead of working the name out. Readers never take
+identity from the file name;
 the library, `id` and `revision` are read from the record. Only the pinned copy
 in a project is named by `id`.
 

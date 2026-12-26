@@ -421,3 +421,47 @@ fn unusual_and_mixed_units_are_listed_without_guessing_a_name() {
         json!([{"millimetres_per_unit":1.0,"name":"millimetre"},{"millimetres_per_unit":7.5,"name":null},{"millimetres_per_unit":25.4,"name":"inch"}])
     );
 }
+
+/// A read of one 10 × 4 × 2 mm block whose least corner is `origin_nm`, placed once by
+/// `transform`.
+fn one_block(origin_nm: [i64; 3], transform: pcbcraft_geometry::Transform) -> StepRead {
+    let block = pcbcraft_geometry::Body::cuboid("Block", origin_nm, [10_000_000, 4_000_000, 2_000_000]).unwrap();
+    let placements = vec![pcbcraft_geometry::Placement { body: 0, transform }];
+    StepRead { bodies: vec![block], length_units_mm: vec![1.0], placements, ..StepRead::default() }
+}
+
+/// A box is reported only inside the range the geometry layer holds, one kilometre either side
+/// of zero, whichever way the placement was measured. A block moved past the range is refused
+/// from its own box as it is when the kernel moves it, and so is a box the source frame carries
+/// past the range.
+#[test]
+fn a_box_outside_the_supported_range_is_not_reported() {
+    use pcbcraft_geometry::Transform;
+    use pcbcraft_units::MAX_LENGTH_NM;
+    let past = one_block([0; 3], Transform::translation([MAX_LENGTH_NM - 1_000_000, 0, 0]));
+    assert!(past.bounding_box().is_err(), "moving the body in the kernel refuses the box");
+    let refused = world_bounds(&past, 0).unwrap_err();
+    assert!(refused.contains("outside the supported range"), "{refused}");
+    let inside = one_block([0; 3], Transform::translation([MAX_LENGTH_NM - 11_000_000, 0, 0]));
+    assert!(world_bounds(&inside, 0).is_ok());
+    assert!(Inspection::of(&inside, None).bounds.is_ok());
+    let frame = SourceFrame { up_axis: None, origin_offset: Some(PointNm { x_nm: 2_000_000, y_nm: 0, z_nm: 0 }) };
+    let carried = Inspection::of(&inside, Some(frame)).bounds.unwrap_err();
+    assert!(carried.contains("outside the supported range"), "{carried}");
+}
+
+/// A placement a rounding residue off the axes is measured from the body's own box only while
+/// the residue moves no point of the body by half a nanometre. Far from its own origin the same
+/// residue moves the box by nanometres, so that body is moved in the kernel, counts against the
+/// limit, and its box still agrees with moving the body.
+#[test]
+fn an_axis_residue_on_a_distant_body_is_measured_in_the_kernel() {
+    let residue = pcbcraft_geometry::Transform { axes: [[1.0, 0.0, 0.0], [-1e-12, 1.0, 0.0], [-1e-12, 0.0, 1.0]], translation_nm: [0; 3] };
+    assert!(world_bounds(&one_block([0; 3], residue), 0).is_ok(), "a residue on a body near its origin stays on the axes");
+    let far = one_block([0, 900_000_000_000, 900_000_000_000], residue);
+    let moved = far.bounding_box().unwrap().unwrap();
+    let bounded = world_bounds(&far, MAX_TURNED_PLACEMENTS).unwrap();
+    assert!(bounded.max_deviation_nm(&moved) <= 1, "{bounded:?} against {moved:?}");
+    let counted = world_bounds(&far, 0).unwrap_err();
+    assert!(counted.contains("off the axes"), "{counted}");
+}
