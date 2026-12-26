@@ -859,6 +859,32 @@ impl PcbApp {
         }
     }
 
+    /// Refuse a folder action while another library folder operation runs, and an action on an
+    /// existing source that is built in or unknown. Other actions pass unchecked.
+    fn check_source_target(&self, action: &Action, source: Option<&str>) -> Result<(), String> {
+        if !matches!(action, Action::Add | Action::AddConnection | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
+            return Ok(());
+        }
+        if self.library_mutation_busy() || self.library_sources.installing() {
+            return Err("A library folder operation is running".into());
+        }
+        if matches!(action, Action::Add | Action::AddConnection) {
+            return Ok(());
+        }
+        let id = source.ok_or("Choose a library first")?;
+        let loaded = self.session.libraries().inspect();
+        if loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true) {
+            return Err("Built-in libraries are read-only".into());
+        }
+        if !self.library_sources.registered.iter().any(|r| r.source == id)
+            && !self.library_sources.statuses.contains_key(id)
+            && !loaded.as_array().into_iter().flatten().any(|s| s["source"] == id)
+        {
+            return Err("Unknown library source".into());
+        }
+        Ok(())
+    }
+
     /// Execute a source action after the presentation pass, with availability checked again.
     /// `path` names the folder for Add and Relocate instead of opening the picker.
     fn library_source_action(
@@ -869,24 +895,7 @@ impl PcbApp {
         path: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
         use crate::editor_windows::ViewAction;
-        if matches!(action, Action::Add | Action::AddConnection | Action::Refresh | Action::Relocate | Action::Remove | Action::Delete) {
-            if self.library_mutation_busy() || self.library_sources.installing() {
-                return Err("A library folder operation is running".into());
-            }
-            if !matches!(action, Action::Add | Action::AddConnection) {
-                let id = source.as_deref().ok_or("Choose a library first")?;
-                let loaded = self.session.libraries().inspect();
-                if loaded.as_array().into_iter().flatten().any(|s| s["source"] == id && s["builtin"] == true) {
-                    return Err("Built-in libraries are read-only".into());
-                }
-                if !self.library_sources.registered.iter().any(|r| r.source == id)
-                    && !self.library_sources.statuses.contains_key(id)
-                    && !loaded.as_array().into_iter().flatten().any(|s| s["source"] == id)
-                {
-                    return Err("Unknown library source".into());
-                }
-            }
-        }
+        self.check_source_target(&action, source.as_deref())?;
         self.repaint_editors(ctx);
         match action {
             Action::NewLibrary => {
@@ -1006,9 +1015,83 @@ impl PcbApp {
         self.library_checks.start(ctx, folder, self.session.library_check_job(), catalog)
     }
 
+    /// Refuse `wait: true` unless it can be honoured: only `refresh` waits, and only for a source
+    /// whose folder is registered on this desktop, so the refresh starts a background read rather
+    /// than the folder picker an unregistered source would open. The live endpoint then holds the
+    /// reply until the read ends. Requests without `wait: true` always pass.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn check_waited_refresh(&self, action: &Action, source: Option<&str>, params: &Value) -> Result<(), String> {
+        if params["wait"] != true {
+            return Ok(());
+        }
+        if !matches!(action, Action::Refresh) {
+            return Err("wait applies only to refresh".into());
+        }
+        let id = source.ok_or("Choose a library first")?;
+        if self.has_git_registration(id) {
+            return Err(format!(
+                "wait applies only to refreshing a local library folder; `{id}` is a Git connection, whose refresh can be cancelled and keep its old snapshot"
+            ));
+        }
+        if !self.has_local_folder(id) {
+            return Err(format!("wait needs a library folder registered on this desktop; `{id}` has none, so refresh would ask for a folder"));
+        }
+        Ok(())
+    }
+
+    /// Whether `source` has a local library folder registered on this desktop, so a refresh
+    /// rereads it from disk on a worker. A source without one (for example loaded through
+    /// `library.load_source`) would make a refresh open the folder picker instead, and a Git
+    /// connection's refresh fetches from its remote.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_local_folder(&self, source: &str) -> bool {
+        self.library_sources
+            .registered
+            .iter()
+            .any(|r| r.source == source && !r.path.is_empty() && !r.path.starts_with(crate::native_sources::git::PREFIX))
+    }
+
+    /// Whether `source` is registered on this desktop as a Git connection, whose refresh fetches
+    /// from the stored origin instead of rereading a local folder.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn has_git_registration(&self, source: &str) -> bool {
+        self.library_sources.registered.iter().any(|r| r.source == source && r.path.starts_with(crate::native_sources::git::PREFIX))
+    }
+
     /// Live source management invokes the same host operations and confirmations as the ribbon.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn library_workspace_command(&mut self, ctx: &egui::Context, id: &str, params: &Value) -> Result<(), String> {
+        // Refreshing a named source reloads its local folder from disk and touches no pane, so a
+        // script can pick up library files written on disk without opening a Library workspace.
+        // It never fetches a Git connection or opens a folder picker.
+        if id == "app.library_source" && params.get("view").is_none_or(Value::is_null) {
+            let source = params["source"].as_str();
+            return match (params["action"].as_str(), source) {
+                (Some("refresh"), Some(source)) => {
+                    if ["path", "name", "library_id", "license", "origin", "reference", "folder"].iter().any(|field| params.get(*field).is_some()) {
+                        return Err("refresh takes only source; path, name, library_id and license apply to new, add and relocate, and origin, reference and folder to git".into());
+                    }
+                    // A busy, built-in or unknown source gets its own refusal first. Without a pane
+                    // the reload is limited to a local folder: a Git connection would contact its
+                    // remote, and nobody can answer a folder picker.
+                    self.check_source_target(&Action::Refresh, Some(source))?;
+                    if self.has_git_registration(source) {
+                        return Err(format!(
+                            "refresh without a view reloads only a local library folder; `{source}` is a Git connection, so refresh it from a Library pane (pass view)"
+                        ));
+                    }
+                    if !self.has_local_folder(source) {
+                        return Err(format!(
+                            "refresh without a view needs a library folder registered on this desktop; `{source}` has none, so refresh would ask for a folder"
+                        ));
+                    }
+                    self.check_waited_refresh(&Action::Refresh, Some(source), params)?;
+                    self.library_source_action(ctx, Action::Refresh, Some(source.to_owned()), None)
+                }
+                (Some("refresh"), None) => Err("refresh without a view needs source, a registration ID from inspect_editor".into()),
+                _ => Err("view is required for this library source action; only refresh with source runs without a Library pane".into()),
+            };
+        }
         let view = ViewId(params["view"].as_u64().unwrap_or(self.views.active.id().0));
         let host = self.views.owner(view).ok_or("Unknown view ID")?;
         if self.views.view(view).is_none_or(|view| view.library.is_none()) {
@@ -1047,6 +1130,10 @@ impl PcbApp {
             if params["action"] != "git" && ["origin", "reference", "folder"].iter().any(|field| params.get(*field).is_some()) {
                 return Err("origin, reference and folder apply only to git".into());
             }
+            // Refuse an unsupported wait before any action, including the Git branches below.
+            if params["wait"] == true && params["action"] != "refresh" {
+                return Err("wait applies only to refresh".into());
+            }
             if matches!(params["action"].as_str(), Some("git" | "cancel_git")) && params.get("source").is_some() {
                 return Err("source does not apply to Git connection or cancellation".into());
             }
@@ -1077,6 +1164,7 @@ impl PcbApp {
                 .as_str()
                 .map(str::to_owned)
                 .or_else(|| self.views.view(view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.clone()));
+            self.check_waited_refresh(&action, source.as_deref(), params)?;
             self.bind_editor_host(host);
             self.activate_editor(ctx, view);
             let result = match path {

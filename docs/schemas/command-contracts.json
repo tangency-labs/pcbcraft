@@ -41945,6 +41945,9 @@
             "maxLength": 80,
             "minLength": 1,
             "type": "string"
+          },
+          "wait": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -42167,6 +42170,24 @@
     "app.library_source": {
       "params": {
         "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "view"
+            ]
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "refresh"
+              }
+            },
+            "required": [
+              "action",
+              "source"
+            ]
+          }
+        ],
         "properties": {
           "action": {
             "enum": [
@@ -42225,10 +42246,12 @@
           "view": {
             "minimum": 0,
             "type": "integer"
+          },
+          "wait": {
+            "type": "boolean"
           }
         },
         "required": [
-          "view",
           "action"
         ],
         "type": "object"
