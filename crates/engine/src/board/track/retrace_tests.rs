@@ -1395,6 +1395,38 @@ fn retrace_stops_before_severing_zone_bridge_until_alternate_path_exists() {
     assert!(joined(&s));
 }
 
+/// The lower tip grows first in physical order, but the upper tip's shrink makes room for
+/// more copper. The last usable nanometre is measured with both changes installed.
+#[test]
+fn retrace_largest_fit_uses_the_space_freed_by_a_later_shrink() {
+    let (mut s, b, front, _, vias) = zone_bridge_fixture(1_000_000);
+    let shrink = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+    let grow = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(joined(&s));
+    assert!(!joined(&with_width(&s, grow, 700_000)));
+    let params = json!({"board":b,"tracks":[shrink, grow],"match_preferred":true,"largest_fit":true});
+    let shown = preview(&mut s, &params);
+    let width = segment(&shown, grow)["new_width_nm"].as_i64().unwrap();
+    assert!((700_000..1_000_000).contains(&width), "{shown}");
+    assert_eq!(segment(&shown, grow)["stop"], json!({"reason":"zone_connectivity","blocker":view(&s).zones()[0].id}));
+    let before = view(&s).tracks().to_vec();
+    let history = (s.revision(), s.undo.len());
+    let baseline = counts(&mut s, b);
+    assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+    assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+    assert_eq!([grow, shrink].map(|id| track(&s, id).width_nm), [width, 1_000_000]);
+    assert!(joined(&s));
+    assert!(!joined(&with_width(&s, grow, width + 1)));
+    assert_eq!(counts(&mut s, b), baseline);
+    assert_eq!(preview(&mut s, &params)["changes"], json!({}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(view(&s).tracks(), before);
+}
+
 /// A full preview that both shrinks one foreign track and widens another across a zone neck
 /// keeps the pour connected, so preview succeeds; submitting a reviewed subset that keeps only
 /// the widening and excludes the shrink severs the neck and must be refused without edits.

@@ -364,9 +364,12 @@ preferred width is. With `largest_fit` it is listed in `narrowed` too.
 The result must also pass the full design check without a new finding. A parallel run limit
 reports `parallel_run` and a track of the other net. Exact retracing keeps the original width
 when the target would break the limit. With `largest_fit`, tracks that share a limiting run
-get the same growth allowance, up to their respective targets. A track whose new width causes any other finding is limited alone, and the
-others are planned again. With `largest_fit` a widened track takes the largest width without the
-finding; otherwise, and when narrowing causes it, the track keeps its original width. Explicit
+start with the same growth allowance, up to their respective targets. An existing overlong
+run does not rule out growth elsewhere that neither lengthens it nor adds contributors.
+A track whose new width causes another finding is limited alone, and the others are planned
+again. Partial growth is checked against the resulting widths, including space freed by a
+narrower neighbour. Without partial fits, or when narrowing causes the finding, the track
+keeps its original width. Explicit
 steps are undone one at a time. `stop` names the rule and what it is about: `zone_connectivity`
 when refilled zones would join or cut pads and vias (the zone), `thermal_spokes` when a pad would
 keep too few spokes (the pad), `solder_mask_bridge`, `hole_to_copper`, `zone_fill` or

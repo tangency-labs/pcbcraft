@@ -400,7 +400,7 @@ struct Row {
     protected: bool,
     /// Why the original width stays: protected routing, or no legal width was found.
     fixed: Option<Stop>,
-    /// The largest width a whole-board rule allows, and that rule.
+    /// Provisional whole-board limit. Other widths may still change before the final fit.
     cap: Option<(i64, Stop)>,
 }
 
@@ -445,10 +445,9 @@ impl Row {
     /// smallest width `target` accepts or when `last` says that no more passes may lower it.
     fn limit(&mut self, width_nm: i64, stop: Stop, target: Option<&Target>, last: bool) {
         if last || target.is_some_and(|target| width_nm < target.minimum) {
-            self.fixed = Some(stop);
-        } else {
-            self.cap = Some((width_nm, stop));
+            self.fixed = Some(stop.clone());
         }
+        self.cap = Some((width_nm, stop));
     }
 }
 
@@ -791,9 +790,9 @@ impl<'a> ParallelGuard<'a> {
                 // The design check of the whole plan finds the track that causes it.
                 continue;
             }
-            // A run already over its limit may not get longer at all.
-            let open = !self.before.contains_key(&run);
-            let mut set = GrowthSet { members, runs: BTreeSet::from([run]), fits: 0, fails: if open { i64::MAX } else { 1 } };
+            // Even on a net pair already over its limit, another stretch can grow until it
+            // starts contributing to that run. Only the planned growth is known to fail.
+            let mut set = GrowthSet { members, runs: BTreeSet::from([run]), fits: 0, fails: 0 };
             // Joining sets keeps each track in one of them.
             for other in std::mem::take(&mut sets) {
                 if other.members.is_disjoint(&set.members) {
@@ -801,14 +800,10 @@ impl<'a> ParallelGuard<'a> {
                 } else {
                     set.members.extend(other.members);
                     set.runs.extend(other.runs);
-                    set.fails = set.fails.min(other.fails);
                 }
             }
+            set.fails = set.members.iter().map(|&i| rows[i].width_nm - rows[i].track.width_nm).max().unwrap_or_default();
             sets.push(set);
-        }
-        for set in &mut sets {
-            let most = set.members.iter().map(|&i| rows[i].width_nm - rows[i].track.width_nm).max().unwrap_or_default();
-            set.fails = set.fails.min(most);
         }
         while sets.iter().any(|set| set.fails - set.fits > 1) {
             let mut widths: BTreeMap<_, _> = rows.iter().map(|row| (row.track.id, row.width_nm)).collect();
@@ -943,6 +938,17 @@ impl Culprits<'_, '_> {
     }
 }
 
+/// Physical order for assigning whole-board limits and any remaining space.
+fn ordered_rows(rows: &[Row], include: impl Fn(&Row) -> bool) -> Vec<usize> {
+    let mut order: Vec<_> = (0..rows.len()).filter(|&i| include(&rows[i])).collect();
+    order.sort_by_key(|&i| {
+        let track = &rows[i].track;
+        let ends = [track.start, track.end].map(|at| (at.x_nm, at.y_nm));
+        (ends[0].min(ends[1]), ends[0].max(ends[1]), track.layer)
+    });
+    order
+}
+
 /// Whole-board design check of the planned widths in `next`: the rows that cause new findings,
 /// each with a width that does not and what the finding is about.
 ///
@@ -963,12 +969,7 @@ async fn gate_limits(
         return Ok(Vec::new());
     }
     let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let mut order: Vec<_> = (0..rows.len()).filter(|&i| rows[i].width_nm != rows[i].track.width_nm).collect();
-    order.sort_by_key(|&i| {
-        let track = &rows[i].track;
-        let ends = [track.start, track.end].map(|at| (at.x_nm, at.y_nm));
-        (ends[0].min(ends[1]), ends[0].max(ends[1]), track.layer)
-    });
+    let order = ordered_rows(rows, |row| row.width_nm != row.track.width_nm);
     let total = order.len();
     let keys = findings.iter().map(|finding| finding.key.clone()).collect();
     let widths = rows.iter().map(|row| row.width_nm).collect();
@@ -1045,9 +1046,63 @@ struct Policy<'a> {
     target: BoardTarget,
 }
 
+/// Prefixes isolate whole-board findings but can omit a shrink that frees space. A common
+/// parallel-run allowance can also leave room on one stretch. Try the next legal increment
+/// against the complete, safe plan, then bisect any remaining room up to the original goal.
+/// Only grow: existing contacts stay intact. Each accepted trial includes earlier gains.
+async fn recover_growth(
+    overlay: &mut Overlay<'_>,
+    around: &Surroundings<'_>,
+    rows: &mut [Row],
+    targets: &[Option<Target>],
+    policy: &Policy<'_>,
+    gate: &mut DesignGate<'_>,
+    mut best: Option<Arc<Project>>,
+) -> Result<Option<Arc<Project>>, CommandError> {
+    for i in ordered_rows(rows, |row| row.cap.is_some()) {
+        let Some(target) = &targets[i] else { continue };
+        let row = &rows[i];
+        if row.width_nm >= target.capped || row.width_nm < row.track.width_nm {
+            continue;
+        }
+        let mut fits = row.width_nm;
+        let mut fails = target.capped + 1;
+        let mut stop = target.pad_stop.clone();
+        let mut trial = (fits + 1).max(target.minimum);
+        while fits < trial && trial < fails {
+            yield_unit().await;
+            if let Some(reason) = row.probe(overlay, around).clearance(trial, &row.contacts)? {
+                fails = trial;
+                stop = Some(reason);
+            } else {
+                let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { rows[j].width_nm })?
+                    .ok_or_else(|| CommandError::Unavailable("Missing retrace trial.".into()))?;
+                if let Some(finding) = gate.new_findings(&next).await?.first() {
+                    let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                    fails = trial;
+                    stop = Some(finding_stop(view, rows, i, finding));
+                } else {
+                    fits = trial;
+                    best = Some(next);
+                }
+            }
+            trial = (fits + (fails - fits) / 2).max(target.minimum);
+        }
+        if fits > row.width_nm {
+            let row = &mut rows[i];
+            row.install(overlay, fits)?;
+            row.retraced_nm = fits;
+            row.fixed = None;
+            row.narrowed = stop.clone().map(|reason| (fits, reason));
+            row.stop = stop;
+        }
+    }
+    Ok(best)
+}
+
 /// Plan all rows until nothing objects. A row without a legal width keeps its original one, a row
 /// that breaks a whole-board rule gets a cap or keeps its original width too, and the others are
-/// planned again from the start around it. Starting over makes the result one that a repeated request leaves alone.
+/// planned again from the start around it.
 /// Every pass but the last [`MAX_LIMIT_PASSES`] holds another row, so there are at most
 /// [`MAX_SELECTION`] + [`MAX_LIMIT_PASSES`] + 1 of them.
 async fn plan(
@@ -1094,17 +1149,20 @@ async fn plan(
                 continue;
             }
         }
-        let Some(next) = candidate(policy.snapshot, rows, |i| rows[i].width_nm)? else { return Ok(None) };
-        let limits = gate_limits(gate, &next, rows, targets, policy).await?;
+        let next = candidate(policy.snapshot, rows, |i| rows[i].width_nm)?;
+        let limits = match &next {
+            Some(next) => gate_limits(gate, next, rows, targets, policy).await?,
+            None => Vec::new(),
+        };
         if limits.is_empty() {
-            return Ok(Some(next));
+            if policy.partial && limit_passes > 1 {
+                return recover_growth(overlay, around, rows, targets, policy, gate, next).await;
+            }
+            return Ok(next);
         }
         for (i, width_nm, stop) in limits {
-            if width_nm == rows[i].track.width_nm {
-                rows[i].fixed = Some(stop);
-            } else {
-                rows[i].limit(width_nm, stop, targets[i].as_ref(), last);
-            }
+            let hold = last || width_nm == rows[i].track.width_nm;
+            rows[i].limit(width_nm, stop, targets[i].as_ref(), hold);
         }
     }
 }

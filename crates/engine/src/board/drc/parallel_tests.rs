@@ -565,6 +565,42 @@ fn retracing_stops_before_a_run_gets_too_long() {
     assert_eq!(ids.map(|id| width(&s, id)), [WIDTH; 2]);
 }
 
+/// The first 25 mm are already over the limit. Beyond the detour, a 0.37 mm pitch leaves
+/// room for 0.24 mm opposite 0.20 mm before the second stretch joins the same finding.
+#[test]
+fn retrace_largest_fit_beside_an_existing_parallel_run() {
+    let mut s = fixture(2);
+    width_limits(&mut s, 300_000);
+    route(
+        &mut s,
+        5,
+        &[(8 * MM, 9_800_000), (33 * MM, 9_800_000), (33 * MM, 8 * MM), (36 * MM, 8 * MM), (36 * MM, 9_880_000), (42 * MM, 9_880_000)],
+    );
+    route(&mut s, 15, &[(8 * MM, 10_250_000), (42 * MM, 10_250_000)]);
+    let [first, other] = long_tracks(&s);
+    let grow = view(&s).tracks().iter().find(|track| track.start.y_nm == 9_880_000 && track.end.y_nm == 9_880_000).unwrap().id;
+    set_width(&mut s, first, 440_000);
+    set_width(&mut s, other, 200_000);
+    set_width(&mut s, grow, 200_000);
+    let original = findings(&s);
+    assert_eq!(original.len(), 1);
+    assert!(original[0]["message"].as_str().unwrap().contains("25.000 mm on"), "{original:?}");
+    let exact = retrace(&mut s, json!({"tracks":[grow]}), None).unwrap();
+    assert_eq!(exact["changes"], json!({}), "{exact}");
+    let params = json!({"tracks":[grow],"largest_fit":true});
+    let shown = retrace(&mut s, params.clone(), None).unwrap();
+    assert_eq!(shown["segments"][0]["stop"], json!({"reason":"parallel_run","blocker":other}), "{shown}");
+    assert_eq!(shown["segments"][0]["new_width_nm"], 240_000, "{shown}");
+    assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+    assert_eq!(width(&s, grow), 240_000);
+    assert_eq!(findings(&s), original);
+    assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(width(&s, grow), 200_000);
+    set_width(&mut s, grow, 240_001);
+    assert!(findings(&s)[0]["items"].as_array().unwrap().contains(&json!(grow)));
+}
+
 /// An explicit widening step that would make a run too long is not taken; the preferred width
 /// below it still is.
 #[test]

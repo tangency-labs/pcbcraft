@@ -348,13 +348,17 @@ pub(in crate::board) async fn long_runs(
     runs
 }
 
-/// Identity of the runs of `after` that `before` lacks or that became longer.
+/// Runs added, lengthened or extended to new contributors. The checker emits sorted item IDs.
 pub(in crate::board) fn worse_runs(before: &LongRuns, after: &LongRuns) -> Vec<RunId> {
     let length = |finding: &Violation| finding.measure.map_or(0, |measure| measure.value);
     after
         .iter()
         // Lengths are rounded to whole nanometres.
-        .filter(|(run, finding)| before.get(run).is_none_or(|old| length(finding) > length(old).saturating_add(1)))
+        .filter(|(run, finding)| {
+            before.get(run).is_none_or(|old| {
+                length(finding) > length(old).saturating_add(1) || finding.items.iter().any(|item| old.items.binary_search(item).is_err())
+            })
+        })
         .map(|(&run, _)| run)
         .collect()
 }
