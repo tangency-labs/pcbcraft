@@ -120,7 +120,9 @@ pub struct StaleWaiver {
 
 impl Kind {
     /// Whether a finding of this kind can be accepted. Findings that say a check could not be
-    /// done, or that the board has no usable outline, hide other findings and cannot.
+    /// done, or that the board has no usable outline, hide other findings and cannot. Matching
+    /// group findings cannot either: their objects change as the route is tuned, so they are
+    /// settled by the routes or the group's own tolerance.
     pub fn can_be_waived(self) -> bool {
         match self {
             Self::ZoneDisconnected
@@ -161,7 +163,10 @@ impl Kind {
             | Self::SilkscreenUnavailable
             | Self::MaskSliverUnavailable
             | Self::ParallelRunUnavailable
-            | Self::DecouplingUnavailable => false,
+            | Self::DecouplingUnavailable
+            | Self::MatchingGroupLength
+            | Self::MatchingGroupPairSkew
+            | Self::MatchingGroupUnchecked => false,
         }
     }
 
@@ -203,7 +208,22 @@ impl Kind {
                 | Self::MaskSliverUnavailable
                 | Self::ParallelRunUnavailable
                 | Self::DecouplingUnavailable
+                | Self::MatchingGroupUnchecked
         )
+    }
+
+    /// Whether an incomplete finding of this kind leaves a waiver of kind `waived` unproven, so
+    /// that a waiver without its finding is reported as not checked rather than resolved. An
+    /// unmeasured matching group member leaves only the matching group checks open; every other
+    /// incomplete kind conservatively leaves every waiver open. A kind that is not incomplete
+    /// leaves none.
+    pub(super) fn leaves_unchecked(self, waived: Kind) -> bool {
+        match self {
+            Self::MatchingGroupUnchecked => {
+                matches!(waived, Self::MatchingGroupLength | Self::MatchingGroupPairSkew | Self::MatchingGroupUnchecked)
+            }
+            _ => self.is_incomplete(),
+        }
     }
 }
 
@@ -371,9 +391,11 @@ impl Applied {
         None
     }
 
-    /// The covered findings in report order, and the waivers left without one. `complete` is
-    /// false when part of the check could not be done.
-    pub(super) fn finish(mut self, view: BoardView<'_>, complete: bool) -> (Vec<Waived>, Vec<StaleWaiver>) {
+    /// The covered findings in report order, and the waivers left without one. `incomplete`
+    /// lists the kinds of the check's findings that say part of it could not be done; a waiver
+    /// left without a finding is not checked when one of them leaves its kind unproven
+    /// ([`Kind::leaves_unchecked`]), and resolved otherwise.
+    pub(super) fn finish(mut self, view: BoardView<'_>, incomplete: &[Kind]) -> (Vec<Waived>, Vec<StaleWaiver>) {
         self.waived.sort_by(|a, b| {
             let key = |waived: &Waived| (waived.finding.kind, waived.finding.at.x_nm, waived.finding.at.y_nm, waived.waiver);
             key(a).cmp(&key(b))
@@ -387,10 +409,10 @@ impl Applied {
                 let status = known.unwrap_or_else(|| {
                     if gone() {
                         Stale::ObjectMissing
-                    } else if complete {
-                        Stale::Resolved
-                    } else {
+                    } else if incomplete.iter().any(|kind| kind.leaves_unchecked(waiver.kind)) {
                         Stale::NotChecked
+                    } else {
+                        Stale::Resolved
                     }
                 });
                 StaleWaiver { status, waiver }
