@@ -124,6 +124,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::swap_proposal::PROPOSE_SWAPS
             | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES

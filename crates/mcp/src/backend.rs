@@ -1069,6 +1069,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::placement_forces::PLACEMENT_FORCES
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::statistics::STATISTICS
+                | pcbcraft_engine::board::swap_proposal::PROPOSE_SWAPS
                 | pcbcraft_engine::board::mass::BOARD_MASS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES

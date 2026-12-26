@@ -4361,6 +4361,12 @@ export interface CommandSignatures {
       "relation": string;
     }>;
   }): unknown;
+  "pcb.propose_swaps"(options: {
+    "board"?: string;
+    "footprints"?: Array<string>;
+    "include_routed"?: boolean;
+    "limit"?: number;
+  }): unknown;
   "pcb.refill_zones"(options: {
     "board"?: string;
   }): unknown;

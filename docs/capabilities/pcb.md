@@ -296,6 +296,10 @@
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.propose_swaps` previews pin and gate swaps within each placed part's declared
+  groups that shorten its estimated connections. It reports each saving in order and
+  the total, excluding routed pins by default. See
+  [Swap proposals](../pcb/board-ratsnest.md#swap-proposals).
 - `pcb.placement_forces` suggests, for each placed footprint, the move that makes its
   airwires shortest, read-only; **Layers → Force vectors** draws the same moves as arrows. See
   [Force vectors](../pcb/board-ratsnest.md#force-vectors).

@@ -78,6 +78,33 @@ fn deferred_reference_check_returns_the_shared_read_only_report() {
     assert_eq!(app.session.zone_fill_status(board).unwrap(), fill);
 }
 
+/// Each blocking check can capture and deliver its own report while a swap occupies its
+/// slot. Disconnect the swap peer before polling so cancellation cannot consume the check.
+#[test]
+fn swap_proposal_leaves_blocking_check_admission_available() {
+    let (mut app, ctx, _, reference) = fixture();
+    let swap = json!({"method":"engine.execute","params":{"command":swap_proposal::PROPOSE_SWAPS,"params":{"limit":1}}});
+    for (command, params, report) in [
+        (reference_check::CHECK, reference, "reference_copper"),
+        (model_states::INSPECT_MODEL_STATES, json!({}), "model_states"),
+        (pcbcraft_engine::CHECK_DESIGN, json!({}), "design_check"),
+    ] {
+        let (preview, disconnect) = app.begin_test_live_request(&ctx, swap.clone());
+        assert!(app.remote_check.swap_queue.busy() && !app.remote_check.queue.busy());
+        let body = json!({"method":"engine.execute","params":{"command":command,"params":params}});
+        let (check, _) = app.begin_test_live_request(&ctx, body);
+        assert!(app.remote_check.queue.busy() && check.try_recv().is_err());
+        disconnect();
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        assert_eq!(preview.try_recv().unwrap()["code"], "cancelled");
+        let reply = check.try_recv().unwrap();
+        assert!(reply["result"].get(report).is_some(), "{command}: {reply}");
+        assert!(app.remote_check.idle());
+    }
+}
+
 /// Explicit unfill revokes a queued observation even when the typed revision pin still matches.
 #[test]
 fn deferred_reference_check_rejects_same_revision_fill_revocation() {

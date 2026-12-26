@@ -17,7 +17,7 @@ use pcbcraft_engine::{
     board::{
         drc,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
-        model_states, reference_check,
+        model_states, reference_check, swap_proposal,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
@@ -41,7 +41,7 @@ use serde_json::{Value, json};
 use crate::Dialog;
 use crate::{
     PcbApp,
-    board_drc::jobs::{self, Work},
+    board_drc::jobs::{self, Work, WorkerPool},
     ui_automation::Owner,
 };
 
@@ -64,7 +64,7 @@ mod design_check;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
-/// How long the copied-configuration endpoint waits for a design or reference check, prepared
+/// How long the copied-configuration endpoint waits for a snapshot check, swap proposal, prepared
 /// copper edit, footprint revision or package completion. These run on a background worker while the window
 /// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
 const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
@@ -443,12 +443,13 @@ impl Waits {
     }
 }
 
-/// The read-only checks admitted to the same bounded native live slot.
+/// Read-only snapshot commands with common capture and publication checks.
 #[derive(Clone, Copy, Debug)]
 enum CheckKind {
     Design,
     Reference,
     Models,
+    Swaps,
 }
 
 impl CheckKind {
@@ -461,7 +462,16 @@ impl CheckKind {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
+            swap_proposal::PROPOSE_SWAPS => Some(Self::Swaps),
             _ => None,
+        }
+    }
+
+    /// Route swap reads independently of blocking and ticketed board checks.
+    fn pool(self) -> WorkerPool {
+        match self {
+            Self::Design | Self::Reference | Self::Models => WorkerPool::Shared,
+            Self::Swaps => WorkerPool::Swaps,
         }
     }
 
@@ -471,6 +481,7 @@ impl CheckKind {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
             Self::Models => model_states::INSPECT_MODEL_STATES,
+            Self::Swaps => swap_proposal::PROPOSE_SWAPS,
         }
     }
 
@@ -480,6 +491,7 @@ impl CheckKind {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
             Self::Models => "Model state check",
+            Self::Swaps => "Swap proposal",
         }
     }
 
@@ -492,6 +504,7 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
+            Self::Swaps => session.swap_proposal_job(params).map(|job| RemoteCheckJob::Swaps(Box::new(job))),
         }
     }
 }
@@ -677,20 +690,30 @@ impl LiveControl {
     }
 }
 
-/// One deferred read-only MCP checker queue, shared by the blocking command and the
-/// opt-in ticketed tool. An uncollected report occupies the same ticket slot.
+/// Blocking checks and the opt-in ticketed tool share one queue. A swap read owns
+/// a separate queue and reply slot, including while cancellation is draining.
 #[derive(Debug, Default)]
 pub(super) struct RemoteCheck {
     queue: jobs::Queue<RemoteCheckJob>,
     request: Option<PendingCheck>,
+    swap_queue: jobs::Queue<RemoteCheckJob>,
+    swap_request: Option<PendingCheck>,
     ticketed: Option<design_check::TicketedCheck>,
     stale: std::collections::VecDeque<design_check::StaleTicket>,
 }
 
-#[cfg(test)]
 impl RemoteCheck {
+    /// Keep each worker's completion paired with its original requester.
+    fn slot(&mut self, pool: WorkerPool) -> (&mut jobs::Queue<RemoteCheckJob>, &mut Option<PendingCheck>) {
+        match pool {
+            WorkerPool::Shared => (&mut self.queue, &mut self.request),
+            WorkerPool::Swaps => (&mut self.swap_queue, &mut self.swap_request),
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn idle(&self) -> bool {
-        self.ticketed.is_none() && self.request.is_none() && !self.queue.busy()
+        self.ticketed.is_none() && self.request.is_none() && !self.queue.busy() && self.swap_request.is_none() && !self.swap_queue.busy()
     }
 }
 
@@ -704,39 +727,40 @@ struct PendingCheck {
 
 impl PendingCheck {
     /// Retain the same deadline and endpoint/turn checks until the completed report is answered.
-    fn valid(&self, app: &PcbApp) -> bool {
+    fn valid(&self, live: Option<&LiveControl>, assistant: &crate::assistant::Assistant) -> bool {
         !self.request.expired()
             && if self.chat {
-                app.assistant.turn_open() && app.assistant.generation() == Some(self.request.generation())
+                assistant.turn_open() && assistant.generation() == Some(self.request.generation())
             } else {
-                app.live_control
-                    .as_ref()
-                    .is_some_and(|live| !live.stop.load(Ordering::Acquire) && live.port() == self.port && live.current() == self.request.generation())
+                live.is_some_and(|live| !live.stop.load(Ordering::Acquire) && live.port() == self.port && live.current() == self.request.generation())
             }
     }
 }
 
-/// Select the engine work without introducing another live queue or worker budget.
+/// Adapt the engine's snapshot jobs to the native worker scheduler.
 enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
     Models(Box<model_states::Job>),
+    Swaps(Box<swap_proposal::Job>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
+    Swaps(Result<Value, CommandError>),
 }
 
 impl RemoteCheckReport {
     /// Preserve each check's established reply, with the source from which it was computed.
-    fn reply(self, source: &Source) -> Value {
-        match self {
+    fn reply(self, source: &Source) -> Result<Value, Failure> {
+        Ok(match self {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
-        }
+            Self::Swaps(report) => report?,
+        })
     }
 }
 
@@ -744,12 +768,21 @@ impl Work for RemoteCheckJob {
     type Output = RemoteCheckReport;
     type Source = Source;
 
-    /// Both job types make the shared snapshot authority available to the queue.
+    /// Match the live admission slot with the corresponding process-wide worker permit.
+    fn worker_pool(&self) -> WorkerPool {
+        match self {
+            Self::Design(_) | Self::Reference(_) | Self::Models(_) => WorkerPool::Shared,
+            Self::Swaps(_) => WorkerPool::Swaps,
+        }
+    }
+
+    /// Each job exposes its snapshot authority to the queue.
     fn source(&self) -> &Source {
         match self {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
             Self::Models(job) => Work::source(job.as_ref()),
+            Self::Swaps(job) => job.source(),
         }
     }
 
@@ -759,15 +792,20 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
             Self::Models(job) => Work::progress(job.as_ref()),
+            Self::Swaps(job) => job.progress(),
         }
     }
 
-    /// Advance the active engine job with the same budget as other snapshot work.
+    /// Advance incremental checks or run the native swap read with its own work limits.
     fn step(&mut self, budget: usize) -> bool {
         match self {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
             Self::Models(job) => Work::step(job.as_mut(), budget),
+            Self::Swaps(job) => {
+                job.run();
+                true
+            }
         }
     }
 
@@ -777,15 +815,17 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
+            Self::Swaps(job) => Ok(job.take_result().map(RemoteCheckReport::Swaps)),
         }
     }
 
-    /// Forward the engine token so reference geometry observes queue cancellation inside its work.
+    /// Forward the engine token so long geometry and estimation passes observe cancellation.
     fn cancellation(&self) -> Option<Arc<AtomicBool>> {
         match self {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
+            Self::Swaps(job) => Some(job.cancellation()),
         }
     }
 }
@@ -1222,7 +1262,7 @@ impl PcbApp {
         }
     }
 
-    /// Recognize read-only checks that must run on the shared snapshot worker.
+    /// Recognize read-only checks and swap proposals that require snapshot workers.
     pub(super) fn defer_design_check(&mut self, _ctx: &egui::Context, body: &Value) -> bool {
         CheckKind::from_request(body).is_some()
     }
@@ -1246,16 +1286,23 @@ impl PcbApp {
             request.answer(Err(Failure::new(ErrorCode::Cancelled, format!("{subject} request expired"))));
             return;
         }
-        self.retire_check_ticket();
-        if self.remote_check.ticketed.is_some() {
-            request.answer(Err(pcbcraft_mcp::design_check::busy()));
-            return;
+        let pool = kind.pool();
+        if pool == WorkerPool::Shared {
+            self.retire_check_ticket();
+            if self.remote_check.ticketed.is_some() {
+                request.answer(Err(pcbcraft_mcp::design_check::busy()));
+                return;
+            }
         }
-        if self.remote_check.queue.busy() {
+        if self.remote_check.slot(pool).0.busy() {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
-            request.answer(Err(Failure::new(ErrorCode::Busy, "A board check is already running; retry after it completes")));
+            let message = match pool {
+                WorkerPool::Shared => "A board check is already running; retry after it completes",
+                WorkerPool::Swaps => "A swap proposal is already running; retry after it completes",
+            };
+            request.answer(Err(Failure::new(ErrorCode::Busy, message)));
             return;
         }
         let command = kind.command();
@@ -1285,8 +1332,10 @@ impl PcbApp {
         match job {
             Ok(job) => {
                 let port = self.live_control.as_ref().map_or(0, LiveControl::port);
-                self.remote_check.queue.submit(jobs::Request { id: 0, job });
-                self.remote_check.request = Some(PendingCheck { request, kind, chat, port });
+                debug_assert_eq!(pool, job.worker_pool());
+                let (queue, pending) = self.remote_check.slot(pool);
+                queue.submit(jobs::Request { id: 0, job });
+                *pending = Some(PendingCheck { request, kind, chat, port });
                 ctx.request_repaint();
             }
             Err(error) => request.answer(Err(error.into())),
@@ -1296,37 +1345,43 @@ impl PcbApp {
     /// Retire expired/revoked/stale checks without blocking other MCP edits or window input.
     /// In particular, explicit fill invalidation can make a check stale even at the same revision.
     pub(super) fn poll_remote_check(&mut self, ctx: &egui::Context) {
-        if self.poll_check_ticket(ctx) {
-            return;
+        if !self.poll_check_ticket(ctx) {
+            self.poll_read_slot(ctx, WorkerPool::Shared);
         }
-        if let Some(pending) = self.remote_check.request.as_ref() {
-            let valid = pending.valid(self);
+        self.poll_read_slot(ctx, WorkerPool::Swaps);
+    }
+
+    /// Drain this slot even if its peer disconnected, independently of the other slot.
+    fn poll_read_slot(&mut self, ctx: &egui::Context, pool: WorkerPool) {
+        let (queue, request) = self.remote_check.slot(pool);
+        if let Some(pending) = request.as_ref() {
+            let valid = pending.valid(self.live_control.as_ref(), &self.assistant);
             // The captured source validates its board; MCP does not depend on the focused view.
-            if !valid || !self.remote_check.queue.authority_current(&self.session) {
-                self.remote_check.queue.cancel();
-                if let Some(pending) = self.remote_check.request.take() {
+            if !valid || !queue.authority_current(&self.session) {
+                queue.cancel();
+                if let Some(pending) = request.take() {
                     let subject = pending.kind.subject();
                     pending.request.answer(Err(obsolete(valid, &format!("{subject} canceled or request expired"), self.session.revision())));
                 }
             }
         }
-        if let Some(completion) = self.remote_check.queue.poll()
-            && let Some(pending) = self.remote_check.request.take()
+        if let Some(completion) = queue.poll()
+            && let Some(pending) = request.take()
         {
             pending.request.with_timing(|t| {
                 t.editor.deferred_queue_wait_ns = t.editor.deferred_queue_wait_ns.saturating_add(completion.queue_wait_ns);
                 t.editor.deferred_run_ns = t.editor.deferred_run_ns.saturating_add(completion.run_ns);
             });
             let prep_start = pending.request.timing.is_some().then(Instant::now);
-            let valid = pending.valid(self);
+            let valid = pending.valid(self.live_control.as_ref(), &self.assistant);
             let subject = pending.kind.subject();
             let result = if !valid || !completion.source.is_current(&self.session) {
                 Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision()))
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
                     report
-                        .map(|report| report.reply(&completion.source))
                         .ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))
+                        .and_then(|report| report.reply(&completion.source))
                 })
             };
             if let Some(started) = prep_start {
@@ -1334,7 +1389,7 @@ impl PcbApp {
             }
             pending.request.answer(result);
         }
-        if self.remote_check.queue.busy() {
+        if queue.busy() {
             ctx.request_repaint_after(Duration::from_millis(8));
         }
     }
@@ -2860,6 +2915,88 @@ impl PcbApp {
 #[cfg(test)]
 mod checker_tests {
     use super::*;
+    /// Even a single filtered footprint uses the dedicated swap slot. A dropped peer or an edit
+    /// revokes delivery; a fresh read and a worker-side lookup error both match headless results.
+    #[test]
+    fn swap_proposal_defers_preparation_and_rejects_busy_disconnected_and_stale_reads() {
+        use pcbcraft_engine as engine;
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let edit = |session: &mut Session, command, mut params: Value| {
+            params["expected_revision"] = json!(session.revision());
+            session.apply(command, &params).unwrap();
+        };
+        edit(&mut app.session, engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        edit(
+            &mut app.session,
+            engine::PLACE_FOOTPRINT,
+            json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}),
+        );
+        edit(&mut app.session, engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+        let id = swap_proposal::PROPOSE_SWAPS;
+        let params = json!({"limit":1,"footprints":[app.session.inspect()["project"]["board"]["footprints"][0]["id"]]});
+        let expected = app.session.execute(id, &params).unwrap();
+        let body = json!({"method":"engine.execute","params":{"command":id,"inspect":false,"params":params}});
+        assert!(is_deferred_job(&body));
+        let before = app.session.snapshot().unwrap();
+        let (reply, disconnect) = app.begin_test_live_request(&ctx, body.clone());
+        assert!(reply.try_recv().is_err() && app.remote_check.swap_queue.busy());
+        let (retry, _) = app.begin_test_live_request(&ctx, body.clone());
+        assert_eq!(retry.try_recv().unwrap()["code"], "busy");
+        disconnect();
+        app.poll_remote_check(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        let (reply, _) = app.begin_test_live_request(&ctx, body.clone());
+        app.poll_remote_check(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let mut unknown = body.clone();
+        unknown["params"]["params"]["footprints"] = json!(["footprint-99999"]);
+        let (reply, _) = app.begin_test_live_request(&ctx, unknown);
+        assert!(reply.try_recv().is_err() && app.remote_check.swap_queue.busy());
+        app.poll_remote_check(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "not_found");
+        let (reply, _) = app.begin_test_live_request(&ctx, body);
+        edit(&mut app.session, engine::PLACE_RESISTOR, json!({"x_nm":10_000_000,"y_nm":0}));
+        app.poll_remote_check(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "stale_revision");
+        assert!(app.remote_check.idle());
+    }
+
+    /// A disconnected but undrained swap cannot prevent issuing a design ticket. While the
+    /// ticket is retained, both the canceled read and its successor must still be serviced.
+    #[test]
+    fn swap_proposal_does_not_block_ticketed_checks() {
+        let ctx = egui::Context::default();
+        let mut app = PcbApp::default();
+        app.session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let swap = json!({"method":"engine.execute","params":{"command":swap_proposal::PROPOSE_SWAPS,"params":{}}});
+        let (preview, disconnect) = app.begin_test_live_request(&ctx, swap.clone());
+        disconnect();
+        assert!(app.remote_check.swap_queue.busy());
+        let ticket = |app: &mut PcbApp, params: Value| {
+            let body = json!({"method":pcbcraft_mcp::design_check::METHOD,"params":params});
+            app.begin_test_live_request(&ctx, body).0.try_recv().unwrap()
+        };
+        let started = ticket(&mut app, json!({"action":"start"}));
+        assert_eq!(started["result"]["state"], "running");
+        app.poll_remote_check(&ctx);
+        assert_eq!(preview.try_recv().unwrap()["code"], "cancelled");
+        let (next, _) = app.begin_test_live_request(&ctx, swap);
+        assert!(app.remote_check.swap_queue.busy());
+        for _ in 0..100 {
+            app.poll_remote_check(&ctx);
+        }
+        // No accepted connectivity: the swap's own worker refusal, not the ticket's report.
+        assert_eq!(next.try_recv().unwrap()["code"], "unavailable");
+        let done = ticket(&mut app, json!({"action":"poll","job":started["result"]["job"]}));
+        assert_eq!(done["result"]["state"], "completed");
+        assert_eq!(done["result"]["design_check"]["total"], 0);
+        assert!(app.remote_check.idle());
+    }
+
     /// Deferred MCP reports preserve the existing response shape and never block a later edit.
     /// Revoked endpoints, deadlines and changed snapshots produce errors rather than stale passes.
     #[test]

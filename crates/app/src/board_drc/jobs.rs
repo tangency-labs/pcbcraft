@@ -1,12 +1,24 @@
 //! Bounded per-view scheduling: one running snapshot and one replaceable pending snapshot.
 use pcbcraft_engine::board::drc::{CheckJob, CheckProgress, CheckSource, Report};
 
+/// Native swap estimation must not take either of the existing snapshot worker permits.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkerPool {
+    Shared,
+    Swaps,
+}
+
 /// Engine work shared by checker and routing queues; hosts retain publication authority.
 pub(crate) trait Work: Send + 'static {
     type Output: Send + 'static;
     type Source: Clone + Send + 'static;
     #[cfg(any(target_arch = "wasm32", test))]
     const BROWSER_BATCH: usize = 256;
+    #[cfg(not(target_arch = "wasm32"))]
+    fn worker_pool(&self) -> WorkerPool {
+        WorkerPool::Shared
+    }
     fn source(&self) -> &Self::Source;
     fn progress(&self) -> CheckProgress;
     fn step(&mut self, budget: usize) -> bool;
@@ -693,30 +705,34 @@ mod native {
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     };
-    /// Bound CPU checker workers across every view and live MCP endpoint in this process.
     #[cfg(test)]
     pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
+    /// Bound shared workers across every view and live MCP endpoint in this process.
     pub(super) static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-    struct WorkerSlot;
+    static ACTIVE_SWAPS: AtomicUsize = AtomicUsize::new(0);
+    struct WorkerSlot(&'static AtomicUsize);
     impl WorkerSlot {
-        /// Refuse excess work immediately rather than allocating another worker thread.
-        fn acquire() -> Option<Self> {
-            let mut active = ACTIVE_WORKERS.load(Ordering::Acquire);
-            loop {
-                if active >= 2 {
-                    return None;
-                }
-                match ACTIVE_WORKERS.compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire) {
-                    Ok(_) => return Some(Self),
+        /// Keep both existing permits available to checks and edits, even while a canceled
+        /// swap is finishing an indivisible step. Neither pool borrows from the other.
+        fn acquire(pool: WorkerPool) -> Option<Self> {
+            let (counter, limit) = match pool {
+                WorkerPool::Shared => (&ACTIVE_WORKERS, 2),
+                WorkerPool::Swaps => (&ACTIVE_SWAPS, 1),
+            };
+            let mut active = counter.load(Ordering::Acquire);
+            while active < limit {
+                match counter.compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => return Some(Self(counter)),
                     Err(current) => active = current,
                 }
             }
+            None
         }
     }
     impl Drop for WorkerSlot {
         /// Release capacity on success, cancellation, spawn failure or worker unwind.
         fn drop(&mut self) {
-            ACTIVE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            self.0.fetch_sub(1, Ordering::AcqRel);
         }
     }
     type WorkerOutcome<O> = (Result<Option<O>, String>, u64, u64);
@@ -744,7 +760,7 @@ mod native {
             let (stop, update) = (cancel.clone(), progress.clone());
             let source = request.job.source().clone();
             let id = request.id;
-            let Some(slot) = WorkerSlot::acquire() else {
+            let Some(slot) = WorkerSlot::acquire(request.job.worker_pool()) else {
                 let wait_ns = duration_ns(queued_at.elapsed());
                 let _ = tx.try_send((Err("Snapshot worker capacity reached; retry after a running job completes".into()), wait_ns, 0));
                 return Self { id, source, cancel, progress, result, schedule_failure: Some(ScheduleFailure::Capacity) };
@@ -1157,7 +1173,8 @@ mod native {
             assert!(session.revision() > revision);
             eprintln!("FANOUT_CANCEL after {planned} candidates: acknowledged {acknowledged:?}; second request completed {second:?}");
         }
-        /// Excess native work is refused without spawning a third worker or waiting.
+        /// A swap owns only its dedicated permit, leaving two shared permits. Neither pool
+        /// can exceed its own limit or prevent the other from reacquiring released capacity.
         #[test]
         fn native_worker_capacity_is_bounded() {
             let _lock = TEST_LOCK.lock().unwrap();
@@ -1166,9 +1183,13 @@ mod native {
                 assert!(std::time::Instant::now() < deadline);
                 std::thread::yield_now();
             }
-            let first = WorkerSlot::acquire().unwrap();
-            let second = WorkerSlot::acquire().unwrap();
-            assert!(WorkerSlot::acquire().is_none());
+            let swap = WorkerSlot::acquire(WorkerPool::Swaps).unwrap();
+            assert!(WorkerSlot::acquire(WorkerPool::Swaps).is_none());
+            let first = WorkerSlot::acquire(WorkerPool::Shared).unwrap();
+            let second = WorkerSlot::acquire(WorkerPool::Shared).unwrap();
+            assert!(WorkerSlot::acquire(WorkerPool::Shared).is_none());
+            drop(swap);
+            assert!(WorkerSlot::acquire(WorkerPool::Swaps).is_some());
             let mut session = pcbcraft_engine::Session::default();
             session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
             let mut running = Running::start(Request { id: 1, job: session.design_check_job(&serde_json::json!({})).unwrap() });
@@ -1256,7 +1277,7 @@ mod native {
             let completion = cancel_copper_worker(job);
             assert!(matches!(completion.report, Ok(None)));
             assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
-            let reacquired = WorkerSlot::acquire();
+            let reacquired = WorkerSlot::acquire(WorkerPool::Shared);
             assert!(reacquired.is_some());
             drop(reacquired);
             assert_eq!(session.revision(), revision);

@@ -916,6 +916,27 @@ before and after. `footprints` and `limit` work as for the placement report. It 
 runs headless and live, and keeps its report with `inspect: false`. See
 [Force vectors](pcb/board-ratsnest.md#force-vectors).
 
+## Swap proposals
+
+`pcb.propose_swaps` previews pin and gate exchanges allowed by each placed part's
+pinned symbol. It estimates savings using a minimum spanning tree over each net's
+placed pad islands, not routed length. Each proposal shows the terminal assignments,
+affected nets and saving after the preceding proposals. Check `complete` and the
+`omitted` counts for search and output limits. Set `include_routed` to `true` to
+include estimates for routed pins. The command is read-only, headless or live; it
+never changes copper.
+
+On desktop, live swap proposals have a separate queue and one worker slot per
+process. They do not occupy the board-check queue or either shared snapshot
+worker slot, so a proposal does not block starting a ticketed design check.
+Connectivity checks, copper preparation and estimation run on a snapshot, even
+for one footprint or one row. A disconnect or timeout requests cancellation;
+connectivity reconstruction already in progress can finish before cancellation
+takes effect. Another swap request can return `busy` until the first read drains.
+A changed project or invalidated fill can return `stale_revision`. Retry against
+the current board. See
+[Swap proposals](pcb/board-ratsnest.md#swap-proposals).
+
 ## Desktop diagnostic logs
 
 Open **Report a bug → Local diagnostics** and set **Log file** to **INFO**

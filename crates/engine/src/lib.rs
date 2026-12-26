@@ -7085,6 +7085,32 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::swap_proposal::PROPOSE_SWAPS,
+        title: "Propose Swaps",
+        summary: "Propose length-saving pin and gate swaps without editing. Within each placed part's declared swap groups, lists each swap in the order it applies with its terminal pairs, the nets it moves and the length saved, plus totals and the parts, units or pins left out. Routed pins stay unless included.",
+        params: &[
+            BOARD,
+            Param {
+                name: "footprints",
+                required: false,
+                summary: "Only these placed footprints; omit for every placed part with swap groups",
+                kind: ParamKind::FootprintIds,
+            },
+            Param {
+                name: "include_routed",
+                required: false,
+                summary: "Include estimates for routed pins without changing copper; default false",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Proposals and skipped rows to list, 1 to 1000; default 20",
+                kind: ParamKind::PlacementReportLimit,
+            },
+        ],
+    },
+    Command {
         id: board::mass::BOARD_MASS,
         title: "Board Mass",
         summary: "Estimate the mass of the bare board, the parts and the assembled board in mg, without editing, for Base or one assembly variant. The bare board is the laminate and the copper on each layer. A part's mass is its component field named Mass, such as 12 mg or 0.5 g. Parts without one are listed in missing, and complete is false then. Solder and coating are left out.",
@@ -9968,6 +9994,7 @@ impl Session {
             | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::swap_proposal::PROPOSE_SWAPS
             | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
@@ -10636,6 +10663,10 @@ impl Session {
         if id == board::statistics::STATISTICS {
             self.validate_project_command(id, params)?;
             return self.statistics_query(params);
+        }
+        if id == board::swap_proposal::PROPOSE_SWAPS {
+            self.validate_project_command(id, params)?;
+            return self.propose_swaps_query(params);
         }
         if id == board::placement_forces::PLACEMENT_FORCES {
             self.validate_project_command(id, params)?;
@@ -11607,6 +11638,7 @@ impl Session {
                 | board::placement_forces::PLACEMENT_FORCES
                 | board::placement_report::PLACEMENT_REPORT
                 | board::statistics::STATISTICS
+                | board::swap_proposal::PROPOSE_SWAPS
                 | board::mass::BOARD_MASS
                 | board::model_states::INSPECT_MODEL_STATES
                 | board::route_length::MEASURE_ROUTES
@@ -12308,6 +12340,9 @@ impl Session {
             }
             board::statistics::STATISTICS => {
                 self.statistics_query(params)?;
+            }
+            board::swap_proposal::PROPOSE_SWAPS => {
+                self.propose_swaps_query(params)?;
             }
             board::placement_forces::PLACEMENT_FORCES => {
                 self.placement_forces_query(params)?;

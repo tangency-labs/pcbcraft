@@ -216,6 +216,109 @@ placements by running it before and after a move.
 {"command": "pcb.placement_report", "params": {"limit": 5}}
 ```
 
+## Swap proposals
+
+`pcb.propose_swaps` proposes the gate and pin swaps that would shorten a board's
+connections, without making them. It only considers exchanges the pinned symbol of a
+placed part declares in its swap groups: whole units of a gate group (an amplifier of a
+quad op-amp for another) and terminals of a pin group (two equivalent inputs). It is
+read-only: the revision, Undo and saved bytes stay as they are, and a `--read-only`
+session can run it, headless or live. There is no apply, back-annotation or reroute action.
+
+**Electrical contract.** Only the placed component's pinned symbol and its validated
+`swap_groups` grant equivalence. Matching names, numbers, electrical types, drawing,
+pad positions, net labels or a shorter route never authorize an exchange. Without a
+declaration there is no proposal. Each exchange is local to one component and group:
+a pin pair trades only its net assignments; a gate pair trades every role by declared
+position, not physical order. Opposite inputs do not trade places just because both are
+inputs. Shared gate roles and unrelated assignments stay fixed. The command compares
+the accepted symbol and package (including pad mapping) and terminal memberships to
+the current project by identity, not by reference. It skips mismatches and parts on
+nets with unresolved endpoints rather than estimating partial connections.
+
+Connection length is measured per accepted net as the exact Euclidean minimum spanning
+tree over the net's placed pad islands, each edge rounded to the nearest nanometre before
+summing: the airwires the ratsnest would draw if the board had no copper. Pads joined by
+a footprint's accepted internal jumper groups form one island at 0 nm, matching the
+ratsnest and placement report. Copper never counts as joining pads, so a routed net is
+measured the same way as an unrouted one, and clearance or routability is not considered.
+This is not a prediction of routed length. Only schematic-origin accepted nets transfer
+between swapped terminals; pad-only ties joining an unwired multi-land terminal's own
+pads stay bound to that physical terminal (reported as `null` in `assignments`). When a
+swap makes a multi-land terminal unwired or wires an unwired one, its inter-land spanning
+length (respecting internal jumpers) is preserved in the before/after lengths and totals
+so unwired multi-land pins cannot fabricate savings. Legacy baselines with an unnamed
+singleton net of unknown origin skip affected parts as `incompatible_mapping`.
+
+For each placed part with swap groups, the search tries every exchange the groups allow,
+gate groups first and members in declared order, measures the nets the exchange would
+move, and keeps the exchange that saves the most length (the first one on a tie). It
+removes exchanges touching any terminal already used and repeats on the result until
+no remaining exchange saves at least one nanometre or a limit is reached. Proposals are
+listed in the order they apply, and each one's lengths are measured after the earlier
+ones. A gate exchange trades the nets on matching terminal roles; a role every unit of the
+group shares, such as a supply pin, stays where it is.
+
+A member is left out and listed in `skipped` when one of its pads (or any pad internally
+jumpered to it) has routed copper (a track, arc, via, filled zone or touching pad joins
+the pad, or it shares a copper island, respecting declared direct pad ties), unless
+`include_routed` is `true`; when a moving terminal shares an internal jumper group with
+another terminal (`incompatible_mapping`, preventing an internal short; single-land
+jumpered terminals also never swap onto an unwired net); when a moving terminal's pad (or
+any pad sharing an accepted internal jumper group with it) participates in a footprint
+`net_tie` (`incompatible_mapping`, even when `include_routed` is `true`, so a swap never
+redirects a permanent copper bridge); when one of its terminals maps to no pad of the
+footprint; or, for a whole part, when it has swap groups but no placement on the board. A proposal that moves a routed pin is marked `routed`: inclusion
+is for estimation only, and does not change copper. On boards with zones, the query
+captures one ready fill; if pours are pending, removed or failed, or zone contacts cannot
+be resolved, the query is unavailable. On zero-zone boards, invalid pad copper, invalid
+net ties, conflicting or unassigned internal jumpers, and unsupported post-machining are
+refused as `unavailable`. The routed contact walk and direct pad contact walk each
+have a separate limit of 50,000,000 work units (including index visits and pair
+checks). On zoned boards the ready-fill scan instead allows up to 50,000,000
+islands across all layers. Exceeding a limit returns `unavailable` rather than
+treating a partially checked pad as unrouted. Neither `limit` nor `footprints`
+narrows these board-wide checks.
+
+Before reconstructing connectivity, the query applies the pin-remap preview's
+whole-project graph limits: 1,048,576 modeled input and fanout units and 64 MiB of
+modeled path and name text. Exceeding a limit returns `unavailable`, whether or
+not the graph was cached. These are input limits, not wall-clock estimates.
+
+The reply's `swap_proposals` holds:
+
+- `proposals`: each with `component` and `footprint` IDs, `reference`, `kind` (`gate` or `pin`),
+  `from` and `to` (unit IDs for a gate swap, terminal IDs for a pin swap),
+  `terminal_map` (pairs of terminals whose nets trade places), `assignments` (each
+  `terminal`, its `pads`, `old_net` and `proposed_net`, null for unwired), `net_indices`
+  and corresponding `nets` display names, `routed`, and `length_before_nm`,
+  `length_after_nm` and `drop_nm` over those nets. Net numbers are zero-based accepted
+  net indices scoped to this board and the reply's `revision`, not persistent IDs.
+- `totals`: `nets`, `length_before_nm`, `length_after_nm` and `drop_nm` over every net
+  any proposal changes, before the first proposal and after the last, including
+  proposals past `limit`.
+- `skipped`: each with `footprint` (or `null` for an unplaced part), `reference`, `unit`
+  or `terminal`, and `reason` (`routed`, `missing_pad`, `unplaced`, `stale_mapping`
+  for changed symbol, package or connectivity, or `incompatible_mapping` for missing,
+  ambiguous or incompatible counterparts).
+- `parts`: placed parts admitted before candidate expansion stopped.
+- `complete` and `incomplete_reason`: whether the search ran to the end. Expansion
+  reserves up to 16,384 pair slots (one per pin pair or gate-pair role including shared
+  roles). Each evaluation costs one plus the number of terminal pairs, and each measured
+  net costs its pad count squared (minimum one). At 50,000,000 work units, the
+  listed proposals still apply in order, but more swaps might save more. Narrow the
+  search with `footprints`.
+- `version` (1), `board`, `limit`, `include_routed` and `footprint_filter`.
+
+`proposals` and `skipped` each have `rows` and `omitted`; `limit` (1 to 1000, default
+20) sets the rows per list. `footprints` limits the search to those placements and
+leaves unplaced parts out of `skipped`; an unknown ID is `not_found`. A board without
+accepted connectivity, or with teardrops, is refused as `unavailable`.
+
+```json
+{"command": "pcb.propose_swaps", "params": {"include_routed": false, "limit": 5}}
+```
+
 ## Force vectors
 
 Force vectors show where each placed part would make its connections shortest. Turn on
