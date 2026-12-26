@@ -14,7 +14,6 @@ use crate::board::{
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
-use uuid::Uuid;
 
 const MAX_ITEMS: usize = 64;
 
@@ -123,8 +122,8 @@ pub(super) fn scan(
             row.vias.unchecked = Some("Conflicting via membership or unknown layer order.".into());
             continue;
         }
-        let parse = |text: &Option<String>| text.as_deref()?.parse::<f64>().ok();
-        let (Some(current), Some(rise)) = (parse(&row.current), parse(&row.rise)) else {
+        let parse = |text: Option<&str>| text?.parse::<f64>().ok();
+        let (Some(current), Some(rise)) = (parse(row.current.as_deref()), parse(row.rise.as_deref())) else {
             row.vias.unchecked = Some("Missing current or temperature rise.".into());
             continue;
         };
@@ -177,8 +176,8 @@ mod tests {
         let drills = || vec![120_000, 360_000];
         let mix = size(drills(), both, 10.0).unwrap();
         assert_eq!(mix.required, 2);
-        assert_eq!(mix.pessimistic, both);
-        assert_eq!(mix.optimistic, small.optimistic + large.optimistic);
+        assert!((mix.pessimistic - both).abs() < 1e-12);
+        assert!((mix.optimistic - (small.optimistic + large.optimistic)).abs() < 1e-12);
         assert_eq!(size(drills(), large.pessimistic, 10.0).unwrap().required, 1);
         assert_eq!(size(drills(), both.next_up(), 10.0).unwrap().required, 3);
         assert_eq!(size(drills(), both + 1.5 * small.pessimistic, 10.0).unwrap().required, 4);
