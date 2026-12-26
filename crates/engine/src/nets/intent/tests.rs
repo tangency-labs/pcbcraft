@@ -454,6 +454,14 @@ fn sizing_targets_keep_the_records_of_earlier_project_formats() {
         let args = request(session, &target, &json!({"maximum_continuous_current":{"value":"2","unit":"A"}}));
         session.apply(SET, &args).unwrap();
         let saved = encode_documents(session.snapshot().unwrap()).unwrap();
+        // Clipboard validation drops the registry and its sizing target before encoding.
+        let project = session.snapshot().unwrap();
+        let mut stripped = (*project).clone();
+        stripped.net_registry = Default::default();
+        if project.schematic_matching_groups().is_empty() {
+            let delta = crate::persistence::omitted_entry_bytes(&project, &stripped).unwrap();
+            assert_eq!(delta, saved[ENTRY_POINT].len() - before[ENTRY_POINT].len());
+        }
         let entry = document(&saved, ENTRY_POINT);
         assert_eq!(entry["format"], SIZING);
         assert_eq!(entry["comments"], if comments { json!(true) } else { Value::Null });

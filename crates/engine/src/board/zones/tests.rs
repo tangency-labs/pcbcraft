@@ -501,6 +501,7 @@ fn zone_outlines_contain_interior_and_edge_points_only() {
         points: vec![p(0, 0), p(10, 0), p(10, 10), p(5, 5), p(0, 10)],
         holes: vec![vec![p(3, 1), p(6, 1), p(6, 4), p(3, 4)]],
         options: Options::default(),
+        outline_tie: None,
     };
     for (at, inside) in [(p(2, 2), true), (p(5, 0), true), (p(10, 10), true), (p(5, 8), false), (p(11, 5), false), (p(-1, 0), false), (p(8, 6), true)]
     {
@@ -688,7 +689,7 @@ fn stored_zone_layer_lists_are_canonical() {
     }
     let min_width = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
     let error = min_width.unwrap_err();
-    assert!(error.contains("layers list requires board format 70, 75 or 79–100"), "format 69 keeps one layer per zone: {error}");
+    assert!(error.contains("layers list requires board format 70, 75 or 79–101"), "format 69 keeps one layer per zone: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.

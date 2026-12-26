@@ -2170,6 +2170,8 @@ export interface CommandSignatures {
       "spoke_width_nm": number;
       "thermal_gap_nm": number;
     };
+    "pullback_nm"?: number;
+    "tie_to_outline"?: boolean;
   }): unknown;
   "pcb.apply_reference_rename"(options: {
     "board": string;
@@ -3903,6 +3905,8 @@ export interface CommandSignatures {
       "spoke_width_nm": number;
       "thermal_gap_nm": number;
     };
+    "pullback_nm"?: number;
+    "tie_to_outline"?: boolean;
   }): unknown;
   "pcb.preview_reference_rename"(options: {
     "board": string;
@@ -5403,6 +5407,9 @@ export interface CommandSignatures {
       "spoke_width_nm": number;
       "thermal_gap_nm": number;
     };
+    "outline_tie"?: (null | {
+      "pullback_nm": number;
+    });
     "points"?: Array<{
       "x_nm": number;
       "y_nm": number;
