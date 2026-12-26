@@ -466,10 +466,15 @@ impl BoardView<'_> {
     /// among equals. A board net takes the classes of the current schematic net its terminals
     /// match; one without such a net is [`ClassGroup::Unresolved`], never guessed by name.
     fn net_class_rows(self, nets: &BTreeMap<usize, (usize, i64, usize)>) -> Vec<ClassRow> {
-        let registered = super::route_length::signal_path::persistent_nets(self.project(), &self.net_counterparts());
+        let counterparts = self.net_counterparts();
+        let registered = super::route_length::signal_path::persistent_nets(self.project(), &counterparts);
         let mut totals = BTreeMap::<(ClassGroup, Option<uuid::Uuid>), (usize, usize, i64)>::new();
         for (net, &(airwires, length_nm, _)) in nets {
             let groups: Vec<_> = match registered.get(net) {
+                // Older projects can match without a persistent record, which only a class needs.
+                None if matches!(counterparts.board_to_schematic(*net), super::view::NetCounterpart::Matched(_)) => {
+                    vec![(ClassGroup::Unclassified, None)]
+                }
                 None => vec![(ClassGroup::Unresolved, None)],
                 Some(&id) => match self.net_class_ids(id) {
                     classes if classes.is_empty() => vec![(ClassGroup::Unclassified, None)],

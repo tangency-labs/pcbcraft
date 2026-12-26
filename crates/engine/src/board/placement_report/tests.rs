@@ -612,3 +612,14 @@ fn a_footprint_filter_narrows_the_class_rows() {
     });
     assert!(narrowed, "no part of the fixture leaves out an airwire: {whole}");
 }
+
+/// An older project can have accepted connectivity without persistent net records. Its nets still
+/// match the schematic, so they are unclassified rather than unresolved.
+#[test]
+fn matched_nets_without_a_registry_are_unclassified() {
+    let (mut session, _) = two_resistors();
+    std::sync::Arc::make_mut(session.project.as_mut().unwrap()).net_registry = Default::default();
+    let rows = report(&mut session, json!({}))["net_classes"]["rows"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!((&rows[0]["group"], &rows[0]["nets"]), (&json!("unclassified"), &json!(2)));
+}
