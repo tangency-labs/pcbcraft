@@ -7093,6 +7093,12 @@ export interface CommandSignatures {
     "x_nm"?: number;
     "y_nm"?: number;
   }): unknown;
+  "schematic.swap_units"(options: {
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "symbol": string;
+    "with": string;
+  }): unknown;
   "schematic.waive_erc_finding"(options: {
     "expected_revision": number;
     "finding": {

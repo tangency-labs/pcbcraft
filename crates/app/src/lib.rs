@@ -174,6 +174,7 @@ mod status_text;
 mod theme_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
+mod unit_swap;
 mod unsaved;
 mod window_commands;
 mod wire_cleanup;
@@ -450,6 +451,7 @@ enum Dialog {
     ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
     LabelPins(Box<label_pins::Edit>),
+    UnitSwap(Box<unit_swap::Edit>),
     NetLabel(Box<net_labels::Edit>),
     Text(Box<sheet_text::Edit>),
     /// Chooses and pins a package independently of board placement.
@@ -1514,6 +1516,7 @@ impl PcbApp {
                 }
             }
             SymbolAction::LabelPins => self.begin_label_pins(),
+            SymbolAction::SwapUnit => self.begin_unit_swap(),
             SymbolAction::AssignFootprint => {
                 let component = self
                     .views
@@ -1761,6 +1764,7 @@ impl PcbApp {
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
                 Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
                 Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
+                Dialog::UnitSwap(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
             })
@@ -4141,6 +4145,7 @@ impl PcbApp {
             Dialog::NetJoin(review) => self.net_join_dialog(ctx, review),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
+            Dialog::UnitSwap(edit) => self.unit_swap_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),

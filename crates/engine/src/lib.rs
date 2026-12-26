@@ -4029,6 +4029,22 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: schematic::swap_units::SWAP_UNITS,
+        title: "Swap Units",
+        summary: "Exchange two placed units of one component that its symbol declares equivalent in swap_groups. Drawings and wires stay in place; the physical pins behind them change. Reports each changed pin with its footprint pads and net. Refused for a locked designator, and for a no-connect mark or selected alternate function on a pin that would change. dry_run returns the same report without editing. Review the board side with Update PCB. One undo step.",
+        params: &[
+            SYMBOL,
+            Param { required: true, name: "with", summary: "Symbol ID of the other unit, on any sheet", kind: ParamKind::SymbolId },
+            Param {
+                required: false,
+                name: "dry_run",
+                summary: "Report the pin changes without editing the project or history",
+                kind: ParamKind::Flag,
+            },
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: PLACE_UNIT,
         title: "Place Part Unit",
         summary: "Place an unplaced unit of an existing part using its pinned definition, including on another sheet. Shares reference, value and footprint. Undoable.",
@@ -9863,6 +9879,7 @@ impl Session {
             | PLACE_SYMBOL
             | PLACE_UNIT
             | COMPLETE_PACKAGES
+            | schematic::swap_units::SWAP_UNITS
             | part_instances::PLACE_PART
             | part_instances::SET_PART
             | part_instances::SET_FIELDS
@@ -10447,6 +10464,9 @@ impl Session {
         }
         if id == COMPLETE_PACKAGES {
             return self.complete_packages(params);
+        }
+        if id == schematic::swap_units::SWAP_UNITS {
+            return self.swap_units(params);
         }
         if id == PREVIEW_ASSEMBLY_PROFILE {
             self.validate_project_command(id, params)?;
@@ -11222,6 +11242,10 @@ impl Session {
             self.complete_packages(params)?;
             return Ok(self.revision);
         }
+        if id == schematic::swap_units::SWAP_UNITS {
+            self.swap_units(params)?;
+            return Ok(self.revision);
+        }
         if id == part_instances::SET_FIELDS {
             self.set_part_fields(params)?;
             return Ok(self.revision);
@@ -11770,6 +11794,7 @@ impl Session {
                 | PLACE_SYMBOL
                 | PLACE_UNIT
                 | COMPLETE_PACKAGES
+                | schematic::swap_units::SWAP_UNITS
                 | part_instances::PLACE_PART
                 | part_instances::SET_PART
                 | part_instances::SET_FIELDS

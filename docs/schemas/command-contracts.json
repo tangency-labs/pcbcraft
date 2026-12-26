@@ -40775,6 +40775,34 @@
         "type": "object"
       }
     },
+    "schematic.swap_units": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "expected_revision": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "symbol": {
+            "pattern": "^symbol-[1-9][0-9]*$",
+            "type": "string"
+          },
+          "with": {
+            "pattern": "^symbol-[1-9][0-9]*$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "symbol",
+          "with",
+          "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
     "schematic.waive_erc_finding": {
       "params": {
         "additionalProperties": false,

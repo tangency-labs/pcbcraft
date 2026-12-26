@@ -1652,6 +1652,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.set_rating_rules",
             "schematic.set_text",
             "schematic.split_sheet",
+            "schematic.swap_units",
         ],
     ),
 ];

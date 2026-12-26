@@ -1099,6 +1099,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::INSPECT_LAYER_GROUPS
                 | pcbcraft_engine::board::impedance::CALCULATE_IMPEDANCE
                 | pcbcraft_engine::COMPLETE_PACKAGES
+                | pcbcraft_engine::schematic::swap_units::SWAP_UNITS
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
                 | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
