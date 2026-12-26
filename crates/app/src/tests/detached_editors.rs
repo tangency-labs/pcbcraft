@@ -2432,6 +2432,40 @@ fn detached_catalog_switches_forms_without_moving_state_to_the_main_host() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
+/// A detached window's catalog keeps its own search text. `window.set_catalog_query` addressed
+/// to that window leaves the text typing there leaves, `inspect_editor` reports each window's
+/// own text, and the main window's catalog and the shared document stay as they were. A window
+/// whose catalog is not showing and a window that has closed are refused.
+#[test]
+fn detached_catalog_query_command_edits_only_the_addressed_window() {
+    let (mut h, peer) = multi_window();
+    detach(&mut h);
+    let ctx = h.ctx.clone();
+    let before = h.state().session.snapshot().unwrap();
+    let query = |h: &Harness<'_, PcbApp>, window: u64| {
+        let inspected = crate::window_commands::inspect_editor(h.state());
+        inspected["windows"].as_array().unwrap().iter().find(|entry| entry["id"] == window).unwrap()["catalog_query"].clone()
+    };
+    child_key(&mut h, &peer, Key::A, Modifiers::NONE);
+    peer.borrow_mut().events.push(Event::Text("cap".into()));
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("cap"), json!("")), "each window reports its own typed text");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"res"})).unwrap();
+    h.run();
+    assert!(peer.borrow().nodes.values().any(|node| node.value() == Some("res")), "the detached field shows the text");
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("res"), json!("")));
+    assert!(!h.state().parts.open, "the main window's catalog stays closed");
+
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":0,"query":"led"})).unwrap_err();
+    assert!(refused.contains("Open the Parts Catalog"), "{refused}");
+    h.state_mut().run_window_command(&ctx, "window.close", &json!({"window":1})).unwrap();
+    h.run();
+    let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"led"})).unwrap_err();
+    assert!(refused.contains("There is no open window 1"), "{refused}");
+    assert_eq!(query(&h, 0), "");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
 /// A root dialog blocks an already-open child catalog in either presentation, including
 /// placement, Enter and mode controls; closing the dialog returns the same catalog state.
 #[test]

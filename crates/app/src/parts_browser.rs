@@ -628,11 +628,35 @@ impl PartsBrowser {
         let response = catalog::search(ui, &mut self.query);
         self.focus_ids.push(response.id);
         if response.changed() {
-            self.selected = None;
-            self.reveal_selection = true;
+            self.query_changed();
         }
         if std::mem::take(&mut self.focus) {
             response.request_focus();
+        }
+    }
+
+    /// A new search text drops the selected row, so the next paint selects among the new
+    /// results (an exact manufacturer part number first) and scrolls to that row.
+    fn query_changed(&mut self) {
+        self.selected = None;
+        self.reveal_selection = true;
+    }
+
+    /// The search text both presentations show, kept while the catalog is closed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in **Search parts** does. A different text reselects
+    /// as a typed one does; the text the field already holds changes nothing, so a picked row
+    /// stays. Library, category, filters, presentation and keyboard focus are kept, and the
+    /// project is never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        if self.query != query {
+            query.clone_into(&mut self.query);
+            self.query_changed();
         }
     }
 

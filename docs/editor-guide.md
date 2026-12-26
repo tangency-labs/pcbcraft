@@ -437,6 +437,11 @@ custom power name, and reopening uses the last presentation. The compact catalog
 stays open after Place or a drag onto the sheet. **A** focuses its search; **Esc**
 releases search focus before another Escape cancels a canvas tool.
 
+A live MCP client reads each window's search text in `inspect_editor` as
+`catalog_query` and sets it with `window.set_catalog_query`, in either
+presentation. The command leaves the catalog as typing in **Search parts**
+does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
+
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
 collapses it to its header, and **×** closes it. Returning from the large form

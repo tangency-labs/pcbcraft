@@ -121,6 +121,39 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Set the search text of `host`'s Parts Catalog as typing in its **Search parts** field
+    /// does, in the expanded chooser or the compact dock. The window's focused view must be a
+    /// schematic and its catalog must be showing, as the field is only there to type in; the
+    /// text must be one line. A refusal changes nothing. Library, category, presentation,
+    /// keyboard focus, placement, the project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_catalog_query(&mut self, host: crate::editor_layout::HostId, query: &str) -> Result<(), String> {
+        self.catalog_window(host)?;
+        if query.chars().any(char::is_control) {
+            return Err("`query` must be one line of text, as the Search parts field holds".into());
+        }
+        if !self.host_panels(host).parts {
+            return Err("Open the Parts Catalog with window.set_catalog_mode or window.set_panel before setting its search text.".into());
+        }
+        self.bind_editor_host(host);
+        self.parts.set_query(query);
+        self.bind_editor_host(self.views.main);
+        Ok(())
+    }
+
+    /// Refuse a window whose focused view is not a project schematic: the Parts Catalog belongs
+    /// to schematic capture, and its commands leave every other view alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn catalog_window(&self, host: crate::editor_layout::HostId) -> Result<(), String> {
+        let schematic = self
+            .views
+            .hosts
+            .get(&host)
+            .and_then(|host| self.views.view(host.focused))
+            .is_some_and(|view| view.definition.is_none() && view.workspace == crate::Workspace::Schematic);
+        if schematic { Ok(()) } else { Err("The Parts Catalog is available in a schematic view.".into()) }
+    }
+
     /// Whether the bound window shows `panel`; parked filter choices in definition views are hidden.
     pub(super) fn panel_open(&self, panel: Panel) -> bool {
         match panel {
@@ -2041,6 +2074,12 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_catalog_query",
+            title: "Catalog Search Text",
+            summary: "Set the Parts Catalog's search text as typing in Search parts does, in the expanded chooser or the compact dock; an empty text clears it. The catalog must be showing in a schematic view. Keeps its library, category, presentation and keyboard focus, places nothing and leaves the project and its history unchanged. inspect_editor reports each window's catalog_query.",
+            params: &[WINDOW, Param { name: "query", summary: "One line of search text; empty clears it", required: true, kind: Kind::Query }],
+        },
+        WindowCommand {
             id: "window.set_ribbon_tab",
             title: "Ribbon Tab",
             summary: "Show a schematic tab (Capture, Sheets, Analyze, Libraries, View) or PCB tab (Layout, Draw, Analyze, Manufacture, Libraries, View). Manage aliases Sheets; Route aliases Layout.",
@@ -2632,6 +2671,7 @@ mod live {
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
+                    "catalog_query": app.host_catalog_query(*id),
                     "repeat_placement": panels.repeat_placement,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
                         0 if app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board) => "layout",
@@ -2924,6 +2964,7 @@ mod live {
             if (id.starts_with("arrangement.")
                 || id == "window.set_panel"
                 || id == "window.set_catalog_mode"
+                || id == "window.set_catalog_query"
                 || (id.starts_with("view.")
                     && !matches!(
                         id,
@@ -3409,21 +3450,16 @@ mod live {
                     result?;
                 }
                 ("window.set_catalog_mode", _, Some(host)) => {
-                    if !self
-                        .views
-                        .hosts
-                        .get(&host)
-                        .and_then(|host| self.views.view(host.focused))
-                        .is_some_and(|view| view.definition.is_none() && view.workspace == Workspace::Schematic)
-                    {
-                        return Err("The Parts Catalog is available in a schematic view.".into());
-                    }
+                    self.catalog_window(host)?;
                     self.in_window(host, |app| {
                         app.parts.set_compact(ctx, params["mode"] == "compact");
                         if let Some(repeat) = params["repeat"].as_bool() {
                             app.parts.set_repeat(repeat);
                         }
                     });
+                }
+                ("window.set_catalog_query", _, Some(host)) => {
+                    self.set_catalog_query(host, params["query"].as_str().ok_or("`query` must be search text")?)?
                 }
                 ("window.set_ribbon_tab", _, Some(host)) => {
                     if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.definition.is_some()) {
