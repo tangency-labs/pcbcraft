@@ -124,6 +124,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         does not have. --looser applies limits looser than the project's, which are
                         kept otherwise, and lets --remove-missing remove design rules that limit
                         something.
+       pcbcraft-cli rules diff BEFORE.json AFTER.json [--json]
+                        Compare two rule set files and list each changed rule once. Neither file is
+                        changed. --json prints the structured diff as JSON.
        pcbcraft-cli timing-summary FILE
                         Summarize per-phase call timings recorded to FILE when PCBCRAFT_MCP_TIMING=FILE is set.
        pcbcraft-cli compare [--full] INPUT INPUT [INPUT...]

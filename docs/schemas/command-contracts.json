@@ -34450,6 +34450,54 @@
         "type": "object"
       }
     },
+    "rules.diff": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "after": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "pcbcraft-rule-set/1",
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "name",
+              "source_board"
+            ],
+            "type": "object"
+          },
+          "before": {
+            "properties": {
+              "format": {
+                "enum": [
+                  "pcbcraft-rule-set/1",
+                  "pcbcraft-rule-set/2",
+                  "pcbcraft-rule-set/3"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "format",
+              "name",
+              "source_board"
+            ],
+            "type": "object"
+          }
+        },
+        "required": [
+          "before",
+          "after"
+        ],
+        "type": "object"
+      }
+    },
     "rules.export_set": {
       "params": {
         "additionalProperties": false,

@@ -5780,6 +5780,18 @@ export interface CommandSignatures {
     };
     "expected_revision": number;
   }): unknown;
+  "rules.diff"(options: {
+    "after": OpenRecord<{
+      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
+      "name": unknown;
+      "source_board": unknown;
+    }>;
+    "before": OpenRecord<{
+      "format": ("pcbcraft-rule-set/1" | "pcbcraft-rule-set/2" | "pcbcraft-rule-set/3");
+      "name": unknown;
+      "source_board": unknown;
+    }>;
+  }): unknown;
   "rules.export_set"(options: {
     "board"?: string;
     "name"?: string;
