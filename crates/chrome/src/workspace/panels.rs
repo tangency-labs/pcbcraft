@@ -188,9 +188,14 @@ impl Panel {
     /// Floating workspace cards reuse the toolkit's accessible edge sashes. Changes
     /// are bounded to this host and cancel through the same lifecycle as header dragging.
     /// A floating card resizes from its left, right and bottom edges; a docked card resizes
-    /// only its width, from the edge that faces the canvas.
-    fn resize_edges(&mut self, ui: &mut Ui, id: Id, title: &str, rect: Rect, canvas: Rect) {
+    /// only its width, except for a lower panel whose top sash resizes the entire dock strip.
+    fn resize_edges(&mut self, ui: &mut Ui, id: Id, title: &str, rect: Rect, canvas: Rect, dock: Rect) {
         let t = Tokens::get();
+        // Hit-test the visible frame, but measure lower resizes from the strip including both style gaps.
+        let mut current = rect.size();
+        if self.lower {
+            current.y = dock.height();
+        }
         let bounds = canvas.shrink(FLOATING_GAP);
         let min = vec2(240.0, 180.0).min(bounds.size());
         let max = bounds.size();
@@ -233,7 +238,7 @@ impl Panel {
                 bounds,
                 &label,
                 if horizontal { solidcraft_ui_kit::SashAxis::Horizontal } else { solidcraft_ui_kit::SashAxis::Vertical },
-                if horizontal { rect.height() } else { rect.width() },
+                if horizontal { current.y } else { current.x },
                 true,
             );
             if response.clicked() || response.drag_started() {
@@ -246,7 +251,7 @@ impl Panel {
                     lower: self.lower,
                     lower_height: self.lower_height,
                     pointer,
-                    size: rect.size(),
+                    size: current,
                     before: self.state,
                     horizontal,
                     leading,
@@ -277,7 +282,7 @@ impl Panel {
                 });
                 if delta != 0.0 {
                     next = Some(
-                        rect.size()
+                        current
                             + if horizontal {
                                 vec2(0.0, if leading { -delta } else { delta })
                             } else {
@@ -892,7 +897,7 @@ impl Panel {
                     }
                 }
                 if resizable && !collapsed && (floating || !slot) {
-                    self.resize_edges(ui, id, title, frame.response.rect, canvas);
+                    self.resize_edges(ui, id, title, frame.response.rect, canvas, dock);
                 }
                 if compact {
                     let right = self.state.position == Position::Right;

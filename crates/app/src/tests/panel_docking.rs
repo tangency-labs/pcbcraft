@@ -247,6 +247,51 @@ fn drc_embedded_lower_sash_and_explicit_dock_survive_workspace_resize() {
     assert_eq!(card_rect(&h, "Collapse DRC").width(), wide.width());
 }
 
+/// Both the visible card and the strip it reserves must follow the top sash, even with frame gaps.
+#[test]
+fn drc_lower_sash_tracks_keys_and_small_drags_in_both_styles() {
+    for style in [PanelStyle::Floating, PanelStyle::Compact] {
+        let mut h = fixture(true);
+        h.set_size(egui::vec2(660., 980.));
+        let app = h.state_mut();
+        app.preferences.panel_style = style;
+        app.browser.open = false;
+        app.properties_open = false;
+        app.views.active.board.properties_panel_hidden = true;
+        app.views.active.filters_open = false;
+        app.views.active.board.drc.open = true;
+        h.run();
+        let initial = card_rect(&h, "Collapse DRC");
+        let canvas = h.state().views.active.board.drc.canvas;
+        let check = |h: &Harness<'_, PcbApp>, delta: f32| {
+            let strip = h.state().views.active.board.drc.lower_strip(canvas).unwrap();
+            let card = card_rect(h, "Collapse DRC");
+            assert!((strip - 320. - delta).abs() < 1., "{style:?}: {strip}");
+            assert!((card.height() - initial.height() - delta).abs() < 1., "{style:?}: {initial:?} -> {card:?}");
+            assert!((card.bottom() - initial.bottom()).abs() < 1.);
+        };
+        check(&h, 0.);
+        h.get_by_label("Resize DRC height").focus();
+        h.run();
+        h.key_press(egui::Key::ArrowUp);
+        h.run();
+        check(&h, 16.);
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+        check(&h, 0.);
+
+        let start = h.get_by_label("Resize DRC height").rect().center();
+        let end = start - egui::vec2(0., 12.);
+        h.drag_at(start);
+        h.step();
+        h.hover_at(end);
+        h.step();
+        h.drop_at(end);
+        h.run();
+        check(&h, 12.);
+    }
+}
+
 /// Dragging the responsive right DRC card past its lower-strip breakpoint keeps the width
 /// sash alive through reversal or release, clears resize state on release, and prevents a
 /// later Escape from rolling back the committed resize.
