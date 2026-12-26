@@ -8,6 +8,8 @@ use super::{
     sources::{Documents, Kind, NativeSource},
 };
 use crate::{authoring::publishing::Publication, board::definition::Source};
+use pcbcraft_geometry::{BoundingBox, StepRead};
+use pcbcraft_units::MAX_LENGTH_NM;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -65,10 +67,199 @@ impl Metadata {
     }
 }
 
+/// Length units the inspection names, as millimetres per unit; any other scale has no name.
+const UNIT_NAMES: [(f64, &str); 6] =
+    [(0.001, "micrometre"), (1.0, "millimetre"), (10.0, "centimetre"), (25.4, "inch"), (304.8, "foot"), (1000.0, "metre")];
+
+/// Most placements that turn a body off the axes, or scale it, that one inspection measures in
+/// the kernel. Each costs a body transform, and a small file can place one body 100,000 times.
+const MAX_TURNED_PLACEMENTS: usize = 1_000;
+
+/// How far a placement axis entry may be from 0 or ±1 and still count as on the axes.
+const AXIS_TOLERANCE: f64 = 1e-12;
+
+/// Most that the residue of a placement on the axes may move a point of its body, in nanometres,
+/// for the body's own box to stand for the placed body.
+const MAX_AXIS_DRIFT_NM: f64 = 0.5;
+
+/// What the STEP reader saw in the file of a [`Prepared`] import, kept from the one read that
+/// validates the file, so a caller can check the body before binding it.
+#[derive(Clone, Debug, PartialEq)]
+struct Inspection {
+    /// Uses of a body in the file: one for each placement, so a part placed twice counts twice.
+    solids: usize,
+    /// Distinct bodies read.
+    bodies: usize,
+    /// Millimetres per file length unit, one entry for each body.
+    length_units_mm: Vec<f64>,
+    /// The box of every placed body in the model frame, or why there is none.
+    bounds: Result<BoundingBox, String>,
+}
+
+impl Inspection {
+    /// Summarise a completed read for a record with source frame `frame`. It measures the bodies
+    /// the read holds, with the bounded work of [`world_bounds`], and never reads the file again.
+    /// A box the source frame carries out of the supported range gives the reason instead.
+    fn of(read: &StepRead, frame: Option<SourceFrame>) -> Self {
+        Self {
+            solids: read.placements.len(),
+            bodies: read.bodies.len(),
+            length_units_mm: read.length_units_mm.clone(),
+            bounds: world_bounds(read, MAX_TURNED_PLACEMENTS).map(|bounds| model_frame(bounds, frame)).and_then(in_range),
+        }
+    }
+
+    /// The fixed-shape `inspection` object of the reply: `solid_count`, `body_count`, each
+    /// distinct file unit once in ascending order (named only when it is a common unit), and
+    /// either `bounding_box` or `bounding_box_problem`, the other being null.
+    fn report(&self) -> Value {
+        let mut scales = self.length_units_mm.clone();
+        scales.sort_by(f64::total_cmp);
+        scales.dedup();
+        let name = |scale: f64| UNIT_NAMES.iter().find(|(unit, _)| (scale - unit).abs() <= unit * 1e-9).map(|(_, name)| *name);
+        let units: Vec<Value> = scales.iter().map(|scale| json!({"millimetres_per_unit":scale,"name":name(*scale)})).collect();
+        let point = |[x_nm, y_nm, z_nm]: [i64; 3]| json!({"x_nm":x_nm,"y_nm":y_nm,"z_nm":z_nm});
+        let (bounding_box, problem) = match &self.bounds {
+            Ok(bounds) => (json!({"min_nm":point(bounds.min_nm),"max_nm":point(bounds.max_nm)}), Value::Null),
+            Err(reason) => (Value::Null, json!(reason)),
+        };
+        json!({"solid_count":self.solids,"body_count":self.bodies,"length_units":units,"bounding_box":bounding_box,"bounding_box_problem":problem})
+    }
+}
+
+/// For a placement that keeps an axis-aligned box on the axes (a move, quarter turns, a mirror):
+/// the body axis each world axis takes and whether it is negated. `None` for any other placement,
+/// such as a turn by 30° or a scale.
+fn axis_map(axes: &[[f64; 3]; 3]) -> Option<[(usize, bool); 3]> {
+    let mut map = [(0, false); 3];
+    let mut used = [false; 3];
+    for (world, slot) in map.iter_mut().enumerate() {
+        let mut found = None;
+        for (body, axis) in axes.iter().enumerate() {
+            let entry = axis[world];
+            if (entry.abs() - 1.0).abs() <= AXIS_TOLERANCE && found.is_none() {
+                found = Some((body, entry < 0.0));
+            } else if entry.abs() > AXIS_TOLERANCE {
+                return None;
+            }
+        }
+        let (body, negated) = found?;
+        if std::mem::replace(&mut used[body], true) {
+            return None;
+        }
+        *slot = (body, negated);
+    }
+    Some(map)
+}
+
+/// How far, in nanometres, the residue of a placement [`axis_map`] accepts can move a point of a
+/// body whose own box is `measured`: each axis entry's distance from 0 or ±1 times the body's
+/// reach along that axis, summed for each world axis, and the largest of the three sums. Zero
+/// for exact axes, whatever the body.
+fn axis_drift_nm(axes: &[[f64; 3]; 3], measured: &BoundingBox) -> f64 {
+    let reach = |body: usize| measured.min_nm[body].unsigned_abs().max(measured.max_nm[body].unsigned_abs()) as f64;
+    let residue = |entry: f64| entry.abs().min((entry.abs() - 1.0).abs());
+    let drift = |world: usize| axes.iter().enumerate().map(|(body, axis)| residue(axis[world]) * reach(body)).sum::<f64>();
+    (0..3).map(drift).fold(0.0, f64::max)
+}
+
+/// `bounds` when every corner lies in the range the geometry layer holds, [`MAX_LENGTH_NM`]
+/// either side of zero: the range a body moved in the kernel is held to.
+///
+/// # Errors
+///
+/// The reason in words when a corner lies outside that range.
+fn in_range(bounds: BoundingBox) -> Result<BoundingBox, String> {
+    if bounds.min_nm.iter().chain(&bounds.max_nm).all(|value| value.unsigned_abs() <= MAX_LENGTH_NM.unsigned_abs()) {
+        Ok(bounds)
+    } else {
+        Err("A placed solid reaches outside the supported range of 1 km from the origin, so the box is not measured.".into())
+    }
+}
+
+/// The box of every placed body in the file's world frame, with bounded work. A placement that
+/// keeps a box on the axes is measured from the body's own box, which is measured once for each
+/// body; the result is within a nanometre of moving the body first. Any other placement moves
+/// its body in the kernel and measures the turned surfaces, and at most `turned_limit` of those
+/// are measured. A placement whose axis residue could move its body more than
+/// [`MAX_AXIS_DRIFT_NM`] is one of those, which only a body hundreds of metres from its own
+/// origin reaches.
+///
+/// # Errors
+///
+/// The reason in words when nothing is placed, when more than `turned_limit` placements need
+/// the kernel, when the kernel cannot move or bound a body, or when the box reaches outside the
+/// supported range.
+fn world_bounds(read: &StepRead, turned_limit: usize) -> Result<BoundingBox, String> {
+    let mut own: Vec<Option<BoundingBox>> = vec![None; read.bodies.len()];
+    let mut turned = 0_usize;
+    let mut out: Option<BoundingBox> = None;
+    for placement in &read.placements {
+        let body = read.bodies.get(placement.body).ok_or("A placement names no body of the file.")?;
+        let mut on_axes = None;
+        if let Some(map) = axis_map(&placement.transform.axes) {
+            let measured = match own.get(placement.body).copied().flatten() {
+                Some(measured) => measured,
+                None => body.bounding_box().map_err(|error| error.to_string())?,
+            };
+            if let Some(slot) = own.get_mut(placement.body) {
+                *slot = Some(measured);
+            }
+            if axis_drift_nm(&placement.transform.axes, &measured) <= MAX_AXIS_DRIFT_NM {
+                on_axes = Some((map, measured));
+            }
+        }
+        let placed = if let Some((map, measured)) = on_axes {
+            let mut placed = measured;
+            for (world, (axis, negated)) in map.into_iter().enumerate() {
+                let (low, high) = if negated {
+                    (measured.max_nm[axis].saturating_neg(), measured.min_nm[axis].saturating_neg())
+                } else {
+                    (measured.min_nm[axis], measured.max_nm[axis])
+                };
+                placed.min_nm[world] = low.saturating_add(placement.transform.translation_nm[world]);
+                placed.max_nm[world] = high.saturating_add(placement.transform.translation_nm[world]);
+            }
+            placed
+        } else {
+            turned += 1;
+            if turned > turned_limit {
+                return Err(format!(
+                    "The file turns more than {turned_limit} placed solids off the axes; the box is measured for at most {turned_limit} of them."
+                ));
+            }
+            body.transformed(&placement.transform).and_then(|moved| moved.bounding_box()).map_err(|error| error.to_string())?
+        };
+        out = Some(out.map_or(placed, |so_far| so_far.union(&placed)));
+    }
+    in_range(out.ok_or_else(|| String::from("The reader placed no body to measure."))?)
+}
+
+/// Move a box from the file's world frame into the model frame, `F = T(origin_offset) · U`. The
+/// Y-up turn maps a file point `(x, y, z)` to `(x, −z, y)`: a quarter turn, so the box of the
+/// turned body is the turned box and nothing is lost to rounding. Without a frame the box is
+/// returned unchanged.
+fn model_frame(bounds: BoundingBox, frame: Option<SourceFrame>) -> BoundingBox {
+    let BoundingBox { min_nm: [x0, y0, z0], max_nm: [x1, y1, z1] } = bounds;
+    let (mut min_nm, mut max_nm) = if frame.is_some_and(|frame| frame.up_axis == Some(UpAxis::Y)) {
+        ([x0, z1.saturating_neg(), y0], [x1, z0.saturating_neg(), y1])
+    } else {
+        ([x0, y0, z0], [x1, y1, z1])
+    };
+    if let Some(offset) = frame.and_then(|frame| frame.origin_offset) {
+        for (axis, delta) in [offset.x_nm, offset.y_nm, offset.z_nm].into_iter().enumerate() {
+            min_nm[axis] = min_nm[axis].saturating_add(delta);
+            max_nm[axis] = max_nm[axis].saturating_add(delta);
+        }
+    }
+    BoundingBox { min_nm, max_nm }
+}
+
 /// A validated record with the exact bytes it describes. Hosts write the asset, then the record.
 #[derive(Clone, Debug)]
 pub struct Prepared {
     record: ModelRecord,
+    inspection: Inspection,
     documents: Documents,
     manifest: String,
     latest: u32,
@@ -94,13 +285,16 @@ impl Prepared {
             && record.source_frame == metadata.source_frame()
     }
 
-    /// Portable result for MCP: the address, the record document and the asset's identity.
-    /// The bytes are never echoed.
+    /// Portable result for MCP: the address, the record document, the asset's identity and the
+    /// `inspection` of what the reader saw (solid and body counts, the file's length units and
+    /// the box of the placed bodies in the model frame, in nanometres). The bytes are never
+    /// echoed.
     pub fn inspect(&self) -> Value {
         let geometry = &self.record.geometry;
         json!({"address":{"library":self.record.library,"id":self.record.id,"revision":self.record.revision},
             "documents":self.documents,
-            "asset":{"path":self.asset,"sha256":geometry.sha256,"size_bytes":geometry.size_bytes},"saved":false})
+            "asset":{"path":self.asset,"sha256":geometry.sha256,"size_bytes":geometry.size_bytes},
+            "inspection":self.inspection.report(),"saved":false})
     }
 }
 
@@ -198,9 +392,10 @@ pub fn check_size(len: usize) -> Result<(), String> {
 
 /// Read the STEP bytes and refuse a file the reader rejects, one with no solid, or one with any
 /// refused solid (the contract's `unreadable`: a partial read is never used). It is the reader the
-/// 3D views use, so an edge trim may be fitted within the file's tolerance. Slow on large
-/// files; never call it on the editor loop.
-fn check_step(bytes: &[u8]) -> Result<(), String> {
+/// 3D views use, so an edge trim may be fitted within the file's tolerance. An accepted file gives
+/// the [`Inspection`] of that same read, with its box in the model frame of `frame`, so the file
+/// is read once. Slow on large files; never call it on the editor loop.
+fn check_step(bytes: &[u8], frame: Option<SourceFrame>) -> Result<Inspection, String> {
     let read = pcbcraft_geometry::read_step_preview(bytes).map_err(|error| format!("The STEP file cannot be imported ({error})."))?;
     if let Some(first) = read.refused.first() {
         return Err(format!(
@@ -214,7 +409,7 @@ fn check_step(bytes: &[u8]) -> Result<(), String> {
     if read.bodies.is_empty() {
         return Err("The STEP file cannot be imported (unreadable): it contains no solid.".into());
     }
-    Ok(())
+    Ok(Inspection::of(&read, frame))
 }
 
 /// Refuse an import into `library` that would silently become a new revision of an existing
@@ -282,7 +477,7 @@ pub fn prepare(
         source_frame: metadata.source_frame(),
     };
     record.validate()?;
-    check_step(bytes)?;
+    let inspection = check_step(bytes, record.source_frame)?;
     if let Some(previous) =
         destination.items().iter().filter_map(|item| item.model()).filter(|model| model.id == record.id).max_by_key(|model| model.revision)
         && (ModelRecord { revision: previous.revision, ..record.clone() }) == *previous
@@ -299,7 +494,7 @@ pub fn prepare(
         return Err(parsed.problems().join("\n"));
     }
     let asset = format!("models/assets/{}.step", record.geometry.sha256);
-    Ok(Prepared { record, documents, manifest: manifest.into(), latest, asset, bytes: bytes.into() })
+    Ok(Prepared { record, inspection, documents, manifest: manifest.into(), latest, asset, bytes: bytes.into() })
 }
 
 #[cfg(test)]

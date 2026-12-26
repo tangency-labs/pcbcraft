@@ -293,7 +293,9 @@ changes nothing and works in headless, read-only and live MCP sessions; see
 `library.prepare_model_import` reads one STEP file sent as base64 (at most
 8 MiB) with its name, license, redistribution and source, and returns a
 validated model record and the asset path and SHA-256 for a native library,
-without writing files. It runs in headless MCP. In the desktop app,
+without writing files. Its `inspection` reports the solid count, the file's
+length units and the bounding box in the model frame, so the seating plane and
+centring can be checked before a package binds the model. It runs in headless MCP. In the desktop app,
 `app.library_import_model` imports a STEP file of up to 64 MiB by path into a
 writable native library on a worker thread, and the model then appears in
 `library.search` as a `model` item; see

@@ -67,6 +67,7 @@ pub(crate) fn write_assembly(
 #[allow(dead_code)]
 pub(crate) struct Read {
     pub(crate) bodies: Vec<(String, KernelBody)>,
+    pub(crate) length_units: Vec<f64>,
     pub(crate) placements: Vec<(usize, [[f64; 4]; 4])>,
     pub(crate) refused: Vec<RefusedItem>,
 }

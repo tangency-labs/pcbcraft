@@ -310,6 +310,12 @@ pub struct Placement {
 pub struct StepRead {
     /// The bodies read, in ascending entity-number order, each in its own representation's frame.
     pub bodies: Vec<Body>,
+    /// Millimetres per length unit of the file, as the reader applied it to each body: one entry
+    /// for each of [`StepRead::bodies`], in the same order (1.0 for millimetres, 25.4 for inches).
+    /// The unit is the one the body's representation context states. A body with no context, or
+    /// a context with no usable length unit, is read as millimetres and gives 1.0, so 1.0 does
+    /// not prove the file named a unit. Bodies, placements and boxes are already converted.
+    pub length_units_mm: Vec<f64>,
     /// Every use of a body: those its product structure places, in the order the assembly tree
     /// lists them, then each body no product places, once and where it is.
     pub placements: Vec<Placement>,
@@ -403,7 +409,7 @@ fn read_step_impl(bytes: &[u8], preview: bool) -> Result<StepRead> {
             Ok(Placement { body: *body, transform })
         })
         .collect::<Result<_>>()?;
-    Ok(StepRead { bodies, placements, refused: read.refused })
+    Ok(StepRead { bodies, length_units_mm: read.length_units, placements, refused: read.refused })
 }
 
 /// Writes `bodies` as one part named `part_name` in an AP242 STEP file, exactly as the kernel

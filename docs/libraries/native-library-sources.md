@@ -921,7 +921,7 @@ engine to read a path.
 | `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
-| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record and its asset identity without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
+| `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record, its asset identity and an inspection of what the reader saw (solid count, units, model-frame bounding box) without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
 labels or URLs; see [descriptive metadata](part-schema.md#descriptive-metadata-and-search)
@@ -1037,11 +1037,56 @@ It takes the destination `documents` (including `library.json`, as for
   as already published; older revisions are not compared.
 - **Result.** `address`, the record in `documents` under its generated path
   (`models/<stem>-r<N>.json`; a later revision keeps the existing record's
-  stem, and a taken name gets a `-N` suffix, so use the returned key rather
-  than building it from `name`),
+  stem when the new file name fits the 128-character limit, and otherwise
+  takes the stem made from `name`; a taken name gets a `-N` suffix, so use
+  the returned key rather than building it from `name`),
   `asset` with its `path` (`models/assets/<sha256>.step`), `sha256` and
-  `size_bytes`, and `saved: false`. The bytes are not echoed; the result is
-  kept with `inspect: false`.
+  `size_bytes`, `inspection`, and `saved: false`. The bytes are not echoed; the
+  result is kept with `inspect: false`.
+- **Inspection.** `inspection` reports what the STEP reader saw, from the one
+  read that validates the file, so the body can be checked before a package
+  binds it:
+
+  ```json
+  {
+    "solid_count": 1,
+    "body_count": 1,
+    "length_units": [{ "millimetres_per_unit": 25.4, "name": "inch" }],
+    "bounding_box": {
+      "min_nm": { "x_nm": -1500000, "y_nm": -800000, "z_nm": 0 },
+      "max_nm": { "x_nm": 1500000, "y_nm": 800000, "z_nm": 1100000 }
+    },
+    "bounding_box_problem": null
+  }
+  ```
+
+  | Field | Meaning |
+  | --- | --- |
+  | `solid_count` | Bodies as the file places them: a part an assembly places twice counts twice |
+  | `body_count` | Distinct bodies read. A surface model gives one body for each closed shell and one for its remaining shells |
+  | `length_units` | Each distinct length unit the bodies were read in, smallest first, as millimetres per unit. `name` is `micrometre`, `millimetre`, `centimetre`, `inch`, `foot` or `metre`, and `null` for any other scale |
+  | `bounding_box` | The axis-aligned box of every placed body in the [model frame](../design/3d-model-records.md#model-frame), in nanometres |
+  | `bounding_box_problem` | `null` with a box. When the kernel cannot bound a body, or a coordinate of the box lies more than 1 km from zero, the box is `null` and this names the reason; the import is still prepared. Each of `x_nm`, `y_nm` and `z_nm` is checked on its own, first in the file's frame and then in the model frame |
+
+  The box is always in nanometres, whatever unit the file uses. It follows the
+  file's assembly placements and then the record's source frame, so `up_axis`
+  and `origin_offset` in `metadata` move it: a body that should sit on the
+  board reports `min_nm.z_nm` of 0, and a centred body reports opposite `x_nm`
+  and `y_nm` corners. It bounds the curved faces, not only the vertices, and
+  each coordinate is within a nanometre. A package binding's alignment is not
+  applied; it belongs to the package, not the model.
+
+  Limits: the unit is the one the reader applied. A file that states no length
+  unit, or one the reader cannot resolve, is read as millimetres and reported
+  as `millimetre`, so compare the box with the expected body size. The reader
+  may fit an edge trim within the accuracy the file states, so a box can differ
+  from the CAD tool's by that amount. Colours, pin 1 and the body's shape are
+  not reported. The measuring work is bounded: a placement that only moves a
+  body, turns it by quarter turns or mirrors it is measured from the body's own
+  box, and at most 1,000 other placements, each of which moves its body first,
+  are measured. A file with more of those reports no box and says so. The
+  measuring finishes before the reply, so a large model delays the commands
+  that follow it in the same session.
 
 It runs in headless and read-only sessions. An open editor refuses it with
 `unavailable`, because reading STEP would block the editor.

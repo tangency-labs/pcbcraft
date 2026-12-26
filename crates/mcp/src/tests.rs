@@ -750,6 +750,9 @@ fn model_import_preparation_mcp_returns_the_record_and_asset_identity() {
     assert_eq!(result["asset"]["size_bytes"], step.len());
     assert_eq!(result["saved"], false);
     assert!(result["documents"]["models/box-r1.json"].is_string(), "{result}");
+    assert_eq!(result["inspection"]["solid_count"], 1, "{result}");
+    assert_eq!(result["inspection"]["length_units"][0]["name"], "millimetre");
+    assert_eq!(result["inspection"]["bounding_box"]["min_nm"], json!({"x_nm":-5_000_000,"y_nm":2_500_000,"z_nm":0}));
     assert!(result.get("step_base64").is_none());
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), initial);
 }
