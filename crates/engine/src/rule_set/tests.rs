@@ -278,19 +278,28 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/board/values/clearance_nm", json!(-1)),
         ("/board/parallel_runs/0/classes", json!([2, null])),
         ("/net_classes/0", json!({"rules":{},"name":"Power"})),
+        ("/board/values/min_plated_drill_nm", json!(0)),
+        ("/board/hole_spacing", json!({})),
+        ("/board/solder_mask", json!({})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"2":1}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"01":100_000}})),
+        ("/net_classes/0", json!({"rules":{},"clearance_to":{"+1":100_000}})),
         ("/net_classes/0", json!({"rules":{"clearance_nm":-1}})),
         ("/scoped_rules/0/value_nm", json!(-1)),
         ("/scoped_rules/0/scope", json!({"boards":null})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[]})),
         ("/scoped_rules/0/scope", json!({"net_classes":[2]})),
         ("/scoped_rules/0/scope", json!({"net_classes":[0,0]})),
+        ("/scoped_rules/0/scope", json!({"net_classes":[1,0]})),
         ("/scoped_rules/0/scope", json!({"nets":[1]})),
         ("/scoped_rules/0/scope", json!({"nets":[Uuid::from_u128(1)]})),
     ] {
         let invalid = with(&template, path, value);
         assert!(RuleTemplate::decode(invalid.to_string().as_bytes()).is_err(), "{invalid}");
     }
+    let duplicate_slot = with(&template, "/net_classes/0", json!({"rules":{},"clearance_to":{"1":100_000,"01":200_000}}));
+    assert!(RuleTemplate::decode(duplicate_slot.to_string().as_bytes()).is_err());
     let mut named = template.clone();
     named["scoped_rules"][0]["name"] = json!("Local");
     assert!(RuleTemplate::decode(named.to_string().as_bytes()).is_err());

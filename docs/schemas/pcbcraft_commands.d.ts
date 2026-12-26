@@ -5796,6 +5796,9 @@ export interface CommandSignatures {
     "board"?: string;
     "name"?: string;
   }): unknown;
+  "rules.export_template"(options: {
+    "board"?: string;
+  }): unknown;
   "rules.import_set"(options: {
     "acceptance": string;
     "apply_looser_limits"?: boolean;

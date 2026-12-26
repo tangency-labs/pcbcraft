@@ -48,12 +48,39 @@ struct Run {
     length_nm: i64,
 }
 
+/// Reject non-canonical slot spellings (such as `"01"` or `"+1"`) and duplicate parsed slots.
+fn unique_slot_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<BTreeMap<usize, i64>, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = BTreeMap<usize, i64>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("distinct canonical zero-based class slots")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = BTreeMap::new();
+            while let Some((key, value)) = map.next_entry::<String, i64>()? {
+                let slot = key.parse::<usize>().map_err(|_| serde::de::Error::custom(format!("Invalid template class slot \"{key}\".")))?;
+                if key != slot.to_string() {
+                    return Err(serde::de::Error::custom(format!("Template class slot \"{key}\" must be a canonical zero-based integer.")));
+                }
+                if result.insert(slot, value).is_some() {
+                    return Err(serde::de::Error::custom("Duplicate template class-to-class clearance."));
+                }
+            }
+            Ok(result)
+        }
+    }
+    deserializer.deserialize_map(Visitor)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Class {
     #[serde(deserialize_with = "net_classes::unique_rules")]
     rules: Rules,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_slot_clearances")]
     clearance_to: BTreeMap<usize, i64>,
     #[serde(default, skip_serializing_if = "Thermal::is_empty", deserialize_with = "keyed")]
     thermal: Thermal,
