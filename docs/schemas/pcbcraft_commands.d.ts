@@ -5153,6 +5153,7 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "ids": Array<string>;
+    "max_objects"?: number;
     "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
     "value": (number | boolean);
   }): unknown;

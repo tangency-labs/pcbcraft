@@ -84,7 +84,7 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "execute",
             "Run a command",
-            "Run a project or live-window command. ui. commands locate controls or send ordinary input, which can edit, save or close documents; input returns a ticket to poll with ui.inspect. Other window commands (view., window., arrangement., app., file.) answer with the editor; set inspect to false for only the revision. Project edits answer with the project or just the revision. Board-update, annotation and sheet-split previews return review data even with inspect set to false. Optionally pin `version` to the discovered command API version. Successful use of deprecated commands or parameters adds warnings.",
+            "Run a project or live-window command. ui. commands locate controls or send ordinary input, which can edit, save or close documents; input returns a ticket to poll with ui.inspect. Other window commands (view., window., arrangement., app., file.) answer with the editor; set inspect to false for only the revision. Project edits normally answer with the project or just the revision. Even with inspect set to false, pcb.set_property returns property_edit counts and changes, and board-update, annotation and sheet-split previews return review data. Optionally pin `version` to the discovered command API version. Successful use of deprecated commands or parameters adds warnings.",
             json!({"command": {"type": "string"}, "params": {"type": "object"}, "inspect": {"type": "boolean", "default": true}, "version": {"type": "integer", "minimum": 1}}),
             &["command"],
             Effect::Edits,
@@ -152,7 +152,7 @@ pub(crate) fn batch_tool_definition() -> Value {
     tool(
         EXECUTE_BATCH,
         "Run a command batch",
-        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). `annotate.preview` is display-only (`display_only: true`, no approval token) and `annotate.apply` is excluded; run both via `execute` to apply annotation changes. Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}` (plus `warnings` in a second text part and `structuredContent.warnings` when models cannot be embedded); each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`).",
+        "Run 1 to 256 allowlisted commands in order inside one transaction (headless sessions only in this release). All steps succeed together as one Undo/Redo step, or the first failing step rolls back everything and marks later steps `not_run`. A reads-only batch adds no history (`committed: false`). `annotate.preview` is display-only (`display_only: true`, no approval token) and `annotate.apply` is excluded; run both via `execute` to apply annotation changes. Set dry_run to preview net changes by kind without committing. MCP cancellation rolls back and reports stopped_at. Returns `{revision, committed, steps: [{index, command, ok, result | error | not_run}]}` (plus `warnings` in a second text part and `structuredContent.warnings` when models cannot be embedded); each step result is bounded to 4 KiB and the total batch reply to 256 KiB (larger step results become `{truncated: true, bytes}`, retaining property_edit counts for pcb.set_property).",
         json!({
             "expected_revision": {"type": "integer", "minimum": 0},
             "dry_run": {"type": "boolean", "default": false},
@@ -357,6 +357,23 @@ fn truncation_marker(value: &Value) -> Value {
     json!({"truncated": true, "bytes": value.to_string().len()})
 }
 
+/// Keep the engine's fixed-size property counts when the MCP envelope forces a second
+/// truncation. Custom backends must not be able to smuggle unbounded data through the marker.
+fn step_result_marker(property: bool, result: &Value, bytes: usize) -> Value {
+    let mut marker = json!({"truncated": true, "bytes": bytes});
+    if property
+        && let Some(counts) = result.get("property_edit")
+        && counts.as_object().is_some_and(|map| map.len() == 4)
+        && ["matched", "changed", "already_ok", "refused"].iter().all(|&key| counts[key].is_u64())
+    {
+        marker["property_edit"] = counts.clone();
+        if result["truncated"] == true && result["bytes"].is_u64() {
+            marker["bytes"] = result["bytes"].clone();
+        }
+    }
+    marker
+}
+
 fn render_batch_reply(body: &Value, warnings: &[Value], message: Option<&str>) -> Value {
     match message {
         Some(message) => failure_content(message, body),
@@ -513,11 +530,14 @@ fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
         let Some(map) = step.as_object_mut() else {
             continue;
         };
+        let property = map.get("command").and_then(Value::as_str) == Some(pcbcraft_engine::SET_PROPERTY);
         if let Some(result) = map.get_mut("result")
             && !is_truncation_marker(result)
-            && result.to_string().len() > BATCH_STEP_RESULT_LIMIT
         {
-            *result = truncation_marker(result);
+            let bytes = result.to_string().len();
+            if bytes > BATCH_STEP_RESULT_LIMIT {
+                *result = step_result_marker(property, result, bytes);
+            }
         }
         if let Some(error) = map.get_mut("error")
             && error.to_string().len() > BATCH_STEP_RESULT_LIMIT
@@ -572,12 +592,13 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
     let cost = |raw: &str| Value::String(raw.to_owned()).to_string().len() + if duplicated { raw.len() } else { 0 };
     if let Some(steps) = batch_steps_mut(&mut body, is_error) {
         for step in steps.iter_mut().rev() {
+            let property = step["command"] == pcbcraft_engine::SET_PROPERTY;
             let Some(result) = step.get_mut("result") else { continue };
             if is_truncation_marker(result) {
                 continue;
             }
             let raw = result.to_string();
-            let marker = json!({"truncated": true, "bytes": raw.len()});
+            let marker = step_result_marker(property, result, raw.len());
             let saved = cost(&raw).saturating_sub(cost(&marker.to_string()));
             if saved > 0 {
                 *result = marker;

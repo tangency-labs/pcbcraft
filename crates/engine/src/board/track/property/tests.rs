@@ -40,6 +40,10 @@ fn set(s: &mut Session, ids: &[Uuid], property: &str, value: impl Into<Value>) -
     let report = |dry_run| json!({"board":view(s).target.board,"property":property,"changes":applied["set_property"]["changes"],"dry_run":dry_run});
     assert_eq!(preview["set_property"], report(true));
     assert_eq!(applied["set_property"], report(false));
+    let changed = applied["set_property"]["changes"].as_array().unwrap().len();
+    let counts = json!({"matched":ids.len(),"changed":changed,"already_ok":ids.len()-changed,"refused":0});
+    assert_eq!(preview["property_edit"], counts);
+    assert_eq!(applied["property_edit"], counts);
     applied["set_property"]["changes"].clone()
 }
 
@@ -89,7 +93,67 @@ fn one_width_over_many_tracks_is_one_undo_step() {
     let (revision, undo) = (s.revision(), s.undo.len());
     let same = s.execute(SET_PROPERTY, &args(&s, &tracks, "width_nm", 400_000)).unwrap();
     assert_eq!((&same["revision"], &same["set_property"]["changes"]), (&json!(revision), &json!([])));
+    assert_eq!(same["property_edit"], json!({"matched":3,"changed":0,"already_ok":3,"refused":0}));
     assert_eq!((s.revision(), s.undo.len()), (revision, undo));
+}
+
+#[test]
+fn property_cap_counts_the_whole_selection_and_repeats_preserve_redo() {
+    let (mut s, tracks, vias) = fixture();
+    let ids = [&tracks[..], &vias[..]].concat();
+    set(&mut s, &[tracks[0], vias[0]], "locked", true);
+    let mut params = args(&s, &ids, "locked", true);
+    let (before, revision, undo) = (s.snapshot().unwrap(), s.revision(), s.undo.len());
+    for dry_run in [true, false] {
+        params["dry_run"] = json!(dry_run);
+        for cap in [0, 4] {
+            params["max_objects"] = json!(cap);
+            let error = s.execute(SET_PROPERTY, &params).unwrap_err();
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::CapExceeded);
+            assert_eq!(error.details(), json!({"matched":5,"changed":0,"already_ok":0,"refused":5,"max_objects":cap}));
+            assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+            assert_eq!((s.revision(), s.undo.len()), (revision, undo));
+        }
+        params["max_objects"] = json!(5);
+        let result = s.execute(SET_PROPERTY, &params).unwrap();
+        assert_eq!(result["property_edit"], json!({"matched":5,"changed":3,"already_ok":2,"refused":0}));
+        assert_eq!(result["set_property"]["changes"].as_array().unwrap().len(), 3);
+    }
+    assert_eq!((s.revision(), s.undo.len()), (revision + 1, undo + 1));
+    set(&mut s, &ids, "locked", false);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (locked, revision, redo) = (s.snapshot().unwrap(), s.revision(), s.redo.len());
+    params["expected_revision"] = json!(revision);
+    params["max_objects"] = json!(65_536);
+    let same = s.execute_without_inspection(SET_PROPERTY, &params).unwrap();
+    assert_eq!(same["property_edit"], json!({"matched":5,"changed":0,"already_ok":5,"refused":0}));
+    params["max_objects"] = json!(4);
+    assert_eq!(s.execute(SET_PROPERTY, &params).unwrap_err().details()["refused"], 5);
+    assert!(Arc::ptr_eq(&locked, &s.snapshot().unwrap()));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (revision, undo + 1, redo));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert!(view(&s).tracks().iter().all(|track| !track.locked));
+}
+
+#[test]
+fn property_cap_validates_selection_and_revision_before_refusing_a_resize() {
+    let (mut s, tracks, vias) = fixture();
+    set(&mut s, &tracks, "locked", true);
+    let mut params = args(&s, &tracks, "width_nm", 400_000);
+    for cap in [json!(-1), json!(65_537), json!(1.5), json!("3"), json!(true), Value::Null] {
+        params["max_objects"] = cap;
+        assert!(refused_with(&mut s, params.clone()).contains("max_objects"));
+    }
+    params["max_objects"] = json!(0);
+    assert!(refused_with(&mut s, params.clone()).contains("exceeding max_objects"));
+    for (id, message) in [(tracks[0], "unique"), (vias[0], "is a via"), (Uuid::from_u128(7), "not a straight track")] {
+        params["ids"] = json!([tracks[0], id]);
+        assert!(refused_with(&mut s, params.clone()).contains(message));
+        assert_eq!(s.execute(SET_PROPERTY, &params).unwrap_err().details(), json!({}));
+    }
+    params["ids"] = json!(tracks);
+    params["expected_revision"] = json!(s.revision() - 1);
+    assert!(refused_with(&mut s, params).contains("project changed"));
 }
 
 #[test]
