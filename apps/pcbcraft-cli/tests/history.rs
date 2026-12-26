@@ -24,9 +24,33 @@ use pcbcraft_storage::{
 };
 use serde_json::{Value, json};
 
-/// Give only the child a private recovery root so parallel tests cannot switch stores.
+/// Give CLI and MCP children the same private store and default retention, regardless of the
+/// user's settings. Leave the test process's environment alone so parallel tests cannot interfere.
+fn history_command(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
+    command.env(DIR_VARIABLE, root).env_remove("PCBCRAFT_HISTORY_VERSIONS").env_remove("PCBCRAFT_HISTORY_DAYS");
+    command
+}
+
 fn cli(root: &Path, args: &[&str]) -> std::io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).env(DIR_VARIABLE, root).args(args).output()
+    history_command(root).args(args).output()
+}
+
+/// Exercise the history fixtures with and without a user's restrictive count and permissive age.
+/// Run in separate processes rather than changing the environment of parallel tests.
+#[test]
+fn check_retention_environments() {
+    for custom in [false, true] {
+        let mut tests = Command::new(std::env::current_exe().unwrap());
+        if custom {
+            tests.env("PCBCRAFT_HISTORY_VERSIONS", "1").env("PCBCRAFT_HISTORY_DAYS", "365");
+        } else {
+            tests.env_remove("PCBCRAFT_HISTORY_VERSIONS").env_remove("PCBCRAFT_HISTORY_DAYS");
+        }
+        let output = tests.arg("mcp_").output().unwrap();
+        let results = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && results.contains("4 passed"), "custom={custom}: {results}");
+    }
 }
 
 /// List a real saved version, restore the exact archive, and export the same documents.
@@ -65,10 +89,7 @@ fn lists_restores_and_exports_saved_version() {
 /// Send `requests` to one headless MCP session over stdio, with the store at `root` and the default
 /// retention, and return each tool result.
 fn mcp(root: &Path, args: &[&str], requests: &[(&str, Value)]) -> Vec<Value> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
-        .env(DIR_VARIABLE, root)
-        .env_remove("PCBCRAFT_HISTORY_VERSIONS")
-        .env_remove("PCBCRAFT_HISTORY_DAYS")
+    let mut child = history_command(root)
         .env_remove(pcbcraft_mcp::TIMING_ENV)
         .arg("mcp")
         .args(args)

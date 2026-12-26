@@ -741,8 +741,8 @@ project in the same place returns `invalid_params`.
 
 #### Restore a version from local history
 
-Each desktop Save keeps the version it replaced on this computer, with or without Git
-([what is kept and for how long](../formats/native-project-storage.md#local-history-of-saved-versions)).
+When a desktop Save replaces a project, it tries to keep the previous version on this computer,
+with or without Git. See [when history can be skipped and how long versions are kept](../formats/native-project-storage.md#local-history-of-saved-versions).
 An editable headless session started with `--project P` can list those versions of `P` and write
 one of them as a separate project:
 
