@@ -181,6 +181,7 @@ fn paint(ui: &mut Ui, board: BoardView<'_>, camera: &mut Camera, state: &mut Boa
         &mut crate::nav_mode::NavToggleState::default(),
         false,
         Default::default(),
+        Default::default(),
         0,
         Default::default(),
         "PCB layout",

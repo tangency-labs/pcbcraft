@@ -2216,6 +2216,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
             }
+            board::track::RESHAPE_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("remove_vias").is_some());
+            }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());
                 // An optional printed code (#1382); omission keeps the other drawing kinds.

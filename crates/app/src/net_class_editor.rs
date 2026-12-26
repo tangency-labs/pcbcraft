@@ -927,6 +927,7 @@ pub(super) struct Actions {
     pick_owner: Option<usize>,
     pub(super) board_defaults: bool,
     net_color: Option<(BoardTarget, Uuid, String)>,
+    net_loop_override: Option<(BoardTarget, Uuid, crate::board_appearance::NetLoopOverride)>,
 }
 
 impl Edit {
@@ -960,7 +961,13 @@ impl Edit {
         self.project = project;
     }
     /// Render into the caller's scroll owner. A host with a board target can open its net palette.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, current: bool, color_board: Option<BoardTarget>) -> Actions {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        current: bool,
+        color_board: Option<BoardTarget>,
+        appearance: &crate::board_appearance::Appearance,
+    ) -> Actions {
         let edit = self;
         let page = edit.page;
         let scope = format!("net_classes:{}", edit.source.view().0);
@@ -972,6 +979,7 @@ impl Edit {
         let mut new_class = false;
         let mut board_defaults = false;
         let mut net_color = None;
+        let mut net_loop_override = None;
         let discard;
         ui.add_enabled_ui(!dirty, |ui| {
             properties::named_tabs(
@@ -1057,6 +1065,10 @@ impl Edit {
                     if color.clicked() {
                         net_color = Some((board, net, label.to_owned()));
                     }
+                    let mut mode = appearance.net_loop_override(board, net);
+                    if crate::board_panels::net_loop_override_row(ui, &mut mode, &format!("{scope}:net:{net}:loop_removal")) {
+                        net_loop_override = Some((board, net, mode));
+                    }
                 }
                 let revert = ui.add_enabled_ui(dirty, |ui| controls::button(ui, "Revert assignment changes")).inner;
                 automation::publish(ui, &revert, format!("{scope}:net:revert"));
@@ -1105,7 +1117,7 @@ impl Edit {
             ui.label(shell::error(error));
         }
 
-        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, board_defaults, net_color }
+        Actions { page, new_class, discard, pick_class, pick_net, pick_owner, board_defaults, net_color, net_loop_override }
     }
 }
 
@@ -1182,7 +1194,7 @@ impl PcbApp {
                 form::body(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("class_rule_body").auto_shrink([false, false]).show(ui, |ui| {
                         pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
-                        actions = Some(edit.show(ui, current, color_board));
+                        actions = Some(edit.show(ui, current, color_board, &self.board_appearance));
                     });
                 });
             });
@@ -1209,6 +1221,13 @@ impl PcbApp {
             if let Some((board, net, label)) = actions.net_color.take() {
                 self.begin_net_color_for(edit.source, board, net, label, None, Some(edit));
                 return;
+            }
+            if let Some((board, net, mode)) = actions.net_loop_override.take() {
+                edit.error = self.board_appearance.set_net_loop_override(board, net, mode).err();
+                if edit.error.is_none() {
+                    self.views.active.board.tracks.invalidate_preview_preparation();
+                }
+                self.repaint_editors(ctx);
             }
             self.apply_rule_actions(ctx, &mut edit, actions, action.primary);
         }

@@ -199,6 +199,7 @@ fn a_picture_paints_what_the_editor_paints() {
                 &mut crate::nav_mode::NavToggleState::default(),
                 false,
                 Default::default(),
+                Default::default(),
                 0,
                 Default::default(),
                 "PCB layout",

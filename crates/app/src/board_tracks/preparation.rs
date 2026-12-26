@@ -15,12 +15,14 @@ struct Key {
     source: ViewInput,
     command: &'static str,
     params: Value,
+    history: pcbcraft_engine::board::track::preparation::RouteHistory,
     layer: Option<String>,
     sizes: (i64, i64, i64),
     cursor: Option<RequestCursor>,
 }
 #[derive(Clone, PartialEq)]
 enum RequestCursor {
+    LastRoute(LastRoute, bool),
     Shove(ShoveCursor),
     Stop(StopCursor),
 }
@@ -46,6 +48,9 @@ struct Completion {
 struct Ready {
     key: Key,
     edit: PreparedCopperEdit,
+    awaiting_preview: bool,
+    first_paint: Option<u64>,
+    preview_clipped: bool,
 }
 
 /// One running route job, one coalesced request and one ready candidate. Context projection
@@ -127,7 +132,7 @@ impl Preparation {
         commit: bool,
         cursor: Option<RequestCursor>,
     ) -> Result<(), &'static str> {
-        let key = Key { source: edit.source, command: edit.id, params: edit.params, layer, sizes, cursor };
+        let key = Key { source: edit.source, command: edit.id, params: edit.params, history: edit.history, layer, sizes, cursor };
         if let Some(wanted) = &mut self.wanted
             && wanted.key == key
         {
@@ -165,11 +170,13 @@ impl Preparation {
     pub(super) fn request_stop(&mut self, edit: Command, layer: Option<String>, sizes: (i64, i64, i64), cursor: StopCursor) {
         let _ = self.request_copper(edit, layer, sizes, false, Some(RequestCursor::Stop(cursor)));
     }
-    /// Return the captured endpoint only while its request still matches the control sizes.
-    pub(super) fn stop_target(&self, sizes: (i64, i64, i64)) -> Option<(i64, i64)> {
+    /// Return the captured endpoint only while its request still matches the control sizes and loop flags.
+    pub(super) fn stop_target(&self, sizes: (i64, i64, i64), remove_loops: bool, remove_vias: bool) -> Option<(i64, i64)> {
         let wanted = self.wanted.as_ref().filter(|wanted| wanted.key.sizes == sizes)?;
         match &wanted.key.cursor {
-            Some(RequestCursor::Stop(cursor)) => Some(cursor.target),
+            Some(RequestCursor::Stop(cursor)) if cursor.remove_loops == remove_loops && (!remove_loops || cursor.remove_vias == remove_vias) => {
+                Some(cursor.target)
+            }
             _ => None,
         }
     }
@@ -185,13 +192,61 @@ impl Preparation {
             wanted.commit = true;
         }
     }
-    /// Check whether the current request remains authorized after a ribbon size change.
-    pub(super) fn requested_with_sizes(&self, sizes: (i64, i64, i64)) -> bool {
-        self.wanted.as_ref().is_some_and(|wanted| wanted.key.sizes == sizes)
+    /// Check whether the current request remains authorized after a ribbon size or loop-toggle change.
+    pub(super) fn requested_with_loop_flags(&self, sizes: (i64, i64, i64), remove_loops: bool, remove_vias: bool) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| {
+            wanted.key.sizes == sizes
+                && (wanted.key.params.get("remove_loops").and_then(Value::as_bool) == Some(true)) == remove_loops
+                && (!remove_loops || (wanted.key.params.get("remove_vias").and_then(Value::as_bool) != Some(false)) == remove_vias)
+        })
+    }
+    /// Preview of old segments and vias that committing the current prepared edit would remove.
+    pub(super) fn loop_removal_preview(&self) -> Option<pcbcraft_engine::board::track::preparation::LoopRemovalPreview> {
+        self.ready
+            .as_ref()
+            .filter(|ready| self.wanted.as_ref().is_some_and(|w| w.key == ready.key))
+            .and_then(|ready| ready.edit.loop_removal_preview())
+    }
+    /// A fixed finish can introduce a cleanup request without a preceding hover.
+    pub(super) fn painted_removals(&mut self, frame: u64) {
+        if let Some(ready) = &mut self.ready {
+            ready.preview_clipped = false;
+            // Allow Escape on the frame following the first visible report. Repeated layout
+            // passes in the same frame must not authorize publication.
+            if *ready.first_paint.get_or_insert(frame) != frame {
+                ready.awaiting_preview = false;
+            }
+        }
+    }
+    /// Affected copper extends outside the visible canvas: hold publication and require a fresh
+    /// unclipped frame once the operator pans or zooms it into view.
+    pub(super) fn clipped_removals(&mut self) {
+        if let Some(ready) = &mut self.ready {
+            ready.first_paint = None;
+            ready.preview_clipped = true;
+            if ready.edit.loop_removal_preview().is_some() {
+                ready.awaiting_preview = true;
+            }
+        }
+    }
+    /// Whether the prepared removal overlay currently extends outside the visible canvas.
+    pub(super) fn preview_clipped(&self) -> bool {
+        self.ready.as_ref().is_some_and(|ready| ready.preview_clipped)
+    }
+    #[cfg(test)]
+    pub(super) fn painted_preview(&self) -> bool {
+        self.ready.as_ref().is_some_and(|ready| ready.first_paint.is_some())
     }
     /// A clamped preview belongs to the same validated edit that is promoted on release.
     pub(super) fn shove_landing(&self) -> Option<&ShoveLanding> {
         self.ready.as_ref()?.edit.shove_landing()
+    }
+    /// Whether an in-flight post-placement last-route cleanup commit belongs to `source` and must
+    /// survive canvas-level `enabled == false` while another tool is merely armed.
+    pub(super) fn is_last_route_commit(&self, source: Option<ViewInput>) -> bool {
+        self.wanted.as_ref().is_some_and(|wanted| {
+            wanted.commit && Some(wanted.key.source) == source && matches!(wanted.key.cursor, Some(RequestCursor::LastRoute(..)))
+        })
     }
     /// Revoke publication immediately; worker cancellation remains cooperative and never joins.
     pub(super) fn cancel(&mut self) {
@@ -275,6 +330,13 @@ impl Preparation {
         if let Some(notice) = &self.notice {
             return Some(notice.clone());
         }
+        if self.ready.as_ref().is_some_and(|ready| ready.preview_clipped) {
+            return Some(if self.committing() {
+                "Loop removal extends outside the view — pan or zoom out to inspect, or press Esc to cancel".into()
+            } else {
+                "Loop removal extends outside the view".into()
+            });
+        }
         if self.ready() && !self.collisions.is_empty() {
             return Some("Copper collisions in preview".into());
         }
@@ -294,6 +356,7 @@ impl Preparation {
         target: Option<BoardTarget>,
         layer: Option<&str>,
         sizes: (i64, i64, i64),
+        shaping: bool,
     ) -> Option<Result<Completion, String>> {
         let obsolete = self.wanted.as_ref().is_some_and(|w| Some(w.key.source) != source || w.key.layer.as_deref() != layer || w.key.sizes != sizes)
             || self.context.as_ref().is_some_and(|c| !c.source().is_current(session));
@@ -327,7 +390,13 @@ impl Preparation {
                 match result {
                     Ok(Some(edit)) => {
                         self.collisions.clone_from(edit.drag_clearance_collisions());
-                        self.ready = Some(Ready { key: wanted.key.clone(), edit });
+                        // A cold click can promote a validated preview in place, including on
+                        // another layout pass of the same frame. Arm the paint gate before
+                        // promotion for both routes and shapes, not just explicit commits.
+                        let awaiting_preview = (wanted.key.command == pcbcraft_engine::ADD_TRACKS
+                            || shaping && wanted.key.command == pcbcraft_engine::RESHAPE_TRACKS)
+                            && edit.loop_removal_preview().is_some();
+                        self.ready = Some(Ready { key: wanted.key.clone(), edit, awaiting_preview, first_paint: None, preview_clipped: false });
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -358,7 +427,7 @@ impl Preparation {
             return None;
         }
         if let Some(ready) = self.ready.take() {
-            if ready.key == wanted.key && wanted.commit {
+            if ready.key == wanted.key && wanted.commit && !ready.awaiting_preview {
                 let source = wanted.key.source;
                 let route = wanted.route.clone();
                 let command = wanted.key.command;
@@ -382,7 +451,10 @@ impl Preparation {
                 let job = match &wanted.key.cursor {
                     Some(RequestCursor::Shove(cursor)) => session.prepare_shove_cursor_with(context, &wanted.key.params, cursor.clone()),
                     Some(RequestCursor::Stop(cursor)) => session.prepare_stop_cursor_with(context, cursor.clone()),
-                    None if wanted.key.command == pcbcraft_engine::ADD_TRACKS => session.prepare_interactive_route_with(context, &wanted.key.params),
+                    Some(RequestCursor::LastRoute(last, vias)) => session.prepare_last_route_cleanup(context, last, *vias),
+                    None if wanted.key.command == pcbcraft_engine::ADD_TRACKS => {
+                        session.prepare_interactive_route_with(context, &wanted.key.params).map(|job| job.with_route_history(&wanted.key.history))
+                    }
                     None => session.prepare_copper_edit_with(context, wanted.key.command, &wanted.key.params),
                 }
                 .map_err(|e| e.to_string())?;
@@ -414,6 +486,21 @@ impl Preparation {
         self.queue.busy()
     }
 }
+/// Format a brief non-blocking status notice when loop removal preserves an old loop because the
+/// new route is narrower or existing copper is protected.
+fn loop_preservation_notice(report: &pcbcraft_engine::board::track::LoopRemovalReport) -> Option<String> {
+    if report.skipped_copper_collisions {
+        return Some("Loop cleanup skipped: free Highlight drag allows copper collisions".into());
+    }
+    let narrower = report.kept_narrower.len();
+    match (narrower > 0, !report.kept_locked.is_empty()) {
+        (true, true) => Some("Loop kept: narrower new route and locked or protected copper".into()),
+        (true, false) => Some(format!("Loop kept: new route is narrower than {narrower} existing track{}", if narrower == 1 { "" } else { "s" },)),
+        (false, true) => Some("Loop kept: locked or protected copper".into()),
+        (false, false) => None,
+    }
+}
+
 impl PcbApp {
     /// Consume completed read-only plans before a new pointer target can supersede them,
     /// releasing a rejected first click while keeping the route tool armed.
@@ -435,6 +522,18 @@ impl PcbApp {
             }
         }
     }
+    /// Only the opaque receipt, never a selection or a command payload, supplies the kept IDs.
+    pub(crate) fn prepare_last_route(&mut self, source: ViewInput, last: LastRoute) {
+        let tracks = &mut self.views.active.board.tracks;
+        let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
+        let cursor = RequestCursor::LastRoute(last, self.preferences.routing.remove_loops_with_vias);
+        let edit = Command::new(source, "last route", Value::Null);
+        let layer = self.views.active.board.active_layer.clone();
+        if let Err(error) = tracks.preparation.request_copper(edit, layer, sizes, true, Some(cursor)) {
+            self.message = Some(error.into());
+        }
+    }
+
     /// Route canvas commands through preparation after releasing the immutable painting borrow.
     pub(crate) fn prepare_canvas_copper(&mut self, edit: Command) {
         let tracks = &mut self.views.active.board.tracks;
@@ -466,23 +565,37 @@ impl PcbApp {
             }
             let sizes = (tracks.width_nm, tracks.via_diameter_nm, tracks.via_drill_nm);
             let validation = tracks.planning.validation_current().then(|| tracks.preparation.validation()).flatten();
+            let deferred_finish = tracks.planning.deferred_finish();
             if let Some(result) = tracks.planning.poll(&self.session, source, layer.as_deref(), sizes, validation) {
                 match result {
                     Ok(planning::Adoption { points, narrowed, replacements, via_moves, action }) => {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
-                            let original = matches!(action, planning::Action::CircleEntry).then(|| draft.clone());
-                            draft.adopt_path(points, sizes.0, narrowed);
+                            let circle_entry = matches!(action, planning::Action::CircleEntry { .. });
+                            let original = circle_entry.then(|| draft.clone());
+                            let fixed_finish = points.len() == draft.points.len();
+                            let preserved = draft.preserved_segments.len();
+                            let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held(), deferred_finish);
+                            let preserve = draft.adopt_path(points, sizes.0, narrowed);
                             draft.replacements = replacements;
                             draft.via_moves = via_moves;
                             draft.shove_prefix_dirty = false;
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
-                                planning::Action::Vertex { finish: true } | planning::Action::CircleEntry => {
-                                    let circle_entry = matches!(action, planning::Action::CircleEntry);
+                                planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry { .. } => {
                                     let landing = draft.points.last().copied();
-                                    let edit =
-                                        if let Some(original) = original { tracks.prepare_circle_entry(original, draft) } else { add(tracks, draft) };
+                                    let remove_loops_modifier = action.cleanup_held();
+                                    // A later Finish must see the same disabled crossings as if the click
+                                    // had already settled. Only a finishing click owns its entire new leg.
+                                    if deferred_finish.is_none() {
+                                        draft.preserved_segments.truncate(preserved);
+                                    }
+                                    let edit = if let Some(original) = original {
+                                        tracks.prepare_circle_entry(original, draft, (remove_loops, remove_vias))
+                                    } else {
+                                        let terminal_only = remove_loops_modifier && (fixed_finish || deferred_finish.is_some());
+                                        add(tracks, draft, remove_loops, remove_vias, terminal_only)
+                                    };
                                     if let Some(mut edit) = edit {
                                         if let Some(target) = target {
                                             edit.params["board"] = json!(target.board);
@@ -506,11 +619,12 @@ impl PcbApp {
                                         tracks.radius.placed(source, landing);
                                     }
                                 }
-                                planning::Action::Vertex { finish: false } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
+                                planning::Action::Vertex { finish: false, .. } | planning::Action::NextSection { .. } => tracks.draft = Some(draft),
                                 planning::Action::Via(next) => {
                                     let index = draft.points.len() - 1;
                                     if index > 0 && !view.board.hidden_layers.contains(&next) && !draft.changes.iter().any(|(at, _)| *at == index) {
                                         draft.changes.push((index, next.clone()));
+                                        draft.via_steps.push((index, preserve));
                                         draft.layer = next.clone();
                                         view.board.active_layer = Some(next);
                                     }
@@ -519,7 +633,13 @@ impl PcbApp {
                             }
                         }
                     }
-                    Err(error) => self.message = Some(error),
+                    Err(error) => {
+                        if let Some(draft) = &mut tracks.draft {
+                            draft.pending_contact = None;
+                            draft.pending_preserve = false;
+                        }
+                        self.message = Some(error);
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -535,7 +655,8 @@ impl PcbApp {
                 && tracks.preparation.wanted.as_ref().is_some_and(|wanted| {
                     wanted.commit && wanted.key.command == pcbcraft_engine::board::track::ROUTE_PAIR && Some(wanted.key.source) == source
                 });
-            let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes);
+            let shaping = tracks.segment.is_some() || !tracks.committed_paths.is_empty();
+            let completion = tracks.preparation.poll(&self.session, source, target, layer.as_deref(), sizes, shaping);
             if let Some(completion) = completion {
                 let mut route = None;
                 let result = completion.and_then(|completion| {
@@ -551,13 +672,16 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    self.session.commit_copper_edit(edit).map_err(|e| e.to_string())
+                    let report = edit.loop_removal().cloned();
+                    let last =
+                        self.session.commit_canvas_edit(edit, self.preferences.routing.post_placement_loop_removal).map_err(|e| e.to_string())?;
+                    Ok((command, report, last))
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok(_) => {
+                    Ok((command, report, last)) => {
                         if let Some(mut current) = source {
                             current.revision = self.session.revision();
                             let landing = route
@@ -568,7 +692,7 @@ impl PcbApp {
                                 tracks.last_route_head = Some((current, layer, point));
                             }
                         }
-                        if tracks.radius.active {
+                        if tracks.radius.active && command != "last route" {
                             if let (Some(route), Some(mut placed_source)) = (route, source) {
                                 placed_source.revision = self.session.revision();
                                 tracks.draft = None;
@@ -583,6 +707,21 @@ impl PcbApp {
                         tracks.pair.published();
                         tracks.bundle.published();
                         self.message = None;
+                        // A no-op cleanup publishes no revision. Keep the receipt for a retry
+                        // with different via settings, but never carry it across edits or boards.
+                        tracks.last_route = last.or_else(|| tracks.last_route.take().filter(|r| r.matches(target, self.session.revision())));
+                        if matches!(command, pcbcraft_engine::ADD_TRACKS | pcbcraft_engine::RESHAPE_TRACKS) {
+                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
+                        } else if command == "last route" {
+                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
+                                let report = report.as_ref().filter(|r| !r.changed())?;
+                                Some(if report.kept_vias.is_empty() {
+                                    "No redundant loop found on the last route.".into()
+                                } else {
+                                    "Loop kept: enable Remove loops with vias to retry.".into()
+                                })
+                            });
+                        }
                         changed = true;
                     }
                     Err(error) => {
@@ -611,6 +750,7 @@ impl PcbApp {
                 ctx.request_repaint();
             }
             if tracks.preparation.busy()
+                || (tracks.preparation.committing() && !tracks.preparation.preview_clipped())
                 || tracks.planning.busy()
                 || tracks.planning.committing()
                 || awaiting_preview && (tracks.preparation.ready() || tracks.preparation.refusal().is_some())
@@ -634,6 +774,17 @@ impl PcbApp {
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    #[test]
+    fn mixed_loop_notice_explains_both_protections() {
+        let report = pcbcraft_engine::board::track::LoopRemovalReport {
+            kept_narrower: vec![uuid::Uuid::from_u128(1)],
+            kept_locked: vec![uuid::Uuid::from_u128(2)],
+            ..Default::default()
+        };
+        let notice = loop_preservation_notice(&report).unwrap();
+        assert!(notice.contains("narrower") && notice.contains("locked or protected copper"));
+    }
 
     /// Build through normal engine commands and bind a view with its own input identity.
     fn fixture() -> (Session, EditorView, String) {
@@ -659,7 +810,7 @@ mod tests {
     }
     /// Poll the deterministic browser scheduler with the same authority used by the live host.
     fn poll(p: &mut Preparation, s: &Session, view: &EditorView, layer: &str) -> Option<Result<Completion, String>> {
-        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000))
+        p.poll(s, view.input(s), view.board.target, Some(layer), (250_000, 600_000, 300_000), false)
     }
     /// Only scheduler failures retry on explicit promotion; invalid geometry remains cached.
     #[test]
@@ -812,7 +963,7 @@ mod tests {
         let sizes = (250_000, 600_000, 300_000);
         let edit =
             || Command::new(view.input(&s).unwrap(), pcbcraft_engine::RESHAPE_TRACKS, json!({"board":board.board,"expected_revision":s.revision()}));
-        let hover = StopCursor { geometry, pickup, target: (0, 125_000), previous_clear: (0, 0) };
+        let hover = StopCursor { geometry, pickup, target: (0, 125_000), previous_clear: (0, 0), remove_loops: false, remove_vias: true };
         p.request_stop(edit(), Some(layer.clone()), sizes, hover.clone());
         assert!(poll(&mut p, &s, &view, &layer).is_none());
         let old_generation = p.generation;
@@ -924,9 +1075,9 @@ mod tests {
             let mut p = std::mem::take(&mut view.board.tracks.preparation);
             for _ in 0..30 {
                 let result = if mode == 4 {
-                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000))
+                    p.poll(&s, view.input(&s), view.board.target, Some(&layer), (500_000, 600_000, 300_000), false)
                 } else if mode == 5 {
-                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000))
+                    p.poll(&s, view.input(&s), view.board.target, Some("different-layer"), (250_000, 600_000, 300_000), false)
                 } else if mode == 6 {
                     let mut other = EditorView::new(ViewId(11));
                     other.bind_opened_project(&s);

@@ -2125,7 +2125,19 @@ impl Session {
     /// On a dry run, nothing changes and undo is untouched; a route with a corner radius still
     /// lists its `reduced_corners`.
     pub(crate) fn add_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
-        let mut job = self.prepare_copper_edit(ADD_TRACKS, params)?;
+        self.copper_edit_with_loop_report(ADD_TRACKS, params)
+    }
+
+    /// Run `pcb.reshape_tracks` through the shared copper-preparation pipeline and return its
+    /// loop-removal diff (and revision).
+    pub(crate) fn reshape_tracks_with_report(&mut self, params: &Value) -> Result<Value, CommandError> {
+        self.copper_edit_with_loop_report(RESHAPE_TRACKS, params)
+    }
+
+    /// Drain a loop-removal copper edit job, commit it, and return its `loop_removal` diff
+    /// (plus any created copper IDs when published).
+    fn copper_edit_with_loop_report(&mut self, command: &str, params: &Value) -> Result<Value, CommandError> {
+        let mut job = self.prepare_copper_edit(command, params)?;
         while !job.step(usize::MAX) {}
         let prepared = job.take_result()?.ok_or_else(|| CommandError::Unavailable("copper preparation returned no result".into()))?;
         let board = prepared.source().target().board;
@@ -2133,14 +2145,14 @@ impl Session {
         let report = prepared.loop_removal().map(|report| report.report(board, dry_run));
         let created = prepared.created_report();
         self.commit_copper_edit(prepared)?;
-        let mut result = match report {
+        let mut reply = match report {
             Some(report) => json!({"revision": self.revision(), "loop_removal": report}),
             None => json!({"revision": self.revision()}),
         };
-        if let (Some(created), Some(fields)) = (created, result.as_object_mut()) {
+        if let (Some(created), Some(fields)) = (created, reply.as_object_mut()) {
             fields.extend(created);
         }
-        Ok(result)
+        Ok(reply)
     }
 }
 
@@ -2307,8 +2319,9 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 
 /// Return an unpublished candidate and its fragment-to-source mapping. A reshape row with
 /// bends leaves the original segment in place until `changes` supplies its replacement path.
-/// Mark replacement legs and moved vias as both `added` for validation and `displaced` so
-/// loop removal protects them and excludes them from the new route. Retarget a teardrop
+/// Mark replacement legs and moved vias as `added` for validation. Only neighboring
+/// fragments and moved vias are `displaced` and protected from cleanup; fragments of
+/// directly reshaped sources belong to the replacement path. Retarget a teardrop
 /// when its via stays on a replacement leg that received a new ID.
 /// Refuse inevitable count overflow before resolving source-contact defaults (which may
 /// build connectivity) or allocating identities.
@@ -2377,6 +2390,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
     let mut fragments = None;
     let mut contact_check = None;
     let mut bent_drags = BTreeSet::new();
+    let mut reshaped_sources = BTreeSet::new();
     let mut first_segment_width_nm = None;
     let mut created = matches!(command, ADD_TRACKS | ADD_VIA)
         .then(|| CreatedCopper { command: if command == ADD_VIA { ADD_VIA } else { ADD_TRACKS }, ..CreatedCopper::default() });
@@ -2564,6 +2578,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
                 (tracks[position].start, tracks[position].end) = (ends.start, ends.end);
             }
         }
+        reshaped_sources.extend(unique.iter().copied());
         added.extend(unique);
     } else if command == REPLACE_TRACK_PATH {
         let replaced = replace_path::replace(project, &mut tracks, params, &mut added)?;
@@ -2626,7 +2641,7 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
         }
         let mut fresh = Vec::new();
         let origins = replacements::apply(&mut tracks, &changes.tracks, &bent_drags, &mut added, &mut fresh)?;
-        displaced.extend(origins.keys().copied());
+        displaced.extend(origins.iter().filter(|(_, origin)| !reshaped_sources.contains(origin)).map(|(&id, _)| id));
         if let Some(created) = &mut created {
             created.replacement_tracks = fresh;
         }

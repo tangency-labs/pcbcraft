@@ -553,6 +553,7 @@ impl PcbApp {
             &mut view.nav_toggle,
             false,
             self.preferences.navigation,
+            self.preferences.routing,
             self.preferences.grid_opacity(true),
             self.preferences.board_grid_style,
             label,
