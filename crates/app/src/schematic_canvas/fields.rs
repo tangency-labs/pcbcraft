@@ -37,6 +37,14 @@ pub(super) fn paint_labels(painter: &Painter, symbol: &SymbolPlacement, content:
     paint_drawn(painter, symbol, drawn(symbol, &symbol.display_reference(content.reference), content.value, content.metadata), center, step, color);
 }
 
+/// The area that [`paint_labels`] covers around the symbol's center at `step`, or nothing when no
+/// text is drawn.
+pub(super) fn label_bounds(painter: &Painter, symbol: &SymbolPlacement, content: Content<'_>, step: f32) -> Rect {
+    let fields = drawn(symbol, &symbol.display_reference(content.reference), content.value, content.metadata);
+    let ink = ink(painter, symbol, fields, Pos2::ZERO, step, egui::Color32::WHITE);
+    ink.iter().filter(|ink| !ink.shape.galley.text().is_empty()).fold(Rect::NOTHING, |bounds, ink| bounds.union(ink.bounds))
+}
+
 /// Paint precomputed field text with the same zoom-dependent placement as the editor.
 pub(super) fn paint_drawn(painter: &Painter, symbol: &SymbolPlacement, fields: Vec<Drawn>, center: Pos2, step: f32, color: egui::Color32) {
     for ink in ink(painter, symbol, fields, center, step, color) {

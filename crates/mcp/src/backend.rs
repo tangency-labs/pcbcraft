@@ -705,6 +705,15 @@ impl Headless {
         self.session.snapshot()
     }
 
+    /// The symbol definition at a `library.read_symbol` address, and the unit a placed symbol
+    /// shows, for a host that draws it. See [`Session::addressed_symbol`].
+    ///
+    /// # Errors
+    /// The address errors of `library.read_symbol`.
+    pub fn addressed_symbol(&self, params: &Value) -> Result<(Arc<pcbcraft_engine::schematic::SymbolDefinition>, Option<String>), Failure> {
+        self.session.addressed_symbol(params).map_err(Failure::from)
+    }
+
     /// Offer `file.save_as` through the host's storage writer. Discovery then lists it; an
     /// edit-scope session runs it and a read-only one refuses it with `out_of_scope`. Without
     /// this, `file.save_as` is refused like every other window command.

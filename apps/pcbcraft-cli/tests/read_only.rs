@@ -606,3 +606,83 @@ fn read_only_cli_does_not_lock_or_recover_a_split_project() -> Result<(), Box<dy
     assert_eq!(pcbcraft_storage::load(&root)?, changed);
     Ok(())
 }
+
+/// Read-only headless MCP renders a symbol definition by library record, without a project, and by
+/// placed symbol, with the pixels the shared painters give. Bad parameters are refused, and the
+/// project file does not change.
+#[test]
+fn headless_mcp_renders_a_symbol_without_changing_the_project() -> Result<(), Box<dyn std::error::Error>> {
+    use pcbcraft_app::sheet_snapshot::render_symbol;
+    use pcbcraft_engine::persistence;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let mut editor = pcbcraft_engine::Session::default();
+    editor.apply("project.new", &json!({}))?;
+    editor.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": editor.revision()}))?;
+    let project = editor.snapshot().ok_or("missing project")?;
+    let archive = dir.path().join("symbol.pc");
+    let archive_bytes = persistence::encode_packed(project.clone())?;
+    fs::write(&archive, &archive_bytes)?;
+    let placed = project.symbols().first().ok_or("missing symbol")?;
+    let definition = &placed.definition;
+    let expected = render_symbol(definition, definition.unit_id(), [160, 120], true)?;
+
+    let render = |id: u32, params: &serde_json::Value| {
+        let arguments = json!({"command": "library.render_symbol", "params": params});
+        format!("{}\n", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "execute", "arguments": arguments}}))
+    };
+    let record = json!({"library": definition.library, "definition": definition.id, "definition_revision": definition.revision(),
+        "width": 160, "height": 120, "theme": "dark"});
+    let refused = [
+        json!({}),
+        json!({"symbol": placed.id(), "library": "basic-components"}),
+        json!({"symbol": 1}),
+        json!({"symbol": "symbol-999"}),
+        json!({"symbol": placed.id(), "unit": "no-such-unit"}),
+        json!({"symbol": placed.id(), "region": {}}),
+        json!({"symbol": placed.id(), "width": 0}),
+    ];
+    let run = |project: Option<&std::path::Path>| -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        let mut lines = vec![
+            format!("{}\n", json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})),
+            format!("{}\n", json!({"jsonrpc": "2.0", "method": "notifications/initialized"})),
+            render(2, &record),
+            render(3, &json!({"symbol": placed.id()})),
+        ];
+        lines.extend(refused.iter().zip(4..).map(|(params, id)| render(id, params)));
+        let requests = dir.path().join("symbol.jsonl");
+        fs::write(&requests, lines.concat())?;
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
+        command.current_dir(dir.path()).args(["mcp", "--read-only"]);
+        if let Some(project) = project {
+            command.arg("--project").arg(project);
+        }
+        let reply = command.stdin(File::open(requests)?).output()?;
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        Ok(String::from_utf8(reply.stdout)?.lines().map(serde_json::from_str).collect::<Result<_, _>>()?)
+    };
+
+    let replies = run(Some(&archive))?;
+    let [_, by_record, by_placement, errors @ ..] = &replies[..] else { return Err("missing MCP replies".into()) };
+    let content = &by_record["result"]["content"][0];
+    assert_eq!((&content["type"], &content["mimeType"]), (&json!("image"), &json!("image/png")), "{by_record}");
+    assert_eq!(content["data"], expected.image.to_png_base64()?);
+    let meta = &by_record["result"]["structuredContent"];
+    assert_eq!((&meta["definition"], &meta["unit"], &meta["theme"]), (&json!("resistor"), &json!(definition.unit_id()), &json!("dark")));
+    assert_eq!((&meta["units"], &meta["symbol_text"]), (&json!([definition.unit_id()]), &json!(expected.symbol_text)));
+    assert_eq!(meta["region"], json!({"min": expected.region[0], "max": expected.region[1]}));
+    let meta = &by_placement["result"]["structuredContent"];
+    assert_eq!((&meta["definition"], &meta["width"], &meta["theme"]), (&json!("resistor"), &json!(800), &json!("light")), "{by_placement}");
+    assert_eq!(errors.len(), refused.len());
+    for (error, params) in errors.iter().zip(&refused) {
+        assert_eq!(error["result"]["isError"], true, "{params}: {error}");
+    }
+    assert_eq!(fs::read(&archive)?, archive_bytes);
+
+    // A library record needs no project; a placed symbol does.
+    let unopened = run(None)?;
+    assert_eq!(unopened[1]["result"]["content"][0]["data"], content["data"]);
+    assert_eq!(unopened[2]["result"]["isError"], true);
+    Ok(())
+}

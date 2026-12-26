@@ -14,7 +14,7 @@ use pcbcraft_app::board_snapshot::{
     self, DEFAULT_SIZE as SNAPSHOT_SIZE, MAX_SIDE, Pours, StandardView, Thickness, check_size, parse_view, render_board, view_name,
 };
 use pcbcraft_app::layout_snapshot::{DEFAULT_SIZE as LAYOUT_SIZE, LayoutView, render_comparison, render_layout};
-use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
+use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, DEFAULT_SYMBOL_SIZE, render_sheet, render_symbol};
 use pcbcraft_engine::{
     Project, SessionScope,
     board::view::BoardTarget,
@@ -38,6 +38,7 @@ use serde_json::{Value, json};
 const RENDER_SNAPSHOT_COMMAND: &str = "pcb.render_snapshot";
 const RENDER_SHEET_COMMAND: &str = "schematic.render_sheet";
 const RENDER_LAYOUT_COMMAND: &str = "pcb.render_layout";
+const RENDER_SYMBOL_COMMAND: &str = "library.render_symbol";
 
 mod checks;
 mod inspection;
@@ -481,6 +482,30 @@ impl CliHeadless {
         })
     }
 
+    fn render_symbol_descriptor() -> Value {
+        let mut properties = picture_properties("symbol", DEFAULT_SYMBOL_SIZE);
+        properties.remove("region");
+        properties.extend([
+            ("library".to_owned(), json!({"type": "string", "description": "Exact library identity; use with definition and definition_revision"})),
+            ("definition".to_owned(), json!({"type": "string", "description": "Exact native symbol identity"})),
+            ("definition_revision".to_owned(), json!({"type": "integer", "minimum": 1, "description": "Exact symbol revision"})),
+            (
+                "symbol".to_owned(),
+                json!({"type": "string", "description": "Placed symbol ID; draws the definition pinned in the project instead"}),
+            ),
+            (
+                "unit".to_owned(),
+                json!({"type": "string", "description": "Unit ID as in library.read_symbol; defaults to the placed symbol's unit, or the definition's first one"}),
+            ),
+        ]);
+        json!({
+            "id": RENDER_SYMBOL_COMMAND,
+            "title": "Render Symbol Definition",
+            "summary": "Render one unit of a symbol definition to PNG as the schematic editor draws a new placement: body, pins, pin names and numbers, reference, value and visible fields. Addressed like library.read_symbol, by library record or placed symbol. Read-only; never changes the project.",
+            "params": {"type": "object", "additionalProperties": false, "properties": properties}
+        })
+    }
+
     fn render_layout_descriptor() -> Value {
         let mut properties = picture_properties("board", LAYOUT_SIZE);
         properties.insert(
@@ -594,6 +619,45 @@ impl CliHeadless {
         )
     }
 
+    /// Render one unit of a symbol definition. Parameters are checked before anything is drawn.
+    fn execute_render_symbol(&self, request: &Value) -> Result<Value, Failure> {
+        let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
+        let params = picture_params(
+            RENDER_SYMBOL_COMMAND,
+            request,
+            &["library", "definition", "definition_revision", "symbol", "unit", "theme", "width", "height"],
+        )?;
+        let size = picture_size(&params, DEFAULT_SYMBOL_SIZE)?;
+        let dark = picture_dark(&params)?;
+        for name in ["library", "definition", "symbol", "unit"] {
+            if params.get(name).is_some_and(|value| !value.is_null() && !value.is_string()) {
+                return Err(invalid(format!("`{name}` must be a string")));
+            }
+        }
+        let (definition, placed_unit) = self.inner.addressed_symbol(&Value::Object(params.clone()))?;
+        let unit = params.get("unit").and_then(Value::as_str).or(placed_unit.as_deref()).unwrap_or_else(|| definition.unit_id());
+        let snapshot = render_symbol(&definition, unit, size, dark).map_err(invalid)?;
+        let png_base64 = snapshot.image.to_png_base64().map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
+        let [min, max] = snapshot.region;
+        picture_reply(
+            json!({
+                "library": definition.library,
+                "definition": definition.id,
+                "definition_revision": definition.revision(),
+                "unit": unit,
+                "units": definition.units().iter().map(|unit| unit.unit_id()).collect::<Vec<_>>(),
+                "width": size[0],
+                "height": size[1],
+                "theme": if dark { "dark" } else { "light" },
+                "region": {"min": min, "max": max},
+                "symbol_text": snapshot.symbol_text,
+                "mime_type": "image/png",
+                "png_base64": png_base64,
+            }),
+            size,
+        )
+    }
+
     /// Run `command` if it is one of the picture commands, or return `None`.
     fn picture(&self, command: &Value, request: &Value) -> Option<Result<Value, Failure>> {
         match command.as_str()? {
@@ -601,6 +665,7 @@ impl CliHeadless {
             RENDER_SNAPSHOT_COMMAND => Some(self.execute_render_snapshot(request)),
             RENDER_SHEET_COMMAND => Some(self.execute_render_sheet(request)),
             RENDER_LAYOUT_COMMAND => Some(self.execute_render_layout(request)),
+            RENDER_SYMBOL_COMMAND => Some(self.execute_render_symbol(request)),
             _ => None,
         }
     }
@@ -608,7 +673,12 @@ impl CliHeadless {
     /// Add the picture commands to a command list. Anything but a list is returned as it is.
     fn append_descriptors(mut commands: Value) -> Value {
         if let Some(list) = commands.as_array_mut() {
-            list.extend([Self::render_snapshot_descriptor(), Self::render_sheet_descriptor(), Self::render_layout_descriptor()]);
+            list.extend([
+                Self::render_snapshot_descriptor(),
+                Self::render_sheet_descriptor(),
+                Self::render_layout_descriptor(),
+                Self::render_symbol_descriptor(),
+            ]);
             list.extend(inspection::descriptors());
         }
         commands
@@ -635,8 +705,15 @@ impl Backend for CliHeadless {
     }
 
     fn admits_command(&self, id: &str) -> bool {
-        matches!(id, RENDER_SNAPSHOT_COMMAND | RENDER_SHEET_COMMAND | RENDER_LAYOUT_COMMAND | inspection::MEASURE | inspection::SECTION)
-            || self.inner.admits_command(id)
+        matches!(
+            id,
+            RENDER_SNAPSHOT_COMMAND
+                | RENDER_SHEET_COMMAND
+                | RENDER_LAYOUT_COMMAND
+                | RENDER_SYMBOL_COMMAND
+                | inspection::MEASURE
+                | inspection::SECTION
+        ) || self.inner.admits_command(id)
     }
 
     fn describe(&self) -> String {
