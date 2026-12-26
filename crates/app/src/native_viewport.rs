@@ -35,9 +35,32 @@ pub(crate) fn renderer(device: &wgpu::Device, format: wgpu::TextureFormat) -> Re
     Renderer::with_window_target(device, scene, window, None)
 }
 
+/// Shown in a preview pane when the browser cannot create its renderer.
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn pipeline(rs: &RenderState) -> Pipeline {
-    Arc::new(Mutex::new(Renderer::new(&rs.device, rs.target_format)))
+pub(crate) const UNAVAILABLE: &str = "3D rendering is unavailable in this browser.";
+
+/// Build a pane's renderer inside error scopes. wgpu stops the whole app on an uncaptured
+/// device error, so a browser that rejects the preview shaders must report it to the pane.
+#[cfg(target_arch = "wasm32")]
+pub(crate) async fn try_pipeline(rs: &RenderState) -> Result<Pipeline, String> {
+    let scopes =
+        [wgpu::ErrorFilter::Validation, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::OutOfMemory].map(|filter| rs.device.push_error_scope(filter));
+    let renderer = Renderer::new(&rs.device, rs.target_format);
+    // Popping takes effect at once, innermost first, so later frames stay outside these scopes.
+    let captured = scopes.into_iter().rev().map(|scope| scope.pop()).collect::<Vec<_>>();
+    let mut failure = None;
+    for error in captured {
+        if let Some(error) = error.await {
+            failure.get_or_insert(error);
+        }
+    }
+    match failure {
+        Some(error) => {
+            log::warn!("3D preview renderer is unavailable: {error}");
+            Err(UNAVAILABLE.into())
+        }
+        None => Ok(Arc::new(Mutex::new(renderer))),
+    }
 }
 
 /// Pass a pane's camera and the current mesh to the shared offscreen renderer.
