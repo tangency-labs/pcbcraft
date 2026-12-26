@@ -103,7 +103,7 @@ impl FrameRate {
     /// Current smoothed frames per second, or `None` while idle (including a single provisional
     /// maintenance frame after an idle gap) or before a non-idle frame has been counted.
     pub fn fps(&self) -> Option<f64> {
-        (!self.idle && !self.provisional && self.mean_dt > 0.0).then(|| 1.0 / self.mean_dt)
+        if !self.idle && !self.provisional && self.mean_dt > 0.0 { Some(1.0 / self.mean_dt) } else { None }
     }
 
     /// Formatted readout string (`"60 FPS · 16.7 ms"` while active, `"0 FPS"` when idle or on a
