@@ -423,3 +423,33 @@ fn closed_drawing_on_a_technical_layer() {
     set(&mut s, rect, json!({"dimension": "height", "value_nm": 8 * MM})).unwrap();
     assert_eq!(points(&s, rect), vec![pt(0, 0), pt(10, 0), pt(10, 8), pt(0, 8)]);
 }
+
+/// A technical circle may grow across the board edge, while the same circle as a cutout may not.
+/// Both keep their centre and arcs, and both stay inside the board coordinate range.
+#[test]
+fn circle_radius_preview_checks_neighbours_on_the_outline_only() {
+    let mut s = configured_session();
+    let outline = layer(&s, LayerPurpose::Outline);
+    add(&mut s, outline, &[(0, 0), (40, 0), (40, 30), (0, 30)], true);
+    for purpose in [LayerPurpose::Outline, LayerPurpose::Silkscreen, LayerPurpose::Fabrication] {
+        let target = layer(&s, purpose);
+        let arcs = [0, 1].map(|edge| json!({"edge": edge, "center": pt(20, 15), "direction": "clockwise"}));
+        let params = json!({"layer": target, "points": [pt(24, 15), pt(16, 15)], "closed": true, "stroke_nm": 250_000, "arcs": arcs,
+            "expected_revision": s.revision()});
+        s.apply(ADD_DRAWING, &params).unwrap();
+        let view = s.project().unwrap().boards().next().unwrap();
+        let circle = view.drawings().into_iter().find(|d| d.layer == target && !d.arcs.is_empty()).unwrap();
+        let inside = view.preview_circle_radius(circle.id, 10 * MM).unwrap();
+        assert_eq!((inside.points, inside.arcs), (vec![pt(30, 15), pt(10, 15)], circle.arcs.clone()));
+        let across = view.preview_circle_radius(circle.id, 25 * MM);
+        if purpose == LayerPurpose::Outline {
+            assert!(across.unwrap_err().contains("cross or touch"));
+        } else {
+            assert_eq!(across.unwrap().points, [pt(45, 15), pt(-5, 15)]);
+        }
+        for radius in [0, 980 * MM] {
+            assert!(view.preview_circle_radius(circle.id, radius).is_err(), "{purpose:?} {radius}");
+        }
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+}

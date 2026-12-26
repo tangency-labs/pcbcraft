@@ -1303,7 +1303,14 @@ open path with Enter. Rectangle uses two opposite corners. Both use the grid
 and nearby graphic vertices, with the current Track / line width as the physical
 stroke. Esc cancels unfinished geometry before exiting the tool.
 
-On copper, these tools create conductive linework: a rectangle outline becomes
+**Draw → Circle** takes a center and a point on the rim. **Arc** takes a center, a
+start and an end direction, and keeps the shorter sweep. Both work on **Board
+Outline** and on every other visible layer except copper, with the same grid,
+line width and Esc behavior. Drag the rim of a circle or single arc to resize it,
+drag its center handle to move it, or click its diameter or radius to type an
+exact value.
+
+On copper, lines and rectangles create conductive linework: a rectangle outline becomes
 four connected segments. It participates in connectivity, short checks, DRC and
 fabrication and uses the ordinary copper selection/editing tools. Filled copper
 zones use **Layout → Place → Zone** to draw
@@ -1317,13 +1324,14 @@ remain documentation in the native board.
 
 Select **Board Outline** when drawing the physical boundary. Its centerline
 continues to define the board edge; a closed boundary is required for fabrication.
-Board drawings also support exact circular-arc edges (such as rounded corners or
-two-arc circular cut-outs), authored through MCP or command calls. DRC measures
+Board drawings support exact circular-arc edges, such as rounded corners or
+two-arc circular cut-outs. Draw them with **Circle**, **Arc** or **Corners →
+Round**, or author them through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
-and circles along their curves. Compound paths with arcs still use straight
-chords on the canvas. Moving a curved drawing translates its arc centers.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
+displays and picks arcs along their curves, in circles, single arcs and longer
+paths. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
 a through cutout. If a footprint contributes any outline path, even a closed

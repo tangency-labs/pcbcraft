@@ -718,7 +718,7 @@ impl Camera {
 
     /// The model point at the center of the uncovered canvas, to the nearest nanometre. Before
     /// the view has been painted this is relative to the whole canvas.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "performance-harness"))]
     pub(crate) fn center(&self) -> Point {
         let scale = self.unit_step() / GRID_NM as f32;
         let center = (self.uncovered_center() - self.offset) / scale;
@@ -727,7 +727,7 @@ impl Camera {
 
     /// Zoom about the uncovered canvas center within the shared editor range.
     /// Cancels pending Fit and centering, as other explicit navigation does.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(not(target_arch = "wasm32"), feature = "performance-harness"))]
     pub(crate) fn set_zoom(&mut self, zoom: f32) {
         let center = self.center();
         self.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);

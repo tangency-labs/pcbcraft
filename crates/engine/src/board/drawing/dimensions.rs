@@ -525,14 +525,15 @@ impl Session {
 }
 
 impl BoardView<'_> {
-    /// Project a solved radius onto the existing pair of semicircles, keeping the centre,
-    /// seam direction and winding. The caller commits these points with the original arcs
-    /// through the revision-checked drawing command.
+    /// Project a solved radius onto the existing pair of semicircles, keeping the centre
+    /// and winding. The caller commits these points with the original arcs
+    /// through the revision-checked drawing command. A Board Outline circle may not cross or
+    /// jump past another outline or cutout; circles on other layers have no such neighbours.
     pub fn preview_circle_radius(self, id: Uuid, radius_nm: i64) -> Result<Drawing, String> {
         use crate::board::{circular_guide::drawing_geometry, geometry::arcs_meet};
         let mut data = Drawings::capture(self);
         let layers: BTreeSet<_> = self.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
-        let item = data.items.iter_mut().find(|d| d.id == id && layers.contains(&d.layer)).ok_or("Select a board outline circle.")?;
+        let item = data.items.iter_mut().find(|d| d.id == id).ok_or("Select a circle.")?;
         let (center, old) = drawing_geometry(item).ok_or("Expected a circle made of two semicircles.")?;
         if !(1..=MAX_CENTER_NM).contains(&radius_nm) {
             return Err("The radius is outside the board coordinate range.".into());
@@ -540,12 +541,22 @@ impl BoardView<'_> {
         for p in &mut item.points {
             *p = offset_along_edge(center, *p, radius_nm).ok_or("The circle extends beyond the board coordinate range.")?;
         }
+        // A technical circle has no profile joints. If rounding a diagonal seam changed
+        // its radius, put the seam on a diameter we can represent exactly instead.
+        let outline = layers.contains(&item.layer);
+        if !outline && crate::board::arc::squared_distance(center, item.points[0]) != i128::from(radius_nm).pow(2) {
+            item.points[0] = Point { x_nm: center.x_nm + radius_nm, ..center };
+            item.points[1] = Point { x_nm: center.x_nm - radius_nm, ..center };
+        }
         let (_, new) = drawing_geometry(item).ok_or("The circle cannot be represented at this size.")?;
         if center.x_nm.abs().max(center.y_nm.abs()) as f64 + new > MAX_CENTER_NM as f64 {
             return Err("The circle extends beyond the board coordinate range.".into());
         }
         let candidate = item.clone();
         data.validate(self.project())?;
+        if !outline {
+            return Ok(candidate);
+        }
         // Check both exact semicircles and reject a change of nesting even if an edit
         // jumps entirely past a neighbouring cutout without touching its final position.
         let others = data.items.iter().filter(|d| d.id != id && layers.contains(&d.layer) && !d.is_anchored());

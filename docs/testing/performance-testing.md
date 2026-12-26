@@ -601,6 +601,7 @@ The following original command-generated recipes extend the existing artifacts:
 | `schematic-limits-v1` | The current 4,096-symbol / 64-sheet limits; eight physical footprints and explicit board exclusions for the other schematic parts |
 | `bga-v1` | The `reference-v1` board plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits, loaded as a native library and placed with all eight symbol units and the full terminal map. After all fixed-artifact samples, a separate pass times library load, part, unit and footprint placement, baseline capture, packed encode and decode, and the design check of a fresh project holding only the array (`bga.*` metrics). The fresh BGA-only subcase has no routing; the retained reference-plus-BGA artifact has the reference tracks and standard replay |
 | `envelope-v1` | Board at the current 65,536-track, 16,384-via and 1,024-pad BGA limits built through shared commands: 65,536 tracks, 16,384 vias, 512 footprints (chosen to match `board-limits-v1`, not a limit: 511 discrete resistors plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits) and a closed board outline, staying within the engine limits of 18 MiB per split document and 512 MiB per packed archive; these are caps, not measured fixture sizes. Uses `route-reverse-capacity-cancel-edit-v1`, seeded geometry and counts, generated on demand rather than checked in |
+| `curved-outline-v1` | The `reference-v1` board plus a 194 x 66 mm Board Outline of 256 arcs (endpoints on a 192 x 64 mm rectangle) and eight curved cut-outs with 136 more arcs |
 
 Generate with `board_perf generate RECIPE REVISION ARTIFACT`, retain the exact
 artifact, then reuse it across runs. The `bga.*` diagnostics are generated from
@@ -789,6 +790,45 @@ with the versioned `held-track-drag-preview-cancel-commit-v1` trace. Run it with
 waits for the displayed validated shove, cancels once, then releases and verifies
 one edit. The final check compares the moved joint and displaced rail against the
 source, checks clearance, and exercises exact Undo/Redo and native reopen.
+
+## Curved Board Outline diagnostics
+
+`board_perf curved_outline ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures
+a long curved Board Outline on a `curved-outline-v1` artifact and writes a
+`pcbcraft-curved-outline-performance/1` report:
+
+```sh
+target/release/examples/board_perf generate curved-outline-v1 "$(git rev-parse HEAD)" curved-outline-v1.json
+target/release/examples/board_perf curved_outline curved-outline-v1.json native-env.json 100 curved-outline-report.json
+```
+
+- `outline.bounds` finds the bounds of the whole Board Outline.
+- `outline.select_edge` finds the drawing and arc under the pointer, as a canvas
+  click does. Each iteration picks four arcs: three on the outer loop and one on
+  a cut-out.
+- `outline.local_edit` moves one smooth joint 0.2 mm and refits its two arcs with
+  the shared `pcb.set_drawing` command.
+
+Every generation gives the same geometry, and `geometry_sha256` identifies it
+without the random drawing IDs. An artifact with other geometry is refused. The
+outer loop has 190 smooth joints, 62 joints that fold back and four right angles.
+Outside the timers, the harness picks the middle and start of every arc, checks
+that the middle of each chord is not picked, compares the bounds, and checks that
+the edit changed only one joint and its two arcs and that Undo restores them.
+There is no pass limit. Painting, input latency, design checks and zone fill are
+not measured.
+
+One recorded run: 100 iterations on an Intel Xeon at 2.20 GHz (8 logical CPUs
+available, Linux 6.6), `rustc 1.100.1`, the repository's `ci` Cargo profile
+(`opt-level = 1` for PCBCraft crates, debug assertions on). This was before the
+cut-out probe was pinned to the same scalloped loop across generations. These
+are reference numbers, not release-build timings.
+
+| Metric (ms) | p50 | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: |
+| `outline.bounds` | 0.174 | 0.982 | 1.050 | 1.100 |
+| `outline.select_edge` | 0.096 | 0.153 | 0.171 | 0.223 |
+| `outline.local_edit` | 1.491 | 1.600 | 1.723 | 1.833 |
 
 ## Electrical rule checking diagnostics
 

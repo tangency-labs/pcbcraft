@@ -761,7 +761,7 @@ impl PcbApp {
             .session
             .project()
             .and_then(|p| self.views.active.board.target.and_then(|t| p.board_view(t)))
-            .is_some_and(|b| crate::board_drawing::outline_active(b, self.views.active.board.active_layer.as_deref()));
+            .is_some_and(|b| crate::board_drawing::curve_active(b, self.views.active.board.active_layer.as_deref()));
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -784,7 +784,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Circle,
                 label: "Circle",
-                description: "Draw circle on Board Outline",
+                description: "Draw circle on active layer",
                 shortcut: "",
                 enabled: enabled && can_draw && can_curve && !editing,
                 active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Circle),
@@ -1766,14 +1766,16 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
-                // Select the new primitive so its dimension is immediately available.
+                // Select a new outline line, or a circle or arc on any layer, so its dimension
+                // is immediately available.
                 let primitive = edit.id == pcbcraft_engine::ADD_DRAWING
                     && edit.params["points"].as_array().is_some_and(|p| p.len() == 2)
-                    && self
-                        .session
-                        .project()
-                        .and_then(|p| p.board_view(target))
-                        .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str()));
+                    && (edit.params["arcs"].is_array()
+                        || self
+                            .session
+                            .project()
+                            .and_then(|p| p.board_view(target))
+                            .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str())));
                 let existing = primitive.then(|| {
                     self.session
                         .project()
