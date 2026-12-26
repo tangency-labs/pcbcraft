@@ -988,21 +988,30 @@ impl Drc {
         let short = area.height() < 300. || self.lower_strip(self.canvas).is_some();
         let mut panel = std::mem::take(&mut self.panel);
         let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
+        let has_report = summary.is_some();
         let collapsed_summary = if self.collapsed { self.collapsed_summary_candidates(board, session) } else { Vec::new() };
         let id = ui.scope_id().with("board_drc");
         let (rect, collapse, header_close) =
             panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, &collapsed_summary, |ui| {
-                ui.horizontal(|ui| {
-                    if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
-                        cancel_deferred_frame |= self.cancel();
+                let compact = ui.clip_rect().height() < 180.;
+                let short = short || compact;
+                let inline_actions = compact && has_report && !self.waiting;
+                let actions = |ui: &mut Ui, action: &mut Action, close: &mut bool| {
+                    if controls::button(ui, "Run again").clicked() {
+                        *action = Action::Rerun;
                     }
-                    if pcbcraft_chrome::controls::button(ui, "Run again").clicked() {
-                        action = Action::Rerun;
+                    if controls::button(ui, "Close").clicked() {
+                        *close = true;
                     }
-                    if pcbcraft_chrome::controls::button(ui, "Close").clicked() {
-                        close = true;
-                    }
-                });
+                };
+                if !inline_actions {
+                    ui.horizontal_wrapped(|ui| {
+                        if self.waiting && controls::button(ui, "Cancel check").clicked() {
+                            cancel_deferred_frame |= self.cancel();
+                        }
+                        actions(ui, &mut action, &mut close);
+                    });
+                }
                 if self.waiting {
                     if let Some(progress) = self.queue.progress() {
                         ui.label(progress.stage);
@@ -1110,56 +1119,64 @@ impl Drc {
                 }
                 let enabled = !self.waiting && report.total > 0;
                 let mut scroll_to = None;
-                ui.add_enabled_ui(enabled, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let previous = pcbcraft_chrome::controls::button(ui, "Previous").on_hover_text("Previous finding");
-                        let position = self.focus.map_or(0, |index| index + 1);
-                        if report.total == 0 {
-                            ui.label(format!("0 matching of {} total", report.review.overall.total));
-                        } else {
-                            ui.label(format!("{position} of {}", report.total));
+                ui.horizontal_wrapped(|ui| {
+                    let previous = controls::enabled_button(ui, enabled, "Previous").on_hover_text("Previous finding");
+                    let position = self.focus.map_or(0, |index| index + 1);
+                    if report.total == 0 {
+                        ui.label(format!("0 matching of {} total", report.review.overall.total));
+                    } else {
+                        ui.label(format!("{position} of {}", report.total));
+                        if !compact {
                             ui.label(format!("matches · {} total", report.review.overall.total));
                         }
-                        let next = pcbcraft_chrome::controls::button(ui, "Next").on_hover_text("Next finding");
-                        if !enabled || !matches!(action, Action::None) {
+                    }
+                    let next = controls::enabled_button(ui, enabled, "Next").on_hover_text("Next finding");
+                    if inline_actions {
+                        actions(ui, &mut action, &mut close);
+                    }
+                    if !enabled || !matches!(action, Action::None) {
+                        return;
+                    }
+                    let back = previous.clicked();
+                    let forward = next.clicked();
+                    let target = self.destination.take().or_else(|| {
+                        if !back && !forward {
+                            return None;
+                        }
+                        self.restoring = false;
+                        step_index(self.focus, report.offset, report.violations.len(), report.total, !back)
+                    });
+                    let Some(index) = target else { return };
+                    if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
+                        self.waiver = None;
+                        scroll_to = Some(index);
+                        action = Action::Focus { at: row.at, board: ran.source.target(), index };
+                    } else {
+                        // A backwards wrap from the first page may not have a last-page cursor
+                        // yet. Follow one bounded request at a time until that row is listed.
+                        let mut trail = ran.trail.clone();
+                        if index < report.offset {
+                            // The fixed-size cursor pages already include the route back to a
+                            // changed measurement, even if the search ended several pages later.
+                            trail.truncate(index / report.limit);
+                        } else if let Some(next) = &report.next {
+                            trail.push(next.clone());
+                        } else {
                             return;
                         }
-                        let back = previous.clicked();
-                        let forward = next.clicked();
-                        let target = self.destination.take().or_else(|| {
-                            if !back && !forward {
-                                return None;
-                            }
-                            self.restoring = false;
-                            step_index(self.focus, report.offset, report.violations.len(), report.total, !back)
-                        });
-                        let Some(index) = target else { return };
-                        if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
-                            self.waiver = None;
-                            scroll_to = Some(index);
-                            action = Action::Focus { at: row.at, board: ran.source.target(), index };
-                        } else {
-                            // A backwards wrap from the first page may not have a last-page cursor
-                            // yet. Follow one bounded request at a time until that row is listed.
-                            let mut trail = ran.trail.clone();
-                            if index < report.offset {
-                                // The fixed-size cursor pages already include the route back to a
-                                // changed measurement, even if the search ended several pages later.
-                                trail.truncate(index / report.limit);
-                            } else if let Some(next) = &report.next {
-                                trail.push(next.clone());
-                            } else {
-                                return;
-                            }
-                            self.destination = Some(index);
-                            action = Action::Page { trail };
-                        }
-                    });
+                        self.destination = Some(index);
+                        action = Action::Page { trail };
+                    }
                 });
-                group_controls(ui, report, view, &mut self.folded);
+                // In very short columns put bulk actions below the list so the heading and
+                // first row can still be used without scrolling the containing card.
+                if !compact {
+                    group_controls(ui, report, view, &mut self.folded);
+                }
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding.
-                let list_height = (ui.clip_rect().bottom() - ui.next_widget_position().y - 4.).max(96.);
+                let used = ui.next_widget_position().y - ui.min_rect().top();
+                let list_height = (ui.clip_rect().height() - used - 4.).max(96.);
                 let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
                 if std::mem::take(&mut self.reset_scroll) {
                     list = list.vertical_scroll_offset(0.);
@@ -1228,6 +1245,9 @@ impl Drc {
                 });
                 if scroll_to.is_some() && !ui.clip_rect().contains_rect(shown.inner_rect) {
                     ui.scroll_to_rect(shown.inner_rect, Some(egui::Align::Center));
+                }
+                if compact {
+                    group_controls(ui, report, view, &mut self.folded);
                 }
                 if short {
                     details(ui);

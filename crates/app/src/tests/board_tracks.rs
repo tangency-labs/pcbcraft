@@ -3649,6 +3649,8 @@ fn drc_drops_displayed_and_pending_findings_after_edits() {
 fn click_drc_row(h: &mut Harness<'_, PcbApp>, kind: engine::board::drc::Kind) {
     let row = h.state().views.active.board.drc.report().unwrap().violations.iter().find(|row| row.kind == kind).unwrap();
     let text = format!("{} · {}", crate::board_drc::label(kind), row.message);
+    h.get_all_by_label(&text).next().unwrap().scroll_to_me();
+    h.run();
     h.get_all_by_label(&text).next().unwrap().click();
 }
 
@@ -3690,11 +3692,14 @@ fn drc_groups_preserve_selection_counts_and_other_views() {
     let owner = h.state().views.active.id();
     click(&mut h, "Choose workspace");
     click(&mut h, "Open PCB Layout beside current view");
-    assert_ne!(h.state().views.active.id(), owner);
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != owner).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, peer);
+    h.run();
+    assert_eq!(h.state().views.active.id(), peer);
     h.state_mut().run_drc();
     finish_drc(&mut h);
     assert!(h.query_by_label_contains(row).is_some());
-    let ctx = h.ctx.clone();
     h.state_mut().activate_editor(&ctx, owner);
     h.run();
     assert!(h.query_by_label_contains(row).is_none());
@@ -3746,9 +3751,12 @@ fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
                 } else {
                     click(&mut h, if back { "Previous" } else { "Next" });
                 }
-                finish_drc(&mut h);
+                // A reverse wrap follows both cursors, with one completion per page.
+                for _ in 0..2 {
+                    finish_drc(&mut h);
+                }
                 let drc = &h.state().views.active.board.drc;
-                assert_eq!(drc.focused(), Some(index));
+                assert_eq!(drc.focused(), Some(index), "keys={keys}, back={back}");
                 let report = drc.report().unwrap();
                 let row = &report.violations[index - report.offset];
                 let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
@@ -4995,7 +5003,7 @@ fn drc_hidden_layer_cue_for_bottom_track_and_bottom_smd_pad() {
     // 3. Focus the Unconnected finding between the two Bottom SMD pads.
     h.state_mut().views.active.camera.center_on(Point { x_nm: -150_000_000, y_nm: -150_000_000 });
     h.run();
-    h.get_all_by_label_contains("Unconnected · Unrouted connection").next().unwrap().click();
+    click_drc_row(&mut h, engine::board::drc::Kind::Unconnected);
     h.run();
     assert!(footprints.iter().all(|(_, pos)| camera_shows(&h.state().views.active.camera, *pos)), "hidden Bottom SMD pads are framed");
     assert_eq!(h.state().views.active.board.hidden_layers, hidden_before, "pad focus never auto-unhides layers");
