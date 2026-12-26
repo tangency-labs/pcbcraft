@@ -55,7 +55,10 @@ The prototype adopts the RFC's `.craftx` ZIP, `craft-exchange/1` manifest,
 source UUID, revision, millimetre frame and hashed parts. It uses a provisional
 manifest layout and a small `board/1` JSON payload with authored outline paths
 alongside the exact STEP substrate and its overall width and height in
-`params.json`. The exchange keeps its source
+`params.json`. An outline path with circular-arc edges lists them in `arcs`:
+each entry gives the edge index (the edge from that point to the next), the
+arc centre and the sweep direction in the same frame as the points, so the
+payload describes the same boundary as the STEP body. The exchange keeps its source
 UUID through resizes, and repeating an unchanged publish leaves the files
 byte-identical.
 

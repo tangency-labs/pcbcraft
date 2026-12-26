@@ -45,14 +45,7 @@ fn main() -> ExitCode {
 
 /// Build the fixture with a fixed board origin, a cutout, and a declared finished thickness.
 fn init(path: &Path) -> Result<()> {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({"name":"Parametric outline prototype","create_board":true}))?;
-    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}))?;
-    let board = view(session.project().ok_or("missing project")?)?;
-    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).ok_or("missing Board Outline layer")?.id;
-    let mut setup = serde_json::to_value(board.setup().ok_or("missing setup")?)?;
-    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
-    edit(&mut session, SET_BOARD_SETUP, json!({"setup":setup}))?;
+    let (mut session, layer) = outline_board()?;
     for points in [rectangle(0, 0, 80, 50), rectangle(19, 15, 31, 23)] {
         edit(&mut session, ADD_DRAWING, json!({"layer":layer,"points":points,"closed":true}))?;
     }
@@ -97,6 +90,19 @@ fn resize(path: &Path, width: &str, height: &str) -> Result<()> {
     save(path, &encode_packed(candidate)?, Some(&source))
 }
 
+/// Start a two-layer board with a declared finished thickness and return its Board Outline layer.
+fn outline_board() -> Result<(Session, Value)> {
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name":"Parametric outline prototype","create_board":true}))?;
+    edit(&mut session, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}))?;
+    let board = view(session.project().ok_or("missing project")?)?;
+    let layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).ok_or("missing Board Outline layer")?.id;
+    let mut setup = serde_json::to_value(board.setup().ok_or("missing setup")?)?;
+    setup["stackup"]["finished_thickness_nm"] = json!(1_600_000);
+    edit(&mut session, SET_BOARD_SETUP, json!({"setup":setup}))?;
+    Ok((session, json!(layer)))
+}
+
 /// Export a solved board in the shared frame and emit the prototype's metadata as JSON.
 fn snapshot(source: &Path, step: &Path) -> Result<()> {
     let project = decode_packed(&read_bytes(File::open(source)?)?)?.project;
@@ -106,13 +112,7 @@ fn snapshot(source: &Path, step: &Path) -> Result<()> {
         return Err("Declare the finished board thickness in Board Setup before publishing.".into());
     };
     let bounds = solid.body.bounding_box()?;
-    let outline_paths = outlines(board)
-        .into_iter()
-        .map(|drawing| {
-            let points = drawing.points.into_iter().map(|p| board1_xy(p).map(mm)).collect::<Vec<_>>();
-            json!({"id":drawing.id,"points":points,"closed":drawing.closed})
-        })
-        .collect::<Vec<_>>();
+    let outline_paths = outline_payload(board);
     let data = json!({
         "format":"board/1",
         "project":board.target.project,
@@ -127,6 +127,27 @@ fn snapshot(source: &Path, step: &Path) -> Result<()> {
     fs::write(step, step_bytes)?;
     println!("{data}");
     Ok(())
+}
+
+/// Describe each Board Outline drawing in the board/1 frame, in millimetres. A circular-arc
+/// edge keeps its centre and sweep, so the payload states the same boundary as the STEP body.
+/// The frame negates Y, which reverses each sweep. A straight drawing has no `arcs` member.
+fn outline_payload(board: BoardView<'_>) -> Vec<Value> {
+    outlines(board)
+        .into_iter()
+        .map(|drawing| {
+            let points = drawing.points.into_iter().map(|p| board1_xy(p).map(mm)).collect::<Vec<_>>();
+            let mut path = json!({"id":drawing.id,"points":points,"closed":drawing.closed});
+            if !drawing.arcs.is_empty() {
+                let arcs = drawing
+                    .arcs
+                    .iter()
+                    .map(|arc| json!({"edge":arc.edge,"center":board1_xy(arc.center).map(mm),"direction":arc.direction.flipped()}));
+                path["arcs"] = arcs.collect();
+            }
+            path
+        })
+        .collect()
 }
 
 /// Resolve the project's explicit board through its immutable physical view.
@@ -254,5 +275,33 @@ fn preview_and_step_follow_the_same_outline_resize() -> Result<()> {
         snapshot(&path, &step_path)?;
         assert!(fs::read(&step_path)?.starts_with(b"ISO-10303-21;"));
     }
+    Ok(())
+}
+
+/// A rounded corner reaches the metadata as an arc in the board/1 frame, whose Y flip reverses
+/// the sweep. A straight cut-out keeps the payload it had before arcs were published.
+#[test]
+fn snapshot_metadata_keeps_outline_arcs_in_the_board1_frame() -> Result<()> {
+    let (mut session, layer) = outline_board()?;
+    let at = |x: i64, y: i64| Point { x_nm: x * NM_PER_MM, y_nm: y * NM_PER_MM };
+    let rounded = json!({
+        "layer":layer,
+        "points":[at(0, 0), at(18, 0), at(20, 2), at(20, 10), at(0, 10)],
+        "arcs":[{"edge":1,"center":at(18, 2),"direction":"clockwise"}],
+        "closed":true
+    });
+    edit(&mut session, ADD_DRAWING, rounded)?;
+    edit(&mut session, ADD_DRAWING, json!({"layer":layer,"points":rectangle(5, 4, 8, 7),"closed":true}))?;
+    let project = session.snapshot().ok_or("missing project")?;
+    let board = view(&project)?;
+    BoardSolid::build(board)?;
+
+    let paths = outline_payload(board);
+    let (curved, straight): (Vec<_>, Vec<_>) = paths.iter().partition(|path| path["points"].as_array().is_some_and(|points| points.len() == 5));
+    let [curved] = curved.as_slice() else { return Err("expected one rounded outline path".into()) };
+    let [straight] = straight.as_slice() else { return Err("expected one straight cut-out path".into()) };
+    assert_eq!(curved["points"][2], json!([20.0, -2.0]));
+    assert_eq!(curved["arcs"], json!([{"edge":1,"center":[18.0, -2.0],"direction":"counterclockwise"}]));
+    assert_eq!(straight.as_object().map(|path| path.keys().map(String::as_str).collect::<Vec<_>>()), Some(vec!["closed", "id", "points"]));
     Ok(())
 }
