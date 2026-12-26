@@ -1,0 +1,200 @@
+//! #61 `view.reveal_counterpart`: the PCB ribbon's Reveal as an addressed window command.
+use super::*;
+
+/// Run the Reveal window command on `view`, as a live MCP client does.
+fn command(h: &mut Harness<'_, PcbApp>, view: u64) -> Result<(), String> {
+    let ctx = h.ctx.clone();
+    let result = h.state_mut().run_window_command(&ctx, "view.reveal_counterpart", &json!({"view":view}));
+    h.run();
+    result
+}
+
+/// Each view's edit selection and inspection, and the focused view.
+fn selections(h: &Harness<'_, PcbApp>, sch: ViewId, pcb: ViewId) -> String {
+    let app = h.state();
+    let (sch, pcb) = (app.views.view(sch).unwrap(), app.views.view(pcb).unwrap());
+    format!(
+        "{:?} {:?} {:?} {:?} {:?} focus {}",
+        sch.schematic.selection,
+        sch.inspection,
+        pcb.board.selection,
+        pcb.inspection,
+        pcb.schematic.selection,
+        app.views.active.id().0
+    )
+}
+
+/// Select R1's symbol in the schematic pane through `view.select`.
+fn select_symbol(h: &mut Harness<'_, PcbApp>, sch: ViewId, reference: &str) {
+    let ctx = h.ctx.clone();
+    let id = {
+        let project = h.state().session.project().unwrap();
+        project.symbols().iter().find(|symbol| project.reference(symbol) == reference).unwrap().id().to_string()
+    };
+    h.state_mut().set_selection_filters(sch, &json!({"pins":false})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.select", &json!({"view":sch.0,"items":{"symbols":[id],"wires":[]}})).unwrap();
+    h.run();
+}
+
+/// The command is listed with the other view commands and takes only the view.
+#[test]
+fn the_reveal_command_is_in_the_window_catalog() {
+    let catalog = crate::window_commands::window_catalog();
+    let command = catalog.iter().find(|command| command["id"] == "view.reveal_counterpart").expect("view.reveal_counterpart is listed");
+    assert_eq!(command["params"]["required"], json!(["view"]));
+    assert_eq!(command["params"]["properties"].as_object().unwrap().len(), 1);
+}
+
+/// The command frames what the ribbon button frames in the PCB pane: the exact lands of an
+/// inspected pin at the pane's zoom, with the same camera. Addressed to the pane while another
+/// has focus, it centers the same lands. Focus, both views' selections and inspections, the
+/// status bar and the document with its history stay as they were.
+#[test]
+fn the_reveal_command_frames_what_the_ribbon_button_frames() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let before = super::super::inspection_selection::document(&h);
+    let lands = pads_mid(&h, "1", "3");
+    let (pin_1, _) = terminal(&h, "R1", "1");
+    h.state_mut().select_inspection(sch, vec![pin_1], "replace").unwrap();
+    park(&mut h, pcb);
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+    reveal(&mut h);
+    let by_button = placement(&h, pcb);
+    assert!(near(camera(&h, pcb).0, lands));
+
+    park(&mut h, pcb);
+    let parked = placement(&h, pcb);
+    assert_ne!(parked, by_button);
+    command(&mut h, pcb.0).unwrap();
+    assert_eq!(placement(&h, pcb), by_button, "the command and the button leave the same camera");
+
+    // Unfocused, the pane has no cards over its canvas, so the same lands sit in its middle.
+    park(&mut h, pcb);
+    h.state_mut().activate_editor(&ctx, sch);
+    h.run();
+    let kept = selections(&h, sch, pcb);
+    command(&mut h, pcb.0).unwrap();
+    let (center, zoom) = camera(&h, pcb);
+    assert!(near(center, lands), "the unfocused pane centers pads 1 and 3 at {lands:?}, not at {center:?}");
+    assert_eq!(zoom, parked.1, "the zoom is kept");
+    assert_eq!(selections(&h, sch, pcb), kept, "focus stays on the schematic pane and nothing is selected");
+    assert_eq!(h.state().views.pending_reveals(), 0);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    assert_eq!(super::super::inspection_selection::document(&h), before);
+}
+
+/// General Reveal: an ordinary symbol selection is revealed on the board like the button does,
+/// and a footprint selection is revealed in an addressed schematic pane as Follow selection
+/// pans it. Neither changes a selection, the focus or the document.
+#[test]
+fn the_reveal_command_follows_an_ordinary_selection_in_both_directions() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let before = super::super::inspection_selection::document(&h);
+    select_symbol(&mut h, sch, "R1");
+    park(&mut h, pcb);
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+    reveal(&mut h);
+    let by_button = placement(&h, pcb);
+    park(&mut h, pcb);
+    assert_ne!(placement(&h, pcb), by_button);
+    let kept = selections(&h, sch, pcb);
+    command(&mut h, pcb.0).unwrap();
+    assert_eq!(placement(&h, pcb), by_button);
+    assert_eq!(selections(&h, sch, pcb), kept);
+
+    let footprint = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().id.to_string();
+    let pick = json!({"view":pcb.0,"footprints":[footprint]});
+    h.state_mut().set_selection_filters(pcb, &json!({"pads":false})).unwrap();
+    h.state_mut().preferences.selection_follow = SelectionFollow::Both;
+    park(&mut h, sch);
+    let parked = placement(&h, sch);
+    h.state_mut().run_window_command(&ctx, "view.select_footprints", &pick).unwrap();
+    h.run();
+    let followed = placement(&h, sch);
+    assert_ne!(followed, parked, "Follow selection pans the schematic pane to R1");
+
+    h.state_mut().preferences.selection_follow = SelectionFollow::Off;
+    park(&mut h, sch);
+    let kept = selections(&h, sch, pcb);
+    command(&mut h, sch.0).unwrap();
+    assert_eq!(placement(&h, sch), followed, "the command reveals R1 where Follow selection does");
+    assert_eq!(selections(&h, sch, pcb), kept);
+    assert_eq!(h.state().views.pending_reveals(), 0);
+    assert_eq!(super::super::inspection_selection::document(&h), before);
+}
+
+/// With no counterpart the command succeeds and moves nothing, as the button does: nothing
+/// selected, a symbol without a footprint, and an inspected pin without lands, whose state goes
+/// to the status bar exactly as the button reports it.
+#[test]
+fn the_reveal_command_moves_nothing_without_a_counterpart() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let before = super::super::inspection_selection::document(&h);
+    park(&mut h, pcb);
+    park(&mut h, sch);
+    let (sch_parked, pcb_parked) = (placement(&h, sch), placement(&h, pcb));
+    command(&mut h, pcb.0).unwrap();
+    command(&mut h, sch.0).unwrap();
+    assert_eq!((placement(&h, sch), placement(&h, pcb)), (sch_parked, pcb_parked), "nothing is highlighted");
+    assert!(h.state().message.is_none());
+
+    select_symbol(&mut h, sch, "R2");
+    command(&mut h, pcb.0).unwrap();
+    assert_eq!(placement(&h, pcb), pcb_parked, "R2 has no footprint");
+    assert!(h.state().message.is_none());
+
+    h.state_mut().set_selection_filters(sch, &json!({"pins":true})).unwrap();
+    let (unassigned, _) = terminal(&h, "R2", "1");
+    h.state_mut().select_inspection(sch, vec![unassigned], "replace").unwrap();
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+    reveal(&mut h);
+    let by_button = h.state().message.clone();
+    assert_eq!(by_button.as_deref(), Some("Pin R2.1 counterpart: unassigned"));
+    h.state_mut().message = None;
+    h.state_mut().activate_editor(&ctx, sch);
+    h.run();
+    command(&mut h, pcb.0).unwrap();
+    assert_eq!(h.state().message, by_button, "the command reports the state the button reports");
+    assert_eq!(placement(&h, pcb), pcb_parked);
+    assert_eq!(h.state().views.pending_reveals(), 0);
+    assert_eq!(super::super::inspection_selection::document(&h), before);
+}
+
+/// Unknown and closed views are refused with the shared stale-view reason, a pane without a
+/// schematic or PCB canvas is refused, and a highlight whose source pane closed moves nothing.
+/// No refusal moves a camera or changes the document.
+#[test]
+fn the_reveal_command_refuses_stale_views_and_ignores_a_closed_source() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let before = super::super::inspection_selection::document(&h);
+    select_symbol(&mut h, sch, "R1");
+    park(&mut h, pcb);
+    let parked = placement(&h, pcb);
+    assert_eq!(command(&mut h, 999).unwrap_err(), "There is no open view 999. Inspect the editor for the current view IDs.");
+    assert!(h.state_mut().run_window_command(&ctx, "view.reveal_counterpart", &json!({})).is_err());
+    assert!(h.state_mut().run_window_command(&ctx, "view.reveal_counterpart", &json!({"view":pcb.0,"zoom":1})).is_err());
+
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":pcb.0,"workspace":"manufacturing","placement":"beside"})).unwrap();
+    h.run();
+    let other = h.state_mut().views.all_mut().find(|view| view.manufacturing.is_some()).unwrap().id();
+    assert_eq!(command(&mut h, other.0).unwrap_err(), "Reveal needs a schematic or PCB Layout view. Inspect the editor for one.");
+    h.state_mut().run_window_command(&ctx, "view.close", &json!({"view":other.0})).unwrap();
+    h.run();
+    assert_eq!(command(&mut h, other.0).unwrap_err(), format!("There is no open view {}. Inspect the editor for the current view IDs.", other.0));
+    assert_eq!(placement(&h, pcb), parked, "a refused command moves nothing");
+
+    h.state_mut().run_window_command(&ctx, "view.close", &json!({"view":sch.0})).unwrap();
+    h.run();
+    let parked = placement(&h, pcb);
+    command(&mut h, pcb.0).unwrap();
+    assert_eq!(placement(&h, pcb), parked, "the closed pane's selection is not revealed");
+    assert_eq!(super::super::inspection_selection::document(&h), before);
+}

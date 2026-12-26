@@ -248,6 +248,20 @@ impl PcbApp {
         view.board.ratsnest_classes.apply_live(change, board.net_classes())
     }
 
+    /// Reveal the counterpart that view `id` highlights from another view's selection, inspected
+    /// pin or pad, or report row, as the PCB ribbon's Reveal does. The view pans at its own zoom;
+    /// a schematic pane may show the first sheet holding a match, so the caller repaints the
+    /// editors. A received pin or pad without exact counterparts moves nothing and puts its
+    /// state in the status bar, and a view that highlights nothing is left alone. Focus,
+    /// selections, the project and its history stay unchanged.
+    pub(super) fn reveal_counterpart(&mut self, id: crate::ViewId) {
+        // A received pin without exact lands reveals nothing; say why instead of moving.
+        if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, self.views.probe_inspection(id, &self.session)) {
+            self.message = Some(status);
+        }
+        self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
+    }
+
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
     /// Unknown views are ignored; the project and other views are unchanged.
     pub(super) fn fit_view(&mut self, id: crate::ViewId) {
@@ -1620,6 +1634,12 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: "view.reveal_counterpart",
+            title: "Reveal Highlighted Counterpart",
+            summary: "Pan a schematic or PCB view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row, as Analyze › Reveal highlighted counterpart does. Keeps the zoom, focus, selections and history. A schematic view may show the first sheet with a match. Nothing moves when the view highlights no counterpart; an inspected pin or pad without one reports its state in `message`.",
+            params: &[VIEW],
+        },
+        WindowCommand {
             id: "view.center",
             title: "Center View",
             summary: "Pan a 2D canvas so a document point is at the middle of the uncovered canvas, keeping the zoom.",
@@ -2960,6 +2980,9 @@ mod live {
                 if !state.auxiliary() && self.session.project().is_none() {
                     return Err("No project is open.".into());
                 }
+                if id == "view.reveal_counterpart" && state.auxiliary() {
+                    return Err("Reveal needs a schematic or PCB Layout view. Inspect the editor for one.".into());
+                }
                 let render = state.render.is_some();
                 if render && matches!(id, "view.center" | "view.zoom") {
                     return Err(
@@ -3087,6 +3110,8 @@ mod live {
                     return self.set_render_presentation(ctx, view, id, params);
                 }
                 ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
+                // Every editor repaints below, which also paints a newly shown sheet.
+                ("view.reveal_counterpart", Some((view, _)), _) => self.reveal_counterpart(view),
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
                     if let Some(view) = self.views.view_mut(view) {

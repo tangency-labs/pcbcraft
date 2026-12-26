@@ -44327,6 +44327,22 @@
       },
       "scope": "window"
     },
+    "view.reveal_counterpart": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "view.save_preset": {
       "params": {
         "additionalProperties": false,

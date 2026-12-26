@@ -7413,6 +7413,10 @@ export interface CommandSignatures {
     "view": number;
   }): unknown;
   /** Window command. */
+  "view.reveal_counterpart"(options: {
+    "view": number;
+  }): unknown;
+  /** Window command. */
   "view.save_preset"(options: {
     "name": string;
     "replace"?: boolean;
