@@ -354,7 +354,7 @@ impl PcbApp {
             "Output Setup",
             540.0,
             &mut draft,
-            |ui, draft| drawing = form(ui, draft, idle),
+            |ui, draft| drawing = properties::label_column(ui, ui.available_width() * 0.4, |ui| form(ui, draft, idle)),
             |ui, draft| {
                 let validation = draft.validated_content();
                 let supported = draft.content.units == Units::Mm && draft.content.assembly_profile.is_none();

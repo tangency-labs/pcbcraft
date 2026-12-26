@@ -70,6 +70,15 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     h.get_by_label("Annotate Schematic");
 }
 
+/// The Order dropdown is wide enough to show each of its choices in full.
+#[test]
+fn the_order_choice_fits_its_dropdown() {
+    let (mut h, _) = fixture();
+    open(&mut h);
+    let width = h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Order").rect().width();
+    assert!(width >= 170.0, "{width}");
+}
+
 /// Opening previews the whole project without an edit; the scope switch re-previews one
 /// sheet. Apply renames every proposal as one edit and one Undo restores all designators.
 #[test]
