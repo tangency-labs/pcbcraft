@@ -3,19 +3,30 @@ use super::{Kind, Rules, Violation};
 use crate::net_classes::Property;
 use serde::{Serialize, Serializer, ser::SerializeStruct};
 
-/// Extra authority that cannot be recovered from kind and measurement alone.
+/// Rule provenance and navigation details not recoverable from kind and measurement alone.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Origin {
     #[default]
     Standard,
     Class,
     Pad,
+    /// A layer-specific land, distinct from the pad's default group even at equal ring width.
+    Land { layer: uuid::Uuid, class: bool },
     Parallel(usize),
     Project,
     Tie,
 }
 
 impl Violation {
+    /// Layer of a pad-stack override that produced this ring. The default land group and
+    /// other findings return `None`. This navigation cue is not part of a waiver or wire measure.
+    pub fn ring_land_layer(&self) -> Option<uuid::Uuid> {
+        match self.origin {
+            Origin::Land { layer, .. } => Some(layer),
+            _ => None,
+        }
+    }
+
     /// Via and hole dimensions are integral. Compare with the endpoint actually
     /// missed, even when class bounds conflict.
     fn below_limit(&self) -> bool {
@@ -46,7 +57,10 @@ impl Violation {
     /// bounds still have a valid board source; all contributions remain in class_rules.
     pub(super) fn identify(&mut self, rules: Rules) {
         let (Some(property), Some(m)) = (self.property(), self.measure) else { return };
-        if m.limit == property.value(&rules) {
+        let class_limit = m.limit != property.value(&rules);
+        if let Origin::Land { class, .. } = &mut self.origin {
+            *class = class_limit;
+        } else if !class_limit {
             self.origin = Origin::Standard;
         } else if self.origin != Origin::Pad {
             self.origin = Origin::Class;
@@ -61,7 +75,7 @@ impl Violation {
             Clearance | EdgeClearance | TrackWidth | AnnularRing | ViaDiameter | ViaDrill | PlatedDrill | PlatedSlotWidth => {
                 let source = match self.origin {
                     Origin::Pad => "pad",
-                    Origin::Class => "class_rules",
+                    Origin::Class | Origin::Land { class: true, .. } => "class_rules",
                     _ if self.measure.is_none() => "zone_region",
                     _ => "sources",
                 };

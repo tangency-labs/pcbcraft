@@ -331,6 +331,38 @@ fn fixtures() -> Vec<Report> {
     reports
 }
 
+/// Ring navigation must not alter the report, waiver measurement or fingerprint, even
+/// when class rules rather than the board supply the minimum.
+#[test]
+fn ring_land_survives_rule_identification_without_changing_the_wire_finding() {
+    let layer = Uuid::from_u128(23);
+    let rules = Rules::default();
+    for (limit, source) in [(rules.min_annular_ring_nm, "sources"), (rules.min_annular_ring_nm + 1, "class_rules")] {
+        let mut base = Violation {
+            origin: Origin::Standard,
+            kind: Kind::AnnularRing,
+            message: "Plated pad annular ring".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure::new(50_000., limit)),
+        };
+        let mut other = Violation { origin: Origin::Land { layer, class: false }, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(other.ring_land_layer(), Some(layer));
+        assert_eq!(other.measure.unwrap().layer, None);
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(base), json!(other));
+        let mut first = Fingerprint::default();
+        let mut second = Fingerprint::default();
+        first.add(&base);
+        second.add(&other);
+        assert_eq!(first, second);
+    }
+}
+
 /// A stronger class supplies the actual operand while source references retain both the
 /// weaker baseline and exact class revision; a still-stronger request wins pair clearance.
 #[test]

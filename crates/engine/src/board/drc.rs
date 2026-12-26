@@ -1523,8 +1523,14 @@ impl BoardView<'_> {
             let key = format!("{}:{}", land.key.0, land.key.1);
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
+                // split_lands gives each override its own layer. The group number itself
+                // can change when another override is added or removed.
+                let origin = match (land.group, land.layers.as_slice()) {
+                    (1.., [layer]) => Origin::Land { layer: *layer, class: false },
+                    _ => Origin::Standard,
+                };
                 found.push(Violation {
-                    origin: Origin::Standard,
+                    origin,
                     kind: Kind::AnnularRing,
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,

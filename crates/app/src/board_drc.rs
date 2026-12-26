@@ -118,6 +118,25 @@ impl Identity {
     }
 }
 
+/// Prefer the same physical land even when its ring changes. For other findings,
+/// distinguish repeated measurements of the same objects by their numeric value.
+#[derive(Debug, PartialEq, Eq)]
+enum Preference {
+    RingLand(Option<Uuid>),
+    Value(Option<i64>),
+}
+
+impl Preference {
+    /// A default land is one group, separate from each layer-specific override.
+    fn of(row: &Violation) -> Self {
+        if row.kind == Kind::AnnularRing {
+            Self::RingLand(row.ring_land_layer())
+        } else {
+            Self::Value(row.measure.map(|measure| measure.value))
+        }
+    }
+}
+
 /// Preserve one finding across edits, not a position or an obsolete snapshot.
 #[derive(Debug)]
 struct Bookmark {
@@ -125,19 +144,18 @@ struct Bookmark {
     opening: u64,
     filter: Filter,
     identity: Identity,
-    value: Option<i64>,
-    /// First matching object in the current rerun, in case its measurement changed.
+    preference: Preference,
+    /// First matching object if the selected land disappeared or a measurement changed.
     fallback: Option<usize>,
 }
 
 impl Bookmark {
-    /// Concentric lands can share a pad and location. Prefer the exact measurement
-    /// even on a later page, without depending on rounded labels or old row numbers.
+    /// Keep looking across pages for the preferred row before settling for the same object.
     fn find(&mut self, report: &Report) -> Option<usize> {
         for (i, row) in report.violations.iter().enumerate() {
             if Identity::of(report, row) == self.identity {
                 let index = report.offset + i;
-                if row.measure.map(|m| m.value) == self.value {
+                if Preference::of(row) == self.preference {
                     return Some(index);
                 }
                 self.fallback.get_or_insert(index);
@@ -603,8 +621,15 @@ impl Drc {
         self.bookmark = self.result.as_ref().and_then(|ran| {
             let row = ran.report.violations.get(index.checked_sub(ran.report.offset)?)?;
             let identity = Identity::of(&ran.report, row);
-            let value = row.measure.map(|m| m.value);
-            Some(Bookmark { board: ran.source.target(), opening: self.opening, filter: ran.report.filter.clone(), identity, value, fallback: None })
+            let preference = Preference::of(row);
+            Some(Bookmark {
+                board: ran.source.target(),
+                opening: self.opening,
+                filter: ran.report.filter.clone(),
+                identity,
+                preference,
+                fallback: None,
+            })
         });
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
