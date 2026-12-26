@@ -4282,6 +4282,25 @@ fn curved_silkscreen_refines_across_a_nanometre_boundary() {
     assert_eq!(report.findings()[0].measured, Quantity { value: -162_497, unit: Unit::Nm });
 }
 
+#[test]
+fn transported_curved_silkscreen_with_maximum_stroke_settles_within_budget() {
+    let docs = edited(&fixture(), |text| {
+        let mut value: Value = serde_json::from_str(text).unwrap();
+        value["pads"] = json!([land("1", 0, (400_000, 400_000), PadShape::Rectangle, None)]);
+        value["silkscreen"] = json!([]);
+        // At the diagonal the signed distance is about -129_289 nm. Adding the half
+        // stroke back to the reported clearance gives -129_024 nm, above that minimum.
+        let circle = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 100_000 };
+        value["artwork"] = json!([{
+            "purpose": "silkscreen", "graphic": { "geometry": circle, "stroke_nm": i64::MAX, "fill": "none" }
+        }]);
+        value.to_string()
+    });
+    let report = check(&Capture::from_documents(&docs, &Catalog::default()).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+    assert_eq!(report.findings()[0].occurrences, [PadOccurrenceRef { index: 1, ordinal: 1 }]);
+}
+
 /// Only a rounding-sized margin away from every exposed boundary counts as seam contact.
 #[test]
 fn seam_rounding_never_hides_a_protrusion_at_an_exposed_boundary() {

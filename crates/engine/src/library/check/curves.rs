@@ -495,8 +495,9 @@ impl CircularPath {
             best = best.min(signed_dist_point_to_pad(p, pad));
             let ends = [self.at(lo), self.at(hi)];
             let lower = -edges.iter().map(|&edge| farthest_from_edge(edge, ends, p)).fold(f64::INFINITY, f64::min) - radius;
-            let settled = lower >= (best - half_stroke).floor() + half_stroke;
-            // Even a tiny gap can straddle the floor used to report the ink clearance.
+            // Compare in reported clearance units. Adding a large half stroke back to the
+            // floor can round the threshold above `best` and keep settled spans splitting.
+            let settled = lower - half_stroke >= (best - half_stroke).floor();
             if settled || !(mid > lo && mid < hi) {
                 continue;
             }
