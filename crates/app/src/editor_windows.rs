@@ -661,6 +661,10 @@ impl PcbApp {
             Dialog::SchematicPdf(edit) => {
                 self.views.bind(edit.view);
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::StepExport(edit) => {
+                self.views.bind(edit.view);
+            }
             Dialog::ArrangeCircle(edit) => {
                 self.views.bind(edit.view());
             }

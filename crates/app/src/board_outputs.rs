@@ -85,6 +85,8 @@ pub(super) enum Kind {
     /// The EasyEDA Pro board file from the File menu.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     EasyedaBoard,
+    /// The board assembly STEP file from the File menu.
+    Step,
 }
 
 impl Kind {
@@ -104,6 +106,7 @@ impl Kind {
             Self::Schematic => "schematic PDF",
             Self::EasyedaSchematic => "EasyEDA Pro schematic",
             Self::EasyedaBoard => "EasyEDA Pro board",
+            Self::Step => "STEP assembly",
         }
     }
 
@@ -123,6 +126,7 @@ impl Kind {
             Self::Schematic => "schematic PDF export",
             Self::EasyedaSchematic => "EasyEDA Pro schematic export",
             Self::EasyedaBoard => "EasyEDA Pro board export",
+            Self::Step => "STEP export",
         }
     }
 }
@@ -595,6 +599,7 @@ fn native(
         Kind::Schematic => ("Save schematic PDF", "PDF document"),
         Kind::EasyedaSchematic => ("Save EasyEDA Pro schematic", "EasyEDA Pro file"),
         Kind::EasyedaBoard => ("Save EasyEDA Pro board", "EasyEDA Pro file"),
+        Kind::Step => ("Save STEP assembly", "STEP file"),
     };
     let mut dialog = rfd::FileDialog::new().set_title(title).set_file_name(name).add_filter(filter, &[extension]);
     if let Some(directory) = directory {

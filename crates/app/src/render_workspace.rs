@@ -15,6 +15,8 @@ mod raytrace;
 mod scene;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod snapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod step_export;
 mod surfaces;
 #[cfg(not(target_arch = "wasm32"))]
 mod thumbnail;

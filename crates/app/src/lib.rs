@@ -159,7 +159,11 @@ mod recovery_offer;
 mod render_workspace;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
+mod step_export_dialog;
+#[cfg(not(target_arch = "wasm32"))]
 pub use render_workspace::snapshot as board_snapshot;
+#[cfg(not(target_arch = "wasm32"))]
+pub use render_workspace::step_export;
 mod replace_text;
 mod requirement_input;
 mod ribbon;
@@ -518,6 +522,9 @@ enum Dialog {
     Dxf(Box<board_dxf::Draft>),
     /// Sheets and print colours of a schematic PDF.
     SchematicPdf(Box<schematic_pdf_export::Edit>),
+    /// What a board assembly STEP export holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    StepExport(Box<step_export_dialog::Edit>),
     BoardProperties(Box<board_properties::Edit>),
     BoardRules(Box<board_rules::Edit>),
     Rules(Box<net_class_editor::Edit>),
@@ -658,6 +665,13 @@ pub struct PcbApp {
     outline_corner_memory: board_outline_corners::Memory,
     /// The one fabrication export that may be saving at a time.
     fabrication_exports: board_outputs::Exports,
+    /// Post-save status-bar detail for the active STEP assembly export, appended only when
+    /// saving completes and cleared on cancellation or failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    step_export_note: Option<String>,
+    /// A completed STEP save awaiting the next painted pass, independent of project notices.
+    #[cfg(not(target_arch = "wasm32"))]
+    saved_step_notice: Option<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pending_package: Option<Box<output_setup::ReplacePackage>>,
     // Only Output Setup can dispatch a folder job, so another cannot start before paint.
@@ -1507,6 +1521,10 @@ impl PcbApp {
         if MenuItem::new("Export EasyEDA Pro Board…").named("file:export_easyeda_board").enabled(self.can_export_easyeda_board()).show(ui) {
             self.export_easyeda_board(ui.ctx());
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if MenuItem::new("Export STEP…").named("file:export_step").enabled(self.can_export_step()).show(ui) {
+            self.open_step_export();
+        }
 
         menu::separator(ui);
         if MenuItem::new("Close Project").named("file:close_project").enabled(self.can_close_document()).show(ui) {
@@ -1811,6 +1829,8 @@ impl PcbApp {
             Dialog::Decoupling(edit) => self.views.owner(edit.view()),
             Dialog::Waive(draft) => self.views.owner(draft.view),
             Dialog::SchematicPdf(edit) => self.views.owner(edit.view),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::StepExport(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
@@ -4262,6 +4282,8 @@ impl PcbApp {
             Dialog::ReplacePackage(replace) => self.replace_package_dialog(ctx, replace),
             Dialog::Dxf(draft) => self.dxf_dialog(ctx, draft),
             Dialog::SchematicPdf(edit) => self.schematic_pdf_dialog(ctx, edit),
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::StepExport(edit) => self.step_export_dialog(ctx, edit),
             Dialog::BoardProperties(edit) => self.board_properties_dialog(ctx, edit),
             Dialog::BoardRules(edit) => self.board_rules_dialog(ctx, edit),
             Dialog::Rules(edit) => self.rules_dialog(ctx, edit),
@@ -4805,7 +4827,21 @@ impl PcbApp {
     /// Release a finished export slot before project saves. Queue collisions for a painted pass;
     /// a logic-only tick must not open a modal.
     fn collect_export_completion(&mut self) {
-        match self.fabrication_exports.poll() {
+        let completion = self.fabrication_exports.poll();
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(board_outputs::Completed { kind: board_outputs::Kind::Step, result }) = &completion {
+            let note = self.step_export_note.take();
+            if matches!(result, Ok(board_outputs::Outcome::Saved(_))) {
+                self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                let saved = format!("Saved {}", board_outputs::Kind::Step.label());
+                self.saved_step_notice = Some(match note {
+                    Some(note) => format!("{saved}. {note}"),
+                    None => saved,
+                });
+                return;
+            }
+        }
+        match completion {
             #[cfg(not(target_arch = "wasm32"))]
             Some(board_outputs::Completed { kind: kind @ board_outputs::Kind::FabricationPackage, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
                 self.package_status = Some(Ok(format!("Saved {}", kind.label())));
@@ -4895,6 +4931,7 @@ impl PcbApp {
         self.sync_arrangements(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.finish_step_export_notice();
             self.offer_package_replacement();
             self.library_checks.poll(&self.session.libraries().cache_identity());
             self.poll_remote_check(&ctx);

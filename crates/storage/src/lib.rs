@@ -11,7 +11,7 @@ use std::{
 };
 
 mod bound;
-pub use bound::{ExternalOutput, PreviewFolder, output_filename};
+pub use bound::{ExternalOutput, PreviewFolder, SessionFolder, output_filename};
 pub mod conversion;
 pub mod easyeda;
 mod folder;
