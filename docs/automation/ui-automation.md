@@ -266,7 +266,7 @@ when collapsed. Use the displayed title, such as `panel:Browser:close` or
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
 Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
-Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+Net Inspector, Comments, Pour Inspector and Voltage Drop use these too. Pour Inspector
 collapses through `panel:Pour Inspector:collapse` or the legacy
 `pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
 and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
@@ -373,7 +373,7 @@ discover its handles again. A single selected via or pad also has a
 In PCB Layout, **Analyze → Checks → Voltage Drop** is available through
 `toolbar:Checks:Voltage Drop`. The trial publishes named controls under
 `voltage_drop:VIEW_ID`, including `source`, `add_load`, `rise`, `budget`,
-`conditions`, `run`, and `close`. Discover the current pad choices and result
+`conditions`, `run`, `collapse` and `close`. Discover the current pad choices and result
 rows after opening the relevant chooser or running the trial. Their keys are
 opaque. For the semantic command path, see [DC voltage drop](../pcb/voltage-drop.md#commands).
 

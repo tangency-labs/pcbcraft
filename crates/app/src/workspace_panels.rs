@@ -11,13 +11,14 @@ pub(super) const LAYERS: usize = 0;
 pub(super) const PROPERTIES: usize = 1;
 pub(super) const FILTERS: usize = 2;
 pub(super) const ROUTER: usize = 3;
-/// Net Inspector, Comments and Pour Inspector each have their own slot, so opening one
+/// Net Inspector, Comments, Pour Inspector and Voltage Drop each have their own slot, so opening one
 /// never replaces or moves Properties.
 pub(super) const NETS: usize = 4;
 pub(super) const COMMENTS: usize = 5;
 pub(super) const POURS: usize = 6;
-pub(super) const BROWSER: usize = 7;
-pub(super) const PANEL_COUNT: usize = 8;
+pub(super) const VOLTAGE_DROP: usize = 7;
+pub(super) const BROWSER: usize = 8;
+pub(super) const PANEL_COUNT: usize = 9;
 
 /// Fresh contextual cards reproduce the FigCraft left/right arrangement. The inspectors start
 /// on the right, stacked under Properties above Selection filters.
@@ -27,6 +28,7 @@ pub(super) fn defaults() -> [Panel; PANEL_COUNT] {
         Panel::new(Position::Right),
         Panel::new(Position::Right),
         Panel::new(Position::Floating),
+        Panel::new(Position::Right),
         Panel::new(Position::Right),
         Panel::new(Position::Right),
         Panel::new(Position::Right),
@@ -52,6 +54,8 @@ pub(super) struct SavedPanels {
     net_inspector: PanelState,
     comments: PanelState,
     pour_inspector: PanelState,
+    /// Absent from records saved while Voltage Drop had no place of its own; it takes the default.
+    voltage_drop: PanelState,
 }
 
 impl Default for SavedPanels {
@@ -72,6 +76,7 @@ impl SavedPanels {
             net_inspector: panels[NETS].saved_state(),
             comments: panels[COMMENTS].saved_state(),
             pour_inspector: panels[POURS].saved_state(),
+            voltage_drop: panels[VOLTAGE_DROP].saved_state(),
         }
     }
     /// Refuse invalid saved coordinates before adopting any part of the arrangement.
@@ -85,6 +90,7 @@ impl SavedPanels {
             self.net_inspector,
             self.comments,
             self.pour_inspector,
+            self.voltage_drop,
         ]
         .iter()
         .all(PanelState::valid)
@@ -99,13 +105,14 @@ impl SavedPanels {
             Panel::from_state(self.net_inspector),
             Panel::from_state(self.comments),
             Panel::from_state(self.pour_inspector),
+            Panel::from_state(self.voltage_drop),
             Panel::from_state(self.browser),
         ]
     }
 }
 
 /// Default order also breaks ties when a card is reopened or a layout predates reordering.
-const STACK: [usize; PANEL_COUNT] = [BROWSER, LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS, FILTERS];
+const STACK: [usize; PANEL_COUNT] = [BROWSER, LAYERS, PROPERTIES, NETS, COMMENTS, ROUTER, POURS, VOLTAGE_DROP, FILTERS];
 
 /// Use the saved column order, falling back to the default paint sequence.
 pub(super) fn order(panels: &[Panel; PANEL_COUNT]) -> [usize; PANEL_COUNT] {
@@ -183,10 +190,12 @@ pub(super) const WIDE_VERIFICATION: f32 = 1200.;
 
 /// Keep the verification header and a scrollable body reachable even when a
 /// floating inspector leaves only a thin strip of uncovered canvas.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) fn verification_space(canvas: Rect, covered: &[Rect]) -> Option<Rect> {
     pcbcraft_chrome::workspace::catalog::uncovered_where(canvas, covered, verification_fits)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn verification_fits(rect: Rect) -> bool {
     rect.width() >= 320. && rect.height() >= 180.
 }
@@ -366,6 +375,7 @@ impl PcbApp {
             Some("net_inspector") if !view.auxiliary() => NETS,
             Some("comments") if !view.auxiliary() => COMMENTS,
             Some("pour_inspector") if !view.auxiliary() && view.workspace == Workspace::Board => POURS,
+            Some("voltage_drop") if !view.auxiliary() && view.workspace == Workspace::Board => VOLTAGE_DROP,
             _ => return Err("That panel is unavailable in this workspace".into()),
         };
         let position = match params["position"].as_str() {
@@ -386,7 +396,7 @@ impl PcbApp {
             (None, None) => view.panels[panel].saved_state().size,
             (Some(width), Some(height))
                 if position == Position::Floating
-                    && ((view.library.is_some() && panel == PROPERTIES) || [BROWSER, NETS, COMMENTS, POURS].contains(&panel)) =>
+                    && ((view.library.is_some() && panel == PROPERTIES) || [BROWSER, NETS, COMMENTS, POURS, VOLTAGE_DROP].contains(&panel)) =>
             {
                 Some([width.as_f64().ok_or("width must be a number")? as f32, height.as_f64().ok_or("height must be a number")? as f32])
             }
@@ -428,6 +438,7 @@ pub(super) fn inspect(panels: &[Panel; PANEL_COUNT]) -> Value {
         "net_inspector": panels[NETS].saved_state(),
         "comments": panels[COMMENTS].saved_state(),
         "pour_inspector": panels[POURS].saved_state(),
+        "voltage_drop": panels[VOLTAGE_DROP].saved_state(),
     })
 }
 
@@ -468,13 +479,13 @@ mod tests {
     #[test]
     fn filters_leave_room_for_inspector_bodies_in_a_crowded_column() {
         let canvas = Rect::from_min_max(pos2(0., 0.), pos2(1280., 600.));
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true], false, 0., None);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, true, true, false, true, true, true, false], false, 0., None);
         for id in [PROPERTIES, NETS, COMMENTS, POURS, FILTERS] {
             assert_eq!(slots[id].height(), 120.);
         }
         assert_eq!(slots[POURS].bottom(), slots[FILTERS].top());
         assert_eq!(slots[FILTERS].bottom(), canvas.bottom());
-        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false], false, 0., None);
+        let slots = areas(canvas, Rect::NOTHING, &defaults(), [false, false, true, false, false, false, false, false], false, 0., None);
         assert_eq!(slots[FILTERS].height(), pcbcraft_chrome::workspace::panels::FILTER_DOCK_HEIGHT);
     }
 
@@ -486,7 +497,7 @@ mod tests {
         panels[BROWSER].set_position(Position::Left, None);
         for width in [420., 1200.] {
             let canvas = Rect::from_min_max(pos2(0., 0.), pos2(width, 800.));
-            let slots = areas(canvas, canvas, &panels, [false, false, false, false, true, false, false], true, 0., None);
+            let slots = areas(canvas, canvas, &panels, [false, false, false, false, true, false, false, false], true, 0., None);
             if width < 600. {
                 assert!(slots[NETS].is_positive() && slots[BROWSER].is_positive());
                 assert_eq!(slots[NETS].bottom(), slots[BROWSER].top());

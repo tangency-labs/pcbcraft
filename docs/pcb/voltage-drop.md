@@ -18,7 +18,9 @@ through the same provenance field.
 
 Select one editable straight track and open **Analyze → Checks → Voltage Drop**.
 A new trial takes the board and net from the selection. Reopening a trial keeps
-its net. To try a different net, select one of its tracks and click **Change
+its net. The trial has its own panel: it opens on the right beside Properties, and its
+Position menu docks it left or right or floats it at a size you choose. It keeps that
+place when you close and reopen it. To try a different net, select one of its tracks and click **Change
 trial from selection**. Check the net shown on the card before choosing the
 source and load pads and entering the operating currents. A pad on the net is
 a candidate, not proof that it sources or draws current. Board copper thickness

@@ -2090,7 +2090,7 @@ impl PcbApp {
                     area,
                     if defer_browser { area } else { self.browser.rect() },
                     &slot_panels,
-                    [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false],
+                    [false, self.properties_open, self.views.active.filters_open, false, self.net_inspector.open, self.comments.open, false, false],
                     true,
                     0.,
                     catalog,
@@ -2163,6 +2163,11 @@ impl PcbApp {
             // Consumes Up/Down stepping before the board pane's nudge handler runs in the same frame.
             cards[POURS] = self.pour_inspector_panel(ui, area, dock(POURS, &cards));
             covered.push(cards[POURS]);
+        }
+        if board && project_focus && self.views.active.board.voltage_drop.open {
+            use crate::workspace_panels::VOLTAGE_DROP;
+            cards[VOLTAGE_DROP] = self.voltage_drop_card(ui, area, dock(VOLTAGE_DROP, &cards), self.views.active.id());
+            covered.push(cards[VOLTAGE_DROP]);
         }
         // Filters always follow the last visible card. The panel frame adds the style's gap.
         let filters = crate::workspace_panels::FILTERS;
@@ -2279,12 +2284,6 @@ impl PcbApp {
             if self.views.active.board.compare.open {
                 compare_focus = self.compare_card(ui, verification_area).map(|bounds| (self.views.active.id(), bounds));
                 covered.extend(self.views.active.board.compare.rect);
-            }
-
-            if self.views.active.board.voltage_drop.open {
-                // Keep the trial next to the board without covering Width, Layers or DRC.
-                let trial_area = crate::workspace_panels::verification_space(area, &covered).unwrap_or(area);
-                covered.push(self.voltage_drop_card(ui, trial_area, self.views.active.id()));
             }
         }
         #[cfg(not(target_arch = "wasm32"))]

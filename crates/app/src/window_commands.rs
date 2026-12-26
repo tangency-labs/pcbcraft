@@ -1869,6 +1869,7 @@ mod live {
                         "net_inspector",
                         "comments",
                         "pour_inspector",
+                        "voltage_drop",
                         "browser",
                     ]),
                 },

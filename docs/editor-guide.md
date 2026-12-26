@@ -760,7 +760,7 @@ and saved arrangements keep them in local application settings. The card's
 chevron collapses it to its header; **View → Selection filters** hides or shows the
 card while retaining its settings.
 
-Net Inspector, Comments and the PCB Pour Inspector each have their own panel.
+Net Inspector, Comments, the PCB Pour Inspector and Voltage Drop each have their own panel.
 Opening one leaves Properties and the other inspectors in place. Use **×** in
 the header to close a panel, even when folded. **View → Panels** reopens Browser,
 Properties, Selection filters, Nets and Comments, plus Layers and Pours in PCB

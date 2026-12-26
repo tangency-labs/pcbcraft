@@ -2,7 +2,10 @@
 //! engine queries own net identity, eligible pads and all electrical calculation.
 use crate::{PcbApp, ViewId, board_clipboard::editable_straight_track, editor_view::DocumentTarget};
 use egui::{Rect, Ui};
-use pcbcraft_chrome::{controls, properties, shell, workspace};
+use pcbcraft_chrome::{
+    controls, properties, shell,
+    workspace::{self, panels::Panel},
+};
 use pcbcraft_engine::{
     Session,
     board::{
@@ -844,21 +847,35 @@ impl Card {
         }
     }
 
-    /// Close or hide details without renaming the draft; only a change to conditions clears results.
-    fn show(&mut self, ui: &Ui, area: Rect, view: ViewId, revision: u64, tracks: TrackRows<'_>, selection: Option<Uuid>) -> (Rect, Action) {
+    /// Draw the trial in `panel`, docked in `dock` or floating within `canvas`. Close or hide details
+    /// without renaming the draft; only a change to conditions clears results.
+    #[allow(clippy::too_many_arguments)]
+    fn show(
+        &mut self,
+        ui: &Ui,
+        panel: &mut Panel,
+        canvas: Rect,
+        dock: Rect,
+        view: ViewId,
+        revision: u64,
+        tracks: TrackRows<'_>,
+        selection: Option<Uuid>,
+    ) -> (Rect, Action) {
         if !self.open {
             return (Rect::NOTHING, Action::None);
         }
         let mut action = Action::None;
         let mut close = false;
         let scope = format!("voltage_drop:{}", view.0);
-        let (rect, collapse, header_close) = workspace::named_floating_card(
+        let (rect, collapse, header_close) = panel.show_resizable_with_alias(
             ui,
-            ui.scope_id().with(("voltage_drop", view.0)),
+            egui::Id::unique(("voltage_drop", view.0)),
             "Voltage Drop",
-            area,
+            canvas,
+            dock,
             self.collapsed,
-            &format!("{scope}:collapse"),
+            workspace::panels::card_width(canvas, false),
+            Some(&format!("{scope}:collapse")),
             |ui| {
                 properties::inspector_body(ui);
                 let run = if self.report.is_some() { "Run again" } else { "Run" };
@@ -1224,7 +1241,7 @@ impl PcbApp {
 
     /// Render and dispatch a trial under its captured view. Board navigation goes through the
     /// same validated selection path as the live semantic locate command.
-    pub(super) fn voltage_drop_card(&mut self, ui: &Ui, area: Rect, id: ViewId) -> Rect {
+    pub(super) fn voltage_drop_card(&mut self, ui: &Ui, canvas: Rect, dock: Rect, id: ViewId) -> Rect {
         let Some(opening) = Opening::of(self, id) else { return Rect::NOTHING };
         let idle = self.straight_track_view_idle(id);
         let Some(board) = self.session.project().and_then(|project| project.board_view(opening.board)) else { return Rect::NOTHING };
@@ -1234,7 +1251,8 @@ impl PcbApp {
         let tracks = TrackRows { board, hidden_layers: &view.board.hidden_layers, tracks_enabled: view.filters.tracks, idle };
         let card = &mut view.board.voltage_drop;
         card.retain(opening);
-        let (rect, action) = card.show(ui, area, id, revision, tracks, selected);
+        let panel = &mut view.panels[crate::workspace_panels::VOLTAGE_DROP];
+        let (rect, action) = card.show(ui, panel, canvas, dock, id, revision, tracks, selected);
         match action {
             Action::None => {}
             Action::Rebind if idle => {
