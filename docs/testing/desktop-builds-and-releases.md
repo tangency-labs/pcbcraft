@@ -8,7 +8,7 @@ release workflows reuse the same packaging jobs.
 | Target | Package |
 | --- | --- |
 | Linux x86-64 | AppImage, RPM, DEB, and portable tarball with the editor and CLI, built on Ubuntu 22.04 |
-| Windows x64 | Portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC |
+| Windows x64 | Portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC. Releases carry it a second time as `-windows-x64-portable.zip`, the name ArtCraft Launcher looks for |
 | macOS Apple silicon | DMG with `PCBCraft.app` and its bundled CLI |
 
 The desktop package shares one engine between the editor and CLI. Keep
