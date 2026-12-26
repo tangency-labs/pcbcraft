@@ -935,24 +935,33 @@ impl<'a> BoardCopper<'a> {
 
     /// Include the entire routed island behind a filled contact, not just its first
     /// touched track. Return the memberships with vias so a batch scan can skip the rest.
-    pub(crate) fn index_via_nets(&mut self, memberships: &BTreeMap<Uuid, usize>) -> BTreeSet<usize> {
+    pub(crate) fn index_via_nets(&mut self, memberships: &BTreeMap<Uuid, usize>) -> Result<BTreeSet<usize>, CommandError> {
         if let Some(fill) = &self.fill {
+            // Browser v1 carries the contacts and members but not island_component.
+            // Use those same inputs on both paths to retain front-end parity.
+            let invalid = || CommandError::Unavailable("Fill contact has no corresponding copper object.".into());
+            let mut roots = vec![None; self.geometry.items.len()];
+            for (root, nodes) in fill.members.iter().enumerate() {
+                for &node in nodes {
+                    *roots.get_mut(node).ok_or_else(invalid)? = Some(root);
+                }
+            }
             let mut seen = BTreeSet::new();
-            for (z, zone) in fill.zones.iter().enumerate() {
+            for zone in &fill.zones {
                 let Some(&net) = memberships.get(&zone.net) else { continue };
-                for i in 0..zone.islands.len() {
-                    if let Some(fill::IslandComponent::Copper(root)) = fill.island_component(z, i)
-                        && seen.insert((net, root))
-                    {
+                for &node in zone.islands.iter().flat_map(|island| &island.contacts) {
+                    let root = roots.get(node).copied().flatten().ok_or_else(invalid)?;
+                    if seen.insert((net, root)) {
                         self.by_membership.entry(net).or_default().extend(&fill.members[root]);
                     }
                 }
             }
         }
-        self.by_membership
+        Ok(self
+            .by_membership
             .iter()
             .filter_map(|(&net, nodes)| nodes.iter().any(|&node| self.geometry.items[node].kind == ObjectKind::Via).then_some(net))
-            .collect()
+            .collect())
     }
 
     /// Every authored zone with its outline material, built on the first call. A refused

@@ -556,6 +556,17 @@ fn fill_snapshot_controls_both_pad_entries_and_pour_checks() {
     assert_eq!(ready["pad_entries"], 1);
     assert!(ready["vias_unchecked_reason"].is_null());
     assert_eq!(ready["via_transitions_checked"], 0, "only one contacted layer");
+
+    // With only the back route, the front contact must come from this same fill.
+    let track = view(&session).tracks()[0].id;
+    session.apply(crate::board::track::DELETE_TRACKS, &json!({"board":board,"tracks":[track],"expected_revision":session.revision()})).unwrap();
+    let back = copper_layers(&session)[1];
+    session.apply(ADD_TRACKS, &json!({"layer":back,"points":[at,end],"width_nm":width,"expected_revision":session.revision()})).unwrap();
+    session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let changed = necks(&mut session);
+    assert_eq!(row(&changed, net)["via_transitions_checked"], 1);
+    assert_eq!(changed["via_transitions"][0]["detail"]["from_layer"], json!(layer));
+    assert_eq!(changed["via_transitions"][0]["detail"]["to_layer"], json!(back));
 }
 
 mod via_tests;

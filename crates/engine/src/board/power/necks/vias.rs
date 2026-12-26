@@ -87,8 +87,13 @@ pub(super) fn scan(
         return listed;
     }
     let lookup: BTreeMap<_, _> = view.vias().iter().map(|via| (via.id, via)).collect();
-    let mut copper = match BoardCopper::prepare_from(view, fill) {
-        Ok(copper) => copper,
+    let memberships = by_membership.iter().map(|(&member, &index)| (rows[index].net, member)).collect();
+    let prepared = BoardCopper::prepare_from(view, fill).and_then(|mut copper| {
+        let via_nets = copper.index_via_nets(&memberships)?;
+        Ok((copper, via_nets))
+    });
+    let (copper, via_nets) = match prepared {
+        Ok(prepared) => prepared,
         Err(error) => {
             for &index in by_membership.values() {
                 rows[index].vias.unchecked = Some(error.to_string());
@@ -96,8 +101,7 @@ pub(super) fn scan(
             return listed;
         }
     };
-    let memberships = by_membership.iter().map(|(&member, &index)| (rows[index].net, member)).collect();
-    for member in copper.index_via_nets(&memberships) {
+    for member in via_nets {
         let Some(&index) = by_membership.get(&member) else { continue };
         let row = &mut rows[index];
         let topology = match topology_in(&copper, member, Some(row.net), ZoneCopper::JoinFilled) {
