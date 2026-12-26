@@ -82,10 +82,15 @@ impl CircularPath {
         let (center, radius_nm, start_deg, sweep_deg) = match *geometry {
             Geometry::Circle { center, radius_nm } => (center, radius_nm, 0_i32, 360_i32),
             Geometry::Arc { center, radius_nm, start_degrees, sweep_degrees } => {
-                (center, radius_nm, i32::from(start_degrees).rem_euclid(360), i32::from(sweep_degrees))
+                // Transported arcs can wind repeatedly. Cuts cover one turn and extra
+                // revolutions retrace the same ink, so preserve only the first turn.
+                (center, radius_nm, i32::from(start_degrees).rem_euclid(360), i32::from(sweep_degrees).clamp(-360, 360))
             }
             _ => return None,
         };
+        if radius_nm <= 0 {
+            return None;
+        }
         let center = (center.x_nm as f64, center.y_nm as f64);
         let radius = radius_nm as f64;
         let end_deg = start_deg + sweep_deg;
@@ -696,4 +701,15 @@ pub(super) fn exterior_margin(
         best = best.min(margin);
     }
     Ok(best)
+}
+
+#[test]
+fn artwork_cuts_span_at_most_one_signed_turn() {
+    let center = Point { x_nm: 0, y_nm: 0 };
+    for sweep_degrees in [i16::MIN, -361, 361, i16::MAX] {
+        let arc = Geometry::Arc { center, radius_nm: 1_000_000, start_degrees: 90, sweep_degrees };
+        let curve = CircularPath::artwork(&arc).unwrap();
+        assert_eq!(curve.sweep, if sweep_degrees < 0 { -TAU } else { TAU });
+        assert_eq!(curve.lo_point, curve.hi_point);
+    }
 }

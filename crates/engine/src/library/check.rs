@@ -2892,7 +2892,9 @@ fn courtyard_findings(footprint: &FootprintCapture, work: &mut Budget, listing: 
     for (index, artwork) in footprint.artwork.iter().enumerate() {
         if artwork.purpose == GraphicPurpose::Fabrication {
             work.charge(graphic_work(&artwork.graphic.geometry))?;
-            if let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) {
+            // A rejected curve is not a polyline: paths() would draw even a negative radius.
+            if artwork.graphic.curve().is_some() {
+                let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) else { continue };
                 record(FabricationRef::Artwork { index }, curve.courtyard(&shapes, &exposed, work)?);
                 continue;
             }
@@ -3198,7 +3200,8 @@ fn silkscreen_findings(footprint: &FootprintCapture, work: &mut Budget, listing:
             work.charge(graphic_work(&artwork.graphic.geometry))?;
             let half = artwork.graphic.stroke_nm.max(0) as f64 / 2.;
             let closed = matches!(artwork.graphic.geometry, Geometry::Rectangle { .. } | Geometry::Polyline { closed: true, .. });
-            if let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) {
+            if artwork.graphic.curve().is_some() {
+                let Some(curve) = CircularPath::artwork(&artwork.graphic.geometry) else { continue };
                 arcs.push((curve, half));
             } else {
                 for path in artwork.graphic.paths() {
@@ -3303,9 +3306,11 @@ fn diagonal_stroke(points: &[Point]) -> Option<DiagonalStroke> {
         (gcd, rem) = (rem, gcd % rem);
     }
     let (x, y) = (dx / gcd, dy / gcd);
-    let intercept = |p: &Point| x * i128::from(p.y_nm) - y * i128::from(p.x_nm);
-    let c = intercept(&left);
-    points.iter().all(|p| intercept(p) == c).then_some(DiagonalStroke { line: (x, y, c), left, right })
+    // Transported points may span the full i64 range. An off-line point's intercept
+    // can exceed i128; fall back to the original path bounds instead of merging it.
+    let intercept = |p: &Point| x.checked_mul(i128::from(p.y_nm))?.checked_sub(y.checked_mul(i128::from(p.x_nm))?);
+    let c = intercept(&left)?;
+    points.iter().all(|p| intercept(p) == Some(c)).then_some(DiagonalStroke { line: (x, y, c), left, right })
 }
 
 fn merge_diagonal_strokes(
@@ -3487,6 +3492,9 @@ fn pin1_findings(footprint: &FootprintCapture, work: &mut Budget, listing: &mut 
     for artwork in &footprint.artwork {
         if matches!(artwork.purpose, GraphicPurpose::Silkscreen | GraphicPurpose::Fabrication) {
             work.charge(graphic_work(&artwork.graphic.geometry))?;
+            if artwork.graphic.curve().is_some_and(|curve| curve.radius_nm <= 0) {
+                continue;
+            }
             let paths = artwork.graphic.paths();
             if matches!(artwork.graphic.geometry, Geometry::Line { .. } | Geometry::Polyline { .. })
                 && let [path] = paths.as_slice()

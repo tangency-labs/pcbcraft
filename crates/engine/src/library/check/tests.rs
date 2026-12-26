@@ -4295,6 +4295,71 @@ fn non_convex_courtyard_representable_handoff_crossing_floor_is_evaluated() {
     }
 }
 
+#[test]
+fn transported_extreme_polyline_falls_back_to_mark_bounds() {
+    let fixture = fixture();
+    let points = [
+        Point { x_nm: i64::MIN, y_nm: i64::MIN },
+        Point { x_nm: i64::MAX, y_nm: i64::MAX - 1 },
+        Point { x_nm: i64::MIN, y_nm: i64::MAX },
+    ];
+    // The third point's intercept would overflow even though the endpoints' fit.
+    assert!(diagonal_stroke(&points).is_none());
+    for legacy in [true, false] {
+        let docs = edited(&fixture, |text| {
+            let mut value: Value = serde_json::from_str(text).unwrap();
+            if legacy {
+                value["silkscreen"] = json!([{ "points": points, "closed": false }]);
+            } else {
+                value["silkscreen"] = json!([]);
+                value["artwork"] = json!([{
+                    "purpose": "silkscreen",
+                    "graphic": { "geometry": { "type": "polyline", "points": points, "closed": false }, "stroke_nm": 150_000, "fill": "none" }
+                }]);
+            }
+            value.to_string()
+        });
+        let report = check(&Capture::from_documents(&docs, &Catalog::default()).unwrap());
+        assert!(rules(&report).contains(&RuleId::FootprintPin1Missing), "a box spanning the footprint is not a local mark");
+    }
+}
+
+#[test]
+fn transported_curves_skip_nonpositive_radii_and_retrace_only_one_turn() {
+    let fixture = fixture();
+    let run = |fabrication: Geometry, silk: Geometry| {
+        let docs = edited(&fixture, |text| {
+            let mut value: Value = serde_json::from_str(text).unwrap();
+            value["silkscreen"] = json!([]);
+            value["artwork"] = json!([
+                { "purpose": "fabrication", "graphic": { "geometry": fabrication, "stroke_nm": 100_000, "fill": "none" } },
+                { "purpose": "silkscreen", "graphic": { "geometry": silk, "stroke_nm": 100_000, "fill": "none" } }
+            ]);
+            value.to_string()
+        });
+        check(&Capture::from_documents(&docs, &Catalog::default()).unwrap())
+    };
+    let outside = Point { x_nm: -3_000_000, y_nm: 0 };
+    let on_pad = Point { x_nm: -500_000, y_nm: 0 };
+    for radius_nm in [0, -100_000] {
+        let circle = |center| Geometry::Circle { center, radius_nm };
+        let arc = |center| Geometry::Arc { center, radius_nm, start_degrees: 0, sweep_degrees: 90 };
+        for report in [run(circle(outside), circle(on_pad)), run(arc(outside), arc(on_pad))] {
+            assert_eq!(rules(&report), [RuleId::FootprintPin1Missing]);
+        }
+    }
+
+    // Centered on the left courtyard edge, the full turn reaches the left edge of pad 1.
+    for sweep_degrees in [360, -360, 361, -361, i16::MAX, i16::MIN] {
+        let arc = Geometry::Arc { center: Point { x_nm: -2_000_000, y_nm: 0 }, radius_nm: 1_250_000, start_degrees: 90, sweep_degrees };
+        let report = run(arc.clone(), arc);
+        let enclosure = report.findings().iter().find(|f| f.rule == RuleId::FootprintCourtyardEnclosure).unwrap();
+        assert_eq!(enclosure.measured.value, -1_250_000);
+        assert_eq!(enclosure.fabrication, [FabricationRef::Artwork { index: 0 }]);
+        assert_eq!(measured(&report, RuleId::PadSilkscreenOverlap), [("1".into(), -50_000)]);
+    }
+}
+
 /// Exceeding the native format limits for graphics, artwork or silkscreen is a capture error.
 #[test]
 fn oversized_graphics_artwork_or_silkscreen_is_an_error() {
