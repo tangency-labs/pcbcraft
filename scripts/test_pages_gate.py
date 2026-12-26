@@ -3,6 +3,7 @@ import ast
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -215,7 +216,45 @@ class PagesGateTests(unittest.TestCase):
             "linux-x86_64": "blacksmith-8vcpu-ubuntu-2204",
             "windows-x64": "blacksmith-8vcpu-windows-2025",
             "macos-aarch64": "blacksmith-6vcpu-macos-15",
+            "macos-x86_64": "macos-15-intel",
         })
+
+    @unittest.skipUnless(os.name == "posix" and shutil.which("bash") and shutil.which("sha256sum"),
+                         "requires Bash and sha256sum")
+    def test_release_draft_collects_and_checksums_intel_macos_assets(self):
+        release = WORKFLOW.with_name("release.yml")
+        script = shell_step(jobs(release)["draft"], "Verify checksums and collect release assets")
+        with tempfile.TemporaryDirectory(prefix="pcbcraft-release-assets-") as temporary:
+            root = Path(temporary)
+            packages = root / "packages"
+            assets = {
+                "linux-x86_64": (".AppImage", ".tar.gz", ".deb", ".rpm", "-cli.tar.gz"),
+                "windows-x64": (".zip", "-cli.zip"),
+                "macos-aarch64": (".dmg", "-cli.zip"),
+                "macos-x86_64": (".dmg", "-cli.zip"),
+            }
+            for platform, suffixes in assets.items():
+                directory = packages / f"pcbcraft-release-{platform}"
+                directory.mkdir(parents=True)
+                for suffix in suffixes:
+                    path = directory / f"pcbcraft-0.3.0-{platform}{suffix}"
+                    path.write_text(platform, encoding="utf-8")
+                subprocess.run(["bash", "-c", "sha256sum -- * > SHA256SUMS.txt"], cwd=directory, check=True)
+
+            result = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+                                    cwd=root, env={**os.environ, "RELEASE_VERSION": "0.3.0"},
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            published = {path.name for path in (root / "release").iterdir()}
+            for filename in (
+                "pcbcraft-0.3.0-macos-x86_64.dmg",
+                "pcbcraft-0.3.0-macos-x86_64-cli.zip",
+                "pcbcraft-macos-x86_64.dmg",
+                "pcbcraft-macos-x86_64-cli.zip",
+            ):
+                self.assertIn(filename, published)
+            subprocess.run(["sha256sum", "--check", "--strict", "SHA256SUMS.txt"],
+                           cwd=root / "release", check=True, capture_output=True)
 
     def revision_check(self, *, latest="42\tv0.1.1", tagged="a" * 40, failed="", release_id="42"):
         """Exercise the final release check with a local stand-in for GitHub."""

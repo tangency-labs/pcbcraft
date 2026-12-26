@@ -153,7 +153,7 @@ jobs:
       - name: Verify checksums and collect release assets
         shell: bash
         run: |
-          for platform in linux-x86_64 windows-x64 macos-aarch64; do
+          for platform in linux-x86_64 windows-x64 macos-aarch64 macos-x86_64; do
             (cd "packages/pcbcraft-release-$platform" && sha256sum --check --strict SHA256SUMS.txt)
           done
           mkdir release
@@ -166,9 +166,14 @@ jobs:
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64.zip" \
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64-cli.zip" \
             "packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64.dmg" \
+            "packages/pcbcraft-release-macos-x86_64/pcbcraft-$RELEASE_VERSION-macos-x86_64.dmg" \
             release/
           # Only signed, notarized Mac builds produce this optional ZIP.
           mac_cli="packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64-cli.zip"
+          if [[ -f "$mac_cli" ]]; then
+            cp -- "$mac_cli" release/
+          fi
+          mac_cli="packages/pcbcraft-release-macos-x86_64/pcbcraft-$RELEASE_VERSION-macos-x86_64-cli.zip"
           if [[ -f "$mac_cli" ]]; then
             cp -- "$mac_cli" release/
           fi
