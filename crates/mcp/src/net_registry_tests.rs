@@ -2054,6 +2054,7 @@ fn voltage_drop_shares_live_and_headless_reports() {
     assert_eq!(quality["finding_total"], 0, "{}", quality["findings"]);
 }
 
+/// Live and headless placement and swap reports agree without advancing the project revision.
 #[test]
 fn placement_report_shares_live_and_headless_reports() {
     use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, board::placement_report::PLACEMENT_REPORT};

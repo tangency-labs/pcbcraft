@@ -25,6 +25,11 @@ use crate::schematic::{Point, SymbolDefinition};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+mod job;
+use job::Inputs;
+pub use job::Job;
 
 /// The read-only command that proposes length-saving pin and gate swaps.
 pub const PROPOSE_SWAPS: &str = "pcb.propose_swaps";
@@ -152,20 +157,20 @@ type PadIsland = (Point, Option<JumperIsland>);
 #[cfg(test)]
 pub(super) fn spanning_length_nm(points: &[Point]) -> i64 {
     let items: Vec<PadIsland> = points.iter().map(|&point| (point, None)).collect();
-    spanning_length_islands_nm(&items)
+    spanning_length_islands_nm(&items, &AtomicBool::new(false)).unwrap()
 }
 
 /// Exact Euclidean minimum spanning tree length over placed pad islands, each edge rounded to
 /// the nearest nanometre as [`airwire_length_nm`] rounds an airwire. Pads sharing the same
 /// `Some(island)` (internally jumpered pads on one footprint) are already joined at 0 nm.
-fn spanning_length_islands_nm(points: &[PadIsland]) -> i64 {
+fn spanning_length_islands_nm(points: &[PadIsland], cancel: &AtomicBool) -> Result<i64, Exhausted> {
     struct Outside {
         point: Point,
         island: Option<JumperIsland>,
         distance: DistSq,
         near: Point,
     }
-    let Some(&(first_point, first_island)) = points.first() else { return 0 };
+    let Some(&(first_point, first_island)) = points.first() else { return Ok(0) };
     let mut tree = vec![first_point];
     let mut outside = Vec::with_capacity(points.len().saturating_sub(1));
     for &(point, island) in &points[1..] {
@@ -176,6 +181,9 @@ fn spanning_length_islands_nm(points: &[PadIsland]) -> i64 {
         }
     }
     for &in_tree in &tree[1..] {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Exhausted);
+        }
         for item in &mut outside {
             let candidate = dist_sq(in_tree, item.point);
             if candidate < item.distance {
@@ -186,6 +194,9 @@ fn spanning_length_islands_nm(points: &[PadIsland]) -> i64 {
     }
     let mut total = 0_i64;
     while let Some(index) = outside.iter().enumerate().min_by_key(|(_, item)| item.distance).map(|(index, _)| index) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Exhausted);
+        }
         let joined = outside.swap_remove(index);
         total += airwire_length_nm(joined.near, joined.point);
         let mut added = vec![joined.point];
@@ -209,7 +220,7 @@ fn spanning_length_islands_nm(points: &[PadIsland]) -> i64 {
             }
         }
     }
-    total
+    Ok(total)
 }
 
 /// Pads on any island that carries routed copper, a zone contact or more than one pad.
@@ -239,24 +250,43 @@ fn propagate_jumper_routed(routed: &mut BTreeSet<(String, String)>, jumpers: &BT
     }
 }
 
+/// Bound each contact pass independently of the later search. Never classify a moving pad
+/// using partially joined roots, even when the caller explicitly includes routed terminals.
+const MAX_CONTACT_WORK: usize = 50_000_000;
+
+/// Check cancellation between batches of the island builder's indexed or pairwise walk.
+fn walk_contacts(inputs: &Inputs, budget: usize, mut step: impl FnMut(usize) -> bool) -> Result<(), String> {
+    let mut remaining = budget;
+    while remaining > 0 {
+        inputs.checkpoint()?;
+        let batch = remaining.min(256);
+        if step(batch) {
+            return Ok(());
+        }
+        remaining -= batch;
+    }
+    Err(format!("Swap proposals require more than {budget} copper contact work units in one pass"))
+}
+
 /// Include contacts with tracks, vias, arcs, direct pad overlaps (respecting intentional net
 /// ties), internal footprint jumpers and zone fills even if a pad is the only object on a filled
 /// island. On zoned boards, capture one ready fill so copper and zone contacts come from the
 /// same snapshot, refusing pending, unfilled or failed fills rather than deciding from partial
 /// copper. On zero-zone boards, enforce the same pad-group and post-machining checks before
 /// building lands so invalid pad copper or groups fail closed.
-fn routed_pads(view: BoardView<'_>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>) -> Result<BTreeSet<(String, String)>, String> {
-    let mut routed = if !view.zones().is_empty() {
-        let (_, observation) = view.observe_zone_fill();
+fn routed_pads(view: BoardView<'_>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>, inputs: &Inputs) -> Result<BTreeSet<(String, String)>, String> {
+    inputs.checkpoint()?;
+    let mut routed = if let Some(observation) = &inputs.fill {
         let fill = match observation {
             FillObservation::Ready { fill, .. } => fill,
             FillObservation::Pending => return Err("zone fill unavailable for swap proposals".into()),
             FillObservation::Suppressed => return Err("copper pours are removed; pour copper before proposing swaps".into()),
-            FillObservation::Failed { message, .. } => return Err(message),
+            FillObservation::Failed { message, .. } => return Err(message.clone()),
         };
         let mut wired = BTreeSet::new();
         for (z, zone) in fill.zones.iter().enumerate() {
             for i in 0..zone.islands.len() {
+                inputs.checkpoint()?;
                 if let IslandComponent::Copper(root) = fill.island_component(z, i).ok_or("missing zone contact information")? {
                     wired.insert(root);
                 }
@@ -266,11 +296,18 @@ fn routed_pads(view: BoardView<'_>, jumpers: &BTreeMap<u64, Vec<JumperSet<'_>>>)
     } else {
         view.require_pad_group_drc_support()?;
         view.require_post_machining_support()?;
+        inputs.checkpoint()?;
         let lands = lands(view);
         lands.iter().try_for_each(Land::validate_material)?;
+        inputs.checkpoint()?;
         let items = CopperItems { lands: &lands, tracks: view.tracks(), vias: view.vias(), arcs: view.arc_tracks() };
         let ties = DirectPadTies::capture(view);
-        let (copper, _) = IslandBuilder::complete_with_arcs(items, Some(&ties))?.finish_with_arcs(items);
+        let mut builder = IslandBuilder::try_with_arcs(items)?;
+        walk_contacts(inputs, MAX_CONTACT_WORK, |batch| builder.step(batch))?;
+        builder.begin_pad_contacts();
+        builder.install_direct_pad_ties(&lands, &ties);
+        walk_contacts(inputs, MAX_CONTACT_WORK, |batch| builder.step_pads(lands.len(), batch))?;
+        let (copper, _) = builder.finish_with_arcs(items);
         routed_from_copper(&copper, BTreeSet::new())
     };
     propagate_jumper_routed(&mut routed, jumpers);
@@ -434,14 +471,25 @@ fn pair_slots(definition: &SymbolDefinition) -> usize {
 /// Reject stale connectivity by terminal identity, not display name. Do not estimate a
 /// partial net if any of its endpoints is unresolved. Propagate that failure to all
 /// participants of the net, but not to unrelated nets on their other components.
-fn mapping_failures(project: &crate::Project, accepted: &Baseline) -> Result<BTreeMap<u64, SkipReason>, String> {
+fn mapping_failures(project: &crate::Project, accepted: &Baseline, inputs: &Inputs) -> Result<BTreeMap<u64, SkipReason>, String> {
+    use crate::authoring::remap::{MAX_PREVIEW_GRAPH_TEXT_BYTES, MAX_PREVIEW_GRAPH_WORK, check_preview_graph};
     let board = &project.board;
-    let current = Baseline::proposed(project, &Baseline::current_choices(project), accepted.source.clone())?;
+    inputs.checkpoint()?;
+    // Apply the same whole-project graph admission as pin-remap previews, warm or cold.
+    check_preview_graph(project).map_err(|_| {
+        format!("Swap proposal exceeds connectivity limits ({MAX_PREVIEW_GRAPH_WORK} graph units or {MAX_PREVIEW_GRAPH_TEXT_BYTES} text bytes)")
+    })?;
+    inputs.checkpoint()?;
+    let choices = Baseline::current_choices(project);
+    inputs.checkpoint()?;
+    let current = Baseline::proposed(project, &choices, accepted.source.clone())?;
+    inputs.checkpoint()?;
     if (current.project, current.board) != (accepted.project, accepted.board) {
         return Err("accepted mapping belongs to another board".into());
     }
     let mut failures = BTreeMap::new();
     for (&id, part) in &accepted.components {
+        inputs.checkpoint()?;
         let Some(live) = current.components.get(&id) else {
             failures.insert(id, SkipReason::StaleMapping);
             continue;
@@ -502,7 +550,8 @@ fn mapping_failures(project: &crate::Project, accepted: &Baseline) -> Result<BTr
     Ok(invalid)
 }
 
-/// The search ran out of its work budget.
+/// Stop searching on budget exhaustion or cancellation. Canceled jobs discard the entire reply.
+#[derive(Debug)]
 struct Exhausted;
 
 /// One net's length before and after an exchange: `(net, before, after)`.
@@ -540,6 +589,7 @@ type Committed = Vec<(usize, Evaluation)>;
 /// bound to their physical terminals whenever those terminals are unwired.
 struct Search<'a> {
     view: BoardView<'a>,
+    cancel: &'a AtomicBool,
     nets: &'a [NetState],
     /// Per footprint: pad number -> connected internal jumper set index.
     jumper_of: BTreeMap<u64, BTreeMap<&'a str, usize>>,
@@ -638,7 +688,7 @@ impl Search<'_> {
         if self.work > self.budget {
             return Err(Exhausted);
         }
-        let length = spanning_length_islands_nm(&points);
+        let length = spanning_length_islands_nm(&points, self.cancel)?;
         self.pad_only_lengths.entry(component).or_default().insert(physical.to_owned(), length);
         Ok(length)
     }
@@ -658,7 +708,7 @@ impl Search<'_> {
         if self.work > self.budget {
             return Err(Exhausted);
         }
-        Ok(spanning_length_islands_nm(&points))
+        spanning_length_islands_nm(&points, self.cancel)
     }
 
     /// The committed length of one net, measured once.
@@ -727,6 +777,9 @@ impl Search<'_> {
         loop {
             let mut best: Option<(i64, usize, Evaluation)> = None;
             for (index, candidate) in candidates.iter().enumerate() {
+                if self.cancel.load(Ordering::Relaxed) {
+                    return Err((committed, Exhausted));
+                }
                 if candidate.pairs.iter().any(|(a, b)| used.contains(a) || used.contains(b)) {
                     continue;
                 }
@@ -767,7 +820,7 @@ impl BoardView<'_> {
     /// always cover every proposal. A board without accepted connectivity, or with teardrops,
     /// is `unavailable`.
     pub fn propose_swaps(self, footprints: Option<&BTreeSet<u64>>, include_routed: bool, limit: usize) -> Result<SwapProposals, crate::CommandError> {
-        self.propose_swaps_within(footprints, include_routed, limit, MAX_SEARCH_WORK)
+        self.propose_swaps_within(footprints, include_routed, limit, MAX_SEARCH_WORK, &Inputs::capture(self).1)
     }
 
     /// [`Self::propose_swaps`] with an explicit work budget.
@@ -777,6 +830,7 @@ impl BoardView<'_> {
         include_routed: bool,
         limit: usize,
         budget: u64,
+        inputs: &Inputs,
     ) -> Result<SwapProposals, crate::CommandError> {
         self.require_no_teardrops().map_err(crate::CommandError::Unavailable)?;
         let project = self.project();
@@ -786,9 +840,10 @@ impl BoardView<'_> {
             .as_ref()
             .filter(|_| self.has_accepted_connectivity())
             .ok_or_else(|| crate::CommandError::Unavailable("board has no accepted connectivity".into()))?;
-        let invalid = mapping_failures(project, baseline).map_err(crate::CommandError::Unavailable)?;
+        let invalid = mapping_failures(project, baseline, inputs).map_err(crate::CommandError::Unavailable)?;
+        inputs.checkpoint().map_err(crate::CommandError::Unavailable)?;
         let jumpers = accepted_jumpers(self);
-        let routed = routed_pads(self, &jumpers).map_err(crate::CommandError::Unavailable)?;
+        let routed = routed_pads(self, &jumpers, inputs).map_err(crate::CommandError::Unavailable)?;
         let reference = |footprint: &Footprint| footprint.reference_on(project).map(str::to_owned);
 
         let mut skipped = Vec::new();
@@ -809,6 +864,7 @@ impl BoardView<'_> {
         let mut remaining = MAX_PAIR_SLOTS;
         let mut complete = true;
         for footprint in board.footprints() {
+            inputs.checkpoint().map_err(crate::CommandError::Unavailable)?;
             if footprint.component == 0 || footprints.is_some_and(|set| !set.contains(&footprint.id)) {
                 continue;
             }
@@ -892,6 +948,7 @@ impl BoardView<'_> {
         }
         let mut search = Search {
             view: self,
+            cancel: &inputs.cancel,
             nets: &baseline.nets,
             jumper_of,
             single_land_jumpered,
@@ -913,6 +970,7 @@ impl BoardView<'_> {
                 Ok(committed) => (committed, false),
                 Err((committed, Exhausted)) => (committed, true),
             };
+            inputs.checkpoint().map_err(crate::CommandError::Unavailable)?;
             for (index, evaluation) in committed {
                 let Some(candidate) = candidates.get(index) else { continue };
                 let nets = search.net_of.get(&footprint.component);
@@ -973,6 +1031,13 @@ impl crate::Session {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| crate::CommandError::Unavailable("Board unavailable.".into()))?;
+        view.swap_reply(params, self.revision(), &Inputs::capture(view).1)
+    }
+}
+
+impl BoardView<'_> {
+    /// Resolve placements and assemble the same report on a native worker or a headless caller.
+    fn swap_reply(self, params: &Value, revision: u64, inputs: &Inputs) -> Result<Value, crate::CommandError> {
         let limit = params.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |limit| limit as usize);
         let include_routed = params.get("include_routed").and_then(Value::as_bool).unwrap_or(false);
         let footprints = match params.get("footprints").and_then(Value::as_array) {
@@ -981,21 +1046,22 @@ impl crate::Session {
                 ids.iter()
                     .map(|id| {
                         let id = id.as_str().unwrap_or_default();
-                        view.placement(id)
+                        self.placement(id)
                             .map(|placement| placement.id)
                             .ok_or_else(|| crate::CommandError::NotFound(format!("unknown footprint `{id}`")))
                     })
                     .collect::<Result<BTreeSet<u64>, _>>()?,
             ),
         };
-        let report = view.propose_swaps(footprints.as_ref(), include_routed, limit)?;
+        let report = self.propose_swaps_within(footprints.as_ref(), include_routed, limit, MAX_SEARCH_WORK, inputs)?;
+        inputs.checkpoint().map_err(crate::CommandError::Unavailable)?;
         let mut value = serde_json::to_value(&report).map_err(|error| crate::CommandError::Unavailable(error.to_string()))?;
         value["version"] = json!(REPORT_VERSION);
-        value["board"] = json!(board.board);
+        value["board"] = json!(self.target.board);
         value["limit"] = json!(limit);
         value["include_routed"] = json!(include_routed);
         value["footprint_filter"] = params.get("footprints").cloned().unwrap_or(Value::Null);
-        Ok(json!({"revision": self.revision(), "swap_proposals": value}))
+        Ok(json!({"revision": revision, "swap_proposals": value}))
     }
 }
 

@@ -273,7 +273,16 @@ is for estimation only, and does not change copper. On boards with zones, the qu
 captures one ready fill; if pours are pending, removed or failed, or zone contacts cannot
 be resolved, the query is unavailable. On zero-zone boards, invalid pad copper, invalid
 net ties, conflicting or unassigned internal jumpers, and unsupported post-machining are
-refused as `unavailable`.
+refused as `unavailable`. The routed contact walk and direct pad contact walk each
+have a separate limit of 50,000,000 work units (including index visits and pair
+checks). Exceeding either returns `unavailable` rather than treating a partially
+checked pad as unrouted. Neither `limit` nor `footprints` narrows these board-wide
+checks.
+
+Before reconstructing connectivity, the query applies the pin-remap preview's
+whole-project graph limits: 1,048,576 modeled input and fanout units and 64 MiB of
+modeled path and name text. Exceeding a limit returns `unavailable`, whether or
+not the graph was cached. These are input limits, not wall-clock estimates.
 
 The reply's `swap_proposals` holds:
 

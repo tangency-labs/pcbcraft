@@ -924,7 +924,14 @@ placed pad islands, not routed length. Each proposal shows the terminal assignme
 affected nets and saving after the preceding proposals. Check `complete` and the
 `omitted` counts for search and output limits. Set `include_routed` to `true` to
 include estimates for routed pins. The command is read-only, headless or live; it
-never changes copper. See [Swap proposals](pcb/board-ratsnest.md#swap-proposals).
+never changes copper.
+
+On desktop, live requests share the board-check worker slot. Connectivity checks,
+copper preparation and estimation run on a snapshot, even for one footprint or
+one row. A second check can return `busy` while the first finishes or cancels.
+A disconnect or timeout cancels the read; a changed project or invalidated fill
+can return `stale_revision`. Retry against the current board. See
+[Swap proposals](pcb/board-ratsnest.md#swap-proposals).
 
 ## Desktop diagnostic logs
 

@@ -475,16 +475,99 @@ fn incomplete_gate_is_skipped() {
     assert_eq!(result.skipped.rows[0].reason, SkipReason::IncompatibleMapping);
 }
 
+/// Snapshot reads preserve the headless report and discard results canceled before or after work.
+#[test]
+fn swap_proposal_job_checks_cancellation_and_matches_headless() {
+    let mut fixture = crosswise();
+    let params = json!({"limit":1,"footprints":[fixture.footprint]});
+    let expected = fixture.session.execute(PROPOSE_SWAPS, &params).unwrap();
+    let mut cold = fixture.session.project().unwrap().clone();
+    cold.named_graph = std::sync::Arc::default();
+    fixture.session.project = Some(std::sync::Arc::new(cold));
+    let mut job = fixture.session.swap_proposal_job(&params).unwrap();
+    assert!(job.source().is_current(&fixture.session));
+    assert_eq!(job.progress().completed, 0);
+    job.run();
+    assert_eq!(job.take_result().unwrap().unwrap(), expected);
+    assert!(fixture.session.project().unwrap().named_graph.get().is_none(), "the editor's graph must stay cold");
+    assert!(job.take_result().is_none());
+    for before in [true, false] {
+        let mut job = fixture.session.swap_proposal_job(&params).unwrap();
+        let cancel = job.cancellation();
+        cancel.store(before, Ordering::Relaxed);
+        job.run();
+        assert_eq!(job.progress().completed, usize::from(!before));
+        cancel.store(true, Ordering::Relaxed);
+        assert!(job.take_result().is_none());
+    }
+}
+
+/// A small filtered query still admits the whole project before it builds current connectivity.
+/// Repeated names alone cross the preview graph's conservative collision allowance.
+#[test]
+fn swap_proposal_refuses_dense_graph_before_reconstruction() {
+    use std::sync::Arc;
+    let mut fixture = crosswise();
+    let mut project = fixture.session.project().unwrap().clone();
+    let sheet = &mut Arc::make_mut(&mut project.sheets)[0];
+    sheet.net_labels = Arc::new(
+        (0..crate::net_labels::MAX_LABELS)
+            .map(|index| crate::net_labels::Label {
+                id: 20_000 + index as u64,
+                name: "REPEATED".into(),
+                style: crate::net_labels::Style::Local,
+                shape: None,
+                at: at(index as i64 * MM, 0),
+                rotation: 0,
+                text: None,
+            })
+            .collect(),
+    );
+    sheet.connectivity = Arc::default();
+    project.named_graph = Arc::default();
+    fixture.session.project = Some(Arc::new(project));
+    let params = json!({"limit":1,"footprints":[fixture.footprint]});
+    let mut job = fixture.session.swap_proposal_job(&params).unwrap();
+    job.run();
+    let refusal = job.take_result().unwrap().unwrap_err();
+    assert_eq!(refusal.code(), ErrorCode::Unavailable);
+    assert!(refusal.to_string().contains("graph units"), "{refusal}");
+    assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &params).unwrap_err().to_string(), refusal.to_string());
+    assert!(fixture.session.project().unwrap().named_graph.get().is_none());
+}
+
+/// A contact pass uses its exact allowance and checks the cancellation flag before another batch.
+#[test]
+fn swap_proposal_contact_walk_stops_at_budget_or_cancellation() {
+    let fixture = crosswise();
+    let (_, inputs) = Inputs::capture(fixture.view());
+    let mut batches = Vec::new();
+    let exhausted = walk_contacts(&inputs, 257, |batch| {
+        batches.push(batch);
+        false
+    });
+    assert!(exhausted.unwrap_err().contains("contact work"));
+    assert_eq!(batches, [256, 1]);
+    let canceled = walk_contacts(&inputs, MAX_CONTACT_WORK, |batch| {
+        batches.push(batch);
+        inputs.cancel.store(true, Ordering::Relaxed);
+        false
+    });
+    assert!(canceled.unwrap_err().contains("canceled"));
+    assert_eq!(batches, [256, 1, 256]);
+}
+
 /// A search that runs out of work keeps what it found and says it stopped.
 #[test]
 fn exhausted_search_is_marked_incomplete() {
     let fixture = crosswise();
-    let stopped = fixture.view().propose_swaps_within(None, false, DEFAULT_LIMIT, 1).unwrap();
+    let (_, inputs) = Inputs::capture(fixture.view());
+    let stopped = fixture.view().propose_swaps_within(None, false, DEFAULT_LIMIT, 1, &inputs).unwrap();
     assert!(!stopped.complete);
     assert!(stopped.incomplete_reason.as_deref().is_some_and(|reason| reason.contains("stopped")));
     assert!(stopped.proposals.rows.is_empty());
     assert_eq!(stopped.totals, SwapTotals::default());
-    let finished = fixture.view().propose_swaps_within(None, false, DEFAULT_LIMIT, MAX_SEARCH_WORK).unwrap();
+    let finished = fixture.view().propose_swaps_within(None, false, DEFAULT_LIMIT, MAX_SEARCH_WORK, &inputs).unwrap();
     assert!(finished.complete && finished.incomplete_reason.is_none());
     assert_eq!(finished.proposals.rows.len(), 1);
     assert_eq!(fixture.quad, fixture.session.project().unwrap().symbols()[0].component);
@@ -622,8 +705,15 @@ fn zone_only_contact_requires_ready_fill_and_marks_member_routed() {
     assert_eq!(rows[0]["routed"], true);
     assert_eq!(rows[0]["drop_nm"], 20 * MM);
 
-    // Explicitly removed pours are refused as unavailable.
+    // A completed snapshot report cannot survive unfill, even at the same authored revision.
+    let mut job = fixture.session.swap_proposal_job(&json!({"include_routed":true})).unwrap();
+    job.run();
+    assert_eq!(job.progress().completed, 1);
+    assert!(job.source().is_current(&fixture.session));
     fixture.session.execute(super::super::fill::UNFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(job.source().revision(), fixture.session.revision());
+    assert!(!job.source().is_current(&fixture.session));
+    assert!(job.take_result().is_none());
     assert_eq!(fixture.session.execute(PROPOSE_SWAPS, &json!({})).unwrap_err().code(), ErrorCode::Unavailable);
 }
 
@@ -654,7 +744,7 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
 
     let tied_view = project.board_view(target).unwrap();
     assert!(tied_view.filled_zones().is_none());
-    assert!(routed_pads(tied_view, &accepted_jumpers(tied_view)).unwrap().is_empty());
+    assert!(routed_pads(tied_view, &accepted_jumpers(tied_view), &Inputs::capture(tied_view).1).unwrap().is_empty());
     let tied = tied_view.propose_swaps(None, false, DEFAULT_LIMIT).unwrap();
     assert_eq!(tied.proposals.rows.len(), 1);
     assert_eq!((tied.proposals.rows[0].from.as_str(), tied.proposals.rows[0].to.as_str()), ("a", "b"));
@@ -664,7 +754,7 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
     let board = std::sync::Arc::make_mut(&mut project.board);
     std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap()).net_ties.clear();
     let untied_view = project.board_view(target).unwrap();
-    let untied_routed = routed_pads(untied_view, &accepted_jumpers(untied_view)).unwrap();
+    let untied_routed = routed_pads(untied_view, &accepted_jumpers(untied_view), &Inputs::capture(untied_view).1).unwrap();
     assert!(untied_routed.contains(&(fixture_fixed.footprint.clone(), "13".into())));
     assert!(untied_routed.contains(&(fixture_fixed.footprint.clone(), "14".into())));
 
@@ -679,7 +769,7 @@ fn intentional_direct_pad_tie_stays_separate_without_ready_fill() {
     definition.pads.iter_mut().find(|pad| pad.number == "14").unwrap().center = pad_center(1);
     definition.net_ties = vec![Group { id: "tie".into(), pads: vec!["1".into(), "14".into()] }];
     let moving_view = project.board_view(target).unwrap();
-    assert!(routed_pads(moving_view, &accepted_jumpers(moving_view)).unwrap().is_empty());
+    assert!(routed_pads(moving_view, &accepted_jumpers(moving_view), &Inputs::capture(moving_view).1).unwrap().is_empty());
     for include_routed in [false, true] {
         let report = moving_view.propose_swaps(None, include_routed, DEFAULT_LIMIT).unwrap();
         assert!(report.proposals.rows.is_empty(), "{report:#?}");
