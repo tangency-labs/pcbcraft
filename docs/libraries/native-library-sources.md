@@ -642,8 +642,10 @@ module records.
 ## Check library items
 
 `library.check` explains footprint and package-map defects that strict loading,
-the editors and publication refuse, and measures each land against the
-annular-ring and paste area-ratio limits of the published standards. It also warns when terminals that do not
+the editors and publication refuse, and checks footprint lands, courtyards,
+silkscreen overlaps and pin-1 markers against the published standards
+(annular-ring, paste area-ratio, courtyard enclosure, silkscreen clearance and
+pin-1 identification limits). It also warns when terminals that do not
 belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
@@ -653,7 +655,7 @@ and the in-app Assistant do not offer the synchronous command.
 
 In the desktop **Parts Library**, open **Manage**, select a registered native
 folder, and choose **Check library**. The report lists the rule, exact item and
-pad, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
+pad, fabrication item, hole, terminal or symbol contact, measured value, limit and standard clause when present. Hover over a clipped row for its
 full text. The desktop reads the folder on a worker and uses the same checker
 with default options. **Cancel check** discards the result and stops between
 bounded operations; an OS file read already in progress must return first. A
@@ -707,14 +709,15 @@ real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
 unresolved reference, more than 1024 pads in one footprint, more than 128
-non-plated holes in one footprint, or more than 64
-packages in one part or 1024 terminals or pads in one package also return
+non-plated holes, 64 technical rectangles, 256 artwork objects or 64 silkscreen
+paths in one footprint, or more than 64 packages in one part or 1024 terminals
+or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
 One check also has an aggregate limit of 1,073,741,824 work units (32 work units
 per byte of the 32 MiB native source limit). Work units account for captured
-entries and text, counting every mapping occurrence and each traversal of the
-symbol terminals. A footprint is indexed by pad number once per exact capture.
+entries and text, counting every mapping occurrence, each traversal of the
+symbol terminals and the geometry preparation and overlap checks. A footprint is indexed by pad number once per exact capture.
 Each resolved symbol is decoded once, and its terminal list is shared by the
 packages that reference it. Symbol-backed packages also account for each distinct
 pad they check for coverage. The checker charges and packs the assignments of one
@@ -723,10 +726,9 @@ A part's identity (its reference, file path and symbol reference) is charged
 once per part, not once per package. The densest element, a mapping entry with
 one-character terminal and pad, costs 21.6 work units per byte, so a library's
 own text costs at most 22 work units per byte, about 738 million units at
-32 MiB. Any library that loads natively therefore fits in one check, including
-desktop **Check library** on a registered folder, with at least 335 million
-units left for the catalog definitions it references (roughly 900 distinct
-1,024-pad footprints). In release builds, full 32 MiB libraries used at most
+32 MiB, before the geometry checks and referenced catalog definitions. A complex
+set of footprints can exhaust the work budget even when its source bytes fit.
+In earlier release measurements, full 32 MiB libraries used at most
 18.71 work units per byte (packages mapping each of 1,024 terminals to its own
 pad) and 6.61 with the longest IDs and file names the formats allow. On the Linux
 release fixtures, the dense mapping check added 91 MiB of peak resident memory,
@@ -768,7 +770,10 @@ footprint, part or symbol reference and a `source` whose `kind` is `document` wi
 `path`, `draft` or `catalog`; a `hole` has its authored index and the surrounding pad `number`; a `contact` also has the symbol `unit`, the shared
 position `at_nm` and the `terminals` there, each with its pin number `terminal`, its
 `name` (or null) and its `electrical_type`),
-the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), the
+the authored pad `occurrences` it involves (`index` and 1-based `ordinal`), any
+protruding `fabrication` items (`kind` is `graphic` or `artwork`; `index` is the
+zero-based position in `graphics` or `artwork`, respectively, counting all purposes;
+for drafts, count outlines or artwork separately in primitive-ID order), the
 `measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
 inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
 strict minimum) and its `basis`. Units are `count`, `nm` or `per_mille` (thousandths). A
@@ -784,10 +789,13 @@ the `condition` the limit applies to.
 | `package.pad.not_in_footprint` | A package names a pad number its footprint does not have. |
 | `package.pad.repeated` | A package assigns the same pad number more than once. |
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
-| `footprint.courtyard.missing` | A footprint with `courtyard_required: true` and at least one pad draws no courtyard outline. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
 | `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
+| `footprint.courtyard.missing` | A footprint with pads has no closed, positive-area courtyard outline, whether or not `courtyard_required` is set (IPC-7351 2005, 3.1.5.4). |
+| `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
+| `pad.silkscreen.overlap` | Exposed mounting-side copper overlaps footprint silkscreen ink (IPC-2221A 2003, 4.6). |
+| `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
 
 The checker compares before rounding down reported rings to whole nanometres
 and ratios to thousandths. An annular ring exactly at its minimum passes;
@@ -812,14 +820,31 @@ pad. Explicitly omitted or closed paste apertures produce no paste finding.
 Lands without the positive size the format requires are not measured; strict
 loading reports them.
 
+The courtyard check uses the union of positive-area technical rectangles,
+artwork rectangles, circles and closed polylines, and measures all native land
+shapes (rectangles, rounded rectangles, circles, ovals, polygons, compound,
+chamfered and trapezoid lands). It skips enclosure if the courtyard is missing.
+A negative reported margin indicates a protrusion; a zero margin is allowed
+because the footprint does not specify an IPC-7351 density level. For compound
+outlines the measured margin is an estimate. Silkscreen uses each artwork's
+stroke and fill, and a nominal 0.15 mm stroke where a legacy path or rectangle
+has no authored width. Circles and arcs are measured without converting them to
+line segments; text strokes use the drawing paths. The
+checker clips mounting copper to the pad's explicit mask opening or applies
+its mask margin (inherited from the footprint unless overridden). Closed or
+omitted openings expose no copper. Board-specific expansions are not used. Pin-1 marks are
+inferred from a distinct mounting land shape (after copper overrides; omitted lands do not establish distinctness) or a local silkscreen or fabrication mark
+nearest to pin 1; this does not recognize a symbol, glyph or annotation as pin
+1 by its spelling.
+
 Every rule has a severity (`error`, `warning` or `info`), the stages it runs at
 (`edit`, `publish` and `place`) and whether it is required. The five map and
-repetition rules above are required errors and the three annular-ring and paste
-area-ratio rules are optional warnings, so they do not block publication at
+repetition rules above are required errors and the seven geometry and marking
+rules are optional warnings, so they do not block publication at
 their default severity; every rule runs at every stage.
 `symbol.contact.mixed` is an optional warning, because such a symbol loads and
 publishes; symbols resolved only from the loaded catalog are not checked for it.
-`footprint.courtyard.missing` is also an optional warning. The optional `stage` parameter
+The optional `stage` parameter
 (default `edit`) runs only the rules for that stage. `blocks_publish` is true
 when a finding is an error from a rule that also runs at `publish`.
 

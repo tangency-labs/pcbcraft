@@ -589,7 +589,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring and paste area-ratio findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
