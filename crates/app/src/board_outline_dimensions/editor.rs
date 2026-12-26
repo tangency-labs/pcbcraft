@@ -272,8 +272,8 @@ impl Draft {
         let anchor = Anchor::Start;
         let (edit, mut params) = match self.field {
             Field::Fillet(i) => return super::solver::fillet(view, drawing, i, value).map(Preview::Shape),
-            Field::Length | Field::Radius => return super::solver::resize(drawing, 0, value).map(Preview::Shape),
-            Field::Edge(i) if !drawing.closed => return super::solver::resize(drawing, i, value).map(Preview::Shape),
+            Field::Length | Field::Radius => return super::solver::resize(view, drawing, 0, value).map(Preview::Shape),
+            Field::Edge(i) if !drawing.closed => return super::solver::resize(view, drawing, i, value).map(Preview::Shape),
             Field::Diameter => return super::solver::circle(view, drawing, value).map(Preview::Shape),
             Field::Width | Field::Height if !drawing.arcs.is_empty() => {
                 let axis = usize::from(self.field == Field::Height);

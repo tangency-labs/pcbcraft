@@ -213,6 +213,65 @@ fn technical_curves_resize_by_value_and_by_rim() {
     }
 }
 
+/// A 7 mm spoke at 45 degrees rounds to (4949747, 4949747) nm, which would read
+/// back as R 6.999999 mm or Ø 13.999999 mm without correcting the projection.
+#[test]
+fn diagonal_technical_curves_keep_the_entered_size_after_reopen() {
+    let mut h = board();
+    let center = mm(0, 0);
+    let rim = mm(3, 3);
+    for purpose in TECHNICAL {
+        activate(&mut h, purpose);
+        for circle in [true, false] {
+            click(&mut h, if circle { CIRCLE } else { ARC });
+            pick(&mut h, center);
+            pick(&mut h, rim);
+            if !circle {
+                pick(&mut h, mm(-3, 3));
+            }
+            let original = drawings(&h).pop().unwrap();
+            assert_eq!(original.points[0], rim);
+            let before = bytes(&h);
+            let label = if circle { "Ø 14 mm" } else { "R 7 mm" };
+            for typed in [true, false] {
+                let revision = h.state().session.revision();
+                if typed {
+                    let field = if circle { "Outline diameter" } else { "Outline radius" };
+                    click(&mut h, &format!("Edit {field}"));
+                    h.get_by_label(field).type_text(if circle { "14 mm" } else { "7 mm" });
+                    h.run();
+                    h.key_press(Key::Enter);
+                } else {
+                    let end = drag(&mut h, rim, mm(7, 0));
+                    assert!(painted(&h, label));
+                    assert_eq!(bytes(&h), before);
+                    h.drop_at(end);
+                }
+                h.run();
+                assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+                assert!(painted(&h, label), "{purpose:?} {label} typed={typed}");
+                let reopened = decode_documents(&bytes(&h)).unwrap();
+                let saved = reopened.boards().next().unwrap().drawings().pop().unwrap();
+                assert_eq!(saved, drawings(&h).pop().unwrap());
+                assert_eq!(saved.arcs, original.arcs);
+                if circle {
+                    let (at, radius) = pcbcraft_engine::board::circular_guide::drawing_geometry(&saved).unwrap();
+                    assert_eq!((at, radius), (center, (7 * MM) as f64));
+                } else {
+                    let arc = saved.single_arc().unwrap();
+                    assert_eq!(arc.radius().round() as i64, 7 * MM);
+                    assert_eq!(segment_length_nm(center, saved.points[1]), 7 * MM);
+                    assert!((arc.sweep() - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+                }
+                undo(&mut h);
+                assert_eq!(bytes(&h), before);
+            }
+            undo(&mut h);
+            assert!(drawings(&h).is_empty());
+        }
+    }
+}
+
 /// Copper and hidden layers disable both tools, and switching to copper drops an open draft.
 #[test]
 fn copper_and_hidden_layers_refuse_curves() {

@@ -922,8 +922,11 @@ pub(super) fn interact(
             let radius = pcbcraft_engine::board::drawing::dimensions::segment_length_nm(radial.center, at);
             if radial.last.as_ref().map(|v| v.0) != Some(radius) {
                 use crate::board_outline_dimensions::solver;
-                let result =
-                    if edit.drawing.closed { solver::circle(view, &edit.drawing, 2 * radius) } else { solver::resize(&edit.drawing, 0, radius) };
+                let result = if edit.drawing.closed {
+                    solver::circle(view, &edit.drawing, 2 * radius)
+                } else {
+                    solver::resize(view, &edit.drawing, 0, radius)
+                };
                 radial.last = Some((radius, result));
             }
         } else if let Some(pointer) = pointer {

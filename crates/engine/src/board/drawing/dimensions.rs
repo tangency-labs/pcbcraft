@@ -525,8 +525,8 @@ impl Session {
 }
 
 impl BoardView<'_> {
-    /// Project a solved radius onto the existing pair of semicircles, keeping the centre,
-    /// seam direction and winding. The caller commits these points with the original arcs
+    /// Project a solved radius onto the existing pair of semicircles, keeping the centre
+    /// and winding. The caller commits these points with the original arcs
     /// through the revision-checked drawing command. A Board Outline circle may not cross or
     /// jump past another outline or cutout; circles on other layers have no such neighbours.
     pub fn preview_circle_radius(self, id: Uuid, radius_nm: i64) -> Result<Drawing, String> {
@@ -541,13 +541,20 @@ impl BoardView<'_> {
         for p in &mut item.points {
             *p = offset_along_edge(center, *p, radius_nm).ok_or("The circle extends beyond the board coordinate range.")?;
         }
+        // A technical circle has no profile joints. If rounding a diagonal seam changed
+        // its radius, put the seam on a diameter we can represent exactly instead.
+        let outline = layers.contains(&item.layer);
+        if !outline && crate::board::arc::squared_distance(center, item.points[0]) != i128::from(radius_nm).pow(2) {
+            item.points[0] = Point { x_nm: center.x_nm + radius_nm, ..center };
+            item.points[1] = Point { x_nm: center.x_nm - radius_nm, ..center };
+        }
         let (_, new) = drawing_geometry(item).ok_or("The circle cannot be represented at this size.")?;
         if center.x_nm.abs().max(center.y_nm.abs()) as f64 + new > MAX_CENTER_NM as f64 {
             return Err("The circle extends beyond the board coordinate range.".into());
         }
         let candidate = item.clone();
         data.validate(self.project())?;
-        if !layers.contains(&candidate.layer) {
+        if !outline {
             return Ok(candidate);
         }
         // Check both exact semicircles and reject a change of nesting even if an edit

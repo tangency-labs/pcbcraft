@@ -68,8 +68,9 @@ fn circle(center: Point, radius_nm: i64) -> Loop {
     Loop { points: vec![end(1), end(-1)], arcs: [0, 1].map(|edge| DrawingArc { edge, center, direction: Direction::Clockwise }).to_vec() }
 }
 
-/// The recipe geometry: a 192 x 64 mm outer loop first, then four scalloped and four round
-/// cut-outs, all clear of the fixture's parts, tracks and replayed route.
+/// The outer arcs extend 1 mm beyond the 192 x 64 mm endpoint rectangle on each side,
+/// giving a 194 x 66 mm outline. Four scalloped and four round cut-outs follow, all clear
+/// of the fixture's parts, tracks and replayed route.
 fn loops() -> Vec<Loop> {
     let at = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * MM, y_nm: y_mm * MM };
     let mut loops = vec![ring(at(-30, -16), 96, 32, MM)];
