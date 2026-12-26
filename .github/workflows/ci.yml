@@ -211,7 +211,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.macos == 'true'
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-6vcpu-macos-15' || vars.CI_RUNNER_MACOS || 'macos-latest' }}
-    timeout-minutes: 150
+    # Cold builds on the fork's standard Intel runner can exceed 150 minutes before tests start.
+    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && vars.CI_RUNNER_MACOS == 'macos-26-intel' && 300 || 150 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '6' || vars.CI_BUILD_JOBS_MACOS || '2' }}
     steps:
