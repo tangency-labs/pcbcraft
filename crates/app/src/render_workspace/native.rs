@@ -1331,7 +1331,11 @@ impl PcbApp {
             let response = self.render_models.panel(&self.session, ui, panel_id.with("models"), area, state.models_collapsed, target);
             models = response.rect;
             state.models_collapsed ^= response.toggle;
-            state.models_open &= !response.close;
+            if response.close {
+                // Closing also stops a check still running, which frees its worker slot.
+                state.models_open = false;
+                self.render_models.cancel();
+            }
         }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
         let catalog = board.map_or_else(Vec::new, super::scene::layers);

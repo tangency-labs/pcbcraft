@@ -172,8 +172,8 @@ STEP files never blocks the editor. The panel counts footprints by state and
 lists each one without a usable body. When the check knows why, the reason
 appears on hover; `no_body` and `unbound` need none. An edit marks the result as
 changed since the check until **Check again**. The panel is hidden until opened,
-and Close gives its space back to the canvas; reopening it shows the last result
-without checking again. The browser build does not offer the panel.
+and Close gives its space back to the canvas and stops a check still running;
+reopening it shows the last result without checking again. The browser build does not offer the panel.
 
 Live MCP clients open it through the `toolbar:Models:Check models` target, check
 again with `render_models:check` and close it with `panel:Models:close`.

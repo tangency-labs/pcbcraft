@@ -112,13 +112,18 @@ impl Models {
     }
 
     /// Whether opening the panel for `target` should check it: only when no result for it is
-    /// kept and no check of the session's current state is under way. A kept result, even a
-    /// stale one, is shown instead; **Check again** refreshes it. A check left from an earlier
-    /// opening of the project does not count as current.
+    /// kept and no check of it from this project opening is under way. A kept result, even a
+    /// stale one, is shown instead; **Check again** refreshes it. A running check survives
+    /// edits, but one left from an earlier opening of the project does not stand in.
     pub(super) fn needs_check(&self, session: &Session, target: BoardTarget) -> bool {
         let kept = self.result.as_ref().is_some_and(|(checked, _)| *checked == target);
-        let current = self.running(target) && self.queue.source().is_some_and(|source| source.is_current(session));
-        !kept && !current
+        let running = self.running(target) && self.queue.source().is_some_and(|source| source.same_opening(session));
+        !kept && !running
+    }
+
+    /// Stop a running or queued check so its worker slot is released; the kept result stays.
+    pub(super) fn cancel(&mut self) {
+        self.queue.cancel();
     }
 
     /// Capture a model state check of `target` and queue it, replacing any check still running.
@@ -172,5 +177,47 @@ fn state_name(state: State) -> &'static str {
         State::KernelUnavailable => "kernel_unavailable",
         State::Unreadable => "unreadable",
         State::Bound => "bound",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    /// A check under way still counts after an edit, so **Check models** does not restart it.
+    /// Once it completes, the kept result is shown instead of a new check.
+    #[test]
+    fn a_running_check_survives_edits_and_a_kept_result_needs_none() {
+        let mut h = crate::tests::harness();
+        crate::tests::resistor_with_board_at_origin(&mut h);
+        let app = h.state_mut();
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+        let target = app.session.project().unwrap().board_target().unwrap();
+        assert!(app.render_models.needs_check(&app.session, target));
+
+        app.render_models.check(&app.session, target);
+        let id = app.render_models.next;
+        app.session
+            .apply(
+                pcbcraft_engine::PLACE_SYMBOL,
+                &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        assert!(!app.render_models.needs_check(&app.session, target), "an edit made the running check restart");
+        assert_eq!(app.render_models.next, id);
+
+        let ctx = h.ctx.clone();
+        for _ in 0..500 {
+            h.state_mut().poll_render_models(&ctx);
+            if h.state().render_models.result.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let app = h.state();
+        assert!(app.render_models.result.is_some(), "the check did not complete");
+        assert!(!app.render_models.needs_check(&app.session, target), "a kept result started another check");
     }
 }
