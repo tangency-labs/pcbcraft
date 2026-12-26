@@ -2872,22 +2872,34 @@ fn unroute_part_removes_single_edge_arm_on_angled_trunk_rounded_join() {
 
 #[test]
 fn unroute_part_removes_unlocked_continuation_past_off_center_locked_pad() {
-    let source = r#"(kicad_pcb (version 20260206)
+    check_off_center_continuation("9.6", "10");
+}
+
+#[test]
+fn unroute_part_removes_continuation_sharing_off_center_locked_endpoint() {
+    check_off_center_continuation("9.6", "9.6");
+    check_off_center_continuation("10.4", "10.4");
+}
+
+fn check_off_center_continuation(locked_end: &str, arm_start: &str) {
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
         (net 1 "joined")
         (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
             (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
         (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
             (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
             (pad "2" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
-        (segment (start 0 0) (end 9.6 0) (width 0.25) (layer "F.Cu") (net 1))
-        (segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
-    let mut session = import_standalone_session(source);
+        (segment (start 0 0) (end {locked_end} 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start {arm_start} 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#
+    );
+    let mut session = import_standalone_session(&source);
     let board = view(&session);
     let target = board.target.board;
     let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
     let u1 = board.footprints().find(|part| part.reference == "U1").unwrap().id;
     let locked_track = board.tracks().iter().find(|t| t.start.x_nm == 0).unwrap().id;
-    let unlocked_track = board.tracks().iter().find(|t| t.start.x_nm == 10_000_000).unwrap().id;
+    let unlocked_track = board.tracks().iter().find(|t| t.end.x_nm == 20_000_000).unwrap().id;
     let net = board.project().board.local_nets.copper(locked_track).unwrap();
     let lock = json!({"board": target, "tracks": [locked_track], "locked": true, "expected_revision": session.revision()});
     session.apply(SET_COPPER_LOCKED, &lock).unwrap();

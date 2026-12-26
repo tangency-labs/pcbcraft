@@ -618,6 +618,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
     let track = |node: usize| node.checked_sub(lands.len()).and_then(|index| tracks.get(index));
     let via = |node: usize| node.checked_sub(lands.len() + tracks.len()).and_then(|index| vias.get(index));
     let mut site = None;
+    let mut pad_hits = Vec::new();
     let mut boundary_layers = BTreeSet::<Option<Vec<Uuid>>>::new();
     for (&node, hits) in boundary {
         yield_unit().await;
@@ -645,7 +646,13 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             } else if let Some(arm) = via(hit) {
                 (center == Some(arm.at) || trunk.is_some_and(|t| on_centerline(t, arm.at))).then_some(arm.at)
             } else if let Some(arm) = lands.get(hit) {
-                (center == Some(arm.center) || trunk.is_some_and(|t| on_centerline(t, arm.center))).then_some(arm.center)
+                if let Some(trunk) = trunk {
+                    // The outgoing track may establish a shared endpoint inside this
+                    // land, even if the retained track stops short of its center.
+                    pad_hits.push((hit, arm, trunk));
+                    continue;
+                }
+                center.filter(|&p| p == arm.center)
             } else {
                 None
             };
@@ -658,6 +665,26 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
                 boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, at).await));
             }
         }
+    }
+    // Resolve pad hits after the other contacts so traversal order cannot choose
+    // the junction. An off-center landing proves only the trunk's own layer,
+    // already recorded above; it cannot bridge layers through an offset pad.
+    let established = site;
+    for (hit, land, trunk) in pad_hits {
+        yield_unit().await;
+        if let Some(at) = established
+            && at != land.center
+            && (at == trunk.start || at == trunk.end)
+            && land.layers.contains(&trunk.layer)
+            && contacts.contours[hit].covers_point(at)
+        {
+            continue;
+        }
+        if !on_centerline(trunk, land.center) || site.is_some_and(|at| at != land.center) {
+            return false;
+        }
+        site = Some(land.center);
+        boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, land.center).await));
     }
     if site.is_none() || boundary_layers.is_empty() {
         return false;
