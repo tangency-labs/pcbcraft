@@ -3930,8 +3930,8 @@ fn decimal_len(value: u64) -> usize {
 /// `design_rules`, `net_registry`, and (for schematic-only projects without a board)
 /// `board.matching_groups`: the serialized `design_rules` and schematic `matching_groups` fields
 /// plus any dependent `"comments": true`, `"simulation_setup": true`, format-header length, or
-/// adopted `numeric_id_high_water` digit-count change. Encoding uses only stored record data and
-/// does not consult `net_registry`.
+/// adopted `numeric_id_high_water` digit-count change. The registry sizing flag can affect the header
+/// and ownership fields. Registry records are counted separately by [`omitted_instances_bytes`].
 pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Project) -> Result<usize, String> {
     let rule_bytes = if stripped_project.design_rules.is_empty() { design_rules_entry(&full_project.design_rules)?.len() } else { 0 };
     let written_high_water = |project: &Project| {
