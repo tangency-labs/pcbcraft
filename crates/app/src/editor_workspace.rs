@@ -248,6 +248,7 @@ impl EditorViews {
 
     /// The document displayed by the pane holding `id`: `id` itself, or the pane's active
     /// document while `id` is one of its cached tabs. `None` for a view no window holds.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn displayed(&self, id: ViewId) -> Option<ViewId> {
         self.hosts.get(&self.owner(id)?)?.layout.group(id)?.visible_views().first().copied()
     }
