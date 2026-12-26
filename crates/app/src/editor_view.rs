@@ -19,6 +19,9 @@ pub(super) const NET_COLORS_KEY: &str = "net_colors";
 /// Present when this view dims copper off the active layer. Unlike the other keys it records an
 /// enabled setting, so views saved before the option existed keep full-strength copper.
 pub(super) const DIM_INACTIVE_KEY: &str = "dim_inactive";
+/// Present when this view draws force vectors, the move that would shorten each footprint's
+/// connections most. Like [`DIM_INACTIVE_KEY`] it records an enabled setting: off by default.
+pub(super) const FORCE_VECTORS_KEY: &str = "force_vectors";
 /// Present when this view hides the board's placement dimensions.
 const DIMENSIONS_KEY: &str = "dimensions";
 /// Present when this view hides the board's alignment relations.
@@ -29,7 +32,10 @@ const TEST_POINTS_KEY: &str = "test_points";
 /// Whether a saved presentation key is a view overlay setting rather than a physical layer ID.
 /// Layer actions and layer-list refreshes keep these keys while replacing layer visibility.
 pub(super) fn view_overlay(id: &str) -> bool {
-    matches!(id, RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | DIMENSIONS_KEY | RELATIONS_KEY | TEST_POINTS_KEY)
+    matches!(
+        id,
+        RATSNEST_KEY | NET_NAMES_KEY | NET_COLORS_KEY | DIM_INACTIVE_KEY | FORCE_VECTORS_KEY | DIMENSIONS_KEY | RELATIONS_KEY | TEST_POINTS_KEY
+    )
 }
 
 /// Most persistent nets one view can list in its ratsnest filter, so a saved arrangement stays bounded.
@@ -415,6 +421,10 @@ pub(super) struct ViewState {
     schematic: Option<SheetTarget>,
     hidden_layers: std::collections::BTreeSet<String>,
     active_layer: Option<String>,
+    #[serde(default)]
+    layers_panel_hidden: bool,
+    #[serde(default)]
+    properties_panel_hidden: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
     properties_collapsed: bool,
@@ -541,6 +551,8 @@ impl AirwireNets {
 /// Schematic interaction state is separate from board selection and input handling.
 #[derive(Debug, Default)]
 pub(super) struct SchematicState {
+    /// Empty is Base. This is neither a project property nor an output choice.
+    pub(super) variant_preview: String,
     /// Derived drawing warnings follow this view's lifetime, outside project files and history.
     pub(super) overlap_cache: crate::schematic_canvas::OverlapCache,
     /// Last drag preview, preserved across sync while a drag tool stays active.
@@ -666,6 +678,56 @@ pub(super) struct LiveMoveRatsnestCache {
     pub(super) affected_nets: Arc<[usize]>,
     pub(super) built_nets: Option<Arc<[usize]>>,
     pub(super) lines: Arc<[pcbcraft_engine::board::ratsnest::Airwire]>,
+}
+
+/// Cached idle ratsnest entry keyed to view input authority and ready zone fill.
+pub(super) type RatsnestCacheEntry = (ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>);
+
+/// Inter-footprint airwires grouped by numeric footprint ID as `(its pad, other pad)` pairs.
+type IncidentAirwires = std::collections::BTreeMap<u64, Vec<(pcbcraft_engine::schematic::Point, pcbcraft_engine::schematic::Point)>>;
+
+/// Force vectors derived from one resolved ratsnest, along with the moving footprints skipped
+/// before solving. Reused unchanged while the same ratsnest stays active and every previously
+/// skipped footprint remains suppressed; when the ratsnest changes, stationary footprints whose
+/// incident airwires and pose did not change reuse their cached rows.
+#[derive(Clone, Debug)]
+pub(super) struct ForceVectorsCache {
+    pub(super) ratsnest: Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+    pub(super) excluded: std::collections::BTreeSet<u64>,
+    pub(super) forces: Arc<[pcbcraft_engine::board::placement_forces::PlacementForce]>,
+}
+
+/// Snapshot-keyed ratsnest for a disposable preview `Project` (such as a group-move preview),
+/// reused across redraws while the preview snapshot, board target and ready zone fill stay
+/// unchanged.
+#[derive(Clone, Debug)]
+pub(super) struct PreviewRatsnestCache {
+    pub(super) project: Arc<pcbcraft_engine::Project>,
+    pub(super) board: BoardTarget,
+    pub(super) fill: Option<Arc<pcbcraft_engine::board::fill::Fill>>,
+    pub(super) ratsnest: Option<Arc<pcbcraft_engine::board::ratsnest::Ratsnest>>,
+}
+
+/// Group inter-footprint airwires by footprint ID as `(its pad, other pad)` pairs so unchanged
+/// stationary footprints can reuse cached force vectors across ratsnest updates.
+fn incident_airwires(ratsnest: &pcbcraft_engine::board::ratsnest::Ratsnest) -> IncidentAirwires {
+    let mut by_footprint = IncidentAirwires::new();
+    for line in &ratsnest.lines {
+        let (Some(from), Some(to)) = (parse_footprint_id(&line.from.footprint), parse_footprint_id(&line.to.footprint)) else {
+            continue;
+        };
+        if from == to {
+            continue;
+        }
+        by_footprint.entry(from).or_default().push((line.from.position, line.to.position));
+        by_footprint.entry(to).or_default().push((line.to.position, line.from.position));
+    }
+    by_footprint
+}
+
+/// Parse a canonical placement ID (`footprint-N`) back to its numeric footprint key.
+fn parse_footprint_id(id: &str) -> Option<u64> {
+    id.strip_prefix("footprint-").and_then(|digits| digits.parse::<u64>().ok())
 }
 
 /// View-local caches for live routing and footprint-move MST previews, stored separately from
@@ -895,7 +957,17 @@ pub(super) struct BoardState {
     pub(super) clipboard: crate::board_clipboard::State,
     pub(super) movement: crate::board_move::State,
     pub(super) nudge: crate::board_nudge::State,
-    pub(super) ratsnest_cache: Option<(ViewInput, Arc<pcbcraft_engine::board::ratsnest::Ratsnest>, Option<Arc<pcbcraft_engine::board::fill::Fill>>)>,
+    pub(super) ratsnest_cache: Option<RatsnestCacheEntry>,
+    /// Snapshot-keyed ratsnest supplied by disposable preview canvases when `source` is `None`.
+    pub(super) preview_ratsnest_cache: Option<PreviewRatsnestCache>,
+    /// Force vectors derived from the cached ratsnest, reused while that ratsnest is unchanged.
+    pub(super) force_vectors_cache: Option<ForceVectorsCache>,
+    /// Number of footprints solved by `placement_forces` on this state, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) force_vectors_solved: usize,
+    /// Number of uncached ratsnest builds performed on this state, for cache regression tests.
+    #[cfg(test)]
+    pub(crate) ratsnest_builds: usize,
     /// Cached live MST previews for active track routing and footprint moves.
     pub(super) live_ratsnest_cache: LiveRatsnestCache,
     pub(super) drawing: crate::board_drawing::State,
@@ -950,6 +1022,15 @@ pub(super) struct BoardState {
     /// Each airwire's persistent net for the per-net ratsnest filter, reused between frames.
     pub(super) airwire_nets: AirwireNets,
     pub(super) selection: std::collections::BTreeSet<String>,
+    /// True on disposable clipboard-paste and mixed-move canvases where selected items are
+    /// unconfirmed previews rather than already-placed geometry.
+    pub(super) preview_selection: bool,
+    /// Additional footprints that move with a preview (such as dimension followers) and commit on
+    /// release without being part of the explicit selection.
+    pub(super) preview_footprints: std::collections::BTreeSet<String>,
+    /// Additional straight tracks that move or reshape with a preview (such as carried pad ends or
+    /// contact-preserving reshaped legs) and commit on release without being explicitly selected.
+    pub(super) preview_tracks: std::collections::BTreeSet<uuid::Uuid>,
     pub(super) hidden_layers: std::collections::BTreeSet<String>,
     /// The view preset last applied here, for the menu's check mark. Not saved with the view.
     pub(super) view_preset: Option<crate::board_view_presets::Applied>,
@@ -969,6 +1050,8 @@ pub(super) struct BoardState {
     pub(super) active_layer: Option<String>,
     /// An outline chosen as the only default before copper is available.
     pub(super) default_outline_active: bool,
+    pub(super) layers_panel_hidden: bool,
+    pub(super) properties_panel_hidden: bool,
     pub(super) layers_collapsed: bool,
     pub(super) browser_collapsed: bool,
     pub(super) properties_collapsed: bool,
@@ -1018,19 +1101,31 @@ impl BoardState {
     }
 
     /// Share revision-keyed accepted geometry between frames; navigation never invalidates it.
-    /// Missing input authority is recomputed rather than reusing a possibly foreign opening.
+    /// Disposable previews with no `ViewInput` authority reuse a snapshot-keyed preview ratsnest
+    /// when supplied, so unchanged preview frames avoid rebuilding the ratsnest and force vectors.
     pub(super) fn ratsnest(
         &mut self,
         board: pcbcraft_engine::board::view::BoardView<'_>,
         source: Option<ViewInput>,
     ) -> Option<std::sync::Arc<pcbcraft_engine::board::ratsnest::Ratsnest>> {
         let fill = board.filled_zones().and_then(Result::ok);
+        if source.is_none()
+            && let Some(preview) = &self.preview_ratsnest_cache
+            && preview.board == board.target
+            && preview.fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
+        {
+            return preview.ratsnest.clone();
+        }
         if let Some((previous, cached, previous_fill)) = &self.ratsnest_cache
             && Some(*previous) == source
             && cached.board == board.target
             && previous_fill.as_ref().map(Arc::as_ptr) == fill.as_ref().map(Arc::as_ptr)
         {
             return Some(cached.clone());
+        }
+        #[cfg(test)]
+        {
+            self.ratsnest_builds += 1;
         }
         let result = board.ratsnest().ok().map(std::sync::Arc::new);
         self.ratsnest_cache = source.zip(result.clone()).map(|(input, ratsnest)| (input, ratsnest, fill));
@@ -1089,6 +1184,122 @@ impl BoardState {
         } else {
             self.hidden_layers.remove(DIM_INACTIVE_KEY);
         }
+    }
+
+    /// Whether this view draws force vectors. Off by default.
+    pub(super) fn force_vectors_visible(&self) -> bool {
+        self.hidden_layers.contains(FORCE_VECTORS_KEY)
+    }
+
+    /// Show or hide force vectors in this view only. The arrows are advice drawn over the board;
+    /// the document revision, undo history and saved board are unchanged.
+    pub(super) fn set_force_vectors_visible(&mut self, visible: bool) {
+        if visible {
+            self.hidden_layers.insert(FORCE_VECTORS_KEY.into());
+        } else {
+            self.hidden_layers.remove(FORCE_VECTORS_KEY);
+        }
+    }
+
+    /// Whether `footprint` is currently being moved in this canvas (single-footprint draft,
+    /// preview-selected group item, or dimension follower) and should suppress its force vector.
+    pub(super) fn is_moving_footprint(&self, draft_footprint: Option<&str>, footprint: &str) -> bool {
+        draft_footprint == Some(footprint)
+            || (self.preview_selection && self.selection.contains(footprint))
+            || self.preview_footprints.contains(footprint)
+    }
+
+    /// The force vectors for `ratsnest`, which must be `board`'s current ratsnest, skipping
+    /// moving footprints before solving. Results are reused while the ratsnest stays unchanged
+    /// and every previously skipped footprint remains suppressed; when the ratsnest changes,
+    /// stationary footprints with unchanged pose and incident airwires keep their cached rows so
+    /// only affected footprints are re-solved.
+    pub(super) fn placement_forces(
+        &mut self,
+        board: pcbcraft_engine::board::view::BoardView<'_>,
+        ratsnest: &Arc<pcbcraft_engine::board::ratsnest::Ratsnest>,
+        footprints: &[pcbcraft_engine::board::view::FootprintView<'static>],
+        draft_footprint: Option<&str>,
+    ) -> Arc<[pcbcraft_engine::board::placement_forces::PlacementForce]> {
+        let mut needed = std::collections::BTreeSet::new();
+        let mut excluded = std::collections::BTreeSet::new();
+        for line in &ratsnest.lines {
+            let (Some(from), Some(to)) = (parse_footprint_id(&line.from.footprint), parse_footprint_id(&line.to.footprint)) else {
+                continue;
+            };
+            if from == to {
+                continue;
+            }
+            for (id, footprint) in [(from, line.from.footprint.as_str()), (to, line.to.footprint.as_str())] {
+                if self.is_moving_footprint(draft_footprint, footprint) {
+                    excluded.insert(id);
+                } else {
+                    needed.insert(id);
+                }
+            }
+        }
+        if let Some(cached) = &self.force_vectors_cache
+            && Arc::ptr_eq(&cached.ratsnest, ratsnest)
+            && cached.excluded.is_subset(&excluded)
+        {
+            return Arc::clone(&cached.forces);
+        }
+        if needed.is_empty() {
+            let empty: Arc<[_]> = Arc::from([]);
+            self.force_vectors_cache = Some(ForceVectorsCache { ratsnest: Arc::clone(ratsnest), excluded, forces: Arc::clone(&empty) });
+            return empty;
+        }
+        let mut reused: Vec<(u64, pcbcraft_engine::board::placement_forces::PlacementForce)> = Vec::new();
+        let mut to_solve = std::collections::BTreeSet::new();
+        if let Some(prev) = &self.force_vectors_cache
+            && prev.ratsnest.board == ratsnest.board
+        {
+            let prev_by_id: std::collections::BTreeMap<u64, &pcbcraft_engine::board::placement_forces::PlacementForce> =
+                prev.forces.iter().filter_map(|row| parse_footprint_id(&row.footprint).map(|id| (id, row))).collect();
+            if Arc::ptr_eq(&prev.ratsnest, ratsnest) {
+                for &id in &needed {
+                    if let Some(&row) = prev_by_id.get(&id) {
+                        reused.push((id, row.clone()));
+                    } else {
+                        to_solve.insert(id);
+                    }
+                }
+            } else {
+                let cur_incident = incident_airwires(ratsnest);
+                let prev_incident = incident_airwires(&prev.ratsnest);
+                let cur_meta: std::collections::BTreeMap<u64, (pcbcraft_engine::schematic::Point, &str)> =
+                    footprints.iter().filter_map(|fp| parse_footprint_id(&fp.id).map(|id| (id, (fp.position, fp.reference.as_ref())))).collect();
+                for &id in &needed {
+                    let unchanged = prev_by_id.get(&id).is_some_and(|row| {
+                        let same_meta = cur_meta.get(&id).is_some_and(|&(pos, name)| row.position == pos && row.reference.as_deref() == Some(name));
+                        same_meta && prev_incident.get(&id) == cur_incident.get(&id)
+                    });
+                    if unchanged {
+                        reused.push((id, prev_by_id[&id].clone()));
+                    } else {
+                        to_solve.insert(id);
+                    }
+                }
+            }
+        } else {
+            to_solve = needed;
+        }
+        #[cfg(test)]
+        {
+            self.force_vectors_solved += to_solve.len();
+        }
+        let mut rows = reused;
+        if !to_solve.is_empty() {
+            for row in board.placement_forces(ratsnest, Some(&to_solve)) {
+                if let Some(id) = parse_footprint_id(&row.footprint) {
+                    rows.push((id, row));
+                }
+            }
+        }
+        rows.sort_by(|a, b| b.1.length_nm.cmp(&a.1.length_nm).then(a.0.cmp(&b.0)));
+        let forces: Arc<[_]> = rows.into_iter().map(|(_, row)| row).collect();
+        self.force_vectors_cache = Some(ForceVectorsCache { ratsnest: Arc::clone(ratsnest), excluded, forces: Arc::clone(&forces) });
+        forces
     }
 
     /// Whether this view draws the board's placement dimensions. On by default.
@@ -1472,6 +1683,8 @@ impl EditorView {
             ratsnest_nets: self.board.ratsnest_nets.clone(),
             ratsnest_classes: self.board.ratsnest_classes.clone(),
             active_layer: self.board.active_layer.clone(),
+            layers_panel_hidden: self.board.layers_panel_hidden,
+            properties_panel_hidden: self.board.properties_panel_hidden,
             layers_collapsed: self.board.layers_collapsed,
             browser_collapsed: self.board.browser_collapsed,
             properties_collapsed: self.board.properties_collapsed,
@@ -1514,6 +1727,8 @@ impl EditorView {
         view.board.layer_defaults_applied = true;
         view.board.active_layer = state.active_layer.clone();
         view.board.default_outline_active = false;
+        view.board.layers_panel_hidden = state.layers_panel_hidden;
+        view.board.properties_panel_hidden = state.properties_panel_hidden;
         view.board.layers_collapsed = state.layers_collapsed;
         view.board.browser_collapsed = state.browser_collapsed;
         view.board.properties_collapsed = state.properties_collapsed;
@@ -1602,6 +1817,8 @@ impl EditorView {
             unavailable: self.unavailable.clone(),
             board: BoardState {
                 target: self.board.target,
+                layers_panel_hidden: self.board.layers_panel_hidden,
+                properties_panel_hidden: self.board.properties_panel_hidden,
                 layers_collapsed: self.board.layers_collapsed,
                 browser_collapsed: self.board.browser_collapsed,
                 properties_collapsed: self.board.properties_collapsed,
@@ -1715,7 +1932,6 @@ impl EditorView {
 
     /// Capture a board appearance target and revision, including a read-only 3D view.
     pub(super) fn layer_color_input(&self, session: &Session) -> Option<(ViewInput, BoardTarget)> {
-        #[cfg(not(target_arch = "wasm32"))]
         if let Some(render) = &self.render {
             let target = render.target()?;
             session.project()?.board_view(target)?;
@@ -1848,6 +2064,8 @@ impl EditorView {
     /// retaining the displayed transforms of both cameras. Excluded-object hints are dropped.
     pub(super) fn release_input(&mut self) {
         self.cancel_gesture();
+        // A focus change can transfer the Browser before this pane sees the pointer leave.
+        self.board.zones.browser_hover = None;
         self.camera.cancel_zoom();
         self.parked_camera.cancel_zoom();
         for panel in &mut self.panels {

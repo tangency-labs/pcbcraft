@@ -106,6 +106,17 @@ fn unreadable_files_and_refused_solids_are_refused() {
     assert!(error.contains("unreadable") && error.contains("#900"), "{error}");
 }
 
+/// A pin cut at an angle, whose elliptic edge has no closed-form curve on its side, is imported: the
+/// 3D views can show it, though the exact reader refuses it.
+#[test]
+fn a_file_the_3d_views_can_show_is_imported() {
+    let pin: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step-fitted/slanted_pin.step");
+    assert_eq!(pcbcraft_geometry::read_step(pin).unwrap().refused.len(), 1);
+    let meta = Metadata::parse(&metadata(json!({}))).unwrap();
+    let prepared = prepare(pin, &meta, &destination(&Documents::new()), &manifest(), 0, None, false).unwrap();
+    assert_eq!(prepared.record().geometry.size_bytes, pin.len() as u64);
+}
+
 /// Metadata is required and checked: redistribution and source have no default, text and IDs
 /// follow the record rules, and frame values stay within their bounds.
 #[test]
@@ -139,7 +150,13 @@ fn revisions_follow_the_shared_publication_rules() {
     let published = destination(first.documents());
     let changed = metadata(json!({"id":"box","redistribution":"unknown"}));
     let error = prepare_box(&published, changed.clone(), 1, None, false).unwrap_err();
-    assert!(error.contains("Revision 1 is available"), "{error}");
+    assert!(error.contains("already has revision 1") && error.contains("`base_revision: 1`") && error.contains("revision 2"), "{error}");
+    // A stale base names both revisions.
+    let parsed = Metadata::parse(&changed).unwrap();
+    let error = check_revision(&parsed, "workshop", 3, Some(2), false).unwrap_err();
+    assert!(error.contains("`base_revision` 2 is older than revision 3") && error.contains("`base_revision: 3`"), "{error}");
+    assert_eq!(check_revision(&parsed, "workshop", 3, Some(3), false), Ok(()));
+    assert_eq!(check_revision(&parsed, "workshop", 3, None, true), Ok(()));
     let second = prepare_box(&published, changed.clone(), 1, Some(1), false).unwrap();
     assert_eq!(second.record().revision, 2);
     assert_eq!(second.documents().keys().next().unwrap(), "models/box-body-r2.json");

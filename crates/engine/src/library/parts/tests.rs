@@ -296,6 +296,7 @@ fn banked_bga_1024_fixture() -> BankedBgaFixture {
         fixed_parameters: BTreeMap::new(),
         packages: BTreeMap::from([("bga".into(), package)]),
         terminal_ratings: BTreeMap::new(),
+        capacitor_polarity: None,
         description: None,
         keywords: Vec::new(),
         links: Vec::new(),
@@ -625,7 +626,11 @@ fn banked_bga_project_preserves_identity_and_maps_across_consumers_and_round_tri
             &json!({"sheet":sheet2.id(),"items":{"symbols":[supply14_id, supply15_id],"wires":[]},"expected_revision":session.revision()}),
         )
         .unwrap();
-    apply(&mut session, crate::clipboard::PASTE, json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0}));
+    apply(
+        &mut session,
+        crate::clipboard::PASTE,
+        json!({"sheet":sheet2.id(),"text":copied["clipboard"],"x_nm":101_600_000,"y_nm":0,"connect_pins":false}),
+    );
     assert_eq!(session.project().unwrap().components().count(), 2);
     let pasted_component = session.project().unwrap().components().find(|c| c.id() != component_id).unwrap().ordinal;
     let check_paste = |project: &crate::Project| {
@@ -779,7 +784,8 @@ fn symbol_category_binding_round_trips_without_reinterpreting_older_formats() {
     let docs = documents();
     let mut symbol = crate::library::parse_symbol(&docs["symbols/resistor.json"]).unwrap();
     symbol.library = "parts-demo".into();
-    symbol.provenance = Some(crate::library::sources::Provenance { library_name: "Native Parts Demo".into(), license: "MIT OR Apache-2.0".into() });
+    symbol.provenance =
+        Some(crate::library::sources::Provenance { library_name: "Native Parts Demo".into(), license: "MIT OR Apache-2.0".into(), origin: None });
     let mut item = crate::authoring::Item::from_symbol(&symbol).unwrap();
     item.behavior = Some(crate::library::Behavior::Power { terminal: "1".into() });
     item.defaults = Some(crate::library::Defaults::default());
@@ -1348,6 +1354,7 @@ fn package_map_review_bga_1024_done_test() {
         fixed_parameters: BTreeMap::new(),
         packages: BTreeMap::from([("bga".into(), package)]),
         terminal_ratings: BTreeMap::new(),
+        capacitor_polarity: None,
         description: None,
         keywords: Vec::new(),
         links: Vec::new(),
@@ -1908,4 +1915,36 @@ fn footprint_only_part_with_no_body_round_trips() {
     let text = part.encode().unwrap();
     assert_eq!(PartDefinition::read(&text).unwrap().encode().unwrap(), text);
     assert!(text.contains("\"kind\": \"no_body\""));
+}
+
+/// `RotationMdeg::inverse` undoes the rotation: single-axis turns negate exactly, quarter turns
+/// stay exact, and compound and gimbal-locked turns compose with their inverse to the identity.
+#[test]
+fn rotation_inverse_composes_to_identity() {
+    let matrix = |r: RotationMdeg| {
+        let [(sx, cx), (sy, cy), (sz, cz)] = [r.x, r.y, r.z].map(|v| (f64::from(v) * 0.001).to_radians().sin_cos());
+        [
+            [cy * cz, -cy * sz, sy],
+            [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
+            [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
+        ]
+    };
+    let r = |x, y, z| RotationMdeg { x, y, z };
+    assert_eq!(r(0, 0, 0).inverse(), r(0, 0, 0));
+    assert_eq!(r(0, 90_000, 0).inverse(), r(0, 270_000, 0));
+    assert_eq!(r(0, 0, 12_345).inverse(), r(0, 0, 347_655));
+    // Rz(-90°) · Rx(-90°) is gimbal-locked in X, Y, Z form: Y is +90° and X takes the whole turn.
+    assert_eq!(r(90_000, 0, 90_000).inverse(), r(270_000, 90_000, 0));
+    for rotation in [r(20_000, 30_000, 40_000), r(90_000, 0, 90_000), r(359_999, 1, 180_000), r(45_000, 90_000, 30_000), r(10_000, 270_000, 0)] {
+        let inverse = rotation.inverse();
+        assert!([inverse.x, inverse.y, inverse.z].iter().all(|v| *v < 360_000), "{inverse:?}");
+        let (a, b) = (matrix(rotation), matrix(inverse));
+        for (row, a_row) in a.iter().enumerate() {
+            for column in 0..3 {
+                let product: f64 = a_row.iter().zip(&b).map(|(x, b_row)| x * b_row[column]).sum();
+                let expected = if row == column { 1.0 } else { 0.0 };
+                assert!((product - expected).abs() < 1e-4, "{rotation:?} -> {inverse:?}: [{row}][{column}] = {product}");
+            }
+        }
+    }
 }

@@ -28,7 +28,7 @@ mod accepted;
 pub mod compare;
 mod integer;
 pub use accepted::EXPORT_BOARD_NETLIST;
-pub use compare::{COMPARE_NETLIST, Comparison, compare};
+pub use compare::{COMPARE_NETLIST, Comparison, NetlistComparisonJob, NetlistComparisonSource, compare};
 
 /// Generate the project's netlist file; edits nothing.
 pub const EXPORT_NETLIST: &str = "project.export_netlist";
@@ -485,6 +485,8 @@ pub struct Export {
 impl Project {
     /// Build the netlist from the complete electrical connectivity of every sheet.
     /// Repeated appearances of a terminal on several units collapse to one logical terminal.
+    /// A terminal whose group has no authored or generated name, such as a pin with only a
+    /// dangling wire, is listed as unconnected rather than as a one-terminal net.
     /// Fails when the net registry cannot be resolved against the current hierarchy.
     pub fn netlist(&self) -> Result<Export, String> {
         let electrical = self.electrical_connectivity();
@@ -573,13 +575,20 @@ impl Project {
         };
         let reference = |(_, part, terminal): (_, u64, String)| TerminalRef { part: format!("component-{part}"), terminal };
         let mut joined = BTreeSet::new();
+        let mut stubs = Vec::new();
         let mut nets = Vec::new();
         for (index, group) in electrical.nets.iter().enumerate() {
             let members = logical(group);
-            joined.extend(members.iter().map(|member| member.0));
             let Some(&(key, _, _)) = members.first() else {
                 continue;
             };
+            // A lone terminal whose group has neither an authored nor a generated name only
+            // has wire stubs: it joins nothing else, so it is exported as unconnected.
+            if members.len() == 1 && electrical.borrowed_net_name(index).is_none() {
+                stubs.extend(members);
+                continue;
+            }
+            joined.extend(members.iter().map(|member| member.0));
             let id = ids.get(index).copied().flatten();
             let name = electrical.net_name(index);
             if id.is_none() {
@@ -589,8 +598,12 @@ impl Project {
             nets.push((key, Net { id, name, names: electrical.net_names(index).to_vec(), terminals }));
         }
         nets.sort_by_key(|(key, _)| *key);
-        // A terminal drawn on several units can be wired on one and left open on another.
-        let unconnected = logical(&electrical.unconnected).into_iter().filter(|member| !joined.contains(&member.0)).map(reference).collect();
+        // A terminal drawn on several units can be wired on one and left open on another, and a
+        // stub terminal can also have a bare appearance on another unit; each is listed once.
+        let mut open: Vec<_> = logical(&electrical.unconnected).into_iter().chain(stubs).filter(|member| !joined.contains(&member.0)).collect();
+        open.sort();
+        open.dedup();
+        let unconnected = open.into_iter().map(reference).collect();
         let netlist = Netlist {
             format: FORMAT.to_owned(),
             project: ProjectRef { id: self.id, name: self.name.clone() },

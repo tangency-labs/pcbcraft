@@ -299,7 +299,8 @@ impl BoardView<'_> {
             for via in self.vias() {
                 if let Some(&node) = copper.island_for(&via.id).and_then(|raw| islands.raw_to_node.get(&raw)) {
                     let contour = PadContour::capsule(via.at, via.at, via.diameter_nm.max(0) as f64 / 2.0);
-                    if touches_all_layers(&contour) {
+                    let touched = via.span_layers().map_or_else(|| touches_all_layers(&contour), |layers| touches_any(&layers, &contour));
+                    if touched {
                         touched_nodes.push(node);
                     }
                 }

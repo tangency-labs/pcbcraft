@@ -413,6 +413,42 @@ fn overrides_drive_the_variant_bom_cells_and_grouping() {
     );
 }
 
+/// The matrix lists the parts the BOM or the placement file can list, in the BOM's natural
+/// reference order rather than component order. A power symbol has no row, nor does a part
+/// excluded from both the BOM and the placement file; a part left out of the BOM alone is still
+/// placed, so it keeps its row, and a part the build does not fit is listed as not fitted.
+#[test]
+fn the_matrix_lists_assembly_parts_in_reference_order() {
+    let mut f = valued();
+    let [_, _, r1, r2, r3] = f.symbols.clone();
+    let root = f.s.project().unwrap().sheet_target();
+    let definition = f.s.libraries().latest_symbol("power", "3v3").unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut f.s,
+        crate::PLACE_SYMBOL,
+        json!({"sheet":root.id(),"library":"power","definition":"3v3","definition_revision":definition.revision(),
+            "definition_digest":digest,"value":"+3V3","x_nm":0,"y_nm":-30_000_000}),
+    );
+    apply(&mut f.s, SET_SYMBOL_FIELDS, json!({"symbol":r1,"reference":"R10"}));
+    metadata(&mut f.s, &r2, json!({}), &["exclude_from_bom"]);
+    metadata(&mut f.s, &r3, json!({}), &["exclude_from_bom", "exclude_from_position_files"]);
+    let r10 = component_of(&f.s, &r1);
+    create(&mut f.s, LITE, "Lite");
+    populate(&mut f.s, LITE, json!({r10.clone(): false}));
+    let project = f.s.project().unwrap();
+    let power = project.components().find(|part| part.value() == "+3V3").unwrap();
+    assert!(power.metadata.attributes.exclude_from_board, "the bundled power symbol starts off the board");
+    let matrix = project.variant_matrix();
+    let references: Vec<_> = matrix.rows.iter().map(|(_, cells)| cells[0].as_str()).collect();
+    assert_eq!(references, ["R2", "R10", "U1"]);
+    assert!(matrix.rows.iter().any(|(key, _)| key == &r10));
+    let csv = project.variant_matrix_csv().unwrap();
+    assert!(csv.contains("R10,10k,Fitted,Not fitted\r\n"), "{csv}");
+    assert!(csv.contains("R2,10k,Fitted,Fitted (Base)\r\n"), "{csv}");
+    assert!(!csv.contains("+3V3") && !csv.contains("R3,"), "{csv}");
+}
+
 /// A not-fitted part keeps its overrides and lists them, but stays DNP, out of the grouped
 /// quantities and out of the placement file.
 #[test]
@@ -428,6 +464,9 @@ fn a_not_fitted_part_keeps_its_overrides() {
     let placement = file(&lite, "-Placement.csv");
     assert!(!placement.contains(&r2) && placement.contains(&r1), "{placement}");
     assert_eq!(inspect(&mut f.s)[0]["overrides"][0]["fields"], json!({"value":"4k7"}));
+    let csv = f.s.project().unwrap().variant_matrix_csv().unwrap();
+    assert_eq!(csv.matches("U1,Dual amplifier,").count(), 1);
+    assert!(csv.contains("R2,10k,Fitted,Not fitted; Value=4k7\r\n"), "{csv}");
     populate(&mut f.s, LITE, json!({r2.clone(): null}));
     let lite = export(&mut f.s, json!(LITE)).unwrap();
     assert!(lines(&file(&lite, "-BOM.csv")).contains(&format!("R2,4k7,{R0402},,,,,,{r2},1").as_str()));
@@ -824,6 +863,12 @@ mod substitution {
         let alternative = request(&s, "resistor", Some("test-resistor-alt"));
         substitute(&mut s, &component, alternative).unwrap();
         assert_eq!(s.undo.len(), steps + 1);
+        let project = s.project().unwrap();
+        let matrix = project.variant_matrix();
+        let cell = &matrix.rows.iter().find(|(key, _)| key == &component).unwrap().1[3];
+        assert!(cell.contains("Other Maker OTHER-R100M-0603") && cell.contains("; mapping-compatible; electrical suitability not verified"));
+        let part = project.components().find(|part| part.id() == component).unwrap();
+        assert_eq!(project.assembly_variants()[0].preview_mark(part), Some("Substitute"));
         let row = &rows(&mut s)[0];
         assert_eq!(row["Manufacturer"], "Other Maker", "{row:?}");
         assert_eq!(row["MPN"], "OTHER-R100M-0603", "{row:?}");
@@ -1283,9 +1328,13 @@ mod substitution {
         apply(&mut s, SET_VARIANT_OVERRIDES, json!({"variant":LITE,"overrides":{component.clone(): {sku: "SKU-LITE"}}}));
         assert_eq!(inspect(&mut s)[0]["overrides"][0]["missing_fields"], json!([]));
         assert_eq!(rows(&mut s)[0]["Supplier SKU"], "SKU-LITE");
+        let csv = s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).unwrap();
+        let text = csv["file"]["contents"].as_str().unwrap();
+        assert!(text.contains("Supplier SKU=SKU-LITE") && !text.contains(sku), "{text}");
         set_base_fields(&mut s, &component, json!({sku: null}));
         let listed = inspect(&mut s)[0]["overrides"][0].clone();
         assert_eq!(listed["missing_fields"], json!([sku]), "{listed}");
+        assert!(s.execute(crate::EXPORT_VARIANT_MATRIX, &json!({})).is_err());
         assert_eq!(listed["fields"][sku], "SKU-LITE", "{listed}");
         let refusals = [
             s.execute(crate::BOM, &json!({"variant":LITE})).unwrap_err(),

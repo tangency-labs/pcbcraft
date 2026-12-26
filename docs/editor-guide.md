@@ -105,7 +105,7 @@ using Fit or an explicit view command stops pending wheel movement. Fine grid
 marks fade near density changes while the coarser marks remain visible.
 
 To bring selected objects close up, choose **View → Zoom to selection**, or right-click on a schematic sheet and choose **Zoom to Selection**.
-To select and frame a symbol or footprint, double-click its Browser row, or
+To select and frame a symbol, footprint or [copper zone](pcb/copper-zone-outlines.md), double-click its Browser row, or
 right-click the row and choose **Zoom to Selection**. A net row with a wire on the
 sheet selects and frames one of the net's wires.
 The view frames the selected objects without the paper frame; one small object
@@ -127,7 +127,7 @@ the project, its unsaved marker and Undo stay as they are.
 
 The app bar shows the project name and an unsaved marker beside **Undo**, **Redo**, and **Save** (**Download** in the
 browser). The gear (or **Ctrl+,**) opens **Preferences**, with
-pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, units), Navigation (whether the wheel
+pages for Appearance (theme, interface scale, panel style, PCB grid, grid opacity, schematic grid outside paper, hatched unconfirmed previews, units), Navigation (whether the wheel
 zooms or pans, zoom direction, speed and anchor, and how middle- and right-button drag behave), Views (selection following),
 a list of Shortcuts and, on the desktop, the AI page for the Assistant. The
 [schematic keyboard shortcuts](schematic/keyboard-shortcuts.md) page inventories the
@@ -255,6 +255,28 @@ theme until overridden, with separate light/dark choices. **Use theme** clears
 an override. These preferences do not change page geometry, snapping, project
 files or Undo.
 
+Under **Appearance → Canvas**, **Hatch previews** is off by default so existing
+preview styling stays unchanged. Hover over the checkbox for a routing example. Turn it on to
+distinguish geometry across three states in PCB Layout, the Schematic Editor,
+and the Footprint and Symbol Editors:
+
+- **Solid (unchanged):** already-placed geometry, including already-fixed
+  segments and vertices of an in-progress track route, multi-vertex drawing,
+  wire or bus polyline.
+- **Hatched:** unconfirmed preview geometry that will be placed on the next
+  click (active track route sections, numeric-radius and circular-guide arcs
+  with their tangent leads, previewed vias, unconfirmed board
+  drawings/outlines/zones (including moved or pasted circles),
+  footprint placement/move/paste/drag and shove
+  previews, schematic wire/bus/bus entry/label/sheet/symbol/clipboard and
+  move previews, and footprint/symbol editor drawing and placement previews).
+- **Dimmed:** unhatched low-opacity preview for trailing geometry excluded from
+  the immediate click (such as sections 2+ and trailing vias while holding
+  **Shift** or hovering **Place next section** during track routing).
+
+The setting is saved with your personal preferences and never changes project
+files or placed colors.
+
 In PCB layout, wheel and pinch zoom go up to 64× for close inspection of copper
 and clearances. **Fit board** returns to the whole board.
 
@@ -262,6 +284,8 @@ In desktop builds, the left end of the status bar names the open project and, fo
 project, its folder or archive path; hovering the name shows the full path. Two copies of the
 same project in different folders are therefore distinguishable without leaving the editor.
 An untitled project shows only its name, and the browser build always shows only its name.
+When an action is refused, the reason beside it shows lengths and positions in the display units.
+Commands report the same reason in nanometres.
 
 The right end of the bottom status bar shows the grid point under the pointer (**X**, **Y**,
 with Y increasing down), the **Grid** button and the display unit. Click the unit, or press
@@ -503,7 +527,10 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md).
+undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
+against the declared net voltages. Parts it cannot compare are listed as not checked.
+**Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
 or hierarchical label. For a component pin it also selects the symbol. The row summarizes
@@ -632,9 +659,26 @@ two-pin part is cut between them, as placing the part on the wire does, so the p
 shorted. This holds when one of its pins is already joined to another part's pin at the same
 point: that join stays, and the wire connects through it. Drawing through two unjoined pins
 stacked at one point is refused, as dropping a wire end there is. A pin under a power symbol or a named label
-already connects through that name, so the drawn wire is not split there. Pin ends that merely touch stay apart until
-joined; a zero-length wire joins them, as KiCad import does, and moving a part away with
-**disconnect** removes that contact.
+already connects through that name, so the drawn wire is not split there.
+
+Placing, moving, rotating, mirroring or pasting a part, or giving it a new position in its properties, so that a pin lands exactly on another part's pin
+connects the two, in the same undo step. The join is the zero-length wire that **Draw Wire** makes
+between touching pins. Moving the part away draws it out into a wire, and moving it away with
+**disconnect** removes it. While you place, paste or drag a part, a ring marks each pin that will connect.
+
+If the edit would join two nets, a dialog lists every pair, and you choose **Join Nets** or
+**Cancel**, which leaves the sheet as it was. While you drag, those pins are ringed in red with the nets beside them. A net counts
+here when it has a name, or a pin with a wire or another part's pin on it; a loose unnamed wire
+connects without asking. The edit is refused at a no-connect marker, and on a stack of pins that
+are not connected to each other yet. Parts that are moved together keep the connections between
+them as they are, and opening a project never connects pins that were left apart.
+
+The commands refuse such a join with `invalid_params`. The error's `details.merges` lists each pair
+in `nets`, with the `pin`, `part` and point `at` where they meet. To accept it, repeat the command
+at the same `expected_revision` with `join_nets: true`. `connect_pins: false` leaves touching pins
+unconnected; pins that land on wires still connect. A paste connects only pins, and leaves wires
+under them alone.
+
 Moving a whole wire onto a part also connects an exactly touching endpoint to its pin.
 `schematic.draw_wire` with both ends at one point and no bends joins two touching pins, or a
 pin and the wire end or wire point under it, and reports when they are already connected.
@@ -716,12 +760,37 @@ and saved arrangements keep them in local application settings. The card's
 chevron collapses it to its header; **View → Selection filters** hides or shows the
 card while retaining its settings.
 
-Selection filters, Layers and Properties have draggable titles and a **…** position
+Net Inspector, Comments and the PCB Pour Inspector each have their own panel.
+Opening one leaves Properties and the other inspectors in place. Use **×** in
+the header to close a panel, even when folded. **View → Panels** reopens Browser,
+Properties, Selection filters, Nets and Comments, plus Layers and Pours in PCB
+Layout. The chevron folds the panel while leaving its header visible.
+
+Drag the edge facing the canvas to change the width of Browser or a docked
+inspector. When floating, these panels also have a bottom edge for changing
+their height.
+
+Browser, the inspectors, Selection filters, Layers and Properties have draggable titles and a **…** position
 menu with **Float**, **Dock left** and **Dock right**. Drag a title away from its
 edge to float the card, or release near either edge to dock it; **Esc** restores
 the position from before the drag. Cards docked on the same edge stack beneath
-one another, with Browser above left-docked cards. Positions belong to the view,
+one another. Drag a title between two panels and release when the blue line
+marks the gap where the panel should go. Short cards use the space their
+content needs, and taller cards share the rest. Collapse a card with its chevron
+to give the others more room. Positions belong to the view,
 survive split and detached layouts, and are kept in local project arrangements.
+Drag a panel by its title until the blue line marks the desired position in the column.
+Selection filters sits just below the preceding panel on its edge. When you release
+a floating panel near another, their edges align. If they overlap, the panel you moved
+settles in the nearest clear space available. Hold **Shift** when releasing to keep
+the exact placement, including overlap, and bypass edge docking.
+
+Floating panels leave the canvas heading, count and zoom toolbar in place.
+Fit still accounts for floating panels when framing the design.
+
+PCBcraft imports arrangements from earlier versions on first use and saves a separate
+copy. If you switch back to an older version, it keeps its original layouts. Later
+changes in either version stay with that version.
 **Preferences → Appearance → Panel style** chooses whether the ribbon, Browser
 and docked cards float as separate rounded cards or join the window edge and
 each other; cards dragged over the canvas stay floating. The Symbol and Footprint editors use the same docking
@@ -736,7 +805,9 @@ value, orientation, X/Y position and footprint. Coordinates accept mm, mil or
 inch suffixes; bare numbers use the current display unit. Changing display units
 reformats valid drafts without applying or rounding away their stored coordinates.
 **Apply changes** commits all fields in one undo
-step. **More properties**, **E** over the body or away from text with one symbol selected,
+step. For a capacitor, or a part that capacitors are tied to, **Placement constraints**
+shows its [decoupling ties](pcb/decoupling.md#in-properties).
+**More properties**, **E** over the body or away from text with one symbol selected,
 or a double-click on the body opens the expanded form. **General** combines
 reference, value, field visibility, datasheet, description, manufacturer,
 manufacturer part number and named custom fields;
@@ -799,10 +870,15 @@ the library, results and preview stack in the scrolling body while **Assign** an
 terminal-to-pad connection or use **Match numbers** when their identifiers agree,
 then **Assign**. Source/license details remain available beneath the preview.
 The **Library** tab shows the pinned source/revision and opens **Manage libraries**
-or **Edit symbol copy**. Copy editing opens an independent definition document;
-it does not update the placed symbol. Updating a placed symbol from a library
-revision or replacing it with another symbol is not implemented. Apply or cancel
-pending field changes before using these actions.
+or **Edit symbol in this project**. That opens a copy of the pinned symbol in the
+Symbol Editor; the placed symbol changes only when you choose **Apply to part
+instance** there, which pins a
+[Project-only symbol variant](libraries/native-library-sources.md#project-only-symbol-variants)
+for this part. Saving a project with a Project-only symbol variant writes
+`pcbcraft-symbol/13` and requires a build that supports format 13 to reopen;
+keep a pre-edit project copy if an older build must open the project later.
+Replacing a placed symbol with another symbol is not implemented.
+Apply or cancel pending field changes before using these actions.
 
 Power symbols use these same properties and independent fields. Value supplies
 the global net name, while drawing and terminal behavior belong to the pinned
@@ -816,7 +892,10 @@ with the current rotation, rotating afterwards turns the mirrored drawing, and
 applying the same axis twice restores the original pose. Attached wires stay on
 their terminals, and reference/value text remains upright and editable. Net
 labels stay where they are; a rotation or mirror that would leave a label on
-another pin of the part is refused with a message naming the label and the pin. With
+another pin of the part is refused with a message naming the label and the pin.
+An attached wire that passes a net label or power symbol on its way to the turned
+or mirrored part keeps its old route to it, with a short leg to the pin's new
+place, as a move does, so the label stays on its net. With
 several items selected, for example by a box selection, **X**, **Y** and the
 ribbon buttons mirror the whole selection as one undo step about its center.
 The center is snapped so pins and wire corners stay on the grid; symbols
@@ -856,7 +935,7 @@ the circuit into view and **Nets** to open the Net Inspector.
 
 ### Component table
 
-**Analyze → Reports → Fields** opens a table of every physical component, one row
+In the schematic, **Capture → Modify → Edit Component Fields** opens a table of every physical component, one row
 each: a multi-unit part is one row. Columns show the reference, value, footprint,
 manufacturer, part number and datasheet, then the description and custom fields used in
 the project, grouped by name. A custom field named like a standard column, such as a custom
@@ -864,11 +943,19 @@ the project, grouped by name. A custom field named like a standard column, such 
 and the preview. The filter keeps rows whose cells contain every typed word;
 clicking a header sorts by that column, A to Z, Z to A, then back to project order. Filter
 and sort change only the display, never the saved project. Click a row to select it,
-**Shift**-click to select a range and **Ctrl**-click to add or remove one. To edit, choose
-a **Field**, type the **New value** or pick a footprint. An empty value removes an
+**Shift**-click to select a range and **Ctrl**-click to add or remove one.
+
+Double-click a text cell or press **Enter** on it to edit just that cell. **Enter** commits
+and **Escape** cancels. To copy a value, click the source cell, **Shift**-click the last row,
+then right-click a selected cell in that column and choose **Fill down**. Or choose **Set
+value for selection**, type in the cell and press **Enter** to preview the group edit.
+You can also choose a **Field** below the table and type the **New value** or pick a footprint. An empty value removes an
 optional field and its saved appearance on every unit. Reference and Value require
-nonempty text. **Preview** lists every change, old and new, on the selected rows the filter shows;
-hidden rows are never edited, and changing the filter, selection, field or value drops the
+nonempty text. **Preview** lists the old and new values for the selected rows the filter shows.
+
+Expand **Find and Replace** to replace literal, case-sensitive text in the chosen field
+across **all shown rows**, regardless of selection. Choose **Preview replacements in shown rows**
+to review each change. Hidden rows are never edited, and changing the filter, selection, field or value drops the
 preview. **Apply** commits the previewed edit as one undo step and
 **Cancel** discards it. A duplicate reference, a footprint whose pins and pads do not match,
 or an edit made elsewhere since the preview is refused with the reason, and nothing changes.
@@ -898,11 +985,11 @@ and editor shortcuts still work for the active pane. Browsing never changes the
 project, and the canvas keeps its full size. **Fit** keeps the drawing clear of
 the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspector,
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
-collapsible card of tree rows; click its title to fold it. It has expandable named nets, their
+collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins; inspecting them does not change the project. In PCB Layout it takes the place
-of Properties and lists the board's nets instead, each with an eye that hides or
-shows that net's airwires in the view; see
+pins without changing the project. In PCB Layout the Net Inspector lists the
+board's nets alongside Properties. Each eye hides or shows that net's airwires
+in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
 **Place ⌄**, opens a menu of the same actions.
 
@@ -1249,8 +1336,9 @@ With an open footprint outline segment, all open outline paths must join
 into closed loops. Gerber plots those loops, but export fails if even an
 unrelated outline path has an unmatched endpoint.
 Manufacturing ZIP review displays arcs as short strokes.
-Copper zone fill is unavailable with a curved closed **Board Outline**, including
-curved cut-outs; curved artwork on other layers does not block pouring.
+Copper zones fill boards with a curved closed **Board Outline** and curved cut-outs:
+arcs are followed within 1 µm and the board-edge clearance is kept from the true curve.
+Curved artwork on other layers does not affect pouring.
 A closed Board Outline drawn inside another is a cut-out, a hole through the board,
 and one drawn inside a cut-out is board again: closed outlines whose boundaries cross,
 touch or share an edge (such as an L-shaped board drawn as two overlapping rectangles or
@@ -1289,7 +1377,8 @@ one undo step. Leave some straight length between adjacent edits.
 
 Click a rounded corner and edit its radius on the canvas to move both tangent
 points along the adjoining edges. The board stores the resulting arc. Curved
-outlines currently prevent whole-board pours, but export as Gerber arcs.
+outlines fill copper zones and export as Gerber arcs, but currently prevent
+generating a whole-board zone.
 
 To route copper, select a copper layer such as **Top** and press **X** or use
 **Layout → Route → Track**. Set **Track / line width** in the persistent controls in the display units
@@ -1298,7 +1387,10 @@ click will land in free space or a ring marks a nearby copper connection. Free
 points snap when the grid point is close to the cursor. Hold **Ctrl** to bypass
 the grid while pads, track ends and vias still snap to their exact positions; with
 **Snap to grid** off in the Grid menu, free points are exact without Ctrl.
-Click to start a route or fix the current target. The preview uses clearance-aware
+Click to start a route or fix the current target. A route started on a pad with no copper
+on the active layer starts on the pad's only visible copper layer and makes that layer
+active; when the pad has copper on several other layers, the start is refused and the
+notice names the active layer. The preview uses clearance-aware
 45° walkaround around fixed copper, with a wider release radius for magnetic contacts.
 Clicked targets wait for full-path validation; blocked or incomplete searches fix no
 new vertex. When the preview shows multiple sections, **Shift+Left Click**, or click
@@ -1319,6 +1411,18 @@ sections that follow, also within a route; at 90°, **/** flips whether the vert
 first. The routing menu has the same switch as **90° corners**, and **Router Settings** as **Track
 corners**. Click a copper connection, double-click
 or press **Enter** to finish at the last clicked vertex.
+
+Near the horizontal or vertical line through the centre of the nearest visible pad the route can end
+on, the pointer moves onto that line and the line is shown dashed, so the last run enters the pad straight.
+This works for a route started on a pad. Hold **Ctrl**, or turn **Snap to grid**
+off, to place a point freely.
+
+When the next leg would end with a sideways step shorter than the track width, for example a
+point clicked or a pad centre a little off the run, the last corner slides along its own leg so
+the run goes straight (or at exactly 45°) into the point instead. Vertices on that run move with
+the corner, and the earlier legs keep their directions. The preview shows the moved corner, and a
+click places what the preview shows. A corner with a via, a corner whose leg would reverse and
+the route's start never move.
 
 **Corner radius** in the ribbon rounds the corners of the route; 0 keeps them sharp. While routing,
 **.** and **,** make it larger and smaller, and so does the wheel over the canvas with
@@ -1559,6 +1663,11 @@ pins, while visible pads and routed copper on the PCB brighten in their layer co
 With **Follow selection** enabled, the receiving pane brings an off-screen
 net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
+
+To see where the route changes layers, open the
+[3D Net Inspector](pcb/board-3d-view.md#net-inspector-and-opacity).
+It highlights the same net in gold and lets you adjust the opacity of
+individual layers. The **Components** control adjusts all models together.
 
 If a schematic wiring change leaves the board with a different accepted connection,
 the source stays highlighted and the status bar indicates that the counterpart is

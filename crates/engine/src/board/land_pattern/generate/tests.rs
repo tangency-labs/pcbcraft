@@ -219,3 +219,26 @@ fn request_text_fields_respect_native_byte_limits() {
     let fits = validate_request_value(&json!({"id":"a","name":"A","reference_prefix":"ΩΩ"})).unwrap();
     assert!(generate(&chip_0603(), &FootprintRequest { body_length: None, ..fits }).is_ok());
 }
+
+/// An invalid draft is refused with the decoder's own reason after the parameter shape, so a
+/// client can see which pad is wrong (#1955).
+#[test]
+fn invalid_draft_refusals_name_the_decoder_reason() {
+    use crate::library::{check::CHECK, sources};
+    let mut session = crate::Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    let params = json!({"input": input_json(&soic8()), "footprint": serde_json::to_value(soic8_request()).unwrap()});
+    let reply = session.execute(sources::GENERATE_LAND_PATTERN_FOOTPRINT, &params).unwrap();
+    assert!(session.execute(CHECK, &json!({"documents":{},"item":reply["item"]})).is_ok());
+    let mut repeated = reply["item"].clone();
+    repeated["objects"]["2"]["pad"]["number"] = json!("1");
+    let mut zero = reply["item"].clone();
+    zero["objects"]["1"]["pad"]["width_nm"] = json!(0);
+    let shape = "`item` must contain a valid bounded native authoring item: ";
+    for item in [repeated, zero] {
+        for command in [CHECK, sources::PREPARE_PUBLICATION] {
+            let message = session.execute(command, &json!({"documents":{},"item":item})).unwrap_err().to_string();
+            assert!(message.starts_with(shape) && message.len() > shape.len() + 4, "{command}: {message}");
+        }
+    }
+}

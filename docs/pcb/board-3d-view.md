@@ -1,14 +1,28 @@
 # 3D board views and headless snapshots
 
-The desktop [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
-renders the substrate, copper, solder mask, silkscreen and bound STEP components on
-`solidcraft_viewport::{Camera, StandardView}`. `pcbcraft-cli snapshot` and
+The [3D render workspace](../pcb-layout-workflow.md#preview-the-board-in-3d)
+renders the substrate, copper, solder mask and silkscreen in the browser and on
+desktop. Both viewers render embedded STEP components. `pcbcraft-cli snapshot` and
 headless MCP `pcb.render_snapshot` use the bare board surfaces and CPU software
 rasterizer (`crates/app/src/render_workspace/`) without a window or GPU. They
 read the project without editing its native files, adding undo steps or changing
 its revision.
 
 ## Component models
+
+The browser shows the board first, then adds components. When you change
+layer visibility, a worker reuses unchanged board geometry from the current
+project snapshot. It releases that snapshot after a minute of inactivity.
+
+PCBcraft stores up to 64 MiB of component triangles in the browser's
+IndexedDB for repeat visits. The cache uses the embedded file's content
+hash, so a changed model gets a new mesh. Clearing site data removes the
+cache. If browser storage is unavailable, the viewer still builds meshes
+from embedded files. Up to two workers process missing meshes in parallel.
+
+The browser skips external links, individual files over 16 MiB and models
+exceeding the preview triangle budget. If the STEP worker fails, the bare
+board remains available.
 
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence
@@ -32,12 +46,18 @@ Press `0` for the isometric view and `2` to inspect the two parts underneath.
 [![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
 [![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
 
+To check how quickly a large populated board appears and rotates, see the
+[3D board view diagnostics](../testing/performance-testing.md#3d-board-view-diagnostics).
+The offscreen probe times the first complete frame and camera orbit. A separate
+CPU report breaks down the work before upload.
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
 each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
-occurrence. Headless snapshots still show the bare board.
+occurrence. Models assigned to a package come first, so footprint defaults are
+left out before them. Headless snapshots still show the bare board.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
@@ -63,8 +83,84 @@ text field owns keyboard input), unmodified keys select the matching
 | `F` | Fit board to viewport | Preserves current orientation |
 
 Live MCP clients control the same 3D render pane through
-`view.set_render_orientation`, `view.fit`, `view.set_render_card`,
-`view.set_render_visibility` and `view.set_layer`.
+`view.set_render_orientation`, `view.fit`, `view.zoom_to_selection`,
+`view.set_render_card`, `view.set_render_visibility` and `view.set_layer`.
+
+## Net Inspector and opacity
+
+Open the [Sensor Node example](../../examples/sensor-node.pc) and display
+**3D render** beside the schematic and PCB Layout. In the 3D **Browser**,
+open **Net Inspector**, search for **SCL** and click its name. You can also
+start from the schematic by pressing **Backtick** over the SCL wire at pin 30.
+
+[![SCL highlighted at PB6/SCL on the schematic, in red and blue on the PCB, and in gold through the vias in 3D.](../book/images/board-3d-net-inspector.png)](../book/images/board-3d-net-inspector.png)
+
+Follow the gold path from the pad on the left. At each via, compare the
+change in height with the change in trace color in PCB Layout. The rest
+of the assembly fades while the net is highlighted. Inner copper layers
+appear temporarily unless you explicitly set their visibility. Choose
+**Clear** in the 3D Browser to restore the normal view.
+
+If the board has unsupported copper such as teardrops, the inspector can show
+**3D net highlighting unavailable** beside the requested net. The preview
+keeps your opacity settings and shows the board without net emphasis.
+
+In **Layers** and **Visibility filters**, click the half-filled circle to open
+the opacity slider or type a percentage. Click the percentage to reopen the
+control. If the row is hidden, show it before editing its opacity.
+Use **Reset** for one row or **Reset all opacity** in either panel menu.
+Each pane keeps its own values. A track at 50% on a layer at 40% has 20%
+opacity before any inspection fading. The eye and checkbox controls hide
+geometry without changing those percentages. These effects use the interactive
+preview and pause ray tracing. They do not change exported geometry. Blind
+and buried via lands follow their layer spans, but the preview does not yet
+model their physical barrel walls.
+
+## Selection and Zoom to Selection
+
+A desktop 3D render pane shares its board's selection with PCB Layout:
+
+- Click a part to select its footprint in a PCB Layout pane of the same board.
+  Shift adds the part to the PCB Layout selection and Ctrl or Command toggles it.
+  These clicks start from the selected footprints, not the parts highlighted
+  by a schematic or report. A plain click on empty space clears the selection;
+  a modified click there leaves it unchanged. Dragging still orbits the camera.
+- PCB Layout skips filtered objects when looking for a hit. The 3D view picks
+  a part first, then checks the PCB Layout pane's selection filters. If the
+  pane rejects the pick (for example, a locked part with **Locked objects**
+  off), your previous selection stays unchanged. The 3D view doesn't look
+  for another part behind it.
+- The pane outlines the parts that PCB Layout selects on its board. A schematic
+  selection outlines its placed parts, and a report row that highlights parts in
+  PCB Layout outlines the same parts. Selections on another board are ignored.
+- **Preferences → Views → Follow selection** also applies to 3D. With **All views**,
+  selecting an off-screen part in PCB Layout or the schematic pans the 3D view
+  once, keeping zoom, orientation and focus. **Highlight only** leaves the camera
+  alone. The directional settings use the same primary pane as the other views.
+  Inspecting a pin or pad does not pan back to a previously selected part.
+- **Zoom to Selection** on the navigation bar, and `view.zoom_to_selection`
+  addressed to the pane, frame the outlined parts in the current orientation.
+  The button is disabled if there are no visible bodies or lands to frame.
+  If a preview update temporarily hides the selected parts after you request
+  a zoom, the view waits for them to appear. If the completed preview still
+  shows none of them, you get a message instead of a zoom.
+- `view.select_footprints` addressed to the pane selects in PCB Layout as a
+  click does, with the same selection checks. Reference selection
+  (`element: "reference"`) needs a PCB view.
+- `inspect_editor` reports the footprints highlighted in the pane as
+  `selected_footprints`, even before the preview has geometry to outline or
+  frame (check `status: "ready"` first). A current report highlight takes
+  precedence over the PCB Layout selection or schematic cross-probe without
+  changing the PCB Layout edit selection.
+
+Picking uses each part's 3D body. A part with no displayed body, because it has
+no model, its model could not be read or **Components** is hidden, is picked by
+its visible copper pad lands on the displayed frame (respecting pad visibility
+filters, visible copper layers, per-layer padstack overrides and drill or slot
+openings). The substrate hides parts and pads behind it unless **Substrate** is
+hidden; cut-outs in the outline don't let a click through. Selection is view
+state only: it doesn't change the project or add an undo step. To select from
+3D, open a PCB Layout pane for the same board.
 
 ## Headless CLI and MCP snapshots
 
@@ -169,8 +265,11 @@ command below. Both accept an optional `board` UUID and use board/1 coordinates
   external libraries. Missing or unbound models may be absent; `skipped_models`
   counts attempted placements skipped by the renderer, not all missing bindings.
 
-The read-only `pcbcraft_board_solid` library exposes `round_drills` for via,
-circular pad and non-plated hole centres before tessellation. Use the returned
+The read-only `pcbcraft_board_solid` library exposes `round_drills` for through via,
+circular pad and non-plated hole centres before tessellation. `depth_drills` lists
+the holes of blind and buried vias with the depths they run between, and
+`copper_depths_nm` the depth of each copper layer below the top face, which the 3D
+view and the exported board share. Use the returned
 board/1 XY coordinates with Z = 0 for the top face. `measure::Distance` reports
 the length between two points in nanometres or formatted millimetres (for
 example `20.000000 mm`). `measure::Path` reports individual legs and the total.

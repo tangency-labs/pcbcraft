@@ -13,7 +13,11 @@
 use super::{MatchingGroup, Member, Tolerance};
 use crate::{
     CommandError, Project, Session,
-    board::{route_length::MemberLength, view::BoardView},
+    board::{
+        power::voltage_drop::graph::BoardCopper,
+        route_length::{MemberLength, PathSegment},
+        view::{BoardView, NetCounterparts},
+    },
     nets::{Pair, PairState},
 };
 use serde_json::{Value, json};
@@ -55,6 +59,13 @@ fn verdict(deviation: i64, tolerance: i64, certain: bool) -> Option<bool> {
 /// removed pair) leaves it unjudged. Each row's `failures` names the checks it fails
 /// (`length`, `pair_skew`). Without a limit, `pair_skew` is null and nothing changes.
 ///
+/// A path member's row lists each `segments` entry (the nets it crosses, with their own routed
+/// lengths) and a `tuning` object whose `needed_nm` is the length still missing to the target,
+/// zero when the member already reaches it and null while the target is not settled (an
+/// absolute group with an unmeasured member, or no measured reference). Its default `track` is
+/// left null here; the report command fills it in. Net and pair rows have no segments and a null
+/// `tuning`.
+///
 /// The group is `fail` when any member is proven out, `incomplete` when a member is unmeasured
 /// or unjudged, and `pass` otherwise. Lengths compared are routed track and arc lengths, without
 /// via barrels.
@@ -71,6 +82,8 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
         Tolerance::RelativeToReference { .. } => (group.reference.as_ref().and_then(length), "reference"),
     };
     let target = target.filter(|_| !overlaps);
+    // The target a tune aims at is settled only once an absolute group's every member is measured.
+    let settled = target.filter(|_| all_measured || matches!(group.tolerance, Tolerance::RelativeToReference { .. }));
     let mut proven_out = false;
     let mut unknown = overlaps;
     let members: Vec<Value> = group
@@ -110,7 +123,15 @@ pub(crate) fn evaluate(group: &MatchingGroup, lengths: &BTreeMap<Member, MemberL
                 "deviation_nm": deviation,
                 "within_tolerance": within,
                 "pair_skew": skew_check,
-                "failures": failures
+                "failures": failures,
+                "segments": measurement.map_or_else(Vec::new, |length| length.segments.iter().map(PathSegment::to_json).collect()),
+                "tuning": matches!(member, Member::Path { .. }).then(|| json!({
+                    "needed_nm": own.zip(settled).map(|(own, target)| (target - own).max(0)),
+                    "track": null,
+                    "track_length_nm": null,
+                    "segment": null,
+                    "reason": null
+                }))
             })
         })
         .collect();
@@ -195,6 +216,7 @@ pub(crate) fn pair_length(pair: &Pair, positive: MemberLength, negative: MemberL
         objects_complete: positive.objects_complete && negative.objects_complete,
         nets: if measured { positive.nets.iter().chain(&negative.nets).copied().collect() } else { Vec::new() },
         pair: Some(detail),
+        segments: Vec::new(),
     }
 }
 
@@ -222,6 +244,7 @@ fn measure_pair(
             objects_complete: false,
             nets: Vec::new(),
             pair: Some(json!({"name": null, "skew_nm": null, "positive": null, "negative": null})),
+            segments: Vec::new(),
         };
     };
     let measure = |net| crate::board::route_length::measure_two_pad_net_in(project, view, copper, counterparts, net);
@@ -234,6 +257,7 @@ fn conventions() -> Value {
         "member_length": "a net member is the routed path between the net's only two pads, measured as pcb.measure_routes measures path; other pad counts are unsupported",
         "path_length": "a path member is measured as pcb.measure_signal_path measures it without through: each net crossed between its pads plus each series part's pad-centre span",
         "pair_length": "a pair member is the mean of its two sides, each measured as a net member, rounded down to a whole nm; pair.skew_nm is the positive side minus the negative side",
+        "path_tuning": "a path member lists each net it crosses in segments; tuning.needed_nm is the group target minus the member's length, at least 0, and null until the target is settled; tuning.track is the straight track pcb.tune_track_length meanders when no track is named: the longest unlocked one on the path that no other member uses and other copper joins only at its ends",
         "pair_skew": "with the group's max_pair_skew_nm set, a pair member whose |pair.skew_nm| exceeds it fails with pair_skew in failures; an unknown skew leaves the group incomplete; without a limit the skew is reported, not compared",
         "compared_length": "routed track and arc length_nm; via barrels are reported in with_vias_nm but not compared",
         "absolute": "target is the longest measured member; deviation_nm is the member minus the target",
@@ -242,17 +266,29 @@ fn conventions() -> Value {
     })
 }
 
+/// Board-wide measurement inputs, prepared on first use and shared by every member of a request.
+type Inputs<'v> = OnceCell<(Result<BoardCopper<'v>, CommandError>, NetCounterparts)>;
+
 /// Measure each distinct member once, a net between its two pads, a path through its
 /// series parts and a pair as the mean of its two sides ([`measure_pair`]), on the board
 /// `view` shows. The board copper and net correspondence are prepared once, on the first
 /// member, and shared by every member; no members prepare nothing.
 fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
-    let inputs = OnceCell::new();
+    measure_members_in(project, view, &OnceCell::new(), members)
+}
+
+/// [`measure_members`] with the caller's `inputs`, so a caller that needs the prepared copper
+/// again after measuring reuses the same preparation.
+fn measure_members_in<'a, 'v>(
+    project: &Project,
+    view: BoardView<'v>,
+    inputs: &Inputs<'v>,
+    members: impl Iterator<Item = &'a Member>,
+) -> BTreeMap<Member, MemberLength> {
     let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
     for member in members {
         lengths.entry(*member).or_insert_with(|| {
-            let (copper, counterparts) =
-                inputs.get_or_init(|| (crate::board::power::voltage_drop::graph::BoardCopper::prepare(view), view.net_counterparts()));
+            let (copper, counterparts) = inputs.get_or_init(|| (BoardCopper::prepare(view), view.net_counterparts()));
             match *member {
                 Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
                 Member::Path { from, to } => crate::board::route_length::measure_path_member(
@@ -268,6 +304,38 @@ fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Ite
         });
     }
     lengths
+}
+
+/// Fill in each path member row's `tuning` with the segment `pcb.tune_track_length` meanders when
+/// the request names no track ([`crate::board::track::default_tune_track`]): its track, length
+/// and path segment index, or the `reason` none qualifies. `report` is the group's row from
+/// [`evaluate`] over `lengths`; net and pair rows are left as they are. Copper that could not be
+/// prepared is the reason for every path row.
+fn add_tune_tracks(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: Result<&BoardCopper<'_>, &CommandError>,
+    group: &MatchingGroup,
+    lengths: &BTreeMap<Member, MemberLength>,
+    report: &mut Value,
+) {
+    for (member, row) in group.members.iter().zip(report["members"].as_array_mut().into_iter().flatten()) {
+        if !matches!(member, Member::Path { .. }) {
+            continue;
+        }
+        let chosen = copper
+            .map_err(CommandError::to_string)
+            .and_then(|copper| crate::board::track::default_tune_track(project, view, copper, group, lengths, member));
+        let tuning = &mut row["tuning"];
+        match chosen {
+            Ok(chosen) => {
+                tuning["track"] = json!(chosen.track);
+                tuning["track_length_nm"] = json!(chosen.length_nm);
+                tuning["segment"] = json!(chosen.segment);
+            }
+            Err(reason) => tuning["reason"] = json!(reason),
+        }
+    }
 }
 
 /// Measure one member as `pcb.matching_group_report` measures it, on the board `view` shows.
@@ -314,8 +382,18 @@ impl Session {
         } else {
             LENGTH_REPORT_VERSION
         };
-        let lengths = measure_members(project, view, groups.iter().flat_map(|group| group.members.iter()));
-        let reports: Vec<Value> = groups.iter().map(|group| evaluate(group, &lengths, &project.net_registry)).collect();
+        let inputs = OnceCell::new();
+        let lengths = measure_members_in(project, view, &inputs, groups.iter().flat_map(|group| group.members.iter()));
+        let reports: Vec<Value> = groups
+            .iter()
+            .map(|group| {
+                let mut report = evaluate(group, &lengths, &project.net_registry);
+                if let Some((copper, _)) = inputs.get() {
+                    add_tune_tracks(project, view, copper.as_ref(), group, &lengths, &mut report);
+                }
+                report
+            })
+            .collect();
         Ok(json!({
             "revision": self.revision(),
             "matching_group_report": {

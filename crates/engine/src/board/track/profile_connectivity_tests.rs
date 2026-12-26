@@ -164,7 +164,8 @@ fn stock_connectivity_intact_severed_and_bypass() {
     assert_eq!(severed["counts"], json!({"edge_clearance":1}));
     assert_eq!(
         severed["violations"],
-        json!([{"kind":"edge_clearance","at":point(17_100_000, 8_000_000),"items":[original_track],"measure":{"value":-125_000,"limit":300_000,"crosses":true},"message":"Copper crosses the Board Outline"}]),
+        json!([{"kind":"edge_clearance","rule_id":"edge_clearance_nm","rule_source":"sources",
+            "at":point(17_100_000, 8_000_000),"items":[original_track],"measure":{"value":-125_000,"limit":300_000,"crosses":true},"message":"Copper crosses the Board Outline"}]),
     );
 
     edit(
@@ -251,6 +252,35 @@ fn omitted_zone_copper_suppresses_unproven_disconnects() {
     assert_eq!(report[&via], Some(false), "the Ready fill observes both the hole around the via and the separate layers");
     let row = session.inspect_via_contacts(&json!({"board":board,"vias":[via]})).unwrap()["vias"][0].clone();
     assert_eq!(row["connected_to_pad"], false, "the public row answers once the fill is Ready");
+}
+
+/// A blind or buried via joins a pad only through copper on its own layers, and it does not keep the
+/// board's other vias from being inspected.
+#[test]
+fn vias_with_a_span_connect_on_their_own_layers() {
+    for (from_top, connected) in [(true, false), (false, true)] {
+        let (mut session, target, [_, top, inner_2, bottom], net) = stock_fixture();
+        let board = target.board;
+        let net_target = json!({"kind":"persistent","project":target.project,"scope":{"kind":"board","id":board},"net":net});
+        edit(&mut session, ADD_TRACKS, json!({"board":board,"layer":bottom,"points":[PAD_AT,VIA_AT],"width_nm":250_000}));
+        let span = if from_top { json!({"start":top,"end":inner_2}) } else { json!({"start":inner_2,"end":bottom}) };
+        let sizes = json!({"board":board,"target":net_target,"via_diameter_nm":600_000,"via_drill_nm":300_000});
+        for (at, span) in [(VIA_AT, Some(span)), (point(28_000_000, 16_000_000), None)] {
+            let mut params = sizes.clone();
+            params["at"] = json!(at);
+            if let Some(span) = span {
+                params["span"] = span;
+            }
+            edit(&mut session, ADD_VIA, params);
+        }
+        let vias = session.project().unwrap().board_view(target).unwrap().vias().to_vec();
+        for via in vias {
+            let expected = via.at == VIA_AT && connected;
+            let row = &session.inspect_via_contacts(&json!({"board":board,"vias":[via.id]})).unwrap()["vias"][0];
+            assert!(row.get("geometry_error").is_none(), "{row}");
+            assert_eq!(row["connected_to_pad"], expected, "{row}");
+        }
+    }
 }
 
 /// Remove Pours and a later repour each re-key the shared via-contact report on the public

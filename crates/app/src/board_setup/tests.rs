@@ -931,7 +931,8 @@ fn first_board_setup_rejects_invalid_fields_without_creating_ownership() {
     app.start_new_project_in(Workspace::Schematic);
     let view = app.views.active.id();
     app.apply_workspace(view, Workspace::Board, pcbcraft_chrome::workspace::Placement::Here);
-    let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    // The new board's side cards take a frame or two to share their columns by height.
+    let mut h = Harness::builder().with_size(egui::vec2(1200., 900.)).with_max_steps(8).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     let before = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();

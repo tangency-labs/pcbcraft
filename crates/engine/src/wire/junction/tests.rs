@@ -875,7 +875,7 @@ fn unrelated_coincident_symbol_pins_stay_separate_in_preview_and_committed_resul
     let r1_pin3_at = loaded.terminal_position(*r1_pins.iter().find(|t| t.number() == "3").unwrap()).unwrap();
     // Place R2 so its pin 3 sits at the exact same sheet coordinate as R1's shared pins 1 & 2.
     let c2 = Point { x_nm: r1_pin1_at.x_nm - (r1_pin3_at.x_nm - c1.x_nm), y_nm: c1.y_nm };
-    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":c2.x_nm,"y_nm":c2.y_nm}));
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":c2.x_nm,"y_nm":c2.y_nm,"connect_pins":false}));
     let loaded = with_shared_contact_symbol(s.snapshot().unwrap());
     s.open_snapshot(loaded);
 

@@ -35,6 +35,7 @@ pub mod finished_hole;
 pub mod footprint_assets;
 pub(crate) mod footprint_delta;
 pub mod footprint_rule_area;
+pub(crate) mod gap_text;
 pub mod geometry;
 pub mod height;
 pub mod identity;
@@ -69,6 +70,7 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod placement_forces;
 pub mod placement_report;
 pub mod plane_zone;
 pub mod post_machining;
@@ -100,6 +102,7 @@ pub mod statistics;
 pub mod stitch;
 pub mod swap_proposal;
 pub mod teardrop;
+pub mod test_point_report;
 pub mod test_points;
 pub mod track;
 pub(crate) mod transform;
@@ -930,3 +933,4 @@ pub(crate) fn parse_mapping(value: &Value) -> Option<BTreeMap<String, crate::lib
 pub mod via_nets;
 /// Authored via protection (open, tented, plugged or filled) and its board default.
 pub mod via_protection;
+pub mod via_span;

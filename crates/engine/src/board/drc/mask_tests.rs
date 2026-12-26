@@ -10,6 +10,16 @@ use serde_json::json;
 
 const MM: i64 = 1_000_000;
 
+/// Real sliver and legend violations for the report schema inventory.
+pub(super) fn report_board() -> Session {
+    let mut s = two_layers();
+    via(&mut s, 10 * MM, 10 * MM);
+    via(&mut s, 10 * MM + 650_000, 10 * MM);
+    open_vias(&mut s);
+    legend_beside_via(&mut s, crate::board::setup::Side::Front);
+    s
+}
+
 /// A two-layer board with a closed outline and no footprints.
 fn two_layers() -> Session {
     let mut s = Session::default();

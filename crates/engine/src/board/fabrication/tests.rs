@@ -2825,7 +2825,7 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             "drill_chart": direct.drill_chart,
             "drill_census": direct.drill_census,
             "outline": direct.outline,
-            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": direct.origin.record().unwrap(), "files": records},
         })
     );
     assert_eq!(s.revision(), revision);
@@ -3514,6 +3514,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
             .iter()
             .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
                 plating,
+                layers: None,
                 tool,
                 diameter_nm,
                 size_mm: size.into(),
@@ -3555,6 +3556,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
         [
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 3_200_000,
                 size_mm: "3.200".into(),
@@ -3563,6 +3565,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
             },
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 3_201_000,
                 size_mm: "3.201".into(),
@@ -3649,7 +3652,10 @@ fn embedded_manifest_matches_every_generated_member() {
     assert!(!read_gerber(&outputs, TOP_COPPER).rounded_flashes.is_empty(), "the archive fixture exercises macros");
     assert_eq!(outputs, session.export_fabrication(&json!({})).unwrap());
     let capture = session.export_fabrication_archive(&json!({})).unwrap();
-    assert_eq!(capture.bytes(), zip(&outputs).unwrap());
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let mut expected_manifest = Manifest::from_outputs(&outputs, false);
+    expected_manifest.origin_record = Some(expected_origin);
+    assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(capture, session.export_fabrication_archive(&json!({})).unwrap());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(capture.bytes())).unwrap();
     let names: Vec<_> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
@@ -3671,7 +3677,10 @@ fn embedded_manifest_matches_every_generated_member() {
         } else {
             assert_eq!(entry.name().unwrap(), "manifest.json");
             assert_eq!(bytes.last(), Some(&b'\n'));
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"generator_version": env!("CARGO_PKG_VERSION"), "files": records}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": expected_origin, "files": records})
+            );
         }
     }
 }
@@ -3842,6 +3851,7 @@ fn fabrication_apply_and_execute_share_validation() {
 }
 
 mod connectivity;
+mod span_drills;
 mod test_netlist;
 pub(super) mod zone_pours;
 
@@ -4224,10 +4234,16 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
     let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
     assert_eq!(archive_builds() - before, 4);
-    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    let expected_origin = view(&s).placement_origin().unwrap().record().unwrap();
+    let mut expected_plain = Manifest::from_outputs(&files, true);
+    expected_plain.origin_record = Some(expected_origin);
+    assert_eq!(plain.bytes(), Archive::with_manifest(&files, &expected_plain).unwrap().bytes());
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
-    // The default export is the legacy archive, byte for byte.
-    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+    // The default export carries the same manifest and deterministic bytes.
+    let default_files = s.export_fabrication(&json!({})).unwrap();
+    let mut expected_default = Manifest::from_outputs(&default_files, false);
+    expected_default.origin_record = Some(expected_origin);
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), Archive::with_manifest(&default_files, &expected_default).unwrap().bytes());
 }
 
 /// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
@@ -4410,7 +4426,8 @@ fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     assert_eq!(zip.len(), files.len() + 1);
     let member =
         |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
-    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"files":files});
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"origin_record":expected_origin,"files":files});
     let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
     for (index, file) in files.iter().enumerate() {
         let name = file["name"].as_str().unwrap();
@@ -4463,9 +4480,10 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         finished_hole: None,
     }]);
     let board = view(&session);
+    let board_id = board.target.board;
     let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
     let recipe = Uuid::from_u128(0x123);
-    let mut content = json!({"board":board.target.board,"name":"Drill test","units":"mm","file_stem":"captured",
+    let mut content = json!({"board":board_id,"name":"Drill test","units":"mm","file_stem":"captured",
         "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
     let run = |session: &mut Session, content: &serde_json::Value| {
         session
@@ -4491,6 +4509,18 @@ fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
         without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
         with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
     );
+
+    let generated = session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe})).unwrap();
+    assert_eq!(generated.record().recipe, recipe);
+    assert_eq!(generated.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id})),
+        Err(CommandError::InvalidParams(message)) if message.contains("non-nil UUID")
+    ));
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe, "configuration": content})),
+        Err(CommandError::InvalidParams(message)) if message.contains("not both")
+    ));
 }
 
 /// A named build changes only X3 population and the manifest, never physical outputs.
@@ -4719,6 +4749,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let expected_entries = vec![
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 1,
             diameter_nm: 300_000,
             diameter_mm: "0.300".into(),
@@ -4727,6 +4758,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -4735,6 +4767,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 2_000_000,
             diameter_mm: "2.000".into(),
@@ -4743,6 +4776,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 2,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4820,6 +4854,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_pth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -4847,6 +4882,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4864,6 +4900,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         missing_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -4887,6 +4924,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         extra_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5202,6 +5240,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         vec![
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 600_000,
                 diameter_mm: "0.600".into(),
@@ -5210,6 +5249,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 1_000_000,
                 diameter_mm: "1.000".into(),
@@ -5218,6 +5258,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 1_200_000,
                 diameter_mm: "1.200".into(),
@@ -5246,6 +5287,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         dropped_slot.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 1_200_000,
             diameter_mm: "1.200".into(),

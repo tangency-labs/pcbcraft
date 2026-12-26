@@ -96,6 +96,17 @@ pub struct RunRecord {
     pub manifest: Manifest,
 }
 
+impl RunRecord {
+    /// Derive the capture identity from its runtime revision and binary logical document digest.
+    pub fn snapshot_fingerprint(revision: u64, digest: &[u8; 32]) -> String {
+        let mut capture = Sha256::new();
+        capture.update(b"pcbcraft:fabrication-capture:1\0");
+        capture.update(revision.to_be_bytes());
+        capture.update(digest);
+        format!("{:x}", capture.finalize())
+    }
+}
+
 /// In-memory fabrication files and their source record, with no publication side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
@@ -186,11 +197,7 @@ impl Session {
             .map_err(|error| CommandError::Unavailable(format!("The fabrication source could not be identified: {error}")))?;
         let snapshot_sha256 = format!("{snapshot_digest:x}");
         let source_revision = snapshot_sha256.chars().take(24).collect();
-        let mut capture = Sha256::new();
-        capture.update(b"pcbcraft:fabrication-capture:1\0");
-        capture.update(editor_revision.to_be_bytes());
-        capture.update(snapshot_digest);
-        let snapshot_id = format!("{:x}", capture.finalize());
+        let snapshot_id = RunRecord::snapshot_fingerprint(editor_revision, &snapshot_digest.into());
         Ok(CapturedRun {
             project,
             target,
@@ -252,6 +259,12 @@ impl CapturedRun {
         self.generate_for_variant(None)
     }
 
+    /// Generate files, origin metadata and provenance from this captured snapshot for `variant`
+    /// (`None` for Base). Uses only the captured project, recipe, board and zone fill, records the
+    /// validated fabrication origin (and separate test-netlist origin when present) in the
+    /// manifest, and reviews the assembled ZIP when assembly layers are enabled. Refuses missing
+    /// captured recipe or board state, non-millimeter units, assembly profile selections,
+    /// invalid origin coordinates, or any fabrication/review failure.
     pub(super) fn generate_for_variant(&self, variant: Option<&super::Variant>) -> Result<GeneratedRun, String> {
         let recipe =
             self.project.output_recipes().iter().find(|saved| saved.id == self.recipe).ok_or("The captured output recipe is unavailable.")?;
@@ -270,6 +283,7 @@ impl CapturedRun {
         let fabrication = view.fabrication_selection(Selection::recipe(recipe, &header, &self.zone_fill), variant)?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = variant.map(|build| build.id);
+        manifest.set_fabrication_origin(fabrication.origin.record()?);
         let archive = if recipe.content.assembly_layers { Some(super::review_assembly_archive(&fabrication.files, &manifest)?) } else { None };
         let recipe_bytes = serde_json::to_vec(recipe).map_err(|error| error.to_string())?;
         let record = RunRecord {

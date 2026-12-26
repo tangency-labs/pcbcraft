@@ -218,6 +218,24 @@ Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before
 reusing the path.
 
+The bridge follows the file and outlives the editor. While the file is gone, every
+tool answers `unavailable`; the bridge never starts, closes or raises a window.
+When a new launch publishes the same path, the bridge reads the new port and
+credential. Until `inspect_project` or `inspect_editor` succeeds, it refuses
+everything but reads with `stale_revision`, because the new session may hold a
+different project or revision. This refusal carries `details.session_changed`
+set to `true` and no `current_revision`: a revision of the earlier session means
+nothing in the new one. A preview that replaces a pending review
+(`pcb.preview_board_setup`, `pcb.preview_update`, `annotate.preview`) waits for
+the inspection like an edit, so a request made for the earlier session cannot
+displace a proposal under review in the new one. A read of the
+`pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
+answer; an edit placed after it in the same batch runs without that check. An
+edit or save cut off by the restart ends in
+`no_reply` or `connection_failed` and is never sent again: inspect the project to
+see whether it ran. The previous launch's credential stops working when that
+editor closes.
+
 ### Editing through live MCP
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
@@ -235,6 +253,8 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+Rotating or mirroring in place keeps an attached wire on a net label or power pin
+it passed, by keeping its old route to that point.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
@@ -484,12 +504,13 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
 | `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
-| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
+| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects, or in 3D Render the parts the pane outlines (its board's PCB Layout or schematic selection); fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
 | `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
 | `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the requested net, category percentages and layer overrides. `render.net_emphasis` reports `off`, `pending`, `applied` or `unavailable` independently of preview readiness. |
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
@@ -507,11 +528,12 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
-| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
+| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties. `view.select_footprints` addressed to a 3D Render pane selects in a PCB Layout pane of the board it shows, as clicking the parts there does; `inspect_editor` reports the footprints the pane highlights as `selected_footprints`, even before the preview has drawable geometry. A current report highlight takes precedence over the PCB Layout selection or schematic cross-probe without changing the PCB Layout edit selection |
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
-| `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
+| `view.set_panel_position` | `panel`: `browser`, `layers`, `properties`, `selection_filters`, `net_inspector`, `comments` or `pour_inspector` (PCB Layout only); `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. A floating Browser or inspector also takes `width` and `height` together. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
-| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments toggles and card collapse (`open`, `collapsed` or both; `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
+| `ui.handles`, `ui.click` | In the PCB Layout Browser, expand `browser:<view>:zones:<board UUID>` and select `browser:<view>:zone:<board UUID>:<zone UUID>`. Each authored zone has one target across all its layers. |
+| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments/Properties/Selection filters toggles and card collapse (`open`, `collapsed` or both. PCB Layout also accepts `layers` and `pours` for the Layers and Pour Inspector cards. `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
 | `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
@@ -527,7 +549,7 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or
-`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB or 3D Render
 target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
 `{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the
@@ -706,7 +728,9 @@ pair member's mean side length with its intra-pair skew, the target (the longest
 deviation and whether it is within tolerance, each pair's skew against the
 group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
-The read-only report is identical headless and live for the same board and
+A path member's row also lists each crossed net's routed length in `segments`
+and, in `tuning`, the length it still needs and the track `pcb.tune_track_length`
+meanders by default. The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the
 current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
 [Evaluating groups](formats/matching-groups.md#evaluating-groups).
@@ -735,6 +759,8 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, or a matching-group `member` to its `group`'s target as
 `pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
+`track` names the segment; for a signal path member it may be left out to tune
+the path's default segment, the one the group report names.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
@@ -774,6 +800,10 @@ or BOM export is, edits nothing and lists what the file renames or leaves out in
 using or changing the board's rules; see
 [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
 
+`rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
+document. `rules.preview_set_import` compares such a document with the open project, and
+`rules.import_set` applies it in one undo step; see [Rule sets](formats/rule-sets.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
@@ -792,7 +822,9 @@ with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
-apart, in one undo step. `starts` lists a pad, via or track end for each net and
+apart, in one undo step. `pair_gap_nm` gives the two nets of each saved differential pair
+a gap of their own, `wide_gap_nm` goes on both sides of the nets in `wide_starts`, and
+`keep_start_spacing` keeps the spacing of the starts until the tracks close up for their ends. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
@@ -877,6 +909,12 @@ optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+`pcb.placement_forces` lists, per placed footprint, the move that makes its airwires to
+other parts shortest: its `position`, `target`, `vector`, `length_nm` and the airwire length
+before and after. `footprints` and `limit` work as for the placement report. It is read-only,
+runs headless and live, and keeps its report with `inspect: false`. See
+[Force vectors](pcb/board-ratsnest.md#force-vectors).
 
 ## Swap proposals
 
@@ -1011,7 +1049,10 @@ Each completed call appends one JSON object with:
 - `details`: the granular sub-phase breakdown, including separate
   `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
   jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
-  edits, `schematic.complete_packages` and `ui.screenshot`).
+  edits, `schematic.complete_packages` and `ui.screenshot`), plus
+  `batch_begin_ns`, `batch_steps_ns`, `batch_commit_ns` and
+  `stdio_queue_wait_ns` (plus per-step `steps` entries) for
+  `engine.execute_batch`.
 - `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
   `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
   unless two of them overlapped; `timing-summary` reports any such calls.
@@ -1026,6 +1067,24 @@ totals with:
 ```sh
 pcbcraft-cli timing-summary mcp-timing.jsonl
 ```
+
+## Ordered batches
+
+Headless MCP sessions offer `engine.execute_batch` to run 1 to 256 allowlisted
+commands in order inside one transaction (live editor sessions do not expose it
+in this release and refuse direct calls with `unavailable`). Every step runs
+through the shared plugin-host transaction adapter (`SessionHost`): edits adopt
+as one **Undo** / **Redo** step, a reads-only batch adds no history
+(`committed: false`), and the first refused step rolls back the entire batch and
+marks later steps `not_run`. Set `dry_run: true` to preview net changes by kind
+without publication. CLI stdio accepts JSON-RPC 2.0 `notifications/cancelled` for the request
+ID between commands and before publication, returning the stop index and steps.
+`annotate.preview` inside a batch is display-only (no approval token) and
+`annotate.apply` is excluded; any `model_not_embedded` publication warnings are
+carried in `warnings` just as in `execute`.
+Per-step results are bounded to 4 KiB and the total
+batch reply payload to 256 KiB. See
+[Ordered batches in Headless MCP](automation/headless-mcp.md#ordered-batches).
 
 ## MCP reference
 

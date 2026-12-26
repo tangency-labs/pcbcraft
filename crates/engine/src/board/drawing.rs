@@ -28,6 +28,7 @@ pub const SET_OUTLINE_FROM_DRAWINGS: &str = "pcb.set_outline_from_drawings";
 pub(crate) const MAX_ITEMS: usize = 512;
 
 mod outline_selection;
+mod stretch;
 pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
@@ -575,6 +576,9 @@ impl Drawings {
 impl Session {
     /// Create, replace or delete one layer graphic atomically. No view state, footprint placement
     /// or connectivity changes; stale/unknown addresses and invalid paths preserve undo and bytes.
+    /// `pcb.add_drawing` refuses a `layer` that isn't one of this board's layers (another board's or
+    /// a stale ID) with a message naming that ID, and a copper layer with a pointer to
+    /// `pcb.add_tracks`. Both refusals are `InvalidParams` and change nothing.
     /// Returns the new drawing's ID when `pcb.add_drawing` published one, otherwise `None`.
     /// `pcb.set_drawing` replaces the arc list as a whole: omitting `arcs` clears existing
     /// arcs, so callers that change only vertices must resend the arcs they want to keep.
@@ -588,11 +592,15 @@ impl Session {
         let before = data.clone();
         if command == ADD_DRAWING {
             let layer: Uuid = serde_json::from_value(params["layer"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-            let record = view
-                .layers()
-                .into_iter()
-                .find(|record| record.id == layer && record.purpose != LayerPurpose::Copper)
-                .ok_or_else(|| CommandError::InvalidParams("select a non-copper layer; use pcb.add_tracks for conductive copper".into()))?;
+            // A layer ID from another board (or a stale one) is named as such, not reported as copper.
+            let record = view.layers().into_iter().find(|record| record.id == layer).ok_or_else(|| {
+                CommandError::InvalidParams(format!(
+                    "layer {layer} is not a layer of this board; use a layer ID from this board's layers in inspect_project"
+                ))
+            })?;
+            if record.purpose == LayerPurpose::Copper {
+                return Err(CommandError::InvalidParams("select a non-copper layer; use pcb.add_tracks for conductive copper".into()));
+            }
             if !view.setup().is_some_and(|setup| setup.layers().iter().any(|existing| existing.id == layer))
                 && !data.layers.iter().any(|existing| existing.id == layer)
             {

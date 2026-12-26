@@ -11,7 +11,9 @@ the project has a board and reflects schematic edits immediately without reopeni
 | **Categories** | **By prefix** (rows grouped under designator-prefix headings such as `R`, `C`, `U` and a catch-all `Other` category, with counts and numeric sub-totals) or **Flat** |
 | Column headers | Sort the rows (within each category in **By prefix** mode), as in the component fields table; sorting never changes the files |
 | **Format** and **Export file** | Save the table as CSV, TSV, Excel (XLSX) or HTML |
-| **Profile** | **None (generic rows)**, or an [assembly profile](#assembly-profiles) the board adopts, for the placement file; shown when the project has a board |
+| **Recipe** | **None (default / custom)**, or a saved output recipe for the board supplying its placement columns, origin, file stem and adopted profile; shown when the project has a board |
+| **Profile** | **Recipe default (name, revision)** when the recipe specifies a profile, otherwise **None (generic rows)**. Select an [adopted profile](#assembly-profiles) to override it. Changing recipes clears the override. |
+| **Placement columns** and **Placement preview** | Toggle, reorder and retitle placement CSV columns (with **Reset columns** and **Save to recipe**), with a live monospace preview of the header and first 5 placed parts rendered by the exact placement CSV serializer |
 | **Export assembly ZIP** | Save the BOM and placement ZIP of the chosen build; needs a board |
 
 Every column keeps room for its heading, so the table fits the dialog by shortening
@@ -22,10 +24,16 @@ shared currency symbol). Click a heading to collapse or expand its rows. When at
 least one custom field is numeric, the summary below the table shows grand totals
 in both layouts, and **By prefix** also includes a **Total** row. Categories apply
 only to **Per part** and **Grouped** rows, not to problems or comparisons.
-Closed and opened again in the same session, the table keeps its build, rows,
-categories, format, profile and sort; a
-build whose variant was deleted goes back to Base, and a profile the board no longer
-adopts goes back to None.
+Reopening the table in the same project keeps its build, rows, categories,
+format, recipe, profile, placement columns and sort. Creating or opening a
+project starts **Build** at **Base** and discards unsaved placement edits.
+The table loads the selected recipe’s saved columns or the standard columns
+if no layout is saved. If the selected variant was deleted, **Build** shows **Missing variant**. Choose **Base** or
+another variant to preview and export again. Likewise, if the selected recipe was
+deleted, **Recipe** shows **Missing recipe**, and the placement preview and
+**Export assembly ZIP** show the engine's refusal until you choose
+**None (default / custom)** or another recipe. **Save to recipe** is hidden
+meanwhile. A profile the board no longer adopts goes back to None.
 
 **Export file** suggests `<project>-BOM.<format>` (`<project>-BOM_Grouped.<format>`
 when grouped, with `-<variant>` after the project name for a variant). In file names
@@ -47,8 +55,9 @@ with the table.
 board in one ZIP. The desktop asks where to save it and suggests
 `<project>-assembly.zip` (`<project>-<variant>-assembly.zip` for a variant); the
 browser requests one download. Agents call `pcb.export_assembly`, which returns the
-same files. The ZIP also holds `manifest.json`, with the size and SHA-256 of each
-file, as the fabrication ZIP does. Viewing or exporting changes nothing in the
+same files. The ZIP also holds `manifest.json`, with the size, SHA-256 of each file, and the
+canonical `origin_record` (`kind`, `at`, `units`, `axes` and the profile’s `bottom_side`) used for the placement coordinates, as the
+fabrication ZIP does. Viewing or exporting changes nothing in the
 project, its revision or its undo history.
 
 | File | Rows |
@@ -110,15 +119,25 @@ parts with the same value get separate rows if their MPNs or alternates differ.
 `References` lists the parts of the row separated by commas. A part whose own reference
 has a comma gets a row of its own.
 
-The placement file has `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
-`Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. Coordinates use the
+The placement file defaults to `Reference`, `Value`, `Footprint`, `X (mm)`, `Y (mm)`,
+`Rotation (deg)`, `Side` (`top` or `bottom`) and `Component ID`. A saved output recipe
+(or `placement_columns` in `pcb.export_assembly`) can select any nonempty subset of those
+fields (`reference`, `value`, `footprint`, `x_mm`, `y_mm`, `rotation_deg`, `side`,
+`component_id`) in any order, each with an optional custom header `title` (1–64 trimmed,
+non-control characters; written CSV headers must be distinct). Saving a custom layout
+in a recipe requires at least `pcbcraft-project/83`. Older editors can open the project again
+once you reset the last custom layout and save, provided they support the other project
+features. Previewing or overriding columns for one export does not change the format.
+For example, a JLC recipe
+can select `reference` (`Designator`), `x_mm` (`Mid X`), `y_mm` (`Mid Y`), `side`
+(`Layer`) and `rotation_deg` (`Rotation`). Coordinates use the
 [placement output conventions](../libraries/footprint-schema.md#placement-output-conventions):
 the footprint origin measured from the board's
-[placement origin](../automation/board-commands.md#placement-origin), X right and
-Y up, in millimeters with four decimals. Bottom-side rows are read from the top
-(`viewed_from_top`): X is not mirrored and the rotation is the board rotation,
-counterclockwise. These are the generic rows; an [assembly profile](#assembly-profiles)
-changes them only when the export names it.
+[placement origin](../automation/board-commands.md#placement-origin) (or the recipe's
+`origin` when set), X right and Y up, in millimeters with four decimals. Bottom-side rows
+are read from the top (`viewed_from_top`): X is not mirrored and the rotation is the board
+rotation, counterclockwise. These are the generic rows; an
+[assembly profile](#assembly-profiles) changes them only when the export or recipe names it.
 
 ## Assembly profiles
 
@@ -132,7 +151,7 @@ millimeters with four decimals like the generic rows. Packages the profile does 
 correct keep the generic values, apart from bottom-side rows when the profile reads
 them from below. The BOM files, file names and manifest format are the same with or
 without a profile. Adopting a profile alone changes no export: without a chosen
-profile the placement file has the generic rows. A profile the board has not adopted
+profile in either the recipe or the Profile choice, the placement file has generic rows. A profile the board has not adopted
 is refused.
 
 ## File format
@@ -167,8 +186,22 @@ same files with or without variants. A project keeps at most 128 variants, and t
 names are unique without regard to case; `Base` is reserved.
 
 **Analyze → Reports → Variants**, in both design workspaces, opens a table with one
-row per part: its reference, value, Base population and the choice of the selected
-variant (`Fitted`, `Not fitted` or `Base`). Type a name and choose **Create
+row per part: its reference, value, Base population and a column for each variant.
+The rows are the parts the BOM or the placement file can list, so power symbols and
+other parts excluded from the board, or from both the BOM and position files, have no
+row. A part a build does not fit keeps its row and reads **Not fitted**.
+Each build shows effective population (including when inherited from Base), field
+overrides and any substitute with its mapping check and electrical suitability.
+Hover over a shortened cell to see its full text. Click a row to locate its units
+and footprints in open views. **Export matrix CSV** writes all columns and rows in
+the BOM's natural reference order (R2 before R10), regardless of table sorting, using
+the BOM's CSV quoting rules.
+
+In the schematic, choose **Schematic preview** to mark not-fitted parts and
+substitutes on that canvas. The build name stays on the canvas until you choose
+**Base**. Preview is not saved and does not set the BOM or placement build.
+
+Choose **Variant** to target population edits. Type a name and choose **Create
 variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
 Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
 **Follow Base**. Each of these that changes the project is one undo step.
@@ -360,11 +393,15 @@ could not be compared. It is a read command too.
 
 To register `Placement.csv` with a configured Gerber export, pass the same
 `configuration` object to `pcb.export_assembly` and `pcb.export_fabrication` on
-the same board revision. For a saved fabrication recipe, pass its content as
-`configuration`. This selects the board and coordinate frame, not the CSV file
-names or columns. With a saved `outline_lower_left` origin and no override,
+the same board revision. This selects the board and coordinate frame, not the
+CSV file names or columns, even when the object carries `placement_columns`. For
+a saved output recipe, pass its UUID as `recipe` instead: the placement file is
+then measured against the profile layers the recipe selects, as its Gerbers are,
+and the recipe also supplies the file stem, assembly profile and column layout.
+Passing both `recipe` and `configuration` is refused as `invalid_params`.
+With a saved `outline_lower_left` origin and no override,
 only the selected profile layers determine the corner. If no outline layer is
-selected, the corner follows the board-wide profile. Omitting `configuration`
+selected, the corner follows the board-wide profile. Omitting both
 keeps the board's usual placement origin.
 
 When upgrading, regenerate `Placement.csv` and fabrication files together.
@@ -373,19 +410,30 @@ so replacing only the CSV can misalign an unchanged board even without a
 recipe. To retain older files, [reproduce their resolved origin](fabrication-mcp.md)
 with an explicit point rather than reusing the lower-left setting.
 
-`pcb.export_assembly` takes an optional `board` and an optional `variant`, the
-variant ID; absent or `null` exports Base. An unknown variant is refused as
-`invalid_params`, and a variant with choices for deleted parts as unavailable,
-naming them. The optional `assembly_profile` is the UUID of a profile the board adopts;
-the placement file then applies [that profile](#assembly-profiles), and a profile the
-board has not adopted is refused as `invalid_params`. The BOM table's **Profile**
-publishes `dialog:bom:profile` and one `dialog:bom:profile:<UUID>` choice per adopted
-profile for live UI automation. `execute` returns
-`assembly.files` (each with `name` and `contents`), `assembly.origin` (the
-placement origin used, as in
-[fabrication through MCP](fabrication-mcp.md#generate-fabrication-files)) and
-`assembly.manifest`, the records of the ZIP's `manifest.json`. It is a read command:
-read-only sessions may run it, and `inspect: false` keeps the result.
+`pcb.export_assembly` takes an optional `board`, an optional `variant` (the variant ID;
+absent or `null` exports Base), an optional `recipe` (UUID of a saved output recipe for
+the board supplying `file_stem`, `origin`, adopted `assembly_profile` and
+`placement_columns`), an optional `configuration` (the fabrication configuration whose
+frame the placement file uses, as above), an optional `assembly_profile` (UUID of a
+profile the board adopts, overriding any recipe profile), an optional `placement_columns` array of
+`{"field", "title"?}` objects (overriding any recipe layout), and an optional `dry_run`
+boolean. An unknown variant, unknown recipe, unadopted profile or invalid column layout
+is refused as `invalid_params`, and a variant with choices for deleted parts as
+unavailable, naming them. The BOM table publishes `dialog:bom:recipe` (and
+`dialog:bom:recipe:<UUID>`), `dialog:bom:profile` (and `dialog:bom:profile:<UUID>`),
+`dialog:bom:column:<field>:enabled|up|down|title`, `dialog:bom:columns:reset`,
+`dialog:bom:columns:save` and `dialog:bom:placement_preview` for live UI automation.
+`execute` returns `assembly.files` (each with `name` and `contents`), `assembly.origin`
+(the placement origin used, as in
+[fabrication through MCP](fabrication-mcp.md#generate-fabrication-files)),
+`assembly.manifest` (the records of the ZIP's `manifest.json`) and
+`assembly.placement_preview` (`name`, `columns`, `contents` holding the exact CRLF CSV
+header and first 5 placed parts produced by the placement file serializer, `shown_rows`,
+`total_rows` and `truncated`). With `dry_run: true`, `execute` returns `dry_run: true`,
+`files` (file names only, without full file `contents`), `findings`, `origin` and
+`placement_preview` without rendering the full export files; the preview bytes are a
+byte-for-byte prefix of the written placement CSV. It is a read command: read-only
+sessions may run it, and `inspect: false` keeps the result.
 
 | Command | Does |
 | --- | --- |
@@ -395,6 +443,7 @@ read-only sessions may run it, and `inspect: false` keeps the result.
 | `project.set_variant_overrides` | Sets `overrides`, an object of component ID to `null` (clear the part's overrides) or an object of field ID (`value`, `manufacturer`, `manufacturer_part_number`, `datasheet`, `description` or a custom field ID) to text or `null` (clear that override); `reference` and `footprint` are refused |
 | `project.set_variant_substitution` | Sets the substitute of `component` to `substitute`: `library`, `definition`, `definition_revision` and `definition_digest` with an optional `package` and `manufacturer`, as for placing the part; a `manufacturer` record needs its `manufacturer_digest`; `null` clears it |
 | `project.delete_variant` | Deletes `variant` |
+| `project.export_variant_matrix` | Read command with no parameters. Returns `revision` and `file` (`name`: `Variants.csv`, `encoding`: `utf-8`, `contents`: CSV text). One row per part the BOM or placement file can list, in natural reference order; power symbols and parts excluded from the board have no row. Includes Base and all named builds, regardless of preview. A stale build refuses the export. |
 | `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population`. Each variant also lists its `overrides` (`component`, `reference`, `fields`, `missing_fields`) and `substitutions` (`component`, `reference`, `part`, `package`, `manufacturer`, `mapping`: `mapping-compatible`, `not mapping-compatible` or `stale`, the first `mismatch`, and `electrical_suitability`: always `not verified`) |
 
 The six edits take `expected_revision`; none needs a board.

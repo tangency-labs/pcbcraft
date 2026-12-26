@@ -161,8 +161,8 @@ Each change is one undo step, and repeating the same mark does not advance the
 revision. A marked pad must be a real land, not a legacy placeholder. `pcb.set_test_point`
 is currently refused on boards with stored straight via teardrops (`teardrops`). Inspection
 includes `test_point` on marked pads and vias, and native save/reopen preserves
-it. To relocate a marked object, use Move, not Cut. This records intent only: it does not check probe access
-or generate a fixture report. On a board with relations, changing test-point marks
+it. To relocate a marked object, use Move, not Cut. The marks describe intent,
+not checked probe access. On a board with relations, changing test-point marks
 is a metadata-only edit and is never refused as `affected_short`.
 In the editor, [Properties and the canvas context menu](../pcb/test-points.md#mark-a-single-pad-or-via)
 use this command.
@@ -172,6 +172,107 @@ describes the saved records and compatibility.
 `pcb.choose_test_points` marks points for many nets in one step. It picks from the
 pads and vias that meet the given probe limits and lists the nets it could not
 serve. See [choosing test points](../pcb/test-points.md).
+
+## Test-point CSV and JSON report
+
+Execute `pcb.export_test_points` with the board UUID and `purpose: "assembly"`
+or `purpose: "fabrication"`. The result includes `test_points.header`, `test_points.findings`,
+and `test_points.files` with two named UTF-8 outputs: the marked pads and vias CSV,
+and a structured JSON file with the same header, rows, and findings. `dry_run: true`
+returns the same header, file names, and findings without file text. Neither mode
+writes files or advances project history, so a read-only session can run both.
+File names start with the sanitized project name, board name and purpose. When
+these names are long, the project and board names are shortened and followed by an
+eight-character hexadecimal hash of the full names, before the purpose
+(`<project>-<board>-<hash>-<purpose>`), so every returned name fits in 255 bytes.
+
+The CSV holds only the probe rows and their per-row gaps. The board revision,
+origin metadata and finding records, including optional density findings, are only
+in the JSON file and the command result. Save the JSON file when you need them.
+
+The test-point columns are `net_index,net,kind,object,reference,pad,side,x_mm,y_mm,width_mm,height_mm,under_part,nearest_part_gap_mm,nearest_probe_gap_mm`.
+Pads are ordered by footprint identity and pad label (string order, e.g. `1`,
+`10`, `2`), then vias by UUID. Each
+object appears once, including points marked `both`. X is right and Y is up,
+viewed from the top and measured from the same [origin](#placement-origin) as a
+generic placement row. Distances are millimetres to six decimal places; size is
+the pad's nominal land width and height or the via diameter in both columns.
+Via rows leave `reference` and `pad` empty. CSV text fields are quoted when
+needed and rows end with CRLF. By default, an apostrophe prefixes authored
+text that resembles a spreadsheet formula. Use `raw_csv: true` only for
+interchange that needs exact text; the CSV file name then ends in `-raw.csv`.
+Do not open raw CSVs from untrusted projects as spreadsheets with formula
+interpretation enabled. Import authored text columns as text if your spreadsheet
+does not honor the apostrophe prefix.
+
+Probe-access checks compare each probe against other footprints on the same board
+side (using each footprint's courtyard graphic when present, otherwise its body
+outline; `header.part_outline` records `courtyard`, `body`, `mixed`, or `none`)
+and against other probes sharing a board side. Circular outlines use the authored
+radius. Body checks combine ordinary and technical-layer fabrication shapes,
+falling back to silkscreen shapes and then the pad envelope. Text and dimensions
+are not body outlines. Open outline paths use a conservative bounding box.
+Optional parameters are
+`min_probe_spacing_mm` (default `1.27`), `min_part_gap_mm` (default `0.5`),
+`allow_under_part` (default `false`), `max_probes_per_cm2` (default off), and
+`density_cell_mm` (default `10`, rounded to the nearest nanometre with a 1 nm
+minimum; the effective size is reported in the header). Each probe-access finding (`probe_under_part`,
+`probe_too_close_to_part`, `probes_too_close`, `density_exceeded`) carries `x_mm`
+and `y_mm` coordinates for navigation. A probe on the bottom under a top part
+does not trigger a finding. With `allow_under_part: true`, `under_part` remains
+populated and `nearest_part_gap_mm` stays zero for a probe under a part.
+The report omits `probe_under_part` but still checks the nearest same-side part
+that does not contain the probe and reports its gap in `probe_too_close_to_part`.
+At most 1,000
+`probes_too_close` pairs are emitted per report in deterministic row-pair order;
+when additional violating pairs exist, `header.probes_too_close_truncated` is
+`true` while every row still reports `nearest_probe_gap_mm`. Spacing and part
+clearance are checked against the configured whole-nanometre limits before
+rounding distances for display. A gap just below a limit can therefore display
+as equal to it and still trigger a finding; exact equality does not.
+
+The report header records `purpose`, `units` (`mm`), `origin`, `opening` (an
+opaque identity of the session's current opening of the project), `board_revision`
+(current session revision) and a canonical `board_digest` (SHA-256 of board
+inputs), so positions can be reproduced and staleness can be checked.
+
+An exported report always has `header.stale: false`. Editing the board does not
+update a saved report or reply, so the saved flag alone does not show that a
+report is current. Callers must run `Session::check_test_point_report_staleness`
+on the saved JSON or reply; it sets `header.stale` in the value it is given. In
+the opening that exported the report, any later revision makes it stale. In any
+other opening, including another session or a reopening of the same file, only
+changed board inputs make it stale, so revisions spent on other projects do not
+matter.
+
+The one-based `net_index` distinguishes accepted nets that happen to have
+identical names and is local to the accepted snapshot. A point without a
+resolved net still appears, with both net fields blank. A pad with no accepted
+terminal of its own takes the net of its internal jumper group when that group
+has exactly one accepted net. A via's net comes from copper islands connecting
+it to accepted pads (directly or through tracks and other vias), including such
+jumper pads; an explicit via net assignment alone is not used, and a via not
+connected through copper to any pad with an accepted net stays blank. A via
+connected through copper to several accepted nets is reported as
+`ambiguous_via_net` with its net fields left blank. Pending schematic
+connections are not used. A board with placements and no accepted baseline, or
+with an unresolved placement origin, cannot produce the report. When a marked
+via needs net resolution, both export and dry run refuse boards with more than
+256 total pads, tracks and vias (legacy placeholders and zero-pad footprints
+count as one per placement). The same 256-object limit also applies to the sum
+of projected copper lands, tracks and vias: layer overrides can split one pad
+into several lands. Pad-only reports skip both limits. All reports (pad-only,
+via-only, and mixed, in both export and dry run) enforce a synchronous cap of at
+most 8,192 marked test points and a deterministic probe-access work budget
+(8,000,000 units across part-outline projection and spatial clearance/spacing
+queries), refusing boards that exceed either limit rather than blocking the
+caller. Stored circular copper arcs or straight via teardrops also prevent via
+net resolution in either mode. A purpose that does not need a via walk can still
+report from accepted pad membership.
+
+This covers marked test-point export and geometric probe access, not per-net
+coverage, copper exposure, or assembly variants. It does not generate a
+bare-board electrical netlist.
 
 ## Via protection
 
@@ -259,12 +360,17 @@ project data, revision or undo history. A successful run returns `revision`,
 `status` (set to `"current"`) and `erc_report`.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
-`total_findings` and a `rules` array. Each entry has a stable `rule` id,
+`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+are left out of the rules and the counts; the report lists them in `waived` and
+waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
 The rules, in this order, are:
 
 - `no_connect`: `result.no_connect_check` matches what `schematic.check_no_connects`
-  returns under that key.
+  returns under that key, except that waived findings are left out of its lists and
+  counts and appear in `waived`. `schematic.check_no_connects` ignores waivers, so use
+  it when a decision must count every no-connect finding; use `schematic.run_erc`
+  for the result after accepted findings.
 - `bus`: `result.bus_check` lists bus and bus entry findings with `key`, `rule`,
   `severity`, `sheet`, `object` and `at`. A finding also has `names` when it has
   any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
@@ -275,7 +381,6 @@ The rules, in this order, are:
   parent sheet-symbol placement. Findings name the label and give its sheet path and
   position. The result includes at most 256 detailed findings, with the exact
   `total_findings` and a `truncated` flag.
-
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
@@ -287,6 +392,8 @@ The rules, in this order, are:
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
   listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Power-symbol terminals name the net and do not count as drivers, even when
+  declared as `power_out`. Ordinary component `power_out` pins still count.
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
@@ -295,6 +402,19 @@ The rules, in this order, are:
   [pin-type conflict table](../schematic/erc-pin-conflict-table.md), with exact
   totals and bounded participating-endpoint lists. A conflicting driver pair can
   appear here as a cell and in `multiply_driven` as part of the net summary.
+- `voltage_rating`: `result.voltage_rating` compares part voltage ratings with the
+  declared net voltages, for the part categories that have a
+  [rating rule](../schematic/voltage-ratings.md). `findings` lists the parts over
+  their limit, `not_checked` the parts that could not be compared, each with a
+  `reason`. Unchecked parts do not count as findings or as passes. A part over its
+  limit with a pair of nets that could not be compared is in both lists (or in
+  `waived` and `not_checked`).
+- `capacitor_polarity`: `result.capacitor_polarity` independently checks
+  [polarized capacitors](../schematic/voltage-ratings.md#capacitor-polarity).
+  A reversed part has one error with `positive` and `negative` terminal IDs,
+  net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
+  `not_checked` gives reasons separately. Each list holds up to 256 entries
+  before the shared reply budget; totals count beyond the lists.
 
 Two runs on one revision return identical bytes.
 
@@ -403,10 +523,57 @@ for applying reviewed choices with `nets.set_properties`.
 part field matches a value pattern, with their complete group sets, and does not edit
 the project. See [field candidates](../formats/part-groups.md#field-candidates) for
 applying reviewed choices with `part_instances.set_groups`.
-`nets.set_classes` replaces the full class set with revision checking and promotes
-an eligible derived target in the same history step. The assignment query retains
-its payload with `inspect: false`. See the [assignment contract](../formats/net-class-assignments.md)
-for target shapes and protected removal/rebind. `pcb.route_rules` inspects effective
+`nets.set_classes` takes `target` and `classes`; only a real single edit can
+promote an eligible derived target. `nets.set_classes_bulk` takes
+`targets: [{target, classes}, …]` for distinct registered nets. For relative
+add/remove edits, use `nets.set_properties`, which accepts up to 64 targets and
+can promote eligible derived nets. `part_instances.set_groups` takes
+`part_instance` and `groups`; `part_instances.set_groups_bulk` takes
+`part_instances: [{part_instance, groups}, …]`. The bulk commands are additive
+to command API 4. The engine accepts arrays of 1–4096 rows; transport byte limits may
+require fewer rows. An authenticated live request must fit in 64 KiB including
+the authentication envelope, and a stdio request must fit in 16 MiB. Both limits
+exclude the line terminator. The 1,000 persistent-net engine fixture is not a
+single live request. A valid-size bulk array reports one reason and zero-based
+index per refused row, including malformed rows. A malformed envelope, stale
+revision or failure of final candidate validation is a request-level error. A
+changed, accepted request adds one Undo step; an all-unchanged request adds none.
+`dry_run: true` returns per-target `assignments` with `before` and `after` sets
+and the unchanged `revision`; net entries contain full bindings with origins.
+Assignment previews and queries retain their payload with `inspect: false`.
+Live assignment previews must fit in the editor's 16 MiB JSON reply, including
+its result envelope but excluding the line terminator. If the reply would exceed
+that limit, MCP returns a readable tool error with
+`structuredContent.error.code` set to `cap_exceeded` and the limit in
+`structuredContent.error.details.max_reply_bytes`.
+The project is unchanged; preview fewer targets per request. This reply limit
+also applies to single-target previews, but does not change engine limits,
+headless previews or how edits are applied. In the live desktop app, both bulk
+assignment commands prepare off the editor thread with cancellation points and
+recheck snapshot currency, modal guards and the final commit grant before
+publishing an effectful edit. See the [assignment contract](../formats/net-class-assignments.md) for target shapes
+and protected removal/rebind. Removal commands for net classes
+and [part groups](../formats/part-groups.md) accept `dry_run: true` to return references
+without editing, including with `inspect: false`; the current `expected_revision`
+is still required, and a supplied `rebind` must name a different existing destination.
+A preview without rebind succeeds. Real class/group removal with authored references
+and no rebind is an MCP tool error with readable text and
+`structuredContent.error = {code: "invalid_params", message, details: {references}}`;
+the code is unchanged from earlier builds and `details.references` is the added key.
+Net references are `net_assignment` records with `{project, scope, net}` addresses;
+group references are `part_membership` records with `part_instance` addresses.
+The preview and `details.references` list only authored net assignments and
+part memberships. Board parallel run limits also block net class removal unless
+`rebind` updates them. A `clearance_to` entry in another class that names the
+source blocks removal even with `rebind`.
+Preview success/refusal preserves the snapshot and both history stacks;
+it queries references rather than simulating final edit validation. Both live and
+headless calls use the same coded failure contract. Only the engine's typed
+refusal supplies references; diagnostic text is never parsed as error data.
+These are command-response records, not saved project formats. Live calls additionally obey the
+editor's refusal policy; loopback transport coverage does not establish OS-window
+or rendered-platform behavior.
+`pcb.route_rules` inspects effective
 sizes, clearance and conflicts at an addressed copper contact without mutation,
 including with `inspect: false`. Omitted routing sizes use that contact's class
 preferences; explicit changed copper must satisfy applicable hard dimensions.
@@ -620,7 +787,7 @@ Optional parameters:
 - `layer`: one copper layer UUID of that board. Other layers are refused.
   Tracks, arcs and zones must be on the layer (a zone on any of its layers) and
   pads must have copper on it.
-  Through vias span every layer and are always included. A footprint is
+  Vias must reach it, as a through via always does. A footprint is
   included when the box around its pads' copper on that layer meets the
   rectangle, so a region between two of its pads still lists it.
 - `kinds`: a nonempty list from `footprints`, `pads`, `tracks`, `arcs`, `vias`
@@ -748,7 +915,7 @@ Both preview and commit return `revision` and `outline_corners` with `drawing`,
 `arcs`, even with `inspect: false`. Arc indices address the `after` vertices.
 All corners commit in one Undo step. Overlapping trims, invalid joins and
 stale revisions leave the drawing unchanged. Rounded outlines use the existing
-arc format and export as native Gerber arcs. They still block whole-board pours.
+arc format and export as native Gerber arcs. They still block whole-board zone generation.
 
 ## Artwork import
 
@@ -791,7 +958,9 @@ append their key, such as `:anchor:center`.
 
 `pcb.set_outline_dimension` sets one dimension of a closed outline drawing
 (outer contour, cut-out, or other closed non-text drawing) by moving its
-vertices. Drawings with arc edges are refused. It keeps the vertex count and order, so edge and corner indices stay
+vertices. A drawing with arc edges, such as a board with rounded corners, takes
+only `width` and `height`: the straight edges along that axis change length,
+everything between them moves as one piece, and every radius stays. It keeps the vertex count and order, so edge and corner indices stay
 the same, and it writes ordinary vertices with no file-format change: the
 dimension itself is not stored. It takes `drawing` (UUID), `dimension`, and
 `expected_revision`, plus optional `board` (UUID) and `dry_run`:

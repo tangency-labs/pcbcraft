@@ -564,6 +564,7 @@ fn comparator_fails_on_every_kind_of_difference() {
     let check = PlacementCheck::new(capture(&session, &rules)).unwrap();
     let mut base = check.report().clone();
     let sample = Violation {
+        origin: Default::default(),
         kind: Kind::CourtyardOverlap,
         message: "Courtyards overlap".into(),
         at: point(1_000_000, 2_000_000),
@@ -582,6 +583,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         ("missing violation", |r| r.violations.clear()),
         ("extra violation", |r| {
             r.violations.push(Violation {
+                origin: Default::default(),
                 kind: Kind::HoleToHole,
                 message: "extra".into(),
                 at: point(0, 0),
@@ -595,7 +597,7 @@ fn comparator_fails_on_every_kind_of_difference() {
         ("changed message", |r| r.violations[0].message.push('!')),
         ("changed items", |r| r.violations[0].items.push("footprint-3".into())),
         ("changed nets", |r| {
-            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new() });
+            r.violations[0].nets.push(super::ShortNet { net: 0, name: "N1".into(), terminals: Vec::new(), pads: Vec::new(), network: None });
         }),
         ("changed kind", |r| r.violations[0].kind = Kind::Clearance),
         ("changed counts", |r| {
