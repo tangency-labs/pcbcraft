@@ -31,7 +31,7 @@ impl Pattern {
     /// Cache just three 16-point tiles per egui context, not per board, fill or frame.
     fn texture(self, p: &Painter) -> TextureHandle {
         let ctx = p.ctx();
-        let key = Id::new(("retained copper pattern", self));
+        let key = Id::unique(("retained copper pattern", self));
         if let Some(texture) = ctx.data(|data| data.get_temp::<TextureHandle>(key)) {
             return texture;
         }
@@ -47,7 +47,7 @@ impl Pattern {
                 let marked = match self {
                     Self::Crosses => stripe || (x + 16 - y) % 16 < 3,
                     Self::Stripes => stripe,
-                    Self::Dots => (6..10).contains(&(x % 16)) && (6..10).contains(&(y % 16)),
+                    Self::Dots => (6..10).contains(&x) && (6..10).contains(&y),
                 };
                 if marked {
                     tile.pixels[y * 16 + x] = ink;
@@ -63,7 +63,8 @@ impl Pattern {
     pub(super) fn paint(self, p: &Painter, mut mesh: Mesh, mirrored: bool, opacity: Color32) {
         mesh.texture_id = self.texture(p).id();
         for vertex in &mut mesh.vertices {
-            vertex.uv = pos2(if mirrored { -vertex.pos.x } else { vertex.pos.x } / 16., vertex.pos.y / 16.);
+            let offset = vertex.pos - p.clip_rect().center();
+            vertex.uv = pos2(if mirrored { -offset.x } else { offset.x } / 16., offset.y / 16.);
             vertex.color = opacity;
         }
         p.add(egui::Shape::mesh(mesh));
