@@ -113,7 +113,8 @@ fn authored(view: BoardView<'_>) -> Result<(Vec<Drawing>, String)> {
     {
         return Err(format!("the Board Outline differs from the {RECIPE} geometry"));
     }
-    drawings.sort_by_key(|d| std::cmp::Reverse(d.points.len()));
+    // Equal-sized cut-outs arrive in UUID order. Probe the same one on every generation.
+    drawings.sort_by_key(|d| (std::cmp::Reverse(d.points.len()), d.points[0].x_nm, d.points[0].y_nm));
     Ok((drawings, digest(actual.join("\n").as_bytes())))
 }
 

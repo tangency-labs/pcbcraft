@@ -83,9 +83,9 @@ drawings do not stay connected when you resize them.
 **Circle** and **Arc** work the same way on every visible layer except copper,
 including silkscreen, mechanical, fabrication and user layers. The new shape uses
 the current line width and stays selected, so you can click its diameter or radius
-or drag its rim straight away. On these layers a circle may cross the board edge
-or another graphic. It never changes the board edge, clearance to the edge or
-copper zones. On a copper or hidden layer both tools are unavailable, and
+or drag its rim straight away. Unlike a Board Outline cut-out, a technical drawing
+may cross the board edge or another graphic. It does not change the board edge,
+clearance to the edge or copper zones. On a copper or hidden layer both tools are unavailable, and
 switching to one cancels an unfinished shape.
 
 **Track / line width** sets the stroke for new drawings. To change an

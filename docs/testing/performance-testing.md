@@ -791,7 +791,7 @@ waits for the displayed validated shove, cancels once, then releases and verifie
 one edit. The final check compares the moved joint and displaced rail against the
 source, checks clearance, and exercises exact Undo/Redo and native reopen.
 
-## Electrical rule checking diagnostics
+## Curved Board Outline diagnostics
 
 `board_perf curved_outline ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures
 a long curved Board Outline on a `curved-outline-v1` artifact and writes a
@@ -818,16 +818,19 @@ the edit changed only one joint and its two arcs and that Undo restores them.
 There is no pass limit. Painting, input latency, design checks and zone fill are
 not measured.
 
-One recorded run: 100 iterations on an 8-core virtual machine (Intel Xeon at
-2.20 GHz, Linux 6.6), `rustc 1.100.1`, the repository's `ci` Cargo profile
-(`opt-level = 1` for PCBCraft crates, debug assertions on). This is not a release
-build, so use the numbers only as a rough reference.
+One recorded run: 100 iterations on an Intel Xeon at 2.20 GHz (8 logical CPUs
+available, Linux 6.6), `rustc 1.100.1`, the repository's `ci` Cargo profile
+(`opt-level = 1` for PCBCraft crates, debug assertions on). This was before the
+cut-out probe was pinned to the same scalloped loop across generations. These
+are reference numbers, not release-build timings.
 
 | Metric (ms) | p50 | p95 | p99 | max |
 | --- | ---: | ---: | ---: | ---: |
 | `outline.bounds` | 0.174 | 0.982 | 1.050 | 1.100 |
 | `outline.select_edge` | 0.096 | 0.153 | 0.171 | 0.223 |
 | `outline.local_edit` | 1.491 | 1.600 | 1.723 | 1.833 |
+
+## Electrical rule checking diagnostics
 
 `board_perf erc ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures read-only
 whole-project electrical rule checking (`pcbcraft_engine::erc::run`) twice per

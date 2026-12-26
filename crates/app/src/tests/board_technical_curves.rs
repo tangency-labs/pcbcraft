@@ -30,8 +30,10 @@ fn board<'a>() -> Harness<'a, PcbApp> {
     let revision = h.state().session.revision();
     h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
     let mut setup = json!(h.state().session.project().unwrap().board_setup().unwrap());
-    let mechanical = uuid::Uuid::from_u128(0x6d65_6368);
-    setup["layers"].as_array_mut().unwrap().push(json!({"id":mechanical,"name":"Mechanical 1","purpose":"mechanical"}));
+    let layers = setup["layers"].as_array_mut().unwrap();
+    layers.push(json!({"id":uuid::Uuid::from_u128(1),"name":"Mechanical 1","purpose":"mechanical"}));
+    layers.push(json!({"id":uuid::Uuid::from_u128(2),"name":"User 1","purpose":"user"}));
+    layers.push(json!({"id":uuid::Uuid::from_u128(3),"name":"Front adhesive","purpose":"adhesive","side":"front"}));
     let revision = h.state().session.revision();
     h.state_mut().run(SET_BOARD_SETUP, &json!({"setup":setup,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -107,13 +109,15 @@ fn painted(h: &Harness<'_, PcbApp>, wanted: &str) -> bool {
     h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == wanted))
 }
 
-/// Each shape is one Undo step with the default line width, reopens exactly, and equals the same
+/// Each shape is one Undo step with the chosen line width, reopens exactly, and equals the same
 /// drawing made by a live MCP client.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn mouse_curves_match_live_commands_and_survive_reopen() {
     let mut h = board();
     let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let width = 500_000;
+    h.state_mut().views.active.board.tracks.select_width(width);
     for purpose in TECHNICAL {
         let layer = activate(&mut h, purpose);
         for circle in [true, false] {
@@ -121,7 +125,7 @@ fn mouse_curves_match_live_commands_and_survive_reopen() {
             let revision = h.state().session.revision();
             let drawn = draw(&mut h, circle);
             assert_eq!(h.state().session.revision(), revision + 1, "{purpose:?}");
-            assert_eq!((drawn.layer, drawn.closed, drawn.stroke_nm), (layer, circle, Some(250_000)));
+            assert_eq!((drawn.layer, drawn.closed, drawn.stroke_nm), (layer, circle, Some(width)));
             assert_eq!(drawn.points, [mm(0, 5), if circle { mm(-10, 5) } else { mm(-5, 10) }]);
             assert_eq!(h.state().session.project().unwrap().boards().next().unwrap().outline_bounds(), None);
 
@@ -132,8 +136,13 @@ fn mouse_curves_match_live_commands_and_survive_reopen() {
             undo(&mut h);
             assert_eq!(bytes(&h), before);
 
+            h.state_mut().run("edit.redo", &json!({}));
+            h.run();
+            assert_eq!(bytes(&h), saved);
+            undo(&mut h);
+
             let arcs: Vec<_> = (0..if circle { 2 } else { 1 }).map(|edge| json!({"edge":edge,"center":mm(-5, 5),"direction":"clockwise"})).collect();
-            let params = json!({"board":board,"layer":layer,"stroke_nm":250_000,"points":drawn.points,"closed":circle,"arcs":arcs,
+            let params = json!({"board":board,"layer":layer,"stroke_nm":width,"points":drawn.points,"closed":circle,"arcs":arcs,
                 "expected_revision":h.state().session.revision()});
             let ctx = h.ctx.clone();
             let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
@@ -141,6 +150,12 @@ fn mouse_curves_match_live_commands_and_survive_reopen() {
             pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
             h.run();
             let live = drawings(&h).pop().unwrap();
+            // Select the MCP drawing on its curve, not its chord, in a mirrored board view.
+            h.state_mut().views.active.camera.set_mirrored(true);
+            h.run();
+            pick(&mut h, mm(-2, 9));
+            assert_eq!(h.state().views.active.board.drawing.selected, Some(live.id.to_string()));
+            h.state_mut().views.active.camera.set_mirrored(false);
             assert_eq!(Drawing { id: drawn.id, ..live }, drawn);
             undo(&mut h);
             assert_eq!(bytes(&h), before);
@@ -203,7 +218,17 @@ fn technical_curves_resize_by_value_and_by_rim() {
 fn copper_and_hidden_layers_refuse_curves() {
     let mut h = board();
     let disabled = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).accesskit_node().is_disabled();
-    for purpose in [LayerPurpose::Outline, LayerPurpose::Silkscreen, LayerPurpose::Fabrication, LayerPurpose::Mechanical] {
+    for purpose in [
+        LayerPurpose::Outline,
+        LayerPurpose::Silkscreen,
+        LayerPurpose::Fabrication,
+        LayerPurpose::Mechanical,
+        LayerPurpose::User,
+        LayerPurpose::Mask,
+        LayerPurpose::Paste,
+        LayerPurpose::Adhesive,
+        LayerPurpose::Courtyard,
+    ] {
         activate(&mut h, purpose);
         assert_eq!([CIRCLE, ARC].map(|label| disabled(&h, label)), [false; 2], "{purpose:?}");
     }
