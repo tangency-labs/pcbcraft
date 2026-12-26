@@ -21,7 +21,11 @@ use solidcore_record::Vec3;
 use solidcraft_viewport::vec::Bounds;
 use solidcraft_viewport_gpu::view::{GpuScene, Palette, PaletteIndex};
 
-pub(super) use crate::native_viewport::{Pipeline, paint, pipeline};
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) use crate::native_viewport::pipeline;
+#[cfg(target_arch = "wasm32")]
+pub(super) use crate::native_viewport::try_pipeline;
+pub(super) use crate::native_viewport::{Pipeline, paint};
 
 /// Pack the shared board surface triangles into SolidCraft's shaded viewport buffers.
 fn scene(

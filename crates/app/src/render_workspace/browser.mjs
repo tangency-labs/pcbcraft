@@ -3,11 +3,6 @@
 let worker, idle, retained = false;
 export function hasSnapshot() { return retained; }
 
-// Start shader setup after the editor has had a chance to paint the loading pane.
-export function warmBoard(callback) {
-    if (window.requestIdleCallback) window.requestIdleCallback(callback, {timeout: 120});
-    else requestAnimationFrame(() => setTimeout(callback, 0));
-}
 function stop() {
     worker?.terminate();
     worker = undefined;
@@ -43,9 +38,9 @@ function createWorker() {
 
 export async function buildBoard(module, project, options, publish) {
     clearTimeout(idle);
-    worker ??= createWorker();
     let timer, bare;
     try {
+        worker ??= createWorker();
         return await new Promise((resolve, reject) => {
             timer = setTimeout(() => reject('Board preview timed out.'), 60000);
             worker.onmessage = ({data}) => {
@@ -62,7 +57,8 @@ export async function buildBoard(module, project, options, publish) {
     } catch (error) {
         // A kernel trap must never poison another request or discard a usable board.
         stop();
-        if (!bare) throw error;
+        // The pane shows text. An Error object from a blocked worker has no text form there.
+        if (!bare) throw typeof error === 'string' ? error : String(error?.message ?? error);
         console.warn('Component preview unavailable', error);
         bare[0][7] = 1;
         return bare;
