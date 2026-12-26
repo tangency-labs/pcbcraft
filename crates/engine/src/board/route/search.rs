@@ -132,7 +132,7 @@ fn drain(
     progress: &AtomicUsize,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Plan, CommandError> {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
         if cancel() {

@@ -807,7 +807,7 @@ mod tests {
         drop(guard);
         let mut result = None;
         for _ in 0..128 {
-            let mut waiter = Box::pin(capture(&q));
+            let mut waiter = std::pin::pin!(capture(&q));
             for _ in 0..2 {
                 if let Poll::Ready(done) = waiter.as_mut().poll(&mut cx) {
                     result = Some(done.unwrap());
