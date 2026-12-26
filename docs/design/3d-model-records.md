@@ -268,9 +268,18 @@ between linking and embedding. This contract fixes where each piece lives.
 In a native library folder:
 
 ```text
-models/<id>.r<revision>.json      # the model record
+models/<stem>-r<revision>.json    # the model record
 models/assets/<sha256>.step       # the exact bytes
 ```
+
+A native library names a new model record like its other records: `<stem>` is
+the [readable file name](../libraries/native-library-sources.md#edit-and-publish-native-items)
+made from the record's display name (lowercase ASCII letters and digits, other
+runs joined by `-`, at most 48 characters), not its `id`. A later revision
+keeps the stem of the model's existing file, and a stem another record uses
+gets a `-2`, `-3`, ... suffix. Readers never take identity from the file name;
+the library, `id` and `revision` are read from the record. Only the pinned copy
+in a project is named by `id`.
 
 In a project:
 
@@ -452,7 +461,8 @@ height stands in for a missing model in a mechanical output.
    model control, so a binding can be set, saved and reopened. Parts without a
    binding keep saving as format 6 (implemented).
 5. Model import through a shared command (implemented: `library.prepare_model_import`
-   prepares inline STEP of up to 8 MiB without writing, and the desktop's
+   prepares inline STEP of up to 8 MiB without writing and reports the solid
+   count, file units and model-frame bounding box the reader saw, and the desktop's
    `app.library_import_model` imports up to 64 MiB by path and publishes it).
 
 6. Saved STEP geometry in the desktop Parts Library Preview (implemented):

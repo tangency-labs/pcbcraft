@@ -421,7 +421,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: PREPARE_MODEL_IMPORT,
         title: "Prepare 3D model import",
-        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
+        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library, with an inspection of what the reader saw: solid count, file length units and the bounding box in the model frame. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
         params: &[
             Param {
                 name: "documents",
