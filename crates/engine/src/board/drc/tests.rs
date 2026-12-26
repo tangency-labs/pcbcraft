@@ -363,25 +363,66 @@ fn exact_net_matches_both_memberships_of_a_via_free_track() {
     assert_eq!(session.revision(), revision);
 }
 
-/// A zone-only unavailable finding uses its active UUID even with no assigned via. Both
-/// checker paths reject the wrong case and never rebind a retired UUID to the same text.
-#[test]
-fn exact_net_matches_unfilled_zone_without_vias() {
+/// An explicitly unfilled zone on a board with a single active net.
+fn unfilled_zone(name: &str) -> Session {
     use crate::board::{fill::UNFILL_ZONES, zones::ADD_ZONE};
     let mut s = Session::default();
     s.apply("project.new", &json!({"create_board":true})).unwrap();
     s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
-    let name = "ZoneNet";
     s.apply(crate::net_labels::ADD, &json!({"name":name,"style":"local","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
     let nets = s.project().unwrap().inspect_net_registry().unwrap();
     let target = &nets["nets"][0]["anchor"];
     let layer = copper_layers(&s)[0];
     let points = [[0, 0], [10_000_000, 0], [10_000_000, 10_000_000], [0, 10_000_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     s.apply(ADD_ZONE, &json!({"layer":layer,"target":{"kind":"derived","anchor":target},"points":points,"expected_revision":s.revision()})).unwrap();
+    s.execute(UNFILL_ZONES, &json!({})).unwrap();
+    s
+}
+
+/// Zone checks and width checks run in opposite orders in the two checkers. A mixed
+/// filtered page must still resume in either checker, regardless of the job's step budget.
+#[test]
+fn filtered_mixed_kind_cursors_cross_between_command_and_job() {
+    let mut s = unfilled_zone("ZoneNet");
+    let layer = copper_layers(&s)[0];
+    let points = [20_000_000, 25_000_000].map(|x_nm| Point { x_nm, y_nm: 0 });
+    s.apply(ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":s.revision()})).unwrap();
+    s.execute(crate::board::fill::UNFILL_ZONES, &json!({})).unwrap();
+    let job_report = |params: &Value, budget| {
+        let mut job = s.design_check_job(params).unwrap();
+        assert!((0..2000).any(|_| job.step(budget)));
+        json!(job.take_report().unwrap())
+    };
+    let mut params = json!({"kinds":["zone_fill_unavailable","track_width"],"limit":1});
+    let first = s.check_design(&params).unwrap();
+    let stepped = job_report(&params, 1);
+    assert_eq!(first["violations"][0]["kind"], "zone_fill_unavailable");
+    assert!(first["next"].is_string());
+    assert_eq!(first, stepped);
+    params["after"] = first["next"].clone();
+    params["fingerprint"] = first["fingerprint"].clone();
+    let last = job_report(&params, 256);
+    params["after"] = stepped["next"].clone();
+    params["fingerprint"] = stepped["fingerprint"].clone();
+    assert_eq!(s.check_design(&params).unwrap(), last);
+    assert_eq!(last["stale"], false);
+    assert_eq!(last["offset"], 1);
+    assert_eq!(last["total"], 2);
+    assert_eq!(last["violations"].as_array().unwrap().len(), 1);
+    assert_eq!(last["violations"][0]["kind"], "track_width");
+    assert!(last["next"].is_null());
+}
+
+/// A zone-only unavailable finding uses its active UUID even with no assigned via. Both
+/// checker paths reject the wrong case and never rebind a retired UUID to the same text.
+#[test]
+fn exact_net_matches_unfilled_zone_without_vias() {
+    use crate::board::fill::UNFILL_ZONES;
+    let name = "ZoneNet";
+    let mut s = unfilled_zone(name);
     let zone = &view(&s).zones()[0];
     let (id, net) = (zone.id, zone.net);
     assert!(view(&s).vias().is_empty());
-    s.execute(UNFILL_ZONES, &json!({})).unwrap();
     let check = |s: &Session, params: Value, total: usize| {
         let expected = s.check_design(&params).unwrap();
         assert_eq!(expected["total"], total, "{expected}");

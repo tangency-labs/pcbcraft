@@ -591,8 +591,19 @@ pub struct Report {
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Canonical finding order: kind, position, items, then discovery order, which makes every key
-/// unique and matches the synchronous stable sort.
+impl Report {
+    /// Resolve a finding from this report to its parallel limit, independent of the saved
+    /// rule order and the order of the two interchangeable class selectors.
+    pub fn parallel_rule(&self, finding: &Violation) -> Option<super::rules::ParallelRun> {
+        let Origin::Parallel(index) = finding.origin else { return None };
+        let mut rule = *self.parallel_runs.get(index)?;
+        rule.classes.sort_unstable();
+        Some(rule)
+    }
+}
+
+/// Canonical finding order: kind, position, items, then discovery order within that kind.
+/// Interleaving different checks must not change the cursor for an otherwise identical page.
 type Key = (Kind, i64, i64, Vec<String>, usize);
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
@@ -686,7 +697,10 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        self.push_ordered(violation, self.total);
+        // The synchronous and resumable checkers can emit different kinds in different
+        // phases. Only earlier matches of this kind can break a tie in the canonical key.
+        let ordinal = self.counts.get(&violation.kind).copied().unwrap_or_default();
+        self.push_ordered(violation, ordinal);
     }
 
     /// Compact-cursor kinds (`SolderMaskBridge`, `JumperNets`) use a snapshot-local component

@@ -4150,6 +4150,64 @@ fn drc_large_island_crossing_and_reverse_wrap() {
     assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
 }
 
+/// A pair of tracks can break several limits at the same place. Keep the selected rule,
+/// not the first match, its saved slot, or the last-page fallback when the rules move.
+#[test]
+fn drc_rerun_retains_parallel_rule_across_one_row_pages_and_reorder() {
+    use engine::board::rules::{ParallelLayers, ParallelRun, Values};
+    let mut h = routable_two_nets();
+    let class = classify_route(&mut h, "Quiet", json!({}));
+    let pads = h.state().session.project().unwrap().boards().next().unwrap().footprints().next().unwrap().pads;
+    for pad in pads {
+        let from = pad.center;
+        add_track(&mut h, from, Point { y_nm: from.y_nm + 30_000_000, ..from });
+    }
+    let board = h.state().views.active.board.target.unwrap().board;
+    let selected = ParallelRun { classes: [Some(class), None], layers: ParallelLayers::Same, gap_nm: 2_000_000, length_nm: 20_000_000 };
+    let short = ParallelRun { length_nm: 10_000_000, ..selected };
+    let any = ParallelRun { classes: [None, None], ..selected };
+    let other = ParallelRun { classes: [None, None], ..short };
+    let save = |h: &mut Harness<'_, PcbApp>, runs: [ParallelRun; 4]| {
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::SET_RULES, &json!({"board":board,"rules":Values::default(),"parallel_runs":runs,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+        h.run();
+    };
+    save(&mut h, [short, selected, any, other]);
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Parallel run");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    for _ in 0..2 {
+        h.key_press(Key::F3);
+        h.run();
+        finish_drc(&mut h);
+    }
+    let reversed = ParallelRun { classes: [None, Some(class)], ..selected };
+    let check = |h: &Harness<'_, PcbApp>, index| {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (4, index, Some(index)));
+        assert_eq!(page.parallel_rule(&page.violations[0]), Some(reversed));
+    };
+    check(&h, 1);
+    for index in [1, 2] {
+        if index == 2 {
+            save(&mut h, [any, short, reversed, other]);
+        }
+        h.state_mut().run_drc();
+        for _ in 0..4 {
+            finish_drc(&mut h);
+        }
+        check(&h, index);
+    }
+}
+
 /// Two open vias produce Front and Back mask sliver findings with identical kind, items and
 /// midpoint. Selecting the Back sliver and rerunning must retain Back across one-row pages,
 /// both unchanged and after an unrelated earlier finding shifts its page and index.

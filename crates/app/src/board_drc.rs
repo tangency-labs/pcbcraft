@@ -8,6 +8,7 @@ use pcbcraft_engine::{
         clipboard::BoardSelection,
         definition::GraphicPurpose,
         drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report, Severity, Violation},
+        rules::ParallelRun,
         setup::{Layer, LayerPurpose, Side},
         update::TerminalKey,
         view::{BoardTarget, BoardView, CopperLayers, PadView},
@@ -51,14 +52,15 @@ struct Identity {
     layer: Option<Uuid>,
     zone_layer: Option<String>,
     parallel_place: Option<String>,
-    gap_limit: Option<i64>,
+    parallel_rule: Option<ParallelRun>,
     crosses: bool,
     nets: Vec<(String, Vec<TerminalKey>)>,
     detail: Option<String>,
 }
 
 impl Identity {
-    fn of(row: &Violation) -> Self {
+    /// Resolve snapshot-local rule indices before comparing findings across reruns.
+    fn of(report: &Report, row: &Violation) -> Self {
         let face = match row.kind {
             Kind::MaskSliver | Kind::SolderMaskBridge | Kind::SilkscreenClearance => {
                 if row.message.starts_with("Front ") {
@@ -96,7 +98,6 @@ impl Identity {
             | Kind::UnconnectedUnavailable
             | Kind::SilkscreenUnavailable
             | Kind::MaskSliverUnavailable
-            | Kind::ParallelRunUnavailable
             | Kind::DecouplingUnavailable => Some(row.message.clone()),
             Kind::AnnularRing => row.message.split_once(" annular ring").map(|(subject, _)| subject.to_owned()),
             _ => None,
@@ -109,7 +110,7 @@ impl Identity {
             layer: row.measure.and_then(|measure| measure.layer),
             zone_layer,
             parallel_place,
-            gap_limit: row.measure.and_then(|measure| measure.gap_limit),
+            parallel_rule: report.parallel_rule(row),
             crosses: row.measure.is_some_and(|measure| measure.crosses),
             nets: row.nets.iter().map(|net| (net.name.clone(), net.terminals.clone())).collect(),
             detail,
@@ -128,7 +129,7 @@ struct Bookmark {
 
 impl Bookmark {
     fn find(&self, report: &Report) -> Option<usize> {
-        report.violations.iter().position(|row| Identity::of(row) == self.identity).map(|i| report.offset + i)
+        report.violations.iter().position(|row| Identity::of(report, row) == self.identity).map(|i| report.offset + i)
     }
 }
 
@@ -584,7 +585,8 @@ impl Drc {
         self.focus = Some(index);
         self.bookmark = self.result.as_ref().and_then(|ran| {
             let row = ran.report.violations.get(index.checked_sub(ran.report.offset)?)?;
-            Some(Bookmark { board: ran.source.target(), opening: self.opening, filter: ran.report.filter.clone(), identity: Identity::of(row) })
+            let identity = Identity::of(&ran.report, row);
+            Some(Bookmark { board: ran.source.target(), opening: self.opening, filter: ran.report.filter.clone(), identity })
         });
         self.hidden_layers_hint = hidden_layers_hint;
         self.hidden_layers_synced = Some(hidden_layers.clone());
