@@ -65,8 +65,9 @@ negative turn about +Z. The radius is the distance from the centre to the
 edge's first point. As in the native board format, the second point may lie up
 to 1 nm off that circle. The arc then ends where the ray from the centre
 through the second point meets the circle, and a straight join of at most 1 nm
-runs from there to the second point. The exact solid is built by the same
-rule. The exchange keeps its source
+runs from there to the second point. A join of 0.1 nm or shorter is not an
+edge: the planar tolerance of the solid treats its two ends as one point, so
+a reader leaves it out. The exact solid is built by the same rules. The exchange keeps its source
 UUID through resizes, and repeating an unchanged publish leaves the files
 byte-identical.
 
