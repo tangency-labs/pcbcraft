@@ -334,8 +334,10 @@ fn probes_waivers_and_ties_follow_the_drawn_pin() {
     let waived: Vec<_> = project.erc_waivers.iter().map(|waiver| waiver.finding.key.clone()).collect();
     assert_eq!(waived, [key("6")]);
     session.apply(crate::erc::RUN, &json!({})).unwrap();
-    let report = session.execute(crate::erc::REPORT, &json!({})).unwrap().to_string();
-    assert!(report.contains("Spare input") && !report.contains("not_found"), "the waiver still applies: {report}");
+    let (report, _) = session.erc_report().unwrap();
+    let covered: Vec<_> = report.waived.iter().map(|entry| entry.id.key.clone()).collect();
+    assert_eq!(covered, [key("6")]);
+    assert_eq!(report.stale_waivers, []);
     assert_eq!(project.decoupling.ties[0].pins, ["13", "4"]);
     let after = encode_documents(project).unwrap();
     assert_eq!(encode_documents(decode_documents(&after).unwrap()).unwrap(), after);
