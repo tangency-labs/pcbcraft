@@ -441,7 +441,7 @@ fn only_a_global_name_used_once_is_lone() {
     assert_eq!(at[0]["object"], mixed);
 }
 
-/// Compare label reports while exercising the cooperative rules sharing their name indexes.
+/// Compare the entire report: shared name indexes must also agree on bus contacts and drivers.
 fn check_global_uses(s: &Session) -> erc::Report {
     let mut job = s.prepare_erc(&json!({"severities":{"lone_global_label":"warning"}})).unwrap();
     loop {
@@ -453,8 +453,8 @@ fn check_global_uses(s: &Session) -> erc::Report {
         }
     }
     let report = job.take_report().unwrap();
-    let expected = s.project().unwrap().check_label_names_with(&report.severities);
-    assert_eq!(json!(report.label_names().unwrap()), json!(expected));
+    let expected = erc::run_with(s.project().unwrap(), s.revision(), report.severities);
+    assert_eq!(json!(report), json!(expected));
     report
 }
 
