@@ -3872,6 +3872,87 @@ fn half_radius_arc_endpoints_keep_exact_contact_and_one_nm_overlap() {
 }
 
 #[test]
+fn translated_arc_endpoint_keeps_circular_courtyard_contact_and_one_nm_protrusion() {
+    let center = Point { x_nm: 4_600_000, y_nm: 5_400_000 };
+    let artwork = |purpose, geometry| Primitive::Artwork {
+        artwork: Artwork { height_min_nm: None, height_max_nm: None, purpose, graphic: Graphic { geometry, stroke_nm: 100_000, fill: Fill::None } },
+    };
+    let courtyard = |radius_nm| artwork(GraphicPurpose::Courtyard, Geometry::Circle { center, radius_nm });
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    let mut pad = land("1", center.x_nm, (400_000, 400_000), PadShape::Circle, None);
+    pad.center = center;
+    item.objects.insert(1, Primitive::Pad { pad });
+
+    // At 45 degrees the radius is perpendicular to the center displacement:
+    // 2 * 400_000² + 700_000² = 900_000². The farther radial direction is outside the sweep.
+    for (start_degrees, sweep_degrees) in [(45, 45), (90, -45)] {
+        let arc = Geometry::Arc { center: Point { x_nm: 5_000_000, y_nm: 5_000_000 }, radius_nm: 700_000, start_degrees, sweep_degrees };
+        item.objects.insert(2, artwork(GraphicPurpose::Fabrication, arc));
+        for with_inner in [false, true] {
+            if with_inner {
+                item.objects.insert(4, courtyard(400_000));
+            } else {
+                item.objects.remove(&4);
+            }
+            item.objects.insert(3, courtyard(900_000));
+            assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+            item.objects.insert(3, courtyard(899_999));
+            let report = check(&Capture::from_item(&item).unwrap());
+            assert_eq!(rules(&report), [RuleId::FootprintCourtyardEnclosure]);
+            assert_eq!(report.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
+            assert_eq!(report.findings()[0].fabrication, [FabricationRef::Artwork { index: 0 }]);
+        }
+    }
+}
+
+#[test]
+fn translated_silk_arc_preserves_circle_endpoint_and_concentric_oval_endcap_contact() {
+    let center = Point { x_nm: 20_000_000, y_nm: 20_000_000 };
+    let silk = |radius_nm, start_degrees, sweep_degrees, stroke_nm| Primitive::Artwork {
+        artwork: Artwork {
+            height_min_nm: None,
+            height_max_nm: None,
+            purpose: GraphicPurpose::Silkscreen,
+            graphic: Graphic { geometry: Geometry::Arc { center, radius_nm, start_degrees, sweep_degrees }, stroke_nm, fill: Fill::None },
+        },
+    };
+    let mut item = Item::new(Kind::Footprint).unwrap();
+    item.objects.clear();
+    let graphic = GraphicRect {
+        height_min_nm: None,
+        height_max_nm: None,
+        purpose: GraphicPurpose::Courtyard,
+        center,
+        width_nm: 6_000_000,
+        height_nm: 6_000_000,
+        rotation: 0,
+    };
+    item.objects.insert(2, Primitive::Outline { graphic });
+    let mut circle = land("1", 19_600_000, (1_700_000, 1_700_000), PadShape::Circle, None);
+    circle.center.y_nm = 20_400_000;
+    let mut oval = land("1", 19_500_000, (2_900_000, 1_900_000), PadShape::Oval, None);
+    oval.center.y_nm = 20_000_000;
+    // The circle is closest at 45 degrees; the right oval cap is equally close throughout.
+    for (pad, radius) in [(circle, 700_000), (oval, 1_000_000)] {
+        item.objects.insert(1, Primitive::Pad { pad });
+        for (start, sweep) in [(0, 45), (45, -45)] {
+            item.objects.insert(3, silk(radius, start, sweep, 100_000));
+            assert!(check(&Capture::from_item(&item).unwrap()).is_clean());
+            item.objects.insert(3, silk(radius, start, sweep, 100_002));
+            let report = check(&Capture::from_item(&item).unwrap());
+            assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+            assert_eq!(report.findings()[0].measured, Quantity { value: -1, unit: Unit::Nm });
+        }
+    }
+    // Extending the sweep inward reaches the opposite end of the oval's core.
+    item.objects.insert(3, silk(1_000_000, 0, 180, 100_000));
+    let report = check(&Capture::from_item(&item).unwrap());
+    assert_eq!(rules(&report), [RuleId::PadSilkscreenOverlap]);
+    assert_eq!(report.findings()[0].measured.value, -1_000_000);
+}
+
+#[test]
 fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     let origin = Point { x_nm: 0, y_nm: 0 };
     let artwork = |purpose, geometry, stroke_nm| Primitive::Artwork {

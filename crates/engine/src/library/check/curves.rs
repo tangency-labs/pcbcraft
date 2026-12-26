@@ -124,6 +124,34 @@ impl CircularPath {
         [self.at(self.start), self.at(self.end)]
     }
 
+    fn endpoint_cuts(self) -> [CutAngle; 2] {
+        let (lo, hi) = self.bounds();
+        [CutAngle { angle: lo, deg: self.lo_deg }, CutAngle { angle: hi, deg: self.hi_deg }]
+    }
+
+    // Keep translations out of the distance. The radial vector has length r exactly;
+    // diagonal components must also match so a perpendicular projection cancels.
+    fn distance_at(self, center: Pt, cut: CutAngle) -> f64 {
+        let (dx, dy) = (self.center.0 - center.0, self.center.1 - center.1);
+        let q = std::f64::consts::FRAC_1_SQRT_2;
+        let (cos, sin) = match cut.deg {
+            Some(45) => (q, q),
+            Some(135) => (-q, q),
+            Some(225) => (-q, -q),
+            Some(315) => (q, -q),
+            Some(deg) => arc_cos_sin_deg(deg),
+            None => cos_sin_rad(cut.angle),
+        };
+        let base = dx * dx + dy * dy + self.radius * self.radius;
+        let cross = 2. * self.radius * (dx * cos + dy * sin);
+        if cross < -0.5 * base {
+            // Near opposite vectors, avoid subtracting nearly equal squared lengths.
+            (dx + self.radius * cos).hypot(dy + self.radius * sin)
+        } else {
+            (base + cross).sqrt()
+        }
+    }
+
     fn at_cut(self, cut: CutAngle) -> Pt {
         if let Some(deg) = cut.deg {
             let (cos, sin) = arc_cos_sin_deg(deg);
@@ -166,7 +194,7 @@ impl CircularPath {
                 if cut.angle == far_norm || cut_norm == far_norm {
                     return *radius - (d + self.radius);
                 }
-                shape.signed_margin(self.at_cut(cut))
+                *radius - self.distance_at(*center, cut)
             }
             ClosedRegion::Polygon(_) => shape.signed_margin(self.at_cut(cut)),
         }
@@ -229,7 +257,7 @@ impl CircularPath {
             cut.angle = lo + (cut.angle - lo).rem_euclid(TAU);
         }
         cuts.retain(|c| c.angle > lo && c.angle < hi);
-        cuts.extend([CutAngle { angle: lo, deg: self.lo_deg }, CutAngle { angle: hi, deg: self.hi_deg }]);
+        cuts.extend(self.endpoint_cuts());
         cuts.sort_by(|a, b| a.angle.total_cmp(&b.angle));
         let mut deduped: Vec<CutAngle> = Vec::with_capacity(cuts.len());
         for cut in cuts.drain(..) {
@@ -302,6 +330,18 @@ impl CircularPath {
         Ok(cuts)
     }
 
+    // An oval is a thickened segment. If this path is centered on one end, its
+    // outward half has constant clearance; the inward half can still hit the body.
+    fn concentric_endcap(self, pad: &MeasuredLand) -> Option<(Pt, f64)> {
+        let MeasuredLand::RoundedRect { center, width_nm, height_nm, rotation, radius_nm } = pad else {
+            return None;
+        };
+        let (w, h) = (*width_nm as f64 / 2. - radius_nm, *height_nm as f64 / 2. - radius_nm);
+        let axis = (self.center.0 - center.x_nm as f64, self.center.1 - center.y_nm as f64);
+        let (x, y) = unrotate_f64(axis.0, axis.1, *rotation);
+        ((w == 0. || h == 0.) && x.abs() == w && y.abs() == h).then_some((axis, self.radius - radius_nm))
+    }
+
     /// Least signed distance from this path to copper, before the half stroke is taken off.
     pub(super) fn silk(self, pad: &MeasuredLand, half_stroke: f64, work: &mut Budget) -> Result<f64, CheckError> {
         // A circular land has a single radial minimum. Avoid a trig round trip at tangency.
@@ -309,11 +349,13 @@ impl CircularPath {
             && *width_nm as f64 == 2. * radius_nm
             && width_nm == height_nm
         {
+            work.charge(1)?;
             let p = (center.x_nm as f64, center.y_nm as f64);
             if p == self.center || arc_contains_angle(self.start, self.sweep, self.direction(p)) {
-                work.charge(1)?;
                 return Ok(((p.0 - self.center.0).hypot(p.1 - self.center.1) - self.radius).abs() - radius_nm);
             }
+            let [a, b] = self.endpoint_cuts().map(|cut| self.distance_at(p, cut));
+            return Ok(a.min(b) - radius_nm);
         }
         let mut angles = Vec::new();
         for edge in land_edges(pad, work)? {
@@ -352,14 +394,24 @@ impl CircularPath {
                 merged.push((angle, exact));
             }
         }
+        let endcap = self.concentric_endcap(pad);
+        let sample = |angle| {
+            if let Some(((x, y), clearance)) = endcap {
+                let (cos, sin) = cos_sin_rad(angle);
+                if x * cos + y * sin >= 0. {
+                    return clearance;
+                }
+            }
+            signed_dist_point_to_pad(self.at(angle), pad)
+        };
         let mut best = f64::INFINITY;
         for (i, &(angle, exact)) in merged.iter().enumerate() {
             work.charge(2 * pad.work_units())?;
-            let dist = exact.unwrap_or_else(|| signed_dist_point_to_pad(self.at(angle), pad));
+            let dist = exact.unwrap_or_else(|| sample(angle));
             best = best.min(dist);
             if i > 0 {
                 // The sign is constant between cuts, so a midpoint finds any overlap.
-                best = best.min(signed_dist_point_to_pad(self.at((merged[i - 1].0 + angle) / 2.), pad));
+                best = best.min(sample((merged[i - 1].0 + angle) / 2.));
             }
         }
         if best < 0. { self.deepest_in_copper(pad, half_stroke, best, work) } else { Ok(best) }
@@ -486,7 +538,8 @@ impl CircularPath {
             if self.center == *center || arc_contains_angle(self.start, self.sweep, self.direction(*center) + PI) {
                 return Ok(radius - ((self.center.0 - center.0).hypot(self.center.1 - center.1) + self.radius));
             }
-            return Ok(shapes[0].signed_margin(ends[0]).min(shapes[0].signed_margin(ends[1])));
+            let [a, b] = self.endpoint_cuts().map(|cut| self.distance_at(*center, cut));
+            return Ok(radius - a.max(b));
         }
         let mut cuts = Vec::new();
         let units = shapes.iter().map(ClosedRegion::scan_units).sum::<usize>();
