@@ -395,7 +395,7 @@ impl CheckJob {
                         };
                         self.work += 1;
                         if let Some(d) = g.clearance_decision(i, j, rules.clearance_nm, self.class_rules.as_ref())
-                            && let Some(finding) = clearance_finding(&g.items, d)
+                            && let Some(finding) = clearance_finding(g, d)
                         {
                             self.found.push(finding);
                         }
@@ -414,9 +414,9 @@ impl CheckJob {
                 if let Some(g) = &self.geometry {
                     let end = self.work.saturating_add(budget).min(g.items.len());
                     let outline = self.outline.get_or_insert_with(|| view.outline_edges());
-                    BoardView::check_outline(outline, &g.items[self.work..end], rules, self.class_rules.as_ref(), &mut self.found);
+                    BoardView::check_outline(outline, g, self.work..end, rules, self.class_rules.as_ref(), &mut self.found);
                     match self.keepouts.get_or_insert_with(|| CopperKeepouts::new(view)) {
-                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, &g.items[self.work..end], &mut self.found),
+                        Ok(keepouts) => BoardView::check_copper_keepouts(keepouts, g, self.work..end, &mut self.found),
                         Err(message) if self.work == 0 => BoardView::rule_area_error(message.clone(), &mut self.found),
                         Err(_) => {}
                     }

@@ -118,18 +118,21 @@ impl Identity {
     }
 }
 
-/// Prefer the same physical land even when its ring changes. For other findings,
-/// distinguish repeated measurements of the same objects by their numeric value.
+/// Prefer the same physical copper group even when its measurement changes. For other
+/// findings, distinguish repeated measurements of the same objects by their numeric value.
 #[derive(Debug, PartialEq, Eq)]
 enum Preference {
-    RingLand(Option<Uuid>),
+    Land(Option<Uuid>),
     Value(Option<i64>),
 }
 
 impl Preference {
     /// A default land is one group, separate from each layer-specific override.
     fn of(row: &Violation) -> Self {
-        if row.kind == Kind::AnnularRing { Self::RingLand(row.ring_land_layer()) } else { Self::Value(row.measure.map(|measure| measure.value)) }
+        match row.kind {
+            Kind::AnnularRing | Kind::OutsideBoard | Kind::EdgeClearance | Kind::Clearance | Kind::RuleArea => Self::Land(row.land_layer()),
+            _ => Self::Value(row.measure.map(|measure| measure.value)),
+        }
     }
 }
 
@@ -141,6 +144,10 @@ struct Bookmark {
     filter: Filter,
     identity: Identity,
     preference: Preference,
+    /// Final tie-break within one canonical key, independent of earlier unrelated findings.
+    tie: usize,
+    /// An otherwise exact match whose position within the tie changed.
+    preferred: Option<usize>,
     /// First matching object if the selected land disappeared or a measurement changed.
     fallback: Option<usize>,
 }
@@ -149,10 +156,24 @@ impl Bookmark {
     /// Keep looking across pages for the preferred row before settling for the same object.
     fn find(&mut self, report: &Report) -> Option<usize> {
         for (i, row) in report.violations.iter().enumerate() {
+            if row.kind != self.identity.kind || row.at != self.identity.at || row.items != self.identity.items {
+                // All rows sharing these fields are contiguous, even across page boundaries.
+                if self.preferred.is_some() {
+                    return self.preferred;
+                }
+                continue;
+            }
             if Identity::of(report, row) == self.identity {
                 let index = report.offset + i;
                 if Preference::of(row) == self.preference {
-                    return Some(index);
+                    let tie = report.tie_index(i)?;
+                    if tie == self.tie {
+                        return Some(index);
+                    }
+                    self.preferred.get_or_insert(index);
+                    if tie > self.tie {
+                        return self.preferred;
+                    }
                 }
                 self.fallback.get_or_insert(index);
             }
@@ -460,6 +481,7 @@ impl Drc {
         if !self.restoring {
             self.bookmark = None;
         } else if let Some(bookmark) = &mut self.bookmark {
+            bookmark.preferred = None;
             bookmark.fallback = None;
         }
         self.request(session, target, Vec::new(), filter)
@@ -580,7 +602,7 @@ impl Drc {
                             // Continue through the existing page action, one job at a time.
                             self.destination = report.next_offset;
                         } else if self.destination.is_none() {
-                            self.destination = self.bookmark.as_ref().and_then(|b| b.fallback);
+                            self.destination = self.bookmark.as_ref().and_then(|b| b.preferred.or(b.fallback));
                             if self.destination.is_none() {
                                 self.bookmark = None;
                                 self.destination = (report.total > 0).then_some(report.offset);
@@ -615,7 +637,8 @@ impl Drc {
     fn set_focus_hints(&mut self, index: usize, hidden_layers_hint: Option<String>, hidden_layers: &BTreeSet<String>, deferred_frame_hint: bool) {
         self.focus = Some(index);
         self.bookmark = self.result.as_ref().and_then(|ran| {
-            let row = ran.report.violations.get(index.checked_sub(ran.report.offset)?)?;
+            let local = index.checked_sub(ran.report.offset)?;
+            let row = ran.report.violations.get(local)?;
             let identity = Identity::of(&ran.report, row);
             let preference = Preference::of(row);
             Some(Bookmark {
@@ -624,6 +647,8 @@ impl Drc {
                 filter: ran.report.filter.clone(),
                 identity,
                 preference,
+                tie: ran.report.tie_index(local)?,
+                preferred: None,
                 fallback: None,
             })
         });

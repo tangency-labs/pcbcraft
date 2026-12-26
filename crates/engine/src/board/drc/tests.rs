@@ -278,6 +278,9 @@ fn compact_unconnected_boundaries_restore_item_and_ordinal_ties() {
         }
         found
     };
+    let offset_page = stream(Page { offset: 1, ..Page::default() }).finish(board, board.effective_rules(), None);
+    assert_eq!(offset_page.tie_index(0), Some(1));
+    assert_eq!(offset_page.tie_index(1), Some(0));
     let mut page = Page { limit: 1, ..Page::default() };
     for (offset, expected) in [1, 2, 0, 3].into_iter().enumerate() {
         let mut found = stream(page);
@@ -287,6 +290,7 @@ fn compact_unconnected_boundaries_restore_item_and_ordinal_ties() {
         }
         let report = found.finish(board, board.effective_rules(), None);
         assert_eq!(report.offset, offset);
+        assert_eq!(report.tie_index(0), Some(usize::from(offset == 1)));
         assert_eq!(report.violations[0].message, expected.to_string());
         assert_eq!(report.next.is_none(), offset == 3);
         page = report.next.map_or_else(Page::default, |next| Page::from_params(&json!({"limit":1,"after":next})).unwrap());

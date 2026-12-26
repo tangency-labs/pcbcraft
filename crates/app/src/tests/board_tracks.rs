@@ -4179,7 +4179,7 @@ fn drc_rerun_retains_measured_land_across_one_row_pages_and_reorder() {
     let first = &h.state().views.active.board.drc.report().unwrap().violations[0];
     assert_eq!(first.kind, engine::board::drc::Kind::AnnularRing);
     assert_eq!(first.measure.unwrap().value, 50_000);
-    assert_eq!(first.ring_land_layer(), None);
+    assert_eq!(first.land_layer(), None);
     let bottom: Uuid = layer_named(&h, "Bottom").parse().unwrap();
     let items = first.items.clone();
     let at = first.at;
@@ -4192,7 +4192,7 @@ fn drc_rerun_retains_measured_land_across_one_row_pages_and_reorder() {
         assert_eq!(row.items, items);
         assert_eq!(row.at, at);
         assert_eq!(row.measure.unwrap().value, value);
-        assert_eq!(row.ring_land_layer(), layer);
+        assert_eq!(row.land_layer(), layer);
         assert_eq!(row.measure.unwrap().layer, None);
     };
     for _ in 0..2 {
@@ -4237,6 +4237,111 @@ fn drc_rerun_retains_measured_land_across_one_row_pages_and_reorder() {
     save(&mut h, &pad);
     rerun(&mut h);
     check(&h, 1, 60_000, None);
+}
+
+/// A pad can be outside twice at its center, or have the same gap to a via on both faces.
+/// Neither the wire row nor the filtered position distinguishes the two physical sources.
+#[test]
+fn drc_rerun_retains_tied_outline_and_clearance_lands() {
+    use engine::board::definition::PadShape;
+    use engine::board::drc::Kind;
+    use engine::board::padstack::{LandGeometry, SET_PAD_PROPERTIES};
+    for (kind, label) in [(Kind::OutsideBoard, "Outside board"), (Kind::Clearance, "Clearance")] {
+        let mut h = routable_with("header-1x02-254");
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let owner = board.footprints().next().unwrap();
+        let center = owner.pads.iter().find(|pad| pad.number == "1").unwrap().center;
+        let footprint = owner.id;
+        let item = format!("{footprint}:1");
+        let mut pad = board.pad_properties(&footprint, "1").unwrap().effective.clone();
+        pad.shape = PadShape::Circle;
+        pad.drill_nm = Some(850_000);
+        pad.width_nm = 950_000;
+        pad.height_nm = 950_000;
+        let (width_nm, height_nm, shape) = if kind == Kind::OutsideBoard {
+            (970_000, 970_000, PadShape::Circle)
+        } else {
+            (950_000, 1_050_000, PadShape::Rectangle)
+        };
+        pad.opposite_copper = Some(Box::new(LandGeometry { width_nm, height_nm, rotation: 0, shape, corner_radius_nm: 0 }));
+        let save = |h: &mut Harness<'_, PcbApp>, pad: &engine::board::definition::RectPad| {
+            let revision = h.state().session.revision();
+            h.state_mut().run(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":pad,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+            h.run();
+        };
+        save(&mut h, &pad);
+        let via = |h: &mut Harness<'_, PcbApp>, at: Point| {
+            let revision = h.state().session.revision();
+            h.state_mut().run(engine::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+            h.run();
+        };
+        if kind == Kind::OutsideBoard {
+            let layer = layer_named(&h, "Board Outline");
+            let revision = h.state().session.revision();
+            let points = [(30, 30), (40, 30), (40, 40), (30, 40)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+            h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"expected_revision":revision}));
+            assert_eq!(h.state().message, None);
+            h.run();
+        } else {
+            via(&mut h, Point { x_nm: center.x_nm - 875_000, ..center });
+        }
+        h.state_mut().views.active.board.drc.page_limit = Some(1);
+        h.state_mut().run_drc();
+        finish_drc(&mut h);
+        click(&mut h, "Finding filters");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+        h.run();
+        click(&mut h, label);
+        click(&mut h, "Apply filters");
+        finish_drc(&mut h);
+        let step = |h: &mut Harness<'_, PcbApp>| {
+            h.key_press(Key::F3);
+            h.run();
+            finish_drc(h);
+        };
+        let total = h.state().views.active.board.drc.report().unwrap().total;
+        for _ in 0..total {
+            step(&mut h);
+            if h.state().views.active.board.drc.report().unwrap().violations[0].items.contains(&item) {
+                break;
+            }
+        }
+        let first = h.state().views.active.board.drc.report().unwrap().violations[0].clone();
+        assert!(first.items.contains(&item));
+        step(&mut h);
+        let page = h.state().views.active.board.drc.report().unwrap();
+        let second = &page.violations[0];
+        assert_eq!(second.kind, kind);
+        assert_eq!(json!(first), json!(second));
+        assert_ne!(first.land_layer(), second.land_layer());
+        let selected = second.land_layer();
+        let index = page.offset;
+        let rerun = |h: &mut Harness<'_, PcbApp>, index, layer| {
+            h.state_mut().run_drc();
+            for _ in 0..total + 3 {
+                finish_drc(h);
+                if h.state().views.active.board.drc.focused().is_some() {
+                    break;
+                }
+            }
+            let drc = &h.state().views.active.board.drc;
+            let page = drc.report().unwrap();
+            assert_eq!((page.offset, drc.focused()), (index, Some(index)));
+            assert_eq!(page.violations[0].items, first.items);
+            assert_eq!(page.violations[0].land_layer(), layer);
+        };
+        rerun(&mut h, index, selected);
+        via(&mut h, Point { x_nm: -30_000_000, y_nm: 0 });
+        if kind == Kind::Clearance {
+            via(&mut h, Point { x_nm: -29_300_000, y_nm: 0 });
+        }
+        rerun(&mut h, index + 1, selected);
+        pad.opposite_copper = None;
+        save(&mut h, &pad);
+        rerun(&mut h, index, None);
+    }
 }
 
 /// A pair of tracks can break several limits at the same place. Keep the selected rule,

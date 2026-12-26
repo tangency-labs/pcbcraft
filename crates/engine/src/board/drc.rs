@@ -557,6 +557,9 @@ pub struct Report {
     pub class_rules: Option<super::class_rules::Context>,
     /// At most `limit` findings starting at canonical position `offset`.
     pub violations: Vec<Violation>,
+    /// Rows immediately before this page tied with its first canonical key, excluding ordinal.
+    #[serde(skip)]
+    leading_ties: usize,
     pub counts: BTreeMap<Kind, usize>,
     /// Every match, listed or not. Waived findings are not counted.
     pub total: usize,
@@ -592,6 +595,14 @@ pub struct Report {
 }
 
 impl Report {
+    /// Position among findings with the same kind, marker and items, even across pages.
+    /// Use only to break otherwise indistinguishable ties, never as an object identifier.
+    pub fn tie_index(&self, local: usize) -> Option<usize> {
+        let row = self.violations.get(local)?;
+        let start = self.violations[..local].partition_point(|v| v.kind != row.kind || v.at != row.at || v.items != row.items);
+        Some(if start == 0 { self.leading_ties + local } else { local - start })
+    }
+
     /// Resolve a finding from this report to its parallel limit, independent of the saved
     /// rule order and the order of the two interchangeable class selectors.
     pub fn parallel_rule(&self, finding: &Violation) -> Option<super::rules::ParallelRun> {
@@ -605,6 +616,11 @@ impl Report {
 /// Canonical finding order: kind, position, items, then discovery order within that kind.
 /// Interleaving different checks must not change the cursor for an otherwise identical page.
 type Key = (Kind, i64, i64, Vec<String>, usize);
+
+/// Tied rows are contiguous in canonical order; only their discovery ordinals differ.
+fn tied(a: &Key, b: &Key) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
 /// or in cursor mode the smallest keys after the cursor. Memory for listed detail is therefore
@@ -622,6 +638,8 @@ struct Findings {
     total: usize,
     /// Findings at or before the page's `after` cursor; zero in offset mode.
     before: usize,
+    /// Of those skipped rows, how many tie with the cursor before comparing ordinals.
+    before_tied: usize,
     /// Fail closed until replay verifies a compact cursor's identity.
     stale_compact: bool,
     // An oversized boundary needs one lookup pass before ordinary ordered retention.
@@ -731,8 +749,11 @@ impl Findings {
             }
             return;
         }
-        if self.page.after.as_ref().is_some_and(|after| key <= after.0) {
+        if let Some(after) = &self.page.after
+            && key <= after.0
+        {
             self.before += 1;
+            self.before_tied += usize::from(tied(&key, &after.0));
             return;
         }
         let retained = self.page.retained();
@@ -755,6 +776,11 @@ impl Findings {
         let missing_boundary = self.resolving();
         let Page { offset, after, limit, fingerprint: requested } = self.page;
         let (offset, skip) = if after.is_some() { (self.before, 0) } else { (offset, offset) };
+        let leading_ties = match (self.listed.keys().nth(skip), &after) {
+            (Some(first), Some(cursor)) if tied(first, &cursor.0) => self.before_tied,
+            (Some(first), None) => self.listed.keys().take(skip).filter(|key| tied(key, first)).count(),
+            _ => 0,
+        };
         let listed: Vec<_> = self.listed.into_iter().skip(skip).take(limit).collect();
         let end = offset.saturating_add(listed.len());
         let more = !missing_boundary && end < self.total;
@@ -776,6 +802,7 @@ impl Findings {
             sources: effective.sources,
             class_rules,
             violations,
+            leading_ties,
             counts: self.counts,
             total: self.total,
             waived,
@@ -946,18 +973,19 @@ fn clearance_message(a: &Item, b: &Item, distance: f64, clearance_nm: i64) -> St
 }
 
 /// Use the full check's item order for text and a canonical item key for the report.
-fn clearance_finding(items: &[Item], decision: super::clearance::Decision) -> Option<Violation> {
+fn clearance_finding(geometry: &BoardGeometry, decision: super::clearance::Decision) -> Option<Violation> {
     if !decision.clearance_violation {
         return None;
     }
-    let (a, b) = (&items[decision.first?], &items[decision.second]);
+    let first = decision.first?;
+    let (a, b) = (&geometry.items[first], &geometry.items[decision.second]);
     let message = clearance_message(a, b, decision.gap_nm, decision.clearance_nm);
     let mut names = vec![a.name.clone(), b.name.clone()];
     names.sort();
     let clearance = Some(ClearanceMeasurement { gap_nm_bits: decision.gap_nm.to_bits(), required_nm: decision.clearance_nm });
     let pad_limit = !a.mechanical && !b.mechanical && decision.clearance_nm == a.local_clearance_nm.max(b.local_clearance_nm);
     Some(Violation {
-        origin: if pad_limit { Origin::Pad } else { Origin::Standard },
+        origin: Origin::pair(geometry.lands.get(first), geometry.lands.get(decision.second), pad_limit),
         kind: Kind::Clearance,
         message,
         at: clearance_marker(a, b),
@@ -1208,7 +1236,7 @@ impl BoardView<'_> {
                 if let Some(first) = decision.first.filter(|&first| geometry.items[first].name > geometry.items[decision.second].name) {
                     (decision.first, decision.second) = (Some(decision.second), first);
                 }
-                clearance_finding(&geometry.items, decision)
+                clearance_finding(&geometry, decision)
             });
         let (mut total, mut first) = (0, BTreeMap::new());
         for finding in findings {
@@ -1283,7 +1311,7 @@ impl BoardView<'_> {
 
         // Physical island short diagnostics remain independent of the strict clearance rule.
         for decision in geometry.clearance_pairs(rules.clearance_nm, class_rules.as_ref()) {
-            if let Some(finding) = clearance_finding(items, decision) {
+            if let Some(finding) = clearance_finding(&geometry, decision) {
                 found.push(finding);
             }
         }
@@ -1294,10 +1322,10 @@ impl BoardView<'_> {
 
         let keepouts = CopperKeepouts::new(self);
         match &keepouts {
-            Ok(keepouts) => Self::check_copper_keepouts(keepouts, items, &mut found),
+            Ok(keepouts) => Self::check_copper_keepouts(keepouts, &geometry, 0..items.len(), &mut found),
             Err(message) => Self::rule_area_error(message.clone(), &mut found),
         }
-        Self::check_outline(&self.outline_edges(), items, rules, class_rules.as_ref(), &mut found);
+        Self::check_outline(&self.outline_edges(), &geometry, 0..items.len(), rules, class_rules.as_ref(), &mut found);
         self.check_courtyards(keepouts.as_ref().ok(), &mut found);
         let mut silk = silkscreen::Capture::new(self);
         for footprint in self.footprints() {
@@ -1323,13 +1351,14 @@ impl BoardView<'_> {
 
     /// Report each copper item in a footprint rule area that forbids its kind, unless the item is
     /// on exactly one net and the area lets that net through.
-    fn check_copper_keepouts(keepouts: &CopperKeepouts, items: &[Item], found: &mut Findings) {
-        for item in items {
+    fn check_copper_keepouts(keepouts: &CopperKeepouts, geometry: &BoardGeometry, range: std::ops::Range<usize>, found: &mut Findings) {
+        for index in range {
+            let item = &geometry.items[index];
             let Some(restriction) = Restriction::for_copper(item.kind) else { continue };
             for hit in keepouts.matches(&item.contour, &item.layers, restriction, &item.intended_nets, None) {
                 match hit {
                     Ok(hit) => found.push(Violation {
-                        origin: Origin::Standard,
+                        origin: Origin::land(geometry.lands.get(index)),
                         kind: Kind::RuleArea,
                         message: format!("Restricted copper overlaps {}.", hit.text()),
                         at: item.at,
@@ -1523,14 +1552,8 @@ impl BoardView<'_> {
             let key = format!("{}:{}", land.key.0, land.key.1);
             let minimum = context.map_or(rules, |context| context.limits_for(&key, rules)).min_annular_ring_nm;
             if ring < minimum as f64 {
-                // split_lands gives each override its own layer. The group number itself
-                // can change when another override is added or removed.
-                let origin = match (land.group, land.layers.as_slice()) {
-                    (1.., [layer]) => Origin::Land { layer: *layer, class: false },
-                    _ => Origin::Standard,
-                };
                 found.push(Violation {
-                    origin,
+                    origin: Origin::land(Some(land)),
                     kind: Kind::AnnularRing,
                     message: format!("{kind} annular ring is {}, below the {} minimum", mm(ring), mm(minimum as f64)),
                     at: land.center,
@@ -1908,7 +1931,14 @@ impl BoardView<'_> {
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.
     /// Open outline paths still count as edges.
-    fn check_outline(outline: &Outline, items: &[Item], rules: Rules, context: Option<&super::class_rules::Context>, found: &mut Findings) {
+    fn check_outline(
+        outline: &Outline,
+        geometry: &BoardGeometry,
+        range: std::ops::Range<usize>,
+        rules: Rules,
+        context: Option<&super::class_rules::Context>,
+        found: &mut Findings,
+    ) {
         let Outline { drawn, polygons, ambiguous, edges, .. } = outline;
         if let Some((at, ids, message)) = &outline.cutout_error {
             found.push(Violation {
@@ -1923,7 +1953,7 @@ impl BoardView<'_> {
             });
         }
         if polygons.is_empty() {
-            if !items.is_empty() || *drawn {
+            if !range.is_empty() || *drawn {
                 found.push(Violation {
                     origin: Origin::Standard,
                     kind: Kind::NoOutline,
@@ -1949,7 +1979,8 @@ impl BoardView<'_> {
                 measure: None,
             });
         }
-        for item in items {
+        for index in range {
+            let item = &geometry.items[index];
             let subject = if item.mechanical { "Non-plated hole" } else { "Copper" };
             let rules = context.map_or(rules, |context| context.limits_for(&item.name, rules));
             if let Some((at, around)) = outline.off_board(&item.contour) {
@@ -1961,7 +1992,7 @@ impl BoardView<'_> {
                     format!("{subject} lies inside a board cut-out")
                 };
                 found.push(Violation {
-                    origin: Origin::Standard,
+                    origin: Origin::land(geometry.lands.get(index)),
                     kind: Kind::OutsideBoard,
                     message,
                     at,
@@ -1981,7 +2012,7 @@ impl BoardView<'_> {
             };
             if crosses || below {
                 found.push(Violation {
-                    origin: Origin::Standard,
+                    origin: Origin::land(geometry.lands.get(index)),
                     kind: Kind::EdgeClearance,
                     message: if crosses {
                         format!("{subject} crosses the Board Outline")

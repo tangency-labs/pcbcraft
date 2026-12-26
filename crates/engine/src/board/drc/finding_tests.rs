@@ -351,7 +351,7 @@ fn ring_land_survives_rule_identification_without_changing_the_wire_finding() {
         let mut other = Violation { origin: Origin::Land { layer, class: false }, ..base.clone() };
         base.identify(rules);
         other.identify(rules);
-        assert_eq!(other.ring_land_layer(), Some(layer));
+        assert_eq!(other.land_layer(), Some(layer));
         assert_eq!(other.measure.unwrap().layer, None);
         assert_eq!(json!(other)["rule_source"], source);
         assert_eq!(json!(base), json!(other));
@@ -360,6 +360,34 @@ fn ring_land_survives_rule_identification_without_changing_the_wire_finding() {
         first.add(&base);
         second.add(&other);
         assert_eq!(first, second);
+    }
+}
+
+/// A pad override and a class can each supply the clearance. Equal board limits still
+/// use the board source. No navigation detail may leak into the wire or waiver comparison.
+#[test]
+fn clearance_land_survives_board_pad_and_class_attribution() {
+    let layer = Uuid::from_u128(23);
+    let rules = Rules::default();
+    for (pad, extra, source) in [(false, 0, "sources"), (true, 0, "sources"), (true, 1, "pad"), (false, 1, "class_rules")] {
+        let mut base = Violation {
+            origin: if pad { Origin::Pad(None) } else { Origin::Standard },
+            kind: Kind::Clearance,
+            message: "Copper clearance".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into(), "footprint-2:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure: Some(Measure::new(50_000., rules.clearance_nm + extra)),
+        };
+        let origin = if pad { Origin::Pad(Some(layer)) } else { Origin::Land { layer, class: false } };
+        let mut other = Violation { origin, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(other.land_layer(), Some(layer));
+        assert_eq!(other.measure.unwrap().layer, None);
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(other), json!(base));
     }
 }
 
