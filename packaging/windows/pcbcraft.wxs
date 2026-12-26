@@ -1,0 +1,154 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PCBcraft MSI (WiX Toolset v5 with its UI extension). Built by scripts/package-desktop.py, which
+  passes Version (numeric), BinDir (the portable folder) and IconPath.
+
+  Installs the portable folder with a Start menu shortcut and the folder on the PATH: for the current
+  user in %LocalAppData%\Programs\PCBcraft (the default), or for everyone in Program Files\PCBcraft.
+  `msiexec /i <msi> /qn` installs silently for the current user; add ALLUSERS=1 for everyone.
+  Adapted from SolidCraft's assets/platforms/windows/solidcraft.wxs (MIT OR Apache-2.0), and the
+  install scope from PhotoCraft's packaging/windows/install-policy.wxi (Apache-2.0); see
+  ATTRIBUTION.md.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <!-- Never change the UpgradeCode: it is what lets a new MSI replace every earlier one. -->
+  <Package
+      Name="PCBcraft"
+      Manufacturer="PCBcraft contributors"
+      Version="$(var.Version)"
+      UpgradeCode="BE56B281-19D4-43FC-8F58-4D49133CFFD9"
+      Scope="perUserOrMachine"
+      Compressed="yes"
+      Language="1033">
+    <SummaryInformation Description="PCBcraft electronics design" Manufacturer="PCBcraft contributors" />
+    <!-- Nightlies and release candidates share the numeric version of their release, so packages of
+         the same version replace each other. The old version is removed after the new one is in
+         place, so Start menu and taskbar pins survive an update. That relies on every component
+         keeping its GUID and folder. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute"
+        DowngradeErrorMessage="A newer version of PCBcraft is already installed." />
+    <!-- Replace every file ("a"): the programs carry no file version to compare. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <!-- Never restart the computer by itself. A file in use is replaced at the next restart. -->
+    <Property Id="REBOOT" Value="ReallySuppress" />
+    <!-- Nor close a running PCBcraft: a silent update otherwise shuts it down, with any unsaved work. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="DisableShutdown" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="PcbcraftIcon.exe" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="PcbcraftIcon.exe" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/tangency-labs/pcbcraft" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/tangency-labs/pcbcraft/releases" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/tangency-labs/pcbcraft/issues" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="PCBcraft" />
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Who the install is for. "Only for me" is the default and needs no administrator; ALLUSERS=1,
+         or the wizard's first page, installs for everyone. Windows Installer keeps the two apart, so
+         an update must run in the scope of the installed copy: the wizard preselects it, and a run in
+         the other scope is refused instead of installing a second copy. -->
+    <Property Id="INSTALLFOLDER" Secure="yes" />
+    <Property Id="INSTALLSCOPE" Value="user" Secure="yes" />
+    <Property Id="USERINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="UserInstallFolder" Root="HKCU" Key="Software\PCBcraft" Name="InstallDir" Type="raw" />
+    </Property>
+    <Property Id="MACHINEINSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="MachineInstallFolder" Root="HKLM" Key="Software\PCBcraft" Name="InstallDir" Type="raw" />
+    </Property>
+    <SetProperty Id="INSTALLSCOPE" Action="PreferMachineScope" Value="machine" After="AppSearch" Sequence="ui"
+        Condition="ALLUSERS = 1 OR (MACHINEINSTALLFOLDER AND NOT USERINSTALLFOLDER)" />
+    <Launch Condition="Installed OR ALLUSERS &lt;&gt; 1 OR NOT USERINSTALLFOLDER"
+        Message="PCBcraft is already installed for your account. Choose Only for me to update it, or uninstall that copy first." />
+    <Launch Condition="Installed OR ALLUSERS = 1 OR NOT MACHINEINSTALLFOLDER"
+        Message="PCBcraft is already installed for everyone. Choose Everyone (ALLUSERS=1 on the command line) to update it, or uninstall that copy first." />
+
+    <!-- An update installs where the previous version is. -->
+    <SetProperty Id="INSTALLFOLDER" Action="SetMachineInstallFolder" Value="[MACHINEINSTALLFOLDER]"
+        Before="SetUserInstallFolder" Sequence="both" Condition="NOT INSTALLFOLDER AND ALLUSERS = 1 AND MACHINEINSTALLFOLDER" />
+    <SetProperty Id="INSTALLFOLDER" Action="SetUserInstallFolder" Value="[USERINSTALLFOLDER]"
+        Before="CostInitialize" Sequence="both" Condition="NOT INSTALLFOLDER AND ALLUSERS &lt;&gt; 1 AND USERINSTALLFOLDER" />
+    <!-- Windows Installer resolves Program Files before the wizard asks, so a new install through the
+         wizard names its folder. A silent one gets the same folders from Windows Installer. -->
+    <SetProperty Id="INSTALLFOLDER" Action="SetDefaultMachineFolder" Value="[%ProgramW6432]\PCBcraft\"
+        After="SetUserInstallFolder" Sequence="ui" Condition="NOT INSTALLFOLDER AND ALLUSERS = 1" />
+    <SetProperty Id="INSTALLFOLDER" Action="SetDefaultUserFolder" Value="[LocalAppDataFolder]Programs\PCBcraft\"
+        After="SetDefaultMachineFolder" Sequence="ui" Condition="NOT INSTALLFOLDER AND ALLUSERS &lt;&gt; 1" />
+    <InstallUISequence>
+      <Show Dialog="ScopeDlg" After="PreferMachineScope" Condition="NOT Installed AND NOT REMOVE AND UILevel = 5" />
+      <!-- Runs once, and only sees installs of the scope chosen by then. -->
+      <FindRelatedProducts After="ScopeDlg" />
+    </InstallUISequence>
+
+    <Feature Id="Main" Title="PCBcraft" Level="1">
+      <ComponentGroupRef Id="PcbcraftFiles" />
+    </Feature>
+
+    <!-- WixUI_InstallDir without its licence page (MIT OR Apache-2.0: nothing to accept). An update
+         also skips the folder page: its components must stay in the installed folder. -->
+    <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Order="3" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="4" Condition="NOT Installed AND WIX_UPGRADE_DETECTED" />
+    </UI>
+  </Package>
+
+  <!-- The wizard's first page. "Only for me" clears ALLUSERS: with ALLUSERS=2, FindRelatedProducts
+       would skip the installed per-user copy. -->
+  <Fragment>
+    <UI>
+      <TextStyle Id="ScopeText" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="ScopeTitle" FaceName="Segoe UI" Size="12" Bold="yes" />
+      <Dialog Id="ScopeDlg" Width="370" Height="200" Title="[ProductName] Setup" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="24" Text="{\ScopeTitle}Who should use [ProductName]?" />
+        <Control Id="Info" Type="Text" X="20" Y="44" Width="330" Height="20" Text="{\ScopeText}An update keeps the folder of the installed version." />
+        <Control Id="Scope" Type="RadioButtonGroup" X="20" Y="74" Width="330" Height="56" Property="INSTALLSCOPE">
+          <RadioButtonGroup Property="INSTALLSCOPE">
+            <RadioButton Value="user" X="0" Y="0" Width="330" Height="20" Text="Only for me (needs no administrator)" />
+            <RadioButton Value="machine" X="0" Y="28" Width="330" Height="20" Text="Everyone on this computer (asks for an administrator)" />
+          </RadioButtonGroup>
+        </Control>
+        <Control Id="Next" Type="PushButton" X="214" Y="162" Width="66" Height="20" Default="yes" Text="Next">
+          <Publish Property="ALLUSERS" Value="1" Order="1" Condition="INSTALLSCOPE = &quot;machine&quot;" />
+          <Publish Property="ALLUSERS" Value="{}" Order="2" Condition="INSTALLSCOPE = &quot;user&quot;" />
+          <Publish Property="MSIINSTALLPERUSER" Value="{}" Order="3" Condition="INSTALLSCOPE = &quot;machine&quot;" />
+          <Publish Property="MSIINSTALLPERUSER" Value="1" Order="4" Condition="INSTALLSCOPE = &quot;user&quot;" />
+          <Publish Event="EndDialog" Value="Return" Order="5" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="290" Y="162" Width="60" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+    </UI>
+  </Fragment>
+
+  <Fragment>
+    <ComponentGroup Id="PcbcraftFiles" Directory="INSTALLFOLDER">
+      <Component Id="PcbcraftApp" Guid="2F7A61EF-800C-4051-A88B-BEFFB27BC9B3">
+        <File Id="PcbcraftExe" Source="$(var.BinDir)\pcbcraft.exe" KeyPath="yes">
+          <!-- Not advertised, and with the program's own embedded icon, so pins survive an update. -->
+          <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder" Name="PCBcraft"
+              Description="PCBcraft electronics design" WorkingDirectory="INSTALLFOLDER" Advertise="no" />
+        </File>
+      </Component>
+      <!-- The folder record and the PATH entry: the system's for everyone, the user's own just for them. -->
+      <Component Id="PcbcraftRegistration" Guid="F4B62FE3-FB7C-4C2E-91C5-63EB3C9328B6" Condition="ALLUSERS = 1">
+        <RegistryValue Root="HKMU" Key="Software\PCBcraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" KeyPath="yes" />
+        <Environment Id="PcbcraftPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+      </Component>
+      <Component Id="PcbcraftUserRegistration" Guid="528006C0-C35E-420B-91A9-1729EBBDCFE7" Condition="ALLUSERS &lt;&gt; 1">
+        <RegistryValue Root="HKMU" Key="Software\PCBcraft" Name="InstallDir" Value="[INSTALLFOLDER]" Type="string" KeyPath="yes" />
+        <Environment Id="PcbcraftUserPath" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="no" Permanent="no" />
+      </Component>
+      <!-- The CLI, build metadata and every notice, whatever the portable folder holds. -->
+      <Files Include="$(var.BinDir)\**">
+        <Exclude Files="$(var.BinDir)\pcbcraft.exe" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

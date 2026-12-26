@@ -77,6 +77,12 @@ jobs:
           mkdir nfpm-bin
           tar -xzf "$archive" -C nfpm-bin nfpm
           echo "$PWD/nfpm-bin" >> "$GITHUB_PATH"
+      - name: Install WiX for the Windows installer
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
       - name: Save Linux symbols before stripping the packaged copies
         if: matrix.platform == 'linux-x86_64'
         shell: bash
@@ -96,6 +102,10 @@ jobs:
       - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview
         env:
           PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
+      - name: Install, reinstall and remove the MSI
+        if: matrix.platform == 'windows-x64'
+        shell: pwsh
+        run: ./packaging/windows/check-msi.ps1 -Msi dist/preview/*.msi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.artifact-prefix || 'pcbcraft-preview' }}-${{ matrix.platform }}
