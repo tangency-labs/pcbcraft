@@ -272,29 +272,51 @@ fn inspect_editor_reports_a_pad_the_editor_inspects_again_after_its_own_edit() {
     assert_eq!(received(&mut h, connection, sch), Value::Null, "another authored revision clears it");
 }
 
-/// Counterpart detail has its own share of the editor reply. Within it every report is whole;
-/// past it each report keeps its `source_view` and says `truncated`, and the rest of the editor
-/// state is untouched.
+/// Counterpart detail has one share of the editor reply for all views. Within it every report
+/// is whole; one byte past it every report keeps its `source_view` and says `truncated`, though
+/// each alone would fit.
 #[test]
-fn counterpart_reports_past_their_reply_share_are_truncated() {
+fn counterpart_reports_of_all_views_share_one_part_of_the_reply() {
+    let (mut h, sch, pcb) = fixture();
+    let board_peer = open_pane(&mut h, pcb, Workspace::Board);
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let (pin_1, _) = terminal(&h, "R1", "1");
+    inspect_targets(&mut h, connection, sch, &[pin_1]);
+    let views = [sch, pcb, board_peer];
+    let whole: Vec<Value> = views.iter().map(|view| received(&mut h, connection, *view)).collect();
+    let sizes: Vec<usize> = whole.iter().skip(1).map(|report| serde_json::to_vec(report).unwrap().len()).collect();
+    let share: usize = sizes.iter().sum();
+    assert!(whole[0].is_null() && sizes.iter().all(|size| *size > 4 && *size < share - 1), "{sizes:?}");
+
+    let app = h.state();
+    assert_eq!(app.views.inspect_counterparts(&views, &app.session, share), whole, "reports within their share are complete");
+    let marker = json!({"source_view": sch.0, "truncated": true});
+    assert_eq!(app.views.inspect_counterparts(&views, &app.session, share - 1), [Value::Null, marker.clone(), marker]);
+}
+
+/// A reply that does not fit its frame with the counterpart reports leaves them out and keeps
+/// everything else; a reply that fits, or carries no report, is returned as it was.
+#[test]
+fn an_editor_reply_too_large_for_its_frame_leaves_the_reports_out() {
     let (mut h, sch, pcb) = fixture();
     let (port, token) = connect(&mut h);
     let connection = (port, token.as_str());
     let (pin_1, _) = terminal(&h, "R1", "1");
     inspect_targets(&mut h, connection, sch, &[pin_1]);
-    let whole = editor(&mut h, connection)["views"].as_array().unwrap().clone();
-    let size = serde_json::to_vec(&received(&mut h, connection, pcb)).unwrap().len();
+    let whole = editor(&mut h, connection);
+    assert_ne!(received(&mut h, connection, pcb), Value::Null);
+    let size = serde_json::to_vec(&whole).unwrap().len();
+    let within = |limit: usize| move |reply: &Value| serde_json::to_vec(reply).unwrap().len() <= limit;
 
-    let mut views = whole.clone();
-    crate::window_commands::bound_counterpart_reports(&mut views, size);
-    assert_eq!(views, whole, "a report within its share is complete");
-
-    crate::window_commands::bound_counterpart_reports(&mut views, size - 1);
-    let mut expected = whole;
-    for view in &mut expected {
-        if view["id"] == pcb.0 {
-            view["inspection_counterparts"] = json!({"source_view": sch.0, "truncated": true});
-        }
-    }
-    assert_eq!(views, expected);
+    let mut reply = whole.clone();
+    crate::window_commands::fit_counterpart_reports(&mut reply, within(size));
+    assert_eq!(reply, whole, "a reply that fits keeps its reports");
+    crate::window_commands::fit_counterpart_reports(&mut reply, within(size - 1));
+    assert!(reply["views"].as_array().unwrap().iter().all(|view| view["inspection_counterparts"].is_null()));
+    assert_eq!(besides_inspection(reply.clone()), besides_inspection(whole.clone()));
+    assert_eq!(reply["views"][0]["inspection_selection"], whole["views"][0]["inspection_selection"]);
+    let without = reply.clone();
+    crate::window_commands::fit_counterpart_reports(&mut reply, |_| false);
+    assert_eq!(reply, without, "a reply without a report is not measured");
 }

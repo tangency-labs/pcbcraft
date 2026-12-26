@@ -142,7 +142,9 @@ A view change that hides an inspected pad, such as `view.set_layer_visibility`,
 ends the inspection before the command replies.
 
 Counterpart detail takes at most 1 MiB of an editor reply, counted over all
-views. Past that, each report keeps `source_view` and carries
-`"truncated": true` in place of `targets` and `highlighted`, so the editor
-state and a window command's acknowledgement still arrive. Read the source
-view's `inspection_selection` and call `resolve_counterparts` for each target.
+views. Past that, the editor stops building the reports and each keeps
+`source_view` and carries `"truncated": true` in place of `targets` and
+`highlighted`. Read the source view's `inspection_selection` and call
+`resolve_counterparts` for each target. A reply that would not fit the live
+reply limit with the reports leaves them out as `null`, so they never cost
+the editor state, a window command's acknowledgement or a pin remap preview.

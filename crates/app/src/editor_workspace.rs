@@ -26,6 +26,41 @@ fn exact_endpoints(found: Counterparts) -> impl Iterator<Item = Source> {
     found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
 }
 
+/// One receiving view's counterpart report and its encoded size, or `None` as soon as it would
+/// take more than `share` bytes, so an oversized report is not built to its end. An address
+/// that several inspected targets share is highlighted once.
+#[cfg(not(target_arch = "wasm32"))]
+fn counterpart_report(view: &EditorView, source: &EditorView, session: &Session, share: usize) -> Option<(serde_json::Value, usize)> {
+    let size = |value: &serde_json::Value| serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+    let (mut targets, mut exact, mut seen, mut used) = (Vec::new(), Vec::new(), std::collections::HashSet::new(), 0_usize);
+    for target in &source.inspection {
+        let found = session.resolve_counterparts(*target, session.revision());
+        let status = found.status;
+        let (terminals, pads): (Vec<_>, Vec<_>) = exact_endpoints(found).partition(|endpoint| matches!(endpoint, Source::Terminal(_)));
+        let entry = serde_json::json!({
+            "source": target.inspect(),
+            "status": status,
+            "terminals": crate::inspection_selection::inspect(&terminals),
+            "pads": crate::inspection_selection::inspect(&pads),
+        });
+        used = used.saturating_add(size(&entry));
+        if used > share {
+            return None;
+        }
+        targets.push(entry);
+        // Targets of one logical terminal share their endpoints; the address is their identity.
+        exact.extend(terminals.into_iter().chain(pads).filter(|endpoint| seen.insert(endpoint.inspect().to_string())));
+    }
+    let highlighted = crate::inspection_selection::shown_among(view, session, exact);
+    let report = serde_json::json!({
+        "source_view": source.id().0,
+        "targets": targets,
+        "highlighted": crate::inspection_selection::inspect(&highlighted),
+    });
+    let used = size(&report);
+    (used <= share).then_some((report, used))
+}
+
 /// A physical click whose widget ownership cannot be inferred from egui's shared drag.
 #[derive(Clone, Copy)]
 pub(super) struct RoutedClick {
@@ -1041,46 +1076,35 @@ impl EditorViews {
         self.probe_inspection(id, session).iter().flat_map(|target| exact_endpoints(session.resolve_counterparts(*target, session.revision())))
     }
 
-    /// What view `id` receives from the latest inspection source, for `inspect_editor`: the
-    /// `source_view`, one entry per inspected target with the resolver's `status` and its exact
-    /// `terminals` and `pads` on any sheet or board, and the `highlighted` addresses this view
-    /// paints, each once. Both come from the endpoints the canvases use, so an unavailable target lists no
-    /// address. `null` when the view is not a schematic or PCB editor pane or receives nothing.
+    /// What each of `views` receives from the latest inspection source, for `inspect_editor`, in
+    /// their order: `null` for a view that is not a schematic or PCB editor pane or receives
+    /// nothing, else the `source_view`, one entry per inspected target with the resolver's
+    /// `status` and its exact `terminals` and `pads` on any sheet or board, and the `highlighted`
+    /// addresses that view paints. Both come from the endpoints the canvases use, so an
+    /// unavailable target lists no address. The reports share `share` encoded bytes: once they
+    /// would pass it, building stops and every report keeps its `source_view` and says `truncated`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn inspect_counterparts(&self, id: ViewId, session: &Session) -> serde_json::Value {
-        let received = self.view(id).filter(|view| !view.auxiliary()).zip(self.probe_source(id, session));
-        let Some((view, (source, _))) = received.filter(|(_, (source, _))| !source.inspection.is_empty()) else {
-            return serde_json::Value::Null;
-        };
-        let mut exact = Vec::new();
-        let targets: Vec<_> = source
-            .inspection
+    pub(super) fn inspect_counterparts(&self, views: &[ViewId], session: &Session, share: usize) -> Vec<serde_json::Value> {
+        let marker = |source: u64| serde_json::json!({"source_view": source, "truncated": true});
+        let mut left = Some(share);
+        let mut reports: Vec<_> = views
             .iter()
-            .map(|target| {
-                let found = session.resolve_counterparts(*target, session.revision());
-                let status = found.status;
-                let (terminals, pads): (Vec<_>, Vec<_>) = exact_endpoints(found).partition(|endpoint| matches!(endpoint, Source::Terminal(_)));
-                let entry = serde_json::json!({
-                    "source": target.inspect(),
-                    "status": status,
-                    "terminals": crate::inspection_selection::inspect(&terminals),
-                    "pads": crate::inspection_selection::inspect(&pads),
-                });
-                // Targets of one logical terminal share their endpoints; report each once.
-                for endpoint in terminals.into_iter().chain(pads) {
-                    if !exact.contains(&endpoint) {
-                        exact.push(endpoint);
-                    }
-                }
-                entry
+            .map(|id| {
+                let received = self.view(*id).filter(|view| !view.auxiliary()).zip(self.probe_source(*id, session));
+                let Some((view, (source, _))) = received.filter(|(_, (source, _))| !source.inspection.is_empty()) else {
+                    return serde_json::Value::Null;
+                };
+                let whole = left.and_then(|bytes| counterpart_report(view, source, session, bytes));
+                left = whole.as_ref().zip(left).map(|((_, used), bytes)| bytes.saturating_sub(*used));
+                whole.map_or_else(|| marker(source.id().0), |(report, _)| report)
             })
             .collect();
-        let highlighted = crate::inspection_selection::shown_among(view, session, exact);
-        serde_json::json!({
-            "source_view": source.id().0,
-            "targets": targets,
-            "highlighted": crate::inspection_selection::inspect(&highlighted),
-        })
+        if left.is_none() {
+            for report in reports.iter_mut().filter(|report| !report.is_null()) {
+                *report = marker(report["source_view"].as_u64().unwrap_or_default());
+            }
+        }
+        reports
     }
 
     /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its

@@ -7,7 +7,7 @@ use egui::Context;
 
 use crate::PcbApp;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) use live::bound_counterpart_reports;
+pub(super) use live::fit_counterpart_reports;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
 
@@ -2602,20 +2602,18 @@ mod live {
     /// The share of one editor reply that all views' counterpart reports may take together.
     const COUNTERPART_REPORT_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
 
-    /// Keep optional counterpart detail from crowding the editor state and a window command's
-    /// acknowledgement out of the bounded live reply. When the reports of all `views` together
-    /// encode to more than `limit` bytes, each keeps its `source_view` and says `truncated`
-    /// in place of its targets and highlights; `resolve_counterparts` still answers per target.
-    pub(crate) fn bound_counterpart_reports(views: &mut [Value], limit: usize) {
-        let size = |view: &Value| match view.get("inspection_counterparts") {
-            Some(report) if !report.is_null() => serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len()),
-            _ => 0,
-        };
-        if views.iter().map(size).fold(0, usize::saturating_add) <= limit {
+    /// Leave the counterpart reports out of an editor reply that does not fit its live reply
+    /// frame with them, so optional detail never costs the editor state, a window command's
+    /// acknowledgement or a pin remap preview. A reply that carries no report is not measured.
+    pub(crate) fn fit_counterpart_reports(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
+        let reported = |view: &Value| view.get("inspection_counterparts").is_some_and(|report| !report.is_null());
+        if !inspection["views"].as_array().is_some_and(|views| views.iter().any(reported)) || fits(inspection) {
             return;
         }
-        for report in views.iter_mut().filter_map(|view| view.get_mut("inspection_counterparts")).filter(|report| !report.is_null()) {
-            *report = json!({"source_view": report["source_view"], "truncated": true});
+        for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(report) = view.get_mut("inspection_counterparts") {
+                *report = Value::Null;
+            }
         }
     }
 
@@ -2663,7 +2661,7 @@ mod live {
                 })
             })
             .collect();
-        let mut views: Vec<Value> = app
+        let (ids, mut views): (Vec<_>, Vec<Value>) = app
             .views
             .hosts
             .iter()
@@ -2760,11 +2758,12 @@ mod live {
                 entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
-                entry["inspection_counterparts"] = app.views.inspect_counterparts(id, &app.session);
-                Some(entry)
+                Some((id, entry))
             })
-            .collect();
-        bound_counterpart_reports(&mut views, COUNTERPART_REPORT_BYTES);
+            .unzip();
+        for (view, report) in views.iter_mut().zip(app.views.inspect_counterparts(&ids, &app.session, COUNTERPART_REPORT_BYTES)) {
+            view["inspection_counterparts"] = report;
+        }
         let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
@@ -2806,6 +2805,7 @@ mod live {
         {
             inspection["dialog"] = Value::Null;
         }
+        fit_counterpart_reports(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
         inspection
     }
 
