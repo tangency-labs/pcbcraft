@@ -625,3 +625,95 @@ fn an_off_bus_entry_waiver_follows_its_wire_names() {
     apply(&mut s, net_labels::SET, json!({"id":label,"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
     assert_eq!(stale(&s), (0, vec![crate::erc::waivers::Stale::Changed]));
 }
+
+/// A parent sheet whose sheet symbol shows pins `names[0]` and `names[1]`: each is a child
+/// hierarchical label wired to a resistor pin. On the parent, a vertical bus labelled `D[0..1]`
+/// runs left of the pins, with one up-right entry per pin joined to it by a horizontal wire.
+/// Returns the session, the parent and child sheets, the bus label's identity and the entry
+/// identities in pin-name order.
+fn sheet_pin_fixture(names: [&str; 2]) -> (Session, SheetTarget, SheetTarget, String, Vec<String>) {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":parent.id(),"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.target != parent).unwrap().target;
+    for (i, name) in names.iter().enumerate() {
+        let y = i as i64 * 20 * G;
+        apply(&mut s, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":name,"direction":"input","x_nm":0,"y_nm":y}));
+        apply(&mut s, PLACE_RESISTOR, json!({"sheet":child.id(),"x_nm":8 * G,"y_nm":y}));
+        let projection = s.project().unwrap().for_sheet(child).unwrap();
+        let label = projection.labels.iter().find(|label| label.name == *name).unwrap().id;
+        let terminal = projection.symbols().last().unwrap().terminals()[0];
+        let from = projection.terminal_position(terminal).unwrap();
+        let to = projection.endpoint_position(WireEndpoint::Label(label)).unwrap();
+        let bends = if from.x_nm != to.x_nm && from.y_nm != to.y_nm { vec![point(from.x_nm, to.y_nm)] } else { vec![] };
+        let params = json!({"sheet":child.id(),"from":terminal.inspect(),"to":WireEndpoint::Label(label).inspect(),"bends":bends,"auto_heal":false});
+        apply(&mut s, DRAW_WIRE, params);
+    }
+    let projection = s.project().unwrap().for_sheet(parent).unwrap();
+    let mut pins: Vec<(String, u64, Point)> =
+        projection.sheet_pins(&projection.subsheets[0]).map(|pin| (pin.label.name.clone(), pin.label.id, pin.at)).collect();
+    pins.sort_by(|a, b| a.0.cmp(&b.0));
+    let bus_x = pins.iter().map(|(_, _, at)| at.x_nm).min().unwrap() - 10 * G;
+    let top = pins.iter().map(|(_, _, at)| at.y_nm).min().unwrap() - 4 * G;
+    let bottom = pins.iter().map(|(_, _, at)| at.y_nm).max().unwrap() + 4 * G;
+    apply(&mut s, DRAW, json!({"sheet":parent.id(),"points":[point(bus_x, top), point(bus_x, bottom)]}));
+    apply(&mut s, net_labels::ADD, json!({"sheet":parent.id(),"name":"D[0..1]","style":"bus","x_nm":bus_x,"y_nm":top}));
+    let label = s.project().unwrap().for_sheet(parent).unwrap().net_labels().last().unwrap().object_id();
+    let mut entries = Vec::new();
+    for (_, id, at) in pins {
+        apply(&mut s, PLACE_ENTRY, json!({"sheet":parent.id(),"x_nm":bus_x,"y_nm":at.y_nm + 2 * G,"direction":"up_right"}));
+        entries.push(s.project().unwrap().for_sheet(parent).unwrap().bus_entries().last().unwrap().object_id());
+        let to = WireEndpoint::SheetPin(id).inspect();
+        apply(&mut s, DRAW_WIRE, json!({"sheet":parent.id(),"from":point(bus_x + 2 * G, at.y_nm),"to":to,"bends":[]}));
+    }
+    (s, parent, child, label, entries)
+}
+
+/// The parent sheet's inspected buses and entries.
+fn inspect_sheet(s: &mut Session, sheet: SheetTarget) -> Value {
+    s.execute(INSPECT, &json!({"sheet":sheet.id()})).unwrap()
+}
+
+/// Entry wires that end on sheet pins named D0 and D1 reach those members of `D[0..1]`, the
+/// members resolve to the pins' nets, and the check has nothing to report (#1902).
+#[test]
+fn entries_reach_members_through_sheet_pins() {
+    let (mut s, parent, _, label, entries) = sheet_pin_fixture(["D0", "D1"]);
+    let reply = inspect_sheet(&mut s, parent);
+    assert_eq!(reply["groups"][0]["status"], "named", "{reply}");
+    let states: Vec<_> = reply["entries"].as_array().unwrap().iter().map(|entry| (entry["status"].clone(), entry["member"].clone())).collect();
+    assert_eq!(states, [(json!("connected"), json!("D0")), (json!("connected"), json!("D1"))], "{reply}");
+    assert_eq!(reply["entries"][0]["id"], json!(entries[0]));
+    assert_eq!(s.project().unwrap().check_buses(&mut Default::default()).total_findings, 0);
+
+    let members = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":label})).unwrap();
+    assert_eq!(members["members"], json!([{"name":"D0","net":"D0"},{"name":"D1","net":"D1"}]), "{members}");
+}
+
+/// A sheet pin whose name is outside the bus still leaves its entry on a name that is not a
+/// member, and that member has no net on the parent sheet.
+#[test]
+fn a_sheet_pin_outside_the_bus_is_not_a_member() {
+    let (mut s, parent, child, label, entries) = sheet_pin_fixture(["D0", "D1"]);
+    let renamed = s.project().unwrap().for_sheet(child).unwrap().labels.iter().find(|label| label.name == "D1").unwrap().clone();
+    apply(
+        &mut s,
+        crate::hierarchy::EDIT_LABEL,
+        json!({"sheet":child.id(),"id":format!("label-{}", renamed.id),"name":"X1","direction":"input","x_nm":renamed.at.x_nm,"y_nm":renamed.at.y_nm}),
+    );
+    let reply = inspect_sheet(&mut s, parent);
+    let statuses: Vec<_> = reply["entries"].as_array().unwrap().iter().map(|entry| entry["status"].clone()).collect();
+    assert_eq!(statuses, [json!("connected"), json!("not_member")], "{reply}");
+    let report = s.project().unwrap().check_buses(&mut Default::default());
+    assert_eq!(report.total_findings, 1);
+    let finding = &report.findings[0];
+    assert_eq!((finding.rule, finding.object.as_str()), ("bus_entry_not_member", entries[1].as_str()));
+    assert_eq!(finding.names, ["X1"]);
+    let members = s.execute(bus::INSPECT, &json!({"sheet":parent.id(),"id":label})).unwrap();
+    assert_eq!(members["members"], json!([{"name":"D0","net":"D0"},{"name":"D1","net":null}]), "{members}");
+
+    let (mut s, parent, _, _, _) = sheet_pin_fixture(["X0", "X1"]);
+    let reply = inspect_sheet(&mut s, parent);
+    let names: Vec<_> = reply["entries"].as_array().unwrap().iter().map(|entry| (entry["status"].clone(), entry["names"].clone())).collect();
+    assert_eq!(names, [(json!("not_member"), json!(["X0"])), (json!("not_member"), json!(["X1"]))], "{reply}");
+}

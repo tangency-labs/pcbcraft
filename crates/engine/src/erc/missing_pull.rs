@@ -151,7 +151,7 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
             }
             open.then_some(((), false))
         },
-        |(), kind| is_open(kind),
+        |(), pin| is_open(pin.electrical_type),
         |(), net| Finding {
             key: net.key,
             rule: RULE_ID,

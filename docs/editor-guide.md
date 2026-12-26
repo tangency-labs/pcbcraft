@@ -899,7 +899,10 @@ with the current rotation, rotating afterwards turns the mirrored drawing, and
 applying the same axis twice restores the original pose. Attached wires stay on
 their terminals, and reference/value text remains upright and editable. Net
 labels stay where they are; a rotation or mirror that would leave a label on
-another pin of the part is refused with a message naming the label and the pin. With
+another pin of the part is refused with a message naming the label and the pin.
+An attached wire that passes a net label or power symbol on its way to the turned
+or mirrored part keeps its old route to it, with a short leg to the pin's new
+place, as a move does, so the label stays on its net. With
 several items selected, for example by a box selection, **X**, **Y** and the
 ribbon buttons mirror the whole selection as one undo step about its center.
 The center is snapped so pins and wire corners stay on the grid; symbols
