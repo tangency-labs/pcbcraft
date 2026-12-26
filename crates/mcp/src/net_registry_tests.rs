@@ -1211,7 +1211,7 @@ fn authored_electrical_intent_uses_the_shared_mcp_session() {
     }
     let voltage = json!({"magnitude":{"value":"0","unit":"V"},"basis":"dc","reference":{"kind":"earth"}});
     let edit = json!({"command":intent::SET,"version":COMMAND_API_VERSION,"inspect":false,"params":{"version":1,
-        "expected_revision":live.session.revision(),"target":target,"intent":{"working_voltage":voltage}}});
+        "expected_revision":live.session.revision(),"target":target,"intent":{"working_voltage":voltage,"maximum_continuous_current":{"value":"2","unit":"A"},"allowed_temperature_rise":{"value":"12","unit":"K"}}}});
     let initial = live.session.snapshot().unwrap();
     let mut wrong_pin = edit.clone();
     wrong_pin["version"] = json!(COMMAND_API_VERSION + 1);
@@ -1225,12 +1225,21 @@ fn authored_electrical_intent_uses_the_shared_mcp_session() {
     let refusal = call_editor(&mut live, &json!({"method":"engine.execute","params":edit})).unwrap_err();
     assert_eq!(refusal.code(), ErrorCode::StaleRevision.as_str());
     assert_eq!(refusal.details()["current_revision"], edited["revision"]);
-    assert_eq!(headless.call("engine.execute", edit).unwrap_err(), refusal);
+    assert_eq!(headless.call("engine.execute", edit.clone()).unwrap_err(), refusal);
+    // A v1 client replaying only the voltage at the latest revision must still be a no-op.
+    let mut legacy = edit;
+    legacy["params"]["expected_revision"] = edited["revision"].clone();
+    legacy["params"]["intent"] = json!({"working_voltage":voltage});
+    let replay = call_editor(&mut live, &json!({"method":"engine.execute","params":legacy})).unwrap();
+    assert_eq!(headless.call("engine.execute", legacy).unwrap(), replay);
+    assert_eq!(replay["revision"], edited["revision"]);
     assert!(Arc::ptr_eq(&snapshot, &live.session.snapshot().unwrap()));
     let query = json!({"command":intent::INSPECT,"version":COMMAND_API_VERSION,"inspect":false,"params":{"version":1,"target":target}});
     let read = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
     assert_eq!(headless.call("engine.execute", query.clone()).unwrap(), read);
     assert_eq!(read["intent"]["working_voltage"], voltage);
+    assert_eq!(read["intent"]["maximum_continuous_current"]["value"], "2");
+    assert_eq!(read["intent"]["allowed_temperature_rise"]["value"], "12");
     assert_eq!(read["requirement"]["verification"], "unverified");
     call_editor(&mut live, &json!({"method":"engine.execute","params":{"command":"edit.undo","params":{}}})).unwrap();
     let undone = call_editor(&mut live, &json!({"method":"engine.execute","params":query})).unwrap();
