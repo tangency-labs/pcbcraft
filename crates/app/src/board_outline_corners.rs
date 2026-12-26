@@ -430,8 +430,9 @@ impl PcbApp {
     pub(super) fn outline_corners_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         let scope = edit.scope();
-        let (mut submit, mut cancel) = (false, false);
-        let closing = shell::dialog_width(ctx, "outline_corners_dialog", edit.title(), 460.0, |ui| {
+        let title = edit.title();
+        let (mut entered, mut submit, mut cancel) = (false, false, false);
+        let body = |ui: &mut Ui, edit: &mut Box<Edit>| {
             if edit.supports_round {
                 pcbcraft_chrome::settings::segmented(ui, &mut edit.style, &[(CornerStyle::Chamfer, "Chamfer"), (CornerStyle::Round, "Fillet")]);
             }
@@ -453,7 +454,7 @@ impl PcbApp {
                     edit.focused = true;
                 }
                 if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
-                    submit = true;
+                    entered = true;
                 }
             });
 
@@ -490,7 +491,7 @@ impl PcbApp {
                 });
             }
 
-            if current && self.refresh_outline_corners_preview(&mut edit) {
+            if current && self.refresh_outline_corners_preview(edit) {
                 ui.ctx().request_repaint();
             }
 
@@ -524,13 +525,14 @@ impl PcbApp {
             if let Some(error) = &edit.error {
                 ui.label(shell::error(error.as_str()));
             }
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                submit |= controls::named_button(ui, current && edit.can_apply(), "Apply", format!("{scope}:ok")).clicked();
-                cancel = controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
+        };
+        let closing = shell::form_dialog_width(ctx, "outline_corners_dialog", title, 460.0, &mut edit, body, |ui, edit| {
+            controls::footer_row(ui, |ui| {
+                submit = controls::footer_action(ui, current && edit.can_apply(), "Apply", true, format!("{scope}:ok")).clicked();
+                cancel = controls::footer_action(ui, true, "Cancel", false, edit.dismiss_target()).clicked();
             });
         });
+        submit |= entered;
 
         if !cancel && !closing && submit && current && edit.can_apply() {
             if let Ok(plan) = &edit.preview {

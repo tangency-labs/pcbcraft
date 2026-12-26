@@ -112,7 +112,7 @@ impl PcbApp {
         let formats = FORMATS.map(|(key, label)| (key, label.to_owned()));
         let idle = !self.fabrication_exports.busy() && !self.files.busy() && !self.project_action_pending();
         let (mut picked, mut export, mut close) = (None, false, false);
-        let closing = shell::dialog_width(ctx, "statistics", "Board statistics", 640., |ui| {
+        let body = |ui: &mut egui::Ui, report: &mut Box<Report>| {
             let t = Tokens::get();
             let reserved = t.control_height * 5. + t.space_16 * 6.;
             let height = (ctx.content_rect().height() - reserved).clamp(t.control_height * 4., t.control_height * 16.);
@@ -125,9 +125,11 @@ impl PcbApp {
             });
             ui.label("Clearance leaves out zone copper. Click a smallest feature to show it on the board.");
             properties::named_choice(ui, "Format", "statistics_format", &mut report.format, &formats, crate::dialog_target!("statistics", "format"));
-            ui.horizontal(|ui| {
-                export = controls::named_button(ui, idle, "Export file", crate::dialog_target!("statistics", "export")).clicked();
-                close = controls::named_button(ui, true, "Close", crate::dialog_target!("statistics", "close")).clicked();
+        };
+        let closing = shell::form_dialog_width(ctx, "statistics", "Board statistics", 640., &mut report, body, |ui, _| {
+            controls::footer_row(ui, |ui| {
+                export = controls::footer_action(ui, idle, "Export file", true, crate::dialog_target!("statistics", "export")).clicked();
+                close = controls::footer_action(ui, true, "Close", false, crate::dialog_target!("statistics", "close")).clicked();
             });
         });
         if export {
