@@ -1123,6 +1123,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 if matches!(
                     id,
                     pcbcraft_engine::board::fill::INSPECT_FILL
+                        | pcbcraft_engine::board::impedance::SOLVE_ROUTED_NET
                         | pcbcraft_engine::schematic_pdf::EXPORT_PDF
                         | pcbcraft_engine::part_groups::FIND_GROUP_CANDIDATES
                 ) {

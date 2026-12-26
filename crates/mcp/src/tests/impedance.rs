@@ -244,10 +244,22 @@ fn routed_net_solve_matches_direct_headless_and_live() {
     assert!(expected_paged["routed_impedance"]["next_offset"].is_null());
     let paged_call = json!({"command": SOLVE_ROUTED_NET, "params": paged_params, "inspect": false});
     assert_eq!(body(&call(&mut headless, "execute", paged_call.clone())), expected_paged);
-    assert_eq!(call_editor(&mut live, &json!({"method":"engine.execute","params":paged_call})).unwrap(), expected_paged);
-    let cap_err =
-        crate::live::call_editor_with_commit_limit(&mut live, &json!({"method":"engine.execute","params":paged_call}), 64, || Ok(())).unwrap_err();
-    assert_eq!(cap_err.code(), "cap_exceeded");
+    let request = json!({"method":"engine.execute","params":paged_call});
+    let size = serde_json::to_vec(&crate::live::success_reply(&request, expected_paged.clone())).unwrap().len();
+    for timed in [false, true] {
+        let mut run = |limit| {
+            let authorize = || panic!("routed impedance query requested commit authority");
+            if timed {
+                crate::live::call_editor_with_commit_limit_timed(&mut live, &request, limit, &mut crate::timing::EditorTiming::default(), authorize)
+            } else {
+                crate::live::call_editor_with_commit_limit(&mut live, &request, limit, authorize)
+            }
+        };
+        let error = run(size - 1).unwrap_err();
+        assert_eq!(error.code(), "cap_exceeded");
+        assert!(error.message().contains("`offset`"));
+        assert_eq!(run(size).unwrap(), expected_paged);
+    }
 }
 
 /// Confirmed buried edge-coupled stripline sections yield matching forward, inverse_gap and
