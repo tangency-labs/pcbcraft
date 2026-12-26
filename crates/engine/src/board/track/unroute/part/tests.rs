@@ -2555,17 +2555,24 @@ fn unroute_part_keeps_two_site_bypass_between_selected_pads_on_retained_trunk() 
 
 #[test]
 fn unroute_part_removes_unlocked_continuation_past_dual_layer_locked_tht_pad() {
-    let source = r#"(kicad_pcb (version 20260206)
+    check_dual_layer_continuation("10");
+    check_dual_layer_continuation("9.6");
+}
+
+fn check_dual_layer_continuation(site: &str) {
+    let source = format!(
+        r#"(kicad_pcb (version 20260206)
         (net 1 "joined")
         (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
             (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined")))
         (footprint "Original:Test" (layer "F.Cu") (at 10 0) (property "Reference" "U1")
             (pad "1" thru_hole circle (at 0 0) (size 1.2 1.2) (drill 0.5) (layers "*.Cu") (net "joined"))
             (pad "2" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
-        (segment (start 0 0) (end 10 0) (width 0.25) (layer "F.Cu") (net 1))
-        (segment (start 0 0) (end 10 0) (width 0.25) (layer "B.Cu") (net 1))
-        (segment (start 10 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
-    let mut session = import_standalone_session(source);
+        (segment (start 0 0) (end {site} 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 0 0) (end {site} 0) (width 0.25) (layer "B.Cu") (net 1))
+        (segment (start {site} 0) (end 20 0) (width 0.25) (layer "F.Cu") (net 1)))"#
+    );
+    let mut session = import_standalone_session(&source);
     let board = view(&session);
     let target = board.target.board;
     let r1 = board.footprints().find(|part| part.reference == "R1").unwrap().id;
@@ -2573,7 +2580,7 @@ fn unroute_part_removes_unlocked_continuation_past_dual_layer_locked_tht_pad() {
     let mut locked_tracks: Vec<_> = board.tracks().iter().filter(|t| t.start.x_nm == 0).map(|t| t.id).collect();
     locked_tracks.sort_unstable();
     assert_eq!(locked_tracks.len(), 2);
-    let unlocked_track = board.tracks().iter().find(|t| t.start.x_nm == 10_000_000).unwrap().id;
+    let unlocked_track = board.tracks().iter().find(|t| t.end.x_nm == 20_000_000).unwrap().id;
     let net = board.project().board.local_nets.copper(unlocked_track).unwrap();
     let lock = json!({"board": target, "tracks": locked_tracks, "locked": true, "expected_revision": session.revision()});
     session.apply(SET_COPPER_LOCKED, &lock).unwrap();
@@ -2872,16 +2879,40 @@ fn unroute_part_removes_single_edge_arm_on_angled_trunk_rounded_join() {
 
 #[test]
 fn unroute_part_removes_unlocked_continuation_past_off_center_locked_pad() {
-    check_off_center_continuation("9.6", "10");
+    check_off_center_continuation("9.6", "10", false);
+}
+
+#[test]
+fn unroute_part_removes_continuation_with_overlapping_caps_inside_selected_pad() {
+    check_off_center_continuation("9.9", "10", false);
+}
+
+#[test]
+fn unroute_part_cap_junction_requires_a_gap_and_a_contained_landing() {
+    let point = |x_nm| Point { x_nm, y_nm: 0 };
+    let land = PadContour::capsule(point(0), point(0), 600_000.);
+    let layer = Uuid::from_u128(2);
+    let track = |start, end| Track { id: Uuid::from_u128(1), locked: false, layer, width_nm: 250_000, start: point(start), end: point(end) };
+    let trunk = track(-100_000, -10_000_000);
+    let arm = track(10_000_000, 0);
+    assert_eq!(cap_junction(&trunk, &arm, &land), Some(trunk.start));
+    assert_eq!(cap_junction(&arm, &trunk, &land), Some(arm.end));
+    assert_eq!(cap_junction(&trunk, &track(-200_000, 10_000_000), &land), None);
+    assert_eq!(cap_junction(&track(-10_000_000, 400_000), &track(500_000, 10_000_000), &land), None);
 }
 
 #[test]
 fn unroute_part_removes_continuation_sharing_off_center_locked_endpoint() {
-    check_off_center_continuation("9.6", "9.6");
-    check_off_center_continuation("10.4", "10.4");
+    check_off_center_continuation("9.6", "9.6", false);
+    check_off_center_continuation("10.4", "10.4", false);
 }
 
-fn check_off_center_continuation(locked_end: &str, arm_start: &str) {
+#[test]
+fn unroute_part_removes_continuation_at_off_center_locked_via() {
+    check_off_center_continuation("9.6", "9.6", true);
+}
+
+fn check_off_center_continuation(locked_end: &str, arm_start: &str, with_via: bool) {
     let source = format!(
         r#"(kicad_pcb (version 20260206)
         (net 1 "joined")
@@ -2901,7 +2932,16 @@ fn check_off_center_continuation(locked_end: &str, arm_start: &str) {
     let locked_track = board.tracks().iter().find(|t| t.start.x_nm == 0).unwrap().id;
     let unlocked_track = board.tracks().iter().find(|t| t.end.x_nm == 20_000_000).unwrap().id;
     let net = board.project().board.local_nets.copper(locked_track).unwrap();
-    let lock = json!({"board": target, "tracks": [locked_track], "locked": true, "expected_revision": session.revision()});
+    let mut locked_vias = Vec::new();
+    if with_via {
+        let at = board.tracks().iter().find(|t| t.id == locked_track).unwrap().end;
+        let add = json!({"board":target,"at":at,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()});
+        session.apply(ADD_VIA, &add).unwrap();
+        locked_vias.push(view(&session).vias()[0].id);
+    }
+    let lock = json!({
+        "board": target, "tracks": [locked_track], "vias": locked_vias, "locked": true, "expected_revision": session.revision(),
+    });
     session.apply(SET_COPPER_LOCKED, &lock).unwrap();
 
     let before = encode_documents(session.snapshot().unwrap()).unwrap();
@@ -2911,7 +2951,7 @@ fn check_off_center_continuation(locked_end: &str, arm_start: &str) {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     assert_eq!(session.revision(), rev);
     assert_eq!(preview["removed_by_net"], json!([{"net": net, "name": "joined", "tracks": [unlocked_track], "vias": []}]));
-    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": [locked_track], "vias": []}]));
+    assert_eq!(preview["kept_by_net"], json!([{"net": net, "name": "joined", "tracks": [locked_track], "vias": locked_vias}]));
     assert_eq!(
         preview["lock_blocked"],
         json!([{
@@ -2919,7 +2959,7 @@ fn check_off_center_continuation(locked_end: &str, arm_start: &str) {
             "name": "joined",
             "pads": ["1"],
             "locked_tracks": [locked_track],
-            "locked_vias": [],
+            "locked_vias": locked_vias,
             "connected_pads": [{"footprint": r1, "pad": "1"}],
         }])
     );
@@ -2930,6 +2970,7 @@ fn check_off_center_continuation(locked_end: &str, arm_start: &str) {
     assert_eq!(applied["kept_by_net"], preview["kept_by_net"]);
     assert_eq!(applied["lock_blocked"], preview["lock_blocked"]);
     assert_eq!(view(&session).tracks().iter().map(|t| t.id).collect::<Vec<_>>(), vec![locked_track]);
+    assert_eq!(view(&session).vias().iter().map(|v| v.id).collect::<Vec<_>>(), locked_vias);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }

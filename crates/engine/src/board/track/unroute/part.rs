@@ -610,7 +610,7 @@ async fn exclusive_arms(
     cut
 }
 
-/// Certify every boundary edge at one centerline/center site. Adjacency alone is
+/// Certify every boundary edge at one junction on the retained copper. Adjacency alone is
 /// insufficient: adjacent retained items can still be contacted at different sites,
 /// and coincident items on disjoint layers are separate electrical contacts unless
 /// retained copper at that site (such as a plated pad or spanning via) joins them.
@@ -639,10 +639,29 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             return false;
         };
         boundary_layers.insert(here);
+        // A cap contact needs a common land. Find it once per retained track,
+        // independently of the order in which the branch reached its edges.
+        let mut landing = None;
+        if trunk.is_some() {
+            for &hit in hits {
+                yield_unit().await;
+                if hit < lands.len() {
+                    if landing.is_some() {
+                        landing = None;
+                        break;
+                    }
+                    landing = Some(&contacts.contours[hit]);
+                }
+            }
+        }
         for &hit in hits {
             yield_unit().await;
             let at = if let Some(arm) = track(hit) {
-                trunk.and_then(|trunk| junction_site(trunk, arm)).or_else(|| center.filter(|p| *p == arm.start || *p == arm.end))
+                if let Some(trunk) = trunk {
+                    junction_site(trunk, arm).or_else(|| cap_junction(trunk, arm, landing?))
+                } else {
+                    center.filter(|p| *p == arm.start || *p == arm.end)
+                }
             } else if let Some(arm) = via(hit) {
                 (center == Some(arm.at) || trunk.is_some_and(|t| on_centerline(t, arm.at))).then_some(arm.at)
             } else if let Some(arm) = lands.get(hit) {
@@ -652,7 +671,8 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
                     pad_hits.push((hit, arm, trunk));
                     continue;
                 }
-                center.filter(|&p| p == arm.center)
+                // The contact graph already checked that the retained via spans this land.
+                center.filter(|&p| p == arm.center || (junction.is_some() && contacts.contours[hit].covers_point(p)))
             } else {
                 None
             };
@@ -667,8 +687,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
         }
     }
     // Resolve pad hits after the other contacts so traversal order cannot choose
-    // the junction. An off-center landing proves only the trunk's own layer,
-    // already recorded above; it cannot bridge layers through an offset pad.
+    // the junction. The contacted land itself stays even if the arm is removed.
     let established = site;
     for (hit, land, trunk) in pad_hits {
         yield_unit().await;
@@ -678,6 +697,7 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
             && land.layers.contains(&trunk.layer)
             && contacts.contours[hit].covers_point(at)
         {
+            boundary_layers.insert(Some(pad_junction_layers(contacts, lands, hit, at).await));
             continue;
         }
         if !on_centerline(trunk, land.center) || site.is_some_and(|at| at != land.center) {
@@ -710,6 +730,15 @@ async fn one_junction(contacts: &Contacts, lands: &[Land], tracks: &[Track], via
 }
 
 async fn pad_junction_layers(contacts: &Contacts, lands: &[Land], node: usize, site: Point) -> Vec<Uuid> {
+    // An off-center contact proves the layers of this projection only. A single
+    // plated land can join both faces; don't borrow layers from an offset sibling.
+    if let Some(land) = lands.get(node)
+        && land.center != site
+    {
+        let mut layers = land.layers.clone();
+        layers.sort_unstable();
+        return layers;
+    }
     let mut pad_layers = Vec::new();
     for other in contacts.pad_nodes(node) {
         yield_unit().await;
@@ -752,6 +781,30 @@ fn branch_site(trunk: &Track, arm: &Track) -> Option<Point> {
         return None;
     }
     [arm.start, arm.end].into_iter().find(|&p| on_centerline(trunk, p))
+}
+
+/// For touching collinear capsules with disjoint centerlines the overlap lies
+/// in the union of the facing end disks. Require both disks inside one land,
+/// then use the retained endpoint for comparison with the other boundary hits.
+fn cap_junction(trunk: &Track, arm: &Track, land: &PadContour) -> Option<Point> {
+    if cross(trunk.start, trunk.end, trunk.start, arm.start) != 0 || cross(trunk.start, trunk.end, trunk.start, arm.end) != 0 {
+        return None;
+    }
+    let ordered = |track: &Track| {
+        let mut ends = [track.start, track.end];
+        ends.sort_unstable_by_key(|p| (p.x_nm, p.y_nm));
+        ends
+    };
+    let [a, b] = ordered(trunk);
+    let [c, d] = ordered(arm);
+    let (at, other) = if (b.x_nm, b.y_nm) < (c.x_nm, c.y_nm) {
+        (b, c)
+    } else if (d.x_nm, d.y_nm) < (a.x_nm, a.y_nm) {
+        (a, d)
+    } else {
+        return None;
+    };
+    (land.boundary_margin_nm(at) >= trunk.width_nm as f64 / 2. && land.boundary_margin_nm(other) >= arm.width_nm as f64 / 2.).then_some(at)
 }
 
 /// Also admit a straight daisy-chain end, but never count a collinear overlap as one site.
