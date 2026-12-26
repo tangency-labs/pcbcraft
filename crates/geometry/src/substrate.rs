@@ -109,6 +109,41 @@ pub fn build_with_depth_drills(
 ) -> Result<Body> {
     check_depth_drills(depth_drills, thickness_nm)?;
     let (regions, drills) = inputs(paths, drills, thickness_nm)?;
+    check_recesses(recesses, &drills, thickness_nm)?;
+    let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
+    cut_openings(solid, recesses, depth_drills, thickness_nm)
+}
+
+/// Build the substrate as [`build_with_depth_drills`] does, from planar board material instead
+/// of outline vertices. The boundary of the material is extruded as it is: a circular arc
+/// becomes a cylindrical wall and is never replaced by chords. The material lies in the XY frame
+/// the caller chooses and already has its cut-outs removed. Drills, slots, recesses and depth
+/// drills are checked and cut as for a vertex outline.
+///
+/// Empty material is refused. A build without a kernel returns [`ErrorCode::KernelUnavailable`]
+/// for valid inputs.
+pub fn build_from_material(
+    material: &crate::planar::Regions,
+    drills: &[RoundDrill],
+    slots: &[SlotDrill],
+    recesses: &[Recess],
+    depth_drills: &[DepthDrill],
+    thickness_nm: i64,
+) -> Result<Body> {
+    check_depth_drills(depth_drills, thickness_nm)?;
+    check_thickness(thickness_nm)?;
+    if material.is_empty() {
+        return Err(invalid("the Board Outline encloses no board material"));
+    }
+    let drills = checked_drills(drills)?;
+    check_recesses(recesses, &drills, thickness_nm)?;
+    let solid = kernel::material_substrate(material, drills, slots, thickness_nm)?;
+    cut_openings(solid, recesses, depth_drills, thickness_nm)
+}
+
+/// Refuse a recess that does not widen an existing round drill, lies outside the geometry
+/// range, has a countersink angle outside 0 to 180 degrees, or is as deep as the board.
+fn check_recesses(recesses: &[Recess], drills: &BTreeSet<RoundDrill>, thickness_nm: i64) -> Result<()> {
     for recess in recesses {
         if !drills.contains(&recess.pilot)
             || !((recess.pilot.diameter_nm + 1)..=MAX_LENGTH_NM).contains(&recess.diameter_nm)
@@ -131,7 +166,11 @@ pub fn build_with_depth_drills(
             return Err(invalid("the recess depth must be positive and less than the finished board thickness"));
         }
     }
-    let solid = kernel::substrate(&regions, drills, slots, thickness_nm)?;
+    Ok(())
+}
+
+/// Cut the checked recesses and depth drills into the drilled substrate and name the body.
+fn cut_openings(solid: kernel::KernelBody, recesses: &[Recess], depth_drills: &[DepthDrill], thickness_nm: i64) -> Result<Body> {
     let solid = if recesses.is_empty() { solid } else { kernel::cut_recesses(solid, recesses, thickness_nm)? };
     let solid = if depth_drills.is_empty() { solid } else { kernel::cut_depth_drills(solid, depth_drills, thickness_nm)? };
     Ok(Body { name: "Board substrate".into(), solid, block: None })
@@ -378,11 +417,23 @@ fn collapse_quantized_edges(ring: &mut Vec<BoardPoint>, limit_nm: i64) {
 
 /// Share contour nesting and drill validation between display and solid construction.
 fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Result<(Vec<Region>, BTreeSet<RoundDrill>)> {
+    check_thickness(thickness_nm)?;
+    let loops = closed_loops(paths)?;
+    let regions = outline_regions(loops)?;
+    Ok((regions, checked_drills(drills)?))
+}
+
+/// Refuse a substrate thickness that is not positive or lies outside the geometry range.
+fn check_thickness(thickness_nm: i64) -> Result<()> {
     if !(1..=MAX_LENGTH_NM).contains(&thickness_nm) {
         return Err(invalid("substrate thickness must be positive and within the geometry range"));
     }
-    let loops = closed_loops(paths)?;
-    let regions = outline_regions(loops)?;
+    Ok(())
+}
+
+/// Collect each distinct round drill once, refusing one that is not positive or does not lie
+/// within the geometry range.
+fn checked_drills(drills: &[RoundDrill]) -> Result<BTreeSet<RoundDrill>> {
     let mut unique = BTreeSet::new();
     for &drill in drills {
         let [x, y] = drill.center.0;
@@ -394,7 +445,7 @@ fn inputs(paths: &[OutlinePath], drills: &[RoundDrill], thickness_nm: i64) -> Re
         }
         unique.insert(drill);
     }
-    Ok((regions, unique))
+    Ok(unique)
 }
 
 /// Tessellate a substrate body using the same kernel family that constructed it. The tolerance

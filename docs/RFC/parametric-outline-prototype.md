@@ -55,7 +55,19 @@ The prototype adopts the RFC's `.craftx` ZIP, `craft-exchange/1` manifest,
 source UUID, revision, millimetre frame and hashed parts. It uses a provisional
 manifest layout and a small `board/1` JSON payload with authored outline paths
 alongside the exact STEP substrate and its overall width and height in
-`params.json`. The exchange keeps its source
+`params.json`. An outline path with circular-arc edges lists them in `arcs`:
+each entry gives the edge index (the edge from that point to the next), the
+arc centre in the frame of the points and the sweep direction, so the
+payload describes the same boundary as the STEP body. The direction is
+`clockwise` or `counterclockwise` from the edge's first point to its second,
+seen from above the board top with +X right and +Y up: a clockwise sweep is a
+negative turn about +Z. The radius is the distance from the centre to the
+edge's first point. As in the native board format, the second point may lie up
+to 1 nm off that circle. The arc then ends where the ray from the centre
+through the second point meets the circle, and a straight join of at most 1 nm
+runs from there to the second point. A join of 0.1 nm or shorter is not an
+edge: the planar tolerance of the solid treats its two ends as one point, so
+a reader leaves it out. The exact solid is built by the same rules. The exchange keeps its source
 UUID through resizes, and repeating an unchanged publish leaves the files
 byte-identical.
 
