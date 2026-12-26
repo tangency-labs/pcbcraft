@@ -299,6 +299,13 @@ impl Probe<'_, '_> {
         })
     }
 
+    /// A growing capsule still covers its original copper. If two selected tracks lose contact,
+    /// reject only the shrinking side(s) and retry around the restored copper. Final review checks
+    /// both sides of the actual selection regardless of which way the width changed.
+    fn shrink_stop(&self, width_nm: i64, contacts: &Contacts) -> Option<Stop> {
+        if width_nm < self.track.width_nm { self.retain_contacts(width_nm, contacts) } else { None }
+    }
+
     /// Largest legal width in `minimum..=preferred` and the stop that capped it (`None` when
     /// `preferred` fits). The caller has found `minimum` itself legal.
     fn largest_clear(&self, minimum: i64, preferred: i64, contacts: &Contacts) -> Result<(i64, Option<Stop>), CommandError> {
@@ -654,7 +661,7 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
                 continue;
             }
             let probe = row.probe(overlay, around);
-            if let Some(stop) = probe.clearance(row.width_nm, &row.contacts)?.or_else(|| probe.retain_contacts(row.width_nm, &row.contacts)) {
+            if let Some(stop) = probe.clearance(row.width_nm, &row.contacts)?.or_else(|| probe.shrink_stop(row.width_nm, &row.contacts)) {
                 rejected.push((i, stop));
             }
         }
@@ -722,7 +729,7 @@ async fn retrace(
         let Some(target) = target else { continue };
         let width = row.width_nm;
         let stop = if width < target.capped { row.probe(overlay, around).clearance(width + 1, &row.contacts)? } else { None };
-        if let Some(stop) = row.probe(overlay, around).retain_contacts(width, &row.contacts) {
+        if let Some(stop) = row.probe(overlay, around).shrink_stop(width, &row.contacts) {
             unfit.push((i, stop));
             continue;
         }

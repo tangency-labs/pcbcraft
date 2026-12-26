@@ -197,7 +197,7 @@ struct Identity {
 impl Identity {
     /// Whether this finding is `old`, or less of it. Lengths are rounded to whole nanometres.
     fn continues(&self, old: &Self) -> bool {
-        self.members.is_subset(&old.members) && self.length_nm <= old.length_nm.saturating_add(1)
+        self.members.is_subset(&old.members) && self.length_nm <= old.length_nm
     }
 }
 

@@ -1009,6 +1009,35 @@ fn retrace_holds_tracks_without_a_legal_width_and_continues_with_the_others() {
     }
 }
 
+/// Both preferred widths together would open the junction. Only the trunk has to stay wide:
+/// the branch can still grow to the preferred width against the restored trunk.
+#[test]
+fn retrace_keeps_growth_when_a_shrink_would_open_the_junction() {
+    use crate::board::geometry::Contour;
+    let (mut s, b, l) = fixture(300_000);
+    let trunk = add(&mut s, b, l, 600_000, &[(0, 0), (5_000_000, 0)])[0];
+    let branch = add(&mut s, b, l, 200_000, &[(2_000_000, 350_000), (2_000_000, 2_000_000)])[0];
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    let connected = |s: &Session| copper(track(s, trunk)).touches(&copper(track(s, branch)));
+    assert!(connected(&s));
+    let before = view(&s).tracks().to_vec();
+    let findings = counts(&mut s, b);
+    for largest_fit in [false, true] {
+        let params = json!({"board":b,"tracks":[trunk,branch],"match_preferred":true,"largest_fit":largest_fit});
+        let shown = preview(&mut s, &params);
+        assert_eq!(segment(&shown, trunk)["stop"], json!({"reason":"attachment","blocker":branch}), "{shown}");
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1);
+        assert_eq!(shown["changes"][branch.to_string()]["new_width_nm"], 300_000);
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!([trunk, branch].map(|id| track(&s, id).width_nm), [600_000, 300_000]);
+        assert!(connected(&s));
+        assert_eq!(counts(&mut s, b), findings);
+        assert_eq!(preview(&mut s, &params)["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+    }
+}
+
 /// Two selected neighbours: the one that cannot narrow keeps its width, and the other is planned
 /// against that width rather than against the narrower one first tried.
 #[test]

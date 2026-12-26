@@ -353,11 +353,10 @@ pub(in crate::board) fn worse_runs(before: &LongRuns, after: &LongRuns) -> Vec<R
     let length = |finding: &Violation| finding.measure.map_or(0, |measure| measure.value);
     after
         .iter()
-        // Lengths are rounded to whole nanometres.
+        // Already rounded to nanometres: any extra allowance would accumulate on repeat.
         .filter(|(run, finding)| {
-            before.get(run).is_none_or(|old| {
-                length(finding) > length(old).saturating_add(1) || finding.items.iter().any(|item| old.items.binary_search(item).is_err())
-            })
+            let Some(old) = before.get(run) else { return true };
+            length(finding) > length(old) || finding.items.iter().any(|item| old.items.binary_search(item).is_err())
         })
         .map(|(&run, _)| run)
         .collect()

@@ -597,6 +597,40 @@ fn retrace_largest_fit_beside_an_existing_parallel_run() {
     assert!(findings(&s)[0]["items"].as_array().unwrap().contains(&json!(grow)));
 }
 
+/// The angled leg already contributes 15 µm to the old run. Even one more nm of width adds
+/// a measured nm of length, so a repeated fit must not creep past the original width.
+#[test]
+fn retrace_keeps_an_existing_parallel_run_from_growing_on_repeat() {
+    let mut s = fixture(2);
+    width_limits(&mut s, 280_000);
+    let corner = (36 * MM, 9_909_000);
+    let end = (36_800_000, 9_309_000);
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (33 * MM, 9_800_000), (33 * MM, 8 * MM), (36 * MM, 8 * MM), corner, end]);
+    route(&mut s, 15, &[(8 * MM, 10_250_000), (42 * MM, 10_250_000)]);
+    let [first, other] = long_tracks(&s);
+    let leg = view(&s).tracks().iter().find(|track| track.start.x_nm == end.0 || track.end.x_nm == end.0).unwrap().id;
+    set_width(&mut s, first, 440_000);
+    set_width(&mut s, other, 200_000);
+    set_width(&mut s, leg, 200_000);
+    let original = findings(&s);
+    assert_eq!(original.len(), 1);
+    assert!(original[0]["items"].as_array().unwrap().contains(&json!(leg)));
+    assert_eq!(original[0]["measure"]["value"], 25_015_000);
+    let params = json!({"tracks":[leg],"largest_fit":true});
+    let revision = s.revision();
+    for _ in 0..2 {
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        assert_eq!(shown["segments"][0]["stop"], json!({"reason":"parallel_run","blocker":other}), "{shown}");
+        assert_eq!(shown["changes"], json!({}), "{shown}");
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!(width(&s, leg), 200_000);
+        assert_eq!(s.revision(), revision);
+        assert_eq!(findings(&s), original);
+    }
+    set_width(&mut s, leg, 200_001);
+    assert_eq!(findings(&s)[0]["measure"]["value"], 25_015_001);
+}
+
 /// An explicit widening step that would make a run too long is not taken; the preferred width
 /// below it still is.
 #[test]
