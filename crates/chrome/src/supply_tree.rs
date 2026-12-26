@@ -258,7 +258,7 @@ fn power_tree_long_name_leaves_room_for_the_warning_on_a_deep_row() {
                 tip: "",
                 selected: false,
             };
-            row(ui, egui::Id::new(NAME), &load, "load");
+            row(ui, egui::Id::unique(NAME), &load, "load");
         });
         output.textures_delta.clear();
         let mut name = None;
