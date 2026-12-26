@@ -429,6 +429,15 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             // A read: without stackup thicknesses both hosts report the same missing inputs;
             // the estimates are in board::impedance::command::tests.
             board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
+            board::impedance::SOLVE_ROUTED_NET => {
+                let params = json!({"board":board,"target":net});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             // A read with a figure or a reason in every field, checked in board::statistics::tests.

@@ -15,11 +15,12 @@ use super::{
 use crate::{
     CommandError, Project, Session,
     board::{
+        arc::{ArcTrack, geometry::ArcGeometry},
         geometry::segment_distance,
         materials::{Construction, MaterialRef},
         setup::{BoardSetup, LayerPurpose, Side, Stratum},
         track::Track,
-        view::BoardView,
+        view::{BoardTarget, BoardView},
     },
 };
 
@@ -39,7 +40,7 @@ const MAX_ERROR_BOUND_MILLIONTHS: u32 = 500_000;
 /// tolerance. An omitted field uses the stackup value; an explicit null is refused.
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SectionOverrides {
+pub(super) struct SectionOverrides {
     #[serde(default, deserialize_with = "crate::board::setup::present")]
     height_nm: Option<i64>,
     #[serde(default, deserialize_with = "crate::board::setup::present")]
@@ -51,7 +52,7 @@ struct SectionOverrides {
 /// An explicit cover: a planar layer `thickness_nm` above the copper top.
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct CoverRequest {
+pub(super) struct CoverRequest {
     thickness_nm: i64,
     dk_millionths: u32,
 }
@@ -93,7 +94,7 @@ fn parse_section(value: &Value) -> Result<SectionOverrides, &'static str> {
 }
 
 /// Parse `cover`: the string `none`, or a complete in-range planar cover.
-fn parse_cover(value: &Value) -> Result<Option<CoverRequest>, &'static str> {
+pub(super) fn parse_cover(value: &Value) -> Result<Option<CoverRequest>, &'static str> {
     const MESSAGE: &str = "must be \"none\" or {thickness_nm, dk_millionths} with a length from 1 nm to 100 mm and Dk above 1";
     if value == "none" {
         return Ok(None);
@@ -195,6 +196,53 @@ fn outer(setup: &BoardSetup, side: Side) -> Result<Outer<'_>, CommandError> {
     }
 }
 
+/// Whether any track or arc in the given group lies over a hatched zone on `reference_layer`.
+/// Matches [`reference_is_hatched`] for straight tracks and applies the same half-width clearance
+/// test to circular arc segments.
+pub(super) fn segments_hit_hatched_zone(view: BoardView<'_>, reference_layer: Uuid, tracks: &[&Track], arcs: &[&ArcTrack]) -> bool {
+    view.zones().iter().filter(|zone| zone.on_layer(reference_layer) && zone.options.hatch.is_some()).any(|zone| {
+        let Some((zmin_x, zmin_y, zmax_x, zmax_y)) = zone.points.iter().fold(None::<(f64, f64, f64, f64)>, |acc, point| {
+            let (x, y) = (point.x_nm as f64, point.y_nm as f64);
+            Some(match acc {
+                None => (x, y, x, y),
+                Some((min_x, min_y, max_x, max_y)) => (min_x.min(x), min_y.min(y), max_x.max(x), max_y.max(y)),
+            })
+        }) else {
+            return false;
+        };
+        let edges = || std::iter::once(&zone.points).chain(&zone.holes).flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)));
+        let track_hit = tracks.iter().any(|track| {
+            let half_w = track.width_nm as f64 * 0.5;
+            let min_x = (track.start.x_nm.min(track.end.x_nm) as f64) - half_w;
+            let max_x = (track.start.x_nm.max(track.end.x_nm) as f64) + half_w;
+            let min_y = (track.start.y_nm.min(track.end.y_nm) as f64) - half_w;
+            let max_y = (track.start.y_nm.max(track.end.y_nm) as f64) + half_w;
+            if max_x < zmin_x || min_x > zmax_x || max_y < zmin_y || min_y > zmax_y {
+                return false;
+            }
+            zone.contains(track.start) || edges().any(|(a, b)| 2. * segment_distance(track.start, track.end, *a, *b) < track.width_nm as f64)
+        });
+        if track_hit {
+            return true;
+        }
+        arcs.iter().any(|arc| {
+            zone.contains(arc.start)
+                || ArcGeometry::from_track(arc).is_ok_and(|geom| edges().any(|(a, b)| 2. * geom.distance_to_segment(*a, *b) < arc.width_nm as f64))
+        })
+    })
+}
+
+/// Whether the copper layer below the outer trace is hatched under any segment in the group.
+pub(super) fn outer_reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, tracks: &[&Track], arcs: &[&ArcTrack]) -> bool {
+    let strata = &setup.stackup().strata;
+    let below = match side {
+        Side::Front => strata.get(2),
+        Side::Back => strata.len().checked_sub(3).and_then(|index| strata.get(index)),
+    };
+    let Some(Stratum::Copper { layer, .. }) = below else { return false };
+    segments_hit_hatched_zone(view, *layer, tracks, arcs)
+}
+
 /// Whether the copper layer below the trace is [hatched](crate::board::zones::Options::hatch)
 /// there, so that the method's unbroken reference plane does not exist. A drawn track is
 /// compared with the hatched zones its copper lies over: its start lies in the zone, or its
@@ -210,10 +258,7 @@ fn reference_is_hatched(view: BoardView<'_>, setup: &BoardSetup, side: Side, tra
     let Some(Stratum::Copper { layer, .. }) = below else { return false };
     let mut zones = view.zones().iter().filter(|zone| zone.on_layer(*layer)).peekable();
     let Some(track) = track else { return zones.peek().is_some() && zones.all(|zone| zone.options.hatch.is_some()) };
-    zones.filter(|zone| zone.options.hatch.is_some()).any(|zone| {
-        let mut edges = std::iter::once(&zone.points).chain(&zone.holes).flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)));
-        zone.contains(track.start) || edges.any(|(a, b)| 2. * segment_distance(track.start, track.end, *a, *b) < track.width_nm as f64)
-    })
+    segments_hit_hatched_zone(view, *layer, &[track], &[])
 }
 
 /// The side name used in reports and requests.
@@ -253,7 +298,7 @@ fn stackup_dk(setup: &BoardSetup, dielectric: &Stratum) -> Result<(u32, Value), 
     };
     if reports.iter().any(|report| report.dk_millionths != first.dk_millionths) {
         return Err(format!(
-            "material {} has {} Dk reports with different values; pass section.dk_millionths for the frequency of interest",
+            "material {} has {} Dk reports with different values; update the stackup or use pcb.estimate_impedance with section.dk_millionths for the frequency of interest",
             material.name,
             reports.len()
         ));
@@ -381,6 +426,21 @@ impl Session {
     }
 }
 
+/// Inputs to the shared outer-layer microstrip report builder used by both `pcb.estimate_impedance`
+/// and `pcb.solve_routed_net`.
+pub(super) struct OuterEstimateOptions<'a> {
+    pub board: BoardTarget,
+    pub layer: Uuid,
+    pub width_nm: i64,
+    pub track: Option<&'a Track>,
+    pub width_source: &'static str,
+    pub hatched_override: Option<bool>,
+    pub overrides: SectionOverrides,
+    pub requested_cover: Option<Option<CoverRequest>>,
+    pub target: Option<(ImpedanceInterval, Value)>,
+    pub error_bound: Option<u32>,
+}
+
 /// The `impedance` report of [`Session::estimate_impedance_query`] for one project snapshot.
 ///
 /// The trace is a `track` (its layer and width), or a `side` with `width_nm`; mixing the two,
@@ -401,7 +461,11 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
     let overrides =
         params.get("section").map(parse_section).transpose().map_err(|message| invalid(&format!("section {message}")))?.unwrap_or_default();
     let requested_cover = params.get("cover").map(parse_cover).transpose().map_err(|message| invalid(&format!("cover {message}")))?;
-    let target = params.get("target").map(parse_target).transpose().map_err(|message| invalid(&format!("target {message}")))?;
+    let target = params
+        .get("target")
+        .map(|raw| parse_target(raw).map(|band| (band, raw.clone())))
+        .transpose()
+        .map_err(|message| invalid(&format!("target {message}")))?;
     let error_bound = params
         .get("error_bound_millionths")
         .map(parse_error_bound)
@@ -426,6 +490,18 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
         _ => return Err(invalid("Give track, or side with width_nm, but not both.")),
     };
     let width_source = if track.is_some() { "track" } else { "request" };
+    estimate_outer_report(
+        view,
+        setup,
+        OuterEstimateOptions { board, layer, width_nm, track, width_source, hatched_override: None, overrides, requested_cover, target, error_bound },
+    )
+}
+
+/// Shared outer-layer Hammerstad-Jensen microstrip report builder, keeping `pcb.estimate_impedance`
+/// and routed-net outer-layer groups identical in calculation, provenance and status contract.
+pub(super) fn estimate_outer_report(view: BoardView<'_>, setup: &BoardSetup, options: OuterEstimateOptions<'_>) -> Result<Value, CommandError> {
+    let OuterEstimateOptions { board, layer, width_nm, track, width_source, hatched_override, overrides, requested_cover, target, error_bound } =
+        options;
     let mut report = json!({
         "version": REPORT_VERSION,
         "board": board,
@@ -433,7 +509,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
         "copper_layer": layer,
         "width_nm": {"value": width_nm, "source": width_source},
     });
-    let undecided = |reason: &str| target.map(|_| json!({"target": params["target"], "decision": null, "reason": reason}));
+    let undecided = |reason: &str| target.as_ref().map(|(_, raw)| json!({"target": raw, "decision": null, "reason": reason}));
     let side = setup.layers().iter().find(|record| record.id == layer && record.purpose == LayerPurpose::Copper).and_then(|record| record.side);
     let Some(side) = side else {
         report["status"] = json!("unsupported");
@@ -452,7 +528,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
         overrides.height_nm,
         *thickness_nm,
         *thickness_tolerance_nm,
-        "the dielectric next to the outer copper has no thickness; set it in the stackup or pass section.height_nm",
+        "the dielectric next to the outer copper has no thickness; set it in the stackup or use pcb.estimate_impedance with section.height_nm",
         json!({"dielectric": dielectric_id}),
     );
     let finished = setup.copper(outer.copper).and_then(|facts| facts.finished);
@@ -460,7 +536,7 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
         overrides.copper_thickness_nm,
         finished.map(|finished| finished.thickness_nm),
         finished.and_then(|finished| finished.tolerance_nm),
-        "the outer copper has no finished thickness; set it in the stackup or pass section.copper_thickness_nm",
+        "the outer copper has no finished thickness; set it in the stackup or use pcb.estimate_impedance with section.copper_thickness_nm",
         json!({"basis": finished.and_then(|finished| finished.basis)}),
     );
     let (dk, dk_report, dk_missing) = match overrides.dk_millionths {
@@ -481,7 +557,8 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
     report["method"] = method(cover.as_ref().ok().map(Option::is_some));
     report["error_bound_millionths"] = json!(error_bound);
 
-    if reference_is_hatched(view, setup, side, track) {
+    let hatched = hatched_override.unwrap_or_else(|| reference_is_hatched(view, setup, side, track));
+    if hatched {
         report["status"] = json!("unsupported");
         report["reasons"] = json!(["the copper layer below the trace has a hatched zone; this method needs an unbroken reference plane"]);
         report["band"] = json!(undecided(OUT_OF_SCOPE));
@@ -533,10 +610,10 @@ pub(crate) fn estimate_impedance(project: &Project, params: &Value) -> Result<Va
         let (low, high) = interval.endpoints();
         [low, high]
     }));
-    report["band"] = match (target, interval) {
+    report["band"] = match (&target, interval) {
         (None, _) => Value::Null,
-        (Some(band), Some(interval)) => {
-            json!({"target": params["target"], "decision": decision_name(compare_to_band(interval, band)), "reason": null})
+        (Some((band, raw)), Some(interval)) => {
+            json!({"target": raw, "decision": decision_name(compare_to_band(interval, *band)), "reason": null})
         }
         (Some(_), None) if error_bound.is_none() => json!(undecided(
             "no qualified error bound: pass error_bound_millionths; the method carries no default bound, and an unqualified point estimate is not compared"

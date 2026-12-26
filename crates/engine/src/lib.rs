@@ -711,6 +711,12 @@ enum ParamKind {
     ImpedanceTarget,
     /// A caller-stated relative model error in millionths.
     ImpedanceErrorBound,
+    /// Evaluation mode for `pcb.solve_routed_net` (`single`).
+    RoutedImpedanceMode,
+    /// Bounded search radius in nanometres for geometry-only nearest-neighbour distance.
+    RoutedCouplingSearch,
+    /// Maximum segment groups returned per page by `pcb.solve_routed_net`.
+    RoutedGroupLimit,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -1192,6 +1198,9 @@ impl ParamKind {
             Self::ImpedanceCover => board::impedance::cover_schema(),
             Self::ImpedanceTarget => board::impedance::target_schema(),
             Self::ImpedanceErrorBound => board::impedance::error_bound_schema(),
+            Self::RoutedImpedanceMode => board::impedance::routed_mode_schema(),
+            Self::RoutedCouplingSearch => board::impedance::coupling_search_schema(),
+            Self::RoutedGroupLimit => board::impedance::group_limit_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -2024,6 +2033,9 @@ impl ParamKind {
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
             Self::ImpedanceErrorBound => board::impedance::validate_error_bound(value),
+            Self::RoutedImpedanceMode => board::impedance::validate_routed_mode(value),
+            Self::RoutedCouplingSearch => board::impedance::validate_coupling_search(value),
+            Self::RoutedGroupLimit => board::impedance::validate_group_limit(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -7177,6 +7189,62 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: board::impedance::SOLVE_ROUTED_NET,
+        title: "Solve Routed Net Impedance",
+        summary: "Estimate per-segment impedance along one routed net. Groups straight and circular-arc tracks by copper layer and width, then delegates each group to the shared closed-form microstrip (outer layers) or stripline (inner layers with bracketing reference planes) solver. Nearest copper separation on each layer is reported strictly as geometry only, separating identified other-net copper from unknown and conflicting copper. Edits nothing and never marks results field-solved or qualified.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "mode",
+                required: false,
+                summary: "Evaluation mode; defaults to single (single-ended per-segment solve)",
+                kind: ParamKind::RoutedImpedanceMode,
+            },
+            Param {
+                name: "selector",
+                required: false,
+                summary: "Select a dielectric report for inner-layer stripline stackup Dk",
+                kind: ParamKind::ImpedanceSelector,
+            },
+            Param {
+                name: "cover",
+                required: false,
+                summary: "Planar cover over outer-layer copper, or none for uncoated traces; omit to use the stackup solder mask",
+                kind: ParamKind::ImpedanceCover,
+            },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Optional board-local reference profile UUID selecting above/below reference layers per signal layer",
+                kind: ParamKind::ReferenceProfileId,
+            },
+            Param {
+                name: "search_nm",
+                required: false,
+                summary: "Search radius in integer nanometres (1 to 100000000, default 1000000) for geometry-only nearest other-net copper distance",
+                kind: ParamKind::RoutedCouplingSearch,
+            },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First group index in canonical layer/width order to return, from a previous page's next_offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Most segment groups to return per page (1 to 200, default 100); pages also stop before the 12 MiB reply budget",
+                kind: ParamKind::RoutedGroupLimit,
+            },
+        ],
+    },
+    Command {
         id: board::route::PLAN_ROUTE,
         title: "Plan Route",
         summary: "Plan one route on a copper layer with effective width, clearance and board-edge rules. To commit a fresh reached plan, submit the full route including any fixed prefix and layer changes, replacements, via_moves, merge_same_net and expected_revision to pcb.add_tracks.",
@@ -9973,6 +10041,7 @@ impl Session {
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
+            | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
@@ -10664,6 +10733,10 @@ impl Session {
         if id == board::impedance::ESTIMATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
             return self.estimate_impedance_query(params);
+        }
+        if id == board::impedance::SOLVE_ROUTED_NET {
+            self.validate_project_command(id, params)?;
+            return self.solve_routed_net_query(params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -11612,6 +11685,7 @@ impl Session {
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
                 | board::impedance::ESTIMATE_IMPEDANCE
+                | board::impedance::SOLVE_ROUTED_NET
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
@@ -12329,6 +12403,9 @@ impl Session {
             }
             board::impedance::ESTIMATE_IMPEDANCE => {
                 self.estimate_impedance_query(params)?;
+            }
+            board::impedance::SOLVE_ROUTED_NET => {
+                self.solve_routed_net_query(params)?;
             }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;

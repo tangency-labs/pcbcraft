@@ -131,6 +131,30 @@ impl Work for pcbcraft_engine::board::model_states::Job {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::impedance::RoutedImpedanceJob {
+    type Output = pcbcraft_engine::board::impedance::RoutedImpedanceReport;
+    type Source = CheckSource;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Prepare geometry once, then solve one segment group per step.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    /// Propagate worker failures separately from cancellation.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        self.take_report()
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
     type Source = CheckSource;
