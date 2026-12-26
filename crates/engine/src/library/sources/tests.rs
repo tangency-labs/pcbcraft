@@ -39,6 +39,52 @@ fn git(docs: Documents) -> Arc<NativeSource> {
     Arc::new(source)
 }
 
+#[test]
+fn part_fetch_review_limit_survives_disconnects_and_counts_replacements_once() {
+    let mut session = Session::default();
+    // Two reviews of four records apiece (part, category, footprint and symbol).
+    Arc::make_mut(&mut session.libraries).review_record_limit = Some(8);
+    let mut parts = resistor_documents();
+    let symbols = Documents::from([
+        ("library.json".into(), parts["library.json"].clone()),
+        ("symbols/resistor.json".into(), parts.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let preview = |session: &Session, revision: u32| {
+        let mut docs = parts.clone();
+        let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part["revision"] = json!(revision);
+        docs.insert("parts/resistor.json".into(), part.to_string());
+        session.begin_part_fetch().preview(BTreeMap::from([("parts".into(), git(docs)), ("symbols".into(), git(symbols.clone()))])).unwrap()
+    };
+    for revision in [1, 2, 1] {
+        let offer = preview(&session, revision);
+        let key = offer.parts()[0].clone();
+        session.accept_part_fetch(offer, &key).unwrap();
+        for id in ["parts", "symbols"] {
+            session.execute(REMOVE, &json!({"source":id})).unwrap();
+        }
+        assert!(session.libraries().placement_parts("parts-demo").is_empty());
+    }
+    let before = session.libraries.clone();
+    let offer = preview(&session, 3);
+    let key = offer.parts()[0].clone();
+    assert!(session.accept_part_fetch(offer, &key).unwrap_err().contains("at most 8"));
+    assert!(Arc::ptr_eq(&before, &session.libraries));
+    assert_eq!(session.libraries().fetched_parts.len(), 2);
+
+    // Refusing a new review must not evict the first one or permit an identical folder
+    // to substitute for its missing Git symbol on reconnect.
+    session.install_library_source("symbols", git(symbols.clone())).unwrap();
+    session.install_library_source("parts", git(parts)).unwrap();
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    assert!(session.libraries().resolve_part(&reference).unwrap().reviewed_digest.is_some());
+    session.execute(REMOVE, &json!({"source":"symbols"})).unwrap();
+    assert!(session.libraries().resolve_part(&reference).is_err());
+    session.install_library_source("folder", Arc::new(NativeSource::load(&symbols).unwrap())).unwrap();
+    assert!(session.libraries().resolve_part(&reference).unwrap_err().contains("reviewed Git source"));
+    assert!(session.libraries().placement_parts("parts-demo").is_empty());
+}
+
 /// I2 No poisoning: once the provider loads, `good` validates alone with no alone-valid rival and
 /// restores, while `bad` stays out. If both are usable, the earlier ID wins.
 #[test]

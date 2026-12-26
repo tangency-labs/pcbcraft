@@ -12,7 +12,12 @@ use std::{
 #[derive(Debug)]
 struct Worker {
     cancel: Arc<AtomicBool>,
-    receive: Receiver<Result<sources::PartPreview, String>>,
+    receive: Receiver<FetchResult>,
+}
+
+struct FetchResult {
+    checked: Vec<(String, String, bool)>,
+    preview: Result<sources::PartPreview, String>,
 }
 
 #[derive(Debug, Default)]
@@ -51,13 +56,10 @@ impl Sources {
         let lease = self.git.lease.clone().ok_or("Git cache coordination unavailable")?;
         let mut connections = Vec::new();
         for id in &self.fetch.chosen {
-            let snapshot = self
-                .registered
-                .iter()
-                .find(|r| &r.source == id)
-                .and_then(|r| git::snapshot_details(&r.path))
-                .ok_or_else(|| format!("Missing Git connection {id}; use Add connection and retry"))?;
-            connections.push((id.clone(), snapshot));
+            let missing = || format!("Missing Git connection {id}; use Add connection and retry");
+            let registration = self.registered.iter().find(|r| &r.source == id).ok_or_else(missing)?;
+            let snapshot = git::snapshot_details(&registration.path).ok_or_else(missing)?;
+            connections.push((id.clone(), registration.path.clone(), snapshot));
         }
         if connections.is_empty() || connections.len() > 32 {
             return Err("Choose 1–32 saved Git connections. Use Add connection for missing sources.".into());
@@ -71,12 +73,17 @@ impl Sources {
             .name("fetch-part".into())
             .spawn(move || {
                 let cache_lease = lease;
-                let result = (|| {
+                let mut checked = Vec::new();
+                let preview = (|| {
                     let mut providers = BTreeMap::new();
-                    for (id, snapshot) in connections {
-                        let source = snapshot
-                            .fetch_exact(&cache_lease.root, &flag, cache_lease.history.as_deref())
-                            .map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
+                    for (id, locator, snapshot) in connections {
+                        let result = snapshot.fetch_exact(&cache_lease.root, &flag, cache_lease.history.as_deref());
+                        // A cancelled read is not evidence of a bad snapshot. Preserve completed
+                        // checks even when a later provider or catalog validation fails.
+                        if result.is_ok() || !flag.load(Ordering::Relaxed) {
+                            checked.push((id.clone(), locator, result.is_ok()));
+                        }
+                        let source = result.map_err(|error| format!("{id} @ {}: {error}", snapshot.commit))?;
                         providers.insert(id, Arc::new(source));
                     }
                     if flag.load(Ordering::Relaxed) {
@@ -84,7 +91,7 @@ impl Sources {
                     }
                     job.preview(providers)
                 })();
-                let _ = send.send(result);
+                let _ = send.send(FetchResult { checked, preview });
                 repaint.request_repaint();
             })
             .map_err(|e| e.to_string())?;
@@ -96,14 +103,20 @@ impl Sources {
     }
 
     pub(super) fn poll_part_fetch(&mut self, ctx: &egui::Context) {
-        let Some(worker) = &self.fetch.worker else { return };
+        let Some(worker) = self.fetch.worker.take() else { return };
         let result = match worker.receive.try_recv() {
             Err(TryRecvError::Empty) => {
+                self.fetch.worker = Some(worker);
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 return;
             }
             Err(TryRecvError::Disconnected) => Err("Part reader disconnected".into()),
-            Ok(result) => result,
+            Ok(result) => {
+                for (id, locator, verified) in result.checked {
+                    self.record_git_cache_outcome(&id, Some(&locator), Some(verified));
+                }
+                result.preview
+            }
         };
         if worker.cancel.load(Ordering::Relaxed) {
             self.fetch.message = "Fetch cancelled".into();
@@ -118,7 +131,6 @@ impl Sources {
                 Err(error) => self.fetch.message = error,
             }
         }
-        self.fetch.worker = None;
         ctx.request_repaint();
     }
 
@@ -132,7 +144,6 @@ impl Sources {
         for id in &self.fetch.chosen {
             self.deferred.remove(id);
             self.pending.retain(|r| &r.source != id);
-            self.git.cache_unverified.remove(id);
             self.statuses.insert(id.clone(), "Available".into());
         }
         self.fetch.message = format!("{}/{} r{} available in Parts Catalog", key.library, key.id, key.revision);

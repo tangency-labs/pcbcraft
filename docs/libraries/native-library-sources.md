@@ -65,7 +65,7 @@ If the revision changed, preview again. Errors keep your inputs for correction;
 The Library workspace and Parts Catalog read the same verified native records.
 After saving, selecting the Git connection in **Parts Library** shows its origin,
 current resolved revision and offline availability, with **Refresh** and
-**Disconnect** actions in the Sources ribbon. If **Refresh** detects local edits to
+**Disconnect** actions in the Sources ribbon. If **Refresh** or **Fetch and preview** detects local edits to
 the cached snapshot, the already-loaded catalog stays in memory while the header
 reports that its cache cannot reopen offline until a later verification succeeds.
 On placement, the project records
@@ -125,7 +125,8 @@ Select the exact part revision and review the
 records, commits, fingerprints and packages. If two selected sources supply
 the same record, select just the intended provider and retry. If the catalog
 already takes that record from a different source, select that connection or
-disconnect it first.
+disconnect it first. Footprint-only revisions remain valid in Parts Library,
+but cannot be accepted for schematic placement without a symbol.
 
 **Use connections in Parts Catalog** makes the validated connections available
 together. It doesn't place a part, publish a definition or update any project
@@ -133,7 +134,11 @@ pins. If you accept an older revision, Parts Catalog lists it alongside the
 latest one for this session. Choose the row with the reviewed revision number.
 If another source takes precedence for a reviewed record, even an identical
 folder copy, new placement is blocked until you restore the reviewed sources
-or review the new Git selection. Place the part and save to carry its definitions
+or review the new Git selection. The session remembers up to 8,192 reviewed
+records, including disconnected sources. Shared dependencies count once per
+reviewed part revision. Reviewing the same revision replaces its previous
+review; exceeding the limit leaves previous reviews intact. Restart the app
+to begin a new session. Place the part and save to carry its definitions
 offline. The workspace, Parts Catalog and `library.resolve_part` use the same catalog.
 
 Use **Cancel fetch** during acquisition to stop Git and its transport helpers. Live MCP clients with an enabled local connection and credential use `app.library_source`

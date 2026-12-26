@@ -56,10 +56,14 @@ fn run_fetch(manager: &mut Sources, session: &Session, cancel: bool) {
         assert!(!manager.can_add());
         manager.cancel_git().unwrap();
     }
+    finish_fetch(manager, &ctx);
+}
+
+fn finish_fetch(manager: &mut Sources, ctx: &egui::Context) {
     let start = Instant::now();
     while manager.fetch.running() {
         assert!(start.elapsed() < Duration::from_secs(30));
-        manager.poll_part_fetch(&ctx);
+        manager.poll_part_fetch(ctx);
         std::thread::sleep(Duration::from_millis(1));
     }
 }
@@ -170,6 +174,104 @@ fn round_trip(split: bool) {
     drop(h);
     dir.close().unwrap();
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+}
+
+#[test]
+fn loaded_provider_cache_outcomes_follow_checked_locators_even_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cache = root.join("cache");
+    let mut manager = Sources::default();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    manager.git.lease = Some(git::CacheLease::open(cache.clone()).unwrap());
+    register(&mut manager, root, "parts", false, true);
+    register(&mut manager, root, "symbols", true, false);
+    run_fetch(&mut manager, &session, false);
+    manager.accept_part(&mut session).unwrap();
+    let project = session.snapshot().unwrap();
+    let generation = session.libraries().generation();
+    run_fetch(&mut manager, &session, true);
+    assert!(manager.fetch.message.contains("cancelled"));
+    assert!(manager.git.cache_unverified.is_empty());
+    let file = |registration: &Registration| {
+        let snapshot = git::snapshot_details(&registration.path).unwrap();
+        cache.join(json!(snapshot)["digest"].as_str().unwrap())
+    };
+    let parts = file(&manager.registered[0]);
+    let symbols = file(&manager.registered[1]);
+    fs::write(&parts, "local edit").unwrap();
+    fs::write(&symbols, "not checked yet").unwrap();
+    run_fetch(&mut manager, &session, false);
+    assert!(manager.fetch.message.contains("local edits"));
+    assert!(manager.is_git_cache_unverified("parts"));
+    assert!(!manager.is_git_cache_unverified("symbols"));
+
+    // The first snapshot is rebuilt from its saved commit before the second fails.
+    fs::remove_file(&parts).unwrap();
+    run_fetch(&mut manager, &session, false);
+    assert!(manager.fetch.message.contains("symbols @"));
+    assert!(!manager.is_git_cache_unverified("parts"));
+    assert!(manager.is_git_cache_unverified("symbols"));
+    fs::remove_file(&symbols).unwrap();
+    manager.fetch.chosen.remove("parts");
+    run_fetch(&mut manager, &session, false);
+    assert!(manager.fetch.message.contains("containing a native part"));
+    assert!(!manager.is_git_cache_unverified("symbols"));
+
+    // A stale failure cannot mark a replacement registration with the same ID.
+    fs::write(&symbols, "edited again").unwrap();
+    let ctx = egui::Context::default();
+    manager.start_part_fetch(&session, &ctx).unwrap();
+    manager.registered[1].path = manager.registered[0].path.clone();
+    finish_fetch(&mut manager, &ctx);
+    assert!(manager.fetch.message.contains("Connections changed"));
+    assert!(!manager.is_git_cache_unverified("symbols"));
+    assert_eq!(session.libraries().generation(), generation);
+    assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
+}
+
+#[test]
+fn footprint_only_revision_cannot_be_offered_for_schematic_placement() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut manager = Sources::default();
+    let mut session = Session::default();
+    let cache = root.join("cache");
+    manager.git.lease = Some(git::CacheLease::open(cache.clone()).unwrap());
+    register(&mut manager, root, "parts", true, true);
+    let repo = root.join("parts");
+    fs::write(repo.join("native/library.json"), include_str!("../../../../../examples/native-parts/library.json")).unwrap();
+    let mut part: serde_json::Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/parts/resistor.json")).unwrap();
+    part["revision"] = json!(2);
+    fs::write(repo.join("native/parts/resistor-v2.json"), part.to_string()).unwrap();
+    part["revision"] = json!(1);
+    part["format"] = json!("pcbcraft-part/7");
+    part.as_object_mut().unwrap().remove("symbol");
+    part.as_object_mut().unwrap().remove("category");
+    part["packages"]["0603"]["mapping"] = json!({});
+    part["packages"]["0603"]["model"] = json!({"kind":"no_body"});
+    fs::write(repo.join("native/parts/resistor.json"), part.to_string()).unwrap();
+    revision(&repo, None);
+    let selection = git::snapshot_details(&manager.registered[0].path).unwrap().selection;
+    let (_, snapshot) = fetch(&cache, selection, None, &AtomicBool::new(false), |_| {}).unwrap();
+    manager.registered[0].path = format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap());
+    run_fetch(&mut manager, &session, false);
+    let preview = manager.fetch.preview.as_ref().unwrap();
+    let key = preview.parts()[0].clone();
+    assert_eq!(key.revision, 1);
+    let error = preview.records(&key).unwrap_err();
+    assert!(error.contains("no symbol"));
+    assert_eq!(manager.accept_part(&mut session).unwrap_err(), error);
+    assert!(!manager.fetch.message.contains("available"));
+    assert!(!session.libraries().has_available_source("parts"));
+    run_fetch(&mut manager, &session, false);
+    manager.fetch.part = 1;
+    manager.accept_part(&mut session).unwrap();
+    assert!(manager.fetch.message.contains("r2 available"));
+    assert!(session.libraries().item(&key).unwrap().part().unwrap().symbol.is_none());
+    let candidates = session.libraries().placement_parts("parts-demo");
+    assert_eq!(candidates.iter().map(|part| part.revision).collect::<Vec<_>>(), [2]);
 }
 
 #[test]

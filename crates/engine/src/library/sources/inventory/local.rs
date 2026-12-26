@@ -69,7 +69,6 @@ impl GitPin {
     }
 
     fn valid(&self) -> bool {
-        let repo = &self.repository;
         let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
         let directory = match self.key.kind {
             Kind::Symbol => "symbols",
@@ -79,11 +78,7 @@ impl GitPin {
             Kind::ManufacturerPart => "manufacturer-parts",
             Kind::Model => "models",
         };
-        super::super::GitOrigin::valid_location(&repo.origin, &repo.folder)
-            && matches!(repo.commit.len(), 40 | 64)
-            && hex(&repo.commit)
-            && repo.snapshot_sha256.len() == 64
-            && hex(&repo.snapshot_sha256)
+        self.repository.valid()
             && self.definition_sha256.len() == 64
             && hex(&self.definition_sha256)
             && super::super::is_document_path(&self.path)

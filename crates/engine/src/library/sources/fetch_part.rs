@@ -1,6 +1,11 @@
 //! A host fetch stages immutable Git sources off-thread. Only the catalog can be committed.
 use super::*;
 
+// Reviews survive disconnects to guard against a changed provider on reconnect. Bound
+// the total across all roots, counting shared dependencies once per retained closure.
+const MAX_REVIEW_RECORDS: usize = 8192;
+pub(super) type ReviewedPart = BTreeMap<Key, ReviewedRecord>;
+
 /// Exact reviewed dependency identity captured when accepting a Git part fetch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ReviewedRecord {
@@ -11,7 +16,7 @@ pub(super) struct ReviewedRecord {
 }
 
 /// Fingerprint the complete reviewed closure so placement tokens bind every dependency and commit.
-pub(super) fn closure_digest(reviewed: &BTreeMap<Key, ReviewedRecord>) -> String {
+pub(super) fn closure_digest(reviewed: &ReviewedPart) -> String {
     let entries: Vec<_> =
         reviewed.iter().map(|(key, record)| json!([key, &record.source_id, &record.git, &record.file, format!("{:x}", record.digest)])).collect();
     format!("{:x}", Sha256::digest(Value::Array(entries).to_string().as_bytes()))
@@ -43,8 +48,15 @@ impl Session {
             return Err("Library sources changed; fetch the part again".into());
         }
         let (closure, _) = preview.closure(part)?;
+        let limit = MAX_REVIEW_RECORDS;
+        #[cfg(test)]
+        let limit = self.libraries.review_record_limit.unwrap_or(limit);
+        let retained: usize = self.libraries.fetched_parts.iter().filter(|(key, _)| *key != part).map(|(_, records)| records.len()).sum();
+        if retained + closure.len() > limit {
+            return Err(format!("This session can review at most {limit} dependency records. Restart to begin a new review session."));
+        }
         let catalog = Arc::make_mut(&mut preview.candidate);
-        catalog.fetched_parts.insert(part.clone(), closure);
+        catalog.fetched_parts.insert(part.clone(), Arc::new(closure));
         catalog.resolved_parts.insert(part.clone(), OnceLock::new());
         catalog.inspection = OnceLock::new();
         catalog.cache_identity = Arc::new(());
@@ -65,6 +77,7 @@ impl Catalog {
             let query = query.trim().to_lowercase();
             for key in self.fetched_parts.keys() {
                 if !shown.contains(key)
+                    && self.index.contains_key(key)
                     && let Ok(item) = self.item(key)
                     && item.matches(&query)
                 {
@@ -130,12 +143,14 @@ impl PartPreview {
         Ok(self.closure(part)?.1)
     }
 
-    fn closure(&self, part: &Key) -> Result<(BTreeMap<Key, ReviewedRecord>, Vec<String>), String> {
+    fn closure(&self, part: &Key) -> Result<(ReviewedPart, Vec<String>), String> {
         if self.parts.binary_search(part).is_err() {
             return Err(format!("Not a fetched part: {}", part.describe()));
         }
         let definition = self.candidate.item(part)?.part().ok_or("Expected a part")?;
         let resolved = self.candidate.validate_part(definition.clone())?;
+        // This action offers schematic placement, not the general Parts Library browser.
+        resolved.schematic_symbol()?;
         let mut keys = BTreeSet::from([part.clone()]);
         let mut add = |kind, r: &Reference| {
             keys.insert(Key { library: r.library.clone(), kind, id: r.id.clone(), revision: r.revision });
@@ -170,6 +185,9 @@ impl PartPreview {
                 return Err(format!("Select the connection for {name} (catalog source {id})"));
             }
             let git = self.candidate.sources[id].git.as_ref().ok_or("Expected Git provenance")?;
+            if !git.valid() {
+                return Err(format!("Invalid Git provenance for {name}"));
+            }
             reviewed.insert(key, ReviewedRecord { source_id: id.clone(), git: git.clone(), file: item.file.clone(), digest: item.digest });
             rows.push(format!("{name} · {id} @ {} · {} · {:x}", git.commit, item.file, item.digest));
         }

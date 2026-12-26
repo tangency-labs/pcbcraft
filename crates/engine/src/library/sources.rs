@@ -3,7 +3,7 @@ mod compare;
 mod deletion;
 mod export;
 mod fetch_part;
-use fetch_part::ReviewedRecord;
+use fetch_part::ReviewedPart;
 pub use fetch_part::{PartFetch, PartPreview};
 pub mod inventory;
 pub mod lifecycle;
@@ -945,6 +945,16 @@ pub struct GitOrigin {
 }
 
 impl GitOrigin {
+    /// Retain only bounded coordinates that can also be saved as a project pin.
+    fn valid(&self) -> bool {
+        let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+        Self::valid_location(&self.origin, &self.folder)
+            && matches!(self.commit.len(), 40 | 64)
+            && hex(&self.commit)
+            && self.snapshot_sha256.len() == 64
+            && hex(&self.snapshot_sha256)
+    }
+
     /// Validate portable coordinates both when connecting and when reading project pins.
     pub fn valid_location(origin: &str, folder: &str) -> bool {
         let safe = |path: &str| {
@@ -1383,7 +1393,9 @@ pub struct Catalog {
     resolved_parts: BTreeMap<Key, OnceLock<Result<ResolvedPart, String>>>,
     /// Parts accepted via explicit Git fetch with the exact reviewed dependency closure
     /// (winning source ID, Git provenance, file path, and item digest for every record).
-    fetched_parts: BTreeMap<Key, BTreeMap<Key, ReviewedRecord>>,
+    fetched_parts: BTreeMap<Key, Arc<ReviewedPart>>,
+    #[cfg(test)]
+    review_record_limit: Option<usize>,
     disabled_builtin: BTreeSet<String>,
     manufacturer_index: BTreeMap<Reference, Vec<Reference>>,
     inspection: OnceLock<Value>,
@@ -1571,7 +1583,7 @@ impl Catalog {
                     self.exact(model, Kind::Model)?.model().ok_or("Expected a model record.")?;
                 }
             }
-            for (dep_key, expected) in reviewed {
+            for (dep_key, expected) in reviewed.iter() {
                 if self.conflicts.contains(dep_key) {
                     return Err(format!("Conflicting {}.", dep_key.describe()));
                 }
