@@ -288,6 +288,10 @@ cannot clear. `dry_run: true` previews it. See [place symbol fields](schematic/p
 one symbol, named from the pins or a given list, and lists the pins it leaves alone and names
 that join nets. `dry_run: true` previews it. See [label pins](schematic/label-pins.md).
 
+`schematic.swap_units` exchanges two units of one component that its symbol declares equivalent and
+lists every pin and pad that changes. `dry_run: true` previews it. See
+[swap units](schematic/swap-units.md).
+
 `schematic.route_wire` joins two pins with a new wire routed on the grid around symbol
 bodies, labels, other pins and wires, and reports every crossing and whether two named nets
 join; `dry_run` previews it. See

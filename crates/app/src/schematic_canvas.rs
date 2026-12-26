@@ -337,6 +337,7 @@ pub(crate) enum SymbolAction {
     EditFields,
     AssignFootprint,
     LabelPins,
+    SwapUnit,
     Delete,
 }
 
@@ -1338,9 +1339,14 @@ pub(crate) fn show(
                 ("Edit Fields…", ToolIcon::Settings, edit_key.as_str(), SymbolAction::EditFields),
                 ("Assign Footprint…", ToolIcon::Footprint, "", SymbolAction::AssignFootprint),
                 ("Label Pins…", ToolIcon::NetLabel, "", SymbolAction::LabelPins),
+                ("Swap Unit…", ToolIcon::Symbol, "", SymbolAction::SwapUnit),
                 ("Delete", ToolIcon::Delete, "Del", SymbolAction::Delete),
             ];
             rows.into_iter().find_map(|(label, icon, key, action)| {
+                // Only a unit with an equivalent placed unit can be swapped.
+                if action == SymbolAction::SwapUnit && project.swappable_units(&id).is_empty() {
+                    return None;
+                }
                 if action == SymbolAction::Delete
                     && let Some(library) = library
                 {

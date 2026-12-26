@@ -110,6 +110,7 @@ mod split_editors;
 mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
+mod unit_swap;
 mod wire_cleanup;
 mod zoom;
 

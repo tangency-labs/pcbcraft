@@ -56,6 +56,7 @@ before treating an older plan as implemented behavior.
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
 | Find and replace text across sheets | [Find and replace text](schematic/find-and-replace.md) |
 | Add a wire and a label to many pins of a part | [Label pins](schematic/label-pins.md) |
+| Swap two equivalent units of a part | [Swap units](schematic/swap-units.md) |
 | Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md), [document text expressions](schematic/text-expressions.md) |
 | Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |

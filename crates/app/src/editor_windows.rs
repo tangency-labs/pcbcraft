@@ -619,6 +619,9 @@ impl PcbApp {
             Dialog::LabelPins(edit) => {
                 self.views.bind(edit.source.view());
             }
+            Dialog::UnitSwap(edit) => {
+                self.views.bind(edit.source.view());
+            }
             Dialog::NetJoin(review) => {
                 self.views.bind(review.source.view());
             }

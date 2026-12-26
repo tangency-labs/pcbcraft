@@ -63,6 +63,9 @@
   short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
   Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
   [label pins](../schematic/label-pins.md).
+- **Swap Unit…** in the symbol's context menu and `schematic.swap_units` exchange two units of one
+  component that its symbol declares equivalent, with a preview of the pins and pads that change,
+  in one undo step. Drawings and wires stay in place. See [swap units](../schematic/swap-units.md).
 - `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
   labels or other text to a clear spot around its symbol in one undo step, and reports text with no
   clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
@@ -166,7 +169,7 @@
 
 ### Remaining scope
 
-- Manual unit swapping is not included.
+- Units do not move between two components by hand.
 
 ## Schematic annotation
 

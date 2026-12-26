@@ -923,6 +923,8 @@ change the arrangement instead. See
 reports the nets that join or split; see [find and replace text](../schematic/find-and-replace.md).
 `schematic.label_pins` labels many pins of one symbol in one step; see
 [label pins](../schematic/label-pins.md).
+`schematic.swap_units` exchanges two equivalent units of one component; see
+[swap units](../schematic/swap-units.md).
 
 `schematic.place_fields` moves overlapping reference and value text to a clear spot; see
 [place symbol fields](../schematic/place-fields.md).
