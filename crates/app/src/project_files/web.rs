@@ -179,7 +179,7 @@ fn send_download(bytes: &[u8], name: &str) -> Result<Outcome, String> {
 }
 
 /// Show the browser's error message or string rejection in the status bar.
-fn error_message(error: &JsValue) -> String {
+pub(crate) fn error_message(error: &JsValue) -> String {
     error
         .dyn_ref::<js_sys::Error>()
         .map(|error| String::from(error.message()))
