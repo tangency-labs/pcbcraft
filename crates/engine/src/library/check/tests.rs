@@ -4298,11 +4298,7 @@ fn non_convex_courtyard_representable_handoff_crossing_floor_is_evaluated() {
 #[test]
 fn transported_extreme_polyline_falls_back_to_mark_bounds() {
     let fixture = fixture();
-    let points = [
-        Point { x_nm: i64::MIN, y_nm: i64::MIN },
-        Point { x_nm: i64::MAX, y_nm: i64::MAX - 1 },
-        Point { x_nm: i64::MIN, y_nm: i64::MAX },
-    ];
+    let points = [Point { x_nm: i64::MIN, y_nm: i64::MIN }, Point { x_nm: i64::MAX, y_nm: i64::MAX - 1 }, Point { x_nm: i64::MIN, y_nm: i64::MAX }];
     // The third point's intercept would overflow even though the endpoints' fit.
     assert!(diagonal_stroke(&points).is_none());
     for legacy in [true, false] {
