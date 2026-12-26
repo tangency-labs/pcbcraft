@@ -942,10 +942,11 @@ fn option_picker(
 ) -> Option<String> {
     let (value, shown) = current;
     let text = format!("{label}: {shown}");
+    let settings: Vec<_> = rows.iter().map(|(_, name, _)| format!("{label}: {name}")).collect();
     let mut picked = None;
     pcbcraft_chrome::controls::Choice::from_id_salt(id)
         .selected_text(text.as_str())
-        .fit(ui, rows.iter().map(|(_, name, _)| *name))
+        .fit(ui, settings.iter().map(String::as_str))
         .show_ui(ui, |ui| {
             for (row, name, description) in rows {
                 let hover = if description.is_empty() { (*name).to_owned() } else { format!("{name}\n{description}") };
@@ -955,7 +956,8 @@ fn option_picker(
             }
         })
         .response
-        .on_hover_text(text)
+        .on_hover_text(text.as_str())
+        .on_disabled_hover_text(text.as_str())
         .accessible_name(accessible_name);
     picked
 }
@@ -1395,6 +1397,16 @@ mod chat_tests {
             assert!(rects[3].top() >= rects[0].bottom(), "{width}: the long setting has its own row, {rects:?}");
             assert_eq!(harness.get_by_role_and_label(Role::ComboBox, "Variant").value().as_deref(), Some(format!("Variant: {long}").as_str()));
         }
+        // While a reply runs the controls are disabled, and hover still gives the full setting.
+        open_turn(&mut harness);
+        let variant = harness.get_by_role_and_label(Role::ComboBox, "Variant");
+        assert!(egui_kittest::kittest::NodeT::accesskit_node(&variant).is_disabled());
+        let center = variant.rect().center();
+        harness.hover_at(center);
+        harness.run_steps(60);
+        assert!(harness.query_by_label(&format!("Variant: {long}")).is_some(), "the disabled setting has no hover text");
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        harness.run_steps(3);
         harness.get_by_role_and_label(Role::ComboBox, "Fast mode").click();
         harness.run_steps(3);
         click(&mut harness, "On");
