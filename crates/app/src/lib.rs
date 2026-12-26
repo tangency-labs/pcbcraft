@@ -7,6 +7,7 @@
 use pcbcraft_chrome::menu::CheckKind;
 use std::sync::Arc;
 
+mod adoption_work;
 mod annotation_review;
 mod app_workspace;
 mod arrange_circle;
@@ -624,6 +625,8 @@ pub struct PcbApp {
     remote_pair: live_control::RemotePair,
     #[cfg(not(target_arch = "wasm32"))]
     remote_package_completion: live_control::RemotePackageCompletion,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_adoption: live_control::RemoteAdoption,
     #[cfg(not(target_arch = "wasm32"))]
     remote_netlist_comparison: live_control::RemoteNetlistComparison,
     #[cfg(not(target_arch = "wasm32"))]
@@ -4498,6 +4501,10 @@ impl PcbApp {
             self.start_remote_package_completion(ctx, request, false);
             return;
         }
+        if live_control::is_adoption(request.body()) {
+            self.start_remote_adoption(ctx, request, false);
+            return;
+        }
         if self.defer_netlist_comparison(request.body()) {
             self.start_remote_netlist_comparison(ctx, request, false);
             return;
@@ -4636,6 +4643,7 @@ impl PcbApp {
         self.poll_remote_check(ctx);
         self.poll_remote_copper(ctx);
         self.poll_remote_pair(ctx);
+        self.poll_remote_adoption(ctx);
         self.poll_remote_package_completion(ctx);
         self.poll_remote_netlist_comparison(ctx);
         self.poll_remote_screenshots(ctx);
@@ -4756,6 +4764,7 @@ impl PcbApp {
             self.poll_remote_check(&ctx);
             self.poll_remote_copper(&ctx);
             self.poll_remote_pair(&ctx);
+            self.poll_remote_adoption(&ctx);
             self.poll_remote_package_completion(&ctx);
             self.poll_remote_netlist_comparison(&ctx);
             self.poll_remote_screenshots(&ctx);

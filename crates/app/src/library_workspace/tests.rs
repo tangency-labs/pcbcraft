@@ -350,7 +350,7 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
 /// Install a source with a renamed and redrawn second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
-fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
+pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
     use pcbcraft_engine::{
         authoring::{
             Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
@@ -396,8 +396,17 @@ fn adoption_review(renamed: bool) -> (Harness<'static, PcbApp>, String, String) 
     let (label, name) = place_reviewable_symbol(h.state_mut(), renamed);
     h.run();
     click(&mut h, "Review library updates");
-    h.get_by_label("Available library revisions");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
     (h, label, name)
+}
+
+fn wait_for_adoption_ui(h: &mut Harness<'static, PcbApp>, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.query_by_label(label).is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.run();
+    }
+    h.get_by_label(label);
 }
 
 /// Open the actual desktop pane and complete a preview for one placed revision.
@@ -407,6 +416,7 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h
 }
@@ -444,7 +454,7 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
-    h.get_by_label("Review selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
     h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
@@ -460,7 +470,7 @@ fn adoption_review_names_the_package_of_a_changed_model() {
     let mut h = Harness::new_ui_state(
         move |ui, ready| {
             if *ready {
-                super::adoption::show_changes(ui, &report);
+                super::adoption::show_report(ui, &report);
             } else {
                 pcbcraft_chrome::fonts::install(ui.ctx());
                 *ready = true;
@@ -667,13 +677,16 @@ fn adoption_review_is_keyboard_operable() {
     assert!(h.get_by_label("Preview selected updates").is_focused());
     h.key_press(egui::Key::Enter);
     h.run();
-    h.get_by_label("Review selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    // The interim preparation view removes the controls from the focus chain.
+    h.get_by_label("Preview selected updates").focus();
+    h.run();
     h.key_press(egui::Key::Tab);
     h.run();
     assert!(h.get_by_label("Apply reviewed updates").is_focused());
     h.key_press(egui::Key::Enter);
     h.run();
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
 }
 
@@ -688,7 +701,7 @@ fn ribbon_updates_opens_the_adoption_review() {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, "Libraries");
     click(&mut h, "Review newer library revisions of placed parts");
-    h.get_by_label("Available library revisions");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
     h.get_by_label(&label);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
@@ -699,7 +712,7 @@ fn review_library_updates_through_the_desktop_panel() {
     let mut h = adoption_fixture();
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
     click(&mut h, "Undo adoption");
     h.get_by_label("Review library updates");
@@ -713,7 +726,7 @@ fn review_library_updates_through_the_desktop_panel() {
 fn undo_adoption_never_undoes_a_later_local_edit() {
     let mut h = adoption_fixture();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     let adopted = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     // A personal color change records this kind of entry without changing the revision.
@@ -759,8 +772,78 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
     h.run();
     // The generation did not change on cancellation; obtain fresh confirmation then apply.
     click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
+}
+
+/// The browser uses the actual frame adapter: a second pass cannot resume a large job.
+#[test]
+fn browser_adoption_yields_between_frames_at_the_selection_limit() {
+    let mut session = pcbcraft_engine::Session::default();
+    let initial = session.inspect();
+    let instances: Vec<_> = (1..=4096).map(|id| format!("component-{id}")).collect();
+    let params = json!({"instances":instances,"expected_revision":session.revision()});
+    let job = session.prepare_library_adoption(sources::PREVIEW_ADOPTION, params.clone()).unwrap();
+    let mut pending = crate::adoption_work::BrowserPreparation::start(0, job);
+    assert!(pending.poll(0).is_none());
+    const YIELDING_FRAMES: u64 = (4096 / sources::WORK_BUDGET) as u64;
+    for frame in 1..=YIELDING_FRAMES {
+        for _ in 0..3 {
+            assert!(pending.poll(frame).is_none(), "unexpected result in frame {frame}");
+        }
+    }
+    assert!(matches!(pending.poll(YIELDING_FRAMES + 1), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
+    assert!(matches!(session.execute(sources::PREVIEW_ADOPTION, &params), Err(pcbcraft_engine::CommandError::Unavailable(_))));
+    assert_eq!(session.inspect(), initial);
+}
+
+/// A worker reaches a barrier while the editor remains free to hide and restore the pane.
+/// The two history markers detect a publication or loss of undo/redo across Home and Back.
+#[test]
+fn home_drops_pending_library_apply_without_publishing_on_back() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+    let mut h = adoption_fixture();
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+    let session = &mut h.state_mut().session;
+    let before = session.snapshot().unwrap();
+    session.record_local_edit("before Home undo");
+    session.record_local_edit("before Home redo");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = session.take_local_history_step();
+    let state = session.inspect();
+    click(&mut h, "Apply reviewed updates");
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    assert_eq!(h.state().session.inspect(), state);
+    click(&mut h, "Home");
+    assert!(h.state().home);
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().home);
+    h.get_by_label("Apply reviewed updates");
+    assert!(h.query_by_label("Preparing library adoption…").is_none());
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    for (command, marker) in [("edit.redo", "before Home redo"), ("edit.undo", "before Home redo"), ("edit.undo", "before Home undo")] {
+        session.apply(command, &Value::Null).unwrap();
+        assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// An Undo through live control invalidates the originating pane's now-historical result.
@@ -769,7 +852,7 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
 fn external_undo_clears_the_desktop_adoption_result() {
     let mut h = adoption_fixture();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     let ctx = h.ctx.clone();
     let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
     let request = json!({"method":"engine.execute","params":{"command":"edit.undo","params":{},"inspect":false}});
@@ -1877,6 +1960,342 @@ fn parts_library_file_menu_matches_the_project_state() {
         h.run();
         assert_eq!(matches!(h.state().dialog, Dialog::SaveEncoding), project_open);
     }
+}
+
+/// Collapsing a split layout that hides a library pane cancels its pending adoption immediately
+/// and never publishes on restore, preserving snapshot, revision and Undo/Redo history.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn collapsing_split_pane_cancels_pending_library_apply_without_publishing_on_restore() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+
+    let mut h = adoption_fixture();
+    let ctx = h.ctx.clone();
+    let lib_view = h.state().views.active.id();
+    h.state_mut().split_editors(&ctx, true);
+    let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != lib_view).unwrap();
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": other.0, "workspace": "schematic"})).unwrap();
+    h.state_mut().finish_view_actions(&ctx);
+    assert!(h.state().views.view(other).unwrap().library.is_none());
+    h.state_mut().activate_editor(&ctx, lib_view);
+    h.run();
+
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+
+    let session = &mut h.state_mut().session;
+    let before = session.snapshot().unwrap();
+    session.record_local_edit("before split collapse undo");
+    session.record_local_edit("before split collapse redo");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = session.take_local_history_step();
+    let state = session.inspect();
+
+    click(&mut h, "Apply reviewed updates");
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    assert_eq!(h.state().session.inspect(), state);
+
+    // Focus the sibling pane and collapse the split so the library pane is hidden.
+    h.state_mut().activate_editor(&ctx, other);
+    h.state_mut().split_editors(&ctx, false);
+    h.run();
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+
+    // Restore the split layout: the canceled Apply must stay canceled and never publish.
+    h.state_mut().split_editors(&ctx, true);
+    h.run();
+    h.get_by_label("Apply reviewed updates");
+    assert!(h.query_by_label("Preparing library adoption…").is_none());
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    for (command, marker) in
+        [("edit.redo", "before split collapse redo"), ("edit.undo", "before split collapse redo"), ("edit.undo", "before split collapse undo")]
+    {
+        session.apply(command, &Value::Null).unwrap();
+        assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    // A fresh Apply from the restored pane still commits cleanly.
+    h.state_mut().activate_editor(&ctx, lib_view);
+    h.run();
+    click(&mut h, "Apply reviewed updates");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+}
+
+/// Reloading available revisions runs asynchronously off the UI thread and canceling mid-flight
+/// preserves the already-loaded list, selection and filled preview without editing the project.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reload_available_revisions_runs_asynchronously_and_can_be_canceled() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+
+    let mut h = adoption_fixture();
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+
+    let before = h.state().session.snapshot().unwrap();
+    let state = h.state().session.inspect();
+    h.get_by_label("Reload available revisions").click();
+    h.step();
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    h.step();
+    h.get_by_label("Loading available revisions…");
+    h.get_by_label("Cancel preparation").click();
+    h.step();
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+    h.run();
+
+    // Canceling reload preserves the loaded list and previously confirmed preview.
+    h.get_by_label("Available library revisions");
+    h.get_by_label("Review selected updates");
+    h.get_by_label("Apply reviewed updates");
+    assert_eq!(h.state().session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // A subsequent reload finishes cleanly.
+    click(&mut h, "Reload available revisions");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The real desktop harness in browser-preparation mode drives cooperative Discovery (plus
+/// mid-flight Cancel), Preview and Apply across multiple frames on a real open project.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn browser_editor_discovery_preview_and_apply_yield_across_frames_on_open_project() {
+    use pcbcraft_engine::{authoring::publishing::new_library, library::parts::Reference, part_instances::PLACE_PART};
+
+    let _browser = crate::adoption_work::force_browser_mode();
+    let mut h = fixture(1800.);
+
+    // Install a compact multi-package generic part whose cold validation and save check span
+    // multiple WORK_BUDGET slices.
+    let manifest = new_library("browser-coop", "Browser coop", "MIT OR Apache-2.0").unwrap();
+    let terminals: Vec<Value> = (1..=64).map(|i| json!({"id": i.to_string(), "name": format!("P{i}"), "electrical_type": "passive"})).collect();
+    let pins: Vec<Value> =
+        (1..=64).map(|i| json!({"terminal": i.to_string(), "at_nm": [((i as i64) % 16) * 2_540_000, ((i as i64) / 16) * 2_540_000]})).collect();
+    let points: Vec<Value> = (0..64).map(|i| json!([(i as i64) * 100_000, ((i % 7) as i64) * 100_000])).collect();
+    let drawing: Vec<Value> = (0..64).map(|_| json!({"type":"polyline","points_nm":points})).collect();
+    let symbol = json!({
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V6,
+        "id": "wide-sym",
+        "revision": 1,
+        "name": "Wide symbol",
+        "reference_prefix": "U",
+        "default_value": "IC",
+        "terminals": terminals,
+        "units": [{"id": "a", "drawing": drawing, "pins": pins}]
+    });
+    let pads: Vec<Value> = (1..=64)
+        .map(|i| {
+            json!({
+                "number": i.to_string(),
+                "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
+                "width_nm": 400_000,
+                "height_nm": 400_000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let footprint = json!({
+        "format": "pcbcraft-footprint/1",
+        "library": "browser-coop",
+        "id": "wide-fp",
+        "revision": 1,
+        "name": "Wide footprint",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Browser cooperative test", "locator": "synthetic"},
+        "pads": pads,
+        "graphics": [{"purpose": "courtyard", "center": {"x_nm": 32_000_000, "y_nm": 0}, "width_nm": 66_000_000, "height_nm": 2_000_000, "rotation": 0}]
+    });
+    let mapping: serde_json::Map<String, Value> = (1..=64).map(|i| (i.to_string(), json!([i.to_string()]))).collect();
+    let packages: serde_json::Map<String, Value> = (0..64)
+        .map(|pkg| {
+            (
+                format!("pkg-{pkg:03}"),
+                json!({
+                    "name": format!("Package {pkg}"),
+                    "footprint": {"library": "browser-coop", "id": "wide-fp", "revision": 1},
+                    "mapping": mapping
+                }),
+            )
+        })
+        .collect();
+    let part_r1 = json!({
+        "format": "pcbcraft-part/1",
+        "library": "browser-coop",
+        "id": "wide-part",
+        "revision": 1,
+        "name": "Wide generic part",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Browser cooperative test", "locator": "synthetic"},
+        "symbol": {"library": "browser-coop", "id": "wide-sym", "revision": 1},
+        "packages": packages
+    });
+    let mut part_r2 = part_r1.clone();
+    part_r2["revision"] = json!(2);
+    part_r2["name"] = json!("Wide generic part renamed");
+    let mut docs = sources::Documents::from([
+        ("library.json".into(), manifest),
+        ("symbols/wide-sym.json".into(), symbol.to_string()),
+        ("footprints/wide-fp.json".into(), footprint.to_string()),
+        ("parts/wide-part-r1.json".into(), part_r1.to_string()),
+    ]);
+    h.state_mut().session.install_library_source("browser-coop", Arc::new(sources::NativeSource::load(&docs).unwrap())).unwrap();
+    let r1_ref = Reference { library: "browser-coop".into(), id: "wide-part".into(), revision: 1 };
+    let digest = sources::part_digest(h.state().session.libraries().resolve_part(&r1_ref).unwrap());
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            PLACE_PART,
+            &json!({"library":"browser-coop","definition":"wide-part","definition_revision":1,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":revision}),
+        )
+        .unwrap();
+    docs.insert("parts/wide-part-r2.json".into(), part_r2.to_string());
+    h.state_mut().session.install_library_source("browser-coop", Arc::new(sources::NativeSource::load(&docs).unwrap())).unwrap();
+    h.run();
+
+    let before = h.state().session.snapshot().unwrap();
+    let instance = before.components().next().unwrap();
+    let label = format!("{} ({})", instance.reference(), instance.id());
+
+    // 1. Start Discovery in browser mode -> yields mid-flight -> Cancel returns cleanly to browser.
+    h.get_by_label("Review library updates").click();
+    h.step();
+    h.step();
+    h.get_by_label("Loading available revisions…");
+    h.get_by_label("Cancel preparation").click();
+    h.run();
+    h.get_by_label("Review library updates");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // 2. Fresh Discovery completes across multiple browser frames.
+    h.get_by_label("Review library updates").click();
+    h.step();
+    let mut discover_frames = 0usize;
+    while h.query_by_label("Available library revisions").is_none() {
+        discover_frames += 1;
+        assert!(discover_frames <= 64, "browser discovery did not complete");
+        h.step();
+    }
+    assert!(discover_frames > 1, "expected multi-frame browser discovery, got {discover_frames}");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // 3. Preview completes across multiple browser frames without mutating the project.
+    click(&mut h, &label);
+    h.get_by_label("Preview selected updates").click();
+    h.step();
+    let mut preview_frames = 0usize;
+    while h.query_by_label("Review selected updates").is_none() {
+        preview_frames += 1;
+        assert!(preview_frames <= 64, "browser preview did not complete");
+        h.step();
+    }
+    assert!(preview_frames > 1, "expected multi-frame browser preview, got {preview_frames}");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // 4. Apply completes across multiple browser frames and publishes revision 2.
+    h.get_by_label("Apply reviewed updates").click();
+    h.step();
+    let mut apply_frames = 0usize;
+    while h.query_by_label("Library revisions adopted").is_none() {
+        apply_frames += 1;
+        assert!(apply_frames <= 64, "browser apply did not complete");
+        h.step();
+    }
+    assert!(apply_frames > 1, "expected multi-frame browser apply, got {apply_frames}");
+    let part = h.state().session.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
+    assert_eq!(part.resolved.definition.revision, 2);
+}
+
+/// Large adoption candidate and change lists use bounded row virtualization instead of laying out
+/// every row on every frame.
+#[test]
+fn adoption_review_virtualizes_large_candidate_and_change_lists() {
+    use egui::accesskit::Role;
+    use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents, encode_documents};
+
+    let mut h = fixture(1800.);
+    place_reviewable_symbol(h.state_mut(), true);
+    let mut saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut project: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let sheet_path = project["sheets"][0]["file"].as_str().unwrap().to_owned();
+    let mut sheet: Value = serde_json::from_slice(&saved[&sheet_path]).unwrap();
+
+    let template_component = project["components"][0].clone();
+    let template_symbol = sheet["symbols"][0].clone();
+    let prefix = template_component["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let mut next_id = project["numeric_id_high_water"].as_u64().unwrap_or(100).max(100);
+    let components = project["components"].as_array_mut().unwrap();
+    let symbols = sheet["symbols"].as_array_mut().unwrap();
+    for ordinal in 2..=4096u64 {
+        let comp_id = next_id;
+        let sym_id = next_id + 1;
+        next_id += 2;
+        let mut comp = template_component.clone();
+        comp["id"] = json!(comp_id);
+        comp["reference_number"] = json!(ordinal);
+        comp["reference"] = json!(format!("{prefix}{ordinal}"));
+        components.push(comp);
+        let mut sym = template_symbol.clone();
+        sym["id"] = json!(sym_id);
+        sym["component"] = json!(comp_id);
+        sym["x_nm"] = json!(((ordinal % 64) as i64) * 10_000_000);
+        sym["y_nm"] = json!(((ordinal / 64) as i64) * 10_000_000);
+        symbols.push(sym);
+    }
+    project["numeric_id_high_water"] = json!(next_id);
+    saved.insert(ENTRY_POINT.into(), serde_json::to_vec(&project).unwrap());
+    saved.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+    let large = decode_documents(&saved).unwrap();
+    assert_eq!(large.components().count(), 4096);
+    h.state_mut().session.open_snapshot(large);
+    h.run();
+
+    click(&mut h, "Review library updates");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    let visible_checkboxes = h.query_all_by_role(Role::CheckBox).count();
+    assert!(visible_checkboxes > 0 && visible_checkboxes < 64, "expected virtualized candidate checkboxes (< 64), rendered {visible_checkboxes}");
+
+    // Select all 4,096 candidates and preview: the resulting 4,096-row change list must stay
+    // virtualized as well.
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_all_for_test();
+    h.run();
+    click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    let visible_labels = h.query_all_by_role(Role::Label).count();
+    assert!(visible_labels > 0 && visible_labels < 256, "expected virtualized change rows (< 256 labels), rendered {visible_labels}");
 }
 
 /// Library notices sit in the painted status bar at the bottom of the window, not in the

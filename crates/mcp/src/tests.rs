@@ -4055,7 +4055,12 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
     let dir = TempDir::new("restart-reviews-test");
     let file = dir.0.join("editor.json");
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
-    let previews = [pcbcraft_engine::PREVIEW_BOARD_SETUP, pcbcraft_engine::PREVIEW_UPDATE, pcbcraft_engine::annotation::PREVIEW];
+    let previews = [
+        pcbcraft_engine::PREVIEW_BOARD_SETUP,
+        pcbcraft_engine::PREVIEW_UPDATE,
+        pcbcraft_engine::annotation::PREVIEW,
+        pcbcraft_engine::library::sources::PREVIEW_ADOPTION,
+    ];
 
     let first = SyntheticEditor::start();
     publish(first.port, &"a".repeat(64));

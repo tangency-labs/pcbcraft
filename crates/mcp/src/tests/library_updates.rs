@@ -346,6 +346,49 @@ fn footprint_revision_apply_has_live_and_headless_edit_parity() {
     assert!(Arc::ptr_eq(&snapshot, &editor.session.snapshot().unwrap()));
 }
 
+/// With no open project, malformed adoption parameters still take precedence over absence.
+#[test]
+fn adoption_closed_project_and_unsigned_id_range_have_live_headless_parity() {
+    let mut headless = Headless::default();
+    let mut editor = OpenEditor { session: Session::default(), blocked: false };
+    editor.session.record_local_edit("undo before refusal");
+    editor.session.record_local_edit("redo before refusal");
+    editor.session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = editor.session.take_local_history_step();
+    let state = editor.session.inspect();
+    let headless_state = headless.call("project.inspect", json!({})).unwrap();
+    let revision = editor.session.revision();
+    for command in [PREVIEW_ADOPTION, APPLY_ADOPTION] {
+        for (instances, expected, code) in [
+            (json!([]), revision, ErrorCode::InvalidParams),
+            (json!(["component-18446744073709551616"]), revision, ErrorCode::InvalidParams),
+            (json!(["component-18446744073709551615"]), revision, ErrorCode::Unavailable),
+            (json!(["component-01"]), revision, ErrorCode::InvalidParams),
+            (json!(["component-1", "component-1"]), revision, ErrorCode::InvalidParams),
+            (json!([]), revision + 1, ErrorCode::StaleRevision),
+        ] {
+            let mut params = json!({"instances":instances,"expected_revision":expected});
+            if command == APPLY_ADOPTION {
+                params["preview"] = json!("0".repeat(64));
+            }
+            let request = json!({"command":command,"params":params,"inspect":false});
+            let headless_error = headless.call("engine.execute", request.clone()).unwrap_err();
+            let live_error = call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err();
+            assert_eq!(live_error.code(), code.as_str());
+            assert_eq!(live_error, headless_error);
+            assert_eq!(editor.session.inspect(), state);
+            assert_eq!(headless.call("project.inspect", json!({})).unwrap(), headless_state);
+        }
+    }
+    for (command, marker) in [("edit.redo", "redo before refusal"), ("edit.undo", "redo before refusal"), ("edit.undo", "undo before refusal")] {
+        editor.session.apply(command, &Value::Null).unwrap();
+        let step = editor.session.take_local_history_step().unwrap();
+        assert_eq!(step.edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(editor.session.snapshot().is_none());
+    assert_eq!(editor.session.revision(), revision);
+}
+
 /// Live and headless MCP share adoption, its readable result and the same normal Undo path.
 #[test]
 fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless() {
@@ -378,24 +421,101 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     let load = json!({"command":LOAD,"params":{"source":"adopt-demo","documents":documents},"inspect":false});
     headless.call("engine.execute", load.clone()).unwrap();
     call_editor(&mut editor, &json!({"method":"engine.execute","params":load})).unwrap();
-    let params = json!({"instances":[instance],"expected_revision":editor.session.revision()});
+    // Populate both histories with distinguishable entries; local history traversal leaves
+    // the authored revision and reviewed snapshot unchanged for the subsequent positive case.
+    editor.session.record_local_edit("next undo");
+    editor.session.record_local_edit("next redo");
+    editor.session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = editor.session.take_local_history_step();
+    let before = editor.session.snapshot().unwrap();
+    let revision = editor.session.revision();
+    let params = json!({"instances":[instance],"expected_revision":revision});
     let request = json!({"command":PREVIEW_ADOPTION,"params":params,"inspect":false});
-    let preview = headless.call("engine.execute", request.clone()).unwrap();
-    assert_eq!(preview, call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap());
+    let mut preview = headless.call("engine.execute", request.clone()).unwrap();
+    let preview_request = json!({"method":"engine.execute","params":request});
+    let mut live_preview = call_editor(&mut editor, &preview_request).unwrap();
+    let discovery = json!({"method":"engine.execute","params":{"command":AVAILABLE_REVISIONS,"params":{},"inspect":false}});
+    check_adoption_dispatch(&mut editor, &discovery, &before, revision);
+    check_adoption_dispatch(&mut editor, &preview_request, &before, revision);
+    let token = preview.as_object_mut().unwrap().remove("preview").unwrap();
+    let live_token = live_preview.as_object_mut().unwrap().remove("preview").unwrap();
+    assert_ne!(token, live_token);
+    assert_eq!(preview, live_preview);
     assert_eq!(preview["applied"], false);
     let mut params = params;
-    params["preview"] = preview["preview"].clone();
+    params["preview"] = token;
     let request = json!({"command":APPLY_ADOPTION,"params":params,"inspect":false});
-    let result = headless.call("engine.execute", request.clone()).unwrap();
-    assert_eq!(result, call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap());
+    assert!(
+        call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap_err().message().contains("different or superseded")
+    );
+    assert_refused_adoption_preserved(&mut editor.session, &before, revision);
+    let mut result = headless.call("engine.execute", request).unwrap();
+    params["preview"] = live_token;
+    let request = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":params,"inspect":false}});
+    check_adoption_dispatch(&mut editor, &request, &before, revision);
+    // The denied preview did not replace this token; the denied apply did not spend it.
+    let mut live_result = call_editor(&mut editor, &request).unwrap();
+    result.as_object_mut().unwrap().remove("preview");
+    live_result.as_object_mut().unwrap().remove("preview");
+    assert_eq!(result, live_result);
     assert_eq!(result["applied"], true);
     assert_eq!(result["changes"][0]["to"]["revision"], 2);
     for command in ["edit.undo", "edit.redo"] {
         let request = json!({"command":command,"params":{}});
         headless.call("engine.execute", request.clone()).unwrap();
         call_editor(&mut editor, &json!({"method":"engine.execute","params":request})).unwrap();
-        assert_eq!(headless.call("project.inspect", json!({})).unwrap(), editor.session.inspect());
+        let mut headless_inspect = headless.call("project.inspect", json!({})).unwrap();
+        let mut live_inspect = editor.session.inspect();
+        // The live session retains its earlier local history entry beneath the adoption edit.
+        assert_eq!(headless_inspect["can_undo"], command == "edit.redo");
+        assert_eq!(live_inspect["can_undo"], true);
+        headless_inspect.as_object_mut().unwrap().remove("can_undo");
+        live_inspect.as_object_mut().unwrap().remove("can_undo");
+        assert_eq!(headless_inspect, live_inspect);
     }
+}
+
+fn check_adoption_dispatch(editor: &mut OpenEditor, request: &Value, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
+    use crate::live::{MAX_REPLY_BYTES, call_editor_with_commit_limit};
+    for timed in [false, true] {
+        for limit in [1, MAX_REPLY_BYTES] {
+            let deny = || {
+                assert_eq!(limit, MAX_REPLY_BYTES, "must check reply size before authorization");
+                Err(Failure::new(ErrorCode::Cancelled, "grant denied"))
+            };
+            let result = if timed {
+                #[cfg(target_arch = "wasm32")]
+                continue;
+                #[cfg(not(target_arch = "wasm32"))]
+                crate::live::call_editor_with_commit_limit_timed(editor, request, limit, &mut crate::timing::EditorTiming::default(), deny)
+            } else {
+                call_editor_with_commit_limit(editor, request, limit, deny)
+            };
+            if limit == 1 {
+                assert_eq!(result.unwrap_err().code(), ErrorCode::CapExceeded.as_str());
+            } else if request["params"]["command"] == AVAILABLE_REVISIONS {
+                assert!(result.unwrap()["instances"].is_array());
+            } else {
+                assert_eq!(result.unwrap_err().code(), "cancelled");
+            }
+            assert_refused_adoption_preserved(&mut editor.session, before, revision);
+        }
+    }
+}
+
+fn assert_refused_adoption_preserved(session: &mut Session, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(before, &session.snapshot().unwrap()));
+    for (command, text, forward) in
+        [("edit.redo", "next redo", true), ("edit.undo", "next redo", false), ("edit.undo", "next undo", false), ("edit.redo", "next undo", true)]
+    {
+        session.apply(command, &Value::Null).unwrap();
+        let action = session.take_local_history_step().unwrap();
+        assert_eq!(action.forward, forward);
+        assert_eq!(action.edit.downcast_ref::<&str>(), Some(&text));
+    }
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(before, &session.snapshot().unwrap()));
 }
 
 /// Exercise the ordinary live ownership adapter without opening an OS window.

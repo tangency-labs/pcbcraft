@@ -486,6 +486,7 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost { layout: group, ..ViewHost::new(focused) });
         self.suspend();
         self.bind_main();
+        self.cancel_hidden_adoption(false);
         Some(host)
     }
 
@@ -559,6 +560,7 @@ impl EditorViews {
         self.suspend();
         self.bind_main();
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -630,6 +632,7 @@ impl EditorViews {
             self.rest.remove(&member);
         }
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
     }
 
     /// Remove selection/navigation references to closed views and choose a surviving primary
@@ -1511,6 +1514,7 @@ impl EditorViews {
         if self.active.id() == id {
             self.bind(shown);
         }
+        self.cancel_hidden_adoption(false);
         Some(shown)
     }
 
@@ -1564,6 +1568,7 @@ impl EditorViews {
         if let Some(host) = self.hosts.get(&self.host) {
             self.bind(host.focused);
         }
+        self.cancel_hidden_adoption(false);
         Some(id)
     }
 
@@ -1572,6 +1577,21 @@ impl EditorViews {
         self.pending_reveal.clear();
         for view in self.all_mut() {
             view.cancel_gesture();
+        }
+    }
+
+    /// Cancel pending library preparation on any view not currently visible in a shown host.
+    /// Home hides the main editor layout while independent native windows stay visible; collapsing
+    /// a split or switching a pane's document hides its parked or cached views immediately.
+    pub(super) fn cancel_hidden_adoption(&mut self, home: bool) {
+        let visible: BTreeSet<ViewId> =
+            self.hosts.iter().filter(|(host, _)| !(home && **host == self.main)).flat_map(|(_, host)| host.layout.visible_views()).collect();
+        for view in self.all_mut() {
+            if !visible.contains(&view.id())
+                && let Some(library) = view.library.as_mut()
+            {
+                library.cancel_adoption();
+            }
         }
     }
 
@@ -1597,6 +1617,7 @@ impl EditorViews {
             }
         }
         self.bind(id);
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -1682,6 +1703,7 @@ impl EditorViews {
             host.rects.clear();
         }
         self.suspend();
+        self.cancel_hidden_adoption(false);
     }
 }
 

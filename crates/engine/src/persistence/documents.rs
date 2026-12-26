@@ -4066,6 +4066,8 @@ pub struct DocumentsEncoder {
     profile_validation: crate::board::assembly_profile::CatalogValidation,
     profile_encoding: crate::board::assembly_profile::CatalogEncoding,
     board_rows: BoardRows,
+    /// Completed output, including buffers transferred into the document map.
+    metered_bytes: usize,
     authored_lists: AuthoredListSteps,
 }
 
@@ -4126,8 +4128,24 @@ impl DocumentsEncoder {
             profile_validation: crate::board::assembly_profile::CatalogValidation::default(),
             profile_encoding: crate::board::assembly_profile::CatalogEncoding::default(),
             board_rows: BoardRows::default(),
+            metered_bytes: 0,
             authored_lists: AuthoredListSteps::default(),
         }
+    }
+
+    /// Advance one encoder record and report the bytes serialized in that step so cooperative
+    /// callers can meter work by actual encoded size without altering the save format.
+    pub(crate) fn step_metered(&mut self) -> Result<(bool, usize), String> {
+        let before = self.metered_bytes.saturating_add(self.bytes.len());
+        let finished = self.step(1)?.is_some();
+        let after = self.metered_bytes.saturating_add(self.bytes.len());
+        Ok((finished, after.saturating_sub(before)))
+    }
+
+    /// Validate a candidate with full registry checks but no copies of retained payloads.
+    /// The resulting placeholder documents must not be written to disk.
+    pub(crate) fn validate_save(project: Arc<Project>) -> Self {
+        Self { borrow_assets: true, ..Self::new(project) }
     }
 
     pub(crate) fn size_preflight(project: Arc<Project>) -> Self {
@@ -4489,26 +4507,31 @@ impl DocumentsEncoder {
                             super::assets::check_references(&fp, &p.asset_payloads)?;
                             self.footprint_steps.extend(super::assets::footprint_steps(&fp).cloned());
                         }
-                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), p.local_library.encode()?);
+                        let bytes = p.local_library.encode()?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(LOCAL_LIBRARY_PATH.into(), bytes);
                     }
                     if !p.lifecycle.is_empty() {
-                        self.documents.insert(LIFECYCLE_PATH.into(), p.lifecycle.encode()?);
+                        let bytes = p.lifecycle.encode()?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(LIFECYCLE_PATH.into(), bytes);
                     }
                     crate::board::assembly::variants::validate(p.assembly_variants())?;
                     for variant in p.assembly_variants() {
-                        self.documents.insert(variant_path(variant.id), variant.encode()?);
+                        let bytes = variant.encode()?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(variant_path(variant.id), bytes);
                     }
                     self.header.has_pinned_models |= substitutes_pin_models(p);
                     if !p.simulation_setups.is_empty() {
                         p.validate_simulation_setups()?;
-                        self.documents.insert(
-                            SIMULATION_SETUP_PATH.into(),
-                            serde_json::to_vec_pretty(&SimulationSetupDocument {
-                                format: SIMULATION_SETUP_FORMAT.into(),
-                                sheets: p.simulation_setups.as_ref().clone(),
-                            })
-                            .map_err(|error| error.to_string())?,
-                        );
+                        let bytes = serde_json::to_vec_pretty(&SimulationSetupDocument {
+                            format: SIMULATION_SETUP_FORMAT.into(),
+                            sheets: p.simulation_setups.as_ref().clone(),
+                        })
+                        .map_err(|error| error.to_string())?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+                        self.documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
                     }
                     let format = project_write_format_for(&EnvelopeNeeds {
                         variants: !p.assembly_variants().is_empty(),
@@ -4529,6 +4552,7 @@ impl DocumentsEncoder {
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.documents.insert(comment_path(id), bytes);
                     }
                     write!(self.bytes, "{{\n  \"format\": \"{format}\",\n  \"id\": \"{}\",\n  \"name\": {},\n", p.id, json(&p.name)?)
@@ -4637,7 +4661,10 @@ impl DocumentsEncoder {
                     let p = &self.project;
                     if let Some((index, ordinal)) = next_substitute(p.assembly_variants(), self.substitute_cursor) {
                         let selection = &p.assembly_variants()[index].substitutions[&ordinal];
-                        if self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
+                        let (done, bytes) =
+                            self.dependency_encoding.step(selection, &p.asset_payloads, &mut self.documents, &mut self.footprint_steps)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes);
+                        if done {
                             let symbol = selection.resolved.symbol.as_ref().ok_or("substituted part without a pinned symbol during save")?;
                             collect_definition(
                                 &mut self.definitions,
@@ -4732,7 +4759,10 @@ impl DocumentsEncoder {
                 35 => {
                     let part =
                         self.project.components.get(&self.cursor).and_then(|component| component.part.as_ref()).ok_or("missing part during save")?;
-                    if self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents, &mut self.footprint_steps)? {
+                    let (done, bytes) =
+                        self.dependency_encoding.step(part, &self.project.asset_payloads, &mut self.documents, &mut self.footprint_steps)?;
+                    self.metered_bytes = self.metered_bytes.saturating_add(bytes);
+                    if done {
                         self.phase = 1;
                     }
                 }
@@ -5112,6 +5142,7 @@ impl DocumentsEncoder {
                     if let Some(((library, id, revision), definition)) = self.definitions.pop_first() {
                         let mut bytes = Vec::new();
                         saved_document(&mut bytes, &definition)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.documents.insert(format!("library/symbols/{library}/{id}.r{revision}.json"), bytes);
                     } else {
                         self.next();
@@ -5120,11 +5151,13 @@ impl DocumentsEncoder {
                 11 => {
                     if let Some(((library, id, revision), definition)) = self.footprint_definitions.pop_first() {
                         super::assets::check_references(&definition, &self.project.asset_payloads)?;
+                        let bytes = crate::board::definition::write_saved(&definition)?;
+                        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                         self.footprint_steps.extend(super::assets::footprint_steps(&definition).cloned());
                         crate::part_instances::storage::insert(
                             &mut self.documents,
                             format!("library/footprints/{library}/{id}.r{revision}.json"),
-                            crate::board::definition::write_saved(&definition)?,
+                            bytes,
                         )?;
                     } else {
                         self.document_cursor = None;
@@ -5148,6 +5181,7 @@ impl DocumentsEncoder {
                             || self.footprint_steps.contains(path)
                             || embedded.contains(&(path.clone(), bytes.len()))
                         {
+                            self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
                             let payload = if self.borrow_assets { Vec::new() } else { bytes.to_vec() };
                             self.documents.insert(path.clone(), payload);
                         }
@@ -5268,7 +5302,7 @@ impl DocumentsEncoder {
             self.size_limit_exceeded = true;
             return Err("Encoded instance document exceeds its size limit.".into());
         }
-        self.documents.insert(path.unwrap_or_else(|| ENTRY_POINT.into()), std::mem::take(&mut self.bytes));
+        self.store_buffer(path.unwrap_or_else(|| ENTRY_POINT.into()));
         self.start_sheet()?;
         Ok(())
     }
@@ -5412,8 +5446,15 @@ impl DocumentsEncoder {
             self.size_limit_exceeded = true;
             return Err(format!("{path}: encoded document exceeds its size limit"));
         }
-        self.documents.insert(path, std::mem::take(&mut self.bytes));
+        self.store_buffer(path);
         Ok(())
+    }
+
+    /// Keep the byte count continuous when the same step starts another document.
+    fn store_buffer(&mut self, path: String) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
+        self.documents.insert(path, bytes);
     }
 }
 
@@ -6887,6 +6928,24 @@ mod tests {
     use crate::{Session, board::update::INITIALIZE_BASELINE};
     use serde_json::json;
 
+    /// Closing the project and starting its first sheet is one metered transition.
+    #[test]
+    fn metered_step_counts_both_sides_of_a_document_transfer() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let mut encoder = DocumentsEncoder::validate_save(session.snapshot().unwrap());
+        loop {
+            let before = encoder.bytes.len();
+            let (finished, delta) = encoder.step_metered().unwrap();
+            assert!(!finished);
+            if let Some(entry) = encoder.documents.get(super::ENTRY_POINT) {
+                assert!(before > 0 && !encoder.bytes.is_empty());
+                assert_eq!(delta, entry.len() - before + encoder.bytes.len());
+                break;
+            }
+        }
+    }
+
     #[test]
     fn size_preflight_borrows_retained_assets_and_counts_their_actual_sizes() {
         use std::sync::Arc;
@@ -6917,9 +6976,16 @@ mod tests {
         assert_eq!(probe.folder_bytes, saved[&ordinary].len());
         assert_eq!(probe.folder_bytes, save.folder_bytes);
 
-        let mut over = at_assets(DocumentsEncoder::size_preflight(snapshot));
-        over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
-        assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+        let mut validation = at_assets(DocumentsEncoder::validate_save(snapshot.clone()));
+        assert!(matches!(validation.registry_check, super::RegistryCheck::Full));
+        assert_eq!(validation.step(32).unwrap().unwrap(), counted);
+        assert_eq!(validation.folder_bytes, save.folder_bytes);
+
+        for encoder in [DocumentsEncoder::size_preflight(snapshot.clone()), DocumentsEncoder::validate_save(snapshot)] {
+            let mut over = at_assets(encoder);
+            over.folder_bytes = super::MAX_DOCUMENTS_BYTES - 2;
+            assert_eq!(over.step(32).unwrap_err(), "project exceeds the document count or total size limit");
+        }
     }
 
     /// The first embedded write counts against the board limit before phase 34 finishes.

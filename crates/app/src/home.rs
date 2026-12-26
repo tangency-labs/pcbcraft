@@ -47,8 +47,9 @@ enum Action {
 }
 
 impl PcbApp {
-    /// Show Home and drop any canvas tool preview, which belongs to the hidden schematic.
+    /// Hide the main editors and cancel work whose owner and Cancel control will be hidden.
     pub(super) fn show_home(&mut self) {
+        self.views.cancel_hidden_adoption(true);
         self.home = true;
         self.views.suspend();
     }

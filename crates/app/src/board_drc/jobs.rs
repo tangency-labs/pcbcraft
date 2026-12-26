@@ -685,6 +685,9 @@ mod incremental {
 
 #[cfg(target_arch = "wasm32")]
 mod browser_worker;
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+pub(crate) use native::WorkerSlot;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
@@ -697,10 +700,10 @@ mod native {
     #[cfg(test)]
     pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
     pub(super) static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-    struct WorkerSlot;
+    pub(crate) struct WorkerSlot;
     impl WorkerSlot {
         /// Refuse excess work immediately rather than allocating another worker thread.
-        fn acquire() -> Option<Self> {
+        pub(crate) fn acquire() -> Option<Self> {
             let mut active = ACTIVE_WORKERS.load(Ordering::Acquire);
             loop {
                 if active >= 2 {

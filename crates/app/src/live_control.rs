@@ -541,7 +541,12 @@ fn is_netlist_comparison(body: &Value) -> bool {
 /// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
 /// an expired one has changed nothing.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body)
+    CheckKind::from_request(body).is_some()
+        || is_copper_job(body)
+        || is_package_completion(body)
+        || is_pair_job(body)
+        || is_netlist_comparison(body)
+        || is_adoption(body)
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -787,6 +792,50 @@ impl Work for RemoteCheckJob {
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
         }
+    }
+}
+
+pub(super) fn is_adoption(body: &Value) -> bool {
+    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
+    body["method"] == "engine.execute" && matches!(body["params"]["command"].as_str(), Some(AVAILABLE_REVISIONS | APPLY_ADOPTION | PREVIEW_ADOPTION))
+}
+
+struct PendingAdoption {
+    preparation: crate::adoption_work::Preparation,
+    request: Request,
+    chat: bool,
+    endpoint: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
+pub(super) struct RemoteAdoption {
+    pending: Option<PendingAdoption>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
+}
+
+impl RemoteAdoption {
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn reply_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reply_limit {
+            return limit;
+        }
+        pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
+}
+
+/// Pending desktop and MCP adoption use the same editor modal/file guard.
+pub(crate) fn adoption_refusal(app: &mut PcbApp, ctx: &egui::Context, command: &str) -> Option<String> {
+    (LiveEditor { app, ctx }).refusal(command)
+}
+
+impl std::fmt::Debug for RemoteAdoption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAdoption").field("busy", &self.pending.is_some()).finish_non_exhaustive()
     }
 }
 
@@ -1926,6 +1975,92 @@ impl PcbApp {
         request.answer(result);
     }
 
+    /// Capture the request without cloning its selection or walking project records.
+    pub(super) fn start_remote_adoption(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        let result = (|| {
+            if request.expired() {
+                return Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"));
+            }
+            if self.remote_adoption.busy() {
+                return Err(Failure::new(ErrorCode::Busy, "A library adoption request is already preparing"));
+            }
+            let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+            if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+                return Err(failure);
+            }
+            check_deferred_version(&command, &request.body()["params"])?;
+            let params = request.take_command_params();
+            let job = self.session.prepare_library_adoption(&command, params)?;
+            let existing_warnings = request.warnings.clone();
+            let reply_limit = self.remote_adoption.reply_limit();
+            // The retained request no longer has command arguments; size the same wire wrapper
+            // without cloning any unrecognized envelope fields.
+            let envelope = json!({"method":"engine.execute","params":{"command":command}});
+            crate::adoption_work::Preparation::start(ctx, job, move |prepared| {
+                let mut warnings = existing_warnings;
+                warnings.extend(prepared.model_notices());
+                pcbcraft_mcp::live::check_library_adoption_reply_size(&envelope, prepared.report(), &warnings, reply_limit)
+            })
+        })();
+        match result {
+            Ok(preparation) => {
+                let endpoint = self.live_control.as_ref().map(|control| control.stop.clone());
+                self.remote_adoption.pending = Some(PendingAdoption { preparation, request, chat, endpoint });
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error)),
+        }
+    }
+
+    /// Only the editor publishes; scope, endpoint and latest review must still match.
+    pub(super) fn poll_remote_adoption(&mut self, ctx: &egui::Context) {
+        let Some(mut pending) = self.remote_adoption.pending.take() else { return };
+        let current = if pending.chat {
+            self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+        } else {
+            self.live_control.as_ref().is_some_and(|live| {
+                pending.endpoint.as_ref().is_some_and(|endpoint| Arc::ptr_eq(endpoint, &live.stop))
+                    && !live.stop.load(Ordering::Acquire)
+                    && live.current() == pending.request.generation()
+            })
+        };
+        let command = pending.request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+        let result = if !current || pending.request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"))
+        } else if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            Err(failure)
+        } else {
+            let Some(result) = pending.preparation.poll() else {
+                self.remote_adoption.pending = Some(pending);
+                return;
+            };
+            let before = self.session.revision();
+            let deadline = pending.request.deadline;
+            let result = result.and_then(|prepared| {
+                self.session.commit_library_adoption(prepared, || {
+                    if pending.request.authority.grant_commit(deadline) {
+                        Ok(())
+                    } else {
+                        Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected before publication"))
+                    }
+                })
+            });
+            if self.session.revision() != before {
+                pending.request.warn(self.session.model_notices());
+                self.views.sync(&self.session);
+                self.message = None;
+                self.file_notice =
+                    Some(if pending.chat { "Applied library adoption by the Assistant" } else { "Applied library adoption through MCP" }.into());
+                if pending.chat {
+                    self.assistant.note("Edited: Apply library adoption. Undo reverts it.".into());
+                }
+                self.repaint_editors(ctx);
+            }
+            result
+        };
+        pending.request.answer(result);
+    }
+
     /// Recognize read-only netlist comparisons so parsing, export and full-tree assembly run off
     /// the editor thread.
     pub(super) fn defer_netlist_comparison(&self, body: &Value) -> bool {
@@ -2134,6 +2269,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if is_adoption(request.body()) {
+            self.start_remote_adoption(ctx, request, true);
             return;
         }
         if self.defer_netlist_comparison(request.body()) {
@@ -2997,6 +3136,151 @@ mod copper_tests {
             authority,
         )
     }
+    /// The actual deferred live caller must not publish a denied Apply or replace its review.
+    #[test]
+    fn deferred_library_adoption_denied_commit_preserves_the_current_review() {
+        use pcbcraft_engine::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
+        let (mut app, ctx, _) = fixture();
+        crate::library_workspace::place_reviewable_symbol(&mut app, true);
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let id = before.components().next().unwrap().id();
+        let params = json!({"instances":[id],"expected_revision":revision});
+        let review = app.session.execute(PREVIEW_ADOPTION, &params).unwrap();
+        let send = |app: &mut PcbApp, command, params, deny_grant| {
+            let body = json!({"method":"engine.execute","params":{"command":command,"params":params}});
+            assert!(is_adoption(&body));
+            let (request, reply, authority) = request(app, body);
+            if deny_grant {
+                assert!(authority.grant_commit(request.deadline)); // No second grant; not yet expired.
+            }
+            app.start_remote_adoption(&ctx, request, false);
+            assert!(app.remote_adoption.busy());
+            assert_eq!(app.session.revision(), revision);
+            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // Hidden windows must retire both denied and successful requests without painting.
+                app.native_project_tick(&ctx, Duration::ZERO);
+                if let Ok(reply) = reply.try_recv() {
+                    assert!(!app.remote_adoption.busy());
+                    break reply;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for deferred library adoption");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(send(&mut app, PREVIEW_ADOPTION, params.clone(), true)["code"], "cancelled");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let mut apply = params;
+        apply["preview"] = review["preview"].clone();
+        assert_eq!(send(&mut app, APPLY_ADOPTION, apply.clone(), true)["code"], "cancelled");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(send(&mut app, APPLY_ADOPTION, apply, false)["result"]["applied"], true);
+        assert_eq!(app.session.revision(), revision + 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
+    /// The live Apply reply limit counts `model_not_embedded` warnings before publication:
+    /// a limit fitting the report alone refuses with `cap_exceeded`, keeps the revision and
+    /// review token intact, and an exact-fit limit succeeds with the same token.
+    #[test]
+    fn deferred_library_adoption_reply_limit_counts_model_warnings() {
+        use pcbcraft_engine::{
+            library::{
+                parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
+                sources::{APPLY_ADOPTION, LOAD, PREVIEW_ADOPTION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx, _) = fixture();
+        let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+        let mut newer = original.clone();
+        newer["format"] = json!(BOUND_PART_FORMAT);
+        newer["revision"] = json!(2);
+        newer["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+            "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+        let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
+            "revision":1,"name":"resistor-body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"not_allowed","geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}}))
+        .unwrap();
+        let documents = json!({
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+            "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+            "parts/resistor.json":original.to_string(),
+            "parts/resistor-r2.json":newer.to_string(),
+            "models/resistor-body.json":record.encode().unwrap(),
+        });
+        app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let review = app.session.execute(PREVIEW_ADOPTION, &json!({"instances":[part],"expected_revision":revision})).unwrap();
+        let apply_params = json!({"instances":[part],"expected_revision":revision,"preview":review["preview"]});
+        let probe = app.session.prepare_library_adoption(APPLY_ADOPTION, apply_params.clone()).unwrap().run(&AtomicBool::new(false)).unwrap();
+        let report_only_size = serde_json::to_vec(&json!({"result": probe.report()})).unwrap().len();
+        let notices = probe.model_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["code"], "model_not_embedded");
+        let full_size = serde_json::to_vec(&json!({"result": probe.report(), "warnings": notices})).unwrap().len();
+        assert!(full_size > report_only_size);
+
+        let send = |app: &mut PcbApp| {
+            let body = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":apply_params}});
+            let (req, reply, _) = request(app, body);
+            app.start_remote_adoption(&ctx, req, false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.poll_remote_adoption(&ctx);
+                if let Ok(answer) = reply.try_recv() {
+                    break answer;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for deferred library adoption");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Report alone fits, but the complete reply with model_not_embedded does not.
+        app.remote_adoption.reply_limit = Some(report_only_size);
+        let refused = send(&mut app);
+        assert_eq!(refused["code"], "cap_exceeded", "{refused}");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // One byte short of the complete reply still refuses without consuming the token.
+        app.remote_adoption.reply_limit = Some(full_size - 1);
+        let refused = send(&mut app);
+        assert_eq!(refused["code"], "cap_exceeded", "{refused}");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // Exact-fit limit succeeds with the same review token and carries the model warning.
+        app.remote_adoption.reply_limit = Some(full_size);
+        let applied = send(&mut app);
+        assert_eq!(applied["result"]["applied"], true, "{applied}");
+        assert_eq!(app.session.revision(), revision + 1);
+        assert_eq!(serde_json::to_vec(&applied).unwrap().len(), full_size);
+        let warnings = applied["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {applied}"));
+        assert_eq!(warnings.len(), 1, "{applied}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
     /// The native request path captures large Apply jobs without a synchronous commit. In the
     /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
     #[test]

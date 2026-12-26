@@ -1,26 +1,38 @@
 //! Revision discovery, footprint previews and reviewed adoption for existing project instances.
-use super::{Catalog, Definition, Key, Kind, PartDefinition, Reference, inventory::Inventory, matches_pinned};
+use super::{
+    Catalog, Definition, Key, Kind, PartDefinition, Reference, ResolvedPart, WorkMeter, inventory::Inventory, matches_pinned,
+    same_definition_cooperative,
+};
 use crate::{CommandError, Project, board::footprint_delta, part_groups::part_instance_key};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) mod adopt;
+pub(crate) mod adopt;
 pub(super) mod adoption;
 #[cfg(test)]
 mod preview_tests;
 #[cfg(test)]
 mod tests;
 
+/// Shared exact-root inspection result so adoption reuses the resolved candidate without re-walking it.
+pub(super) struct RootReport<'a> {
+    pub value: Value,
+    pub status: &'static str,
+    pub latest: Option<&'a Key>,
+    pub resolved: Option<&'a ResolvedPart>,
+}
+
 /// Inspect the latest loaded revision of each instance's update roots. Native parts use their
 /// owning part, not independently replaceable dependencies. Symbol-only instances also expose
 /// their standalone footprint choice. No project, history or source registration is changed.
-pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Result<Value, String> {
-    let catalog = &*project.library_updates(catalog)?;
-    let inventory = Inventory::from_project(project)?;
-    let mut reports = BTreeMap::new();
+pub(super) async fn inspect_cooperative(project: &Project, catalog: &Catalog, revision: u64, meter: &WorkMeter) -> Result<Value, String> {
+    let (inventory, overlay) = project.review_inputs(catalog, meter).await?;
+    let catalog = overlay.as_ref();
+    let mut reports: BTreeMap<Key, Value> = BTreeMap::new();
     let mut instances = Vec::new();
     let mut outdated = Vec::new();
     for instance in project.components() {
+        meter.charge(1).await;
         let mut keys = BTreeSet::new();
         if let Some(selection) = &instance.part {
             let part = &selection.resolved.definition;
@@ -36,10 +48,14 @@ pub(super) fn inspect(project: &Project, catalog: &Catalog, revision: u64) -> Re
         let mut items = Vec::new();
         for key in keys {
             let report = match reports.entry(key) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Occupied(entry) => {
+                    meter.charge(1).await;
+                    entry.into_mut()
+                }
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let item = inventory.item(entry.key()).ok_or("Missing pinned update root")?;
-                    entry.insert(inspect_revision(&inventory, item, catalog))
+                    let inspected = inspect_revision_cooperative(&inventory, item, catalog, meter).await;
+                    entry.insert(inspected.value)
                 }
             };
             items.push(report.clone());
@@ -177,6 +193,18 @@ pub(super) fn inspect_revision(inventory: &Inventory, pinned: &super::Item, cata
     json!({"pinned":pinned.key,"status":status,"latest":latest,"latest_digest":digest,"diagnostic":diagnostic})
 }
 
+/// Work-metered root inspection that shares the resolved generic-part dependency closure with adoption.
+pub(super) async fn inspect_revision_cooperative<'a>(
+    inventory: &Inventory,
+    pinned: &super::Item,
+    catalog: &'a Catalog,
+    meter: &WorkMeter,
+) -> RootReport<'a> {
+    let (status, latest, digest, diagnostic, resolved) = revision_details_cooperative(inventory, pinned, catalog, meter).await;
+    let value = json!({"pinned":pinned.key,"status":status,"latest":latest,"latest_digest":digest,"diagnostic":diagnostic});
+    RootReport { value, status, latest, resolved }
+}
+
 /// Compare the immutable pin with the highest loaded address of the same kind and identity.
 /// Conflicting or unresolved latest revisions do not fall back to an older candidate.
 fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'a Catalog) -> (&'static str, Option<&'a Key>, Value, Option<String>) {
@@ -202,7 +230,7 @@ fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'
                     return Ok(Value::Null);
                 }
             }
-            Ok(item.inspect()["digest"].clone())
+            Ok(json!(item.digest()))
         });
         match candidate {
             Ok(value) => digest = value,
@@ -214,6 +242,60 @@ fn revision_details<'a>(inventory: &Inventory, pinned: &super::Item, catalog: &'
     }
     let diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join(" "));
     (status, latest, digest, diagnostic)
+}
+
+async fn revision_details_cooperative<'a>(
+    inventory: &Inventory,
+    pinned: &super::Item,
+    catalog: &'a Catalog,
+    meter: &WorkMeter,
+) -> (&'static str, Option<&'a Key>, Value, Option<String>, Option<&'a ResolvedPart>) {
+    let mut status = inventory.status_cooperative(pinned, catalog, meter).await;
+    let latest = (status != "Project-only").then(|| inventory.latest_key(&pinned.key, catalog)).flatten();
+    let mut diagnostics = Vec::new();
+    if status == "Conflict" {
+        diagnostics.push("Pinned content conflicts with its loaded immutable address.".to_owned());
+    }
+    let mut digest = Value::Null;
+    let mut resolved_part = None;
+    if let Some(key) = latest {
+        let candidate: Result<Value, String> = match catalog.item(key) {
+            Ok(item) => {
+                if let Some(part) = item.part() {
+                    let dependency_conflict = pinned_dependency_conflict_cooperative(inventory, catalog, &part, meter).await;
+                    if let Some(error) = &dependency_conflict {
+                        status = "Conflict";
+                        diagnostics.push(error.clone());
+                    }
+                    match catalog.resolve_part_cooperative(&part.reference(), meter).await {
+                        Ok(resolved) => {
+                            resolved_part = Some(resolved);
+                            if dependency_conflict.is_some() {
+                                Ok(Value::Null)
+                            } else {
+                                meter.charge(item.digest_work_units()).await;
+                                Ok(json!(item.digest()))
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
+                } else {
+                    meter.charge(item.digest_work_units()).await;
+                    Ok(json!(item.digest()))
+                }
+            }
+            Err(error) => Err(error),
+        };
+        match candidate {
+            Ok(value) => digest = value,
+            Err(error) => {
+                status = if status == "Conflict" || catalog.conflicting(key) { "Conflict" } else { "Unresolved" };
+                diagnostics.push(error);
+            }
+        }
+    }
+    let diagnostic = (!diagnostics.is_empty()).then(|| diagnostics.join(" "));
+    (status, latest, digest, diagnostic, resolved_part)
 }
 
 /// Identify changed content at an exact address shared by this candidate and the saved project.
@@ -233,9 +315,38 @@ fn pinned_dependency_conflict(inventory: &Inventory, catalog: &Catalog, part: &P
                 let loaded = catalog.item(&key).ok()?;
                 match (&pinned.definition, &loaded.definition) {
                     (Definition::Symbol(pinned), Definition::Symbol(loaded)) => !matches_pinned(pinned, loaded),
-                    _ => pinned.canonical != loaded.canonical,
+                    _ => pinned.definition != loaded.definition,
                 }
             };
             conflicts.then(|| format!("Pinned {kind:?} {}/{} r{} conflicts with its loaded immutable address.", key.library, key.id, key.revision))
         })
+}
+
+async fn pinned_dependency_conflict_cooperative(
+    inventory: &Inventory,
+    catalog: &Catalog,
+    part: &PartDefinition,
+    meter: &WorkMeter,
+) -> Option<String> {
+    let dependencies = part
+        .symbol
+        .iter()
+        .map(|reference| (Kind::Symbol, reference))
+        .chain(part.category.iter().map(|binding| (Kind::Category, &binding.definition)))
+        .chain(part.packages.values().map(|package| (Kind::Footprint, &package.footprint)));
+    for (kind, reference) in dependencies {
+        meter.charge(1).await;
+        let key = Key { library: reference.library.clone(), kind, id: reference.id.clone(), revision: reference.revision };
+        let Some(pinned) = inventory.item(&key) else { continue };
+        let conflicts = if catalog.conflicting(&key) {
+            true
+        } else {
+            let Ok(loaded) = catalog.item(&key) else { continue };
+            !same_definition_cooperative(&pinned.definition, &loaded.definition, true, meter).await
+        };
+        if conflicts {
+            return Some(format!("Pinned {kind:?} {}/{} r{} conflicts with its loaded immutable address.", key.library, key.id, key.revision));
+        }
+    }
+    None
 }

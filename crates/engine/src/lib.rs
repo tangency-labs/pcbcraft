@@ -9442,6 +9442,8 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest library adoption review, never part of the project or its history.
+    adoption_preview: Option<Arc<library::sources::AdoptionPreview>>,
     /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
     /// stale; never part of a document or history snapshot.
     erc: Option<Arc<erc::Report>>,
@@ -9500,6 +9502,7 @@ impl Session {
             test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
+            adoption_preview: None,
             erc: None,
             defer_net_reconciliation: false,
             relocated_net_anchors: BTreeMap::new(),
@@ -9562,6 +9565,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.adoption_preview = None;
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
@@ -9603,6 +9607,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.adoption_preview = None;
         self.erc = None;
     }
 
@@ -11906,6 +11911,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.adoption_preview = None;
                 self.erc = None;
             }
             "project.rename" => {
@@ -13722,8 +13728,18 @@ fn is_assignment_preview(id: &str, params: &Value) -> bool {
 /// The native item envelope is decoded separately after this outer check.
 fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     let empty = Map::new();
+    let given = check_param_object(command, params, &empty)?;
+    for param in command.params {
+        if let Some(value) = declared_value(command, param, given)? {
+            check_param_value(command, param, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_param_object<'a>(command: &Command, params: &'a Value, empty: &'a Map<String, Value>) -> Result<&'a Map<String, Value>, CommandError> {
     let given = match params {
-        Value::Null => &empty,
+        Value::Null => empty,
         Value::Object(o) => o,
         _ => return Err(CommandError::InvalidParams(format!("`{}` takes an object of parameters", command.id))),
     };
@@ -13735,51 +13751,56 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     if let Some(sheet) = given.get("sheet") {
         sheets::SHEET.kind.validate(sheet).map_err(|message| CommandError::InvalidParams(message.to_owned()))?;
     }
-    for param in command.params {
-        if !param.required && !given.contains_key(param.name) {
-            continue;
-        }
-        let value = given.get(param.name).ok_or_else(|| CommandError::InvalidParams(format!("`{}` needs `{}`", command.id, param.name)))?;
-        if let Some(message) = param.kind.footprint_size_error(value) {
-            return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
-        }
-        let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
-            value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
-        } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
-            board::assembly_profile::integer(value)
-                .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
-                .map(|_| ())
-                .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
-        } else if matches!(param.kind, ParamKind::PinRemaps) {
-            authoring::remap::decode(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::LandPatternInput) {
-            board::land_pattern::deviation::validate_input_value(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
-            board::land_pattern::generate::validate_request_value(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::AnnotationOptions) {
-            annotation::options::parse(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::AuthoringItem) {
-            // Say why the item does not decode, as saving the same item does (#1955).
-            param.kind.validate(value).map_err(|shape| {
-                serde_json::to_vec(value)
-                    .ok()
-                    .and_then(|bytes| authoring::Item::decode(&bytes).err())
-                    .map_or_else(|| shape.to_owned(), |reason| format!("{shape}: {reason}"))
-            })
-        } else if matches!(param.kind, ParamKind::PartMetadata) {
-            // Name the broken field rule rather than only saying the metadata is invalid.
-            param.kind.validate(value).map_err(|shape| {
-                serde_json::from_value::<schematic::fields::Metadata>(value.clone())
-                    .ok()
-                    .and_then(|metadata| metadata.validate().err())
-                    .unwrap_or_else(|| shape.to_owned())
-            })
-        } else {
-            param.kind.validate(value).map_err(str::to_owned)
-        };
-        checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))?;
+    Ok(given)
+}
+
+fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, Value>) -> Result<Option<&'a Value>, CommandError> {
+    let value = given.get(param.name);
+    if param.required && value.is_none() {
+        return Err(CommandError::InvalidParams(format!("`{}` needs `{}`", command.id, param.name)));
     }
-    Ok(())
+    Ok(value)
+}
+
+fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
+    if let Some(message) = param.kind.footprint_size_error(value) {
+        return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
+    }
+    let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
+        value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
+    } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
+        board::assembly_profile::integer(value)
+            .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
+            .map(|_| ())
+            .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
+    } else if matches!(param.kind, ParamKind::PinRemaps) {
+        authoring::remap::decode(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::LandPatternInput) {
+        board::land_pattern::deviation::validate_input_value(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
+        board::land_pattern::generate::validate_request_value(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::AnnotationOptions) {
+        annotation::options::parse(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::AuthoringItem) {
+        // Say why the item does not decode, as saving the same item does (#1955).
+        param.kind.validate(value).map_err(|shape| {
+            serde_json::to_vec(value)
+                .ok()
+                .and_then(|bytes| authoring::Item::decode(&bytes).err())
+                .map_or_else(|| shape.to_owned(), |reason| format!("{shape}: {reason}"))
+        })
+    } else if matches!(param.kind, ParamKind::PartMetadata) {
+        // Name the broken field rule rather than only saying the metadata is invalid.
+        param.kind.validate(value).map_err(|shape| {
+            serde_json::from_value::<schematic::fields::Metadata>(value.clone())
+                .ok()
+                .and_then(|metadata| metadata.validate().err())
+                .unwrap_or_else(|| shape.to_owned())
+        })
+    } else {
+        param.kind.validate(value).map_err(str::to_owned)
+    };
+    checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))
 }
 
 fn name_param(params: &Value) -> Result<String, CommandError> {
