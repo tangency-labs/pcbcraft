@@ -561,7 +561,8 @@ After `view.select_inspection` or a canvas pick of a pin or pad,
 `inspect_editor.views[].inspection_counterparts` reports what each other
 schematic or PCB view receives: the source view, every inspected target with
 the resolver's status and its exact pin and pad addresses, and the addresses
-that view paints. See [pin and pad counterparts](schematic/pin-pad-selection.md#live-commands).
+that view paints. Reports that together pass 1 MiB are replaced by a
+`truncated` marker. See [pin and pad counterparts](schematic/pin-pad-selection.md#live-commands).
 
 Closing the last window stays in the editor, which asks about unsaved changes.
 Headless sessions refuse window commands with a reason. The exceptions are

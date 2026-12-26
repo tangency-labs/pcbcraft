@@ -6,6 +6,8 @@
 use egui::Context;
 
 use crate::PcbApp;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use live::bound_counterpart_reports;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
 
@@ -2597,6 +2599,26 @@ mod live {
         })
     }
 
+    /// The share of one editor reply that all views' counterpart reports may take together.
+    const COUNTERPART_REPORT_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
+
+    /// Keep optional counterpart detail from crowding the editor state and a window command's
+    /// acknowledgement out of the bounded live reply. When the reports of all `views` together
+    /// encode to more than `limit` bytes, each keeps its `source_view` and says `truncated`
+    /// in place of its targets and highlights; `resolve_counterparts` still answers per target.
+    pub(crate) fn bound_counterpart_reports(views: &mut [Value], limit: usize) {
+        let size = |view: &Value| match view.get("inspection_counterparts") {
+            Some(report) if !report.is_null() => serde_json::to_vec(report).map_or(usize::MAX, |bytes| bytes.len()),
+            _ => 0,
+        };
+        if views.iter().map(size).fold(0, usize::saturating_add) <= limit {
+            return;
+        }
+        for report in views.iter_mut().filter_map(|view| view.get_mut("inspection_counterparts")).filter(|report| !report.is_null()) {
+            *report = json!({"source_view": report["source_view"], "truncated": true});
+        }
+    }
+
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
@@ -2641,7 +2663,7 @@ mod live {
                 })
             })
             .collect();
-        let views: Vec<Value> = app
+        let mut views: Vec<Value> = app
             .views
             .hosts
             .iter()
@@ -2742,6 +2764,7 @@ mod live {
                 Some(entry)
             })
             .collect();
+        bound_counterpart_reports(&mut views, COUNTERPART_REPORT_BYTES);
         let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
@@ -3213,6 +3236,8 @@ mod live {
                     }
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
+                    // An inspected land this hides leaves the inspection before the reply reports it.
+                    self.views.sync(&self.session);
                 }
                 ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
                 ("view.save_preset", Some((view, _)), _) => {

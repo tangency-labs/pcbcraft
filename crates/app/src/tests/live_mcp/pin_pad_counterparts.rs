@@ -196,3 +196,105 @@ fn inspect_editor_reports_what_each_receiving_view_shows() {
     assert!(h.state().views.view(board_peer).unwrap().inspection.is_empty());
     assert_eq!(authored(&h), before);
 }
+
+/// Hiding the inspected land's copper through `view.set_layer_visibility` ends the inspection
+/// before the command replies, so the reply already matches the canvases of the next frame.
+#[test]
+fn layer_visibility_reply_drops_an_inspection_it_hid() {
+    let (mut h, sch, pcb) = fixture();
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let land_2 = pad(&h, "2");
+    // Showing only a layer that is not copper hides every land, whichever side it is on.
+    let other = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        let copper = pcbcraft_engine::board::setup::LayerPurpose::Copper;
+        board.layers().into_iter().find(|layer| layer.purpose != copper).map(|layer| layer.id.to_string()).unwrap()
+    };
+    window(&mut h, connection, "view.set_layer", json!({"view": pcb.0, "layer": other, "active": true}));
+    inspect_targets(&mut h, connection, pcb, &[land_2]);
+    assert_ne!(received(&mut h, connection, sch), Value::Null);
+
+    let reply = window(&mut h, connection, "view.set_layer_visibility", json!({"view": pcb.0, "mode": "active"}));
+    let views = reply["views"].as_array().unwrap();
+    assert!(views.iter().all(|view| view["inspection_counterparts"].is_null()), "{views:?}");
+    assert!(h.state().views.view(pcb).unwrap().inspection.is_empty());
+    assert_eq!(received(&mut h, connection, sch), Value::Null);
+}
+
+/// Two inspected lands of one pin share their counterparts: each target lists the whole group,
+/// and `highlighted` names every painted address once.
+#[test]
+fn inspect_editor_lists_a_shared_counterpart_once() {
+    let (mut h, sch, pcb) = fixture();
+    let board_peer = open_pane(&mut h, pcb, Workspace::Board);
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let (pin_1, _) = terminal(&h, "R1", "1");
+    let (land_1, land_3) = (pad(&h, "1"), pad(&h, "3"));
+    let targets = [resolved(land_1, &[pin_1], &[land_1, land_3]), resolved(land_3, &[pin_1], &[land_1, land_3])];
+
+    inspect_targets(&mut h, connection, pcb, &[land_1, land_3]);
+    assert_eq!(received(&mut h, connection, sch), json!({"source_view": pcb.0, "targets": targets, "highlighted": addresses(&[pin_1])}));
+    assert_eq!(
+        received(&mut h, connection, board_peer),
+        json!({"source_view": pcb.0, "targets": targets, "highlighted": addresses(&[land_1, land_3])})
+    );
+}
+
+/// The editor inspects a pad again after an edit of that pad's own test point, so the receiving
+/// view reports it at the new revision. Any other authored revision clears the report.
+#[test]
+fn inspect_editor_reports_a_pad_the_editor_inspects_again_after_its_own_edit() {
+    let (mut h, sch, pcb) = fixture();
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let ctx = h.ctx.clone();
+    let (pin_2, _) = terminal(&h, "R1", "2");
+    let land_2 = pad(&h, "2");
+    let report = json!({"source_view": pcb.0, "targets": [resolved(land_2, &[pin_2], &[land_2])], "highlighted": addresses(&[pin_2])});
+    h.state_mut().activate_editor(&ctx, pcb);
+    inspect_targets(&mut h, connection, pcb, &[land_2]);
+    assert_eq!(received(&mut h, connection, sch), report);
+
+    let revision = h.state().session.revision();
+    let address = land_2.inspect();
+    let target = json!({"kind": "pad", "footprint": address["footprint"], "pad": address["pad"]});
+    let params = json!({"board": address["board"], "target": target, "purpose": "assembly", "sides": "top", "expected_revision": revision});
+    h.state_mut().run(pcbcraft_engine::SET_TEST_POINT, &params);
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    assert_ne!(h.state().session.revision(), revision);
+    assert_eq!(received(&mut h, connection, sch), report, "the pad is inspected again at the new revision");
+
+    h.state_mut().run("project.rename", &json!({"name":"Peer edit"}));
+    h.run();
+    assert_eq!(received(&mut h, connection, sch), Value::Null, "another authored revision clears it");
+}
+
+/// Counterpart detail has its own share of the editor reply. Within it every report is whole;
+/// past it each report keeps its `source_view` and says `truncated`, and the rest of the editor
+/// state is untouched.
+#[test]
+fn counterpart_reports_past_their_reply_share_are_truncated() {
+    let (mut h, sch, pcb) = fixture();
+    let (port, token) = connect(&mut h);
+    let connection = (port, token.as_str());
+    let (pin_1, _) = terminal(&h, "R1", "1");
+    inspect_targets(&mut h, connection, sch, &[pin_1]);
+    let whole = editor(&mut h, connection)["views"].as_array().unwrap().clone();
+    let size = serde_json::to_vec(&received(&mut h, connection, pcb)).unwrap().len();
+
+    let mut views = whole.clone();
+    crate::window_commands::bound_counterpart_reports(&mut views, size);
+    assert_eq!(views, whole, "a report within its share is complete");
+
+    crate::window_commands::bound_counterpart_reports(&mut views, size - 1);
+    let mut expected = whole;
+    for view in &mut expected {
+        if view["id"] == pcb.0 {
+            view["inspection_counterparts"] = json!({"source_view": sch.0, "truncated": true});
+        }
+    }
+    assert_eq!(views, expected);
+}

@@ -105,8 +105,9 @@ source itself, or it is another kind of pane. Otherwise it holds:
   status is not `resolved` has empty arrays: no owner, other pad or source-side
   endpoint stands in.
 - `highlighted`: the addresses this view paints, which are the exact endpoints
-  on its displayed sheet or on its board's shown copper layers. The receiving
-  Pins and Pads selection filters do not change it.
+  on its displayed sheet or on its board's shown copper layers, each listed
+  once even when several inspected targets share it. The receiving Pins and
+  Pads selection filters do not change it.
 
 ```json
 {
@@ -133,3 +134,15 @@ authored revision, including Undo and Redo, and when the project is replaced.
 An inspection never outlives its revision, so `stale` and `missing_target` do
 not appear here. Reading the report, like Reveal and Follow selection, changes
 no focus, selection or inspection, and reading it moves no camera.
+
+One edit starts the report again. When the editor changes the properties or
+the test point of the one pad it inspects, it inspects that pad again at the
+new revision, so the receiving views report it after that authored revision.
+A view change that hides an inspected pad, such as `view.set_layer_visibility`,
+ends the inspection before the command replies.
+
+Counterpart detail takes at most 1 MiB of an editor reply, counted over all
+views. Past that, each report keeps `source_view` and carries
+`"truncated": true` in place of `targets` and `highlighted`, so the editor
+state and a window command's acknowledgement still arrive. Read the source
+view's `inspection_selection` and call `resolve_counterparts` for each target.

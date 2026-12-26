@@ -1044,7 +1044,7 @@ impl EditorViews {
     /// What view `id` receives from the latest inspection source, for `inspect_editor`: the
     /// `source_view`, one entry per inspected target with the resolver's `status` and its exact
     /// `terminals` and `pads` on any sheet or board, and the `highlighted` addresses this view
-    /// paints. Both come from the endpoints the canvases use, so an unavailable target lists no
+    /// paints, each once. Both come from the endpoints the canvases use, so an unavailable target lists no
     /// address. `null` when the view is not a schematic or PCB editor pane or receives nothing.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn inspect_counterparts(&self, id: ViewId, session: &Session) -> serde_json::Value {
@@ -1066,7 +1066,12 @@ impl EditorViews {
                     "terminals": crate::inspection_selection::inspect(&terminals),
                     "pads": crate::inspection_selection::inspect(&pads),
                 });
-                exact.extend(terminals.into_iter().chain(pads));
+                // Targets of one logical terminal share their endpoints; report each once.
+                for endpoint in terminals.into_iter().chain(pads) {
+                    if !exact.contains(&endpoint) {
+                        exact.push(endpoint);
+                    }
+                }
                 entry
             })
             .collect();
