@@ -167,16 +167,19 @@ compared, and that is different from `too_close_to_call`.
 
 `pcb.solve_routed_net` runs a read-only per-segment impedance solve across one
 addressed routed net without mutating the board, revision or undo history. It
-returns `{revision, routed_impedance}` identically across direct engine calls,
+uses the same `{revision, routed_impedance}` report for direct engine calls,
 headless MCP (`inspect: false`) and the live editor.
 
 - **Grouping, paging and reply bounds:** Every non-zero-length straight track
   and circular arc on the resolved net is grouped deterministically by
   `(copper layer in stack order, width_nm)`. Groups are paged by `offset`
-  (default `0`) and `limit` (`1` to `200`, default `100`), and a page also
-  stops before crossing the 12 MiB reply budget (well below the 16 MiB live
-  transport frame limit) while always returning at least one group when
-  `offset < group_count`. `group_count` reports total groups across the net,
+  (default `0`) and `limit` (`1` to `200`, default `100`). The engine includes
+  the first available group so paging makes progress, then stops if adding
+  another group would exceed its 12 MiB budget. If the reply still exceeds
+  the 16 MiB live frame limit, the editor returns `cap_exceeded`. Retry
+  with a smaller `limit` at the same `offset`. If even one group is too large,
+  use the direct engine or headless MCP on the same project snapshot.
+  `group_count` reports total groups across the net,
   `returned_groups` counts the current page, `next_offset` gives the next
   page's `offset` (or `null`), and `truncated` flags either remaining pages or
   capped per-group segment ID lists. Each group emits up to 1,024 track UUIDs
