@@ -1819,6 +1819,31 @@ pub struct Catalog {
     budget: Option<usize>,
 }
 
+/// Structural results live for one Git integrity pass on one immutable catalog. In particular,
+/// they must neither consult nor populate the placement cache, which enforces reviewed provenance.
+struct GitParts<'a> {
+    catalog: &'a Catalog,
+    parts: BTreeMap<Reference, Result<ResolvedPart, String>>,
+}
+
+impl<'a> GitParts<'a> {
+    fn new(catalog: &'a Catalog) -> Self {
+        Self { catalog, parts: BTreeMap::new() }
+    }
+
+    /// Share successes and failures across the generic record and its orderable variants.
+    fn part(&mut self, reference: &Reference) -> Result<&ResolvedPart, String> {
+        self.parts.entry(reference.clone()).or_insert_with(|| self.catalog.resolve_part_structural(reference)).as_ref().map_err(Clone::clone)
+    }
+
+    /// Check each manufacturer's own package and specifications against the shared resolution.
+    fn manufacturer(&mut self, reference: &Reference) -> Result<(), String> {
+        let item = self.catalog.exact(reference, Kind::ManufacturerPart)?;
+        let record = item.manufacturer_part().ok_or("Expected a manufacturer-part record.")?;
+        record.validate_part(self.part(&record.part)?)
+    }
+}
+
 /// One validated library snapshot of a part and all definitions it requires; no project mutation.
 #[derive(Clone, Debug)]
 pub struct ResolvedPart {
@@ -1990,15 +2015,10 @@ impl Catalog {
 
     /// Structural part validation for Git source integrity checks, independent of reviewed-fetch provenance.
     fn resolve_part_structural(&self, reference: &Reference) -> Result<ResolvedPart, String> {
+        #[cfg(test)]
+        tests::STRUCTURAL_EVALUATIONS.set(tests::STRUCTURAL_EVALUATIONS.get() + 1);
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
         self.validate_part(part)
-    }
-
-    /// Structural manufacturer-part validation for Git source integrity checks.
-    fn manufacturer_part_structural(&self, reference: &Reference) -> Result<Arc<ManufacturerPart>, String> {
-        let record = self.exact(reference, Kind::ManufacturerPart)?.manufacturer_part().ok_or("Expected a manufacturer-part record.")?;
-        record.validate_part(&self.resolve_part_structural(&record.part)?)?;
-        Ok(record)
     }
 
     fn check_reviewed_record(&self, dep_key: &Key, expected: &fetch_part::ReviewedRecord) -> Result<(), String> {
@@ -2443,9 +2463,11 @@ impl Catalog {
         self.install_inner(id, source)
     }
 
-    // A valid provider can still drop a definition needed by another registration.
-    // Compare individual consumers so a pre-existing broken reference cannot block repairs.
+    /// A valid provider can still drop a definition needed by another registration.
+    /// Compare individual consumers so a pre-existing broken reference cannot block repairs.
     fn check_git_consumers(&self, replaced: &str, candidate: &Self) -> Result<(), CommandError> {
+        let mut live = GitParts::new(self);
+        let mut staged = GitParts::new(candidate);
         for (id, peer) in &self.sources {
             if !self.source_available(id) {
                 continue;
@@ -2468,21 +2490,23 @@ impl Catalog {
                     continue;
                 }
                 if let Some(part) = item.part()
-                    && self.resolve_part_structural(&part.reference()).is_ok()
+                    && live.part(&part.reference()).is_ok()
                 {
-                    candidate.resolve_part_structural(&part.reference()).map_err(CommandError::InvalidParams)?;
+                    staged.part(&part.reference()).map_err(CommandError::InvalidParams)?;
                 }
                 if let Some(record) = item.manufacturer_part()
-                    && self.manufacturer_part_structural(&record.reference()).is_ok()
+                    && live.manufacturer(&record.reference()).is_ok()
                 {
-                    candidate.manufacturer_part_structural(&record.reference()).map_err(CommandError::InvalidParams)?;
+                    staged.manufacturer(&record.reference()).map_err(CommandError::InvalidParams)?;
                 }
             }
         }
         Ok(())
     }
 
+    /// Check one Git source against the assembled catalog, including every orderable variant.
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
+        let mut parts = GitParts::new(self);
         // A revision can move between folders after the first folder has already dropped it.
         for (peer_id, peer) in &self.sources {
             if !std::ptr::eq(source, peer.as_ref())
@@ -2514,10 +2538,10 @@ impl Catalog {
                 return Err(CommandError::InvalidParams(format!("Conflicting type definitions for category field {id}{}.", in_source(holder))));
             }
             if let Some(part) = item.part() {
-                self.resolve_part_structural(&part.reference()).map_err(CommandError::InvalidParams)?;
+                parts.part(&part.reference()).map_err(CommandError::InvalidParams)?;
             }
             if let Some(record) = item.manufacturer_part() {
-                self.manufacturer_part_structural(&record.reference()).map_err(CommandError::InvalidParams)?;
+                parts.manufacturer(&record.reference()).map_err(CommandError::InvalidParams)?;
             }
         }
         if let Some((_, a)) = source.assertions.iter().find(|(_, a)| self.assertion_conflicts.contains(&a.address)) {

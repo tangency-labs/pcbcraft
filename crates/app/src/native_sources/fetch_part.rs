@@ -152,14 +152,21 @@ impl Sources {
 }
 
 impl PcbApp {
+    /// Show Git part acquisition only when a saved connection or an active worker exists.
     pub(super) fn part_fetch_panel(&mut self, ui: &mut egui::Ui) {
-        let idle = !self.library_mutation_busy() && !self.library_sources.busy();
-        let manager = &mut self.library_sources;
+        let manager = &self.library_sources;
         if !manager.fetch.running() && !manager.registered.iter().any(|r| r.path.starts_with(git::PREFIX)) {
             return;
         }
+        ui.collapsing("Fetch part with dependencies", |ui| self.part_fetch_review(ui));
+    }
+
+    /// Scroll the actions and diagnostics with the lists, even in a short split editor pane.
+    fn part_fetch_review(&mut self, ui: &mut egui::Ui) {
+        let idle = !self.library_mutation_busy() && !self.library_sources.busy();
+        let manager = &mut self.library_sources;
         let mut accepted = false;
-        ui.collapsing("Fetch part with dependencies", |ui| {
+        egui::ScrollArea::vertical().id_salt("part-fetch-review").min_scrolled_height(0.).show(ui, |ui| {
             if let Some(worker) = &manager.fetch.worker {
                 ui.horizontal(|ui| {
                     ui.spinner();

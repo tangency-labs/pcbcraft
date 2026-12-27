@@ -90,6 +90,55 @@ fn git(docs: Documents) -> Arc<NativeSource> {
     Arc::new(source)
 }
 
+thread_local! {
+    pub(super) static STRUCTURAL_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn git_validation_resolves_each_exact_part_once_per_catalog_pass() {
+    let mut docs = resistor_documents();
+    let symbols = Documents::from([
+        ("library.json".into(), docs["library.json"].clone()),
+        ("symbols/resistor.json".into(), docs.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let mut second: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    second["revision"] = json!(2);
+    docs.insert("parts/resistor-v2.json".into(), second.to_string());
+    let mut record = ManufacturerPart::read(include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")).unwrap();
+    for i in 0..128 {
+        record.id = format!("variant-{i}");
+        record.mpn = format!("TEST-{i}");
+        record.part.revision = 1 + i % 2;
+        docs.insert(format!("manufacturer-parts/{}.json", record.id), record.encode().unwrap());
+    }
+    let source = git(docs.clone());
+    assert!(source.problems().is_empty(), "{:?}", source.problems());
+    assert_eq!(source.items().iter().filter_map(Item::manufacturer_part).count(), 128);
+    let mut live = Catalog::default();
+    live.install("symbols", git(symbols)).unwrap();
+    STRUCTURAL_EVALUATIONS.set(0);
+    live.install("parts", source).unwrap();
+    assert_eq!(STRUCTURAL_EVALUATIONS.replace(0), 2);
+    assert!(!live.part_is_cached(&record.part), "structural validation cannot authorize placement");
+
+    let mut candidate = live.clone();
+    live.check_git_consumers("", &candidate).unwrap();
+    assert_eq!(STRUCTURAL_EVALUATIONS.replace(0), 4, "two revisions each on live and staged catalogs");
+    candidate.mark_unavailable("symbols");
+    assert!(live.check_git_consumers("", &candidate).unwrap_err().to_string().contains("Symbol"));
+    STRUCTURAL_EVALUATIONS.set(0);
+    candidate.check_git_consumers("", &live).unwrap();
+    assert_eq!(STRUCTURAL_EVALUATIONS.replace(0), 2, "broken roots are cached and do not prevent repairs");
+
+    // A cached generic part must not excuse an invalid package on a later orderable variant.
+    record.id = "zzz-invalid".into();
+    record.package = "absent".into();
+    docs.insert("manufacturer-parts/zzz-invalid.json".into(), record.encode().unwrap());
+    let mut invalid = live.clone();
+    let error = invalid.install("parts", git(docs)).unwrap_err().to_string();
+    assert!(error.contains("declared package variant"), "{error}");
+}
+
 #[test]
 fn part_fetch_review_limit_survives_disconnects_and_counts_replacements_once() {
     let mut session = Session::default();

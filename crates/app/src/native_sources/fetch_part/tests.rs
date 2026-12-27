@@ -69,6 +69,47 @@ fn finish_fetch(manager: &mut Sources, ctx: &egui::Context) {
 }
 
 #[test]
+fn part_fetch_review_scrolls_to_accept_in_a_short_split_pane() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&egui::Context::default(), pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+    let manager = &mut app.library_sources;
+    manager.git.test_cache = Some(root.join("cache"));
+    register(manager, root, "parts", false, true);
+    register(manager, root, "symbols", true, false);
+    // Fill the connection list with unselected registrations as well as the selected pair.
+    for i in 0..8 {
+        let mut other = manager.registered[0].clone();
+        other.source = format!("other-{i}");
+        manager.registered.push(other);
+    }
+    manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
+    run_fetch(manager, &app.session, false);
+    assert!(manager.fetch.preview.is_some(), "{}", manager.fetch.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 420.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    click(&mut h, "Fetch part with dependencies");
+    let views = &h.state().views;
+    let pane = views.hosts[&views.host].rects.iter().find(|(id, _)| *id == views.active.id()).unwrap().1;
+    let accept = "Use connections in Parts Catalog";
+    assert!(h.get_by_label(accept).rect().bottom() > pane.bottom());
+    h.get_by_label(accept).scroll_to_me();
+    h.run();
+    assert!(pane.contains_rect(h.get_by_label(accept).rect()));
+    h.get_by_label(accept).click();
+    h.run();
+    assert!(h.state().session.libraries().has_available_source("parts"));
+    assert!(h.state().session.libraries().has_available_source("symbols"));
+    let message = "parts-demo/resistor r1 available in Parts Catalog";
+    h.get_by_label(message).scroll_to_me();
+    h.run();
+    assert!(pane.contains_rect(h.get_by_label(message).rect()));
+}
+
+#[test]
 fn same_repository_part_fetch() {
     round_trip(false);
 }
