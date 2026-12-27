@@ -4123,14 +4123,16 @@ pub(crate) fn check_omitted_document_bytes(
         let Some(document) = documents.get(path) else {
             return Ok(());
         };
-        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, document.len().saturating_add(extra)).map_err(|error| format!("{path}: {error}"))?;
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, document.len().saturating_add(extra))
+            .map_err(|error| format!("{path}: {error}"))?;
         extra_total = extra_total.saturating_add(extra);
         Ok(())
     };
     check_extra(omitted_instances)?;
     check_extra(omitted_board)?;
     let entry = documents.get(ENTRY_POINT).map_or(0, Vec::len);
-    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, entry.saturating_add(entry_extra)).map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
+    crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, entry.saturating_add(entry_extra))
+        .map_err(|error| format!("{ENTRY_POINT}: {error}"))?;
     let models = super::assets::model_bytes(documents.iter().map(|(path, bytes)| (path.as_str(), bytes.len())));
     let total = documents.values().map(Vec::len).sum::<usize>() - models;
     if total.saturating_add(extra_total) > MAX_DOCUMENTS_BYTES {
