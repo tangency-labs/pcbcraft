@@ -468,12 +468,13 @@ impl State {
     }
 
     /// Reconcile the deferred-frame cue and ownership against the camera's post-layout state.
-    /// Shows the narrow-pane cue whenever Pour Inspector's owned frame is still pending once
-    /// layout has settled (neither waiting for a newly opened panel nor mid-transition).
+    /// Shows the narrow-pane cue whenever Pour Inspector's owned frame could not fit in the
+    /// current uncovered canvas rectangle, preventing layout oscillation when the cue itself
+    /// grows the panel over a thin strip.
     /// Returns `true` if the visible cue changed so callers can request a repaint.
-    pub(crate) fn sync_deferred_frame_hint(&mut self, pending_token: Option<u64>, waiting_layout: bool, layout_settling: bool) -> bool {
+    pub(crate) fn sync_deferred_frame_hint(&mut self, pending_token: Option<u64>, cannot_fit: bool) -> bool {
         let next = match self.owned_pending_frame.as_ref() {
-            Some((token, _)) if pending_token == Some(*token) => !waiting_layout && !layout_settling,
+            Some((token, _)) if pending_token == Some(*token) => cannot_fit,
             _ => {
                 self.owned_pending_frame = None;
                 false

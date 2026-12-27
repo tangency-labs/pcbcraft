@@ -155,6 +155,8 @@ enum CenterRequest {
         /// When set, verify that the achievable projected bounds (including highlight and marker
         /// clearance) fit inside the actual uncovered rectangle before consuming the request.
         clearance: Option<FrameClearance>,
+        /// True once a post-layout framing attempt could not fit the target inside `uncovered`.
+        cannot_fit: bool,
     },
 }
 
@@ -245,10 +247,10 @@ impl Camera {
         }
     }
 
-    /// Whether the active deferred frame is waiting for a newly opened/resized panel to lay out
-    /// on the next pass before attempting to frame.
-    pub(crate) fn pending_frame_waiting_layout(&self) -> bool {
-        matches!(self.center_requested, Some(CenterRequest::Frame { wait_next_layout: true, .. }))
+    /// Whether the active deferred frame failed to fit in the current uncovered canvas rectangle
+    /// (and is waiting for more usable canvas space rather than initial panel layout).
+    pub(crate) fn pending_frame_cannot_fit(&self) -> bool {
+        matches!(self.center_requested, Some(CenterRequest::Frame { cannot_fit: true, .. }))
     }
 
     /// Cancel a pending deferred [`Self::request_frame`] without disturbing fit or other
@@ -818,7 +820,8 @@ impl Camera {
         let token = self.next_frame_token;
         self.cancel_zoom();
         self.fit_requested = None;
-        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout, clearance });
+        let cannot_fit = clearance.is_some() && !wait_next_layout;
+        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout, clearance, cannot_fit });
         token
     }
 
@@ -835,9 +838,10 @@ impl Camera {
                 CenterRequest::NextLayout(point) => point,
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
-                CenterRequest::Frame { corners, token, wait_next_layout, clearance } => {
+                CenterRequest::Frame { corners, token, wait_next_layout, clearance, .. } => {
                     if wait_next_layout {
-                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance });
+                        self.center_requested =
+                            Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance, cannot_fit: false });
                         return true;
                     }
                     // A canvas without sufficient usable area cannot frame yet; keep the request
@@ -850,7 +854,8 @@ impl Camera {
                         }
                     };
                     if !framed || !stable {
-                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance });
+                        self.center_requested =
+                            Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance, cannot_fit: !framed });
                     }
                     return !stable;
                 }

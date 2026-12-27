@@ -2507,11 +2507,10 @@ impl PcbApp {
                         let pi_invalidated = view.discard_stale_pour_inspector_deferred_frame(opening, revision, board_view);
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         let drc_cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
-                        let pi_hint_changed = view.board.pour_inspector.sync_deferred_frame_hint(
-                            view.camera.pending_frame_token(),
-                            view.camera.pending_frame_waiting_layout(),
-                            settled,
-                        );
+                        let pi_hint_changed = view
+                            .board
+                            .pour_inspector
+                            .sync_deferred_frame_hint(view.camera.pending_frame_token(), view.camera.pending_frame_cannot_fit());
                         if invalidated || pi_invalidated || settled || drc_cleared || pi_hint_changed {
                             ui.ctx().request_repaint();
                         }

@@ -1704,20 +1704,20 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         assert_eq!(h.state().views.active.camera.saved_state(), cam_before, "camera must not move when patch cannot fit 2-point strip");
 
         // Deferred path on the same positive 2-point strip must keep the token and cue.
-        let settling = h.state_mut().views.active.camera.set_uncovered(canvas, strip_2pt);
+        h.state_mut().views.active.camera.set_uncovered(canvas, strip_2pt);
         let pending = h.state().views.active.camera.pending_frame_token();
-        let waiting = h.state().views.active.camera.pending_frame_waiting_layout();
-        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, waiting, settling);
+        let cannot_fit = h.state().views.active.camera.pending_frame_cannot_fit();
+        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, cannot_fit);
         assert_eq!(pending, Some(token), "deferred settlement on 2-point strip must keep token");
         assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "deferred settlement on 2-point strip must keep cue");
         assert_eq!(h.state().views.active.camera.saved_state(), cam_before);
 
         // Positive 14-point strip still cannot fit the 16-point copper-point marker halo -> must stay deferred.
         h.state_mut().views.active.camera.set_uncovered(canvas, strip_14pt);
-        let settling = h.state_mut().views.active.camera.set_uncovered(canvas, strip_14pt);
+        h.state_mut().views.active.camera.set_uncovered(canvas, strip_14pt);
         let pending = h.state().views.active.camera.pending_frame_token();
-        let waiting = h.state().views.active.camera.pending_frame_waiting_layout();
-        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, waiting, settling);
+        let cannot_fit = h.state().views.active.camera.pending_frame_cannot_fit();
+        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, cannot_fit);
         assert_eq!(pending, Some(token), "14-point strip cannot fit 16-point marker and must keep token");
         assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
         assert_eq!(h.state().views.active.camera.saved_state(), cam_before);
@@ -1725,10 +1725,10 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         // Widening to a usable uncovered rectangle settles the deferred frame and keeps the
         // entire 100 mm patch + halo + marker strictly inside `wide_uncovered`.
         h.state_mut().views.active.camera.set_uncovered(canvas, wide_uncovered);
-        let settling = h.state_mut().views.active.camera.set_uncovered(canvas, wide_uncovered);
+        h.state_mut().views.active.camera.set_uncovered(canvas, wide_uncovered);
         let pending = h.state().views.active.camera.pending_frame_token();
-        let waiting = h.state().views.active.camera.pending_frame_waiting_layout();
-        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, waiting, settling);
+        let cannot_fit = h.state().views.active.camera.pending_frame_cannot_fit();
+        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, cannot_fit);
         assert_eq!(pending, None, "widening must consume deferred island frame");
         assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening must clear narrow cue");
 
