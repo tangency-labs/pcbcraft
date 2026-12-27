@@ -141,6 +141,8 @@ struct Document {
     host_cards: Vec<egui::Rect>,
     /// The pin the open Pin table points at.
     pin_highlight: Option<canvas::PinHighlight>,
+    /// Floating cards painted over this canvas at its last paint (excluding the navigation bar).
+    covered_cards: Vec<egui::Rect>,
 }
 impl Editors {
     /// Published drawing identity is enough for used-by inspection and creating a part association.
@@ -489,6 +491,7 @@ impl Editors {
                 navigation_bar: None,
                 host_cards: Vec::new(),
                 pin_highlight: None,
+                covered_cards: Vec::new(),
             },
         );
         self.next_id = id;
@@ -881,6 +884,7 @@ impl Document {
         active: bool,
         properties_modal: bool,
         panel: &mut pcbcraft_chrome::workspace::panels::Panel,
+        nav_toggle: &mut crate::nav_mode::NavToggleState,
         keymap: &crate::keymap::Keymap,
         hatch_unconfirmed_previews: bool,
     ) -> bool {
@@ -896,7 +900,7 @@ impl Document {
                 expanded = if properties_modal { pcbcraft_chrome::automation::without_targets(&ui.ctx().clone(), || draw(ui)) } else { draw(ui) };
             }
             authoring::Region::Canvas { area, covered } => {
-                self.canvas(ui, area, covered, navigation, grid, active, keymap, hatch_unconfirmed_previews)
+                self.canvas(ui, area, covered, navigation, grid, active, nav_toggle, keymap, hatch_unconfirmed_previews)
             }
         });
         expanded || std::mem::take(&mut self.details_requested)

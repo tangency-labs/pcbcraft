@@ -325,7 +325,7 @@ impl Variant {
 /// example a new custom field past the 64-field limit once the removed fields are gone, or a
 /// value field validation refuses), so the substitution is refused rather than listed without
 /// that field.
-fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
+pub(crate) fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
     part.alternates.clear();
     let record = substitute.manufacturer.as_ref();
     let ordering = [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))];

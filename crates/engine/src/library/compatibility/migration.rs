@@ -125,20 +125,29 @@ impl Replacements {
 
 /// Upgrade a fully validated native project in memory. A current file returns its original Arc;
 /// legacy pins qualify by content, not by ID alone. Disk changes remain owned by ordinary Save.
-pub(crate) fn project(mut project: Arc<Project>) -> Result<Arc<Project>, String> {
+pub(crate) fn project(project: Arc<Project>) -> Result<Arc<Project>, String> {
+    match plan(&project)? {
+        Some(replacements) => apply(project, replacements),
+        None => Ok(project),
+    }
+}
+
+/// Share the editor's content and collision checks with read-only comparisons.
+pub(crate) fn plan(project: &Project) -> Result<Option<Replacements>, String> {
     let legacy = project.components().any(|component| {
         component.definition.library == "starter"
             || component.part.as_ref().is_some_and(|selection| selection.resolved.footprints.values().any(|footprint| footprint.library == "starter"))
     }) || project.board.definitions.keys().any(|key| key.0 == "starter")
         || project.schematic_packages.definitions.keys().any(|key| key.0 == "starter");
     if !legacy {
-        return Ok(project);
+        return Ok(None);
     }
-    let inventory = Inventory::from_project(&project)?;
-    let replacements = Replacements::collect(&inventory);
-    if replacements.symbols.is_empty() && replacements.footprints.is_empty() {
-        return Ok(project);
-    }
+    let replacements = Replacements::collect(&Inventory::from_project(project)?);
+    Ok((!replacements.symbols.is_empty() || !replacements.footprints.is_empty()).then_some(replacements))
+}
+
+/// Rewrite only addresses qualified by the project plan.
+fn apply(mut project: Arc<Project>, replacements: Replacements) -> Result<Arc<Project>, String> {
     let candidate = Arc::make_mut(&mut project);
     let mut parts = BTreeMap::<Reference, Arc<ResolvedPart>>::new();
     for component in Arc::make_mut(&mut candidate.components).values_mut() {
@@ -224,7 +233,7 @@ fn symbol_target(symbol: &SymbolDefinition) -> Option<Arc<SymbolDefinition>> {
     bundled.current.items().iter().filter_map(|item| item.symbol()).find(|target| target.id == symbol.id && target.revision() == symbol.revision())
 }
 /// Physical migration keeps the revision, pad IDs, mapping semantics and every geometry field.
-fn footprint_target(footprint: &FootprintDefinition) -> Option<Arc<FootprintDefinition>> {
+pub(crate) fn footprint_target(footprint: &FootprintDefinition) -> Option<Arc<FootprintDefinition>> {
     if footprint.library != "starter" {
         return None;
     }
