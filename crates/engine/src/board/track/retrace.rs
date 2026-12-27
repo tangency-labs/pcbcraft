@@ -644,20 +644,28 @@ async fn grow_together(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, row
 /// failures and independently impossible solo growths are settled to a fixed point before
 /// judging mutual shrink-vs-shrink losses or joint growth conflicts, so restoring a held
 /// shrink or impossible growth immediately updates dependent attachment and clearance
-/// decisions. If a later joint growth rejection makes a mutually held shrink independently
-/// impossible, the remaining mutually held shrinks are reopened once. Every non-returning
-/// pass advances at least one row's monotone state (at most 3 steps per row), so there are
-/// at most `3 * MAX_SELECTION + 1` passes.
+/// decisions. Solo clearance failures that pass when `MutualHeld` shrinks are at preferred
+/// stay `ProvisionalHold` until those shrinks settle: truly blocked `MutualHeld` shrinks
+/// become `Permanent` (preferring blockers independent of `ProvisionalHold`), conflict-free
+/// `MutualHeld` shrinks reopen (`Reopened`), and any `ProvisionalHold` row that clears the
+/// settled copper reopens (`Reopened`) to take its target or compete symmetrically. Before
+/// returning, every unapplied eligible row refreshes its limiting stop against the final
+/// overlay so no blocker refers to a discarded intermediate width. Every non-returning pass
+/// strictly increases at least one row's monotone depth (`Active` ->
+/// `MutualHeld`/`ProvisionalHold` -> `Reopened` -> `Permanent`, at most 3 steps per row),
+/// so there are at most `3 * MAX_SELECTION + 1` passes.
 async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Active,
         MutualHeld,
+        ProvisionalHold,
         Reopened,
         Permanent,
     }
     let is_active = |state: State| matches!(state, State::Active | State::Reopened);
     let mut states = vec![State::Permanent; rows.len()];
+    let mut eligible = vec![false; rows.len()];
     for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
         yield_unit().await;
         if let Some(target) = target {
@@ -665,17 +673,20 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
                 row.stop = Some(stop.clone());
             } else if row.preferred != row.track.width_nm {
                 states[i] = State::Active;
+                eligible[i] = true;
             }
         }
     }
     loop {
         let has_shrink = rows.iter().enumerate().any(|(i, row)| is_active(states[i]) && row.preferred < row.track.width_nm);
+        let has_mutual = states.contains(&State::MutualHeld);
         if has_shrink {
             // Settle shrinking rows that lose a contact even at every neighbour's largest possible
-            // width before committing any dependent shrink or growth rejection.
+            // width (including provisionally held growths) before committing dependent rejections.
             for (i, row) in rows.iter_mut().enumerate() {
                 yield_unit().await;
-                let width = if is_active(states[i]) && row.preferred > row.track.width_nm { row.preferred } else { row.track.width_nm };
+                let can_grow = is_active(states[i]) || states[i] == State::ProvisionalHold;
+                let width = if can_grow && row.preferred > row.track.width_nm { row.preferred } else { row.track.width_nm };
                 row.install(overlay, width)?;
             }
             let mut blocked = Vec::new();
@@ -696,16 +707,17 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
                 continue;
             }
         }
-        // Install the smallest width every row can occupy in any valid exact solution:
-        // active shrinks at preferred, active growths at original width.
+        // Install the smallest width every active row can occupy in any valid exact solution:
+        // active shrinks at preferred, active growths and held/permanent rows at original width.
         for (i, row) in rows.iter_mut().enumerate() {
             yield_unit().await;
             let width = if is_active(states[i]) && row.preferred < row.track.width_nm { row.preferred } else { row.track.width_nm };
             row.install(overlay, width)?;
         }
-        // Rule out any active shrink or growth that fails clearance even in this most lenient
-        // state. Eliminating an impossible growth lowers max neighbour widths and restarts the
-        // mandatory attachment check before any mutual shrink-vs-shrink rejection.
+        // Rule out any active shrink or growth that fails clearance even in this state. When
+        // `MutualHeld` shrinks are present, recheck with them at preferred so only failures that
+        // depend on those tentative holds stay `ProvisionalHold` while intrinsic failures settle
+        // to `Permanent` immediately.
         let mut impossible = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             yield_unit().await;
@@ -716,9 +728,28 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             }
         }
         if !impossible.is_empty() {
-            for (i, stop) in impossible {
-                states[i] = State::Permanent;
-                rows[i].stop = Some(stop);
+            if has_mutual {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    yield_unit().await;
+                    if states[i] == State::MutualHeld {
+                        row.install(overlay, row.preferred)?;
+                    }
+                }
+                for (i, stop) in impossible {
+                    yield_unit().await;
+                    if let Some(real_stop) = rows[i].probe(overlay, around).clearance(rows[i].preferred, &rows[i].contacts)? {
+                        states[i] = State::Permanent;
+                        rows[i].stop = Some(real_stop);
+                    } else {
+                        states[i] = if states[i] == State::Active { State::ProvisionalHold } else { State::Permanent };
+                        rows[i].stop = Some(stop);
+                    }
+                }
+            } else {
+                for (i, stop) in impossible {
+                    states[i] = State::Permanent;
+                    rows[i].stop = Some(stop);
+                }
             }
             continue;
         }
@@ -761,30 +792,159 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             }
         }
         if rejected.is_empty() {
-            let mut settled_permanent = false;
-            for (i, row) in rows.iter_mut().enumerate() {
-                yield_unit().await;
-                if states[i] != State::MutualHeld {
-                    continue;
-                }
-                let probe = row.probe(overlay, around);
-                if let Some(stop) = probe.clearance(row.preferred, &row.contacts)?.or_else(|| probe.retain_contacts(row.preferred, &row.contacts)) {
-                    states[i] = State::Permanent;
-                    row.stop = Some(stop);
-                    settled_permanent = true;
-                }
-            }
-            if settled_permanent {
-                let mut reopened = false;
-                for (i, state) in states.iter_mut().enumerate() {
-                    if *state == State::MutualHeld {
-                        *state = State::Reopened;
-                        rows[i].stop = None;
-                        reopened = true;
+            if has_mutual {
+                let has_provisional = states.contains(&State::ProvisionalHold);
+                // Tier 1: settle `MutualHeld` shrinks that fail even if provisionally held
+                // growths eventually reach preferred.
+                if has_provisional {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if states[i] == State::ProvisionalHold && row.preferred > row.track.width_nm {
+                            row.install(overlay, row.preferred)?;
+                        }
                     }
                 }
-                if reopened {
+                let mut settled_permanent = false;
+                for (i, row) in rows.iter_mut().enumerate() {
+                    yield_unit().await;
+                    if states[i] != State::MutualHeld {
+                        continue;
+                    }
+                    let (width, contacts) = (row.preferred, &row.contacts);
+                    let probe = row.probe(overlay, around);
+                    let stop = probe.clearance(width, contacts)?.or_else(|| probe.retain_contacts(width, contacts));
+                    if let Some(stop) = stop {
+                        states[i] = State::Permanent;
+                        row.stop = Some(stop);
+                        settled_permanent = true;
+                    }
+                }
+                // Tier 2: if Tier 1 settled nothing and provisional holds exist, settle any
+                // still-mutually-conflicting shrink that fails against the actual settled copper.
+                if !settled_permanent && has_provisional {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if states[i] == State::MutualHeld {
+                            row.install(overlay, row.preferred)?;
+                        }
+                    }
+                    let mut still_mutual = vec![false; rows.len()];
+                    for (i, row) in rows.iter().enumerate() {
+                        yield_unit().await;
+                        if states[i] != State::MutualHeld {
+                            continue;
+                        }
+                        let (width, contacts) = (row.preferred, &row.contacts);
+                        let probe = row.probe(overlay, around);
+                        still_mutual[i] = probe.clearance(width, contacts)?.is_some() || probe.retain_contacts(width, contacts).is_some();
+                    }
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if states[i] == State::MutualHeld || (states[i] == State::ProvisionalHold && row.preferred > row.track.width_nm) {
+                            row.install(overlay, row.track.width_nm)?;
+                        }
+                    }
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if !still_mutual[i] {
+                            continue;
+                        }
+                        let (width, contacts) = (row.preferred, &row.contacts);
+                        let probe = row.probe(overlay, around);
+                        let stop = probe.clearance(width, contacts)?.or_else(|| probe.retain_contacts(width, contacts));
+                        if let Some(stop) = stop {
+                            states[i] = State::Permanent;
+                            row.stop = Some(stop);
+                            settled_permanent = true;
+                        }
+                    }
+                } else if has_provisional {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if states[i] == State::ProvisionalHold && row.preferred > row.track.width_nm {
+                            row.install(overlay, row.track.width_nm)?;
+                        }
+                    }
+                }
+                // Reopen any remaining `MutualHeld` shrink that is now conflict-free against the
+                // settled overlay and every other remaining `MutualHeld` shrink.
+                let mut freed_mutual = Vec::new();
+                if states.contains(&State::MutualHeld) {
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if states[i] == State::MutualHeld {
+                            row.install(overlay, row.preferred)?;
+                        }
+                    }
+                    for (i, row) in rows.iter().enumerate() {
+                        yield_unit().await;
+                        if states[i] != State::MutualHeld {
+                            continue;
+                        }
+                        let (width, contacts) = (row.preferred, &row.contacts);
+                        let probe = row.probe(overlay, around);
+                        if probe.clearance(width, contacts)?.is_none() && probe.retain_contacts(width, contacts).is_none() {
+                            freed_mutual.push(i);
+                        }
+                    }
+                    for (i, row) in rows.iter_mut().enumerate() {
+                        yield_unit().await;
+                        if states[i] == State::MutualHeld {
+                            row.install(overlay, row.track.width_nm)?;
+                        }
+                    }
+                    for &i in &freed_mutual {
+                        states[i] = State::Reopened;
+                        rows[i].stop = None;
+                    }
+                }
+                if settled_permanent || !freed_mutual.is_empty() {
                     continue;
+                }
+            }
+            // Retry provisionally held rows whose clearance is now satisfied against the settled
+            // shrinks (lowering active growths to original width so reopened growths compete
+            // symmetrically with them in the next pass).
+            if states.contains(&State::ProvisionalHold) {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    yield_unit().await;
+                    if is_active(states[i]) && row.preferred > row.track.width_nm {
+                        row.install(overlay, row.track.width_nm)?;
+                    }
+                }
+                let mut freed_provisional = Vec::new();
+                for (i, row) in rows.iter().enumerate() {
+                    yield_unit().await;
+                    if states[i] == State::ProvisionalHold && row.probe(overlay, around).clearance(row.preferred, &row.contacts)?.is_none() {
+                        freed_provisional.push(i);
+                    }
+                }
+                if !freed_provisional.is_empty() {
+                    for i in freed_provisional {
+                        states[i] = State::Reopened;
+                        rows[i].stop = None;
+                    }
+                    continue;
+                }
+                for (i, row) in rows.iter_mut().enumerate() {
+                    yield_unit().await;
+                    if is_active(states[i]) && row.preferred > row.track.width_nm {
+                        row.install(overlay, row.preferred)?;
+                    }
+                }
+            }
+            // Refresh stops for unapplied eligible rows against the final settled overlay so no
+            // blocker refers to a discarded intermediate width.
+            for (i, row) in rows.iter_mut().enumerate() {
+                yield_unit().await;
+                if !eligible[i] || row.width_nm == row.preferred {
+                    continue;
+                }
+                let (width, contacts) = (row.preferred, &row.contacts);
+                let probe = row.probe(overlay, around);
+                let stop = probe.clearance(width, contacts)?.or_else(|| probe.shrink_stop(width, contacts));
+                if let Some(stop) = stop {
+                    row.stop = Some(stop);
                 }
             }
             return Ok(());
