@@ -121,20 +121,9 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             }),
         )
         .unwrap();
-    let rev = h.state().session.revision();
-    h.state_mut()
-        .session
-        .apply(
-            ADD_TRACKS,
-            &json!({
-                "layer": front.to_string(),
-                "width_nm": 250_000,
-                "points": [Point { x_nm: 9_000_000, y_nm: 3_000_000 }, Point { x_nm: 13_000_000, y_nm: 3_000_000 }],
-                "expected_revision": rev
-            }),
-        )
-        .unwrap();
-    // Add a second Bottom pour touching a same-net via (direct_via == true) on the right split group.
+    // Place a same-net via first, then route a Top track from that via across the hole into
+    // [12..14] so [12..14] reaches the right split group indirectly (no direct pad or via),
+    // while Bottom [7..11] directly contacts the via.
     let net_target = {
         let p = h.state().session.project().unwrap();
         let v = p.board_view(p.board_target().unwrap()).unwrap();
@@ -163,6 +152,19 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
         .apply(
             ADD_VIA,
             &json!({"at": {"x_nm": 9_000_000, "y_nm": 4_000_000}, "target": net_target, "expected_revision": rev}),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_TRACKS,
+            &json!({
+                "layer": front.to_string(),
+                "width_nm": 250_000,
+                "points": [Point { x_nm: 9_000_000, y_nm: 4_000_000 }, Point { x_nm: 13_000_000, y_nm: 4_000_000 }],
+                "expected_revision": rev
+            }),
         )
         .unwrap();
 
@@ -485,11 +487,11 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(vis[0].x_nm <= top_entries[0].location.x_nm && top_entries[0].location.x_nm <= vis[1].x_nm);
     assert!(vis[0].y_nm <= top_entries[0].location.y_nm && top_entries[0].location.y_nm <= vis[1].y_nm);
 
-    // Narrow layout: DRC card + Pour Inspector cover the narrow canvas -> defers frame with cue,
-    // then frames outside panels once widened!
+    // Narrow layout: panels cover the narrow canvas -> defers frame with cue, then frames outside
+    // panels once widened!
     h.state_mut().views.active.camera.set_mirrored(false);
     run_drc_to_completion(&mut h);
-    h.set_size(egui::vec2(540.0, 420.0));
+    h.set_size(egui::vec2(240.0, 420.0));
     h.run();
     assert!(h.state_mut().focus_pour_island(top_entries[1].target.clone(), true));
     h.run();
@@ -656,24 +658,16 @@ fn invalidation_across_removed_pending_refill_board_switch_undo_and_redo() {
     assert_eq!(h.state().views.active.board.pour_inspector.focused_island, None, "redo must invalidate focused island");
     assert!(!h.state_mut().focus_pour_island(undo_target, false));
 
-    // (d) Board switching: add a second board, switch active board -> old target rejected cleanly!
+    // (d) Board switching: switch to a different board -> old target rejected cleanly!
     h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
     h.run();
     let board1_target = h.state().views.active.board.pour_inspector.island_entries()[0].target.clone();
     assert!(h.state_mut().focus_pour_island(board1_target.clone(), false));
     h.run();
 
-    let rev = h.state().session.revision();
-    h.state_mut().session.apply("pcb.create_board", &json!({"expected_revision": rev})).unwrap();
-    let board2 = h
-        .state()
-        .session
-        .project()
-        .unwrap()
-        .boards()
-        .find(|b| b.target != target_board)
-        .expect("second board")
-        .target;
+    h.state_mut().run("project.new", &json!({"name": "Aux Board", "create_board": true}));
+    let board2 = h.state().session.project().unwrap().board_target().unwrap();
+    assert_ne!(board2, target_board);
     h.state_mut().views.active.board.target = Some(board2);
     h.run();
     assert_eq!(h.state().views.active.board.pour_inspector.focused_island, None, "board switch must clear old island focus");

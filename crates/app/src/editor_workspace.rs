@@ -2213,14 +2213,24 @@ impl PcbApp {
         if board && board_panel.is_some() {
             use pcbcraft_chrome::workspace::panels::Position;
             let mut drc_area = area;
-            let bottom = slot_panels
+            let right_panels: Vec<Rect> = slot_panels
                 .iter()
                 .zip(cards)
                 .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
-                .map(|(_, rect)| rect.bottom())
-                .reduce(f32::max);
-            if let Some(bottom) = bottom {
-                drc_area.min.y = bottom + if compact { 0. } else { 8. };
+                .map(|(_, rect)| rect)
+                .collect();
+            if let Some(bottom) = right_panels.iter().map(|rect| rect.bottom()).reduce(f32::max) {
+                let below_top = bottom + if compact { 0. } else { 8. };
+                if area.bottom() - below_top >= 220.0 {
+                    drc_area.min.y = below_top;
+                } else if let Some(right_edge) = right_panels.iter().map(|rect| rect.left()).reduce(f32::min) {
+                    let beside_right = right_edge - if compact { 0. } else { 8. };
+                    if beside_right - area.left() >= 300.0 {
+                        drc_area.max.x = beside_right;
+                    } else {
+                        drc_area.min.y = below_top;
+                    }
+                }
             }
             let target = self.views.active.board.target;
             let view = self.views.active.id();
