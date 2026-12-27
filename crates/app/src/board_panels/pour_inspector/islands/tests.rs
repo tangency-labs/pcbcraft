@@ -786,7 +786,7 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
     h.get_by_label("Collapse Properties").click();
     h.run();
-    h.set_size(egui::vec2(720.0, 360.0));
+    h.set_size(egui::vec2(720.0, 440.0));
     h.run();
     assert!(!h.state().views.active.board.pour_inspector.open);
     let narrow_entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
@@ -1173,7 +1173,7 @@ fn skipped_and_mixed_ambiguous_zones_surface_incomplete_diagnostics_without_fals
         .session
         .apply(
             ADD_DRAWING,
-            &json!({"layer": outline_layer.to_string(), "points": rect_mm(-20, 20, -20, 20), "closed": true, "width_nm": 150_000, "expected_revision": rev}),
+            &json!({"layer": outline_layer.to_string(), "points": rect_mm(-20, 20, -20, 20), "closed": true, "expected_revision": rev}),
         )
         .unwrap();
     let rev = h.state().session.revision();
