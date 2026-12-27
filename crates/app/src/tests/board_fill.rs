@@ -200,6 +200,7 @@ fn retained_connectivity_canvas_matches_on_native_and_worker_refill() {
 
 /// CPU layout rendering (`pcb.render_layout`) must repeat both floating and split warning patterns
 /// even on islands several 16-pixel tiles above and left of canvas center (negative UVs).
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn retained_connectivity_offscreen_render_repeats_both_warning_patterns_at_negative_uvs() {
     use pcbcraft_engine::board::fill::IslandStatus;
@@ -238,8 +239,8 @@ fn retained_connectivity_offscreen_render_repeats_both_warning_patterns_at_negat
             assert_eq!(island.region.contains([min_x + dx, max_y + dy]).unwrap(), Some(true), "{status:?}");
         }
         let region = [Point { x_nm: min_x - 500_000, y_nm: max_y - 4_500_000 }, Point { x_nm: min_x + 15_500_000, y_nm: max_y + 7_500_000 }];
-        let layout = crate::board_canvas::LayoutView { region: Some(region), layers: Some(vec![front]), bottom: false, dark: true };
-        let snapshot = crate::board_canvas::render_layout(view, &layout, [640, 480]).unwrap();
+        let layout = crate::layout_snapshot::LayoutView { region: Some(region), layers: Some(vec![front]), bottom: false, dark: true };
+        let snapshot = crate::layout_snapshot::render_layout(view, &layout, [640, 480]).unwrap();
         // Sample a 48 × 48 px (3 × 3 tile) block inside the patch at [56..104] × [96..144].
         let mut tile = Vec::with_capacity(16 * 16);
         for dy in 0..16_u32 {
