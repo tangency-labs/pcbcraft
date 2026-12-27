@@ -271,12 +271,8 @@ fn expanded_where_used_distinguishes_same_address_items_by_kind_in_narrow_previe
     let ctx = egui::Context::default();
     app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
     let view = app.views.active.id().0;
-    app.run_window_command(
-        &ctx,
-        "app.library_browse",
-        &json!({"view":view,"scope":"sources","source":"shared-kind","type":1,"item":"shared-item"}),
-    )
-    .unwrap();
+    app.run_window_command(&ctx, "app.library_browse", &json!({"view":view,"scope":"sources","source":"shared-kind","type":1,"item":"shared-item"}))
+        .unwrap();
     let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(620., 600.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     click(&mut h, "Preview");
@@ -288,11 +284,7 @@ fn expanded_where_used_distinguishes_same_address_items_by_kind_in_narrow_previe
 
     let ctx = h.ctx.clone();
     h.state_mut()
-        .run_window_command(
-            &ctx,
-            "app.library_browse",
-            &json!({"view":view,"scope":"sources","source":"shared-kind","type":2,"item":"shared-item"}),
-        )
+        .run_window_command(&ctx, "app.library_browse", &json!({"view":view,"scope":"sources","source":"shared-kind","type":2,"item":"shared-item"}))
         .unwrap();
     h.run();
     click(&mut h, "Expand");
