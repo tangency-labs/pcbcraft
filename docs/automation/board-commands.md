@@ -274,6 +274,26 @@ This covers marked test-point export and geometric probe access, not per-net
 coverage, copper exposure, or assembly variants. It does not generate a
 bare-board electrical netlist.
 
+## Test-point plot
+
+Run **Plot Test Points** in command search or execute `pcb.export_test_point_plot`
+with the board UUID and `purpose` (`assembly` or `fabrication`). It uses the
+[report](#test-point-csv-and-json-report) positions and default checks without
+editing the project. Mark at least one point for that purpose first. The same
+baseline and placement-origin requirements as the report apply.
+
+The vector PDF shows closed board outlines when available and a dot at each probe
+center. Only sides with marks get a page, top first. The bottom view mirrors X
+as seen from below. A `both` mark appears on both pages but is one report row.
+The pages share a scale fitted to the board and marks, not a 1:1 print scale.
+
+The reply includes `revision`, `file` (`name`, `encoding: "base64"`, `contents`),
+`sides` (`front` and/or `back`) and `points` (dot counts in page order). Save the
+decoded file as the suggested `…-test-points.pdf`. Live MCP replies are limited
+to 16 MiB, including base64 encoding and the JSON reply envelope; if a live call
+returns `cap_exceeded`, use **Plot Test Points** in the desktop editor or run
+`pcb.export_test_point_plot` in a headless session.
+
 ## Via protection
 
 Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
@@ -392,6 +412,8 @@ The rules, in this order, are:
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
   listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Power-symbol terminals name the net and do not count as drivers, even when
+  declared as `power_out`. Ordinary component `power_out` pins still count.
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
