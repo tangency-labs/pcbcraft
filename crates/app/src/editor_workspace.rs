@@ -2245,17 +2245,19 @@ impl PcbApp {
             // Respect the same window-edge vs focused-pane preference as the other cards.
             let drc = &mut self.views.active.board.drc;
             drc.canvas = panel_canvas;
-            let side = drc.panel.position();
-            let mut drc_area = panel_canvas;
-            let bottom = slot_panels
-                .iter()
-                .zip(cards)
-                .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
-                .map(|(_, rect)| rect.bottom())
-                .reduce(f32::max);
-            if let Some(bottom) = bottom {
-                drc_area.min.y = bottom + if compact { 0. } else { 8. };
-            }
+            let below_cards = |mut canvas: Rect, side: Position| {
+                let bottom = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
+                    .map(|(_, rect)| rect.bottom())
+                    .reduce(f32::max);
+                if let Some(bottom) = bottom {
+                    canvas.min.y = bottom + if compact { 0. } else { 8. };
+                }
+                canvas
+            };
+            let drc_area = below_cards(panel_canvas, drc.panel.position());
             let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
@@ -2291,9 +2293,10 @@ impl PcbApp {
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
             let verification_area = if self.views.active.board.reference_check.open || self.views.active.board.compare.open {
-                crate::workspace_panels::verification_area(area, drc_area, &covered)
+                // Reference Copper and Compare dock on the right regardless of DRC's saved position.
+                crate::workspace_panels::verification_area(area, below_cards(area, Position::Right), &covered)
             } else {
-                drc_area
+                area
             };
             #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.open

@@ -951,6 +951,40 @@ fn board_verification_follows_each_right_docked_card() {
     }
 }
 
+/// Closing a floating or left-docked DRC must not move either verification card out of its right-hand slot.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn verification_dock_ignores_closed_drc_position() {
+    for position in [Position::Floating, Position::Left] {
+        let mut h = fixture(true);
+        let app = h.state_mut();
+        app.browser.open = false;
+        let view = &mut app.views.active;
+        view.filters_open = false;
+        view.panels[LAYERS].want_full_height();
+        view.panels[PROPERTIES].set_position(Position::Right, None);
+        view.board.drc.open = true;
+        view.board.drc.panel.set_position(position, None);
+        h.set_size(egui::vec2(1100., 900.));
+        h.run();
+        click_tab(&mut h, "Analyze");
+        click_ribbon(&mut h, "Check retained zone copper below or above one straight track", "Checks", "Reference copper");
+        let check = |h: &Harness<'_, PcbApp>, rect: egui::Rect| {
+            let properties = card_rect(h, "Move Properties");
+            let drc = &h.state().views.active.board.drc;
+            assert!(!drc.open);
+            assert_eq!(drc.panel.position(), position);
+            assert!(rect.is_positive() && rect.top() >= properties.bottom() - 0.5, "{position:?}: {properties:?} {rect:?}");
+        };
+        check(&h, h.state().views.active.board.reference_check.rect);
+        let ctx = h.ctx.clone();
+        let id = h.state().views.active.id();
+        h.state_mut().compare_board(&ctx, id, None).unwrap();
+        h.run();
+        check(&h, h.state().views.active.board.compare.rect.unwrap());
+    }
+}
+
 /// Saving and recovering arrangements must leave the legacy copy and rejected settings intact.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
