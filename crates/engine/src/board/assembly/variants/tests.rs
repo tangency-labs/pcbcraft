@@ -2163,16 +2163,16 @@ fn fallback_names_and_shared_short_ids_remain_distinct() {
 
 #[test]
 fn export_variant_preserves_typed_command_errors() {
-    let mut s = valued().s;
-    create(&mut s, LITE, "Lite");
-    let project = s.project().unwrap();
+    let mut f = valued();
+    create(&mut f.s, LITE, "Lite");
+    let project = f.s.project().unwrap();
     assert_eq!(project.export_variant("Lite").unwrap().id, LITE);
     assert_eq!(project.export_variant(&LITE.to_string()).unwrap().id, LITE);
     assert!(matches!(project.export_variant("Missing"), Err(CommandError::InvalidParams(message)) if message.contains("Missing")));
 
-    let component = s.project().unwrap().components().next().unwrap().id();
-    let symbol = s.project().unwrap().symbols().iter().find(|symbol| symbol.component_id() == component).unwrap().id();
-    populate(&mut s, LITE, json!({component: false}));
-    apply(&mut s, DELETE_SYMBOL, json!({"symbol": symbol}));
-    assert!(matches!(s.project().unwrap().export_variant("Lite"), Err(CommandError::Unavailable(message)) if message.contains("Lite")));
+    let r3_symbol = f.symbols[4].clone();
+    let r3 = component_of(&f.s, &r3_symbol);
+    populate(&mut f.s, LITE, json!({r3: false}));
+    apply(&mut f.s, DELETE_SYMBOL, json!({"symbol": r3_symbol}));
+    assert!(matches!(f.s.project().unwrap().export_variant("Lite"), Err(CommandError::Unavailable(message)) if message.contains("Lite")));
 }
