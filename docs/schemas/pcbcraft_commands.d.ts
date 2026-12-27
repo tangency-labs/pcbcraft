@@ -3967,6 +3967,8 @@ export interface CommandSignatures {
       "command": "schematic.cut";
       "params": {
         "items": {
+          "bus_entries"?: Array<string>;
+          "buses"?: Array<string>;
           "graphics"?: Array<string>;
           "net_labels"?: Array<string>;
           "no_connects"?: Array<({
@@ -3989,6 +3991,8 @@ export interface CommandSignatures {
       "command": "schematic.delete_items";
       "params": {
         "items": {
+          "bus_entries"?: Array<string>;
+          "buses"?: Array<string>;
           "graphics"?: Array<string>;
           "net_labels"?: Array<string>;
           "no_connects"?: Array<({
@@ -6104,6 +6108,8 @@ export interface CommandSignatures {
   "schematic.capture_block"(options: {
     "expected_revision": number;
     "items"?: {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6128,6 +6134,8 @@ export interface CommandSignatures {
   "schematic.clean_up_wires"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6166,6 +6174,8 @@ export interface CommandSignatures {
   "schematic.copy"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6194,6 +6204,8 @@ export interface CommandSignatures {
   "schematic.cut"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6238,6 +6250,8 @@ export interface CommandSignatures {
   "schematic.delete_items"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6507,6 +6521,8 @@ export interface CommandSignatures {
   "schematic.heal_wires"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6599,6 +6615,8 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6635,6 +6653,8 @@ export interface CommandSignatures {
     "dy_nm": number;
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6929,6 +6949,8 @@ export interface CommandSignatures {
   "schematic.preview_split_sheet"(options: {
     "expected_revision"?: number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6950,6 +6972,8 @@ export interface CommandSignatures {
   "schematic.preview_wire_cleanup"(options: {
     "expected_revision"?: number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -7217,6 +7241,8 @@ export interface CommandSignatures {
   "schematic.set_wires_locked"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -7247,6 +7273,8 @@ export interface CommandSignatures {
   "schematic.split_sheet"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -7605,6 +7633,8 @@ export interface CommandSignatures {
   /** Window command. */
   "view.select"(options: {
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
