@@ -107,6 +107,7 @@ pub fn check_library_adoption_reply_size(request: &Value, report: &Value, extra_
         )
     })
 }
+
 /// Count the serialized result, envelope and warnings before sending a large read-only
 /// report. Keep the transport limit out of desktop file saves and headless commands.
 fn check_report_reply_size(id: &str, request: &Value, reply: &Value, max_bytes: usize) -> Result<(), Failure> {

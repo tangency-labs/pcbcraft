@@ -2503,6 +2503,7 @@ impl PcbApp {
         };
         pending.request.answer(result);
     }
+
     /// Recognize read-only netlist comparisons so parsing, export and full-tree assembly run off
     /// the editor thread.
     pub(super) fn defer_netlist_comparison(&self, body: &Value) -> bool {
@@ -3414,6 +3415,7 @@ mod tests {
             assert!(is_copper_job(&body) && is_deferred_job(&body), "{command}");
         }
     }
+
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
     /// may already have run, is closed without one so the client reports `no_reply` (#794).
     #[test]
@@ -6052,6 +6054,7 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
     }
+
     /// Poll `poll_remote_block` in a tight bounded loop until the deferred block reply arrives.
     fn poll_block_until_reply(app: &mut PcbApp, ctx: &egui::Context, reply: &Receiver<Value>) -> Value {
         let deadline = Instant::now() + Duration::from_secs(5);
