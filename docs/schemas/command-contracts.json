@@ -1649,6 +1649,18 @@
     "library.generate_land_pattern_footprint": {
       "params": {
         "additionalProperties": false,
+        "oneOf": [
+          {
+            "required": [
+              "input"
+            ]
+          },
+          {
+            "required": [
+              "preset"
+            ]
+          }
+        ],
         "properties": {
           "footprint": {
             "additionalProperties": false,
@@ -1862,10 +1874,45 @@
               ]
             },
             "type": "object"
+          },
+          "preset": {
+            "additionalProperties": false,
+            "properties": {
+              "density": {
+                "enum": [
+                  "a",
+                  "b",
+                  "c"
+                ],
+                "type": "string"
+              },
+              "fabrication_tolerance_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              },
+              "id": {
+                "maxLength": 64,
+                "minLength": 1,
+                "pattern": "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$",
+                "type": "string"
+              },
+              "placement_tolerance_nm": {
+                "maximum": 100000000,
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "id",
+              "density",
+              "fabrication_tolerance_nm",
+              "placement_tolerance_nm"
+            ],
+            "type": "object"
           }
         },
         "required": [
-          "input",
           "footprint"
         ],
         "type": "object"
@@ -1972,6 +2019,14 @@
           "assertion",
           "assertion_revision"
         ],
+        "type": "object"
+      }
+    },
+    "library.land_pattern_presets": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       }
     },
@@ -2293,6 +2348,51 @@
         "required": [
           "instances",
           "expected_revision"
+        ],
+        "type": "object"
+      }
+    },
+    "library.preview_bsdl": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "footprints": {
+            "additionalProperties": {
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "library": {
+                  "maxLength": 64,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "revision": {
+                  "maximum": 4294967295,
+                  "minimum": 1,
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "library",
+                "id",
+                "revision"
+              ],
+              "type": "object"
+            },
+            "maxProperties": 64,
+            "type": "object"
+          },
+          "text": {
+            "maxLength": 1048576,
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
         ],
         "type": "object"
       }
@@ -12270,6 +12370,19 @@
             "minimum": 0,
             "type": "integer"
           },
+          "fabrication_profile": {
+            "required": [
+              "format",
+              "id",
+              "revision",
+              "name",
+              "version_date",
+              "provenance",
+              "units",
+              "constraints"
+            ],
+            "type": "object"
+          },
           "fingerprint": {
             "pattern": "^[0-9a-f]{32}$",
             "type": "string"
@@ -21489,6 +21602,24 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "bus_entries": {
+                            "items": {
+                              "pattern": "^bus-entry-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 512,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "buses": {
+                            "items": {
+                              "pattern": "^bus-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 256,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "graphics": {
                             "items": {
                               "pattern": "^graphic-[1-9][0-9]*$",
@@ -21619,6 +21750,24 @@
                       "items": {
                         "additionalProperties": false,
                         "properties": {
+                          "bus_entries": {
+                            "items": {
+                              "pattern": "^bus-entry-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 512,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "buses": {
+                            "items": {
+                              "pattern": "^bus-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 256,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "graphics": {
                             "items": {
                               "pattern": "^graphic-[1-9][0-9]*$",
@@ -36165,6 +36314,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -36308,6 +36475,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -36511,6 +36696,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -36670,6 +36873,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -36899,6 +37120,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -37740,6 +37979,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -38234,6 +38491,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -38416,6 +38691,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -39859,6 +40152,14 @@
         "type": "object"
       }
     },
+    "schematic.power_tree": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      }
+    },
     "schematic.prepare_text_paste": {
       "params": {
         "additionalProperties": false,
@@ -39926,6 +40227,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -40044,6 +40363,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -41383,6 +41720,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -41555,6 +41910,24 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "pattern": "^bus-entry-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "pattern": "^bus-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "pattern": "^graphic-[1-9][0-9]*$",
@@ -45344,6 +45717,22 @@
           "items": {
             "additionalProperties": false,
             "properties": {
+              "bus_entries": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 512,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "buses": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 256,
+                "type": "array",
+                "uniqueItems": true
+              },
               "graphics": {
                 "items": {
                   "type": "string"

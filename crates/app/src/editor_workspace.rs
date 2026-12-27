@@ -731,7 +731,6 @@ impl EditorViews {
                     local.retain(&current);
                     view.inspection.clear();
                     view.schematic.selected_hierarchy = None;
-                    view.schematic.selected_bus = None;
                     view.schematic.selected_leg = None;
                     // Frame a real unit after layout, not empty space between distant units.
                     if let Some(id) = local.symbols.iter().next() {
@@ -767,7 +766,6 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
-        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -2233,6 +2231,14 @@ impl PcbApp {
             };
         }
         cards[BROWSER] = covered[0];
+        let mut docked_tree = None;
+        if project_focus && !board {
+            let rect = self.power_tree_card(ui, area, &covered);
+            covered.push(rect);
+            if self.power_tree.is_docked() && rect.is_positive() {
+                docked_tree = Some(rect);
+            }
+        }
         // Everything appended after the movable cards is reserved workspace UI.
         let reserved_start = covered.len();
 
@@ -2245,17 +2251,19 @@ impl PcbApp {
             // Respect the same window-edge vs focused-pane preference as the other cards.
             let drc = &mut self.views.active.board.drc;
             drc.canvas = panel_canvas;
-            let side = drc.panel.position();
-            let mut drc_area = panel_canvas;
-            let bottom = slot_panels
-                .iter()
-                .zip(cards)
-                .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
-                .map(|(_, rect)| rect.bottom())
-                .reduce(f32::max);
-            if let Some(bottom) = bottom {
-                drc_area.min.y = bottom + if compact { 0. } else { 8. };
-            }
+            let below_cards = |mut canvas: Rect, side: Position| {
+                let bottom = slot_panels
+                    .iter()
+                    .zip(cards)
+                    .filter(|(panel, rect)| panel.position() == side && side != Position::Floating && rect.is_positive())
+                    .map(|(_, rect)| rect.bottom())
+                    .reduce(f32::max);
+                if let Some(bottom) = bottom {
+                    canvas.min.y = bottom + if compact { 0. } else { 8. };
+                }
+                canvas
+            };
+            let drc_area = below_cards(panel_canvas, drc.panel.position());
             let target = self.views.active.board.target;
             let view = self.views.active.id();
             if self.views.active.board.drc.refresh_hidden_layers_hint(
@@ -2291,9 +2299,10 @@ impl PcbApp {
             covered.push(self.views.active.board.drc.rect);
             #[cfg(not(target_arch = "wasm32"))]
             let verification_area = if self.views.active.board.reference_check.open || self.views.active.board.compare.open {
-                crate::workspace_panels::verification_area(area, drc_area, &covered)
+                // Reference Copper and Compare dock on the right regardless of DRC's saved position.
+                crate::workspace_panels::verification_area(area, below_cards(area, Position::Right), &covered)
             } else {
-                drc_area
+                area
             };
             #[cfg(not(target_arch = "wasm32"))]
             if self.views.active.board.reference_check.open
@@ -2355,6 +2364,7 @@ impl PcbApp {
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        docked.extend(docked_tree);
         if let Some((_, rect)) = catalog {
             docked.push(rect);
         }
@@ -2622,7 +2632,6 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
-                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,

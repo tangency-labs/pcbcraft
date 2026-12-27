@@ -97,6 +97,38 @@ fn select_all_shortcut_selects_mixed_schematic_items_through_filters() {
     }
 }
 
+/// Select All takes buses and bus entries into the shared selection (#1901), the Wires filter
+/// governs them as it governs wires, and Delete removes them with everything else in one undo step.
+#[test]
+fn select_all_includes_buses_and_entries() {
+    let mut h = fixture();
+    let g = GRID_NM;
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::buses::DRAW, &json!({"points":[{"x_nm":-20*g,"y_nm":-20*g},{"x_nm":20*g,"y_nm":-20*g}],"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::buses::PLACE_ENTRY, &json!({"x_nm":0,"y_nm":-20*g,"direction":"down_right","expected_revision":revision}));
+    h.run();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.state_mut().select_all_schematic();
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.buses.len(), selection.bus_entries.len()), (1, 1));
+    assert_eq!(h.state().views.active.schematic.selected_bus(), None);
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"wires":false})).unwrap();
+    let selection = &h.state().views.active.schematic.selection;
+    assert!(selection.buses.is_empty() && selection.bus_entries.is_empty() && selection.wires.is_empty());
+    h.state_mut().set_selection_filters(view, &json!({"wires":true})).unwrap();
+    h.state_mut().select_all_schematic();
+    h.state_mut().delete_selection();
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let project = h.state().session.project().unwrap();
+    assert!(project.buses().is_empty() && project.bus_entries().is_empty() && project.wires().is_empty());
+    h.state_mut().run("edit.undo", &json!({}));
+    let project = h.state().session.project().unwrap();
+    assert_eq!((project.buses().len(), project.bus_entries().len(), project.wires().len()), (1, 1, 1));
+}
+
 /// Text fields, dialogs and active canvas gestures keep their input; Select All must not
 /// replace a partial selection or publish the property draft while those owners are active.
 #[test]

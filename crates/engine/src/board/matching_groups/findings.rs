@@ -138,6 +138,21 @@ impl<'a> BoardView<'a> {
 }
 
 impl Evaluation<'_> {
+    /// Net and pair measurements resolve board names before checking topology. Use those
+    /// names even when there are no route objects or end pads to put on the wire finding.
+    pub(crate) fn member_matches_net(&self, finding: &Violation, names: &BTreeSet<String>) -> bool {
+        let Some((_, Some(member))) = finding.matching_group() else { return false };
+        let Some(length) = self.lengths.get(&member) else { return false };
+        match member {
+            Member::Net { .. } => length.name.as_ref().is_some_and(|name| names.contains(name)),
+            Member::Pair { .. } => length.pair.as_ref().is_some_and(|pair| {
+                ["positive", "negative"].into_iter().any(|side| pair[side]["net_name"].as_str().is_some_and(|name| names.contains(name)))
+            }),
+            // Paths have authored endpoints rather than a declared net.
+            Member::Path { .. } => false,
+        }
+    }
+
     /// Give `sink` the design check findings of every group, group by group in board order and
     /// in the same order on every call: a member outside its group's length tolerance
     /// ([`Kind::MatchingGroupLength`]), a pair member over the group's skew limit

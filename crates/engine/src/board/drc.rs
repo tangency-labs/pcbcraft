@@ -777,16 +777,18 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        // The synchronous and resumable checkers can emit different kinds in different
-        // phases. Only earlier matches of this kind can break a tie in the canonical key.
-        let ordinal = self.counts.get(&violation.kind).copied().unwrap_or_default();
-        self.push_ordered(violation, ordinal);
+        self.collect(violation, None, None);
     }
 
     /// Compact-cursor kinds (`SolderMaskBridge`, `JumperNets`) use a snapshot-local component
     /// ordinal so a compact cursor can recover the item tie-breaker before streaming findings
     /// of that kind. Findings covered by board waivers are set aside here for all kinds.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        self.collect(violation, Some(ordinal), None);
+    }
+
+    /// Matching groups can supply net names independently of the finding's physical addresses.
+    fn collect(&mut self, violation: Violation, ordinal: Option<usize>, groups: Option<&super::matching_groups::findings::Evaluation<'_>>) {
         let Some(violation) = self.waivers.take(violation) else { return };
         *self.overall_counts.entry(violation.kind).or_default() += 1;
         if let Some(filter) = &self.filter {
@@ -799,10 +801,14 @@ impl Findings {
             if !filter.nets.is_empty()
                 && !violation.items.iter().any(|id| self.net_items.contains(id))
                 && !violation.nets.iter().any(|net| filter.nets.contains(&net.name))
+                && !groups.is_some_and(|groups| groups.member_matches_net(&violation, &filter.nets))
             {
                 return;
             }
         }
+        // The synchronous and resumable checkers can emit different kinds in different
+        // phases. Only earlier matches of this kind can break a tie in the canonical key.
+        let ordinal = ordinal.unwrap_or_else(|| self.counts.get(&violation.kind).copied().unwrap_or_default());
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
@@ -1411,7 +1417,7 @@ impl BoardView<'_> {
                 }
             });
         }
-        evaluation.for_each_finding(&mut |violation: Violation| found.push(violation));
+        evaluation.for_each_finding(&mut |violation| found.collect(violation, None, Some(evaluation)));
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
@@ -2727,6 +2733,12 @@ impl Outline {
         self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))
     }
 
+    /// The outline edges [`Self::allows_copper`] measures one contour against: none when it
+    /// answers without a scan, for a failed cut-out profile or no closed outline.
+    pub(super) fn copper_scan_edges(&self) -> usize {
+        if self.cutout_error.is_some() || self.polygons.is_empty() { 0 } else { self.edges.len() }
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.cutout_error.is_some() {
@@ -3073,12 +3085,20 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint", "kinds", "nets", "severities"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile", "kinds", "nets", "severities"] {
                 fields.remove(name);
             }
         }
         let page = Page::from_params(params)?;
-        Ok((view, view.resolve_rules(&overrides)?, page, Filter::from_params(params)?))
+        let mut effective = view.resolve_rules(&overrides)?;
+        if let Some(document) = params.get("fabrication_profile") {
+            let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
+            tighten_minimums(&mut effective, &profile);
+            if view.authored_rules().is_some() {
+                effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        Ok((view, effective, page, Filter::from_params(params)?))
     }
 }
 
@@ -3132,6 +3152,28 @@ mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod capability;
+
+/// Apply only the profile entries that correspond to hard design-rule minimums.
+fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
+    use capability::{Limit, Wanted};
+    let rules = &mut effective.values;
+    for (field, minimum, entry) in [
+        ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
+        ("min_track_width_nm", &mut rules.min_track_width_nm, Limit::TraceWidth),
+        ("edge_clearance_nm", &mut rules.edge_clearance_nm, Limit::CopperToEdge),
+        ("min_via_diameter_nm", &mut rules.min_via_diameter_nm, Limit::ViaLand),
+        ("min_annular_ring_nm", &mut rules.min_annular_ring_nm, Limit::AnnularRing),
+    ] {
+        if let Some(Wanted::Length(limit)) = entry.of(profile)
+            && limit > *minimum
+        {
+            *minimum = limit;
+            effective
+                .sources
+                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
+        }
+    }
+}
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

@@ -479,9 +479,9 @@ The move and disconnection share one undo step; placing a replacement at the vac
 pins connects it to the preserved wire ends.
 
 With multiple items selected, **M** moves the selection while disconnecting contacts
-to unselected objects. Selected symbols, wire routes and named-net labels move
-together; connections within the selection remain intact, and no-connect markers
-follow their selected owners. Unselected wires stay in place. **G** grabs the group
+to unselected objects. Selected symbols, wire routes, named-net labels, buses and
+bus entries move together; connections within the selection remain intact, and
+no-connect markers follow their selected owners. Unselected wires stay in place. **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
 A wire that stretches keeps any unselected label or power pin along its route: the
@@ -528,9 +528,16 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+undriven inputs, conflicting drivers, open-collector or open-emitter nets without a pull resistor,
+[pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
+For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
+symbol with a resistor simulation model connecting the net to a power symbol or a net with a
+`power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
+Resistor arrays and other custom symbols without a resistor simulation model still warn, and rail
+polarity and do-not-populate are not checked; use **Show** to navigate to an open pin and
+**Waive…** to accept the finding.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
@@ -539,6 +546,9 @@ the severity, conflicting types, net, endpoint count and reason; hover over it f
 The report also includes the participating pins or interfaces. Parent sheet-pin
 mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
+
+**Analyze → Power Tree** opens a card that follows each supply through its converters to
+its loads. Click a part in it to find it on the schematic. See [Power tree](schematic/power-tree.md).
 
 ### Wires
 
@@ -903,7 +913,10 @@ The center is snapped so pins and wire corners stay on the grid; symbols
 mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
-with a message instead of joining the two nets; reroute that wire first. With a
+with a message instead of joining the two nets; reroute that wire first. A
+rotation or mirror that would lay a following wire along a wire of another net,
+or across a pin of another net, is refused the same way, since healing would
+later join the overlapping wires. With a
 symbol selected, **E** opens its expanded properties and **Delete** removes it.
 Each attached wire stays and ends where the symbol's pin was, still connected at
 its other end, so a replacement can be placed without redrawing the wiring.
