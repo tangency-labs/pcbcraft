@@ -176,6 +176,8 @@ pub(crate) enum Click {
     ToolAction(ToolAction, egui::Context),
     /// Open the library symbol pinned by this placed symbol beside the schematic.
     EditLibrarySymbol(String, egui::Context),
+    /// Copy the symbol shared by these placed symbols into a Project-only draft for their part instances.
+    EditSymbolInProject(Vec<String>),
     GrabField(fields::Drag),
     RotateField(fields::Drag),
     EditField(fields::Drag),
@@ -412,6 +414,8 @@ pub(crate) fn show(
     filters: crate::selection_filters::Filters,
     input_enabled: bool,
     navigation_enabled: bool,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_mode_enabled: bool,
     navigation: Navigation,
     display: Display,
     auto_heal: bool,
@@ -446,7 +450,7 @@ pub(crate) fn show(
                 | Tool::BusMove { .. }
         )
     );
-    camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation);
+    camera.navigate(&response, rect, project, navigation_enabled && !moving, navigation, nav_toggle, nav_mode_enabled && !moving);
 
     let field_destination = if let Some(Tool::Field { drag, .. }) = &tool {
         ui.input(|i| i.pointer.hover_pos()).and_then(|p| fields::destination(project, camera, rect, drag, p))
@@ -1290,6 +1294,13 @@ pub(crate) fn show(
                 }
                 if library.is_some() && !selected.symbols.is_empty() {
                     crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, Some("Select one symbol first."));
+                    let mut definitions =
+                        project.symbols().iter().filter(|symbol| selected.symbols.contains(&symbol.id())).map(|symbol| &symbol.definition);
+                    let shared = definitions.next().is_some_and(|first| definitions.all(|definition| definition == first));
+                    let refusal = (!shared).then_some("Select symbols that share one symbol.");
+                    if crate::library_editors::placed::project_menu_row(ui, refusal) {
+                        return Some(Click::EditSymbolInProject(selected.symbols.iter().cloned().collect()));
+                    }
                 }
                 return MenuItem::new("Delete selected items")
                     .tool_icon(ToolIcon::Delete)
@@ -1338,6 +1349,9 @@ pub(crate) fn show(
                     let refusal = library.symbol(project, &id).err();
                     if crate::library_editors::placed::menu_row(ui, pcbcraft_engine::authoring::Kind::Symbol, refusal.as_deref()) {
                         return Some(Click::EditLibrarySymbol(id.clone(), ui.ctx().clone()));
+                    }
+                    if crate::library_editors::placed::project_menu_row(ui, None) {
+                        return Some(Click::EditSymbolInProject(vec![id.clone()]));
                     }
                 }
                 let row = MenuItem::new(label)

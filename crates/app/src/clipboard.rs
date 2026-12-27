@@ -546,6 +546,8 @@ impl PcbApp {
             self.views.active.filters,
             false,
             true,
+            &mut self.views.active.nav_toggle,
+            false,
             self.preferences.navigation,
             self.preferences.schematic_display(),
             false,

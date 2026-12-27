@@ -130,6 +130,15 @@ impl Chain {
     /// Follow the declarations from `start` until Earth or a net without one, or until they lead
     /// back to a node already on the chain, which marks it circular.
     fn follow(project: &Project, start: Node) -> Self {
+        Self::trace(project, start, false)
+    }
+
+    /// Follow voltage declarations from `start` until Earth, a missing declaration, or a cycle.
+    /// When `dc_only` is true, encountering a peak AC declaration stops the chain with
+    /// `Reason::VoltageUnknown` instead of extending the signed range. The returned `Chain` records
+    /// cumulative `(low, high)` quanta at each visited node, any early-stop reason, and whether a
+    /// cycle was detected.
+    fn trace(project: &Project, start: Node, dc_only: bool) -> Self {
         let mut chain = Self { steps: vec![(start, 0, 0)], stopped: None, circular: false };
         // The nodes of `steps`, so that a long ladder of references is followed in linear time.
         let mut visited = HashSet::from([start]);
@@ -143,6 +152,10 @@ impl Chain {
                 }
                 Declared::Voltage { volts, peak, reference } => (volts, peak, reference),
             };
+            if dc_only && peak {
+                chain.stopped = Some(Reason::VoltageUnknown);
+                break;
+            }
             let range = quanta(&volts).and_then(|volts| {
                 let own = if peak { (volts.checked_neg()?, volts) } else { (volts, volts) };
                 Some((low.checked_add(own.0)?, high.checked_add(own.1)?))
@@ -178,6 +191,27 @@ impl Chain {
     }
 }
 
+/// Compare signed potentials, not the rating rule's absolute worst-case difference. A shared
+/// floating reference is sufficient: only the steps leading to it need signed DC declarations.
+pub(super) fn dc_potentials(project: &Project, nets: [Uuid; 2]) -> Result<[i128; 2], &'static str> {
+    let [positive, negative] = nets.map(|net| Chain::trace(project, Node::Net(net), true));
+    if positive.circular || negative.circular {
+        return Err("circular voltage references");
+    }
+    let other: std::collections::HashMap<_, _> = negative.steps.iter().map(|&(node, low, _)| (node, low)).collect();
+    for &(node, low, _) in &positive.steps {
+        if let Some(&value) = other.get(&node) {
+            return Ok([low, value]);
+        }
+    }
+    Err(match positive.stopped.or(negative.stopped) {
+        Some(Reason::DeclarationUnclear) => "ambiguous voltage declaration",
+        Some(Reason::OutOfRange) => "voltage outside the exact comparison range",
+        Some(_) => "peak AC does not establish DC polarity",
+        None => "missing DC voltage or no common reference",
+    })
+}
+
 /// A canonical decimal as a whole number of quanta, or `None` when it does not fit.
 fn quanta(decimal: &str) -> Option<i128> {
     let (negative, digits) = decimal.strip_prefix('-').map_or((false, decimal), |digits| (true, digits));
@@ -187,7 +221,7 @@ fn quanta(decimal: &str) -> Option<i128> {
 }
 
 /// The canonical decimal of a number of quanta.
-fn decimal(quanta: i128) -> String {
+pub(super) fn decimal(quanta: i128) -> String {
     decimal_at(quanta, PLACES)
 }
 
@@ -427,7 +461,7 @@ fn explain(reference: &str, reason: Reason, field: &str, nets: &[String]) -> Str
 }
 
 /// The symbols that draw a part, for navigation.
-fn appearances(project: &Project, component: u64) -> Vec<Appearance> {
+pub(super) fn appearances(project: &Project, component: u64) -> Vec<Appearance> {
     let sheets = project.sheets.iter().map(|sheet| SheetTarget { project: project.id(), sheet: sheet.sheet_id });
     let views = sheets.filter_map(|sheet| Some((sheet, project.for_sheet(sheet)?)));
     views

@@ -169,7 +169,7 @@ impl ScopedRule {
     /// Portable formats do not map class-pair cells between projects.
     fn check_scope(&self) -> Result<(), String> {
         if self.scope.class_pair.is_some() {
-            return Err(format!("Portable rule sets cannot represent the class pair in \"{}\".", self.name));
+            return Err(format!("Portable rule sets cannot represent the `class_pair` scope in \"{}\".", self.name));
         }
         Ok(())
     }

@@ -810,6 +810,89 @@ fn a_first_comment_merges_with_a_first_class_drill_limit() {
     }
 }
 
+/// Current and rise targets need `pcbcraft-project/86` in the merged project too, beside a first
+/// comment from the other copy. When each copy clears a different target, the header steps back.
+#[test]
+fn sizing_targets_select_the_merged_project_format() {
+    let set = |session: &mut Session, class: usize, current: Value| {
+        let project = session.project().unwrap();
+        let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[class].id});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":current}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let base = edited(&base(), |session| {
+        for name in ["Power", "Signal"] {
+            apply(session, crate::net_classes::CREATE, json!({"name":name,"rules":{}}));
+        }
+    });
+    let comments = edited(&base, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    let sized = edited(&base, |session| set(session, 0, two_amps.clone()));
+    for (ours, theirs) in [(&comments, &sized), (&sized, &comments)] {
+        let merged = merge(&base, ours, theirs, None).unwrap().documents;
+        let entry = &parse(&merged).unwrap()[ENTRY_POINT];
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/86"), &json!(true)));
+        let session = open(&merged);
+        assert_eq!(session.project().unwrap().review_comments().len(), 1);
+        assert_eq!(save(&session), merged);
+    }
+
+    let both = edited(&sized, |session| set(session, 1, two_amps.clone()));
+    let ours = edited(&both, |session| set(session, 0, Value::Null));
+    let theirs = edited(&both, |session| set(session, 1, Value::Null));
+    let merged = merge(&both, &ours, &theirs, None).unwrap().documents;
+    assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/68");
+    assert_eq!(save(&open(&merged)), merged);
+}
+
+/// Targets on the nets of a board are saved with its instances, so two copies that each clear a
+/// different one have the same project document. The merged header still steps back to the format
+/// the remaining records need, and stays while another target is left.
+#[test]
+fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back() {
+    let current = |session: &mut Session, name: &str, value: Value| {
+        let project = session.project().unwrap();
+        let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;
+        let net = project.net_registry.records.iter().find(|record| record.primary.object == label).unwrap().id;
+        let target = json!({"kind":"net","address":{"project":project.id(),"scope":project.net_scope(),"net":net}});
+        apply(session, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"maximum_continuous_current":value}}));
+    };
+    let two_amps = json!({"value":"2","unit":"A"});
+    let plain = edited(&base(), |session| {
+        for (index, name) in ["FIRST", "SECOND", "THIRD"].into_iter().enumerate() {
+            let y_nm = 25_400_000 * (index as i64 + 1);
+            apply(session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":0,"y_nm":y_nm}));
+        }
+    });
+    let commented = edited(&plain, |session| {
+        comment(session, json!({"at":{"x_nm":0,"y_nm":0}}));
+    });
+    for (before, format) in [(&plain, "pcbcraft-project/68"), (&commented, "pcbcraft-project/79")] {
+        assert_eq!(parse(before).unwrap()[ENTRY_POINT]["format"], format);
+        let both = edited(before, |session| {
+            current(session, "FIRST", two_amps.clone());
+            current(session, "SECOND", two_amps.clone());
+        });
+        let first = edited(&both, |session| current(session, "FIRST", Value::Null));
+        let second = edited(&both, |session| current(session, "SECOND", Value::Null));
+        for (ours, theirs) in [(&first, &second), (&second, &first)] {
+            assert_eq!(ours[ENTRY_POINT], theirs[ENTRY_POINT]);
+            assert_eq!(parse(ours).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+            let merged = merge(&both, ours, theirs, None).unwrap().documents;
+            assert_eq!(&merged, before);
+            assert_eq!(save(&open(&merged)), merged);
+        }
+
+        let three = edited(&both, |session| current(session, "THIRD", two_amps.clone()));
+        let first = edited(&three, |session| current(session, "FIRST", Value::Null));
+        let second = edited(&three, |session| current(session, "SECOND", Value::Null));
+        let merged = merge(&three, &first, &second, None).unwrap().documents;
+        assert_eq!(merged, edited(before, |session| current(session, "THIRD", two_amps.clone())));
+        assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/86");
+    }
+}
+
 #[test]
 fn merged_disjoint_drill_resets_restore_the_core_rule_format() {
     check_drill_resets(false);

@@ -918,8 +918,11 @@ mod category_tests {
     fn metadata_draft_retains_an_existing_category_binding() {
         let mut symbol = pcbcraft_engine::library::parse_symbol(include_str!("../../../../examples/native-parts/symbols/resistor.json")).unwrap();
         symbol.library = "parts-demo".into();
-        symbol.provenance =
-            Some(pcbcraft_engine::library::sources::Provenance { library_name: "Native Parts Demo".into(), license: "MIT OR Apache-2.0".into() });
+        symbol.provenance = Some(pcbcraft_engine::library::sources::Provenance {
+            library_name: "Native Parts Demo".into(),
+            license: "MIT OR Apache-2.0".into(),
+            origin: None,
+        });
         let item = Item::from_symbol(&symbol).unwrap();
         let mut draft = Draft::new(&item, None, 0);
         draft.value["name"] = json!("Renamed resistor");
