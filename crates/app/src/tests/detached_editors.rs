@@ -16,6 +16,7 @@ use crate::editor_layout::HostId;
 mod board_properties;
 mod input;
 mod pane_drag;
+mod schematic_net_folds;
 mod window_size;
 
 /// A nested Assistant viewport does not begin editor collection and must not publish its

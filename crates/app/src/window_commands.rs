@@ -167,6 +167,63 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Whether `host` shows the folding rows of the schematic Net Inspector now, or the reason
+    /// it shows none: a project must be open, Home must not cover the main window, the window's
+    /// focused view must be a schematic view, and the card must be open and expanded. The PCB
+    /// Layout form of the card lists board nets, which do not fold.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn net_inspector_rows_shown(&self, host: crate::editor_layout::HostId) -> Result<(), &'static str> {
+        if self.session.project().is_none() {
+            return Err("No project is open. Open or create one first.");
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).");
+        }
+        let focused = self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused));
+        if !focused.is_some_and(|view| !view.auxiliary() && view.workspace == crate::Workspace::Schematic) {
+            return Err("The Net Inspector folds rows in a schematic view.");
+        }
+        let panels = self.host_panels(host);
+        if !panels.nets {
+            return Err("Open the Net Inspector with window.set_panel before folding its rows.");
+        }
+        if panels.nets_collapsed {
+            return Err("Expand the Net Inspector with window.set_panel before folding its rows.");
+        }
+        Ok(())
+    }
+
+    /// Expand or fold one net row of `host`'s schematic Net Inspector as its arrow does. The
+    /// card must show the row, so an unknown or stale name, a net the search hides, a net
+    /// without pins and a net of the other section are refused, and so is a name that two
+    /// connected nets show. A refusal changes nothing. Keyboard focus, the selection, the
+    /// project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_net_inspector_row(
+        &mut self,
+        host: crate::editor_layout::HostId,
+        section: crate::net_inspector::Section,
+        net: &str,
+        open: bool,
+    ) -> Result<(), String> {
+        self.net_inspector_rows_shown(host)?;
+        self.bind_editor_host(host);
+        let set = self.net_inspector.set_row(section, net, open);
+        self.bind_editor_host(self.views.main);
+        set.map_err(|rows| match rows {
+            0 => format!(
+                "The Net Inspector of window {} shows no folding row {net:?} under {}. inspect_editor lists the rows it shows as net_inspector_rows.",
+                host.0,
+                section.name()
+            ),
+            rows => format!(
+                "The Net Inspector of window {} shows {rows} rows named {net:?} under {}, so the name picks no single row.",
+                host.0,
+                section.name()
+            ),
+        })
+    }
+
     /// Change one board view's per-net ratsnest filter, as the Net Inspector's eye toggles and
     /// the board context menu do. `action` is `hide`, `show`, `only` or `all`; every action but
     /// `all` needs `net`. `hide` and `only` need a persistent net with pads on the view's board;
@@ -2086,6 +2143,22 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_net_inspector_row",
+            title: "Fold Net Inspector Row",
+            summary: "Expand or fold one net row of the window's schematic Net Inspector as its arrow does. The card must be open and expanded in a schematic view and must show the row. While a search is active the card shows each matching net open, and the fold shows once the search is cleared. Keeps keyboard focus and the selection, and leaves the project and its history unchanged. inspect_editor reports the folding rows each window shows as net_inspector_rows.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "section",
+                    summary: "connected for a net under Connected nets; across_sheets for a net under Across sheets",
+                    required: true,
+                    kind: Kind::Choice(crate::net_inspector::Section::NAMES),
+                },
+                Param { name: "net", summary: "The row's net name, from net_inspector_rows", required: true, kind: Kind::Text(200) },
+                Param { name: "open", summary: "true expands the row; false folds it", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "window.set_catalog_mode",
             title: "Catalog Presentation",
             summary: "Show the Parts Catalog as the expanded chooser or its compact dock, retaining its library, query and selection.",
@@ -2664,6 +2737,25 @@ mod live {
         })
     }
 
+    /// The most Net Inspector rows `inspect_editor` lists for one window.
+    const NET_INSPECTOR_ROW_LIMIT: usize = 64;
+
+    /// The folding rows `host`'s schematic Net Inspector shows, top to bottom, as
+    /// `{section, net, open, folded}` entries, and how many more it shows past
+    /// [`NET_INSPECTOR_ROW_LIMIT`]. A window that shows no such rows has none.
+    fn net_inspector_rows(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
+        let Some(nets) = app.net_inspector_rows_shown(host).ok().and_then(|()| app.host_net_inspector(host)) else {
+            return (Vec::new(), 0);
+        };
+        let mut rows = nets.rows();
+        let listed = rows
+            .by_ref()
+            .take(NET_INSPECTOR_ROW_LIMIT)
+            .map(|row| json!({"section": row.section.name(), "net": row.net, "open": row.open, "folded": row.folded}))
+            .collect();
+        (listed, rows.count())
+    }
+
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
@@ -2686,6 +2778,7 @@ mod live {
             .hosts
             .iter()
             .map(|(id, host)| {
+                let (net_inspector_rows, net_inspector_rows_omitted) = net_inspector_rows(app, *id);
                 let panels = app.host_panels(*id);
                 json!({
                     "id": id.0,
@@ -2700,6 +2793,8 @@ mod live {
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
                     "repeat_placement": panels.repeat_placement,
+                    "net_inspector_rows": net_inspector_rows,
+                    "net_inspector_rows_omitted": net_inspector_rows_omitted,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
                         0 if app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board) => "layout",
                         0 => "capture",
@@ -3500,6 +3595,15 @@ mod live {
                     });
                     result?;
                 }
+                ("window.set_net_inspector_row", _, Some(host)) => self.set_net_inspector_row(
+                    host,
+                    params["section"]
+                        .as_str()
+                        .and_then(crate::net_inspector::Section::named)
+                        .ok_or("`section` must be connected or across_sheets")?,
+                    params["net"].as_str().ok_or("`net` must be a net name")?,
+                    params["open"].as_bool().ok_or("`open` must be true or false")?,
+                )?,
                 ("window.set_catalog_mode", _, Some(host)) => {
                     if !self
                         .views

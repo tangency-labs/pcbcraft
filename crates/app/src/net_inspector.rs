@@ -10,6 +10,10 @@ use std::{collections::BTreeSet, sync::Arc};
 
 mod board;
 pub(crate) use board::BoardAction;
+#[cfg(not(target_arch = "wasm32"))]
+mod folds;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use folds::Section;
 
 #[derive(Debug)]
 pub(super) struct NetInspector {
@@ -56,6 +60,19 @@ struct Net {
     aliases: Vec<String>,
     pins: Vec<String>,
     endpoint: Option<WireEndpoint>,
+}
+impl Net {
+    /// Whether a search for `query`, already trimmed and in lower case, lists this net: every
+    /// net for an empty search, else a net whose name or one of whose pins contains the text.
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty() || self.name.to_lowercase().contains(query) || self.pins.iter().any(|pin| pin.to_lowercase().contains(query))
+    }
+}
+/// Whether a search for `query`, already trimmed and in lower case, lists this cross-sheet net:
+/// every net for an empty search, else a net whose name or one of whose sheet names contains
+/// the text.
+fn crosses(net: &pcbcraft_engine::nets::CrossSheetNet, query: &str) -> bool {
+    query.is_empty() || net.name.to_lowercase().contains(query) || net.sheets.iter().any(|sheet| sheet.name.to_lowercase().contains(query))
 }
 #[derive(Debug)]
 struct Snapshot {
@@ -211,9 +228,7 @@ impl NetInspector {
                 if snapshot.nets.is_empty() {
                     ui.label(shell::dim("No connected nets"));
                 }
-                for (index, net) in snapshot.nets.iter().enumerate().filter(|(_, net)| {
-                    query.is_empty() || net.name.to_lowercase().contains(&query) || net.pins.iter().any(|pin| pin.to_lowercase().contains(&query))
-                }) {
+                for (index, net) in snapshot.nets.iter().enumerate().filter(|(_, net)| net.matches(&query)) {
                     let expanded = !self.folded.contains(&index) || !query.is_empty();
                     let tip = if net.aliases.len() > 1 {
                         format!("{} pins; electrical names: {}", net.pins.len(), net.aliases.join(", "))
@@ -256,11 +271,7 @@ impl NetInspector {
                         if overview.nets.is_empty() {
                             ui.label(shell::dim("No nets cross sheets"));
                         }
-                        for (index, net) in overview.nets.iter().enumerate().filter(|(_, net)| {
-                            query.is_empty()
-                                || net.name.to_lowercase().contains(&query)
-                                || net.sheets.iter().any(|sheet| sheet.name.to_lowercase().contains(&query))
-                        }) {
+                        for (index, net) in overview.nets.iter().enumerate().filter(|(_, net)| crosses(net, &query)) {
                             let expanded = !self.folded_sheets.contains(&net.name) || !query.is_empty();
                             let accessible = format!("Cross-sheet net {}", net.name);
                             let tip = if net.names.len() > 1 {
