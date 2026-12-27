@@ -777,16 +777,18 @@ impl Findings {
         if violation.kind == Kind::AmbiguousOutline && !self.ambiguous_outlines.insert(violation.items.clone()) {
             return;
         }
-        // The synchronous and resumable checkers can emit different kinds in different
-        // phases. Only earlier matches of this kind can break a tie in the canonical key.
-        let ordinal = self.counts.get(&violation.kind).copied().unwrap_or_default();
-        self.push_ordered(violation, ordinal);
+        self.collect(violation, None, None);
     }
 
     /// Compact-cursor kinds (`SolderMaskBridge`, `JumperNets`) use a snapshot-local component
     /// ordinal so a compact cursor can recover the item tie-breaker before streaming findings
     /// of that kind. Findings covered by board waivers are set aside here for all kinds.
     fn push_ordered(&mut self, violation: Violation, ordinal: usize) {
+        self.collect(violation, Some(ordinal), None);
+    }
+
+    /// Matching groups can supply net names independently of the finding's physical addresses.
+    fn collect(&mut self, violation: Violation, ordinal: Option<usize>, groups: Option<&super::matching_groups::findings::Evaluation<'_>>) {
         let Some(violation) = self.waivers.take(violation) else { return };
         *self.overall_counts.entry(violation.kind).or_default() += 1;
         if let Some(filter) = &self.filter {
@@ -799,10 +801,14 @@ impl Findings {
             if !filter.nets.is_empty()
                 && !violation.items.iter().any(|id| self.net_items.contains(id))
                 && !violation.nets.iter().any(|net| filter.nets.contains(&net.name))
+                && !groups.is_some_and(|groups| groups.member_matches_net(&violation, &filter.nets))
             {
                 return;
             }
         }
+        // The synchronous and resumable checkers can emit different kinds in different
+        // phases. Only earlier matches of this kind can break a tie in the canonical key.
+        let ordinal = ordinal.unwrap_or_else(|| self.counts.get(&violation.kind).copied().unwrap_or_default());
         let key = (violation.kind, violation.at.x_nm, violation.at.y_nm, violation.items.clone(), ordinal);
         self.fingerprint.add(&violation);
         *self.counts.entry(violation.kind).or_default() += 1;
@@ -1411,7 +1417,7 @@ impl BoardView<'_> {
                 }
             });
         }
-        evaluation.for_each_finding(&mut |violation: Violation| found.push(violation));
+        evaluation.for_each_finding(&mut |violation| found.collect(violation, None, Some(evaluation)));
     }
 
     /// Sync and incremental checks retain identical request provenance and object policy.
