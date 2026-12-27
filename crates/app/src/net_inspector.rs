@@ -138,6 +138,22 @@ fn sheet_line(page: usize, name: &str, via: &[Via]) -> String {
     }
 }
 impl NetInspector {
+    /// The search text both forms of the card show, kept while the card is closed or folded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in the card's search field does. Rows folded by hand
+    /// stay recorded: a search opens the nets it matches, and an empty text shows them folded
+    /// again. Keyboard focus, the highlighted net and the project are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        query.clone_into(&mut self.query);
+    }
+}
+
+impl NetInspector {
     /// Read the inter-sheet overview of a changed snapshot. Edits that keep every connection,
     /// such as moves, leave the basis equal and skip resolving net anchors again.
     fn refresh_overview(&mut self, project: &Project) {

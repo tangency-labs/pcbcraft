@@ -85,6 +85,8 @@ mod mirror;
 mod multiple_sheets;
 mod multiunit;
 mod net_appearance;
+#[cfg(not(target_arch = "wasm32"))]
+mod net_inspector_query;
 mod net_labels;
 mod no_connect;
 mod optional_board;

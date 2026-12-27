@@ -469,6 +469,13 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
+    /// The search text of `host`'s own Net Inspector, whether or not the host is bound or its
+    /// card is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.net_inspector.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.nets.query()) }
+    }
+
     /// Which contextual panels `host` shows and its ribbon tab, whether or not it is bound.
     /// A host that has not been drawn yet reports the panels it will start with.
     #[cfg(not(target_arch = "wasm32"))]

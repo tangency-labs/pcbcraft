@@ -987,7 +987,11 @@ the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspec
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
 collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins without changing the project. In PCB Layout the Net Inspector lists the
+pins without changing the project. A live MCP client reads each window's search
+text in `inspect_editor` as `net_inspector_query` and sets it with
+`window.set_net_inspector_query`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). In PCB Layout the
+Net Inspector lists the
 board's nets alongside Properties. Each eye hides or shows that net's airwires
 in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as

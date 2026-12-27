@@ -96,6 +96,32 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Set the search text of `host`'s Net Inspector as typing in its search field does:
+    /// **Search nets or pins** in a schematic view, **Search nets** in PCB Layout. The window's
+    /// focused view must be a project view and the card must be open and expanded, as the field
+    /// is only there to type in; the text must be one line. A refusal changes nothing. Folded
+    /// rows, keyboard focus, the selection, the project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_net_inspector_query(&mut self, host: crate::editor_layout::HostId, query: &str) -> Result<(), String> {
+        if !self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| !view.auxiliary()) {
+            return Err("The Net Inspector is available in a schematic or PCB Layout view.".into());
+        }
+        if query.chars().any(char::is_control) {
+            return Err("`query` must be one line of text, as the Net Inspector's search field holds".into());
+        }
+        let panels = self.host_panels(host);
+        if !panels.nets {
+            return Err("Open the Net Inspector with window.set_panel before setting its search text.".into());
+        }
+        if panels.nets_collapsed {
+            return Err("Expand the Net Inspector with window.set_panel before setting its search text.".into());
+        }
+        self.bind_editor_host(host);
+        self.net_inspector.set_query(query);
+        self.bind_editor_host(self.views.main);
+        Ok(())
+    }
+
     /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
     /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
     /// the window. Definition views and the Parts Catalog fail without changing state.
@@ -2020,6 +2046,20 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_net_inspector_query",
+            title: "Net Inspector Search Text",
+            summary: "Set the Net Inspector's search text as typing in Search nets or pins does (Search nets in PCB Layout); an empty text clears it and shows the rows folded as before. The card must be open and expanded in a schematic or PCB Layout view. Keeps folded rows, keyboard focus and the selection, and leaves the project and its history unchanged. inspect_editor reports each window's net_inspector_query.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "query",
+                    summary: "One line of search text of at most 512 UTF-8 bytes; empty clears it",
+                    required: true,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
             id: "window.set_panel",
             title: "Show Panel",
             summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Comments, Properties, Selection filters or PCB Layers and Pour Inspector. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
@@ -2630,6 +2670,7 @@ mod live {
                         "layers": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && !view.board.layers_panel_hidden),
                         "pours": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && view.board.pour_inspector.open),
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
+                    "net_inspector_query": app.host_net_inspector_query(*id),
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
                     "repeat_placement": panels.repeat_placement,
@@ -2923,6 +2964,7 @@ mod live {
             }
             if (id.starts_with("arrangement.")
                 || id == "window.set_panel"
+                || id == "window.set_net_inspector_query"
                 || id == "window.set_catalog_mode"
                 || (id.starts_with("view.")
                     && !matches!(
@@ -3382,6 +3424,9 @@ mod live {
                 (arrangement, _, _) if arrangement.starts_with("arrangement.") => {
                     let action = self.arrangement_action(id, params)?;
                     self.queue_arrangement(ctx, action);
+                }
+                ("window.set_net_inspector_query", _, Some(host)) => {
+                    self.set_net_inspector_query(host, params["query"].as_str().ok_or("`query` must be search text")?)?
                 }
                 ("window.set_panel", _, Some(host)) => {
                     let panel = match params["panel"].as_str() {
