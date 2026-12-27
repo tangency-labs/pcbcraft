@@ -312,8 +312,8 @@ impl PcbApp {
                                 None,
                                 "board_update:removal_limit".to_owned(),
                                 |ui| {
-                                    ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
-                                    let field = pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft);
+                                    let label = ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
+                                    let field = pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft).labelled_by(label.id);
                                     pcbcraft_chrome::automation::publish(ui, &field, "board_update:limit_value");
                                     if let Ok(limit) = edit.limit_draft.parse::<u32>() {
                                         if pcbcraft_chrome::controls::named_button(
