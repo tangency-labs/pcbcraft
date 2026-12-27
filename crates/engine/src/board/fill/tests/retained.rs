@@ -10,13 +10,14 @@ fn retained_connectivity_follows_a_real_bridge_across_zones_and_layers() {
     let v = view(&s);
     let zone = v.zones()[0].clone();
     let initial = v.fill_for_check().unwrap();
-    assert_eq!(initial.connectivity[0].len(), 3);
+    let first = initial.connectivity().next().unwrap();
+    assert_eq!(first.len(), 3);
     for (via, status) in vias.iter().zip([IslandStatus::Connected, IslandStatus::Connected, IslandStatus::Split]) {
-        let info = initial.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(initial.copper.vias[via])).unwrap();
+        let info = first.iter().find(|info| info.component == IslandComponent::Copper(initial.copper.vias[via])).unwrap();
         assert_eq!(info.status, status);
         assert!(!info.direct_pad && info.direct_via);
     }
-    assert!(initial.connectivity[0].iter().any(|info| info.status == IslandStatus::Floating && info.no_direct_pad_or_via()));
+    assert!(first.iter().any(|info| info.status == IslandStatus::Floating && info.no_direct_pad_or_via()));
     let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
     let pad = obstacles(v, &BoardGeometry::new(v)).unwrap().into_iter().find(|o| o.pad && o.net == Some(zone.net)).unwrap();
     let target = v.net_class_target_for_copper(&pad.object.name).unwrap().unwrap();
@@ -32,18 +33,18 @@ fn retained_connectivity_follows_a_real_bridge_across_zones_and_layers() {
     let info = joined.island_connectivity(bridge, 0).unwrap();
     assert!(info.no_direct_pad_or_via());
     assert_eq!(info.status, IslandStatus::Connected);
-    assert_eq!(joined.connectivity.iter().flatten().filter(|info| info.status == IslandStatus::Connected).count(), 3);
+    assert_eq!(joined.connectivity().flatten().filter(|info| info.status == IslandStatus::Connected).count(), 3);
     let drc = serde_json::to_value(v.check_design(v.effective_rules().values)).unwrap();
     let ratsnest = v.ratsnest().unwrap();
     let mut job = s.prepare_zone_fill(v.target, true).unwrap();
     let response = worker::execute(&job.worker_request().unwrap());
     let browser = job.accept_worker_response(&response).unwrap().unwrap();
-    assert_eq!(browser.connectivity, joined.connectivity);
+    assert!(browser.connectivity().eq(joined.connectivity()));
     assert_eq!(v.ratsnest().unwrap(), ratsnest);
     assert_eq!(serde_json::to_value(v.check_design(v.effective_rules().values)).unwrap(), drc);
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
-    assert_eq!(view(&s).fill_for_check().unwrap().connectivity, initial.connectivity);
+    assert!(view(&s).fill_for_check().unwrap().connectivity().eq(initial.connectivity()));
 }
 
 /// Three single-pad groups tied across the whole board. Each pour touches only a track;
@@ -76,14 +77,15 @@ fn retained_connectivity_counts_off_fill_terminals_and_not_track_contacts() {
         .unwrap();
     let v = view(&s);
     let fill = compute(v).unwrap();
+    let first = fill.connectivity().next().unwrap();
     for (i, (name, _)) in pads.iter().enumerate() {
         let (id, number) = name.split_once(':').unwrap();
         let root = fill.copper.pads[&(id.to_owned(), number.to_owned())];
-        let info = fill.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap();
+        let info = first.iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap();
         assert!(info.no_direct_pad_or_via());
         assert_eq!(info.status, if i == 0 { IslandStatus::Connected } else { IslandStatus::Split });
     }
-    let isolated = fill.connectivity[0].iter().find(|info| info.direct_via).unwrap();
+    let isolated = first.iter().find(|info| info.direct_via).unwrap();
     assert_eq!(isolated.status, IslandStatus::Split);
     assert!(!isolated.direct_pad);
 }
@@ -143,12 +145,13 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
         assert!(job.accept_worker_response(&bad.to_string()).is_err(), "case {case}");
         assert!(v.completed_zone_fill().is_none());
     }
-    assert!(job.accept_worker_response(&response).unwrap().unwrap().connectivity == compute(v).unwrap().connectivity);
+    assert!(job.accept_worker_response(&response).unwrap().unwrap().connectivity().eq(compute(v).unwrap().connectivity()));
     // Verify direct vs indirect contact counts and group totals match across native and worker.
     let native = compute(v).unwrap();
-    let connected = native.connectivity[0].iter().find(|info| info.status == IslandStatus::Connected).unwrap();
+    let first = native.connectivity().next().unwrap();
+    let connected = first.iter().find(|info| info.status == IslandStatus::Connected).unwrap();
     assert!(connected.direct_pad && connected.direct_pads >= 1 && connected.group_pads >= 1 && !connected.indirect_only());
-    let floating = native.connectivity[0].iter().find(|info| info.status == IslandStatus::Floating).unwrap();
+    let floating = first.iter().find(|info| info.status == IslandStatus::Floating).unwrap();
     assert_eq!((floating.direct_pads, floating.direct_vias, floating.group_pads, floating.group_vias), (0, 0, 0, 0));
     assert!(!floating.indirect_only());
 
@@ -168,7 +171,7 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
     cislands[1]["mesh"] = m0;
     assert!(cjob.accept_worker_response(&cbad.to_string()).is_err());
     assert!(cv.completed_zone_fill().is_none());
-    assert!(cjob.accept_worker_response(&cresponse).unwrap().unwrap().connectivity == compute(cv).unwrap().connectivity);
+    assert!(cjob.accept_worker_response(&cresponse).unwrap().unwrap().connectivity().eq(compute(cv).unwrap().connectivity()));
 }
 
 /// `island_point` always lands on retained copper for both disjoint islands and holed ring patches

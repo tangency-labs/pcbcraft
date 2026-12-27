@@ -14,14 +14,34 @@ struct Request {
     source: String,
     diagnostics: Option<super::super::rules::Values>,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Serialize)]
 struct Response {
     version: u32,
     source: String,
     result: Result<WireFill, String>,
     diagnostics: Option<Vec<Problem>>,
 }
+
+// Keep the source and partition together until validated. All consumers of a worker
+// response get the same checks, including callers without a live cache slot.
+impl<'de> Deserialize<'de> for Response {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope {
+            version: u32,
+            source: String,
+            result: Result<WireFill, String>,
+            diagnostics: Option<Vec<Problem>>,
+        }
+        let Envelope { version, source, result, diagnostics } = Envelope::deserialize(deserializer)?;
+        if let Ok(wire) = &result {
+            validate_partition(wire, &source).map_err(serde::de::Error::custom)?;
+        }
+        Ok(Self { version, source, result, diagnostics })
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WireFill {
@@ -157,11 +177,7 @@ impl FillJob {
             return Err("Obsolete or foreign fill worker response.".into());
         }
         let result = match response.result {
-            Ok(wire) => Ok(Arc::new(decode_fill(
-                wire,
-                self.source.snapshot.board_view(self.source.target).ok_or("Missing fill source board.")?,
-                &response.source,
-            )?)),
+            Ok(wire) => Ok(Arc::new(decode_fill(wire, self.source.snapshot.board_view(self.source.target).ok_or("Missing fill source board.")?)?)),
             Err(message) => Err(message),
         };
         if needs_diagnostics && result.is_ok() && response.diagnostics.is_none() {
@@ -189,7 +205,7 @@ fn same_material(a: &Fill, b: &Fill) -> bool {
     a.board == b.board
         && a.copper == b.copper
         && a.members == b.members
-        && a.connectivity == b.connectivity
+        && a.connectivity().eq(b.connectivity())
         && a.problems == b.problems
         && a.zones.len() == b.zones.len()
         && a.zones.iter().zip(&b.zones).all(|(x, y)| {
@@ -326,7 +342,9 @@ fn partition_digest(wire: &WireFill, source: &str) -> Result<String, String> {
 /// aggregate limits before indexing. Never size a table by a received component or node ID.
 fn validate_partition(wire: &WireFill, source: &str) -> Result<(), String> {
     const MAX: usize = 1_000_000;
-    if wire.members.iter().map(Vec::len).sum::<usize>() > MAX
+    if wire.zones.len() > super::super::zones::MAX_FILLED_LAYERS
+        || wire.members.len() > MAX
+        || wire.members.iter().map(Vec::len).sum::<usize>() > MAX
         || wire.zones.iter().map(|zone| zone.islands.len()).sum::<usize>() > MAX
         || wire.zones.iter().flat_map(|zone| &zone.islands).map(|island| island.contacts.len()).sum::<usize>() > MAX
     {
@@ -373,11 +391,10 @@ fn validate_partition(wire: &WireFill, source: &str) -> Result<(), String> {
 /// Refuse malformed geometry or connectivity indices before they reach a canvas/query caller.
 /// Each `(zone, layer)` entry must name a layer of an active authored zone with the same net,
 /// at most once, and every layer of every active zone must be present.
-fn decode_fill(wire: WireFill, view: BoardView<'_>, source: &str) -> Result<Fill, String> {
-    if wire.board != view.target || wire.zones.len() > super::super::zones::MAX_FILLED_LAYERS || wire.members.len() > 1_000_000 {
-        return Err("Invalid fill worker result owner or resource bound.".into());
+fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
+    if wire.board != view.target {
+        return Err("Invalid fill worker result owner.".into());
     }
-    validate_partition(&wire, source)?;
     let mut seen = BTreeSet::new();
     let mut zones = Vec::new();
     let mut island_components = Vec::new();
@@ -442,11 +459,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>, source: &str) -> Result<Fill
     {
         return Err("Invalid fill worker copper membership.".into());
     }
-    let mut fill =
-        Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components, connectivity: Vec::new() };
+    let mut fill = Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components };
     connectivity::classify(&mut fill, view, &super::super::track::lands(view), true)?;
-    // The display records retain the partition. Do not change the evidence used by existing
-    // browser ratsnest previews or reference checks, which did not consume worker components.
-    fill.island_components = Vec::new();
     Ok(fill)
 }

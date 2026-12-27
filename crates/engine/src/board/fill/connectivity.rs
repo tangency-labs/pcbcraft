@@ -216,8 +216,8 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
             }
         }
     }
-    for (zone, components) in fill.zones.iter().zip(&fill.island_components) {
-        for &component in components {
+    for (zone, partition) in fill.zones.iter().zip(&fill.island_components) {
+        for &component in &partition.components {
             let group = groups.entry(component).or_default();
             if matches!(component, IslandComponent::Copper(_)) && group.net.is_none() {
                 group.unknown = true;
@@ -226,43 +226,44 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
         }
     }
     let winners = references(&groups);
-    fill.connectivity = fill
-        .zones
-        .iter()
-        .zip(&fill.island_components)
-        .map(|(zone, components)| {
-            let reference = winners.get(&zone.net).copied();
-            zone.islands
-                .iter()
-                .zip(components)
-                .map(|(island, &component)| {
-                    let group = &groups[&component];
-                    let status = group.status(component, reference);
-                    let mut direct_pad_keys = BTreeSet::new();
-                    let mut direct_via_nodes = BTreeSet::new();
-                    for &node in &island.contacts {
-                        if node < lands.len() && nodes.nets[node] == Some(zone.net) {
-                            direct_pad_keys.insert(&lands[node].key);
-                        } else if nodes.via(node) && nodes.nets[node].is_none_or(|net| net == zone.net) && !nodes.unknown[node] {
-                            direct_via_nodes.insert(node);
-                        }
+    for (zone, partition) in fill.zones.iter().zip(&mut fill.island_components) {
+        let reference = winners.get(&zone.net).copied();
+        partition.connectivity = zone
+            .islands
+            .iter()
+            .zip(&partition.components)
+            .map(|(island, &component)| {
+                let group = &groups[&component];
+                let status = group.status(component, reference);
+                let mut direct_pad_keys = BTreeSet::new();
+                let mut direct_via_nodes = BTreeSet::new();
+                for &node in &island.contacts {
+                    if node < lands.len() && nodes.nets[node] == Some(zone.net) {
+                        direct_pad_keys.insert(&lands[node].key);
+                    } else if nodes.via(node) && nodes.nets[node].is_none_or(|net| net == zone.net) && !nodes.unknown[node] {
+                        direct_via_nodes.insert(node);
                     }
-                    let direct_pads = direct_pad_keys.len();
-                    let direct_vias = direct_via_nodes.len();
-                    IslandConnectivity {
-                        component,
-                        status,
-                        direct_pad: direct_pads > 0,
-                        direct_via: direct_vias > 0,
-                        direct_pads,
-                        direct_vias,
-                        group_pads: group.pads.len(),
-                        group_vias: group.vias,
-                    }
-                })
-                .collect()
-        })
-        .collect();
+                }
+                let direct_pads = direct_pad_keys.len();
+                let direct_vias = direct_via_nodes.len();
+                IslandConnectivity {
+                    component,
+                    status,
+                    direct_pad: direct_pads > 0,
+                    direct_via: direct_vias > 0,
+                    direct_pads,
+                    direct_vias,
+                    group_pads: group.pads.len(),
+                    group_vias: group.vias,
+                }
+            })
+            .collect();
+        if worker {
+            // Worker groups are display evidence only, not native graph evidence for
+            // ratsnest previews or reference checks.
+            partition.components = Vec::new();
+        }
+    }
     Ok(())
 }
 

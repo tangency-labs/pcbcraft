@@ -704,7 +704,7 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
     assert!(!filled.zones[0].islands.is_empty());
     assert_eq!(filled.island_component(0, 0), None, "legacy browser preview inputs stay unchanged");
-    assert_eq!(filled.connectivity, compute(view(&s)).unwrap().connectivity);
+    assert!(filled.connectivity().eq(compute(view(&s)).unwrap().connectivity()));
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
@@ -1179,7 +1179,7 @@ fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
         let (footprint, pad) = object.object.name.split_once(':').unwrap();
         (footprint.to_owned(), pad.to_owned())
     };
-    let status = |fill: &Fill, root| fill.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap().status;
+    let status = |fill: &Fill, root| fill.connectivity().flatten().find(|info| info.component == IslandComponent::Copper(root)).unwrap().status;
     let (pad_a, pad_b) = (pad_key(a), pad_key(b));
     let control = compute(view(&s)).unwrap();
     let control_root = control.copper.pads[&pad_a];
@@ -1209,7 +1209,7 @@ fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let mut fill_job = s.prepare_zone_fill(view(&s).target, true).unwrap();
     let response = worker::execute(&fill_job.worker_request().unwrap());
     let browser = fill_job.accept_worker_response(&response).unwrap().unwrap();
-    assert_eq!(browser.connectivity, native.connectivity);
+    assert!(browser.connectivity().eq(native.connectivity()));
     let browser_root = browser.copper.pads[&pad_a];
     assert_eq!(browser.copper.pads[&pad_b], browser_root);
     assert_eq!(status(&browser, browser_root), IslandStatus::Unknown);
@@ -2496,7 +2496,7 @@ fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
     let response = super::worker::execute(&request);
     let accepted = job.accept_worker_response(&response).unwrap().unwrap();
     assert_eq!(accepted.copper, native.copper);
-    assert_eq!(accepted.connectivity, native.connectivity);
+    assert!(accepted.connectivity().eq(native.connectivity()));
     assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
     let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
     corrupted["result"]["Ok"]["arcs"] = json!({});
