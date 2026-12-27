@@ -755,6 +755,33 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
 }
 
+/// A reader up to project/86 refuses a saved schematic directive as a newer file, before it
+/// inspects the `schematic_directives` field it does not know.
+#[test]
+fn a_format_87_project_with_schematic_directives_is_refused_by_a_format_86_reader() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
+    let project = s.project().unwrap();
+    let net = project.net_registry.records[0].id;
+    let directive = crate::directives::Directive {
+        id: Uuid::from_u128(1),
+        net,
+        topology_changed: false,
+        entries: vec![crate::directives::Entry::Rule {
+            property: crate::net_classes::Property::ClearanceNm,
+            value_nm: 150_000,
+            priority: 1,
+        }],
+    };
+    s.set_schematic_directives(project.id(), s.revision(), vec![directive]).unwrap();
+    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/87");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -769,7 +796,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::SIZING_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::DIRECTIVES_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

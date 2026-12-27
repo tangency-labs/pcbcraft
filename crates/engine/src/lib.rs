@@ -9716,6 +9716,11 @@ impl Project {
             }
             next.reconcile_nets(Some(self))?;
             Session::finalize_relations(Some(self), &mut next, revision, &board::relations::RelationInput::default())?.require_no_decisions()?;
+            if Session::needs_directives_size_check(Some(self), &next) {
+                let checked = Arc::new(next);
+                persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+                next = Arc::unwrap_or_clone(checked);
+            }
         }
         Ok(next)
     }
@@ -13622,6 +13627,11 @@ impl Session {
             )?)?;
         }
         Self::check_snapshot_size(source.map(Arc::as_ref), &project, outer)?;
+        if Self::needs_directives_size_check(source.map(Arc::as_ref), &project) {
+            let checked = Arc::new(project);
+            persistence::check_documents_size(checked.clone()).map_err(CommandError::InvalidParams)?;
+            project = Arc::unwrap_or_clone(checked);
+        }
         Ok((project, highest))
     }
 
@@ -13644,6 +13654,14 @@ impl Session {
                 || project.board.has_test_points()
                 || !project.board.reference_intent.is_empty()
                 || relations && project.board.relations.is_some())
+    }
+
+    /// Whether `schematic_directives` changed to a nonempty list and therefore needs the native
+    /// folder and `project.json` byte-size preflight before publication. Net reconciliation can
+    /// flip `topology_changed` on retained directives, adding bytes after geometry preflight.
+    fn needs_directives_size_check(source: Option<&Project>, project: &Project) -> bool {
+        !project.schematic_directives.is_empty()
+            && source.is_none_or(|previous| !Arc::ptr_eq(&previous.schematic_directives, &project.schematic_directives))
     }
 
     /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
@@ -13947,6 +13965,11 @@ impl Session {
         } else {
             if !native {
                 phase_timing::timed("size_check", || check_size(&project))?;
+            }
+            if Self::needs_directives_size_check(self.project.as_deref(), &project) {
+                phase_timing::timed("directives_size_check", || {
+                    persistence::check_documents_size(project.clone()).map_err(CommandError::InvalidParams)
+                })?;
             }
             None
         };

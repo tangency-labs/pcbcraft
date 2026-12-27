@@ -252,6 +252,7 @@ impl<'de> Deserialize<'de> for Draft {
     }
 }
 
+/// Ensure `kind` is one of the supported dimensional [`RULE_KINDS`].
 fn validate_kind(kind: Property) -> Result<(), String> {
     if !RULE_KINDS.contains(&kind) {
         return Err(format!("{} is not a design rule kind.", kind.as_str()));
@@ -259,6 +260,8 @@ fn validate_kind(kind: Property) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate that `kind` is a supported design-rule property and `value_nm` lies within its
+/// allowed integer-nanometre range.
 pub(crate) fn validate_value(kind: Property, value_nm: i64) -> Result<(), String> {
     validate_kind(kind)?;
     let (min, max) = kind.range();

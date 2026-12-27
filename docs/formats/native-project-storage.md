@@ -146,10 +146,12 @@ every earlier record optional too and a required `rating_rules` list of `categor
 required `erc_waivers` list with one waiver per line, `pcbcraft-project/83` while any output
 recipe stores custom placement columns, `pcbcraft-project/84` while a net class overrides
 a plated drill or slot width limit, `pcbcraft-project/85` while it has no board
-and has [matching groups](matching-groups.md#groups-before-there-is-a-board), or `pcbcraft-project/86` while a net or
-net class has a [current or temperature-rise target](#authored-electrical-intent), each with every earlier
+and has [matching groups](matching-groups.md#groups-before-there-is-a-board), `pcbcraft-project/86` while a net or
+net class has a [current or temperature-rise target](#authored-electrical-intent), or `pcbcraft-project/87` while
+it has [schematic routing directives](#schematic-routing-directives), each with every earlier
 record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
-its groups in its own document instead. The list is optional in `/86`, which adds no top-level field),
+its groups in its own document instead. The list is optional in `/86` and `/87`; `/86` adds no
+top-level field, and `/87` requires a nonempty `schematic_directives` list),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
 sheets described under [current sheet records](#current-sheet-records)). A registered board uses
 `pcbcraft-board/59` for `board.json` unless its authored records require one of the
@@ -1707,10 +1709,18 @@ that a build reading only `/1` can open.
 
 ### Schematic routing directives
 
-The same current project envelope supports an optional `schematic_directives`
-array in `project.json`. Omit it when empty. Store up to 1024 declarations in
-ascending, unique, non-nil `id` UUID order. Each object has `id`, `net` (a
-persistent net UUID in this project's registry), and `entries` (1–16 objects):
+A project with schematic routing directives writes `pcbcraft-project/87` with a
+required nonempty `schematic_directives` array in `project.json`. Every record
+of `pcbcraft-project/86` remains optional in `/87` (including sizing targets,
+schematic `matching_groups`, class hole limits, `"comments": true` and
+`"simulation_setup": true`). Earlier project formats refuse
+`schematic_directives`, and builds up to `/86` refuse a `/87` project as saved
+by a newer version rather than reporting an unknown field. Clearing the last
+directive omits `schematic_directives` and restores the earlier format needed by
+the remaining records, so projects without directives keep their bytes. Store up
+to 1024 declarations in ascending, unique, non-nil `id` UUID order. Each object
+has `id`, `net` (a persistent net UUID in this project's registry), and
+`entries` (1–16 objects):
 
 - `kind: "rule"`: `property`, integer `value_nm` in the design rule property's
   range, and `priority` (unsigned 32-bit). One per property.
