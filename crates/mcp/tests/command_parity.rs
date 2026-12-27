@@ -681,7 +681,11 @@ fn schematic_cases(coverage: &mut Coverage) {
             ("schematic.replace_text", Payload("text_replacement"), json!({"find":"N","replace":"M","dry_run":true,"expected_revision":null})),
             ("schematic.place_graphic", Edit, json!({"shape":rectangle,"style":"dashed","expected_revision":null})),
             ("schematic.place_resistor", Edit, json!({"x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
-            ("schematic.place_symbol", Edit, json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null})),
+            (
+                "schematic.place_symbol",
+                EditWith(&["symbol_id"]),
+                json!({"definition":"resistor","x_nm":-25_400_000,"y_nm":0,"expected_revision":null}),
+            ),
             (
                 "schematic.prepare_text_paste",
                 PreparedClipboard { board: false },
