@@ -94,6 +94,7 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod power_tree;
 mod preview_style;
 mod project_template;
 mod rating_rules;
