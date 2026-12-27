@@ -161,7 +161,8 @@ fn resolve_part_cooperative_enforces_reviewed_closure_and_caches_digest() {
         ("library.json".into(), parts["library.json"].clone()),
         ("symbols/resistor.json".into(), parts.remove("symbols/resistor.json").unwrap()),
     ]);
-    let offer = session.begin_part_fetch().preview(BTreeMap::from([("parts".into(), git(parts)), ("symbols".into(), git(symbols.clone()))])).unwrap();
+    let providers = BTreeMap::from([("parts".into(), git(parts)), ("symbols".into(), git(symbols.clone()))]);
+    let offer = session.begin_part_fetch().preview(providers).unwrap();
     let key = offer.parts()[0].clone();
     session.accept_part_fetch(offer, &key).unwrap();
 
