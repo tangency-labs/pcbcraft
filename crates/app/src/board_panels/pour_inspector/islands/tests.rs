@@ -784,9 +784,8 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     h.run();
     run_drc_to_completion(&mut h);
     h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
-    h.get_by_label("Collapse Properties").click();
     h.run();
-    h.set_size(egui::vec2(720.0, 440.0));
+    h.set_size(egui::vec2(720.0, 420.0));
     h.run();
     assert!(!h.state().views.active.board.pour_inspector.open);
     let narrow_entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
@@ -1140,7 +1139,8 @@ fn entry_without_verified_copper_point_discloses_unavailable_and_omits_marker() 
 /// without reporting "0 flagged" / clean, while preserving valid patches on mixed boards.
 #[test]
 fn skipped_and_mixed_ambiguous_zones_surface_incomplete_diagnostics_without_false_clean() {
-    let mut h = Harness::builder().with_max_steps(64).with_size(Vec2::new(1280.0, 820.0)).build_eframe(|cc| PcbApp::new(cc));
+    let mut h = crate::tests::harness();
+    h.set_size(Vec2::new(1280.0, 820.0));
     h.state_mut().run("project.new", &json!({"name": "AmbiguousPour", "create_board": true}));
     let rev = h.state().session.revision();
     h.state_mut().session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
