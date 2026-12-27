@@ -64,33 +64,43 @@ mixed in, so each finding names one method.
 
 The board's straight and arc tracks are walked once through the shared power
 segment walker, and applicable current filled zone copper is checked by net and
-layer. A single snapshot of the completed fill determines both pad connectivity
-and pour measurements, even if a new fill finishes during the scan:
+layer. A zone's persistent net ID is sufficient even if a label-only net has
+no projected pads or assigned vias. A pending board update still blocks the
+comparison. A single snapshot of the completed fill determines both pad
+connectivity and pour measurements, even if a new fill finishes during the scan:
 
 - A segment of a scanned net narrower than its layer's requirement is a
   `current_neck` finding. It reports `actual_width_nm`, `required_width_nm`,
   the segment identifier, its layer and class, and its location (`start` and
   `end`, plus `center` for an arc). A segment exactly as wide as the
-  requirement passes.
+  requirement passes. A contact group containing tracks or arcs but no unique
+  owner cannot be sized. Each known net in that group counts one `route_conflicts`
+  entry for competing memberships or one `routes_unresolved` entry for an
+  inactive via target. The totals sum these per-net counts, not distinct shorts.
+  Other resolved routes are still checked.
 - A pad on a copper island the net is routed on is compared on the layers
   that island is routed on. A land whose narrowest dimension is below the
   requirement is a `pad_entry` finding carrying `actual_width_nm` (also as
   `pad_min_dimension_nm`) and `required_width_nm`. This compares the land only;
-  it does not model the track-to-pad junction. Center-only legacy markers have
-  no manufactured copper. They count in `pads_unchecked` by logical net
-  membership, without connecting copper.
+  it does not model the track-to-pad junction. The dimension is the smaller
+  of the unrotated width and height for rectangles, rounded rectangles, circles
+  and ovals without added copper artwork. Other shapes and artwork are not
+  measured from their envelopes. A pad with any entered land of unsupported
+  shape or without a usable requirement counts once in `pads_unchecked` rather
+  than `pads_checked`. Center-only legacy markers also count as unchecked by
+  logical net membership, without connecting copper.
 - A filled pour island of a scanned net whose connecting throat (or whole
   island) is narrower than its layer's requirement is a `pour_neck` finding
   carrying the zone identifier, `actual_width_nm`, `required_width_nm`, layer
   and class, and estimated throat `location`. The check probes inward offsets
   at opposing boundary contacts in increasing order, up to the largest whole-nanometre
   radius whose diameter is below the requirement. This catches a split even
-  when one lobe disappears at a larger offset. Widths are estimated in 2 nm
+  when one lobe disappears at a larger offset. Erosion estimates widths in 2 nm
   steps; changes between whole-nanometre probes can be missed. A split needs
   a disappearing bridge between survivors, a collapse uses the last surviving
   core, and both locations are checked against the original copper. For a
-  concentric circular ring the check measures the radial thickness directly
-  and verifies a point on the ring's centerline instead of eroding it. A parallel
+  concentric circular ring the check rounds the difference of the radii to the
+  nearest nm and verifies a point on the centerline instead of eroding it. A parallel
   path can keep a local constriction from separating the island. Unavailable
   fill, unsupported geometry, exceeded measurement budgets (including more than
   64 distinct contact radii per part), or a missing location witness count toward
@@ -104,14 +114,17 @@ Each listed net row has a `status`:
 | `necks` | At least one `current_neck`, `pad_entry` or `pour_neck` finding. |
 | `unknown_thickness`, `out_of_range` | A routed segment or filled zone island sits on a layer without a usable requirement. |
 | `zones_unchecked` | The net owns authored zones whose current fill is unavailable or could not be checked. |
-| `pads_unchecked` | A marker on the net has no manufactured copper to compare. |
+| `routes_unchecked` | A routed group touches this net but has conflicting or unresolved ownership. |
+| `pads_unchecked` | An entered land could not be compared, or a marker has no manufactured copper. |
 | `unrouted` | The net has intent but no routed segments or filled zone islands. |
 | `conflicting_classes`, `incomplete_intent`, `needs_review` | The intent gives no single usable requirement: classes disagree, only the current or only the rise is authored, or the net was split since its intent was reviewed. Its copper is not compared. |
 | `no_board_counterpart`, `pending_update` | The net has no board copper to compare, or a board update must be reviewed first; `reason` explains. |
 
-Two nets with intent that resolve to the same board copper are both reported
-as `needs_review` with a reason, since one copper island cannot be sized for
-two owners. Nets without any current intent are counted in
+Two nets with intent that resolve to the same board membership are both reported
+as `needs_review` with a reason. This differs from a short between distinct
+memberships, where only the ambiguous routes are skipped. Findings take
+precedence over unchecked statuses; coverage counts remain visible in the row.
+Nets without any current intent are counted in
 `totals.nets_without_intent` and not listed.
 
 The method block names the formula, constants and sources. It lists tracks,
