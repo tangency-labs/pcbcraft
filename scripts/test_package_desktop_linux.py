@@ -62,6 +62,42 @@ class LinuxArchitectureTests(unittest.TestCase):
             names = sorted(path.name for path in (work / "out").iterdir())
             self.assertEqual(names, ["SHA256SUMS.txt", f"{stem}-cli.tar.gz", f"{stem}.tar.gz"])
 
+    def test_aarch64_host_keeps_the_symbols_of_every_stripped_binary(self):
+        package = self.script["package"]
+        target = "aarch64-unknown-linux-gnu"
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            binaries = work / "bin"
+            binaries.mkdir()
+            for program in ("pcbcraft", "pcbcraft-cli", "pcbcraft-cli-bundle", "pcbcraft-appimage"):
+                (binaries / program).write_bytes(b"program")
+
+            def stage(destination, _target):
+                destination.mkdir(parents=True)
+                (destination / "BUILD.txt").write_text(f"Target: {target}\n", encoding="utf-8")
+
+            def strip(symbols, *pairs):
+                symbols.mkdir(exist_ok=True)
+                return [original.name for original, _ in pairs]
+
+            mocks = dict(
+                command=Mock(return_value=f"rustc 1.101.0\nhost: {target}\n"),
+                stage_resources=Mock(side_effect=stage),
+                strip_linux=Mock(side_effect=strip),
+                smoke_cli=Mock(),
+                smoke_cancellation=Mock(),
+                package_linux=Mock(),
+                package_appimage=Mock(),
+            )
+            with patch.dict(package.__globals__, mocks):
+                package("linux-aarch64", binaries, work / "out", work / "symbols")
+            self.assertEqual(
+                (work / "symbols" / "BUILD.txt").read_text(encoding="utf-8"),
+                f"Target: {target}\nBuild ID pcbcraft-cli\nBuild ID pcbcraft\nBuild ID pcbcraft-cli-bundle\n",
+            )
+            self.assertFalse((work / "out" / "symbols").exists())
+            self.assertEqual(mocks["package_linux"].call_args.args[0], "linux-aarch64")
+
 
 if __name__ == "__main__":
     unittest.main()

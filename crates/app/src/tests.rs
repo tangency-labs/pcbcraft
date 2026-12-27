@@ -21,6 +21,7 @@ mod board_mass;
 #[cfg(not(target_arch = "wasm32"))]
 mod board_statistics;
 mod decoupling_ties;
+mod footprint_array;
 // The browser build has no Assistant, which both tests expect.
 #[cfg(not(target_arch = "wasm32"))]
 mod app_bar_utilities;
@@ -34,6 +35,7 @@ mod board_fill;
 pub(crate) use board_fill::board as fill_harness;
 mod board_code;
 mod board_layers;
+mod board_loop_removal;
 mod board_nudge;
 mod board_outline_corners;
 mod board_outline_dimensions;
@@ -62,6 +64,8 @@ mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
 mod display_units;
+#[cfg(not(target_arch = "wasm32"))]
+mod easyeda_import;
 mod editor_views;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
@@ -90,6 +94,7 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod power_tree;
 mod preview_style;
 mod project_template;
 mod rating_rules;
@@ -1776,7 +1781,7 @@ fn preferences_restore_defaults_for_the_open_page() {
 fn preferences_list_pages_by_group_under_a_title_bar_search() {
     let mut harness = harness();
     click(&mut harness, "Preferences");
-    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
+    let tops: Vec<f32> = ["Appearance", "Views", "Schematic", "PCB Editor", "Libraries", "Saving", "Navigation", "Shortcuts", "AI"]
         .into_iter()
         .map(|page| harness.get_by_role_and_label(egui::accesskit::Role::Button, page).rect().top())
         .collect();
@@ -1785,7 +1790,7 @@ fn preferences_list_pages_by_group_under_a_title_bar_search() {
     // first page of its group (Work, Input, Extend), and pages within a group sit one row apart.
     let row = tops[1] - tops[0];
     for (index, gap) in tops.windows(2).map(|pair| pair[1] - pair[0]).enumerate().skip(1) {
-        let heading = [1, 4, 6].contains(&index);
+        let heading = [1, 5, 7].contains(&index);
         assert_eq!(gap > row + 4.0, heading, "gap above {} in {tops:?}", index + 1);
     }
     let search = harness.get_by_label("Search preferences").rect();
@@ -2620,6 +2625,7 @@ mod live_mcp {
         let ids: Vec<&str> = commands.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
         assert_eq!(ids.len(), live);
         assert!(!ids.contains(&pcbcraft_engine::kicad_import::IMPORT));
+        assert!(!ids.contains(&pcbcraft_engine::easyeda_import::IMPORT));
         for id in [
             MOVE_SYMBOL,
             pcbcraft_engine::DELETE_WIRE,
@@ -3557,3 +3563,5 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 #[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
 mod schematic_pdf_export;
+#[cfg(not(target_arch = "wasm32"))]
+mod step_export_menu;
