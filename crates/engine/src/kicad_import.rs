@@ -482,7 +482,8 @@ fn import_sheet(
             Vec::new()
         }
     };
-    {
+    // Over the wire cap the file is refused below, so the scan is skipped rather than run on it.
+    if !segments.is_empty() && segments.len() <= MAX_WIRE_PIECES {
         // Only the authored wiring counts: the stubs of moved sheet pins are checked on their own,
         // and a moved pin still meets its wiring where the file put it.
         let authored = if moved.is_empty() {
@@ -1515,15 +1516,24 @@ fn refuse_unjoined_contacts(
     for at in wiring::unjoined_contacts(segments, &ends, &cuts) {
         refusals.add(format!("a wire ends on another wire's middle at {} without a junction dot, which KiCad leaves unconnected", mm(at)));
     }
-    let mut pin_points: BTreeMap<Point, Vec<String>> = BTreeMap::new();
-    for symbol in schematic.symbols.iter().filter(|symbol| converted.contains_key(symbol.lib_symbol.as_str())) {
-        for (number, at) in pins_of(symbol, pins)? {
-            pin_points.entry(at).or_default().push(format!("{} pin {number}", symbol.reference));
+    // Positions first; pins are named only for the points that are refused.
+    let placed = || schematic.symbols.iter().filter(|symbol| converted.contains_key(symbol.lib_symbol.as_str()));
+    let mut wanted: BTreeSet<Point> = BTreeSet::new();
+    for symbol in placed() {
+        wanted.extend(pins_of(symbol, pins)?.into_iter().map(|(_, at)| at));
+    }
+    let unjoined: BTreeSet<Point> = wiring::unjoined_contacts(segments, &wanted, &cuts).into_iter().collect();
+    if unjoined.is_empty() {
+        return Ok(());
+    }
+    let mut named: BTreeMap<Point, Vec<String>> = BTreeMap::new();
+    for symbol in placed() {
+        for (number, at) in pins_of(symbol, pins)?.into_iter().filter(|(_, at)| unjoined.contains(at)) {
+            named.entry(at).or_default().push(format!("{} pin {number}", symbol.reference));
         }
     }
-    let wanted: BTreeSet<Point> = pin_points.keys().copied().collect();
-    for at in wiring::unjoined_contacts(segments, &wanted, &cuts) {
-        for pin in pin_points.get(&at).into_iter().flatten() {
+    for (at, pins) in named {
+        for pin in pins {
             refusals.add(format!("{pin} sits on a wire's middle at {} without a junction dot, which KiCad leaves unconnected", mm(at)));
         }
     }

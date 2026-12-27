@@ -537,7 +537,9 @@ What blocks and what is left out:
   or label there. KiCad leaves it unconnected (its netlist keeps it apart and
   its ERC flags it), while a native wire joins what lands on it. The message
   names the point, and for a pin its part and number. Adding the dot in KiCad,
-  or moving the end, makes the file importable.
+  or moving the end, makes the file importable. Two cases still import: wires
+  that overlap along the same line, and a point where another wire on the
+  crossed wire's line also ends.
 - Bus forms with no exact native counterpart: diagonal buses, buses that
   collapse to one point, bus entries other than 2.54 mm along each axis, labels
   on a bus that aren't vector names such as `D[0..7]` (bus groups like
