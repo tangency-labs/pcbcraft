@@ -49,6 +49,14 @@ fn set_areas(s: &mut Session, areas: &[RuleArea]) {
     s.open_snapshot(Arc::new(project));
 }
 
+/// Apply the restriction after routing; editing through an existing area is refused.
+pub(in crate::board) fn report_board() -> Session {
+    let mut s = routed_fixture();
+    through(&mut s, 8, "1").unwrap();
+    set_areas(&mut s, &[area("shield", &[Restriction::Tracks], &[])]);
+    s
+}
+
 /// The centre of a pad of the footprint placed at `x_mm`.
 fn pad(s: &Session, x_mm: i64, number: &str) -> Point {
     let placed = view(s).footprints().find(|footprint| footprint.position.x_nm == x_mm * MM).unwrap();

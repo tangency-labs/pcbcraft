@@ -29,10 +29,19 @@ impl Source {
     pub(crate) fn fill_current(&self) -> bool {
         self.snapshot.fill_source_current(self.target, &self.fill_authority, self.fill_slot_stamp.as_ref())
     }
+    /// Session identity survives edits and is independent of snapshot freshness.
+    pub(crate) fn belongs_to(&self, session: &Session) -> bool {
+        Arc::ptr_eq(&self.session, &session.clearance_identity)
+    }
+    /// Whether this source was captured from `session`'s current project opening, at any
+    /// revision. Edits keep the opening; reopening or replacing the project does not.
+    pub fn same_opening(&self, session: &Session) -> bool {
+        self.belongs_to(session) && self.opening == session.history_root_revision()
+    }
     /// Reject a different session, project opening, authored revision or required fill source.
     pub fn is_current(&self, session: &Session) -> bool {
         self.fill_current()
-            && Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && self.belongs_to(session)
             && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && session.snapshot().is_some_and(|p| Arc::ptr_eq(&p, &self.snapshot))

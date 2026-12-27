@@ -308,6 +308,7 @@ pub(in crate::board::route) async fn drag(
     ends: Vec<Ends>,
     mode: Mode,
     cursor_drag: bool,
+    merge_same_net: bool,
     budget: usize,
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
@@ -407,7 +408,7 @@ pub(in crate::board::route) async fn drag(
     let origin = items.iter().position(|o| !o.mechanical && o.island == island);
     let projected = query.with_objects(items)?;
     if mode == Mode::Walkaround {
-        return walk_drag(query, &projected, &ends, &originals, budget, progress).await;
+        return walk_drag(query, &projected, &ends, &originals, merge_same_net, budget, progress).await;
     }
     let chains = chains::capture(&projected).await?;
     let request = Request {
@@ -419,7 +420,7 @@ pub(in crate::board::route) async fn drag(
         fixed,
         replacements: Vec::new(),
         via_moves: Vec::new(),
-        merge_same_net: false,
+        merge_same_net,
         mode: Mode::Shove,
         posture: Posture::Diagonal,
         flipped: false,
@@ -474,7 +475,7 @@ async fn detour_drag(
     objects: &BTreeMap<Uuid, &Object>,
 ) -> Result<Option<(Plan, Replacement)>, CommandError> {
     let leg = Ends { track: source.track, start: request.head, end: request.target, bends: Vec::new() };
-    let mut detour = match walk_drag(query, &search.geometry, &[leg], objects, search.budget, search.progress.clone()).await {
+    let mut detour = match walk_drag(query, &search.geometry, &[leg], objects, request.merge_same_net, search.budget, search.progress.clone()).await {
         Ok(detour) => detour,
         Err(CommandError::CopperCollision { .. } | CommandError::InvalidParams(_)) => return Ok(None),
         Err(error) => return Err(error),
@@ -599,6 +600,7 @@ async fn walk_drag(
     projected: &ClearanceQuery,
     ends: &[Ends],
     originals: &BTreeMap<Uuid, &Object>,
+    merge_same_net: bool,
     budget: usize,
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
@@ -626,14 +628,14 @@ async fn walk_drag(
                 fixed: Vec::new(),
                 replacements: Vec::new(),
                 via_moves: Vec::new(),
-                merge_same_net: false,
+                merge_same_net,
                 mode: Mode::Walkaround,
                 posture: Posture::Diagonal,
                 flipped: false,
                 previous: Vec::new(),
             };
             let mut walker = Walker::new(projected, &request, budget, progress.clone())?;
-            walker.inherit(old, Some(contacts.clone()));
+            walker.inherit(old, (!merge_same_net).then(|| contacts.clone()));
             let result = async {
                 if walker.clear_drag_leg(leg[0], leg[1]).await? {
                     return Ok(None);

@@ -848,10 +848,11 @@ fn model_import_by_path_publishes_the_asset_and_record_and_lists_the_model() {
     let found = live_command(&mut app, &ctx, sources::SEARCH, json!({"query":"Box","kind":"model"})).unwrap();
     assert_eq!(found[0]["source"], "workshop-source", "{found}");
     assert_eq!(found[0]["key"], json!({"library":"workshop","kind":"model","id":"box-body","revision":1}), "{found}");
-    // The same file and metadata again is refused by the shared engine rule and writes nothing.
-    live_command(&mut app, &ctx, "app.library_import_model", params).unwrap();
-    finish(&mut app, &ctx);
-    assert!(app.library_editors.notice.as_deref().unwrap_or_default().contains("already exists"), "{:?}", app.library_editors.notice);
+    // The same file and metadata again is refused by the shared engine rule before any worker
+    // starts, and writes nothing.
+    let error = live_command(&mut app, &ctx, "app.library_import_model", params).unwrap_err().to_string();
+    assert!(error.contains("already exists"), "{error}");
+    assert!(!app.library_editors.publisher.busy());
     assert_eq!(std::fs::read_dir(root.join("models")).unwrap().count(), 2);
 }
 
@@ -1570,4 +1571,108 @@ fn a_reload_is_refused_when_the_folder_holds_another_library() {
     assert!(refused.contains("now holds another library"), "{refused}");
     let Completion::Published(_, refresh) = refresh_publication(request) else { panic!("not a publication") };
     assert!(refresh.is_err());
+}
+
+/// A new revision of an existing model without `base_revision` is refused by the call itself,
+/// naming `base_revision` and the revision it would become, and writes nothing; with
+/// `base_revision` it imports r2.
+#[test]
+fn a_new_model_revision_without_base_revision_is_a_clear_error() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let mut metadata = box_metadata();
+    metadata["id"] = json!("box-body");
+    live_command(&mut app, &ctx, "app.library_import_model", json!({"source":"workshop-source","path":step,"metadata":metadata})).unwrap();
+    finish(&mut app, &ctx);
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    metadata["license"] = json!("MIT");
+    let request = json!({"source":"workshop-source","path":step,"metadata":metadata});
+    let error = live_command(&mut app, &ctx, "app.library_import_model", request.clone()).unwrap_err().to_string();
+    assert!(error.contains("already has revision 1") && error.contains("`base_revision: 1`") && error.contains("revision 2"), "{error}");
+    assert!(!app.library_editors.publisher.busy());
+    assert_eq!(model_files(&temp, "workshop"), 2);
+    let mut based = request;
+    based["base_revision"] = json!(1);
+    live_command(&mut app, &ctx, "app.library_import_model", based).unwrap();
+    finish(&mut app, &ctx);
+    assert!(temp.path().join("workshop/models/box-body-r2.json").is_file(), "{:?}", app.library_editors.notice);
+}
+
+/// With `wait: true`, the live reply to `app.library_import_model` is held until the import
+/// finishes. It then carries the saved model's identity and digest, and a refusal comes back
+/// as the request's error instead of only in the notice.
+#[test]
+fn waited_model_import_replies_with_the_saved_model_or_the_refusal() {
+    use sha2::{Digest, Sha256};
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_import_model",
+        "params":{"source":"workshop-source","path":step,"metadata":box_metadata(),"wait":true}}});
+    let answer = |app: &mut PcbApp, reply: std::sync::mpsc::Receiver<Value>| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            app.poll_remote_library_waits(&ctx);
+            if let Ok(answer) = reply.try_recv() {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "the waited import was never answered");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let (reply, _disconnect) = app.begin_test_live_request(&ctx, body.clone());
+    assert!(reply.try_recv().is_err(), "the reply must wait for the import");
+    let saved = answer(&mut app, reply);
+    let import = &saved["result"]["model_import"];
+    assert_eq!(import["state"], "saved", "{saved}");
+    assert_eq!(import["model"]["source"], "workshop-source");
+    assert_eq!(import["model"]["library"], "workshop");
+    assert_eq!(import["model"]["id"], "box-body");
+    assert_eq!(import["model"]["revision"], 1);
+    assert_eq!(import["model"]["sha256"], format!("{:x}", Sha256::digest(BOX)));
+    assert_eq!(import["notice"], "Saved Box body to the library.");
+    assert!(!app.library_editors.publisher.busy());
+    // The same file and metadata again is refused by the worker; the refusal is the error.
+    let (reply, _disconnect) = app.begin_test_live_request(&ctx, body);
+    let refused = answer(&mut app, reply);
+    assert!(refused["error"].as_str().is_some_and(|error| error.contains("already")), "{refused}");
+    assert!(refused.get("result").is_none());
+}
+
+/// The only waiter of an import disconnects and the window stays hidden: the request is answered
+/// `no_reply` (outcome unknown), not `cancelled`, and the import still finishes on the unpainted
+/// passes a hidden window gets, saving the model and clearing `publication.busy` so later library
+/// commands are admitted (review of #1819).
+#[test]
+fn disconnected_waited_import_finishes_on_a_hidden_window() {
+    let (mut app, temp) = fixture();
+    let ctx = Context::default();
+    let step = temp.path().join("box.step");
+    std::fs::write(&step, BOX).unwrap();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_import_model",
+        "params":{"source":"workshop-source","path":step,"metadata":box_metadata(),"wait":true}}});
+    let (reply, disconnect) = app.begin_test_live_request(&ctx, body);
+    assert!(app.library_editors.publisher.busy(), "the import started");
+    disconnect();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut answer = None;
+    while app.library_editors.publisher.busy() || answer.is_none() {
+        assert!(Instant::now() < deadline, "the import never finished on unpainted passes: {answer:?}");
+        // Only the logic pass runs: no painted frame polls the publication.
+        let now = app.autosave.now();
+        app.native_project_tick(&ctx, now);
+        if let Ok(reply) = reply.try_recv() {
+            answer = Some(reply);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let answer = answer.unwrap();
+    assert_eq!(answer["code"], "no_reply", "{answer}");
+    assert!(answer["error"].as_str().unwrap().contains("may still save the model"), "{answer}");
+    assert_eq!(app.library_editors.notice.as_deref(), Some("Saved Box body to the library."));
+    assert!(temp.path().join("workshop/models/box-body-r1.json").is_file());
+    assert!(!app.library_editors.publisher.busy());
 }

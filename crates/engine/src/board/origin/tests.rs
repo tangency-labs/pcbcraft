@@ -453,3 +453,376 @@ fn bottom_side_names_round_trip() {
     assert!(refused.contains("unknown variant `viewed_from_below`"), "{refused}");
     assert!(refused.contains("`viewed_from_top`") && refused.contains("`viewed_from_bottom`"), "{refused}");
 }
+
+/// A synchronized two-layer board with a closed outline and one placed 0402 resistor, ready for
+/// fabrication, assembly, assembly drawing and IPC-2581 exports.
+fn synced_manufacturing_board() -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let component = s.project().unwrap().components().last().unwrap().id();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": definition.library,
+            "definition": definition.id,
+            "definition_revision": definition.revision,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision": s.revision()})).unwrap()["board_update_preview"].clone();
+    s.apply(crate::APPLY_UPDATE, &json!({"plan_token": preview["plan_token"], "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": 5 * MM, "y_nm": 10 * MM, "expected_revision": s.revision()}))
+        .unwrap();
+    s
+}
+
+/// Proof: placement CSV exported with the placement origin plus assembly drawing exported with the
+/// board origin produces exactly one `mixed_origins` finding naming both outputs and both origins;
+/// a drawing made from the placement origin (a different file: its printed datum moves) produces
+/// none; the check is read-only and deterministic.
+#[test]
+fn placement_csv_and_assembly_drawing_mixed_and_matching_origins() {
+    use base64::Engine as _;
+    let mut s = synced_manufacturing_board();
+    set(&mut s, json!({"kind": "point", "x_nm": 10 * MM, "y_nm": -5 * MM})).unwrap();
+    let expected_placement_origin = OriginRecord::new(OriginKind::PlacementOrigin, Point { x_nm: 10 * MM, y_nm: -5 * MM });
+
+    let mut ro = Session::with_scope(crate::SessionScope::ReadOnly);
+    ro.open_snapshot(s.snapshot().unwrap());
+    let revision = ro.revision();
+
+    let assembly = ro.execute(crate::EXPORT_ASSEMBLY, &json!({})).unwrap()["assembly"].clone();
+    let placement_name = assembly["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|file| file["name"].as_str().filter(|name| name.ends_with("-Placement.csv")))
+        .unwrap()
+        .to_owned();
+    let assembly_archive = ro.export_assembly_archive(&json!({})).unwrap();
+    let assembly_manifest = crate::board::fabrication::read_manifest_from_zip(assembly_archive.bytes()).unwrap();
+    assert_eq!(assembly_manifest.origin_record, Some(expected_placement_origin));
+    assert_eq!(assembly["manifest"]["origin_record"], json!(expected_placement_origin));
+
+    let drawing_board = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "board_origin"})).unwrap();
+    let drawing_name = drawing_board["file"]["name"].as_str().unwrap().to_owned();
+    let board_datum = OriginRecord::board_origin().with_bottom(BottomSide::ViewedFromBottom);
+    assert_eq!(drawing_board["origin"], json!(board_datum));
+
+    // Check package (assembly ZIP) + separately exported assembly drawing PDF: exactly one finding.
+    let package_b64 = base64::engine::general_purpose::STANDARD.encode(assembly_archive.bytes());
+    let mixed = ro
+        .execute(
+            CHECK_OUTPUT_ORIGINS,
+            &json!({
+                "package": package_b64,
+                "package_name": "assembly.zip",
+                "outputs": [{"name": drawing_name, "origin": drawing_board["origin"]}],
+            }),
+        )
+        .unwrap();
+    assert_eq!(mixed["revision"], revision);
+    let findings = mixed["origin_check"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{mixed}");
+    assert_eq!(findings[0]["code"], MIXED_ORIGINS_CODE);
+    assert_eq!(findings[0]["outputs"], json!([drawing_name, format!("assembly.zip/{placement_name}")]));
+    assert_eq!(findings[0]["origins"], json!([board_datum, expected_placement_origin]));
+    let message = findings[0]["message"].as_str().unwrap();
+    assert!(message.contains(&placement_name) && message.contains(&drawing_name), "{message}");
+    assert!(message.contains("placement_origin") && message.contains("board_origin"), "{message}");
+
+    // Same origin across placement CSV and assembly drawing: zero findings. The default drawing
+    // is made from the placement origin, like the default placement file, and its PDF differs
+    // from the board-origin drawing because each prints its own datum.
+    let drawing_placement = ro.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({})).unwrap();
+    assert_eq!(drawing_placement["origin"], json!(expected_placement_origin.with_bottom(BottomSide::ViewedFromBottom)));
+    assert_ne!(drawing_placement["file"]["contents"], drawing_board["file"]["contents"]);
+    let matched = ro
+        .execute(
+            CHECK_OUTPUT_ORIGINS,
+            &json!({
+                "package": package_b64,
+                "package_name": "assembly.zip",
+                "outputs": [{"name": drawing_name, "origin": drawing_placement["origin"]}],
+            }),
+        )
+        .unwrap();
+    assert_eq!(matched["origin_check"]["findings"], json!([]));
+    assert_eq!(ro.revision(), revision);
+}
+
+/// Every manufacturing output records its origin, round-trips in ZIP manifests and review::Package,
+/// and reproduces deterministic bytes.
+#[test]
+fn all_manufacturing_outputs_record_origin_round_trip_and_stay_deterministic() {
+    use base64::Engine as _;
+    let mut s = synced_manufacturing_board();
+    set(&mut s, json!({"kind": "outline_lower_left"})).unwrap();
+    let expected = OriginRecord::new(OriginKind::PlacementOrigin, Point { x_nm: -5 * MM, y_nm: 35 * MM });
+
+    // Fabrication ZIP + manifest round-trip + review::Package + deterministic bytes.
+    let fab_report = s.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"].clone();
+    assert_eq!(fab_report["manifest"]["origin_record"], json!(expected));
+    let fab_zip_1 = s.export_fabrication_archive(&json!({})).unwrap();
+    let fab_zip_2 = s.export_fabrication_archive(&json!({})).unwrap();
+    assert_eq!(fab_zip_1.bytes(), fab_zip_2.bytes());
+    let parsed_fab_manifest = crate::board::fabrication::read_manifest_from_zip(fab_zip_1.bytes()).unwrap();
+    assert_eq!(parsed_fab_manifest.origin_record, Some(expected));
+    let reviewed = crate::board::fabrication::review::Package::read(fab_zip_1.bytes()).unwrap();
+    assert_eq!(reviewed.origin_record, Some(expected));
+
+    // Assembly ZIP + manifest round-trip + deterministic bytes.
+    let asm_zip_1 = s.export_assembly_archive(&json!({})).unwrap();
+    let asm_zip_2 = s.export_assembly_archive(&json!({})).unwrap();
+    assert_eq!(asm_zip_1.bytes(), asm_zip_2.bytes());
+    assert_eq!(crate::board::fabrication::read_manifest_from_zip(asm_zip_1.bytes()).unwrap().origin_record, Some(expected));
+
+    // Assembly drawing PDF + deterministic bytes.
+    let draw_1 = s.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "placement_origin"})).unwrap();
+    let draw_2 = s.execute(crate::board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING, &json!({"origin": "placement_origin"})).unwrap();
+    assert_eq!(draw_1, draw_2);
+    assert_eq!(draw_1["origin"], json!(expected.with_bottom(BottomSide::ViewedFromBottom)));
+
+    // IPC-2581 XML + deterministic bytes.
+    let ipc_1 = s.execute(crate::board::fabrication::ipc2581::EXPORT_IPC2581, &json!({})).unwrap()["ipc2581"].clone();
+    let ipc_2 = s.execute(crate::board::fabrication::ipc2581::EXPORT_IPC2581, &json!({})).unwrap()["ipc2581"].clone();
+    assert_eq!(ipc_1, ipc_2);
+    assert_eq!(ipc_1["origin"], json!(expected));
+
+    // All four outputs together share one origin -> zero findings.
+    let fab_b64 = base64::engine::general_purpose::STANDARD.encode(fab_zip_1.bytes());
+    let report = s
+        .execute(
+            CHECK_OUTPUT_ORIGINS,
+            &json!({
+                "package": fab_b64,
+                "package_name": "fabrication.zip",
+                "outputs": [
+                    {"name": "assembly.zip", "origin": expected},
+                    {"name": draw_1["file"]["name"], "origin": draw_1["origin"]},
+                    {"name": ipc_1["files"][0]["name"], "origin": ipc_1["origin"]},
+                ],
+            }),
+        )
+        .unwrap();
+    assert_eq!(report["origin_check"]["outputs"].as_array().unwrap().len(), parsed_fab_manifest.files.len() + 3);
+    assert_eq!(report["origin_check"]["findings"], json!([]));
+}
+
+/// Saved output recipes participate in `pcb.check_output_origins` and carry `origin_record` in their
+/// ZIP manifests. Reopening retains the selected recipe and its physical frame.
+#[test]
+fn saved_recipe_origin_check_and_refusals() {
+    use base64::Engine as _;
+    const RECIPE: Uuid = Uuid::from_u128(0x5050);
+    let mut s = synced_manufacturing_board();
+    set(&mut s, json!({"kind": "point", "x_nm": 2 * MM, "y_nm": 4 * MM})).unwrap();
+    let board_id = view(&s).target.board;
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    let content = json!({
+        "board": board_id,
+        "name": "Fab Recipe",
+        "units": "mm",
+        "file_stem": "fab",
+        "gerber_layers": [outline_layer],
+        "drill": false,
+        "test_netlist": true,
+        "origin": {"kind": "board_zero"}
+    });
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": content})).unwrap();
+
+    // Recipe archive manifest round-trips its board_origin record.
+    let recipe_zip = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
+    let recipe_manifest = crate::board::fabrication::read_manifest_from_zip(recipe_zip.bytes()).unwrap();
+    assert_eq!(recipe_manifest.origin_record, Some(OriginRecord::board_origin()));
+    let netlist = OriginRecord { units: Some(Units::TenThousandthInch), ..OriginRecord::board_origin() };
+    assert_eq!(recipe_manifest.test_netlist_origin, Some(netlist));
+    assert_eq!(recipe_zip, s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap());
+    let check_zip = |s: &mut Session, bytes: &[u8]| {
+        let package = base64::engine::general_purpose::STANDARD.encode(bytes);
+        s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package":package})).unwrap()["origin_check"].clone()
+    };
+    let checked = check_zip(&mut s, recipe_zip.bytes());
+    assert_eq!(checked["status"], "aligned");
+    let members = checked["outputs"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    for member in members {
+        if member["name"] == "package/fab-Netlist.d356" {
+            assert_eq!(member["origin"], json!(netlist));
+            assert_eq!(member["origin"]["units"], "ten_thousandth_inch");
+        } else {
+            assert_eq!(member["origin"], json!(OriginRecord::board_origin()));
+        }
+    }
+    let mut legacy = recipe_manifest;
+    legacy.test_netlist_origin = None;
+    let files = s.export_fabrication(&json!({"recipe": RECIPE})).unwrap();
+    let legacy_zip = crate::board::fabrication::Archive::with_manifest(&files, &legacy).unwrap();
+    let unknown = check_zip(&mut s, legacy_zip.bytes());
+    assert_eq!(unknown["status"], "unverified");
+    assert_eq!(unknown["unverified"], json!(["package/fab-Netlist.d356"]));
+
+    // Comparing the saved recipe (board_origin) against an assembly package (placement_origin) flags 1 pair.
+    let asm_zip = s.export_assembly_archive(&json!({})).unwrap();
+    let asm_b64 = base64::engine::general_purpose::STANDARD.encode(asm_zip.bytes());
+    let reply = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": asm_b64, "package_name": "assembly.zip", "recipe": RECIPE})).unwrap();
+    let findings = reply["origin_check"]["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["outputs"][0], "Fab Recipe");
+    assert!(findings[0]["outputs"][1].as_str().unwrap().ends_with("-Placement.csv"));
+    assert_eq!(findings[0]["offset"], json!({"x_nm": -2 * MM,"y_nm":4 * MM}));
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    let again = reopened.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": asm_b64,"package_name":"assembly.zip","recipe":RECIPE})).unwrap();
+    assert_eq!(reply["origin_check"], again["origin_check"]);
+
+    // A saved selection that fabrication cannot generate must not be assumed to use mm.
+    let mut unsupported = content;
+    unsupported["units"] = json!("in");
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":s.revision(),"content":unsupported})).unwrap();
+    let unknown = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"recipe":RECIPE})).unwrap();
+    assert_eq!(unknown["origin_check"]["status"], "unverified");
+    assert_eq!(unknown["origin_check"]["unverified"], json!(["Fab Recipe"]));
+
+    // Malformed requests are refused cleanly.
+    assert!(matches!(s.execute(CHECK_OUTPUT_ORIGINS, &json!({})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package_name": "orphan.zip", "recipe": RECIPE})), Err(CommandError::InvalidParams(_))));
+    let bare_zip = crate::board::fabrication::Archive::new(&[Output { name: "a.txt".into(), contents: "x".into() }]).unwrap();
+    let bare_b64 = base64::engine::general_purpose::STANDARD.encode(bare_zip.bytes());
+    let reply = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"package": bare_b64})).unwrap();
+    assert_eq!(reply["origin_check"]["status"], "unverified");
+    assert_eq!(reply["origin_check"]["unverified"], json!(["package/a.txt"]));
+}
+
+/// Equivalent physical frames across units, axes and bottom-side views align without warning,
+/// a shifted placement file against several aligned layers emits one grouped warning with its
+/// signed offset, and omitting any required origin field marks that output unverified.
+#[test]
+fn independent_frames_normalize_units_and_bottom_view_and_group_a_shift() {
+    let mut s = synced_manufacturing_board();
+    let base = OriginRecord::new(OriginKind::Absolute, Point { x_nm: 25_400_000, y_nm: -MM });
+    let bottom = OriginRecord {
+        kind: OriginKind::PlacementOrigin,
+        units: Some(Units::In),
+        axes: Some(Axes::RightDown),
+        bottom_side: Some(BottomSide::ViewedFromBottom),
+        ..base
+    };
+    let mut files = json!([
+        {"name":"top.gbr","origin":base}, {"name":"back.gbr","origin":base},
+        {"name":"holes.drl","origin":OriginRecord::new(OriginKind::DrillOrigin,base.at)},
+        {"name":"bottom.csv","origin":bottom}
+    ]);
+    let mut check = |files: &Value| s.execute(CHECK_OUTPUT_ORIGINS, &json!({"outputs":files})).unwrap()["origin_check"].clone();
+    let aligned = check(&files);
+    assert_eq!(aligned["status"], "aligned");
+    assert_eq!(aligned["findings"], json!([]));
+    files[3]["origin"]["at"] = json!({"x_nm":25_400_001,"y_nm":-3*MM});
+    let shifted = check(&files);
+    assert_eq!(shifted["findings"].as_array().unwrap().len(), 1);
+    let warning = &shifted["findings"][0];
+    assert_eq!(warning["outputs"], json!(["back.gbr", "holes.drl", "top.gbr", "bottom.csv"]));
+    assert_eq!(warning["severity"], "warning");
+    assert_eq!(warning["units"], "nm");
+    assert_eq!(warning["offset"], json!({"x_nm":-1,"y_nm":-2*MM}));
+    files.as_array_mut().unwrap().reverse();
+    assert_eq!(check(&files)["findings"], shifted["findings"]);
+    for field in ["kind", "at", "units", "axes", "bottom_side"] {
+        let mut missing = files.clone();
+        missing[0]["origin"].as_object_mut().unwrap().remove(field);
+        let report = check(&missing);
+        assert_eq!(report["status"], "unverified", "{field}");
+        assert_eq!(report["unverified"], json!(["bottom.csv"]));
+        assert_eq!(report["findings"], json!([]));
+    }
+}
+
+/// A curved Board Outline whose arc extremum reaches past the board coordinate range must be
+/// refused when resolving an outline-attached origin or constructing its manifest record, so no
+/// exporter can emit a record that package readers or folder provenance reject.
+#[test]
+fn out_of_range_curved_outline_origin_is_refused_before_export() {
+    let out_of_range = Resolved {
+        anchor: Anchor::OutlineLowerLeft,
+        source: Source::Builtin,
+        at: Point { x_nm: -crate::schematic::MAX_CENTER_NM - 1, y_nm: 0 },
+        axes: "x_right_y_up",
+    };
+    assert!(out_of_range.record().unwrap_err().contains("board coordinate range"));
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    let outline_layer = view(&s).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    // All vertices and the arc center sit inside ±MAX_CENTER_NM (±987.3 mm), while the western
+    // semicircle extremum reaches x = -1000 mm, outside the board coordinate range.
+    s.apply(
+        crate::board::drawing::ADD_DRAWING,
+        &json!({
+            "layer": outline_layer,
+            "points": [
+                {"x_nm": -950 * MM, "y_nm": -50 * MM},
+                {"x_nm": -900 * MM, "y_nm": -50 * MM},
+                {"x_nm": -900 * MM, "y_nm": 50 * MM},
+                {"x_nm": -950 * MM, "y_nm": 50 * MM},
+            ],
+            "arcs": [
+                {"edge": 3, "center": {"x_nm": -950 * MM, "y_nm": 0}, "direction": "clockwise"},
+            ],
+            "closed": true,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let component = s.project().unwrap().components().last().unwrap().id();
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    s.apply(
+        crate::ASSIGN_FOOTPRINT,
+        &json!({
+            "component": component,
+            "library": definition.library,
+            "definition": definition.id,
+            "definition_revision": definition.revision,
+            "mapping": {"1": "1", "2": "2"},
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let preview = s.execute(crate::PREVIEW_UPDATE, &json!({"expected_revision": s.revision()})).unwrap()["board_update_preview"].clone();
+    s.apply(crate::APPLY_UPDATE, &json!({"plan_token": preview["plan_token"], "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": component, "x_nm": -925 * MM, "y_nm": 0, "expected_revision": s.revision()}))
+        .unwrap();
+    set(&mut s, json!({"kind": "outline_lower_left"})).unwrap();
+
+    assert!(view(&s).placement_origin().unwrap_err().contains("board coordinate range"));
+    assert!(s.export_fabrication_archive(&json!({})).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(s.execute(EXPORT_FABRICATION, &json!({})).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(s.export_assembly_archive(&json!({})).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(view(&s).assembly_drawing(None, None).unwrap_err().to_string().contains("board coordinate range"));
+    assert!(s.execute(crate::board::fabrication::ipc2581::EXPORT_IPC2581, &json!({})).unwrap_err().to_string().contains("board coordinate range"));
+
+    const RECIPE: Uuid = Uuid::from_u128(0x5051);
+    let board_id = view(&s).target.board;
+    let content = json!({
+        "board": board_id,
+        "name": "Curved Outline Recipe",
+        "units": "mm",
+        "file_stem": "curved",
+        "gerber_layers": [outline_layer],
+        "drill": false,
+        "origin": {"kind": "outline_lower_left"}
+    });
+    s.apply(crate::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": content})).unwrap();
+    let checked = s.execute(CHECK_OUTPUT_ORIGINS, &json!({"recipe": RECIPE})).unwrap()["origin_check"].clone();
+    assert_eq!(checked["status"], "unverified");
+    assert_eq!(checked["unverified"], json!(["Curved Outline Recipe"]));
+}
