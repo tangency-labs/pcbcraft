@@ -137,6 +137,19 @@ fn sheet_line(page: usize, name: &str, via: &[Via]) -> String {
         format!("{page} · {name} — {}", via.iter().map(|via| via.label()).collect::<Vec<_>>().join(", "))
     }
 }
+/// The longest search text the Net Inspector keeps, in UTF-8 bytes: the limit
+/// `window.set_net_inspector_query` accepts.
+const MAX_QUERY_BYTES: usize = 512;
+
+/// Cut search text typed or pasted into the card's field to `MAX_QUERY_BYTES` at a whole
+/// character, so the text `inspect_editor` reports for each window stays small and the command
+/// accepts it back as it is.
+fn bound_query(query: &mut String) {
+    if query.len() > MAX_QUERY_BYTES {
+        query.truncate(query.floor_char_boundary(MAX_QUERY_BYTES));
+    }
+}
+
 impl NetInspector {
     /// The search text both forms of the card show, kept while the card is closed or folded.
     #[cfg(not(target_arch = "wasm32"))]
@@ -218,6 +231,7 @@ impl NetInspector {
                     "Search nets or pins",
                     "Search nets or pins",
                 );
+                bound_query(&mut self.query);
                 let Some(snapshot) = &self.snapshot else {
                     ui.label(shell::dim("No project open"));
                     return;

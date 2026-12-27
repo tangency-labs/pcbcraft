@@ -98,16 +98,20 @@ impl PcbApp {
 
     /// Set the search text of `host`'s Net Inspector as typing in its search field does:
     /// **Search nets or pins** in a schematic view, **Search nets** in PCB Layout. The window's
-    /// focused view must be a project view and the card must be open and expanded, as the field
-    /// is only there to type in; the text must be one line. A refusal changes nothing. Folded
+    /// focused view must be a project view, Home must not cover it and the card must be open and
+    /// expanded, as the field is only there to type in; the text must be one line, with no
+    /// control character and no Unicode line or paragraph separator. A refusal changes nothing. Folded
     /// rows, keyboard focus, the selection, the project and its history are never touched.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_net_inspector_query(&mut self, host: crate::editor_layout::HostId, query: &str) -> Result<(), String> {
         if !self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| !view.auxiliary()) {
             return Err("The Net Inspector is available in a schematic or PCB Layout view.".into());
         }
-        if query.chars().any(char::is_control) {
-            return Err("`query` must be one line of text, as the Net Inspector's search field holds".into());
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).".into());
+        }
+        if query.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return Err("`query` must be one line of text with no control characters, as the Net Inspector's search field holds".into());
         }
         let panels = self.host_panels(host);
         if !panels.nets {

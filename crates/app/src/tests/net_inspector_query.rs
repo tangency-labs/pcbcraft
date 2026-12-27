@@ -125,7 +125,8 @@ fn the_command_filters_as_typing_and_clearing_restores_folded_rows() {
 }
 
 /// Typing and the command edit one text, which stays while the card is closed. The command is
-/// refused, with nothing changed, for text of more than one line or over 512 bytes, for a
+/// refused, with nothing changed, for text of more than one line (a control character or a
+/// Unicode line or paragraph separator) or over 512 bytes, for a
 /// window that is not open and while the card is folded or closed: the field is not there to
 /// type in.
 #[test]
@@ -140,6 +141,11 @@ fn the_command_needs_the_search_field_on_screen() {
 
     let refused = live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": "R1\nR2"})).unwrap_err();
     assert!(refused.contains("one line"), "{refused}");
+    for separator in ['\t', '\u{2028}', '\u{2029}'] {
+        let query = format!("R1{separator}R2");
+        let refused = live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": query})).unwrap_err();
+        assert!(refused.contains("one line"), "{separator:?} is refused: {refused}");
+    }
     let refused = live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": "n".repeat(513)})).unwrap_err();
     assert!(refused.contains("512"), "{refused}");
     let refused = live(&mut h, "window.set_net_inspector_query", json!({"window": 7, "query": "R1"})).unwrap_err();
@@ -161,6 +167,43 @@ fn the_command_needs_the_search_field_on_screen() {
     assert_eq!(document(&h), before);
 }
 
+/// Home covers the main window's workspace, so its Net Inspector field is not on screen. The
+/// command is refused there with nothing changed, and works again once the workspace is back.
+#[test]
+fn home_over_the_main_window_refuses_the_query() {
+    let mut h = wired();
+    live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": "R3"})).unwrap();
+    let before = document(&h);
+    live(&mut h, "app.set_home", json!({"shown": true})).unwrap();
+    assert!(h.query_by_label("Search nets or pins").is_none(), "Home covers the card");
+
+    let refused = live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": "R1"})).unwrap_err();
+    assert!(refused.contains("Home is showing"), "{refused}");
+    assert_eq!(inspected(&h), "R3", "a refusal changes nothing");
+
+    live(&mut h, "app.set_home", json!({"shown": false})).unwrap();
+    assert_eq!(h.get_by_label("Search nets or pins").value().as_deref(), Some("R3"));
+    live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": "R1"})).unwrap();
+    assert_eq!(h.get_by_label("Search nets or pins").value().as_deref(), Some("R1"));
+    assert_eq!(document(&h), before);
+}
+
+/// The search field keeps at most 512 bytes of typed text, cut at a whole character. So the
+/// text `inspect_editor` reports for a window is bounded, and the command accepts it back.
+#[test]
+fn typed_text_is_kept_to_the_limit_the_command_accepts() {
+    let mut h = wired();
+    type_query(&mut h, &"é".repeat(300));
+    let kept = "é".repeat(256);
+    assert_eq!(inspected(&h), json!(kept), "512 bytes of two-byte letters stay");
+    assert_eq!(h.get_by_label("Search nets or pins").value().as_deref(), Some(kept.as_str()));
+    live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": kept})).unwrap();
+
+    clear_query(&mut h);
+    type_query(&mut h, &format!("n{}", "é".repeat(300)));
+    assert_eq!(inspected(&h), json!(format!("n{}", "é".repeat(255))), "a letter that would cross the limit is dropped whole");
+}
+
 /// The window's Net Inspector holds one text for both of its forms: set in PCB Layout, the
 /// **Search nets** field shows it, and the schematic form shows the same text afterwards.
 #[test]
@@ -173,6 +216,10 @@ fn the_board_form_shows_the_same_window_text() {
     live(&mut h, "window.set_panel", json!({"window": 0, "panel": "nets", "open": true})).unwrap();
     assert_eq!(h.get_by_label("Search nets").value().as_deref(), Some(""));
     let revision = h.state().session.revision();
+    click(&mut h, "Search nets");
+    h.get_by_label("Search nets").type_text(&"n".repeat(600));
+    h.run();
+    assert_eq!(inspected(&h), json!("n".repeat(512)), "the board form keeps the same limit");
 
     live(&mut h, "window.set_net_inspector_query", json!({"window": 0, "query": "GND"})).unwrap();
     assert_eq!(h.get_by_label("Search nets").value().as_deref(), Some("GND"));
