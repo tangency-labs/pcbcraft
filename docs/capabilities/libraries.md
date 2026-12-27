@@ -7,7 +7,7 @@
 - Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
 - 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
-- 18 original SMD and plated-header footprint definitions.
+- 22 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
   canonical units and compatibility findings, and complete pinned dependencies survive offline
@@ -58,7 +58,8 @@
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
   `pcb.inspect_model_states` reports the
   [model state](../design/3d-model-records.md#model-states) of each placed footprint
-  through MCP, reading the bytes and running the STEP reader off the editor thread.
+  through MCP and in the 3D view's Models panel, reading the bytes and running the
+  STEP reader off the editor thread.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -71,6 +72,30 @@
   of geometric, pin-map or orderable-selection changes.
 
 ## Implementation notes
+
+For host-injected synthetic fixtures only, a published orderable's Part Library form and a
+placed native symbol's **Library** properties tab can show a collapsed **Supply snapshot**.
+Each observed price, stock or lifecycle value is labeled with its date and source. Missing
+observations are unknown, not zero. `project.inspect` reads the same fixture for the exact
+selected orderable revision; generic selections and unmatched revisions report `null` when
+fixture mode is enabled. Normal sessions omit the field and the section. The fixture is
+session-only; it neither changes the project or the native part files nor reads a live catalog.
+Unsaved orderable edits hide the observation. This is not supplier selection or BOM costing.
+
+A host can inject `Snapshot::from_offers` via `Session::set_supply_fixtures`. The capture
+has one UTC timestamp, manufacturer lifecycle and source. A discontinued part can still
+have distributor stock. Each supplier row shows packaging, stock, availability and a unit
+price at an explicit quantity and currency when known. The summary prefers the break
+shared by the most offers, then the lowest quantity; it never converts currencies or
+interpolates. Open **Offer details** for SKU, minimum order, every break, source and time.
+Long details wrap. Day-only fixtures keep their original source and date labels.
+
+`Session::refresh_supply_fixture` replaces one exact capture on success. Age is simulated:
+a fresh capture starts at zero hours. A failed attempt advances age by the host-supplied
+hours since the preceding attempt. Only captures with explicit retention remain visible,
+marked stale, strictly before the limit. Otherwise the observation is removed and the
+failure remains visible (`supply_snapshot: null`, `supply_refresh_failed: true`). There is
+no background polling. Disabling fixtures clears both observations and failure status.
 
 [Footprint definitions can include circular non-plated through holes](../libraries/footprint-library.md#definition-and-placement-contract),
 with editor controls, placement transforms, offline storage, and mechanical
@@ -106,13 +131,16 @@ unknown; electrical rule checking does not yet consume them.
 The **Parts Library** workspace browses native libraries with search/Type, nested and
 flat orderable parts, native previews, revisions and dependencies. Desktop source
 actions include remembered folders, refresh/relocate, bundle installation into
-unused folders, removal and confirmed system-trash deletion of whole libraries, plus individual
-generic/orderable identities on Unix desktop with dependency and open-document
-guards. Browser folder/bundle
+unused folders, removal and confirmed system-trash deletion of whole libraries. Individual
+parts, symbols and footprints can be
+[deleted on Linux, macOS and Windows](../libraries/native-library-sources.md)
+with dependency and open-document guards. Browser folder/bundle
 reads remember names that need reopening after reload. See
 [native library sources](../libraries/native-library-sources.md) for platform limits. Share ›
-Export writes the selected library to one bundle file. Disabled planned controls
-do not yet provide comparison or connections.
+Export writes the selected library to one bundle file. **Add to comparison** on two generic or
+orderable part rows opens a [Comparison tab](../libraries/native-library-sources.md)
+beside the results. **Add connection** connects a
+[Git library](../libraries/library-workspace.md) on desktop.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
@@ -127,6 +155,17 @@ part for native parts after clearing any MPN selection) in one undoable edit
 without changing external libraries or sibling instances. See
 [Project-only footprint variants](../libraries/native-library-sources.md#project-only-footprint-variants)
 for restrictions and how to return to Layout.
+Schematic **Edit Symbol in This Project…** opens a placed symbol in the Symbol
+Editor, and **Apply to part instance** (or `library.preview_local_symbol` /
+`library.apply_local_symbol`) pins a Project-only symbol variant for the selected
+part instances in one undoable edit. The variant records its exact fork base in
+`provenance.origin`. Apply refuses a detached or stale draft, changed connections, unit
+membership or simulation model, invalid package mappings, broken assembly variant
+substitutions and an uncleared MPN selection, and leaves external libraries and
+other instances untouched. Saving a project with a Project-only symbol variant
+writes `pcbcraft-symbol/13`, which builds stopping at symbol format 12 cannot
+reopen. See
+[Project-only symbol variants](../libraries/native-library-sources.md#project-only-symbol-variants).
 
 The symbol editor can declare [alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions)
 with an electrical type. A placed part's **Pin functions** tab and
@@ -223,7 +262,7 @@ sources explicitly, and makes no compatibility or adoption decision; see
 Reviewed [adoption](../libraries/native-library-sources.md#adopt-compatible-revisions)
 moves chosen instances to a newer revision as one undoable edit: a plain symbol may
 change its drawing, name and default value while every connection stays the same, and a
-generic part may change its name and redraw its own symbol under the same rule. Use `library.preview_adoption` and
+generic part may change its name, redraw its own symbol under the same rule and bring 3D models for its packages. Use `library.preview_adoption` and
 `library.apply_adoption` or the Parts Library review.
 [Preview footprint pad changes](../libraries/native-library-sources.md#preview-footprint-pad-changes)
 reports altered pads and lost contact for straight and circular track ends and
@@ -232,10 +271,12 @@ requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers, incomplete or inconsistent package maps, plated and non-plated annular
-rings below the IPC-2221A minimums and resolved paste apertures with an area
-ratio of 0.66 or less (IPC-7525), in transported library documents, a footprint
-draft or a part draft. Each finding names its rule, exact subject, authored pad
-occurrences, measured value, limit and basis, with the standard clause for
+rings below the IPC-2221A minimums, resolved paste apertures with an area ratio
+of 0.66 or less (IPC-7525), missing or non-enclosing courtyards, silkscreen over
+mounting lands and missing pin-1 markers, in transported library documents, a
+footprint draft or a part draft. Each finding names its rule, exact subject, authored pad
+occurrences, protruding fabrication rectangle or artwork indices when applicable,
+measured value, limit and basis, with the standard clause for
 measured rules. On desktop, **Check library** in the Parts Library checks the
 selected native folder on a worker. Automation uses headless MCP, including
 read-only sessions and `inspect: false`; the command is not offered through live
@@ -263,6 +304,12 @@ without writing files. It runs in headless MCP. In the desktop app,
 writable native library on a worker thread, and the model then appears in
 `library.search` as a `model` item; see
 [importing a 3D model](../libraries/native-library-sources.md#importing-a-3d-model).
+
+In the desktop app, `app.library_import_kicad_symbols` imports chosen symbols of
+a KiCad symbol library (`.kicad_sym` or `.kicad_symdir`) by path into a writable
+native library on a worker thread. Each new symbol records its KiCad origin;
+symbols the destination already holds are reported and never replaced; see
+[importing symbols](../libraries/kicad-symbol-libraries.md#importing-symbols).
 
 [Lifecycle assertions](../libraries/native-library-sources.md#lifecycle-assertions) are separate
 publisher records. With the publishing source loaded, projects can preview, adopt

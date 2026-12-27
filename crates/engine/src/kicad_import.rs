@@ -25,9 +25,9 @@ pub mod hierarchy;
 mod notes;
 pub mod project_settings;
 pub mod symbol_library;
-mod symbols;
+pub(crate) mod symbols;
 mod text_variables;
-mod wiring;
+pub(crate) mod wiring;
 
 #[cfg(test)]
 mod tests;
@@ -1087,13 +1087,13 @@ impl Builder {
             match existing {
                 Some(component) => {
                     let params = json!({"component": format!("component-{component}"), "unit": unit, "rotation": rotation,
-                        "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false});
+                        "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false, "connect_pins": false});
                     self.apply(PLACE_UNIT, params, &format!("placing {} unit {}", symbol.reference, symbol.unit))?;
                 }
                 None => {
                     let digest = self.digests.get(&c.id).cloned().unwrap_or(Value::Null);
                     let mut params = json!({"library": self.library, "definition": c.id, "definition_revision": 1, "definition_digest": digest,
-                        "unit": unit, "rotation": rotation, "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false});
+                        "unit": unit, "rotation": rotation, "x_nm": symbol.at.x_nm, "y_nm": symbol.at.y_nm, "auto_heal": false, "connect_pins": false});
                     if let Some(value) = &native_value(symbol) {
                         params["value"] = json!(value);
                     }
@@ -1107,7 +1107,7 @@ impl Builder {
             if mirrored {
                 self.apply(
                     crate::MIRROR_SYMBOL,
-                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal"}),
+                    json!({"symbol": crate::schematic::symbol_id(ordinal), "axis": "horizontal", "connect_pins": false}),
                     "mirroring a symbol",
                 )?;
             }
@@ -1406,7 +1406,7 @@ fn newest<T>(items: &[T], ordinal: impl Fn(&T) -> u64, before: u64) -> Option<&T
 }
 
 /// The loader's message for one file, from `library.list_sources`.
-fn diagnostic(list: &Value, file: &str) -> Option<String> {
+pub(crate) fn diagnostic(list: &Value, file: &str) -> Option<String> {
     let mut found = None;
     let mut visit = |value: &Value| {
         if value.get("file").and_then(Value::as_str) == Some(file) {

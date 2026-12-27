@@ -550,7 +550,10 @@ impl PcbApp {
             &self.board_appearance,
             true,
             true,
+            &mut view.nav_toggle,
+            false,
             self.preferences.navigation,
+            self.preferences.routing,
             self.preferences.grid_opacity(true),
             self.preferences.board_grid_style,
             label,
@@ -661,7 +664,7 @@ impl PcbApp {
         self.select_board_items(BoardSelection { tracks: [track].into(), ..Default::default() });
         self.views.active.camera.center_on(at);
         self.views.active.board.properties_collapsed = false;
-        self.properties_open = true;
+        self.views.active.board.properties_panel_hidden = false;
         if host != previous_host {
             self.bind_editor_host(previous_host);
         }

@@ -3961,6 +3961,7 @@ dependencies = [
  "pcbcraft-mcp",
  "pcbcraft-simulation",
  "pcbcraft-storage",
+ "pollster 0.4.0",
  "rfd",
  "rustix 1.1.6",
  "rustls",
@@ -4005,6 +4006,7 @@ dependencies = [
  "pcbcraft-units",
  "serde_json",
  "tempfile",
+ "uuid",
 ]
 
 [[package]]
@@ -4048,6 +4050,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcbcraft-easyeda"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "pcbcraft-engine"
 version = "0.3.0"
 dependencies = [
@@ -4057,6 +4067,7 @@ dependencies = [
  "geo-index",
  "getrandom 0.3.4",
  "pcbcraft-altium-ascii",
+ "pcbcraft-easyeda",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-text",
@@ -4137,7 +4148,9 @@ name = "pcbcraft-storage"
 version = "0.3.0"
 dependencies = [
  "dunce",
+ "pcbcraft-easyeda",
  "pcbcraft-engine",
+ "process-wrap",
  "rustix 1.1.6",
  "serde",
  "serde_json",
@@ -4439,6 +4452,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "process-wrap"
+version = "10.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89291549ac1d51b93677833a3de18d4ad0bc97b25cbea8a7b3dc5377c3990dab"
+dependencies = [
+ "indexmap",
+ "nix 0.31.3",
+ "windows",
 ]
 
 [[package]]

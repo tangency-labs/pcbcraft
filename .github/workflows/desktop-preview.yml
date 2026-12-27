@@ -25,18 +25,21 @@ env:
 jobs:
   package:
     name: Package ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || matrix.hosted }}
+    timeout-minutes: ${{ github.repository == 'tangency-labs/pcbcraft' && 60 || 150 }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux-x86_64
             runner: blacksmith-8vcpu-ubuntu-2204
+            hosted: ubuntu-22.04
           - platform: windows-x64
             runner: blacksmith-8vcpu-windows-2025
+            hosted: windows-2025
           - platform: macos-aarch64
             runner: blacksmith-6vcpu-macos-15
+            hosted: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

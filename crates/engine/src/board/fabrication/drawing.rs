@@ -176,7 +176,7 @@ struct Tool {
 impl Tool {
     /// The tools of both drill files in the order of their drill chart.
     fn list(plated: &DrillHits, non_plated: &DrillHits) -> Vec<Self> {
-        let chart = DrillChart::new(plated, non_plated);
+        let chart = DrillChart::new(plated, &std::collections::BTreeMap::new(), non_plated);
         let hits = plated.iter().chain(non_plated);
         chart
             .rows
@@ -737,6 +737,7 @@ impl BoardView<'_> {
     /// describes. Refuses a board without a closed Board Outline and one whose holes the drill
     /// files cannot hold.
     pub fn fabrication_drawing(self) -> Result<FabricationDrawing, CommandError> {
+        self.require_through_vias("The fabrication drawing").map_err(CommandError::Unavailable)?;
         let drawings = self.profile_drawings().map_err(CommandError::Unavailable)?;
         let outline: Vec<_> =
             drawings.iter().filter(|drawing| drawing.closed).map(Contour::new).collect::<Result<_, _>>().map_err(CommandError::Unavailable)?;

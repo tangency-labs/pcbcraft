@@ -362,7 +362,7 @@ pub(super) fn input(
             .find(|label| filters.allows_net_label(label.style) && bounds(project, ui.painter(), camera, rect, label).contains(p))
             .cloned()
     };
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(hit_at);
     if secondary_click {
         let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
         ui.data_mut(|data| match &context_hit {
@@ -603,7 +603,7 @@ impl PcbApp {
         let enabled = matches!(self.dialog, Dialog::None);
         let collapsed = self.views.active.schematic.properties.collapsed;
         let width = pcbcraft_chrome::workspace::panels::card_width(canvas, true);
-        let (rect, collapse) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show(
+        let (rect, collapse, close) = self.views.active.panels[crate::workspace_panels::PROPERTIES].show_dismissible(
             ui,
             egui::Id::unique(("selection_properties", self.views.host)),
             "Properties",
@@ -643,6 +643,9 @@ impl PcbApp {
                 }
             },
         );
+        if close {
+            self.properties_open = false;
+        }
         if collapse {
             self.views.active.schematic.properties.collapsed = !collapsed;
         }

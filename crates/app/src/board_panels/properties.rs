@@ -99,13 +99,12 @@ pub(super) fn outline_dimensions(
     view: crate::editor_view::ViewId,
     revision: u64,
 ) -> Option<(&'static str, serde_json::Value)> {
-    use pcbcraft_engine::board::drawing::dimensions::{MAX_DIMENSION_NM, extent};
+    use pcbcraft_engine::board::drawing::dimensions::MAX_DIMENSION_NM;
     let handle = format!("outline_dimension:{}:{}", view.0, drawing.id);
     let salt = (view, drawing.id);
-    let points = &drawing.points;
     let mut edit = None;
     for (axis, label, name) in [(0, "Width", "width"), (1, "Height", "height")] {
-        let Some((low, high)) = extent(points, axis) else { continue };
+        let Some((low, high)) = drawing.extent(axis).filter(|_| drawing.arcs.is_empty() || drawing.can_stretch(axis)) else { continue };
         ui.label(label);
         let accessible = if axis == 0 { "Outline width" } else { "Outline height" };
         let target = format!("{handle}:{name}");
@@ -612,6 +611,12 @@ pub(crate) fn zone_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: un
         source,
         false,
     )
+}
+
+/// Outline pullback lengths accept 0 through `MAX_OUTLINE_PULLBACK_NM` with the same unit parser.
+pub(crate) fn pullback_length(ui: &mut Ui, field: (&str, &str), value: i64, unit: units::Unit, source: (u64, bool)) -> (Option<i64>, bool) {
+    let (label, handle) = field;
+    length_edit(ui, (label, handle, Some(handle)), value, 0..=pcbcraft_engine::board::zones::MAX_OUTLINE_PULLBACK_NM, unit, source, false)
 }
 
 /// A disabled clearance override no longer has an applicable input or validation error.

@@ -180,13 +180,29 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     }
     let accepted = accepted_state(&mut merged, [&base_json, &our_json, &their_json], [&our_project, &their_project])?;
 
-    for (path, document) in &merged {
+    for (path, document) in &mut merged {
+        if path == "board.json" || path.ends_with("/board.json") {
+            // Only newer headers allow the explicit history bit. Carry it outside the trial
+            // documents so a downgrade can open under /60, which records it implicitly.
+            if let Some(fields) = document.as_object_mut() {
+                fields.remove("pad_override_format");
+            }
+            // Disjoint resets can remove the last custom limits even though both inputs used rules/2.
+            if let Some(rules) = document.get_mut("rules")
+                && let Ok(settings) = serde_json::from_value::<crate::board::rules::Settings>(rules.clone())
+            {
+                rules["format"] = json!(settings.values.saved_format());
+            }
+        }
         documents.insert(path.clone(), serde_json::to_vec(document).map_err(|error| format!("{path}: {error}"))?);
     }
     let fits = |error| format!("The merged project does not fit together: {error}");
     let mut mixed = mixed_formats(&our_json, &their_json);
-    // A header whose format claims the dropped setup document must move to one that does not.
-    if setup_dropped && !mixed.iter().any(|path| path == ENTRY_POINT) {
+    // The project header also states what other documents hold, so it can need another format while
+    // both copies have the same one: it may claim the dropped setup document, or current and rise
+    // targets that were on board-owned nets and that the copies cleared between them.
+    let instances_changed = mixed.iter().any(|path| path == "instances.json" || path.ends_with("/instances.json"));
+    if (setup_dropped || instances_changed) && !mixed.iter().any(|path| path == ENTRY_POINT) {
         mixed.push(ENTRY_POINT.to_owned());
     }
     let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;
@@ -194,6 +210,11 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     // that was only tried to open the project, such as `/79`, adds no claim of its own.
     if project.owns_comments != owns_comments {
         Arc::make_mut(&mut project).owns_comments = owns_comments;
+    }
+    // Preserve either copy's history, not the incidental choice of a trial board header.
+    let pad_history = our_project.board.pad_override_format || their_project.board.pad_override_format;
+    if project.board.pad_override_format != pad_history {
+        Arc::make_mut(&mut Arc::make_mut(&mut project).board).pad_override_format = pad_history;
     }
     if let Some(packages) = accepted {
         project = accept(project, &packages).map_err(fits)?;

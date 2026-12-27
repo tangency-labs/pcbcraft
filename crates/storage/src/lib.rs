@@ -11,8 +11,9 @@ use std::{
 };
 
 mod bound;
-pub use bound::{ExternalOutput, PreviewFolder, output_filename};
+pub use bound::{ExternalOutput, PreviewFolder, SessionFolder, output_filename};
 pub mod conversion;
+pub mod easyeda;
 mod folder;
 pub mod history;
 pub mod in_place;
@@ -222,8 +223,14 @@ pub fn open(path: &Path) -> Result<Arc<Project>, String> {
 /// Read a disposable preview without creating locks, recovering interrupted saves, or writing
 /// project data. Busy, invalid or recovery-pending projects return an error for a placeholder.
 pub fn preview(path: &Path) -> Result<Arc<Project>, String> {
+    pcbcraft_engine::persistence::prepare_opened(preview_saved(path)?)
+}
+
+/// Read with the same nonrecovering policy as [`preview`], retaining saved library
+/// addresses before editor migrations for exact revision comparisons.
+pub fn preview_saved(path: &Path) -> Result<Arc<Project>, String> {
     let (project, _) = read_project_with(path, |root| Ok((folder::preview(root)?, ())))?;
-    pcbcraft_engine::persistence::prepare_opened(project)
+    Ok(project)
 }
 
 /// Preview a project and return the folder the storage reader used, if it was a split project.
