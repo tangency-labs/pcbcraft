@@ -256,12 +256,8 @@ fn sda_and_i2c_data_report_resolved_name_and_resolution_rule() {
     assert_eq!(finding.resolution, RESOLUTION_RULE);
     assert_eq!(finding.names, ["I2C_DATA", "SDA"]);
     assert!(finding.power_names.is_empty());
-    let anchors: Vec<_> =
-        finding.anchors.iter().map(|anchor| (anchor.kind, anchor.name.as_str(), anchor.object.as_str(), anchor.at)).collect();
-    assert_eq!(
-        anchors,
-        [(AnchorKind::LocalLabel, "I2C_DATA", i2c.as_str(), right_at), (AnchorKind::LocalLabel, "SDA", sda.as_str(), left_at)]
-    );
+    let anchors: Vec<_> = finding.anchors.iter().map(|anchor| (anchor.kind, anchor.name.as_str(), anchor.object.as_str(), anchor.at)).collect();
+    assert_eq!(anchors, [(AnchorKind::LocalLabel, "I2C_DATA", i2c.as_str(), right_at), (AnchorKind::LocalLabel, "SDA", sda.as_str(), left_at)]);
 }
 
 /// The report lists errors before warnings, so truncating its detail list keeps errors whose

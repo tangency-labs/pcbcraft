@@ -1637,7 +1637,10 @@ fn erc_dialog_shows_multiple_net_names_resolved_name_and_resolution_rule() {
         &json!({"from": {"symbol": left, "terminal": "2"}, "to": {"symbol": right, "terminal": "1"}, "expected_revision": app.session.revision()}),
     );
     for (name, at) in [("SDA", left_at), ("I2C_DATA", right_at)] {
-        app.run(net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": app.session.revision()}));
+        app.run(
+            net_labels::ADD,
+            &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": app.session.revision()}),
+        );
     }
     assert!(app.message.is_none(), "{:?}", app.message);
 
