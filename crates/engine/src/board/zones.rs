@@ -31,6 +31,8 @@ pub const MAX_LAYERS: usize = super::setup::MAX_COPPER;
 pub const MAX_FILLED_LAYERS: usize = 4 * MAX_ZONES;
 /// Bound saved island-removal intent to one square metre.
 pub const MAX_ISLAND_AREA_NM2: u64 = 1_000_000_000_000_000_000;
+/// Maximum inward pullback from the Board Outline for a generated or tied plane zone (100 mm).
+pub const MAX_OUTLINE_PULLBACK_NM: i64 = 100_000_000;
 /// Maximum polygon edges (each checked against all non-adjacent following edges) validated per
 /// resumable work unit.
 pub(crate) const ZONE_VALIDATION_EDGES_PER_UNIT: usize = 32;
@@ -208,6 +210,48 @@ impl SettingWarning {
     }
 }
 
+/// Links a plane zone's outer outline to the Board Outline at a fixed inward pullback.
+/// While present, any Board Outline edit regenerates this zone's outline in the same undo step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct OutlineTie {
+    pub pullback_nm: i64,
+}
+
+// Both the command and native record require named fields, never a positional array.
+impl<'de> Deserialize<'de> for OutlineTie {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        struct TieObject;
+        impl<'de> serde::de::Visitor<'de> for TieObject {
+            type Value = OutlineTie;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an outline_tie object with pullback_nm")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<OutlineTie, A::Error> {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Record {
+                    pullback_nm: i64,
+                }
+                let Record { pullback_nm } = Record::deserialize(serde::de::value::MapAccessDeserializer::new(map))?;
+                Ok(OutlineTie { pullback_nm })
+            }
+        }
+        de.deserialize_map(TieObject)
+    }
+}
+
+impl OutlineTie {
+    /// Reject negative or out-of-range pullback distances before publishing or saving.
+    pub fn validate(self) -> Result<(), String> {
+        if !(0..=MAX_OUTLINE_PULLBACK_NM).contains(&self.pullback_nm) {
+            return Err(format!("Outline pullback must be from 0 to {MAX_OUTLINE_PULLBACK_NM} nm."));
+        }
+        Ok(())
+    }
+}
+
 /// A closed, implicitly joined simple polygon attached to a persistent net and one or more
 /// copper layers. Every layer shares the outline, net and settings and is filled on its own.
 ///
@@ -223,6 +267,8 @@ pub struct Zone {
     pub points: Vec<Point>,
     pub holes: Vec<Vec<Point>>,
     pub options: Options,
+    /// When present, keeps this zone's outer outline tied to the Board Outline with `pullback_nm`.
+    pub outline_tie: Option<OutlineTie>,
 }
 
 /// Stored and inspected form of [`Zone`]. Exactly one of `layer` and `layers` is present;
@@ -240,6 +286,8 @@ struct ZoneRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     holes: Vec<Vec<Point>>,
     options: Options,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "explicit")]
+    outline_tie: Option<OutlineTie>,
 }
 
 /// Omission means absent; an explicit null is refused rather than read as an alternate encoding.
@@ -258,7 +306,15 @@ impl TryFrom<ZoneRecord> for Zone {
             (None, Some(_)) => return Err("A zone layers list needs at least two copper layers; one layer is stored as layer.".into()),
             _ => return Err("A zone needs exactly one of layer or layers.".into()),
         };
-        Ok(Self { id: record.id, layers, net: record.net, points: record.points, holes: record.holes, options: record.options })
+        Ok(Self {
+            id: record.id,
+            layers,
+            net: record.net,
+            points: record.points,
+            holes: record.holes,
+            options: record.options,
+            outline_tie: record.outline_tie,
+        })
     }
 }
 
@@ -270,7 +326,16 @@ impl From<Zone> for ZoneRecord {
             [layer] => (Some(*layer), None),
             _ => (None, Some(zone.layers)),
         };
-        Self { id: zone.id, layer, layers, net: zone.net, points: zone.points, holes: zone.holes, options: zone.options }
+        Self {
+            id: zone.id,
+            layer,
+            layers,
+            net: zone.net,
+            points: zone.points,
+            holes: zone.holes,
+            options: zone.options,
+            outline_tie: zone.outline_tie,
+        }
     }
 }
 
@@ -569,6 +634,12 @@ impl ZoneValidation {
         if !z.layers.iter().all(|layer| copper(*layer)) {
             return Err("Zone needs a copper layer on its board.".into());
         }
+        if let Some(tie) = z.outline_tie {
+            tie.validate()?;
+            if !z.holes.is_empty() {
+                return Err("A zone tied to the Board Outline cannot carry authored holes.".into());
+            }
+        }
         z.options.validate()
     }
 }
@@ -769,6 +840,7 @@ pub(super) struct ZoneDraft {
     pub points: Vec<Point>,
     pub holes: Vec<Vec<Point>>,
     pub options: Options,
+    pub outline_tie: Option<OutlineTie>,
 }
 
 impl Session {
@@ -776,9 +848,9 @@ impl Session {
     /// checked the board and revision, and may have promoted a net in `next` without publishing.
     pub(super) fn add_zone_to_candidate(&mut self, mut next: Project, draft: ZoneDraft) -> Result<Uuid, CommandError> {
         let id = crate::fresh_id()?;
-        let ZoneDraft { layers, net, points, holes, options } = draft;
+        let ZoneDraft { layers, net, points, holes, options, outline_tie } = draft;
         let zones = &mut Arc::make_mut(&mut next.board).zones;
-        zones.push(Zone { id, layers, net, points, holes, options });
+        zones.push(Zone { id, layers, net, points, holes, options, outline_tie });
         zones.sort_by_key(|zone| zone.id);
         validate(&next).map_err(CommandError::InvalidParams)?;
         self.change(next)?;
@@ -792,7 +864,7 @@ impl Session {
         let mut created = None;
         self.check_revision(params)?;
         let original = self.open_project()?;
-        original.resolve_board(params["board"].as_str())?;
+        let target = original.resolve_board(params["board"].as_str())?;
         let mut next = original.clone();
         if command == DELETE_ZONES {
             let ids: Vec<Uuid> = serde_json::from_value(params["zones"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
@@ -838,17 +910,62 @@ impl Session {
                         .transpose()
                         .map_err(|e| CommandError::InvalidParams(e.to_string()))?
                         .unwrap_or_else(Options::new_zone),
+                    outline_tie: None,
                 };
                 require_hatch_width(&next, params["board"].as_str(), z.options.hatch)?;
-                created =
-                    Some(self.add_zone_to_candidate(
-                        next,
-                        ZoneDraft { layers: z.layers, net: z.net, points: z.points, holes: z.holes, options: z.options },
-                    )?);
+                created = Some(self.add_zone_to_candidate(
+                    next,
+                    ZoneDraft { layers: z.layers, net: z.net, points: z.points, holes: z.holes, options: z.options, outline_tie: None },
+                )?);
                 return Ok(created);
             } else {
-                let zones = &mut Arc::make_mut(&mut next.board).zones;
                 let id: Uuid = serde_json::from_value(params["zone"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let requested_tie: Option<Option<OutlineTie>> = match params.get("outline_tie") {
+                    None => None,
+                    Some(Value::Null) => Some(None),
+                    Some(value) => {
+                        let tie: OutlineTie =
+                            serde_json::from_value(value.clone()).map_err(|e| CommandError::InvalidParams(format!("Invalid outline_tie: {e}")))?;
+                        tie.validate().map_err(CommandError::InvalidParams)?;
+                        Some(Some(tie))
+                    }
+                };
+                let parsed_points: Option<Vec<Point>> = params
+                    .get("points")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let parsed_holes: Option<Vec<Vec<Point>>> = params
+                    .get("holes")
+                    .map(|v| serde_json::from_value(v.clone()))
+                    .transpose()
+                    .map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                let existing = original.board.zones.iter().find(|z| z.id == id).ok_or_else(|| CommandError::InvalidParams("Unknown zone.".into()))?;
+                let next_tie = requested_tie.unwrap_or(existing.outline_tie);
+                let tied_points = if let Some(tie) = next_tie {
+                    if requested_tie.is_some() && (parsed_points.is_some() || parsed_holes.is_some()) {
+                        return Err(CommandError::InvalidParams("Cannot supply custom points or holes while setting a Board Outline tie.".into()));
+                    }
+                    if parsed_points.as_ref().is_some_and(|pts| pts != &existing.points)
+                        || parsed_holes.as_ref().is_some_and(|holes| holes != &existing.holes)
+                    {
+                        return Err(CommandError::InvalidParams(format!(
+                            "Zone {id} is tied to the Board Outline. Break the outline tie in Properties before editing its outline or holes."
+                        )));
+                    }
+                    if !existing.holes.is_empty() {
+                        return Err(CommandError::InvalidParams("Remove authored holes before tying a zone to the Board Outline.".into()));
+                    }
+                    if existing.outline_tie != Some(tie) {
+                        let view = original.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
+                        Some(super::plane_zone::outline_polygon_for_pullback(view, tie.pullback_nm).map_err(CommandError::InvalidParams)?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let zones = &mut Arc::make_mut(&mut next.board).zones;
                 let zone = zones.iter_mut().find(|z| z.id == id).ok_or_else(|| CommandError::InvalidParams("Unknown zone.".into()))?;
                 if let Some(net) = net {
                     zone.net = net;
@@ -856,12 +973,17 @@ impl Session {
                 if let Some(layers) = layer_params(params)? {
                     zone.layers = layers;
                 }
-                if let Some(v) = params.get("points") {
-                    zone.points = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+                if let Some(points) = tied_points {
+                    zone.points = points;
+                } else {
+                    if let Some(points) = parsed_points {
+                        zone.points = points;
+                    }
+                    if let Some(holes) = parsed_holes {
+                        zone.holes = holes;
+                    }
                 }
-                if let Some(v) = params.get("holes") {
-                    zone.holes = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
-                }
+                zone.outline_tie = next_tie;
                 if let Some(v) = params.get("options") {
                     let before = zone.options.hatch;
                     zone.options = serde_json::from_value(v.clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
@@ -938,6 +1060,16 @@ pub(crate) fn options_schema() -> Value {
     let dimension = json!({"type":"integer","minimum":super::track::MIN_WIDTH_NM,"maximum":super::track::MAX_WIDTH_NM});
     let hatch = json!({"type":"object","additionalProperties":false,"required":["line_width_nm","gap_nm"],"description":"Fill with crossing lines instead of solid copper","properties":{"line_width_nm":dimension,"gap_nm":dimension,"angle_mdeg":{"type":"integer","minimum":0,"maximum":89_999}}});
     json!({"type":"object","additionalProperties":false,"required":["priority","thermal_gap_nm","spoke_width_nm","connection","min_island_area_nm2"],"properties":{"priority":{"type":"integer","minimum":0,"maximum":1000},"clearance_nm":dimension,"thermal_gap_nm":dimension,"spoke_width_nm":dimension,"connection":{"enum":["thermal","solid","none"]},"min_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"remove_unconnected_islands":{"type":"boolean"},"min_width_nm":{"anyOf":[{"const":0},dimension]},"min_unconnected_island_area_nm2":{"type":"integer","minimum":0,"maximum":MAX_ISLAND_AREA_NM2},"hatch":hatch}})
+}
+
+/// Shared schema for non-negative Board Outline pullback distances in nanometres.
+pub(crate) fn pullback_schema() -> Value {
+    json!({"type":"integer","minimum":0,"maximum":MAX_OUTLINE_PULLBACK_NM})
+}
+
+/// Shared schema for setting or breaking a zone's Board Outline tie in `pcb.set_zone`.
+pub(crate) fn outline_tie_schema() -> Value {
+    json!({"oneOf":[{"type":"null"},{"type":"object","additionalProperties":false,"required":["pullback_nm"],"properties":{"pullback_nm":pullback_schema()}}]})
 }
 
 #[cfg(test)]
