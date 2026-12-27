@@ -162,6 +162,11 @@ reproducing an issue. **Review / refresh** loads recent events, including the pr
 You can copy, export or clear the local logs. They stay separate from the report draft.
 See [desktop diagnostic logs](mcp.md#desktop-diagnostic-logs) for launch settings and retention.
 
+On macOS, the system menu bar offers the same commands under **PCBCraft**, **File**, **Edit**, **View**,
+**Window** and **Help**, including **File → Open Recent**. It acts on the focused window and shows the
+Command shortcuts set in Preferences; shortcuts without Command keep working in the window only. While a
+dialog is open, only **Quit PCBCraft** stays available. The in-window File menu is unchanged.
+
 The **Search commands** control at the right end of the ribbon, **File → Search
 Commands…** or, on the desktop, **Ctrl+K** (also in the Parts Library and the definition editors)
 expands the control in place into a field that finds any command by its name, ID, summary or EDA synonyms

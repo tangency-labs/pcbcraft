@@ -84,6 +84,10 @@ same-file = "=1.0.6"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "=1.1.6", features = ["fs"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# The menu bar (MIT OR Apache-2.0), the version the shared UI kit already brings.
+muda = { version = "0.21.2", default-features = false }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 hex = "=0.4.3"
 rustix = { version = "=1.1.6", features = ["process"] }

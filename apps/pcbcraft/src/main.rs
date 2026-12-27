@@ -131,6 +131,8 @@ fn desktop() -> eframe::Result {
             let mut app = Box::new(PcbApp::new(cc));
             app.set_git_cache_lease(app_lease);
             app.set_integrated_titlebar(true);
+            #[cfg(target_os = "macos")]
+            app.install_menu_bar(&cc.egui_ctx);
             // A launch driven by an MCP client starts straight at the window it will control.
             app.set_launch_splash(startup.connection_file.is_none());
             if let Some(path) = startup.project.take() {

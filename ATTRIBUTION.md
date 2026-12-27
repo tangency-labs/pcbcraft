@@ -1605,6 +1605,12 @@ controls render, including text-edit context menus. Application/electronics copy
 remains host-owned. The extracted shared UI English data follows the same retained
 Brand and Interface notice; no new fonts or unrelated application assets were copied.
 
+The macOS menu bar (`crates/app/src/menu_bar.rs`) adapts the entry table, update and event
+handling of SolidCraft's `apps/solidcraft/src/native_menu.rs` and
+`crates/ui-kit/src/window_chrome/native_menu.rs` (MIT OR Apache-2.0) at
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09`. It uses `muda` 0.21.2 (MIT OR Apache-2.0), which the
+shared kit already depends on.
+
 The #658 pin moves the shared UI and kernel crates to `de3c68956eebed3aa0ac0ba26e91492fa6adaea8`.
 The retained Brand and Interface Licence and icon parser hashes are unchanged.
 The shared UI kit now also depends on `solidcraft-panel-layout` (MIT OR Apache-2.0).
