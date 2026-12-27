@@ -7635,6 +7635,12 @@ export interface CommandSignatures {
     "window": number;
   }): unknown;
   /** Window command. */
+  "window.set_browser_node"(options: {
+    "node": string;
+    "open": boolean;
+    "window": number;
+  }): unknown;
+  /** Window command. */
   "window.set_catalog_mode"(options: {
     "mode": ("expanded" | "compact");
     "repeat"?: boolean;

@@ -136,6 +136,49 @@ impl PcbApp {
         }
     }
 
+    /// Whether `host` shows a Browser tree now, or the reason it shows none: a project must be
+    /// open, Home must not cover the main window, the window's focused view must be a schematic
+    /// or PCB Layout view, and the card must be open and expanded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn browser_shown(&self, host: crate::editor_layout::HostId) -> Result<(), &'static str> {
+        if self.session.project().is_none() {
+            return Err("No project is open. Open or create one first.");
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).");
+        }
+        let Some(view) = self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).filter(|view| !view.auxiliary()) else {
+            return Err("The Browser is available in a schematic or PCB Layout view.");
+        };
+        let panels = self.host_panels(host);
+        if !panels.browser {
+            return Err("Open the Browser with window.set_panel before folding its rows.");
+        }
+        let collapsed = if view.workspace == crate::Workspace::Board { view.board.browser_collapsed } else { panels.browser_collapsed };
+        if collapsed {
+            return Err("Expand the Browser with window.set_panel before folding its rows.");
+        }
+        Ok(())
+    }
+
+    /// Expand or fold one row of `host`'s Browser tree as its disclosure arrow does. `node` is
+    /// the row's address: its `ui.handles` name after `browser:<view>:`. The Browser must show
+    /// the row, so an unknown or stale address, a row of the other workspace and a row under a
+    /// folded parent are refused. A refusal changes nothing. Keyboard focus, the selection, the
+    /// project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_browser_node(&mut self, host: crate::editor_layout::HostId, node: &str, open: bool) -> Result<(), String> {
+        self.browser_shown(host)?;
+        self.bind_editor_host(host);
+        let found = self.browser.set_row(node, open);
+        self.bind_editor_host(self.views.main);
+        if found {
+            Ok(())
+        } else {
+            Err(format!("The Browser of window {} shows no folding row {node:?}. inspect_editor lists the rows it shows as browser_nodes.", host.0))
+        }
+    }
+
     /// Navigate the addressed board's layer picker without changing visibility or document history.
     /// Next/previous wrap in the same catalog order as the picker, including technical and hidden
     /// layers; front/back resolve explicit copper side metadata. Unknown views/directions fail atomically.
@@ -2047,6 +2090,21 @@ mod live {
             params: &[WINDOW, Param { name: "tab", summary: "Which tab", required: true, kind: Kind::Choice(TABS) }],
         },
         WindowCommand {
+            id: "window.set_browser_node",
+            title: "Fold Browser Row",
+            summary: "Expand or fold one row of the window's Browser tree as its disclosure arrow does. The Browser must be open and expanded in a schematic or PCB Layout view and must show the row. Keeps keyboard focus and the selection, and leaves the project and its history unchanged. inspect_editor reports the folding rows each window shows as browser_nodes.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "node",
+                    summary: "The row's address from browser_nodes, which is its ui.handles name after browser:<view>:",
+                    required: true,
+                    kind: Kind::Text(128),
+                },
+                Param { name: "open", summary: "true expands the row; false folds it", required: true, kind: Kind::Bool },
+            ],
+        },
+        WindowCommand {
             id: "window.close",
             title: "Close Window",
             summary: "Close one editor window and its views while another stays open. The last window can only be closed in the editor.",
@@ -2581,6 +2639,20 @@ mod live {
 
     /// The header state of a window's collapsible cards, for its focused view as `window.set_panel`
     /// addresses them; null while a definition view has focus.
+    /// The most folding Browser rows `inspect_editor` lists for one window.
+    const BROWSER_NODE_LIMIT: usize = 64;
+
+    /// The folding rows `host`'s Browser shows, top to bottom, as `{node, open}` entries, and
+    /// how many more it shows past [`BROWSER_NODE_LIMIT`]. A window that shows no tree has none.
+    fn browser_nodes(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
+        let Some(browser) = app.browser_shown(host).ok().and_then(|()| app.host_browser(host)) else {
+            return (Vec::new(), 0);
+        };
+        let rows = browser.rows();
+        let omitted = rows.len().saturating_sub(BROWSER_NODE_LIMIT);
+        (rows.take(BROWSER_NODE_LIMIT).map(|(node, open)| json!({"node": node, "open": open})).collect(), omitted)
+    }
+
     fn panels_collapsed(app: &PcbApp, focused: ViewId, panels: &crate::editor_windows::HostPanels) -> Value {
         let Some(view) = app.views.view(focused).filter(|view| !view.auxiliary()) else {
             return Value::Null;
@@ -2620,6 +2692,7 @@ mod live {
             .iter()
             .map(|(id, host)| {
                 let panels = app.host_panels(*id);
+                let (browser_nodes, browser_nodes_omitted) = browser_nodes(app, *id);
                 json!({
                     "id": id.0,
                     "main": *id == app.views.main,
@@ -2638,6 +2711,8 @@ mod live {
                         0 => "capture",
                         slot => crate::ribbon::tab_name(slot),
                     })),
+                    "browser_nodes": browser_nodes,
+                    "browser_nodes_omitted": browser_nodes_omitted,
                 })
             })
             .collect();
@@ -3443,6 +3518,11 @@ mod live {
                     }
                     self.in_window(host, |app| app.ribbon_tab = tab);
                 }
+                ("window.set_browser_node", _, Some(host)) => self.set_browser_node(
+                    host,
+                    params["node"].as_str().ok_or("`node` must be a Browser row address")?,
+                    params["open"].as_bool().ok_or("`open` must be true or false")?,
+                )?,
                 ("window.close", _, Some(host)) => {
                     if self.views.hosts.len() == 1 {
                         return Err("This is the last editor window. Close it in the editor, which asks about unsaved changes.".to_owned());

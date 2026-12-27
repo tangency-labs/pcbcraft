@@ -45351,6 +45351,32 @@
       },
       "scope": "window"
     },
+    "window.set_browser_node": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "node": {
+            "maxLength": 128,
+            "minLength": 1,
+            "type": "string"
+          },
+          "open": {
+            "type": "boolean"
+          },
+          "window": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window",
+          "node",
+          "open"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "window.set_catalog_mode": {
       "params": {
         "additionalProperties": false,
