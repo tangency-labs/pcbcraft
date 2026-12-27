@@ -431,9 +431,8 @@ fn merge_rules(
 /// board parallel-run limit.
 fn class_enforces_limit(project: &Project, class_id: Uuid) -> bool {
     let catalog = project.net_classes();
-    let own = catalog
-        .get(class_id)
-        .is_some_and(|class| class.rules.keys().any(|property| !property.is_preference()) || !class.clearance_to.is_empty());
+    let own =
+        catalog.get(class_id).is_some_and(|class| class.rules.keys().any(|property| !property.is_preference()) || !class.clearance_to.is_empty());
     let incoming_clearance = catalog.definitions.iter().any(|other| other.clearance_to.contains_key(&class_id));
     let scoped = project
         .design_rules()
