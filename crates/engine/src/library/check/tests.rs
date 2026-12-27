@@ -1896,8 +1896,9 @@ fn paste_coverage_skips_invalid_and_disconnected_pad_copper() {
         Point { x_nm: 500_000, y_nm: 500_000 },
         Point { x_nm: -500_000, y_nm: -500_000 },
     ]);
+    let explicit_paste = json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}});
     doc["layer_artwork"] = json!([bowtie, repeated_loop]);
-    let invalid_report = run(&mut fixture, &doc, json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}}));
+    let invalid_report = run(&mut fixture, &doc, explicit_paste.clone());
     assert_eq!(invalid_report["totals"]["pad.number.repeated"], 1);
     assert_eq!(invalid_report["totals"]["paste.pad.coverage"], 2);
 
@@ -1913,7 +1914,7 @@ fn paste_coverage_skips_invalid_and_disconnected_pad_copper() {
         },
     };
     doc["layer_artwork"] = json!([disconnected]);
-    let explicit = run(&mut fixture, &doc, json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}}));
+    let explicit = run(&mut fixture, &doc, explicit_paste);
     assert_eq!(explicit["totals"]["paste.pad.coverage"], 0);
     let heuristic = run(&mut fixture, &doc, json!({"coverage_min_ppm":500_001}));
     assert_eq!(heuristic["totals"]["paste.pad.coverage"], 0);
