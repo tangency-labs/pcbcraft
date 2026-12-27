@@ -62,7 +62,7 @@ fi
 
 mkdir nightly-assets
 collect linux-x86_64 'pcbcraft-*-linux-x86_64.AppImage' 'pcbcraft-*-linux-x86_64.tar.gz' 'pcbcraft-*-linux-x86_64.deb' 'pcbcraft-*-linux-x86_64.rpm' 'pcbcraft-*-linux-x86_64-cli.tar.gz'
-collect windows-x64 'pcbcraft-*-windows-x64.zip' 'pcbcraft-*-windows-x64-cli.zip'
+collect windows-x64 'pcbcraft-*-windows-x64.msi' 'pcbcraft-*-windows-x64.zip' 'pcbcraft-*-windows-x64-cli.zip'
 mac_packages=('pcbcraft-*-macos-aarch64.dmg')
 if compgen -G "packages/pcbcraft-nightly-$GITHUB_SHA-macos-aarch64/pcbcraft-*-macos-aarch64-cli.zip" >/dev/null; then
     mac_packages+=('pcbcraft-*-macos-aarch64-cli.zip')

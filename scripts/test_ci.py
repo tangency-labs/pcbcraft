@@ -201,7 +201,7 @@ class NightlyPublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for platform, extensions in (("linux-x86_64", ("AppImage", "tar.gz", "deb", "rpm")),
-                                         ("windows-x64", ("zip",)), ("macos-aarch64", ("dmg",))):
+                                         ("windows-x64", ("msi", "zip")), ("macos-aarch64", ("dmg",))):
                 packages = root / "packages" / f"pcbcraft-nightly-built-{platform}"
                 packages.mkdir(parents=True)
                 paths = [packages / f"pcbcraft-0.1.1-{platform}.{extension}" for extension in extensions]
@@ -258,7 +258,7 @@ class NightlyPublicationTests(unittest.TestCase):
         self.assertEqual(upload[:3], ["release", "upload", "nightly"])
         self.assertTrue(any(name.endswith("-linux-x86_64.AppImage") for name in upload))
         self.assertFalse(any("macos-aarch64-cli" in name for name in upload))
-        for suffix in ("linux-x86_64-cli.tar.gz", "windows-x64-cli.zip"):
+        for suffix in ("windows-x64.msi", "linux-x86_64-cli.tar.gz", "windows-x64-cli.zip"):
             self.assertTrue(any(name.endswith(suffix) for name in upload))
         self.assertEqual(move, ["api", "--method", "PATCH", "repos/tangency-labs/pcbcraft/git/refs/tags/nightly",
                                 "-f", "sha=built", "-F", "force=false"])
