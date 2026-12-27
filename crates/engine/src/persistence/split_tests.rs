@@ -944,25 +944,110 @@ fn a_format_87_project_recovers_when_the_only_substitute_record_is_lost() {
     }
 }
 
-/// A substitute cannot invalidate a Base asset with the same hash and a different declared size.
+/// A substitute cannot invalidate a Base asset with the same hash and a different declared size,
+/// and losing the Base record on a shared `/72` body recovers and upgrades to `/87` on save.
 #[test]
 fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
     let (s, path, _, _) = embedded_substitution();
     let mut shared = documents(&s);
     shared.remove(&path);
     edit(&mut shared, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/72"));
-    let base: Value = serde_json::from_slice(&shared["library/models/parts-demo/base-body.r1.json"]).unwrap();
-    let record = "library/models/parts-demo/sub-body.r1.json";
-    for size in [base["geometry"]["size_bytes"].as_u64().unwrap(), 1] {
-        edit(&mut shared, record, |v| {
+    let base_record = "library/models/parts-demo/base-body.r1.json";
+    let base: Value = serde_json::from_slice(&shared[base_record]).unwrap();
+    let base_size = base["geometry"]["size_bytes"].as_u64().unwrap();
+    let base_path = format!("assets/{}.step", base["geometry"]["sha256"].as_str().unwrap());
+    let sub_record = "library/models/parts-demo/sub-body.r1.json";
+    for size in [1, base_size] {
+        edit(&mut shared, sub_record, |v| {
             v["geometry"]["sha256"] = base["geometry"]["sha256"].clone();
             v["geometry"]["size_bytes"] = json!(size);
         });
         let resaved = encode_documents(decode_documents(&shared).unwrap()).unwrap();
         assert_eq!(document_format(&resaved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
-        let base_path = format!("assets/{}.step", base["geometry"]["sha256"].as_str().unwrap());
         assert_eq!(resaved[&base_path], shared[&base_path]);
     }
+
+    // An intact non-embeddable Base record still enforces the clean /87 downgrade refusal.
+    let mut restricted_base = shared.clone();
+    edit(&mut restricted_base, base_record, |v| v["redistribution"] = json!("not_allowed"));
+    assert!(decode_documents(&restricted_base).unwrap_err().contains("require pcbcraft-project/87"));
+
+    // Losing or corrupting the Base record on a shared /72 body opens editable, retains only bytes
+    // independently verified by the surviving substitute record, upgrades to /87 on save, and reopens stably.
+    let base_part = "library/parts/parts-demo/resistor.r1.json";
+    let check_editable = |project: Arc<Project>| {
+        let mut editable = Session::default();
+        editable.open_snapshot(project);
+        let symbol = editable.project().unwrap().symbols().next().unwrap().id();
+        apply(&mut editable, SET_SYMBOL_FIELDS, json!({"symbol": symbol, "reference": "R9"}));
+        assert_eq!(editable.project().unwrap().asset_payload(&base_path), Some(shared[&base_path].as_slice()));
+    };
+    for corrupt in [false, true] {
+        let mut damaged = shared.clone();
+        if corrupt {
+            damaged.get_mut(base_record).unwrap().clear();
+        } else {
+            damaged.remove(base_record).unwrap();
+        }
+        let stray = format!("assets/{}.step", "0".repeat(64));
+        damaged.insert(stray.clone(), b"unverified stray step".to_vec());
+        let recovered = decode_documents(&damaged).unwrap();
+        assert_eq!(recovered.asset_payload(&base_path), Some(shared[&base_path].as_slice()));
+        assert!(recovered.asset_payload(&stray).is_none());
+        assert!(!has_current_write_formats(&damaged, &recovered));
+        check_editable(recovered.clone());
+        let resaved = encode_documents(recovered).unwrap();
+        assert_eq!(document_format(&resaved[ENTRY_POINT]).as_deref(), Some(VARIANT_MODEL_STORAGE_PROJECT_FORMAT));
+        assert!(!resaved.contains_key(base_record));
+        assert!(!resaved.contains_key(&stray));
+        assert_eq!(resaved[&base_path], shared[&base_path]);
+        assert_eq!(resaved[sub_record], shared[sub_record]);
+        assert_eq!(resaved[base_part], shared[base_part]);
+        let reopened = decode_documents(&resaved).unwrap();
+        assert!(has_current_write_formats(&resaved, &reopened));
+        assert_eq!(reopened.asset_payload(&base_path), Some(shared[&base_path].as_slice()));
+        assert_eq!(encode_documents(reopened).unwrap(), resaved);
+    }
+
+    // Tampered shared bytes are not adopted during Base-record recovery and stay at /72 on resave.
+    let mut tampered = shared.clone();
+    tampered.remove(base_record).unwrap();
+    tampered.get_mut(&base_path).unwrap()[0] ^= 1;
+    let recovered = decode_documents(&tampered).unwrap();
+    assert!(recovered.asset_payload(&base_path).is_none());
+    let resaved = encode_documents(recovered).unwrap();
+    assert_eq!(document_format(&resaved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+    assert!(!resaved.contains_key(&base_path));
+
+    // Container/4 drops a damaged listed Base record before decoding; the archive still opens
+    // editable with the substitute's verified bytes and upgrades to /87 on resave.
+    let packed = encode_packed_documents(shared.clone()).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
+    let mut entries = Documents::new();
+    for index in 0..zip.len() {
+        let mut file = zip.by_index(index).unwrap();
+        let mut content = Vec::new();
+        file.read_to_end(&mut content).unwrap();
+        entries.insert(file.name().unwrap().into_owned(), content);
+    }
+    let manifest: Value = serde_json::from_slice(&entries["manifest.json"]).unwrap();
+    assert_eq!(manifest["format"], "pcbcraft-container/4");
+    entries.insert(base_record.into(), b"not json".to_vec());
+    let opened = decode_packed(&zip_files(&entries, "", false)).unwrap();
+    assert!(opened.needs_manifest);
+    assert!(!opened.documents.contains_key(base_record));
+    assert!(!has_current_write_formats(&opened.documents, &opened.project));
+    assert_eq!(opened.project.asset_payload(&base_path), Some(shared[&base_path].as_slice()));
+    check_editable(opened.project.clone());
+    let resaved_archive = encode_packed(opened.project).unwrap();
+    let reopened = decode_packed(&resaved_archive).unwrap();
+    assert!(!reopened.needs_manifest);
+    assert_eq!(document_format(&reopened.documents[ENTRY_POINT]).as_deref(), Some(VARIANT_MODEL_STORAGE_PROJECT_FORMAT));
+    assert!(has_current_write_formats(&reopened.documents, &reopened.project));
+    assert!(!reopened.documents.contains_key(base_record));
+    assert_eq!(reopened.documents[&base_path], shared[&base_path]);
+    assert_eq!(reopened.project.asset_payload(&base_path), Some(shared[&base_path].as_slice()));
+    assert_eq!(encode_packed(reopened.project).unwrap(), resaved_archive);
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or

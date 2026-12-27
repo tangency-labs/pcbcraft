@@ -3281,11 +3281,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     project_data.numeric_id_high_water = numeric_id_high_water;
     // A pinned model or a packaged footprint body must verify each model asset; any other model
     // asset never blocks the open and is left out of the next save.
-    let base_parts = selections.values();
+    let mut base_parts = selections.values();
     let mut substitute_parts = assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
     let parts = base_parts.clone().chain(substitute_parts.clone());
     let mut embedded =
-        crate::part_instances::model_storage::embedded_assets(&model_storage, base_parts.flat_map(|part| part.resolved.models.values()));
+        crate::part_instances::model_storage::embedded_assets(&model_storage, base_parts.clone().flat_map(|part| part.resolved.models.values()));
     let mut substitute_only = crate::part_instances::model_storage::embedded_assets(
         &model_storage,
         substitute_parts.clone().flat_map(|part| part.resolved.models.values()),
@@ -3308,20 +3308,17 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             embedded.insert((path.clone(), bytes.len()));
         }
     }
+    let missing_embed_record = |part: &crate::part_instances::Selection| {
+        part.resolved.definition.packages.values().filter_map(|package| package.model.as_ref()?.definition()).any(|reference| {
+            model_storage.mode(reference) == crate::part_instances::model_storage::ModelMode::Embed && !part.resolved.models.contains_key(reference)
+        })
+    };
     // Missing or unreadable model records are recoverable. Their package bindings survive even
     // when the lost record was the only reason for the newer envelope.
-    if variant_model_storage_format && substitute_only.is_empty() {
-        let missing = substitute_parts.any(|part| {
-            part.resolved.definition.packages.values().filter_map(|package| package.model.as_ref()?.definition()).any(|reference| {
-                model_storage.mode(reference) == crate::part_instances::model_storage::ModelMode::Embed
-                    && !part.resolved.models.contains_key(reference)
-            })
-        });
-        if !missing {
-            return Err(format!(
-                "{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."
-            ));
-        }
+    if variant_model_storage_format && substitute_only.is_empty() && !substitute_parts.any(missing_embed_record) {
+        return Err(format!(
+            "{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."
+        ));
     }
     embedded.extend(substitute_only.iter().cloned());
     if !storage_format
@@ -3341,9 +3338,11 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
         .collect();
     // Only verified bytes require the new envelope. An orphan or corrupt file must not prevent
-    // opening an older project, nor may a substitute with a different declared size mask a Base pin.
+    // opening an older project, a substitute with a different declared size must not mask a Base
+    // pin, and a lost Base Embed record on a shared asset recovers and upgrades on the next save.
     if !variant_model_storage_format
         && let Some((path, _)) = substitute_only.iter().find(|(path, size)| payloads.get(path).is_some_and(|bytes| bytes.len() == *size))
+        && !base_parts.any(missing_embed_record)
     {
         return Err(format!("{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."));
     }
