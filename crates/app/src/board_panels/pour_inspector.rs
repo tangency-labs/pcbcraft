@@ -459,6 +459,13 @@ impl State {
         canceled || hint_cleared
     }
 
+    /// Clear Pour Inspector's deferred frame hint and ownership once another navigation action
+    /// supersedes or satisfies it.
+    pub(crate) fn clear_deferred_frame_hint(&mut self) -> bool {
+        self.owned_pending_frame = None;
+        std::mem::take(&mut self.deferred_frame_hint)
+    }
+
     /// Reconcile the deferred-frame cue and ownership against the camera's post-layout state.
     /// Returns `true` if the visible cue changed so callers can request a repaint.
     pub(crate) fn sync_deferred_frame_hint(&mut self, pending_token: Option<u64>, waiting_layout: bool, uncovered_positive: bool) -> bool {

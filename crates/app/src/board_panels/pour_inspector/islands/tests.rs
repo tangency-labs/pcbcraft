@@ -6,10 +6,7 @@ use crate::{
     board_panels::pour_inspector::{Cache, FillState, OverviewCache, State},
 };
 use egui::{Event, Key, Modifiers, PointerButton, Vec2};
-use egui_kittest::{
-    Harness,
-    kittest::{NodeT, Queryable},
-};
+use egui_kittest::{Harness, kittest::Queryable};
 use pcbcraft_engine::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, DELETE_ITEMS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, UNFILL_ZONES,
     board::{
@@ -1143,10 +1140,7 @@ fn entry_without_verified_copper_point_discloses_unavailable_and_omits_marker() 
 /// without reporting "0 flagged" / clean, while preserving valid patches on mixed boards.
 #[test]
 fn skipped_and_mixed_ambiguous_zones_surface_incomplete_diagnostics_without_false_clean() {
-    let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(1280.0, 820.0)).build_state(
-        |ctx, app: &mut PcbApp| app.ui(ctx),
-        PcbApp::default(),
-    );
+    let mut h = Harness::builder().with_max_steps(64).with_size(Vec2::new(1280.0, 820.0)).build_eframe(|cc| PcbApp::new(cc));
     h.state_mut().run("project.new", &json!({"name": "AmbiguousPour", "create_board": true}));
     let rev = h.state().session.revision();
     h.state_mut().session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
