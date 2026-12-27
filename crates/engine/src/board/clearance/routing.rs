@@ -300,6 +300,14 @@ impl<'a> RouteObstacles<'a> {
         }
         Ok(Results { authority: self.authority().clone(), decisions, probe_rules: self.base.probe_policy(&members)? })
     }
+
+    /// Use the same membership union and exact predicates as captured board queries; tests
+    /// compare overlay and full-board results with it.
+    #[cfg(test)]
+    fn probe_membership(&self, contour: &Contour, layers: &[Uuid], nets: &[usize], excluded: Option<usize>) -> Result<Results, CommandError> {
+        let objects = self.candidates(contour, layers)?.into_iter().filter(|i| Some(*i) != excluded).map(|i| (i, &self[i]));
+        self.base.evaluate_probe(contour, nets, objects)
+    }
 }
 impl std::ops::Index<usize> for RouteObstacles<'_> {
     type Output = Object;
