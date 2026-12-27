@@ -791,7 +791,7 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
-    /// Project/85, which requires it, and project/86: the matching groups of a project without a board.
+    /// Project/85, which requires it, and later: the matching groups of a project without a board.
     #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
     matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
