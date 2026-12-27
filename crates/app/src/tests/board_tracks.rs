@@ -4638,8 +4638,7 @@ fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_re
 
     // Renaming the surviving group without changing its UUID must also retain selection.
     let revision = h.state().session.revision();
-    h.state_mut()
-        .run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    h.state_mut().run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
     h.state_mut().run_drc();
@@ -4736,8 +4735,7 @@ fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename
     }
 
     let revision = h.state().session.revision();
-    h.state_mut()
-        .run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    h.state_mut().run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
     assert_eq!(h.state().message, None);
     h.run();
     h.state_mut().run_drc();
