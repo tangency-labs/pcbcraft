@@ -3051,6 +3051,58 @@ fn waited_refresh_counts_come_from_its_own_read() {
     assert_eq!(reply["result"]["library_source"]["footprints"], before - 1, "{reply}");
 }
 
+/// A waited refresh of a folder that no longer loads reports that read's own failure while the
+/// library last loaded stays in use, and a waited retry after the folder returns reports the
+/// reloaded library and ends the failed read.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_refresh_failure_keeps_the_last_loaded_library_until_a_retry_succeeds() {
+    use std::time::{Duration, Instant};
+    const NOTE: &str = "Showing the library as last loaded. Refresh to try again.";
+    let ctx = egui::Context::default();
+    let (mut app, temp, source) = app_with_registered_shelf(&ctx);
+    let row = |app: &PcbApp| app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).cloned().unwrap();
+    let loaded = row(&app);
+    let refresh = |app: &mut PcbApp| {
+        let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+            "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+        let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(reply) = replies.try_recv() {
+                return reply;
+            }
+            assert!(Instant::now() < deadline, "the waited refresh never replied");
+            app.poll_remote_library_waits(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // The folder stops loading as a library: the reply is this read's failure, with the note.
+    let manifest = temp.path().join("shelf/library.json");
+    let aside = temp.path().join("library.json.aside");
+    std::fs::rename(&manifest, &aside).unwrap();
+    let reply = refresh(&mut app);
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not reload") && error.ends_with(NOTE), "{reply}");
+    assert!(app.session.libraries().has_available_source(&source), "the library last loaded stays in use");
+    assert_eq!(row(&app), loaded);
+    assert!(app.library_sources.kept_last_loaded(&source));
+    let followed = crate::window_commands::inspect_editor(&app)["library_sources"]["sources"][source.as_str()].clone();
+    assert!(followed.as_str().is_some_and(|status| status.ends_with(NOTE)), "{followed}");
+
+    // The folder returns: the retry reports the reloaded library and nothing of the failure stays.
+    std::fs::rename(&aside, &manifest).unwrap();
+    let reply = refresh(&mut app);
+    let reloaded = &reply["result"]["library_source"];
+    assert_eq!(reloaded["state"], "available", "{reply}");
+    assert_eq!(reloaded["footprints"], loaded["footprints"], "{reply}");
+    assert_eq!(app.library_sources.statuses[&source], "Available");
+    assert!(!app.library_sources.kept_last_loaded(&source));
+    assert_eq!(row(&app), loaded);
+}
+
 /// With no project open, a refresh of a registered local folder can be followed in
 /// `inspect_editor.library_sources`: `reading` names the source while it reloads, then is
 /// null, and its status goes from `Loading…` to `Available` (review of #1819).

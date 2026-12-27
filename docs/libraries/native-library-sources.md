@@ -1264,7 +1264,8 @@ Pass `wait: true` with it to have the reply wait for the reload instead: the
 usual reply then also carries `library_source` with the `source`, its `name`,
 `state: "available"` and its `symbols`, `footprints`, `models` and `parts`
 counts plus the number of `problems`, or the command fails (code `unavailable`)
-with the source's load error. `wait` applies only to `refresh` of a local folder
+with the source's load error. While the library stays in use as last loaded, that
+error ends with the note the source row shows. `wait` applies only to `refresh` of a local folder
 registered on this desktop, which never opens a picker; it is refused before
 anything starts for other actions, including `git` and `cancel_git`, and for a
 Git connection, whose refresh can be cancelled and keep its old snapshot. The editor holds such a
