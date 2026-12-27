@@ -3104,6 +3104,8 @@ mod tests {
                 autosave_minutes: expected_autosave,
                 save_to_project_minutes: expected_save_to_project,
                 open_manufacturing_after_export: false,
+                #[cfg(not(target_arch = "wasm32"))]
+                offer_appimage_menu_entry: false,
                 ..Preferences::default()
             }
         );
