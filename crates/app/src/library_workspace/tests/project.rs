@@ -261,6 +261,7 @@ fn expanded_where_used_distinguishes_same_address_items_by_kind_in_narrow_previe
     footprint["revision"] = json!(1);
     let documents = std::collections::BTreeMap::from([
         ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+        ("categories/resistor.json".into(), include_str!("../../../../../examples/native-parts/categories/resistor.json").into()),
         ("symbols/shared-item.json".into(), symbol.to_string()),
         ("footprints/shared-item.json".into(), footprint.to_string()),
     ]);

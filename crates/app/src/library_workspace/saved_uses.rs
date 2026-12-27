@@ -119,7 +119,7 @@ impl SavedUses {
                     if slot.cancelled.load(Ordering::Relaxed) {
                         None
                     } else {
-                        match validate_picked_paths(&paths) {
+                        match validate_picked_paths(paths) {
                             Ok(paths) => {
                                 match kind {
                                     Pick::Directories => {
@@ -177,15 +177,12 @@ impl SavedUses {
 
 /// Validate an explicit picked set as a whole so an unsupported path is refused visibly
 /// instead of silently disappearing and leaving a clean subset to run as Complete.
-fn validate_picked_paths(paths: &[String]) -> Result<Vec<String>, String> {
-    if paths.len() > MAX_PROJECT_PATHS {
-        return Err(format!("Select up to {MAX_PROJECT_PATHS} paths"));
-    }
+fn validate_picked_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
     let mut accepted = Vec::with_capacity(paths.len());
     for path in paths {
-        pcbcraft_storage::where_used::validate_path(path)?;
-        if !accepted.contains(path) {
-            accepted.push(path.clone());
+        pcbcraft_storage::where_used::validate_path(&path)?;
+        if !accepted.contains(&path) {
+            accepted.push(path);
         }
     }
     Ok(accepted)
@@ -208,11 +205,13 @@ fn pick(kind: Pick, cancelled: impl Fn() -> bool) -> Result<Option<Answer>, Stri
         }
     };
     let Some(paths) = paths else { return Ok(None) };
+    if paths.len() > MAX_PROJECT_PATHS {
+        return Err(format!("Select up to {MAX_PROJECT_PATHS} paths"));
+    }
     let paths = paths
         .into_iter()
         .map(|path| path.into_os_string().into_string().map_err(|_| "Project paths must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
-    let paths = validate_picked_paths(&paths)?;
     Ok(Some(Answer::Picked(kind, paths)))
 }
 
@@ -519,7 +518,7 @@ mod tests {
         let valid = dir.path().join("valid").to_str().unwrap().to_owned();
         let with_tab = format!("{}/bad\tfolder", dir.path().to_str().unwrap());
 
-        for kind in [Pick::Directories, Pick::Files] {
+        for kind in [Pick::Directories, Pick::Files, Pick::Roots] {
             let mut recent = RecentProjects::default();
             recent.remember_search_folders(std::slice::from_ref(&existing));
             let mut state = State::default();
