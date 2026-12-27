@@ -4,8 +4,9 @@ use super::*;
 /// Each window's Net Inspector keeps its own search text. `window.set_net_inspector_query`
 /// addressed to the detached window puts the text in that window's field, `inspect_editor`
 /// reports each window's own text, and the main window's card and the shared document stay as
-/// they were. Home over the main window leaves the detached window's field usable. A window
-/// whose card is closed and a window that has closed are refused.
+/// they were. While Home shows, the command still edits the detached window's text; that
+/// window is disabled then, so nobody can type in its field. A window whose card is closed
+/// and a window that has closed are refused.
 #[test]
 fn detached_net_inspector_query_command_edits_only_the_addressed_window() {
     let (mut h, peer) = multi_window();
