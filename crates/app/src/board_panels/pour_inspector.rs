@@ -1164,11 +1164,8 @@ impl crate::PcbApp {
         let bounds = Rect::from_two_pos(a, b);
         self.views.active.board.drc.clear_deferred_frame_hint();
         if bounds.is_finite() {
-            let deferred = if layout_changed || !self.views.active.camera.frame_bounds(bounds) {
-                self.views.active.camera.request_frame(bounds)
-            } else {
-                false
-            };
+            let deferred =
+                if layout_changed || !self.views.active.camera.frame_bounds(bounds) { self.views.active.camera.request_frame(bounds) } else { false };
             self.views.active.board.pour_inspector.set_deferred_frame_hint(deferred);
         } else {
             self.views.active.camera.center_on(entry.location);
