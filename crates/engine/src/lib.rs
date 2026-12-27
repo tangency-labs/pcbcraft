@@ -5344,6 +5344,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[27],
     library::sources::COMMANDS[28],
     library::sources::COMMANDS[29],
+    library::sources::COMMANDS[30],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
