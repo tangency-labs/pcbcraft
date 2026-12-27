@@ -283,8 +283,7 @@ impl Planning {
         }
         self.queue.cancel();
         self.generation = self.generation.wrapping_add(1);
-        self.wanted =
-            Some(Wanted { key, generation: self.generation, action, finish: None, first_section_replan: false, repair_followup });
+        self.wanted = Some(Wanted { key, generation: self.generation, action, finish: None, first_section_replan: false, repair_followup });
         self.ready = None;
         self.prepared_generation = None;
         self.submitted = false;
