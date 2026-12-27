@@ -4123,9 +4123,7 @@ pub(crate) fn check_omitted_document_bytes(
         let Some(document) = documents.get(path) else {
             return Ok(());
         };
-        if document.len().saturating_add(extra) > MAX_DOCUMENT_BYTES {
-            return Err(format!("{path}: document exceeds its size limit"));
-        }
+        crate::limits::check("document_bytes", MAX_DOCUMENT_BYTES, document.len().saturating_add(extra)).map_err(|error| format!("{path}: {error}"))?;
         extra_total = extra_total.saturating_add(extra);
         Ok(())
     };
@@ -7775,18 +7773,21 @@ mod tests {
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES]);
         docs.insert(instances_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 8]);
         assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 8)), None).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err().contains(&instances_path));
+        let instances_err = check_omitted_document_bytes(&docs, 0, Some((&instances_path, 9)), None).unwrap_err();
+        assert!(instances_err.contains(&instances_path) && crate::limits::reports_document_overflow(&instances_err), "{instances_err}");
 
         docs.remove(&instances_path);
         docs.insert(board_path.clone(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
         assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 10))).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err().contains(&board_path));
+        let board_err = check_omitted_document_bytes(&docs, 0, None, Some((&board_path, 11))).unwrap_err();
+        assert!(board_err.contains(&board_path) && crate::limits::reports_document_overflow(&board_err), "{board_err}");
 
         // When instances are embedded in project.json (schematic-only), omitted instances bytes
         // share project.json's per-document limit with omitted entry bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 12]);
         assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 7)), None).is_ok());
-        assert!(check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err().contains(ENTRY_POINT));
+        let entry_err = check_omitted_document_bytes(&docs, 5, Some((ENTRY_POINT, 8)), None).unwrap_err();
+        assert!(entry_err.contains(ENTRY_POINT) && crate::limits::reports_document_overflow(&entry_err), "{entry_err}");
 
         // Folder total counts omitted project.json, instances.json, and board.json bytes.
         docs.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
