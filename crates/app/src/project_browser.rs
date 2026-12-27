@@ -371,10 +371,14 @@ pub(crate) struct ProjectBrowser {
     /// depth. The live window commands read them, which the browser build does not have.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     shown: Vec<(Node, bool, usize)>,
-    /// The view and document the last pass drew `shown` for. The rows are those of no other.
+    /// What the last pass drew `shown` for. The rows are those of nothing else.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    drawn: Option<(ViewId, DocumentTarget)>,
+    drawn: Option<Shows>,
 }
+
+/// What a tree's folding rows depend on besides the project and the folds: the view, its
+/// document, and whether the Pins and the Pads filter add their rows.
+pub(super) type Shows = (ViewId, DocumentTarget, bool, bool);
 
 impl Default for ProjectBrowser {
     /// The Browser starts open, as KiCad's hierarchy navigator and PCBcraft Next's Browser do.
@@ -403,38 +407,54 @@ impl ProjectBrowser {
     /// The address and state of each folding row the tree drew in its last pass, top to bottom.
     /// An address is the row's `ui.handles` name after `browser:<view>:`. A card that is closed
     /// or folded to its header draws no tree and keeps the rows of its last one. There are none
-    /// when that pass drew another view or document than `view` shows as `active` now.
+    /// when that pass drew something else than the window shows now as `shows` of `project`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn rows(&self, view: ViewId, active: DocumentTarget) -> impl ExactSizeIterator<Item = (String, bool)> + '_ {
-        let shown = if self.drawn == Some((view, active)) { self.shown.as_slice() } else { &[] };
+    pub(super) fn rows(&self, shows: Shows, project: &Arc<Project>) -> impl ExactSizeIterator<Item = (String, bool)> + '_ {
+        let shown = if self.current(shows, project) { self.shown.as_slice() } else { &[] };
         shown.iter().map(|&(node, open, _)| (node.key(), open))
+    }
+
+    /// Whether the last pass drew its rows for `shows` of `project`. A change of view, document,
+    /// Pins or Pads filter, or project since then makes them the rows of an earlier tree.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn current(&self, shows: Shows, project: &Arc<Project>) -> bool {
+        self.drawn == Some(shows) && self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, project))
     }
 
     /// Expand or fold the drawn row at `address`, as its disclosure arrow does. Return false
     /// and change nothing when the last drawn tree has no folding row with that address, or
-    /// drew another view or document than `view` shows as `active` now. A fold takes the rows
-    /// below the row out of the drawn rows at once, so a window that does not draw neither
-    /// lists nor changes a hidden row. An expanded row gets the rows below it at the next draw.
+    /// drew something else than the window shows now as `shows` of `project`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn set_row(&mut self, view: ViewId, active: DocumentTarget, address: &str, open: bool) -> bool {
-        if self.drawn != Some((view, active)) {
+    pub(super) fn set_row(&mut self, shows: Shows, project: &Arc<Project>, address: &str, open: bool) -> bool {
+        if !self.current(shows, project) {
             return false;
         }
-        let Some(index) = self.shown.iter().position(|(node, ..)| node.key() == address) else {
+        let Some(node) = self.shown.iter().map(|row| row.0).find(|node| node.key() == address) else {
             return false;
+        };
+        self.settle(node, open);
+        self.fold(node, open);
+        true
+    }
+
+    /// Give the drawn row of `node` its new state ahead of the next draw. A fold takes the rows
+    /// below the row out of the drawn rows at once, so a live command that arrives before that
+    /// draw neither lists nor changes a hidden row. An expanded row gets the rows below it at
+    /// the next draw.
+    fn settle(&mut self, node: Node, open: bool) {
+        let Some(index) = self.shown.iter().position(|row| row.0 == node) else {
+            return;
         };
         let mut rows = self.shown.iter_mut().skip(index);
         let Some(row) = rows.next() else {
-            return false;
+            return;
         };
         row.1 = open;
-        let (node, _, depth) = *row;
+        let depth = row.2;
         if !open {
             let below = rows.take_while(|row| row.2 > depth).count();
             self.shown.drain(index + 1..index + 1 + below);
         }
-        self.fold(node, open);
-        true
     }
 
     /// The actual visible card, including its collapsed header, or no rectangle while hidden.
@@ -500,7 +520,7 @@ impl ProjectBrowser {
     ) -> Option<Action> {
         let mut shown = std::mem::take(&mut self.shown);
         shown.clear();
-        self.drawn = Some((view, active));
+        self.drawn = Some((view, active, filters.pins, filters.pads));
         if !self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, &snapshot)) {
             if self.lists.as_ref().is_some_and(|lists| lists.project.sheet_target() != snapshot.sheet_target()) {
                 self.toggled.clear();
@@ -704,10 +724,14 @@ impl ProjectBrowser {
         let Tree { picked, folded, reset, shown, .. } = tree;
         self.shown = shown;
         if let Some((node, open)) = folded {
+            self.settle(node, open);
             self.fold(node, open);
         }
         if let Some(node) = reset {
-            self.toggled.remove(&node);
+            // The row returns to a default only the next draw works out: no rows until then.
+            if self.toggled.remove(&node).is_some() {
+                self.drawn = None;
+            }
         }
         picked
     }

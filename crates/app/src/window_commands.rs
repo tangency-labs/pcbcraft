@@ -138,12 +138,10 @@ impl PcbApp {
 
     /// Whether `host` shows a Browser tree now, or the reason it shows none: a project must be
     /// open, Home must not cover the main window, the window's focused view must be a schematic
-    /// or PCB Layout view, and the card must be open and expanded.
+    /// or PCB Layout view, and the card must be open and expanded. A tree it shows comes with
+    /// what its rows depend on, for the Browser to tell them from the rows of an earlier tree.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn browser_shown(
-        &self,
-        host: crate::editor_layout::HostId,
-    ) -> Result<(crate::editor_view::ViewId, Option<crate::editor_view::DocumentTarget>), &'static str> {
+    pub(super) fn browser_shown(&self, host: crate::editor_layout::HostId) -> Result<Option<crate::project_browser::Shows>, &'static str> {
         if self.session.project().is_none() {
             return Err("No project is open. Open or create one first.");
         }
@@ -161,7 +159,7 @@ impl PcbApp {
         if collapsed {
             return Err("Expand the Browser with window.set_panel before folding its rows.");
         }
-        Ok((view.id(), view.target()))
+        Ok(view.target().map(|target| (view.id(), target, view.filters.pins, view.filters.pads)))
     }
 
     /// Expand or fold one row of `host`'s Browser tree as its disclosure arrow does. `node` is
@@ -172,9 +170,10 @@ impl PcbApp {
     /// and its history are never touched.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_browser_node(&mut self, host: crate::editor_layout::HostId, node: &str, open: bool) -> Result<(), String> {
-        let (view, active) = self.browser_shown(host)?;
+        let shows = self.browser_shown(host)?;
+        let project = self.session.snapshot();
         self.bind_editor_host(host);
-        let found = active.is_some_and(|active| self.browser.set_row(view, active, node, open));
+        let found = shows.zip(project).is_some_and(|(shows, project)| self.browser.set_row(shows, &project, node, open));
         self.bind_editor_host(self.views.main);
         if found {
             Ok(())
@@ -2648,13 +2647,14 @@ mod live {
 
     /// The folding rows `host`'s Browser shows, top to bottom, as `{node, open}` entries, and
     /// how many more it shows past [`BROWSER_NODE_LIMIT`]. A window that shows no tree has none,
-    /// and neither has one whose last drawn tree was of another view or document.
+    /// and neither has one whose last drawn tree is not the tree it shows now.
     fn browser_nodes(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
-        let Some((browser, view, active)) = app.browser_shown(host).ok().and_then(|(view, active)| Some((app.host_browser(host)?, view, active?)))
+        let Some((browser, shows, project)) =
+            app.browser_shown(host).ok().flatten().and_then(|shows| Some((app.host_browser(host)?, shows, app.session.snapshot()?)))
         else {
             return (Vec::new(), 0);
         };
-        let rows = browser.rows(view, active);
+        let rows = browser.rows(shows, &project);
         let omitted = rows.len().saturating_sub(BROWSER_NODE_LIMIT);
         (rows.take(BROWSER_NODE_LIMIT).map(|(node, open)| json!({"node": node, "open": open})).collect(), omitted)
     }

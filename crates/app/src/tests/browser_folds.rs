@@ -250,7 +250,11 @@ fn a_fold_hides_the_rows_below_it_before_the_next_draw() {
     let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": node("symbols"), "open": true})).unwrap_err();
     assert!(refused.contains("shows no folding row"), "a row under the folded sheet is refused before any paint: {refused}");
     undrawn(&mut h, COMMAND, json!({"window": 0, "node": node("sheet"), "open": true})).unwrap();
-    assert_eq!(nodes(&h)[..3], [folded[0].clone(), folded[1].clone(), (node("sheet"), true)]);
+    assert_eq!(
+        nodes(&h),
+        [folded[0].clone(), folded[1].clone(), (node("sheet"), true)],
+        "the expanded sheet lists the rows below it only after the next draw"
+    );
     h.run();
     assert_eq!(nodes(&h), rows, "the next draw lists the expanded sheet's rows, folded as before");
     assert_eq!(shown(&h), ["Main", "Symbols"], "the refused command left Symbols folded");
@@ -261,6 +265,64 @@ fn a_fold_hides_the_rows_below_it_before_the_next_draw() {
     assert!(refused.contains("shows no folding row"), "{refused}");
     live(&mut h, COMMAND, json!({"window": 0, "node": "project", "open": true})).unwrap();
     assert_eq!(nodes(&h), rows);
+}
+
+/// A fold made with the disclosure arrow takes the rows below it out of the reported rows in
+/// the pass that takes the click, so a command that arrives before the next draw is refused
+/// for a row the fold hid.
+#[test]
+fn an_arrow_fold_hides_the_rows_below_it_before_the_next_draw() {
+    let mut h = chain();
+    let sheet = sheet_id(&h);
+    let node = |kind: &str| format!("{kind}:{sheet}");
+    let rows = nodes(&h);
+
+    h.get_by_label("Collapse Main").click();
+    h.step();
+    assert_eq!(
+        nodes(&h),
+        [("project".to_owned(), true), ("sheets".to_owned(), true), (node("sheet"), false)],
+        "the pass that takes the click reports the sheet folded and nothing below it"
+    );
+    let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": node("symbols"), "open": true})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "{refused}");
+    h.run();
+    click(&mut h, "Expand Main");
+    assert_eq!(nodes(&h), rows, "the refused command left Symbols folded");
+}
+
+/// The rows depend on the Pins and Pads filters and on the project, so a change of either
+/// that is not drawn yet leaves no rows: inspection lists none and a command is refused until
+/// the next draw. A Pins row refused that way is still folded when its filter is back on.
+#[test]
+fn an_undrawn_filter_or_project_change_shows_no_rows() {
+    let mut h = chain();
+    h.state_mut().views.active.filters.pins = true;
+    h.run();
+    let sheet = sheet_id(&h);
+    let pins = format!("pins:{sheet}:{}", symbol_ids(h.state())[0]);
+    live(&mut h, COMMAND, json!({"window": 0, "node": format!("symbols:{sheet}"), "open": true})).unwrap();
+    let rows = nodes(&h);
+    assert!(rows.contains(&(pins.clone(), false)), "each symbol has a folded Pins row while the Pins filter is on: {rows:?}");
+
+    h.state_mut().views.active.filters.pins = false;
+    assert!(nodes(&h).is_empty(), "rows drawn with the Pins filter on are not the rows without it: {:?}", nodes(&h));
+    let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": pins, "open": true})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "{refused}");
+    h.run();
+    assert!(!nodes(&h).is_empty() && nodes(&h).iter().all(|(node, _)| !node.starts_with("pins:")), "the next draw lists the tree without Pins rows");
+    h.state_mut().views.active.filters.pins = true;
+    h.run();
+    assert_eq!(nodes(&h), rows, "the refused command left the Pins row folded");
+
+    let revision = h.state().session.revision();
+    h.state_mut().session.execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": 80_000_000, "y_nm": 0, "expected_revision": revision})).unwrap();
+    assert!(nodes(&h).is_empty(), "rows drawn for the earlier project are not listed: {:?}", nodes(&h));
+    let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": pins, "open": true})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "{refused}");
+    h.run();
+    assert_eq!(nodes(&h).len(), rows.len() + 1, "the next draw lists the new symbol's Pins row too");
+    assert!(nodes(&h).contains(&(pins, false)));
 }
 
 /// A workspace change that is not drawn yet leaves no row of the tree it left: inspection
