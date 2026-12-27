@@ -3802,6 +3802,131 @@ fn drc_groups_fit_wide_lower_and_explicit_panels() {
     check(&mut h);
 }
 
+/// Stepping or rerunning into a folded via finding in a short, narrow panel when all 64
+/// copper layers are hidden must keep the revealed row painted inside the card clip after
+/// the multi-line hidden-layer cue settles, and a subsequent manual fold must stay closed.
+#[test]
+fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
+    use pcbcraft_engine::board::setup::LayerPurpose;
+
+    let mut h = harness();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::FocusedPane;
+    h.state_mut().run("project.new", &json!({"create_board": true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 64, "expected_revision": revision}));
+    assert_eq!(h.state().message, None);
+    for i in 0..6_i64 {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            engine::ADD_VIA,
+            &json!({
+                "at": {"x_nm": 10_000_000 + i * 2_000_000, "y_nm": 10_000_000},
+                "via_diameter_nm": 320_000 + i * 10_000,
+                "via_drill_nm": 300_000,
+                "expected_revision": revision
+            }),
+        );
+        assert_eq!(h.state().message, None);
+    }
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.run();
+
+    // Hide every copper layer so focusing any via produces a 64-layer wrapping cue taller
+    // than the short, narrow DRC card viewport.
+    let copper_ids: Vec<String> = {
+        let board = h.state().session.project().unwrap().boards().next().unwrap();
+        board.layers().into_iter().filter(|l| l.purpose == LayerPurpose::Copper).map(|l| l.id.to_string()).collect()
+    };
+    assert_eq!(copper_ids.len(), 64);
+    h.state_mut().views.active.board.hidden_layers.extend(copper_ids);
+
+    // Put the board view in a narrow split pane and a short window so the responsive lower
+    // strip is both narrow and short.
+    let owner = h.state().views.active.id();
+    h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
+    h.state_mut().views.bind(owner);
+    h.set_size(egui::vec2(760., 460.));
+    h.run();
+
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+
+    let heading = "Annular ring · Error · 6 matches";
+    let (first_text, last_index, last_text) = {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        let rings: Vec<_> = report.violations.iter().enumerate().filter(|(_, v)| v.kind == engine::board::drc::Kind::AnnularRing).collect();
+        assert_eq!(rings.len(), 6);
+        let fmt = |v: &engine::board::drc::Violation| format!("{} · {}", crate::board_drc::label(v.kind), v.message);
+        (fmt(rings[0].1), rings[5].0, fmt(rings[5].1))
+    };
+    assert_ne!(first_text, last_text);
+    assert_eq!(h.state().views.active.board.drc.focused(), None);
+
+    let fold_rings = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label(heading).scroll_to_me();
+        h.run();
+        click(h, heading);
+        assert!(h.query_by_label(&first_text).is_none());
+        assert!(h.query_by_label(&last_text).is_none());
+    };
+    let assert_row_painted = |h: &Harness<'_, PcbApp>, expected: &str, context: &str| {
+        let drc_rect = h.state().views.active.board.drc.rect;
+        assert!(drc_rect.height() < 260. && drc_rect.width() < 420., "{context}: expected short narrow card, got {drc_rect:?}");
+        let hint_rect = h.get_by_label_contains("Finding includes objects on hidden layer(s): Top, Inner 1,").rect();
+        assert!(
+            hint_rect.height() > drc_rect.height() * 0.6,
+            "{context}: expected tall wrapping hidden-layer cue ({hint_rect:?}) relative to card ({drc_rect:?})"
+        );
+        let visible = painted_visible_texts(h, drc_rect);
+        assert!(visible.iter().any(|text| text == expected), "{context}: {expected:?} not painted inside {drc_rect:?}; visible={visible:?}");
+    };
+
+    // 1. From no focus with the group folded, step forward to the first via finding.
+    fold_rings(&mut h);
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_row_painted(&h, &first_text, "step from no focus");
+
+    // 2. Step backward to No outline (clears the hidden-layer cue), fold Annular ring, then
+    //    step backward into the 6th via finding so both inner and outer scroll areas settle.
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    assert!(h.query_by_label_contains("hidden layer(s)").is_none());
+    fold_rings(&mut h);
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert_row_painted(&h, &last_text, "step backward into deep via");
+
+    // 3. A subsequent manual fold stays closed across later frames without losing focus.
+    fold_rings(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after navigation");
+
+    // 4. Rerun while still folded restores the 6th via bookmark, unfolds it, and keeps the
+    //    revealed row painted inside the clip after the 64-layer cue reappears.
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert_row_painted(&h, &last_text, "rerun restoration");
+
+    // 5. Folding manually after rerun also stays closed across later frames.
+    fold_rings(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
+    assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after rerun");
+}
+
 #[test]
 fn drc_groups_absent_on_clean_board() {
     let mut h = routable_connected("resistor-0402", 10_160_000, &[], 2);

@@ -182,6 +182,16 @@ impl Bookmark {
     }
 }
 
+/// One-shot post-focus scroll state for navigation and rerun restoration.
+/// Never reopens a group that was folded after the reveal started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Reveal {
+    index: usize,
+    awaiting_focus: bool,
+    scroll_inner: bool,
+    remaining: u8,
+}
+
 /// Per-view DRC state: whether the card is open, the last result and the focused finding, by
 /// its global position in the canonical finding order.
 #[derive(Debug)]
@@ -206,6 +216,7 @@ pub(super) struct Drc {
     net: String,
     /// A global position to focus after the requested cursor page arrives.
     destination: Option<usize>,
+    reveal: Option<Reveal>,
     reset_scroll: bool,
     /// The selected row of the waived and stale waiver lists.
     waiver: Option<Uuid>,
@@ -242,6 +253,7 @@ impl Default for Drc {
             draft: Filter::default(),
             net: String::new(),
             destination: None,
+            reveal: None,
             reset_scroll: false,
             waiver: None,
             queue: Default::default(),
@@ -357,14 +369,16 @@ fn group_title(kind: Kind, listed: usize, matches: usize) -> String {
 }
 
 /// Use all matching kinds, including those not listed here. Leave filtered-out choices alone.
-fn group_controls(ui: &mut Ui, report: &Report, view: crate::ViewId, folded: &mut BTreeSet<Kind>) {
+fn group_controls(ui: &mut Ui, report: &Report, view: crate::ViewId, folded: &mut BTreeSet<Kind>) -> bool {
     if report.total == 0 {
-        return;
+        return false;
     }
+    let mut changed = false;
     ui.horizontal_wrapped(|ui| {
         for (title, id, collapse) in [("Expand all", "expand_all", false), ("Collapse all", "collapse_all", true)] {
             let handle = format!("board_drc:{}:{id}", view.0);
             if ui.push_id(&handle, |ui| controls::named_button(ui, true, title, &handle)).inner.clicked() {
+                changed = true;
                 for (&kind, &count) in &report.counts {
                     if count > 0 {
                         if collapse {
@@ -377,6 +391,19 @@ fn group_controls(ui: &mut Ui, report: &Report, view: crate::ViewId, folded: &mu
             }
         }
     });
+    changed
+}
+
+/// Whether `target` fits vertically inside `bounds`, or aligns its top edge when taller.
+fn vertically_visible(target: Rect, bounds: Rect) -> bool {
+    if !bounds.is_positive() {
+        return false;
+    }
+    if target.height() > bounds.height() {
+        target.top() >= bounds.top() - 0.5 && target.top() <= bounds.top() + 1.0
+    } else {
+        target.top() >= bounds.top() - 0.5 && target.bottom() <= bounds.bottom() + 0.5
+    }
 }
 
 /// With no focus, enter at the visible page's near edge. Otherwise step in the full
@@ -511,6 +538,7 @@ impl Drc {
         let back = keymap.consume(ctx, crate::keymap::BOARD_PREVIOUS_FINDING);
         if back || keymap.consume(ctx, crate::keymap::BOARD_NEXT_FINDING) {
             self.restoring = false;
+            self.reveal = None;
             self.destination = step_index(self.focus, report.offset, report.violations.len(), report.total, !back);
         }
     }
@@ -519,6 +547,7 @@ impl Drc {
     /// interactive path.
     pub(super) fn run(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget) -> Result<(), String> {
         self.destination = None;
+        self.reveal = None;
         if !self.valid_net() {
             self.net.clear();
         }
@@ -548,12 +577,14 @@ impl Drc {
     pub(super) fn turn_page(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, trail: Vec<Cursor>) -> Result<(), String> {
         let Some(ran) = self.result.as_ref().filter(|ran| ran.current(session, Some(target))) else {
             self.destination = None;
+            self.reveal = None;
             self.restoring = false;
             return Err(OUT_OF_DATE.into());
         };
         let result = self.request(session, target, trail, ran.report.review.filter.clone());
         if result.is_err() {
             self.destination = None;
+            self.reveal = None;
             self.restoring = false;
         }
         result
@@ -683,6 +714,7 @@ impl Drc {
 
     /// Discard any read-only focus cues (hidden-layer warning and deferred-frame hint).
     fn clear_focus_hints(&mut self) {
+        self.reveal = None;
         self.hidden_layers_hint = None;
         self.hidden_layers_synced = None;
         self.deferred_frame_hint = false;
@@ -691,6 +723,13 @@ impl Drc {
     /// Record read-only cues for the most recently focused finding.
     fn set_focus_hints(&mut self, index: usize, hidden_layers_hint: Option<String>, hidden_layers: &BTreeSet<String>, deferred_frame_hint: bool) {
         self.focus = Some(index);
+        if let Some(reveal) = &mut self.reveal {
+            if reveal.index == index && reveal.awaiting_focus {
+                reveal.awaiting_focus = false;
+            } else {
+                self.reveal = None;
+            }
+        }
         self.bookmark = self.result.as_ref().and_then(|ran| {
             let local = index.checked_sub(ran.report.offset)?;
             let row = ran.report.violations.get(local)?;
@@ -982,6 +1021,9 @@ impl Drc {
             self.clear_focus_hints();
             return if cancel_deferred_frame { Action::Close { cancel_deferred_frame: true } } else { Action::None };
         }
+        if self.collapsed {
+            self.reveal = None;
+        }
         let mut action = Action::None;
         let mut close = false;
         let mut cancel_deferred_frame = false;
@@ -1092,6 +1134,7 @@ impl Drc {
                         if previous.clicked() {
                             self.restoring = false;
                             self.destination = None;
+                            self.reveal = None;
                             let mut trail = ran.trail.clone();
                             trail.pop();
                             action = Action::Page { trail };
@@ -1107,6 +1150,7 @@ impl Drc {
                         {
                             self.restoring = false;
                             self.destination = None;
+                            self.reveal = None;
                             action = Action::Page { trail: ran.trail.iter().cloned().chain([cursor.clone()]).collect() };
                         }
                     });
@@ -1144,6 +1188,7 @@ impl Drc {
                     if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
                         self.waiver = None;
                         scroll_to = Some(index);
+                        self.reveal = Some(Reveal { index, awaiting_focus: true, scroll_inner: true, remaining: 3 });
                         action = Action::Focus { at: row.at, board: ran.source.target(), index };
                     } else {
                         // A backwards wrap from the first page may not have a last-page cursor
@@ -1158,10 +1203,18 @@ impl Drc {
                         } else {
                             return;
                         }
+                        self.reveal = None;
                         self.destination = Some(index);
                         action = Action::Page { trail };
                     }
                 });
+                if close || !matches!(action, Action::None | Action::Focus { .. }) {
+                    self.reveal = None;
+                } else if scroll_to.is_none()
+                    && self.reveal.is_some_and(|reveal| reveal.awaiting_focus || self.waiting || self.focus != Some(reveal.index))
+                {
+                    self.reveal = None;
+                }
                 // Keep the controls still when a new selection replaces a framing hint.
                 if let Some(hint) = &self.hidden_layers_hint {
                     ui.label(shell::dim(hint));
@@ -1171,18 +1224,21 @@ impl Drc {
                 }
                 // In very short columns put bulk actions below the list so the heading and
                 // first row can still be used without scrolling the containing card.
-                if !compact {
-                    group_controls(ui, report, view, &mut self.folded);
+                if !compact && group_controls(ui, report, view, &mut self.folded) {
+                    self.reveal = None;
                 }
                 // Manual page turns and new filters start at the first row, even after
                 // stepping backwards scrolled this page to its last finding.
+                let outer_clip = ui.clip_rect();
                 let used = ui.next_widget_position().y - ui.min_rect().top();
-                let list_height = (ui.clip_rect().height() - used - 4.).max(96.);
+                let list_height = (outer_clip.height() - used - 4.).max(96.0_f32.min(outer_clip.height().max(32.)));
                 let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
-                if std::mem::take(&mut self.reset_scroll) {
+                if std::mem::take(&mut self.reset_scroll) && scroll_to.is_none() {
                     list = list.vertical_scroll_offset(0.);
                 }
+                let post_reveal = if scroll_to.is_none() { self.reveal } else { None };
                 let shown = list.show(ui, |ui| {
+                    let mut target_row = None;
                     // The checker orders by kind first. Advance past hidden slices too: neither
                     // automation nor a waiver may acquire a different absolute row on folding.
                     let mut start = report.offset;
@@ -1198,10 +1254,16 @@ impl Drc {
                         let title = group_title(kind, group.len(), report.counts[&kind]);
                         let handle = format!("board_drc:{}:group:{kind:?}", view.0);
                         let open = !self.folded.contains(&kind);
-                        if controls::disclosure_heading(ui, handle, &title, open).clicked() && !self.folded.remove(&kind) {
-                            self.folded.insert(kind);
+                        if controls::disclosure_heading(ui, handle, &title, open).clicked() {
+                            self.reveal = None;
+                            if !self.folded.remove(&kind) {
+                                self.folded.insert(kind);
+                            }
                         }
                         if self.folded.contains(&kind) {
+                            if post_reveal.is_some_and(|reveal| indices.contains(&reveal.index)) {
+                                self.reveal = None;
+                            }
                             continue;
                         }
                         for (index, violation) in indices.zip(group) {
@@ -1215,10 +1277,20 @@ impl Drc {
                             automation::publish(ui, &row, handle);
                             if scroll_to == Some(index) {
                                 row.scroll_to_me(Some(egui::Align::Center));
+                                target_row = Some(row.rect);
+                            } else if let Some(reveal) = post_reveal
+                                && reveal.index == index
+                                && self.reveal.is_some()
+                            {
+                                if reveal.scroll_inner {
+                                    row.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                target_row = Some(row.rect);
                             }
                             if row.clicked() && !self.waiting {
                                 self.restoring = false;
                                 self.destination = None;
+                                self.reveal = None;
                                 self.focus = Some(index);
                                 self.waiver = None;
                                 action = Action::Focus { at: violation.at, board: ran.source.target(), index };
@@ -1239,20 +1311,54 @@ impl Drc {
                         self.focus = None;
                         self.bookmark = None;
                         self.restoring = false;
+                        self.reveal = None;
                     }
                     if let Some(picked) = picked {
                         action = picked;
                     }
+                    target_row
                 });
-                if scroll_to.is_some() && !ui.clip_rect().contains_rect(shown.inner_rect) {
-                    ui.scroll_to_rect(shown.inner_rect, Some(egui::Align::Center));
+                if close || !matches!(action, Action::None | Action::Focus { .. }) {
+                    self.reveal = None;
                 }
-                if compact {
-                    group_controls(ui, report, view, &mut self.folded);
+                if scroll_to.is_some() {
+                    if let Some(row_rect) = shown.inner {
+                        let target = if vertically_visible(row_rect, shown.inner_rect) { row_rect } else { shown.inner_rect };
+                        if !vertically_visible(target, outer_clip) {
+                            ui.scroll_to_rect(target, Some(egui::Align::Center));
+                        }
+                    }
+                } else if let Some(mut reveal) = self.reveal {
+                    if let Some(row_rect) = shown.inner {
+                        let inner_ok = vertically_visible(row_rect, shown.inner_rect);
+                        let outer_ok = vertically_visible(row_rect, outer_clip.intersect(shown.inner_rect));
+                        if inner_ok && outer_ok {
+                            self.reveal = None;
+                        } else {
+                            reveal.scroll_inner = !inner_ok;
+                            let target = if inner_ok { row_rect } else { shown.inner_rect };
+                            if !vertically_visible(target, outer_clip) {
+                                ui.scroll_to_rect(target, Some(egui::Align::Center));
+                            }
+                            if reveal.remaining > 1 {
+                                reveal.remaining -= 1;
+                                self.reveal = Some(reveal);
+                                ui.ctx().request_repaint();
+                            } else {
+                                self.reveal = None;
+                            }
+                        }
+                    } else {
+                        self.reveal = None;
+                    }
+                }
+                if compact && group_controls(ui, report, view, &mut self.folded) {
+                    self.reveal = None;
                 }
                 if short {
                     details(ui);
                     if self.filter_section(ui, &header, view) {
+                        self.reveal = None;
                         action = Action::Rerun;
                     }
                 }
@@ -1261,6 +1367,7 @@ impl Drc {
         self.rect = rect;
         if collapse {
             self.collapsed = !self.collapsed;
+            self.reveal = None;
         }
         if close || header_close {
             self.panel.cancel_drag();
@@ -2485,15 +2592,19 @@ mod tests {
             .unwrap();
         drc.restoring = true;
         drc.destination = Some(1);
+        drc.reveal = Some(Reveal { index: 1, awaiting_focus: false, scroll_inner: true, remaining: 2 });
         assert!(drc.turn_page(&session, target, Vec::new()).is_err());
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
+        assert_eq!(drc.reveal, None);
 
         drc.restoring = true;
         drc.destination = Some(1);
+        drc.reveal = Some(Reveal { index: 1, awaiting_focus: false, scroll_inner: true, remaining: 2 });
         drc.poll(&session, Some(target));
         assert!(!drc.restoring);
         assert_eq!(drc.destination, None);
+        assert_eq!(drc.reveal, None);
         assert!(drc.result.is_none());
     }
 
