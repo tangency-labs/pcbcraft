@@ -1,0 +1,294 @@
+# Length tuning
+
+`pcb.tune_track_length` lengthens one net by replacing one straight track segment with a
+meander: rectangular bumps with 45° corners. It is the first single-ended tuning slice of
+[#85](https://github.com/tangency-labs/pcbcraft/issues/85). To lengthen a differential pair,
+meander both of its tracks together with [`pcb.tune_pair_length`](#differential-pairs). The
+edit goes through
+[`pcb.replace_track_path`](../automation/headless-mcp.md), so it is one undo step, with the
+same short, lock, contact and rule-area checks. It works headless and in the live editor and
+keeps its report with `inspect: false`. In the live editor it is a prepared copper edit:
+planning, the clearance checks and the replacement run on the background worker, so the
+window keeps responding, and a request that expires or is cancelled before its result is
+published changes nothing. There is no PCB Layout tool for it yet.
+
+## Request
+
+```json
+{"command": "pcb.tune_track_length", "params": {
+  "expected_revision": 42,
+  "track": "<track uuid>",
+  "target_length_nm": 46200000,
+  "target": {"kind": "persistent", "project": "<project uuid>", "scope": {"kind": "board", "id": "<board uuid>"}, "net": "<net uuid>"},
+  "from": {"footprint": "footprint-2", "pad": "1"},
+  "to": {"footprint": "footprint-7", "pad": "3"},
+  "amplitude_max_nm": 850000,
+  "side": "right"}}
+```
+
+- `track` is one straight segment, not locked. Arc tracks elsewhere on the board are checked as
+  other copper. It is required, except when tuning a signal path member of a matching group,
+  where it may be left out to tune the path's default segment (see
+  [Tuning to a matching group](#tuning-to-a-matching-group)).
+- Give exactly one of:
+  - `add_length_nm`: the centerline length to add;
+  - `target_length_nm` with a net `target`: the routed length to reach, measured as
+    [`pcb.measure_routes`](route-length.md) measures it. With `from` and `to` pads, the
+    target is the routed path between them; without them, the net's total routed length.
+    The track must be routed copper of that net and, for a path, lie on the path with other
+    copper joining it only at its two ends, so that the whole segment is on the path. A path that
+    is `ambiguous`, `not_connected` or `unsupported`, or a target at or below the current
+    length, is refused. Via barrels are not counted.
+  - `group` with `member`: tune one member of a
+    [length-matching group](../formats/matching-groups.md) to the group's target. See
+    [Tuning to a matching group](#tuning-to-a-matching-group).
+- `amplitude_max_nm` (required) and `amplitude_min_nm` bound the bump height, from the
+  segment's centerline to the bump top's centerline.
+- `layout` is `spread` (default) or `packed`; see [Geometry](#geometry).
+- `spacing_nm` is the edge-to-edge gap between parallel parts of the meander. Omitted, it is
+  the larger of the clearance the rules require between the track's net and itself and three
+  track widths. Legs only one clearance apart couple to each other, so a signal partly
+  crosses between them and the meander adds less delay than its length suggests. Three widths
+  is a common rule of thumb against that, not a guarantee; check critical nets with a field
+  solver or simulation. An explicit `spacing_nm` always wins.
+- `chamfer_nm` is the length of each 45° corner cut along the two legs it joins, from 1 nm to
+  half of width plus spacing. Omitted, it is half.
+- `side` is `left` (default), `right`, or `both` (alternating, starting left). Left and
+  right are as seen looking along the segment from its start point to its end point on
+  screen, board from the top, with y growing down. For example, a segment from (0, 0) to
+  (10 mm, 0) runs left to right across the screen, so `left` bumps rise toward negative y
+  (above the line) and `right` bumps toward positive y. A segment from (0, 0) to (0, 10 mm)
+  runs down the screen, so `left` is toward positive x. Reversing a segment's start and end
+  swaps the sides; the reply's `segment` gives both points.
+- `from_nm` and `to_nm` are distances along the segment, measured from its start point, that
+  every bump must lie between, for example to keep a meander away from a crowded stretch.
+  Omitted, they are 0 and the segment's length. They need `0 <= from_nm < to_nm <=` the
+  segment's length. The straight lead-in of one pitch at each end of the segment still
+  applies, so bumps use from the larger of `from_nm` and one pitch to the smaller of `to_nm`
+  and the length less one pitch.
+- `dry_run` plans, checks and reports without editing.
+
+## Tuning to a matching group
+
+```json
+{"command": "pcb.tune_track_length", "params": {
+  "expected_revision": 42,
+  "track": "<track uuid>",
+  "group": "<matching group uuid>",
+  "member": {"kind": "path", "from": {"footprint": "footprint-2", "pad": "1"}, "to": {"footprint": "footprint-7", "pad": "3"}},
+  "amplitude_max_nm": 850000}}
+```
+
+`group` is the group's UUID, never its name. `member` is one of its stored members, written as
+`matching_groups.inspect` shows it: `{"kind": "net", "net": <uuid>}` or a `path` with its two
+pads; a `pair` member is refused (see below). The group is evaluated exactly as
+[`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups) evaluates it,
+so the target is the longest member for an `absolute` tolerance and the reference for
+`relative_to_reference`. The length added is the target less the member's current length:
+for a net, its routed path between its two pads; for a path, the whole path through its series
+parts. The track must lie on that measured path, on any of a path's segments. Afterwards the
+report measures the member at the target, within the tuner's error.
+
+For a `path` member, `track` may be left out. The tuner then meanders the path's default
+segment, the one the [group report](../formats/matching-groups.md#evaluating-groups) names in
+the member's `tuning.track`: the longest straight track on the path that is not locked, that no
+other member of the group uses, and that other copper joins only at its two ends. A member that
+is not measured lists no route on a net it could not measure, so every track on that net counts
+as used by it and is skipped; for a path whose series parts are ambiguous, such as two resistors
+in parallel, that is every net on any of its possible chains. Equal lengths go to the track nearest the `from` pad. The whole
+path, series parts included, is brought to the target, so the bumps go on one net while the
+length counted is the path's. The reply's `track_source` is `longest_path_segment`; it is
+`request` when `track` is given. Name a track to tune another segment, for example when the
+default one has no room for the bumps.
+
+```json
+{"command": "pcb.tune_track_length", "params": {
+  "expected_revision": 43,
+  "group": "<matching group uuid>",
+  "member": {"kind": "path", "from": {"footprint": "footprint-2", "pad": "1"}, "to": {"footprint": "footprint-7", "pad": "3"}},
+  "amplitude_max_nm": 850000}}
+```
+
+Delay targets and package pin delays are not part of the target yet.
+
+It is refused, with the board unchanged, when one of these holds. After the command's
+parameter checks (so `amplitude_max_nm` is still required), they are checked in this order and
+before the meander is planned, so the first refusal names the most basic problem:
+
+- `add_length_nm`, `target_length_nm`, `target`, `from` or `to` is given as well, or `group`
+  without `member`;
+- the group UUID is unknown, or `member` is not one of its members;
+- the member is a differential `pair`: one side alone would add skew and only half its length
+  to the pair's mean, so tune both tracks together with
+  [`pcb.tune_pair_length`](#differential-pairs);
+- the member is not `measured`; the refusal gives its status and reasons;
+- `track` is left out and the member is a net, or a path with no track that qualifies as its
+  default segment;
+- the track is not on the member's measured path, or other copper meets it partway along,
+  so that the path may use only part of it;
+- the group has no target: its reference is not measured, or an `absolute` group has an
+  unmeasured member, so its longest member is not known;
+- the member is already within the group's tolerance of the target: nothing needs to change;
+- the member is longer than the target by more than the tolerance. A meander only adds length,
+  so shorten that member or tune the others;
+- the track is also on a longer member that decides the target, as when a path runs through a net
+  of the same group. Both would grow by the same amount, so tune a track that only this member
+  uses.
+
+## Geometry
+
+Each bump rises perpendicular to the segment, runs across its top and returns to the line.
+With amplitude `A` and corner cut `c`, one bump adds `2A − 4c(2 − √2)`: two legs of `A`, less
+what four 45° cuts save over square corners. Neighbouring legs are one pitch plus two corner
+cuts apart, centerline to centerline, where the pitch is the width plus the spacing. The
+amplitude is at least one pitch plus one corner cut. Together these keep every part of the
+meander at least the spacing, edge to edge, from any part more than two segments away along
+it. At least one pitch of straight track stays at each end of the segment, and every bump lies
+within `from_nm` to `to_nm` when they are given.
+
+With `layout: "spread"` (the default) the command uses the most equal bumps the segment
+(or range) holds whose amplitude still reaches the minimum. That is the lowest amplitude that reaches
+the length, so the meander takes less area and stays further from neighbouring signals.
+`amplitude_max_nm` is then only a cap. The bumps are spaced with equal gaps along the
+segment or range, with half a gap beyond the lead-in or range limit at each end. When that
+equal gap would be less than one pitch, the bumps are placed as in the packed layout instead:
+one pitch apart, centred in the segment or range, so the gaps at the ends differ from the gap
+between bumps. Bumps are never closer together than in the packed layout. With `layout: "packed"` it uses the fewest bumps that reach the length
+within `amplitude_max_nm` and packs them at the minimum gap in the middle of the segment or range.
+Heights are whole nanometres and differ by at most 1 nm, so on a horizontal or vertical
+segment the added length is within 1 nm of the request. At other angles each vertex is
+rounded to the nanometre grid; the result stays well within 1 µm. A path holds at most 256
+points, so at most 31 bumps.
+
+## Refusals
+
+Each refusal names the limit or object and leaves the board, revision and history unchanged:
+
+- the segment, or the `from_nm` to `to_nm` range within it, is too short for one bump with
+  its straight ends, or the range is negative, empty, inverted or past the segment's end;
+- the addition needs more bumps than the segment holds at `amplitude_max_nm`, is smaller than
+  one bump of the minimum amplitude adds, or falls between two bump counts when the amplitude
+  range is narrow;
+- `amplitude_min_nm` is below the floor above, or the range is inverted;
+- a bump would come within the pair clearance of another net's copper, within `spacing_nm` of
+  same-net copper the segment did not already touch. The refusal names the object by kind and
+  net, such as `track <uuid> (net SDA)`, `via <uuid> (no net)` or `pad 3 of U2 (net GND)`; a
+  non-plated opening is named without a net, as `opening <name>`. It
+  gives the real edge-to-edge gap and the required clearance or spacing in nanometres, or says
+  the bump would overlap it;
+- a bump would reach into a pad or via the segment already joins, such as its end pad. The
+  route would join the bump there and bypass part of the meander, so the length would not
+  grow as planned. The refusal names the pad or via;
+- a bump would touch a track the segment already joins away from that joint, such as a spur
+  or arc leaving the segment's end that a bump crosses farther along; an arc's contacts are
+  measured on the arc. The contact would add a
+  second route between the two junctions. A contact within one track width of the joint is
+  the same junction and is allowed. The refusal names the track;
+- a bump would leave the board or come within the edge clearance of the board outline. This
+  refusal gives only the required edge clearance in nanometres;
+- any check of [`pcb.replace_track_path`](../automation/headless-mcp.md) fails.
+
+Only the bumps are checked against other copper. Zone fills are not obstacles: in the editor a
+zone with a pour refills around the new path, and the design check covers the result. A
+headless tuning edit leaves the fill pending, and fabrication export refuses a pending fill,
+so run `pcb.refill_zones` before exporting. Zones whose pours
+were removed with **Remove pours** stay unfilled through the tuning and later design checks
+until **Pour copper** runs again. The straight parts lie on the original
+segment, so a clearance problem the board already had there is left to the design check.
+
+## Report
+
+The reply carries `revision` and `tune_track_length`:
+
+- `track`, `track_source` (`request`, or `longest_path_segment` for a path member's default
+  segment), `side`, `dry_run`, and `segment` with the tuned segment's `start` and `end`;
+- `layout`, `bumps`, `amplitude_nm` (`min`, `max`), `pitch_nm` (leg to leg within a bump),
+  `chamfer_nm`, `spacing_nm` and `spacing_from` (`clearance_rule`, `three_widths` or
+  `spacing_nm`);
+- `segment_length_nm`, `from_nm` and `to_nm` (the range used; defaults filled in),
+  `requested_added_nm`, `added_nm` and `error_nm` (added minus
+  requested);
+- `length`, for a `target_length_nm` or `group` request: `scope` (`net`, `path` or
+  `group_member`), `before_nm`, `target_nm`, `after_nm` and `error_nm` (after minus target);
+  for a group also `matching_group` with `group`, `member`, `basis` (`longest_member` or
+  `reference`) and `tolerance_nm`; otherwise `null`;
+- `replace_track_path`, the nested replacement report with the `removed` and `added` IDs.
+
+## Differential pairs
+
+`pcb.tune_pair_length` meanders both tracks of one straight run of a saved
+[differential pair](route-planning.md#differential-pairs) together, so a pair can be matched
+to other pairs, for example the lanes of a MIPI CSI or DSI link, LVDS, HDMI or PCIe. Both
+tracks are replaced in one undo step and keep the pair's gap through every bump.
+
+```json
+{"command": "pcb.tune_pair_length", "params": {
+  "expected_revision": 42,
+  "pair": "<pair uuid>",
+  "positive_track": "<track uuid>",
+  "negative_track": "<track uuid>",
+  "group": "<matching group uuid>",
+  "member": {"kind": "pair", "pair": "<pair uuid>"},
+  "amplitude_max_nm": 3000000,
+  "side": "right"}}
+```
+
+- `positive_track` and `negative_track` are straight segments of the pair's positive and
+  negative nets, unlocked, on one layer and at one width, parallel, and side by side over some
+  stretch. The pair's gap is what the two tracks already have: their centre-to-centre distance
+  less the width. A gap wider than four track widths or 1 mm, whichever is larger, is not a
+  coupled pair and is refused. Only the stretch where both run side by side is meandered; each
+  track's part beyond it stays straight.
+- Give exactly one of:
+  - `add_length_nm`: the length to add to each track;
+  - `target_length_nm`: the pair's mean length to reach. Each side is measured between its two
+    pads as a [matching group](../formats/matching-groups.md#evaluating-groups) measures a pair
+    member, and both tracks must lie wholly on their sides' measured paths;
+  - `group` with `member`: the pair's own `{"kind": "pair", "pair": <uuid>}` member of that
+    group, tuned to the group's target with the same checks and refusals as
+    [a net or path member](#tuning-to-a-matching-group).
+- `amplitude_max_nm`, `amplitude_min_nm`, `chamfer_nm` and `layout` work as for one track, on
+  the pair's centerline. The pair counts as one track as wide as its copper, two widths plus the
+  gap, so the minimum amplitude is that width plus the spacing plus one corner cut.
+- `spacing_nm` is the edge-to-edge gap between neighbouring legs of the meander, from the outer
+  track of one leg to the outer track of the next, which are always tracks of the same net.
+  Omitted, it is the larger, over the pair's two nets, of the clearance rule between the net and
+  itself and three track widths. The pair's own two tracks keep the gap and are never checked
+  against each other.
+- `side` is seen looking along the positive track from its start point to its end point.
+- `dry_run` plans, checks and reports without editing.
+
+The meander is planned on the centerline between the two tracks. Each track follows it at half
+the pitch to its side, with every corner at the mitre point of its two offset lines, so the
+inner and the outer track of each 45° corner stay exactly one pitch apart. Offset vertices
+round to whole nanometres away from the centerline. Where rounding at other angles would still
+tilt a segment toward the other track, the negative track moves out a whole nanometre at a time,
+so the two tracks are never closer, centre to centre, than the original tracks' distance rounded
+down to a whole nanometre. Each track leaves its unchanged ends along its own line, without a
+short kink. Every bump turns left as often as right, so
+both tracks gain the same length as the centerline and the pair gains no skew; the report gives
+the small difference that rounding leaves.
+
+The command refuses, with the board, revision and history unchanged, when the pair is unknown
+or needs review, a track is unknown, locked or not on its role's net, the two tracks do not form
+one coupled run (the refusal says whether the layer, the width, the direction, the distance or
+the overlap is wrong; a side-by-side stretch too short for one bump is named as such), or for any [refusal](#refusals) of a single track, with the object named
+and prefixed by the track it would reach from.
+
+The reply carries `revision` and `tune_pair_length`: `pair`, `name`, `layer`, `width_nm`,
+`gap_nm`, `side`, `layout`, `bumps`, `amplitude_nm`, `pitch_nm`, `chamfer_nm`, `spacing_nm`,
+`spacing_from`, the meandered `run` on the centerline (`start`, `end`, `length_nm`),
+`requested_added_nm`, `added_nm` (the mean of both tracks) and `error_nm`, `positive` and
+`negative` with each `track` and its `added_nm`, `skew_added_nm` (positive minus negative), and
+`length` for a target or group: `scope` (`pair` or `group_member`), the mean's `before_nm`,
+`target_nm`, `after_nm` and `error_nm`, each side's `before_nm` and `after_nm`, and `skew_nm`
+`before` and `after`, with `matching_group` for a group. The mean's `after_nm` is the mean of
+the two sides' `after_nm` rounded down, as a matching group measures a pair member. `replace_track_path` holds one report
+per track under `runs`.
+
+## Not yet
+
+Rounded (arc) corners in the meander wait for curved copper in replacements. Tuning several segments at once, skew tuning within a pair,
+crosstalk rules between a meander and other signals, and an interactive tool are later
+slices. Matching a signal path by delay, including package pin delays, rather than by length is
+also later work.

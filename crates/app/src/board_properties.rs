@@ -5,7 +5,7 @@ use egui::{Context, Pos2, Stroke, Ui, Vec2};
 use pcbcraft_chrome::{Tokens, board, controls, properties, shell, units::Unit};
 use pcbcraft_engine::{
     board::{
-        definition::{PadShape, RectPad},
+        definition::RectPad,
         view::{BoardTarget, CopperLayers, FootprintView, PadLand},
     },
     schematic::Point,
@@ -36,6 +36,21 @@ enum Fields {
 }
 
 impl Edit {
+    /// The live target prefix of this form's controls: `footprint_properties:<view>:<footprint>`,
+    /// or `pad_properties:<view>:<footprint>:<pad>` for a pad.
+    fn handle(&self) -> String {
+        let view = self.source.view().0;
+        match &self.fields {
+            Fields::Footprint { .. } => format!("footprint_properties:{view}:{}", self.footprint),
+            Fields::Pad { pad, .. } => format!("pad_properties:{view}:{}:{}", self.footprint, pad.number),
+        }
+    }
+
+    /// The form's Cancel target, which `editor.inspect` reports as the dialog's dismiss.
+    pub(crate) fn dismiss_target(&self) -> String {
+        format!("{}:cancel", self.handle())
+    }
+
     /// Name the modal after the originally addressed object kind.
     fn title(&self) -> &'static str {
         match self.fields {
@@ -55,7 +70,7 @@ impl Edit {
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,
                     "x_nm":pose.position.x_nm,"y_nm":pose.position.y_nm,"rotation":pose.rotation,"side":if pose.bottom {"back"} else {"front"}}),
             )),
-            Fields::Pad { original, pad, .. } if original != pad => Some((
+            Fields::Pad { original, default, pad, .. } if !default.castellated && !pad.castellated && original != pad => Some((
                 pcbcraft_engine::board::padstack::SET_PAD_PROPERTIES,
                 json!({"board":board,"expected_revision":expected_revision,"footprint":footprint,"pad":pad.number,"properties":pad}),
             )),
@@ -100,10 +115,25 @@ impl PcbApp {
         let Some(board) = project.board_view(edit.board) else { return };
         let Some(footprint) = board.footprint(&edit.footprint) else { return };
         let current = view.accepts(edit.source, &self.session);
-        let can_edit = current && !footprint.locked && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
+        let castellated = matches!(&edit.fields, Fields::Pad { default, pad, .. } if default.castellated || pad.castellated);
+        let can_edit =
+            current && !footprint.locked && !castellated && !self.files.busy() && self.session.scope() == pcbcraft_engine::SessionScope::Edit;
         let unit = self.preferences.units;
+        let handle = edit.handle();
         let mut apply = false;
         let mut cancel = false;
+        let mut edit_library = false;
+        let mut edit_model = false;
+        let placed = crate::library_editors::placed::Placed::Footprint(edit.footprint.clone());
+        let library_refusal = if !current {
+            Some("The board changed. Reopen Properties first.".to_owned())
+        } else if edit.edit().is_some() {
+            Some("Apply or cancel the pending change first.".to_owned())
+        } else if matches!(edit.fields, Fields::Footprint { .. }) {
+            self.library_access().footprint(board, &edit.footprint).err()
+        } else {
+            None
+        };
         let closing = shell::form_dialog_width(
             ctx,
             "board_object_properties",
@@ -117,13 +147,26 @@ impl PcbApp {
                     Fields::Footprint { pose, .. } => {
                         if roomy {
                             ui.columns(2, |columns| {
-                                columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit));
-                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board.setup(), *pose);
+                                columns[0].add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
+                                footprint_preview(&mut columns[1], footprint.clone(), edit.source, board, *pose);
                             });
                         } else {
-                            ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit));
-                            footprint_preview(ui, footprint.clone(), edit.source, board.setup(), *pose);
+                            ui.add_enabled_ui(can_edit, |ui| pose_fields(ui, pose, unit, &handle));
+                            footprint_preview(ui, footprint.clone(), edit.source, board, *pose);
                         }
+                        if !crate::IN_BROWSER {
+                            edit_model = pcbcraft_chrome::controls::named_button(
+                                ui,
+                                current && edit.edit().is_none(),
+                                "Edit package 3D model…",
+                                format!("{handle}:package_model"),
+                            )
+                            .on_hover_text("Open the generic part in Parts Library. Read-only parts open as copies.")
+                            .on_disabled_hover_text("Apply or cancel pending changes first.")
+                            .clicked();
+                        }
+                        let kind = pcbcraft_engine::authoring::Kind::Footprint;
+                        edit_library = crate::library_editors::placed::properties_button(ui, kind, &handle, library_refusal.as_deref());
                     }
                     Fields::Pad { original, default, pad, overridden } => {
                         ui.label(format!("Pad {} · {}", pad.number, if *overridden { "Board override" } else { "Footprint default" }));
@@ -131,11 +174,13 @@ impl PcbApp {
                         let fields = |ui: &mut Ui, pad: &mut RectPad| {
                             ui.add_enabled_ui(can_edit, |ui| {
                                 let id = ui.make_persistent_id("pad_form");
-                                if ui.add_enabled_ui(*pad != **default, |ui| controls::button(ui, "Reset to footprint")).inner.clicked() {
+                                let reset = ui.add_enabled_ui(*pad != **default, |ui| controls::button(ui, "Reset to footprint")).inner;
+                                pcbcraft_chrome::automation::publish(ui, &reset, format!("{handle}:reset"));
+                                if reset.clicked() {
                                     *pad = (**default).clone();
                                 }
-                                pad_properties::default_fields(ui, id, pad, unit);
-                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers))
+                                pad_properties::default_fields(ui, id, pad, unit, &handle);
+                                pad_properties::stack_fields(ui, id.with("stack"), pad, unit, Some(&layers), Some(&handle))
                             })
                             .inner
                         };
@@ -158,15 +203,32 @@ impl PcbApp {
                     ui.label(shell::error(error));
                 } else if footprint.locked {
                     ui.label(shell::dim("Footprint is locked."));
+                } else if castellated {
+                    ui.label(shell::dim(pad_properties::CASTELLATED_OVERRIDE_NOTICE));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    apply = ui.add_enabled(can_edit && edit.edit().is_some(), controls::action("Apply", true)).clicked();
-                    cancel = ui.add(controls::action("Cancel", false)).clicked();
+                    let apply_button = ui.add_enabled(can_edit && edit.edit().is_some(), controls::action("Apply", true));
+                    let cancel_button = ui.add(controls::action("Cancel", false));
+                    pcbcraft_chrome::automation::publish(ui, &apply_button, format!("{handle}:apply"));
+                    pcbcraft_chrome::automation::publish(ui, &cancel_button, format!("{handle}:cancel"));
+                    apply = apply_button.clicked();
+                    cancel = cancel_button.clicked();
                 });
             },
         );
         if closing || cancel {
             return;
+        }
+        if edit_library || edit_model {
+            // A field left by this very click commits after the button was drawn as enabled.
+            edit.error = match edit.edit() {
+                Some(_) => Some("Apply or cancel the pending change first.".into()),
+                None if edit_model => self.edit_placed_package(ctx, &footprint.component).err(),
+                None => self.request_placed_library_item(ctx, edit.source.view(), placed).err(),
+            };
+            if edit.error.is_none() {
+                return;
+            }
         }
         if apply && let Some((command, params)) = edit.edit() {
             self.run(command, &params);
@@ -180,14 +242,17 @@ impl PcbApp {
 }
 
 /// Update only the staged footprint pose until the modal publishes it.
-fn pose_fields(ui: &mut Ui, pose: &mut Pose, unit: Unit) {
+fn pose_fields(ui: &mut Ui, pose: &mut Pose, unit: Unit, handle: &str) {
     let limit = pcbcraft_engine::schematic::MAX_CENTER_NM;
-    pad_properties::length_in_range(ui, "X", &mut pose.position.x_nm, unit, -limit..=limit);
-    pad_properties::length_in_range(ui, "Y", &mut pose.position.y_nm, unit, -limit..=limit);
+    let x = pad_properties::length_in_range(ui, "X", &mut pose.position.x_nm, unit, -limit..=limit);
+    let y = pad_properties::length_in_range(ui, "Y", &mut pose.position.y_nm, unit, -limit..=limit);
+    pcbcraft_chrome::automation::publish(ui, &x, format!("{handle}:x"));
+    pcbcraft_chrome::automation::publish(ui, &y, format!("{handle}:y"));
     let rotation = properties::field(ui, "Rotation", |ui| ui.add(egui::DragValue::new(&mut pose.rotation).range(0..=359).suffix("°")));
     rotation.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, "Footprint rotation"));
     let mut side = if pose.bottom { "bottom" } else { "top" }.to_owned();
-    properties::choice(ui, "Side", "side", &mut side, &[("top", "Top".into()), ("bottom", "Bottom".into())]);
+    pcbcraft_chrome::automation::publish(ui, &rotation, format!("{handle}:rotation"));
+    properties::named_choice(ui, "Side", "side", &mut side, &[("top", "Top".into()), ("bottom", "Bottom".into())], &format!("{handle}:side"));
     pose.bottom = side == "bottom";
 }
 
@@ -210,7 +275,7 @@ impl Preview {
             points.fold(min_radius.max(1), |radius, point| radius.max((point.x_nm - origin.x_nm).abs()).max((point.y_nm - origin.y_nm).abs()));
         let scale = rect.width().min(rect.height()) * 0.40 / radius as f32;
         board::canvas(&painter, rect, center, 0.5, 0, pcbcraft_chrome::grid::Style::Lines);
-        let axis = Stroke::new(1., Tokens::get().board_ink.gamma_multiply(0.35));
+        let axis = Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text.gamma_multiply(0.35));
         painter.hline(rect.x_range(), center.y, axis);
         painter.vline(center.x, rect.y_range(), axis);
         Self { painter: painter.with_clip_rect(rect), origin, center, scale }
@@ -222,14 +287,10 @@ impl Preview {
     }
 
     /// Tessellate draft copper and apertures through the existing PCB pad renderer.
-    fn contour(&self, land: PadLand) -> Vec<Pos2> {
-        let contour = match land.shape {
-            PadShape::Rectangle => board::PadContour::Rectangle,
-            PadShape::RoundedRectangle => board::PadContour::RoundedRectangle { radius: land.corner_radius_nm as f32 * self.scale },
-            PadShape::Circle => board::PadContour::Circle,
-            PadShape::Oval => board::PadContour::Oval,
-        };
-        board::pad_contour(&board::PadDrawing {
+    fn pad_drawing(&self, land: PadLand) -> board::PadDrawing {
+        let contour =
+            crate::board_canvas::pad_ink(&land.shape, land.analytic_material(), land.corner_radius_nm, self.scale, |point| self.point(point));
+        board::PadDrawing {
             number: String::new(),
             center: self.point(land.center),
             copper: Some(land.corners.map(|point| self.point(point))),
@@ -239,32 +300,42 @@ impl Preview {
             plated_slot: None,
             through_hole: false,
             net: None,
-        })
+        }
     }
 
-    /// Draw the physical opening with the same scale as its surrounding copper.
-    fn opening(&self, center: Point, diameter: i64) {
+    /// Draw the physical opening with the same scale as its surrounding copper, in the scheme's
+    /// plated or non-plated hole colour as `plated` says.
+    fn opening(&self, center: Point, diameter: i64, plated: bool) {
         if diameter > 0 {
             self.painter.circle(
                 self.point(center),
                 diameter as f32 * self.scale / 2.,
-                Tokens::get().board_canvas,
-                Stroke::new(1., Tokens::get().board_ink),
+                hole_color(plated),
+                Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text),
             );
         }
     }
 
-    /// Draw a plated slot using its physical cap centers and finished width.
-    fn slot(&self, slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot) {
+    /// Draw a slot using its physical cap centers and finished width, in the scheme's plated or
+    /// non-plated hole colour as `plated` says.
+    fn slot(&self, slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, plated: bool) {
         let [a, b] = slot.cap_centres();
         let a = self.point(a);
         let b = self.point(b);
         let width = slot.width_nm() as f32 * self.scale;
-        self.painter.line_segment([a, b], Stroke::new(width, Tokens::get().board_canvas));
+        let color = hole_color(plated);
+        self.painter.line_segment([a, b], Stroke::new(width, color));
         for center in [a, b] {
-            self.painter.circle_filled(center, width / 2., Tokens::get().board_canvas);
+            self.painter.circle_filled(center, width / 2., color);
         }
     }
+}
+
+/// The active canvas scheme's fill for a plated opening (pad drill or plated slot) or a
+/// non-plated one (mounting hole or mechanical slot).
+fn hole_color(plated: bool) -> egui::Color32 {
+    let scheme = pcbcraft_chrome::canvas_scheme::active();
+    if plated { scheme.plated_hole } else { scheme.non_plated_hole }
 }
 
 /// Paint the chosen copper layer and opening as the pad draft changes.
@@ -274,20 +345,20 @@ fn pad_preview(ui: &mut Ui, pad: &RectPad, original: &RectPad, draft: pad_proper
     let aperture = draft.opening.and_then(|opening| opening.place(pad.center, &local));
     let slot = pad.plated_slot.and_then(|slot| slot.resolve(pad.center, 0, false));
     let radius = original.width_nm.max(original.height_nm).max(slot.map_or(0, |slot| slot.width_nm())).max(pad.drill_nm.unwrap_or(0)) / 2;
-    let points = land.into_iter().chain(aperture).flat_map(|land| land.corners).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
+    let points = land.iter().chain(aperture.iter()).flat_map(PadLand::bounds_points).chain(slot.into_iter().flat_map(|slot| slot.cap_centres()));
     let preview = Preview::new(ui, pad.center, points, radius);
     let tokens = Tokens::get();
     if let Some(land) = land {
-        preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+        board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
     }
     if let Some(diameter) = pad.drill_nm {
-        preview.opening(pad.center, diameter);
+        preview.opening(pad.center, diameter, true);
     }
     if let Some(slot) = slot {
-        preview.slot(slot);
+        preview.slot(slot, true);
     }
     if let Some(aperture) = aperture {
-        preview.painter.add(egui::Shape::closed_line(preview.contour(aperture), Stroke::new(1.5, tokens.board_ink)));
+        preview.painter.add(board::pad_outline(&preview.pad_drawing(aperture), Stroke::new(1.5, pcbcraft_chrome::canvas_scheme::active().text)));
     }
 }
 
@@ -302,10 +373,10 @@ fn footprint_preview(
     ui: &mut Ui,
     mut footprint: FootprintView<'_>,
     source: ViewInput,
-    setup: Option<&pcbcraft_engine::board::setup::BoardSetup>,
+    board: pcbcraft_engine::board::view::BoardView<'_>,
     pose: Pose,
 ) {
-    crate::board_canvas::preview_footprint(&mut footprint, source, setup, pose.position, pose.rotation, pose.bottom);
+    crate::board_canvas::preview_footprint(&mut footprint, source, board, pose.position, pose.rotation, pose.bottom);
     let points = footprint
         .pads
         .iter()
@@ -313,15 +384,16 @@ fn footprint_preview(
             let drill = hole_bounds(pad.center, pad.drill_nm.unwrap_or(0));
             let slot =
                 pad.plated_slot.into_iter().flat_map(|slot| slot.cap_centres().into_iter().flat_map(move |cap| hole_bounds(cap, slot.width_nm())));
-            pad.copper_lands().flat_map(|land| land.corners).chain(drill).chain(slot)
+            pad.copper_lands().flat_map(|land| land.bounds_points()).chain(drill).chain(slot)
         })
         .chain(footprint.non_plated_holes.iter().flat_map(|hole| hole_bounds(hole.center, hole.diameter_nm)))
+        .chain(footprint.mechanical_slots.iter().flat_map(|slot| slot.extents()))
         .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
     let preview = Preview::new(ui, pose.position, points, 1);
     let tokens = Tokens::get();
     for graphic in &footprint.graphics {
         let points = graphic.points.iter().map(|&point| preview.point(point)).collect();
-        let stroke = Stroke::new(1., tokens.board_ink);
+        let stroke = Stroke::new(1., pcbcraft_chrome::canvas_scheme::active().text);
         preview.painter.add(if graphic.closed { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
     }
     for pad in &footprint.pads {
@@ -333,16 +405,37 @@ fn footprint_preview(
             _ => pad.default_copper_land(),
         };
         if let Some(land) = land {
-            preview.painter.add(egui::Shape::convex_polygon(preview.contour(land), tokens.accent, Stroke::NONE));
+            board::paint_pad_copper(&preview.painter, &preview.pad_drawing(land), tokens.accent);
         }
         if let Some(diameter) = pad.drill_nm {
-            preview.opening(pad.center, diameter);
+            preview.opening(pad.center, diameter, true);
         }
         if let Some(slot) = pad.plated_slot {
-            preview.slot(slot);
+            preview.slot(slot, true);
         }
     }
     for hole in &footprint.non_plated_holes {
-        preview.opening(hole.center, hole.diameter_nm);
+        preview.opening(hole.center, hole.diameter_nm, false);
+    }
+    for &slot in &footprint.mechanical_slots {
+        preview.slot(slot, false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hole_color;
+    use pcbcraft_chrome::canvas_scheme;
+
+    /// Pad drills and plated slots take the scheme's plated hole colour; mounting holes and
+    /// mechanical slots take its non-plated one, even when a scheme sets them apart.
+    #[test]
+    fn previews_colour_plated_and_non_plated_openings_apart() {
+        let mut scheme = canvas_scheme::classic().clone();
+        scheme.plated_hole = egui::Color32::from_rgb(0x10, 0x20, 0x30);
+        scheme.non_plated_hole = egui::Color32::from_rgb(0x40, 0x50, 0x60);
+        canvas_scheme::apply(Some(&scheme));
+        assert_eq!((hole_color(true), hole_color(false)), (scheme.plated_hole, scheme.non_plated_hole));
+        canvas_scheme::apply(None);
     }
 }

@@ -28,6 +28,17 @@ fn pane_headers_meet_their_canvases_in_both_split_orientations() {
             let mut headers: Vec<_> = h.get_all_by_label(&path).map(|node| node.rect()).collect();
             headers.sort_by(|a, b| a.top().total_cmp(&b.top()).then(a.left().total_cmp(&b.left())));
             assert_eq!(headers.len(), 2);
+            let labels = h
+                .output()
+                .shapes
+                .iter()
+                .filter(|shape| {
+                    matches!(
+                        &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Schematic · Main"
+                    )
+                })
+                .count();
+            assert_eq!(labels, 2, "both the compact and full headers identify the schematic");
             for (id, header) in headers.into_iter().enumerate() {
                 let canvas = canvas(&h, id as u64);
                 assert!((canvas.top() - header.bottom()).abs() < 0.5, "header {header:?}, canvas {canvas:?}");
@@ -108,7 +119,7 @@ fn linked_highlights_are_visible_without_becoming_edit_selections() {
         assert_eq!(h.state().views.active.id(), ViewId(source));
         assert!(view(&h, target).schematic.selection.is_empty());
         assert_eq!(h.state().views.highlight_for(ViewId(target), &h.state().session), view(&h, source).schematic.selection);
-        assert_eq!(reference_color(&h, source, "R1"), Tokens::get().accent);
+        assert_eq!(reference_color(&h, source, "R1"), Tokens::drawing().accent);
         assert_eq!(reference_color(&h, target, "R1"), Tokens::get().schematic_highlight);
         for id in [0, 1] {
             assert_eq!(view(&h, id).camera.screen(origin, canvas(&h, id)), centers[id as usize]);
@@ -500,15 +511,17 @@ fn moving_in_the_second_pane_repaints_both_canvases() {
     assert_eq!(h.state().session.project().unwrap().symbols()[0].position, Point { x_nm: 0, y_nm: 0 });
 }
 
-/// Changing focus must not move panels, resize canvases, or pan either view. The same sheet
+/// In Window edges mode, changing focus must not move panels, resize canvases, or pan either view. The same sheet
 /// has the same path on both tabs, and a project rename updates both without rebinding them.
 #[test]
 fn panels_stay_put_and_tabs_name_the_sheet_in_both_views() {
     let mut h = split_harness();
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
+    h.run();
     click(&mut h, "Toggle Browser");
     click(&mut h, "Open Parts Catalog");
     click(&mut h, "Cancel");
-    click(&mut h, "Toggle Net Inspector");
+    toggle_net_inspector(&mut h);
     let panel_rects = (h.state().browser.rect(), h.state().parts.rect(), h.state().net_inspector.rect);
     let canvases = [canvas(&h, 0), canvas(&h, 1)];
     let origin = Point { x_nm: 0, y_nm: 0 };
@@ -710,7 +723,7 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
                 app.session.apply(MOVE_SYMBOL, &json!({"symbol":"symbol-2","x_nm":2_540_000,"y_nm":0,"expected_revision":revision})).unwrap();
             }
             1 => app.session.open_snapshot(app.session.snapshot().unwrap()),
-            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences)),
+            2 => app.dialog = Dialog::Preferences(preferences::PreferencesWindow::new(app.preferences.clone(), &app.keymap)),
             3 => app.preferences.selection_follow = preferences::SelectionFollow::Off,
             4 => app.select(Selection::default()),
             5 => {
@@ -737,13 +750,13 @@ fn delayed_selection_reveals_are_discarded_when_their_context_changes() {
 fn view_settings_support_cancel_apply_defaults_and_search() {
     use preferences::SelectionFollow;
     let mut h = split_harness();
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     click(&mut h, "Follow selection mode");
     click(&mut h, "Other views follow primary");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Off);
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     click(&mut h, "Follow selection mode");
     click(&mut h, "All views");
     click(&mut h, "Apply");
@@ -752,9 +765,9 @@ fn view_settings_support_cancel_apply_defaults_and_search() {
     click(&mut h, "Cancel");
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::Both);
     click(&mut h, "Preferences");
-    h.get_by_role(egui::accesskit::Role::TextInput).click();
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().click();
     h.run();
-    h.get_by_role(egui::accesskit::Role::TextInput).type_text("follow");
+    h.query_all_by_role(egui::accesskit::Role::TextInput).next().unwrap().type_text("follow");
     h.run();
     h.get_by_label("Follow selection mode");
     h.key_press(Key::Enter);
@@ -769,14 +782,14 @@ fn a_reopened_preferences_dropdown_takes_the_new_pick() {
     use preferences::SelectionFollow;
 
     let mut h = split_harness();
-    click(&mut h, "View settings");
+    click(&mut h, "Open Preferences at the view options");
     let dropdown = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Follow selection mode").rect().center();
     let at = dropdown(&h);
     same_frame_click(&mut h, at);
     let option = h.query_all_by_label("Other views follow primary").last().unwrap().rect().center();
     same_frame_click(&mut h, option);
     assert_eq!(h.state().preferences.selection_follow, SelectionFollow::SecondaryFollowsPrimary);
-    let search = h.get_by_label("Search settings").rect().center();
+    let search = h.get_by_label("Search preferences").rect().center();
     same_frame_click(&mut h, search);
     let at = dropdown(&h);
     same_frame_click(&mut h, at);
@@ -863,10 +876,10 @@ pub(super) fn painted_grid_dots(h: &Harness<'_, PcbApp>, rect: egui::Rect) -> Ve
     dots
 }
 
-/// Ribbon margins use the top panes' own current grid origins, including after panning and
+/// Ribbon margins continue the focused grid across peer panes, including after panning and
 /// zooming. Side-by-side and stacked layouts respect opacity without authoring project changes.
 #[test]
-fn ribbon_grids_follow_top_panes_and_grid_visibility() {
+fn ribbon_grids_follow_focused_pane_and_grid_visibility() {
     for size in [egui::vec2(1400.0, 900.0), egui::vec2(700.0, 850.0)] {
         let mut h = split_harness();
         h.set_size(size);
@@ -897,8 +910,8 @@ fn ribbon_grids_follow_top_panes_and_grid_visibility() {
             let band = egui::Rect::from_min_max(egui::pos2(rect.left(), 0.0), egui::pos2(rect.right(), top));
             let dots = painted_grid_dots(&h, band);
             assert!(!dots.is_empty());
-            let camera = &view(&h, id).camera;
-            let origin = camera.screen(origin, rect);
+            let camera = &view(&h, 0).camera;
+            let origin = camera.screen(origin, canvas(&h, 0));
             let step = camera.snap_step() * pcbcraft_chrome::grid::shown_every(camera.snap_step()).unwrap() as f32;
             for (point, _) in dots {
                 let grid = (point - origin) / step;
@@ -953,7 +966,7 @@ fn grid_opacity_reaches_both_views_without_changing_editor_state() {
                         }
                         assert_eq!((view(&h, id).camera.zoom(), view(&h, id).camera.screen(origin, canvas(&h, id))), cameras[id as usize]);
                     }
-                    assert_eq!(reference_color(&h, 0, "R1"), Tokens::get().accent);
+                    assert_eq!(reference_color(&h, 0, "R1"), Tokens::drawing().accent);
                     assert_eq!(reference_color(&h, 1, "R1"), Tokens::get().schematic_highlight);
                     assert_eq!(view(&h, 0).schematic.selection.single_symbol(), Some("symbol-2"));
                     assert!(view(&h, 1).schematic.selection.is_empty());
@@ -1331,5 +1344,100 @@ fn right_click_on_the_inactive_pane_focuses_it_and_opens_its_menu() {
         h.run();
         assert_eq!(h.state().views.active.id(), ViewId(1), "right drag pans: {right_pans}");
         assert!(h.query_by_label("Disconnect and Move").is_some(), "right drag pans: {right_pans}");
+    }
+}
+
+/// Layout controls address the current window and retain the same editors through zoom.
+#[test]
+fn title_strip_arranges_focuses_and_restores_panes() {
+    for theme in [crate::ThemeChoice::Dark, crate::ThemeChoice::Light] {
+        let mut h = split_harness();
+        h.state_mut().preferences.theme = theme;
+        h.run();
+        let before = [canvas(&h, 0), canvas(&h, 1)];
+        let path = h.state().view_title(ViewId(0));
+        let widths = |h: &Harness<'_, PcbApp>| h.get_all_by_label(&path).map(|node| node.rect().width()).collect::<Vec<_>>();
+        assert!(widths(&h)[0] < widths(&h)[1]);
+        focus_tab(&mut h, 1);
+        assert!(widths(&h)[0] > widths(&h)[1]);
+        assert_eq!(before, [canvas(&h, 0), canvas(&h, 1)]);
+        focus_tab(&mut h, 0);
+        click(&mut h, "View layout");
+        click(&mut h, "Stacked");
+        assert!(canvas(&h, 0).bottom() < canvas(&h, 1).top());
+        h.get_by_label("Maximize pane").click();
+        h.run();
+        assert!(!h.state().views.is_split());
+        assert_eq!(h.state().views.active.id(), ViewId(1));
+        click(&mut h, "View layout");
+        click(&mut h, "Restore layout");
+        assert!(canvas(&h, 0).bottom() < canvas(&h, 1).top());
+        click(&mut h, "View layout");
+        click(&mut h, "Side by side");
+        assert!(canvas(&h, 0).right() < canvas(&h, 1).left());
+        click(&mut h, "Add view");
+        click(&mut h, "Duplicate beside");
+        assert_eq!(h.state().view_chips().len(), 3);
+    }
+}
+
+/// Grid reflow must keep a hidden sheet with its owner, including in uneven rows.
+#[test]
+fn grid_retains_groups_and_fills_three_rows_for_eight_or_nine_views() {
+    use crate::editor_layout::Layout;
+    let mut layout = Layout::Tabs { views: vec![ViewId(0), ViewId(99)], active: ViewId(0) };
+    for id in 1..=8 {
+        assert!(layout.insert(ViewId(id - 1), ViewId(id)));
+        if id < 7 {
+            continue;
+        }
+        let before = layout.views();
+        layout.arrange(pcbcraft_chrome::editor::Arrangement::Grid);
+        assert_eq!(layout.views(), before);
+        let panes = layout.regions(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1500., 1200.)));
+        assert_eq!(panes.len(), id as usize + 1);
+        for (i, (view, rect)) in panes.iter().enumerate() {
+            assert_eq!(*view, ViewId(i as u64));
+            assert_eq!(rect.top(), panes[i / 3 * 3].1.top());
+            if i >= 3 {
+                assert!(rect.top() > panes[i - 3].1.bottom());
+            }
+        }
+    }
+}
+
+/// A temporary maximize must preserve the other pane's independent pan.
+#[test]
+fn restore_keeps_separate_cameras_after_title_strip_zoom() {
+    let mut h = split_harness();
+    h.state_mut().views.active.camera.center_on(Point { x_nm: 25_400_000, y_nm: 0 });
+    let cameras = |h: &Harness<'_, PcbApp>| [0, 1].map(|id| view(h, id).camera.saved_state());
+    let before = cameras(&h);
+    assert_ne!(before[0], before[1]);
+    click(&mut h, "View layout");
+    click(&mut h, "Maximize view");
+    click(&mut h, "Restore split panes");
+    assert_eq!(cameras(&h), before);
+    h.set_size(egui::vec2(640., 850.));
+    h.run();
+    let title = h.state().view_chips()[1].title.clone();
+    click(&mut h, "View layout");
+    click(&mut h, &title);
+    assert_eq!(h.state().views.active.id(), ViewId(1));
+}
+
+/// Closing either title tab leaves its sibling intact and protects the final main pane.
+#[test]
+fn title_strip_closes_only_the_addressed_pane() {
+    for closed in [0, 1] {
+        let mut h = split_harness();
+        let survivor = ViewId(1 - closed);
+        let before = view(&h, survivor.0).camera.saved_state();
+        let title = h.state().view_chips()[closed as usize].title.clone();
+        click(&mut h, &format!("Close tab {title}"));
+        assert!(h.state().views.view(ViewId(closed)).is_none());
+        assert_eq!(h.state().views.active.id(), survivor);
+        assert_eq!(h.state().views.active.camera.saved_state(), before);
+        assert!(h.query_by_label("Close tab Schematic").is_none());
     }
 }

@@ -1,0 +1,45 @@
+{
+  "boundary": "synchronous exact-circle catalog, native engine only",
+  "fixture_sha256": "b482834e46c2d6e58162f8d20fc54b7cfa17b5d99060ea110626bd3129f44e0b",
+  "guide_count": 32,
+  "catalog_assertions_passed": true,
+  "before": {
+    "revision": "192314bf18247a5678981819e1d948b7c94b7d7a",
+    "main_base": "73c9889b0d87c110256e62009b899664bb1ef9ff",
+    "module_sha256": "e554504b45e84b65dae2f341c6ed343bdaf9f775b7ff3b93191280a7c5f1e54e",
+    "ms": [
+      1.281,
+      1.243,
+      1.245
+    ],
+    "source_note": "Engine module matches the published revision; the replay helper was untracked and concurrent working changes affected app code."
+  },
+  "after": {
+    "main_base": "035ccf02b005e0412850ddd2c0c712c4d124b8f1",
+    "module_sha256": "cde9afd88df69561ba3e18a6514340b090ad40442431a8787f679a76bdc60e8f",
+    "ms": [
+      0.873,
+      0.818,
+      0.812
+    ],
+    "dirty_paths_at_collection": [
+      "crates/app/src/board_canvas.rs",
+      "crates/app/src/board_clipboard/tests.rs",
+      "crates/app/src/board_setup/tests/reference.rs",
+      "crates/app/src/board_tracks/preparation.rs",
+      "crates/app/src/board_tracks/radius.rs",
+      "crates/app/src/board_tracks/radius/guided.rs",
+      "crates/app/src/board_tracks/route_shape.rs",
+      "crates/app/src/tests/board_tracks.rs",
+      "crates/engine/src/board/circular_guide/tests.rs",
+      "crates/engine/src/board/route/shove/tests.rs",
+      "crates/engine/src/board/teardrop/tests.rs"
+    ],
+    "local_revision": "446ef5785291d6b60c915777311243fd6a1335ec",
+    "source_note": "Unpublished review-fix snapshot based on main_base; archived measured module bytes and their hash identify the engine implementation retained by the final follow-up."
+  },
+  "build": "cargo run --offline --profile ci -p pcbcraft-engine --example review_catalog_perf",
+  "compiler": "rustc 1.100.0 (0ef1bc386 2026-11-09)",
+  "host": "Linux 7.3.8-200.fc44.x86_64 x86_64 GNU/Linux",
+  "limitations": "Three samples per state on a shared host with uncontrolled load; main advanced between states. No frame, transport, browser, large-catalog, allocation or endurance claim."
+}

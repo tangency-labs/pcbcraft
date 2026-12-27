@@ -1,371 +1,192 @@
-//! Preferences pages and form rows inside a shared Craft modal.
+//! The Preferences window and its form rows, on the shared toolkit's Preferences window.
 //!
-//! The caller owns the settings and what Cancel, Apply and the page defaults mean; this module
-//! draws the window, reports which footer action was chosen, and filters rows while searching.
-//! A row is found by being drawn: nothing registers for search.
+//! The toolkit window draws the grouped page list, the title-bar search, Restore Defaults and the
+//! footer; the caller owns the settings and what Cancel, Apply and the page defaults mean. Rows
+//! take part in the toolkit's search by being drawn: nothing registers for search.
 
-use egui::{Align, FontId, Id, Key, Label, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2};
-use solidcraft_ui_kit::{self as kit, Container, Surface, Window};
+use egui::{Align, FontId, Label, Layout, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui, vec2};
+use solidcraft_ui_kit::{self as kit, prefs_window, settings_search as search};
 
-use crate::{Tokens, fonts, menu::MenuIcon};
+pub use prefs_window::{Button, Host, HostPage, Page, State};
+pub use solidcraft_ui_kit::Icon;
 
-/// Below this window width the sidebar narrows, as in SolidCraft.
-const NARROW_AT: f32 = 700.0;
-const NARROW_SIDEBAR: f32 = 150.0;
-/// Space between a sidebar icon and its label.
-const NAV_ROW_GAP: f32 = 9.0;
-/// How long an opened search result stays outlined, in seconds.
-const REVEAL_SECONDS: f64 = 0.9;
-const SEARCH_STATE: &str = "settings_search";
+use crate::{Tokens, fonts};
 
-/// One page: its sidebar glyph and label, and the function that draws its rows.
-pub struct Page<S> {
-    pub icon: MenuIcon,
-    pub label: &'static str,
-    pub draw: fn(&mut Ui, &mut S),
-}
+/// The automation prefix of the Preferences window: `preferences:ok`, `preferences:page:Views`.
+const PREFIX: &str = "preferences";
 
-/// The footer button chosen this frame. Closing the window (×, Esc) reports `Cancel`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Action {
-    #[default]
-    None,
-    Ok,
-    Apply,
-    Cancel,
-    Defaults,
-}
-
-/// What a paged window keeps between frames: the open page and the search text.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WindowState {
-    pub page: usize,
-    pub query: String,
-}
-
-/// The footer's state: whether Apply has anything to keep and whether the open page has
-/// defaults to restore.
-#[derive(Clone, Copy, Debug)]
-pub struct Footer {
-    pub apply_enabled: bool,
-    pub defaults_enabled: bool,
-}
-
-/// One row found by the last search pass, for the keyboard cursor.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Hit {
-    page: usize,
-    label: String,
-}
-
-/// Search state shared by the rows a page draws. Stored in egui memory for the window's frame.
-#[derive(Clone, Debug, Default)]
-struct Search {
-    /// The folded query, or empty when not searching.
-    query: String,
-    page: usize,
-    page_hit: bool,
-    section_hit: bool,
-    /// Rows shown in this pass, counted for probes.
-    hits: u32,
-    /// Nested invisible passes that only count hits.
-    probing: u32,
-    /// Rows drawn for real this frame, in order, and the previous frame's list.
-    found: Vec<Hit>,
-    last_found: Vec<Hit>,
-    /// The keyboard cursor into `last_found`.
-    cursor: usize,
-    /// The row to outline after a result was opened, and until when.
-    reveal: Option<(Hit, f64)>,
-}
-
-/// Where the shared search state lives in egui memory.
-fn search_id() -> Id {
-    Id::unique(SEARCH_STATE)
-}
-
-/// Run `f` on the shared search state. `f` runs under egui's memory lock, so it must not read
-/// input or memory through the context.
-fn with_search<R>(ui: &Ui, f: impl FnOnce(&mut Search) -> R) -> R {
-    ui.ctx().data_mut(|data| f(data.get_temp_mut_or_default::<Search>(search_id())))
-}
-
-/// Show the window and return the footer action. Esc first clears a search, then cancels.
-/// `pages` must not be empty; `state.page` is clamped to them.
-pub fn paged_window<S>(
-    ctx: &egui::Context,
-    id: &str,
-    title: &str,
-    state: &mut WindowState,
-    pages: &[Page<S>],
-    data: &mut S,
-    footer: Footer,
-) -> Action {
-    let t = Tokens::get();
-    if pages.is_empty() {
-        return Action::Cancel;
-    }
-    state.page = state.page.min(pages.len() - 1);
-    let id = Id::unique(id);
-    let frame = kit::navigation_popup_frame().inner_margin(0);
-    let window = Window::new(id, "settings", title).fields().actions("OK", "Cancel", Some("Apply")).apply_enabled(footer.apply_enabled);
-    let mut defaults = false;
-    let modal = Container::new(ctx, Surface::Window).modal(id).frame(frame).show(ctx, |ui| {
-        let width = (t.form_card_width * 10.0 / 3.0).min(ui.ctx().content_rect().width() - 2.0 * t.space_16).max(0.0);
-        ui.set_width(width);
-        let page_style = ui.style().clone();
-        window.content(
-            ui,
-            true,
-            |ui| {
-                // Page controls still use the host's field styling, including slider tracks.
-                ui.set_style(page_style);
-                body(ui, id, state, pages, data);
-            },
-            |ui| {
-                defaults =
-                    kit::text_button(ui, "Restore page defaults", footer.defaults_enabled).on_hover_text("Reset the settings on this page").clicked();
-            },
-        )
-    });
-    let action = match modal.inner {
-        (_, kit::Action::Ok) => Action::Ok,
-        (_, kit::Action::Apply) => Action::Apply,
-        (closed, action) if closed || action == kit::Action::Cancel || modal.should_close() => Action::Cancel,
-        _ if defaults => Action::Defaults,
-        _ => Action::None,
+/// Show the Preferences window titled `title` over `pages` and return the footer button pressed
+/// this frame; closing the window (×, Esc) reports `Cancel`. The caller keeps the window open by
+/// leaving `host.window().open` set, and applies what each button means after this returns.
+pub fn window<S: Host>(ctx: &egui::Context, title: &str, host: &mut S, pages: &[Page<S>]) -> Option<Button> {
+    let id = egui::Id::unique("preferences_window");
+    let options = prefs_window::Options {
+        id,
+        prefix: PREFIX,
+        labels: prefs_window::Labels {
+            title,
+            icon: "settings",
+            ok: "OK",
+            cancel: "Cancel",
+            apply: "Apply",
+            restore_defaults_hint: "Reset the settings on this page",
+        },
+        sidebar_footer: None,
+        above_page: None,
     };
-    if !matches!(action, Action::None) {
-        ctx.data_mut(|data| data.remove::<Search>(search_id()));
+    let button = prefs_window::show(ctx, host, pages, &options, |_| {});
+    // The window is not modal, but a floating readout a setting turns on (the frame-time graph)
+    // must not open over its footer.
+    let layer = egui::LayerId::new(egui::Order::Middle, id);
+    ctx.move_to_top(layer);
+    // Typing anywhere goes to the search unless a field had the keyboard last frame. The toolkit's
+    // own fields say so as they draw; PCBCraft's fields and number entries are told apart here.
+    if ctx.egui_wants_keyboard_input() {
+        search::note_key_sink(ctx);
     }
-    action
-}
-
-/// Arrow keys move through the found rows and Enter opens the one under the cursor.
-/// Esc clears an active search before it can close the window. Returns the row to open.
-fn keyboard(ui: &mut Ui, state: &mut WindowState, field: &Response) -> Option<Hit> {
-    if !searching(&state.query) {
-        with_search(ui, |search| search.cursor = 0);
-        return None;
+    // The toolkit publishes its controls to the shared registry; automation reads its own list.
+    let apply = prefs_window::apply_pending(host);
+    let handles = pages.iter().map(|Page::Host(page)| (page.handle.to_owned(), true));
+    let fixed = [("ok", true), ("cancel", true), ("apply", apply), ("defaults", true), ("search:frame", true)];
+    for (name, enabled) in fixed.into_iter().map(|(part, enabled)| (format!("{PREFIX}:{part}"), enabled)).chain(handles) {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(&name) {
+            // The window owns its controls; automation leaves out any a popup covers.
+            crate::automation::layer_region(ctx, layer, name.replace(":search:frame", ":search"), rect, enabled);
+        }
     }
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
-        state.query.clear();
-        field.request_focus();
-        return None;
-    }
-    // Ask about focus before taking the input lock: the context can't be read inside it.
-    let in_field = field.has_focus() || field.lost_focus();
-    let (down, up, enter) = ui.input_mut(|i| {
-        (
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowDown),
-            i.consume_key(egui::Modifiers::NONE, Key::ArrowUp),
-            i.key_pressed(Key::Enter) && in_field,
-        )
-    });
-    with_search(ui, |search| {
-        let count = search.last_found.len();
-        if count == 0 {
-            search.cursor = 0;
-            return None;
-        }
-        if down {
-            search.cursor = (search.cursor + 1).min(count - 1);
-        }
-        if up {
-            search.cursor = search.cursor.saturating_sub(1);
-        }
-        search.cursor = search.cursor.min(count - 1);
-        enter.then(|| search.last_found[search.cursor].clone())
-    })
-}
-
-/// Whether `query` is long enough to search with: one letter would match nearly everything.
-/// While it is, the window shows results from every page instead of the selected one.
-pub fn searching(query: &str) -> bool {
-    query.trim().chars().count() >= 2
-}
-
-/// The sidebar of pages and the scrolling page body, or every page's matching rows while searching.
-fn body<S>(ui: &mut Ui, id: Id, state: &mut WindowState, pages: &[Page<S>], data: &mut S) {
-    let t = Tokens::get();
-    let width = ui.available_width();
-    // The shared window adds 12 points of padding around this body. Keep the page scroll
-    // within its budget so the sidebar and footer stay in reach on short viewports.
-    let shared = solidcraft_theme::Tokens::get();
-    let height = (ui.ctx().content_rect().height() - shared.form_header_height - shared.form_footer_height - shared.space_24 * 3.0)
-        .clamp(0.0, t.control_height * 18.0);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-    let nav_width = if width < NARROW_AT { NARROW_SIDEBAR } else { t.form_label_width * 2.0 + t.space_24 * 2.0 }.min(width);
-    let nav = Rect::from_min_size(rect.min, vec2(nav_width, height));
-    ui.painter().rect_filled(nav, 0, t.dialog_footer);
-    ui.painter().vline(nav.right() - 0.5, nav.y_range(), Stroke::new(1.0, t.dialog_rule));
-    let list = nav.shrink2(vec2(t.space_8, t.space_6));
-    let mut sidebar = ui.new_child(UiBuilder::new().max_rect(list).layout(Layout::top_down(Align::Min)));
-    sidebar.set_clip_rect(sidebar.clip_rect().intersect(nav));
-    egui::ScrollArea::vertical().id_salt("settings_pages").max_height(list.height().max(0.0)).show(&mut sidebar, |ui| {
-        ui.spacing_mut().item_spacing.y = t.space_2;
-        for (index, page) in pages.iter().enumerate() {
-            if nav_row(ui, page, index == state.page).clicked() {
-                state.page = index;
-                state.query.clear();
-            }
-        }
-    });
-
-    let content = Rect::from_min_max(pos2(nav.right(), rect.top()), rect.max);
-    let padding = vec2(t.space_24 - t.space_2, t.space_16 + t.space_2);
-    let content = Rect::from_min_max(content.min + padding, content.max - vec2(t.space_8, t.space_8));
-    if !content.is_positive() {
-        return;
-    }
-    // Both slots were allocated in the body above. A long control may scroll or clip inside
-    // its slot, but must not grow the window past its chosen viewport width.
-    let mut contents = ui.new_child(UiBuilder::new().max_rect(content).layout(Layout::top_down(Align::Min)));
-    contents.set_clip_rect(contents.clip_rect().intersect(content));
-    contents.scope(|ui| {
-        let field = kit::preferences_search_field(ui, id.with("search"), &mut state.query, "Search settings", "preferences");
-        if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, Key::F)) {
-            field.request_focus();
-        }
-        if let Some(hit) = keyboard(ui, state, &field) {
-            state.page = hit.page;
-            state.query.clear();
-            let until = ui.input(|i| i.time) + REVEAL_SECONDS;
-            with_search(ui, |search| search.reveal = Some((hit, until)));
-            ui.ctx().request_repaint();
-        }
-        let query = fold(state.query.trim());
-        let active = searching(&state.query);
-        // Read the clock before taking the memory lock.
-        let now = ui.input(|i| i.time);
-        with_search(ui, |search| {
-            search.last_found = std::mem::take(&mut search.found);
-            search.query = if active { query } else { String::new() };
-            search.probing = 0;
-            search.hits = 0;
-            if search.reveal.as_ref().is_some_and(|(_, until)| now > *until) {
-                search.reveal = None;
-            }
-        });
-        let salt = if active { usize::MAX } else { state.page };
-        egui::ScrollArea::vertical().id_salt(("settings_page", salt)).auto_shrink([false, false]).show(ui, |ui| {
-            crate::workspace::describe_scroll_viewport(ui);
-            ui.set_width(ui.available_width() - t.space_12);
-            ui.spacing_mut().item_spacing.y = t.form_gap_y;
-            if !active {
-                begin_page(ui, state.page, "");
-                if let Some(page) = pages.get(state.page) {
-                    (page.draw)(ui, data);
-                }
-                return;
-            }
-            let mut any = false;
-            for (index, page) in pages.iter().enumerate() {
-                begin_page(ui, index, page.label);
-                if !probe(ui, ("settings_probe_page", index), |ui| (page.draw)(ui, data)) {
-                    continue;
-                }
-                if any {
-                    ui.add_space(t.space_16);
-                }
-                any = true;
-                begin_page(ui, index, page.label);
-                ui.label(RichText::new(page.label).font(fonts::semibold(t.font_intro)).color(t.text));
-                (page.draw)(ui, data);
-            }
-            if !any {
-                ui.label(RichText::new(format!("No settings match “{}”", state.query.trim())).size(t.font_body).color(t.form_dim));
-            }
-        });
-    });
-}
-
-/// One sidebar page row: glyph and label, filled when selected or hovered.
-fn nav_row<S>(ui: &mut Ui, page: &Page<S>, selected: bool) -> Response {
-    let t = Tokens::get();
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height + t.space_4), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, page.label));
-    if selected || response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, t.control_radius, if selected { t.selected_bg } else { t.hover });
-    }
-    let ink = if selected { t.form_primary } else { t.text };
-    let icon = pos2(rect.left() + t.space_8 + t.space_8 + t.space_2, rect.center().y);
-    let mut painter = ui.painter().clone();
-    if !selected {
-        painter.multiply_opacity(0.8);
-    }
-    page.icon.paint_sized(&painter, icon, t.space_16, t, selected);
-    let font = if selected { fonts::semibold(t.font_label) } else { FontId::proportional(t.font_label) };
-    let galley = ui.painter().layout_no_wrap(page.label.to_owned(), font, ink);
-    let left = icon.x + t.space_8 + NAV_ROW_GAP;
-    ui.painter().with_clip_rect(rect).galley(pos2(left, rect.center().y - galley.size().y / 2.0), galley, ink);
-    response
-}
-
-/// Start a page for the rows that follow, so a search for the page name shows all of them.
-fn begin_page(ui: &Ui, index: usize, label: &str) {
-    with_search(ui, |search| {
-        search.page = index;
-        search.page_hit = !search.query.is_empty() && matches(&search.query, label);
-        search.section_hit = false;
-    });
-}
-
-/// Run `add` as a counting pass, in which rows draw nothing, and report whether any row matched.
-/// The child is invisible and disabled too, so anything else it draws can't be seen or clicked.
-fn probe(ui: &mut Ui, salt: impl egui::AsIdSalt, add: impl FnOnce(&mut Ui)) -> bool {
-    let before = with_search(ui, |search| {
-        search.probing += 1;
-        search.hits
-    });
-    let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(ui.max_rect()).layout(*ui.layout()).invisible());
-    add(&mut child);
-    with_search(ui, |search| {
-        search.probing -= 1;
-        search.hits > before
-    })
+    button
 }
 
 /// Whether the window is showing search results. A page that draws its own controls rather than
 /// [`row`]s uses this to offer a searchable row in their place.
 pub fn is_searching(ui: &Ui) -> bool {
-    with_search(ui, |search| !search.query.is_empty())
+    search::querying(ui)
+}
+
+/// The shared Preferences search, for pages with custom table rows.
+pub use search::{query as search_query, shows_all as page_matched};
+
+/// Keep the matching table rows’ controls visible even when their button labels do not match.
+pub fn custom_rows(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
+    search::push_passthrough(ui);
+    draw(ui);
+    search::pop_passthrough(ui);
+}
+
+/// Invisible search probes count matches but must not process input or register rectangles.
+pub fn is_probing(ui: &Ui) -> bool {
+    !ui.is_visible()
+}
+
+/// Test text against the shared search syntax without counting a hit.
+pub fn matches_query(query: &str, text: &str) -> bool {
+    search::matches_text(query, &[text])
+}
+
+/// Whether the window search field owns keyboard focus instead of a page control.
+pub fn search_focused(ui: &Ui) -> bool {
+    ui.memory(|memory| memory.has_focus(prefs_window::search_id(egui::Id::unique("preferences_window"))))
+}
+
+/// A custom row has already matched, including by its key or section. Count the hit in both
+/// the page probe and the visible pass; navigation needs the final rectangle below.
+pub fn record_search_hit(ui: &mut Ui) {
+    search::reveal(ui);
+}
+
+/// Whether a result was opened for this row ID, so its group must be expanded.
+pub fn is_revealing(ui: &Ui, id: &str) -> bool {
+    search::current_reveal(ui.ctx()).is_some_and(|hit| hit.label == id)
+}
+
+/// After counting a hit with [`record_search_hit`], register its visible rectangle for
+/// cursor navigation. Once search closes, follow the reveal using the same stable ID.
+pub fn outline_custom_row(ui: &mut Ui, id: &str, rect: Rect) {
+    if search::querying(ui) {
+        search::remember_matched(ui, id, Some(&search::query(ui)), rect);
+    } else {
+        search::follow(ui, id, rect);
+        if is_revealing(ui, id) {
+            ui.ctx().request_repaint();
+        }
+    }
 }
 
 /// A page's title and the line under it. Hidden while searching, where results are grouped by page.
 pub fn heading(ui: &mut Ui, title: &str, description: &str) {
-    if with_search(ui, |search| !search.query.is_empty()) {
+    kit::settings_heading(ui, title, description);
+}
+
+/// A small heading for a group of rows inside a [`section`], in the toolkit's dim caption style.
+/// Hidden while searching, where matching rows show on their own. The toolkit has headings for
+/// pages and sections but none for a group within a section.
+pub fn subheading(ui: &mut Ui, title: &str) {
+    if search::querying(ui) {
         return;
     }
     let t = Tokens::get();
-    ui.label(RichText::new(title).font(fonts::semibold(t.font_page_heading)).color(t.text));
-    if !description.is_empty() {
-        ui.label(RichText::new(description).size(t.font_label).color(t.form_dim));
-    }
+    ui.add_space(t.space_8);
+    ui.label(RichText::new(title).font(fonts::semibold(t.font_label)).color(t.form_dim));
 }
 
 /// A titled group of rows under a rule. While searching it shows only when its title, its page
 /// or one of its rows matches, and a title match shows every row in it.
-pub fn section(ui: &mut Ui, title: &str, mut add: impl FnMut(&mut Ui)) {
-    let active = with_search(ui, |search| !search.query.is_empty());
-    if active {
-        let section_hit = with_search(ui, |search| search.page_hit || matches(&search.query, title));
-        with_search(ui, |search| search.section_hit = section_hit);
-        if !probe(ui, ("settings_probe_section", title), &mut add) {
+pub fn section(ui: &mut Ui, title: &str, add: impl FnMut(&mut Ui)) {
+    counted_section(ui, title, None, add);
+}
+
+/// A [`section`] whose heading is followed by `count`, such as "28 themes", in the heading's
+/// dim style. While searching, the toolkit draws the result headings and this only decides,
+/// with an off-screen pass, whether any row in the section matches.
+pub fn counted_section(ui: &mut Ui, title: &str, count: Option<&str>, mut add: impl FnMut(&mut Ui)) {
+    if !search::querying(ui) {
+        section_heading(ui, title, count, add);
+        return;
+    }
+    search::begin_section(ui, title);
+    // An off-screen probe of an enclosing section only counts.
+    if !ui.is_visible() {
+        add(ui);
+        return;
+    }
+    if !search::shows_all(ui) {
+        let mark = search::search_layout_mark(ui);
+        let before = search::hits(ui);
+        add(&mut search::detached_child(ui, ("settings_probe_section", title), true));
+        let gained = search::hits(ui) > before;
+        search::restore_search_layout(ui, mark);
+        if !gained {
             return;
         }
-        with_search(ui, |search| search.section_hit = section_hit);
+        search::reveal(ui);
     }
-    form_section(ui, title, |ui| add(ui));
-    with_search(ui, |search| search.section_hit = search.page_hit);
+    let mut child = search::detached_child(ui, ("settings_section", title), false);
+    add(&mut child);
+    search::place_search_child(ui, &child);
 }
 
 /// Draw the Preferences section treatment without search state or repeated probe calls.
 /// Object-property forms share its heading, rule and row rhythm while owning their own draft.
 pub fn form_section<R>(ui: &mut Ui, title: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    section_heading(ui, title, None, add)
+}
+
+/// The section heading, followed by `count` when there is one, its rule, and the rows `add` draws.
+fn section_heading<R>(ui: &mut Ui, title: &str, count: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
     let t = Tokens::get();
     ui.add_space(t.space_16);
-    ui.label(RichText::new(title.to_uppercase()).font(fonts::semibold(t.font_small)).color(t.form_dim));
+    let heading = RichText::new(title.to_uppercase()).font(fonts::semibold(t.font_small)).color(t.form_dim);
+    match count {
+        Some(count) => {
+            ui.horizontal(|ui| {
+                ui.label(heading);
+                ui.label(RichText::new(count).size(t.font_small).color(t.form_dim));
+            });
+        }
+        None => {
+            ui.label(heading);
+        }
+    }
     let (rule, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.space_6), Sense::hover());
     ui.painter().hline(rule.x_range(), rule.center().y, Stroke::new(1., t.dialog_rule));
     ui.scope(|ui| {
@@ -389,66 +210,80 @@ pub fn row<R>(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui) -> R) -> O
 /// drawn only when its label, one of `keywords`, its section or its page matches, and `None` is
 /// returned when it is skipped. A row opened from search results is outlined for a moment.
 pub fn row_with_keywords<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
-    let t = Tokens::get();
-    let (show, real, cursor, reveal) = with_search(ui, |search| {
-        let active = !search.query.is_empty();
-        let show = !active
-            || search.section_hit
-            || matches(&search.query, label)
-            || keywords.iter().chain(theme_keywords(label)).any(|word| matches(&search.query, word));
-        let real = search.probing == 0;
-        if show {
-            search.hits += 1;
-        }
-        let hit = Hit { page: search.page, label: label.to_owned() };
-        let cursor = active && real && show && search.last_found.get(search.cursor) == Some(&hit);
-        if active && real && show {
-            search.found.push(hit.clone());
-        }
-        let reveal = !active && search.reveal.as_ref().is_some_and(|(revealed, _)| *revealed == hit);
-        (show, real, cursor, reveal)
-    });
-    // A probe only counts matches. Drawing nothing keeps its rows out of the accessibility tree.
-    if !show || !real {
-        return None;
+    searched(ui, label, keywords, |ui| {
+        let t = Tokens::get();
+        let label_width = label_column(ui);
+        let text = RichText::new(label).size(t.font_label).color(t.text);
+        let controls = |ui: &mut Ui| {
+            let room = ui.available_width().max(0.0);
+            ui.allocate_ui_with_layout(vec2(room, t.control_height), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
+                solidcraft_ui_kit::named_control(ui, label, control)
+            })
+            .inner
+        };
+        let inner = if label_width == 0.0 {
+            ui.vertical(|ui| {
+                ui.add(Label::new(text).wrap());
+                controls(ui)
+            })
+        } else {
+            ui.horizontal(|ui| {
+                ui.set_min_height(t.control_height);
+                ui.spacing_mut().item_spacing.x = t.space_8;
+                ui.allocate_ui_with_layout(vec2(label_width, t.control_height), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_width(label_width);
+                    ui.add(Label::new(text).truncate());
+                });
+                controls(ui)
+            })
+        };
+        (inner.inner, inner.response.rect)
+    })
+}
+
+/// Gate a row on the toolkit's search, as the toolkit's own rows are: while searching, a row
+/// whose label, keywords, section or page does not match draws nothing and returns `None`. A
+/// shown row is an arrow-key stop, and a row opened from a result is outlined and scrolled to.
+fn searched<R>(ui: &mut Ui, label: &str, keywords: &[&str], draw: impl FnOnce(&mut Ui) -> (R, Rect)) -> Option<R> {
+    if !search::querying(ui) {
+        let (result, rect) = draw(ui);
+        search::follow(ui, label, rect);
+        return Some(result);
     }
-    let label_width = label_column(ui);
-    let text = RichText::new(label).size(t.font_label).color(t.text);
-    let controls = |ui: &mut Ui| {
-        let room = ui.available_width().max(0.0);
-        ui.allocate_ui_with_layout(vec2(room, t.control_height), Layout::left_to_right(Align::Center).with_main_wrap(true), |ui| {
-            solidcraft_ui_kit::named_control(ui, label, control)
-        })
-        .inner
-    };
-    let inner = if label_width == 0.0 {
-        ui.vertical(|ui| {
-            ui.add(Label::new(text).wrap());
-            controls(ui)
-        })
+    let words = keywords.join(" ");
+    let forced = search::texts_hit(ui, keywords);
+    if forced {
+        search::push_force(ui);
+    }
+    search::set_control(ui, label);
+    let result = if search::visible(ui, &[label]) {
+        search::push_passthrough(ui);
+        let (result, rect) = draw(ui);
+        search::pop_passthrough(ui);
+        search::remember_matched(ui, label, Some(&words), rect);
+        Some(result)
     } else {
-        ui.horizontal(|ui| {
-            ui.set_min_height(t.control_height);
-            ui.spacing_mut().item_spacing.x = t.space_8;
-            ui.allocate_ui_with_layout(vec2(label_width, t.control_height), Layout::left_to_right(Align::Center), |ui| {
-                ui.set_width(label_width);
-                ui.add(Label::new(text).truncate());
-            });
-            controls(ui)
-        })
+        None
     };
-    let rect = inner.response.rect.expand2(vec2(t.space_6, t.space_2));
-    if cursor || reveal {
-        ui.painter().rect_stroke(rect, t.radius_sm, Stroke::new(1.5, t.form_primary), StrokeKind::Outside);
-        if reveal {
-            ui.scroll_to_rect(rect, Some(Align::Center));
-            ui.ctx().request_repaint();
-        }
-        if cursor {
-            ui.scroll_to_rect(rect, None);
-        }
+    if forced {
+        search::pop_force(ui);
     }
-    Some(inner.inner)
+    result
+}
+
+/// A searchable label with a control below it across the whole form width, for a control too
+/// large for the label column, such as the theme browser. Search treats it as [`row_with_keywords`]
+/// does: when it does not match, nothing is drawn and `None` is returned, and an opened search
+/// result is outlined and scrolled into view.
+pub fn wide_row<R>(ui: &mut Ui, label: &str, keywords: &[&str], control: impl FnOnce(&mut Ui) -> R) -> Option<R> {
+    searched(ui, label, keywords, |ui| {
+        let t = Tokens::get();
+        let inner = ui.vertical(|ui| {
+            ui.label(RichText::new(label).size(t.font_label).color(t.text));
+            control(ui)
+        });
+        (inner.inner, inner.response.rect)
+    })
 }
 
 /// Reserve a label column only when there is room left for a slider and its value.
@@ -459,9 +294,10 @@ fn label_column(ui: &Ui) -> f32 {
     if ui.available_width() >= width + t.space_24 * 7.0 { width } else { 0.0 }
 }
 
-/// A line of explanation under a row, aligned with its control.
+/// A line of explanation under a row, aligned with its control. Hidden in search results unless
+/// its whole section or page is shown.
 pub fn hint(ui: &mut Ui, text: &str) {
-    if with_search(ui, |search| search.probing > 0 || (!search.query.is_empty() && !search.section_hit)) {
+    if search::suppress_chrome(ui) {
         return;
     }
     let t = Tokens::get();
@@ -483,6 +319,23 @@ pub fn choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, opti
             crate::shell::keep_dropdown_above(ui, &response);
         });
     })
+}
+
+/// Choose a typed value through the same settings row, naming each option by its supplied key.
+pub fn named_choice<T: Copy + PartialEq>(ui: &mut Ui, label: &str, value: &mut T, options: &[(T, &str, &str)], handle: &str) -> bool {
+    let before = *value;
+    let current = options.iter().find(|(key, _, _)| *key == before).map_or("", |(_, _, name)| *name);
+    kit::named_control(ui, label, |ui| {
+        let response = kit::dropdown_menu(ui, label, solidcraft_ui_text::tr_label(current), |ui| {
+            for (option, key, name) in options {
+                let response = ui.selectable_value(value, *option, solidcraft_ui_text::tr_label(name));
+                crate::automation::publish(ui, &response, format!("{handle}:{key}"));
+            }
+        });
+        crate::shell::keep_dropdown_above(ui, &response);
+        crate::automation::publish(ui, &response, handle);
+    });
+    *value != before
 }
 
 /// Choose one of `options` with the shared segments, which fall back to a dropdown in a narrow row.
@@ -518,6 +371,53 @@ pub fn color(ui: &mut Ui, name: &str, rgb: &mut [u8; 3]) -> Response {
     response
 }
 
+/// Register the swatch and the toolkit's popup controls on their respective layers.
+pub fn named_color(ui: &mut Ui, name: &str, rgb: &mut [u8; 3], scope: &str) -> Response {
+    let (response, controls) = solidcraft_ui_registry::isolated(|| {
+        let response = color(ui, name, rgb);
+        (response, color_picker_regions())
+    });
+    crate::automation::publish(ui, &response, scope);
+    if ui.is_visible() && !ui.is_sizing_pass() && response.enabled() {
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Popup::default_response_id(&response));
+        for (key, rect) in controls {
+            crate::automation::layer_region(ui.ctx(), layer, format!("{scope}:picker:{key}"), rect.intersect(ui.ctx().content_rect()), true);
+        }
+    }
+    response
+}
+
+/// Draw the same Craft picker inline, clipping targets to the enclosing scroll viewport.
+pub(crate) fn color_picker(ui: &mut Ui, rgb: &mut [u8; 3], scope: &str) {
+    let controls = solidcraft_ui_registry::isolated(|| {
+        kit::color_popover(ui, rgb);
+        color_picker_regions()
+    });
+    for (key, rect) in controls {
+        crate::automation::region(ui, format!("{scope}:picker:{key}"), rect, true);
+    }
+}
+
+/// Read interactive bounds published by this picker, including actual format segment rectangles.
+fn color_picker_regions() -> Vec<(String, Rect)> {
+    let mut controls = solidcraft_ui_registry::rects("color:")
+        .into_iter()
+        .filter_map(|(name, rect)| {
+            let key = name.strip_prefix("color:")?;
+            let interactive =
+                matches!(key, "copy" | "hex" | "sv" | "hue") || ["channel:", "spin:", "recent:"].iter().any(|prefix| key.starts_with(prefix));
+            interactive.then(|| (key.to_owned(), rect))
+        })
+        .collect::<Vec<_>>();
+    let options = solidcraft_ui_registry::rects("dialog:");
+    for (key, label) in [("rgb", "U8"), ("linear", "F"), ("hex", solidcraft_ui_text::tr("color.hex"))] {
+        if let Some((_, rect)) = options.iter().find(|(name, _)| name.strip_suffix(label).is_some_and(|prefix| prefix.ends_with(':'))) {
+            controls.push((format!("format:{key}"), *rect));
+        }
+    }
+    controls
+}
+
 /// A keyboard key or gesture as a bordered chip, for read-only shortcut lists.
 pub fn key_chip(ui: &mut Ui, text: &str) -> Response {
     let t = Tokens::get();
@@ -530,63 +430,65 @@ pub fn key_chip(ui: &mut Ui, text: &str) -> Response {
     response
 }
 
-/// Prefix, the start of a word, or a run of at least three characters, ignoring case and
-/// accents, as SolidCraft's Preferences search scores a setting. `query` is already folded.
-fn matches(query: &str, text: &str) -> bool {
-    if query.chars().count() < 2 || text.is_empty() {
-        return false;
-    }
-    let text = fold(text);
-    text.starts_with(query)
-        || text.split(|c: char| !c.is_alphanumeric()).any(|word| !word.is_empty() && word.starts_with(query))
-        || (query.chars().count() >= 3 && text.contains(query))
-}
-
-/// Words that find a setting even though they are not written on it.
-fn theme_keywords(label: &str) -> &'static [&'static str] {
-    match label {
-        "Theme" => &["dark", "light", "appearance"],
-        "Interface scale" => &["zoom", "size", "dpi"],
-        _ => &[],
-    }
-}
-
-/// Lower case without the marks that tell "é" from "e".
-fn fold(text: &str) -> String {
-    text.chars()
-        .flat_map(|c| {
-            let base = match c {
-                'à'..='å' | 'À'..='Å' => 'a',
-                'ç' | 'Ç' => 'c',
-                'è'..='ë' | 'È'..='Ë' => 'e',
-                'ì'..='ï' | 'Ì'..='Ï' => 'i',
-                'ñ' | 'Ñ' => 'n',
-                'ò'..='ö' | 'Ò'..='Ö' => 'o',
-                'ù'..='ü' | 'Ù'..='Ü' => 'u',
-                c => c,
-            };
-            base.to_lowercase()
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_match_is_a_prefix_a_word_start_or_a_run_of_three() {
-        assert!(matches("zo", "Zoom speed"));
-        assert!(matches("speed", "Zoom speed"));
-        assert!(matches("oom", "Zoom speed"));
-        assert!(!matches("zs", "Zoom speed"));
-        assert!(!matches("z", "Zoom speed"));
-        assert!(matches(&fold("Préf"), "preferences"));
+    struct Prefs(State<()>);
+
+    impl Host for Prefs {
+        type Snapshot = ();
+        fn window(&mut self) -> &mut State<()> {
+            &mut self.0
+        }
+        fn window_ref(&self) -> &State<()> {
+            &self.0
+        }
+        fn take_snapshot(&self) {}
+        fn matches(&self, _: &()) -> bool {
+            true
+        }
+        fn restore(&mut self, _: &()) -> Result<(), String> {
+            Ok(())
+        }
     }
 
+    /// A popup over a Preferences control hides it from automation instead of claiming it.
     #[test]
-    fn short_queries_do_not_search() {
-        assert!(!searching(" a "));
-        assert!(searching("ab"));
+    fn a_covered_control_is_not_offered_to_automation() {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx);
+        let pages = [Page::Host(HostPage {
+            icon: Icon::Kit("settings"),
+            label: "General",
+            group: None,
+            handle: "preferences:page:General",
+            scroll: true,
+            draw: |_, _| {},
+            defaults: |_| {},
+        })];
+        let mut prefs = Prefs(State::default());
+        prefs.0.open = true;
+        let mut ok: Option<Rect> = None;
+        for _ in 0..6 {
+            let mut output = ctx.run_ui(
+                egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.))), ..Default::default() },
+                |ui| {
+                    crate::automation::begin(ui.ctx(), true);
+                    window(ui.ctx(), "Preferences", &mut prefs, &pages);
+                    if let Some(rect) = ok {
+                        egui::Area::new(egui::Id::unique("popup")).order(egui::Order::Foreground).fixed_pos(rect.min).show(ui.ctx(), |ui| {
+                            ui.allocate_exact_size(rect.size(), Sense::hover());
+                        });
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            ok = ok.or_else(|| crate::automation::targets(&ctx).into_iter().find(|t| t.name == "preferences:ok").map(|t| t.rect));
+        }
+        assert!(ok.is_some(), "OK is offered while nothing covers it");
+        let names: Vec<_> = crate::automation::targets(&ctx).into_iter().map(|t| t.name).collect();
+        assert!(!names.contains(&"preferences:ok".to_owned()), "{names:?}");
+        assert!(names.contains(&"preferences:cancel".to_owned()), "{names:?}");
     }
 }

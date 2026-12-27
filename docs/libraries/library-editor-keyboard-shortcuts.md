@@ -1,5 +1,7 @@
 # Library editor keyboard shortcuts
 
+See [platform defaults and delivery limits](../shortcut-platforms.md) for the native and browser keys.
+
 This page covers keyboard shortcuts in the **Symbol Editor**, **Footprint
 Editor**, and **Parts Library**.
 For the shared input gates and the application-level chord notation, see
@@ -61,13 +63,15 @@ consumes its editing keys in `library_editors/canvas.rs`. Consequences:
 On desktop, Parts Library uses the project File shortcuts. **Ctrl+N** starts a
 new project, **Ctrl+O** opens the project picker, and **Ctrl+Q** requests Quit.
 With a project open, **Ctrl+S** saves it and **Ctrl+Shift+S** opens Save As.
-**Ctrl+,** opens Preferences on desktop and in the browser.
+**Ctrl+,** opens Preferences on desktop and in the browser. **Ctrl+K** opens command search
+(desktop only).
 
 ## Symbol and Footprint editor shortcuts
 
 | Keys | Action |
 | --- | --- |
 | **Ctrl+,** | Opens Preferences. Runs even while the Assistant owns input. |
+| **Ctrl+K** | Opens command search (desktop only), under the same conditions as **Ctrl+,**. |
 | **Ctrl+S** | Publishes the active document — opens the Publish dialog (desktop). In the browser build it triggers the save/export path instead. Modifier matching ignores extra Shift, so **Ctrl+Shift+S** reaches the same binding. |
 | **Ctrl+Z** | Undoes the active document's last committed edit — the library document's own history, not the project's. |
 | **Ctrl+Y** / **Ctrl+Shift+Z** | Redoes the active document's edit. Does nothing when there is nothing to redo. |
@@ -142,6 +146,24 @@ command carried by the `PointerButton` release event for the same reason —
 a modifier released or arriving later in the batch cannot swap the click's
 meaning.
 
+## Pin table keys
+
+The Symbol Editor's **Pin table** dialog handles its own keys while one of its
+cells is being edited; the editor chords above do not run while it is open.
+
+| Keys | Action |
+| --- | --- |
+| **Tab** / **Shift+Tab** | Next or previous editable cell, skipping read-only cells. |
+| **Enter** | First editable cell of the next row; on the last row, adds a pin and edits it. |
+| **Escape** | Restores the edited cell and ends its edit; the dialog stays open. |
+| Letters, **Up**, **Down** | Pick an option in a dropdown cell. |
+| **Ctrl+Shift+=** or **Ctrl+Plus** | Inserts a pin above the edited row. |
+| **Ctrl+=** | Inserts a pin below the edited row. |
+| **Ctrl+-** | Deletes the edited row. |
+
+While a cell is edited, **Ctrl+=** and **Ctrl+-** do not change the interface
+zoom. See [Edit pins in a table](properties-and-library-editors.md#edit-pins-in-a-table).
+
 ## Pending fields gate
 
 Property fields (name, number, orientation, dimensions) apply atomically.
@@ -156,6 +178,7 @@ so canvas keys do not fire while a field is focused.
 | Row | Consumer | Focused test |
 | --- | --- | --- |
 | Ctrl+, | `PcbApp::library_frame` → `open_preferences` | — |
+| Ctrl+K | `library_frame` / `library_workspace_frame` → `open_command_search` | `ctrl_k_opens_command_search_in_the_library_workspaces` |
 | Ctrl+S | `library_frame` → `Intent::Publish` / `Intent::Save` → `begin_library_publish` / `library_editors.save` | — (`completed_save_releases_close_without_reusing_a_cancelled_decision` covers the save path, not the chord) |
 | Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z | `library_frame` → `Intent::Undo/Redo` → `Editors::edit(Action::Undo/Redo)` | `live_library_commands_share_the_gui_documents` (undo/redo via `app.library_edit`), `canvas_selection_move_and_cancel_use_library_history` (Undo Library Edit), `ctrl_shift_z_redoes_library_edits` (Ctrl+Shift+Z) |
 | Ctrl+Q | `library_frame` → `begin_project_close` | `native_library_close_preserves_unsaved_authoring` (close path) |
@@ -173,7 +196,7 @@ so canvas keys do not fire while a field is focused.
 | Ctrl+D | `canvas` → `duplicate` → `start_copy` → `Tool::Paste` | `library_command_chords_use_the_pressed_event_modifiers` (pressed-event modifiers, focus loss), `normalized_clipboard_events_drive_library_copy_and_paste` (same-frame Escape ordering) |
 | Ctrl+C / Ctrl+X / Ctrl+V | `canvas` → `copy` / `cut` (copy + one `Action::Delete`) / `paste` → `Tool::Paste` (normalized `Event::Copy`/`Event::Cut`/`Event::Paste`/`Event::PasteImage`, or the raw key matched at its own modifiers when another modifier bypasses translation) | `native_paste_translation_reaches_the_internal_library_paste` (empty + image-only clipboards, both kinds, single undoable commit), `native_paste_chord_only_arms_the_focused_library_view` (detached-view ownership), `normalized_clipboard_events_drive_library_copy_and_paste` (gates, same-frame Escape ordering, cut + undo, pending refusal), `library_cut_uses_the_pressed_event_modifiers` + `library_copy_uses_the_pressed_event_modifiers` (batched modifier changes, focus loss), `clipboard_translation_tests` in `vendor/egui-winit` (emission) |
 | Workspace boundary | `PcbApp::shortcuts` not invoked; `library_frame` key block | `home_has_no_editor_shortcuts_and_selected_copy_enters_the_workspace` |
-| Parts Library | `library_workspace_frame` → shared project File shortcuts and `COMMAND_COMMA` | `parts_library_file_menu_matches_the_project_state` |
+| Parts Library | `library_workspace_frame` → shared project File shortcuts and `keymap::FILE_PREFERENCES` | `parts_library_file_menu_matches_the_project_state` |
 
 Rows marked `—` have no focused key test; their handlers are exercised through
 the ribbon actions and command path instead.

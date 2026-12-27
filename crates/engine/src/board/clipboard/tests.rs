@@ -45,6 +45,7 @@ fn all(s: &Session) -> BoardSelection {
         tracks: board.tracks().iter().map(|t| t.id).collect(),
         vias: board.vias().iter().map(|v| v.id).collect(),
         zones: board.zones().iter().map(|z| z.id).collect(),
+        arcs: board.arc_tracks().iter().map(|a| a.id).collect(),
     }
 }
 /// Submit a duplicate at a distinct physical and schematic anchor with explicit source-sheet mapping.
@@ -61,6 +62,7 @@ fn paste_params(s: &Session, text: &str) -> Value {
 #[test]
 fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let mut s = fixture();
+    crate::design_rules::tests::add_scoped_rules(&mut s);
     let before = s.snapshot().unwrap();
     let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
@@ -68,6 +70,7 @@ fn duplicated_footprints_and_circuit_are_one_atomic_edit() {
     let fragment = BoardFragment::from_text(text).unwrap();
     assert_eq!(fragment.counts(), (2, 0, 0, 0));
     assert_eq!(fragment.circuits()[0].fragment.counts(), (2, 1, 0));
+    assert!(!text.contains("design_rules"));
     let params = paste_params(&s, text);
     s.apply(PASTE, &params).unwrap();
     let p = s.project().unwrap();
@@ -312,6 +315,44 @@ fn geometry_only_copy_cut_and_paste_do_not_create_components() {
     assert_eq!(source_docs["project.json"], after_docs["project.json"]);
 }
 
+#[test]
+fn silkscreen_text_round_trips_through_copy_cut_and_paste() {
+    let mut s = fixture();
+    let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    let anchor = Point { x_nm: 4_000_000, y_nm: 4_000_000 };
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": layer, "points": [anchor], "closed": false, "stroke_nm": 150_000,
+            "text": {"content":"10Ω","height_nm":1_000_000,"width_nm":1_000_000,
+                "rotation_mdeg":0,"horizontal":"start","vertical":"top","mirrored":false},
+            "expected_revision":s.revision()
+        }),
+    )
+    .unwrap();
+    let label = view(&s).drawings()[0].clone();
+    let polygon = [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 900_000, y_nm: 0 }, Point { x_nm: 0, y_nm: 900_000 }];
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":polygon,"closed":true,"filled":true,"expected_revision":s.revision()})).unwrap();
+    let fill = view(&s).drawings().into_iter().find(|drawing| drawing.filled).unwrap().id;
+    for (ids, format) in [(vec![label.id], TEXT_DRAWING_FORMAT), (vec![label.id, fill], TEXT_DRAWING_FORMAT), (vec![fill], FILLED_DRAWING_FORMAT)] {
+        let count = ids.len();
+        let items = BoardSelection { drawings: ids.into_iter().collect(), ..Default::default() };
+        let result = s.execute(COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+        let clip = result["clipboard"].as_str().unwrap();
+        let envelope: Value = serde_json::from_str(clip).unwrap();
+        assert_eq!(envelope["format"], format);
+        assert_eq!(BoardFragment::from_text(clip).unwrap().counts(), (0, count, 0, 0));
+    }
+
+    let items = BoardSelection { drawings: [label.id].into(), ..Default::default() };
+    let cut = s.execute(CUT, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(view(&s).drawings().len(), 1);
+    s.apply(PASTE, &json!({"text":cut["clipboard"],"x_nm":anchor.x_nm,"y_nm":anchor.y_nm,"rotation":90,"expected_revision":s.revision()})).unwrap();
+    let pasted = view(&s).drawings().into_iter().find_map(|drawing| drawing.text).unwrap();
+    assert_eq!(pasted.rotation_mdeg, 90_000);
+    assert_eq!(pasted.content, "10Ω");
+}
+
 /// Foreign layers map by typed role/side, never by display name. Ambiguous internal copper
 /// requires an explicit compatible destination and unknown/extra layer mappings are refused.
 #[test]
@@ -509,6 +550,21 @@ fn component_reuse_refuses_removed_source_identities() {
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
 }
 
+/// The clipboard formats have no via span, so a clip that carries one is refused instead of pasted.
+#[test]
+fn a_clip_with_a_blind_via_is_refused() {
+    let mut s = fixture();
+    s.apply(crate::ADD_VIA, &json!({"at":{"x_nm":-30_000_000,"y_nm":-30_000_000},"expected_revision":s.revision()})).unwrap();
+    let via = view(&s).vias()[0].id;
+    let items = BoardSelection { vias: [via].into_iter().collect(), ..Default::default() };
+    let result = s.execute(COPY, &json!({"items":items,"expected_revision":s.revision()})).unwrap();
+    let mut envelope: Value = serde_json::from_str(result["clipboard"].as_str().unwrap()).unwrap();
+    assert!(BoardFragment::from_text(&envelope.to_string()).is_ok());
+    envelope["vias"][0]["span"] = json!({"start":Uuid::from_u128(1),"end":Uuid::from_u128(2)});
+    let error = BoardFragment::from_text(&envelope.to_string()).unwrap_err().to_string();
+    assert!(error.contains("blind and buried vias"), "{error}");
+}
+
 /// A physical clip rejects logical annotations outside its copied component scope.
 #[test]
 fn unrelated_power_annotations_cannot_travel_in_circuit_context() {
@@ -606,4 +662,80 @@ fn unsupported_internal_hierarchy_connections_refuse_copy_and_cut_without_loss()
         ..Default::default()
     };
     assert_eq!(BoardFragment::capture(s.project().unwrap(), &flat, false).unwrap().counts().0, 2);
+}
+
+/// A bus label is no named boundary: lying over a copied footprint's dangling stub, it neither
+/// keeps that stub nor travels with the circuit. An ordinary label at the same point does both.
+#[test]
+fn circuit_copy_ignores_a_bus_label_over_a_dangling_stub() {
+    let mut s = fixture();
+    let pin = s.project().unwrap().symbols()[0].terminals()[0];
+    let start = s.project().unwrap().terminal_position(pin).unwrap();
+    let to = json!({"x_nm":start.x_nm,"y_nm":start.y_nm + 10 * GRID_NM});
+    s.apply(crate::DRAW_WIRE, &json!({"from":pin.inspect(),"to":to,"bends":[],"expected_revision":s.revision()})).unwrap();
+    let copied = |s: &Session| BoardFragment::capture(s.project().unwrap(), &all(s), false).unwrap().circuits()[0].fragment.counts();
+    let pruned = copied(&s);
+    for (name, style) in [("D[0..7]", "bus"), ("STUB", "local")] {
+        let params = json!({"name":name,"style":style,"x_nm":start.x_nm,"y_nm":start.y_nm + 5 * GRID_NM,"expected_revision":s.revision()});
+        s.apply(crate::net_labels::ADD, &params).unwrap();
+        if style == "bus" {
+            assert_eq!(copied(&s), pruned, "a bus over the stub keeps nothing and is not copied");
+        }
+    }
+    assert_eq!(copied(&s), (pruned.0, pruned.1 + 1, pruned.2 + 1), "only the ordinary label keeps the stub and travels");
+}
+
+/// A destination without the copied circuit's project variable must refuse the paste atomically.
+#[test]
+fn board_paste_refuses_changed_electrical_expression_context() {
+    let mut source = fixture();
+    source
+        .apply(crate::parameters::SET, &json!({"scope":"project","name":"SIGNAL","value":"COPY_NET","expected_revision":source.revision()}))
+        .unwrap();
+    let project = source.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    source
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"${SIGNAL}","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":source.revision()}),
+        )
+        .unwrap();
+    let result = source.execute(COPY, &json!({"items":all(&source),"expected_revision":source.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let mut destination = fixture();
+    let before = destination.snapshot().unwrap();
+    let error = destination.apply(PASTE, &paste_params(&destination, text)).unwrap_err();
+    assert!(error.to_string().contains("would change the electrical name"), "{error}");
+    assert!(Arc::ptr_eq(&before, &destination.snapshot().unwrap()));
+}
+
+/// Copy captures the original sheet's parameters so pasting to that sheet keeps the same name.
+#[test]
+fn board_clipboard_keeps_the_source_sheet_expression_context() {
+    let mut s = fixture();
+    let sheet = s.project().unwrap().sheet_target().id();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name":"Second","expected_revision":s.revision()})).unwrap();
+    s.apply(crate::parameters::SET, &json!({"scope":"sheet","sheet":sheet,"name":"Title","value":"Copper","expected_revision":s.revision()}))
+        .unwrap();
+    let project = s.project().unwrap();
+    let at = project.terminal_position(project.symbols()[0].terminals()[1]).unwrap();
+    s.apply(
+        crate::net_labels::ADD,
+        &json!({"sheet":sheet,"name":"${SHEETNAME}-${TITLE}-${#}-${##}","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let accepted = s.execute(crate::board::update::PREVIEW_UPDATE, &json!({"expected_revision":s.revision()})).unwrap();
+    s.apply(
+        crate::board::update::APPLY_UPDATE,
+        &json!({"plan_token":accepted["board_update_preview"]["plan_token"],"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let result = s.execute(COPY, &json!({"items":all(&s),"expected_revision":s.revision()})).unwrap();
+    let text = result["clipboard"].as_str().unwrap();
+    let fragment = BoardFragment::from_text(text).unwrap();
+    let captured = &fragment.circuits()[0].fragment.project;
+    let expected = format!("{}-Copper-1-2", s.project().unwrap().sheet_name());
+    assert_eq!(fragment.circuits()[0].source_page, Some((1, 2)));
+    assert_eq!(captured.resolved_net_name_on_page("${SHEETNAME}-${TITLE}-${#}-${##}", Some((1, 2))), expected);
+    s.apply(PASTE, &paste_params(&s, text)).unwrap();
 }

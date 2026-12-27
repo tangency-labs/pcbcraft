@@ -31,6 +31,8 @@ struct WireFill {
     pads: Vec<((String, String), usize)>,
     tracks: BTreeMap<Uuid, usize>,
     vias: BTreeMap<Uuid, usize>,
+    #[serde(default)]
+    arcs: BTreeMap<Uuid, usize>,
     members: Vec<Vec<usize>>,
 }
 #[derive(Serialize, Deserialize)]
@@ -64,9 +66,31 @@ struct Accepted {
     diagnostics: Option<Vec<Problem>>,
 }
 
+/// The longest request a worker reads, in bytes of JSON. The sender checks it too, because the
+/// worker's refusal can't name its source and would be taken for a foreign response.
+const MAX_REQUEST_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(test)]
+thread_local! {
+    /// A smaller limit for tests, which need no huge project to pass it.
+    pub(in crate::board) static TEST_REQUEST_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(MAX_REQUEST_BYTES) };
+}
+
+/// Refuse a request that a worker would not read, on either side of the exchange.
+fn check_request_size(request: &str) -> Result<(), String> {
+    #[cfg(test)]
+    let limit = TEST_REQUEST_LIMIT.get();
+    #[cfg(not(test))]
+    let limit = MAX_REQUEST_BYTES;
+    if request.len() > limit { Err("Fill worker request exceeds its bound.".into()) } else { Ok(()) }
+}
+
 impl FillJob {
     /// Capture one source bundle for an isolated browser worker. This occurs once per started
     /// committed-source job, never once per pointer sample or queued/coalesced replacement.
+    ///
+    /// # Errors
+    /// An obsolete source, or one that can't be encoded or is too large for a worker.
     pub fn worker_request(&mut self) -> Result<String, String> {
         self.worker_request_with_diagnostics(None)
     }
@@ -82,19 +106,31 @@ impl FillJob {
             .collect::<Result<BTreeMap<_, _>, _>>()?;
         let source = digest(self.source.target, &documents, diagnostics)?;
         self.worker_hash = Some(source.clone());
-        serde_json::to_string(&Request { version: 1, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())
+        let request =
+            serde_json::to_string(&Request { version: 1, target: self.source.target, documents, source, diagnostics }).map_err(|e| e.to_string())?;
+        check_request_size(&request)?;
+        Ok(request)
     }
 
-    /// Accept only the identically addressed request, validating all region profiles and mesh
-    /// indices before the captured slot can become ready. The host still checks live authority.
+    /// Validate the addressed response before publication and return the captured slot's
+    /// canonical result, which may already have been published. The host still checks live authority.
     pub fn accept_worker_response(&mut self, response: &str) -> Result<Option<Arc<Fill>>, String> {
-        self.accept_response(response)?.fill.map(Some)
+        self.accept_response(response, false)?.fill.map(Some)
     }
 
-    /// Return validated same-source geometry and diagnostics, or a recoverable calculation
-    /// failure. Malformed geometry, missing successful diagnostics and stale sources still fail.
+    /// [`Self::accept_worker_response`] for a job that only needs the copper in some cases: a
+    /// refused calculation is the inner error, which the job reports if it needs the fill.
+    ///
+    /// # Errors
+    /// A malformed, foreign, obsolete or canceled response.
+    pub(in crate::board) fn accept_worker_fill(&mut self, response: &str) -> Result<Result<Arc<Fill>, String>, String> {
+        Ok(self.accept_response(response, false)?.fill)
+    }
+
+    /// Return canonical geometry with diagnostics for that same material, or unavailable-zone
+    /// findings for a calculation failure. Malformed, mismatched and stale responses fail.
     pub(crate) fn accept_worker_diagnostics(&mut self, response: &str) -> Result<(Option<Arc<Fill>>, Vec<Problem>), String> {
-        let accepted = self.accept_response(response)?;
+        let accepted = self.accept_response(response, true)?;
         match accepted.fill {
             Ok(fill) => Ok((Some(fill), accepted.diagnostics.ok_or("Fill worker omitted checker diagnostics.")?)),
             Err(message) => {
@@ -104,8 +140,9 @@ impl FillJob {
         }
     }
 
-    /// Decode once, validate source/geometry, and publish only to this captured source slot.
-    fn accept_response(&mut self, response: &str) -> Result<Accepted, String> {
+    /// Validate source, geometry and required diagnostics before publishing to the captured
+    /// slot. If another fill won, a checker may reuse its own diagnostics only for that material.
+    fn accept_response(&mut self, response: &str, needs_diagnostics: bool) -> Result<Accepted, String> {
         if response.len() > 128 * 1024 * 1024 {
             return Err("Fill worker response exceeds its bound.".into());
         }
@@ -121,9 +158,35 @@ impl FillJob {
             Ok(wire) => Ok(Arc::new(decode_fill(wire, self.source.snapshot.board_view(self.source.target).ok_or("Missing fill source board.")?)?)),
             Err(message) => Err(message),
         };
-        let _ = self.slot.set(result.clone());
-        Ok(Accepted { fill: result, diagnostics: response.diagnostics })
+        if needs_diagnostics && result.is_ok() && response.diagnostics.is_none() {
+            return Err("Fill worker omitted checker diagnostics.".into());
+        }
+        let canonical = self.slot.get_or_init(|| result.clone());
+        if needs_diagnostics && let Ok(fill) = canonical {
+            match &result {
+                Ok(calculated) if Arc::ptr_eq(fill, calculated) || same_material(fill, calculated) => {}
+                _ => return Err("Fill worker diagnostics do not match the published material; check again.".into()),
+            }
+        }
+        Ok(Accepted { fill: canonical.clone(), diagnostics: response.diagnostics })
     }
+}
+
+/// Compare the exact profiles, zone reports and connectivity used by v1 diagnostics, not display
+/// tessellation or the native-only island partition. A losing checker's diagnostics can only be
+/// used with the winner if all compared material agrees.
+fn same_material(a: &Fill, b: &Fill) -> bool {
+    a.board == b.board
+        && a.copper == b.copper
+        && a.members == b.members
+        && a.problems == b.problems
+        && a.zones.len() == b.zones.len()
+        && a.zones.iter().zip(&b.zones).all(|(x, y)| {
+            (x.id, x.net, x.layer, x.dropped, x.clearance_nm) == (y.id, y.net, y.layer, y.dropped, y.clearance_nm)
+                && x.removed == y.removed
+                && x.islands.len() == y.islands.len()
+                && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region == n.region && m.contacts == n.contacts)
+        })
 }
 
 /// Run entirely inside an isolated worker/module. Malformed requests return a response error;
@@ -135,9 +198,7 @@ pub fn execute(request: &str) -> String {
 /// Execute a worker request, notifying its host after each complete zone evaluation.
 pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String {
     let mut run = || -> Result<Response, String> {
-        if request.len() > 128 * 1024 * 1024 {
-            return Err("Fill worker request exceeds its bound.".into());
-        }
+        check_request_size(request)?;
         let request: Request = serde_json::from_str(request).map_err(|e| e.to_string())?;
         if request.version != 1 || digest(request.target, &request.documents, request.diagnostics)? != request.source {
             return Err("Incompatible fill worker source.".into());
@@ -148,7 +209,7 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             let view = project.board_view(request.target).ok_or("Unknown fill worker board.")?;
             let filled = view.fill_reporting(report)?;
             if let Some(rules) = request.diagnostics {
-                diagnostics = Some(super::diagnostics(view, &BoardGeometry::new(view), rules));
+                diagnostics = Some(super::diagnostics(view, &BoardGeometry::try_with_arcs(view)?, rules));
             }
             encode_fill(filled.as_ref())
         });
@@ -194,21 +255,24 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         pads: fill.copper.pads.iter().map(|(key, value)| (key.clone(), *value)).collect(),
         tracks: fill.copper.tracks.clone(),
         vias: fill.copper.vias.clone(),
+        arcs: fill.copper.arcs.clone(),
         members: fill.members.clone(),
     })
 }
 
 /// Refuse malformed geometry or connectivity indices before they reach a canvas/query caller.
+/// Each `(zone, layer)` entry must name a layer of an active authored zone with the same net,
+/// at most once, and every layer of every active zone must be present.
 fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
-    if wire.board != view.target || wire.zones.len() > super::super::zones::MAX_ZONES || wire.members.len() > 1_000_000 {
+    if wire.board != view.target || wire.zones.len() > super::super::zones::MAX_FILLED_LAYERS || wire.members.len() > 1_000_000 {
         return Err("Invalid fill worker result owner or resource bound.".into());
     }
     let mut seen = BTreeSet::new();
     let mut zones = Vec::new();
     for zone in wire.zones {
-        if !seen.insert(zone.id)
+        if !seen.insert((zone.id, zone.layer))
             || !view.zones().iter().any(|authored| {
-                authored.id == zone.id && authored.net == zone.net && authored.layer == zone.layer && view.zone_net_state(authored.net) == "active"
+                authored.id == zone.id && authored.net == zone.net && authored.on_layer(zone.layer) && view.zone_net_state(authored.net) == "active"
             })
         {
             return Err("Invalid fill worker zone identity.".into());
@@ -247,18 +311,28 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
             clearance_nm: zone.clearance_nm,
         });
     }
-    if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").count() {
+    // Every layer of every active zone has exactly one entry.
+    if seen.len() != view.zones().iter().filter(|zone| view.zone_net_state(zone.net) == "active").map(|zone| zone.layers.len()).sum::<usize>() {
         return Err("Fill worker omitted an active zone.".into());
     }
     if wire.tracks.keys().copied().collect::<BTreeSet<_>>() != view.tracks().iter().map(|track| track.id).collect()
         || wire.vias.keys().copied().collect::<BTreeSet<_>>() != view.vias().iter().map(|via| via.id).collect()
+        || wire.arcs.keys().copied().collect::<BTreeSet<_>>() != view.arc_tracks().iter().map(|arc| arc.id).collect()
     {
         return Err("Invalid fill worker copper addresses.".into());
     }
-    // Fill refuses circular copper before calculating, so its islands never contain arcs.
-    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: BTreeMap::new() };
-    if copper.pads.values().chain(copper.tracks.values()).chain(copper.vias.values()).any(|index| *index >= wire.members.len()) {
+    let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: wire.arcs };
+    if copper
+        .pads
+        .values()
+        .chain(copper.tracks.values())
+        .chain(copper.vias.values())
+        .chain(copper.arcs.values())
+        .any(|index| *index >= wire.members.len())
+    {
         return Err("Invalid fill worker copper membership.".into());
     }
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members })
+    // v1 carries canonical copper membership and direct contacts, not the retained-island
+    // partition. Do not infer groups from zone IDs, contact emptiness or wire order.
+    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components: Vec::new() })
 }
