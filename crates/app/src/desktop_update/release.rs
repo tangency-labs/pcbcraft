@@ -37,6 +37,7 @@ pub(super) enum Package {
     Deb,
     Rpm,
     Tar,
+    Msi,
     Zip,
     Dmg,
 }
@@ -47,7 +48,7 @@ impl Package {
         if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
             &[Self::AppImage, Self::Deb, Self::Rpm, Self::Tar]
         } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-            &[Self::Zip]
+            &[Self::Msi, Self::Zip]
         } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             &[Self::Dmg]
         } else {
@@ -62,6 +63,7 @@ impl Package {
             Self::Deb => "DEB",
             Self::Rpm => "RPM",
             Self::Tar => "Tarball",
+            Self::Msi => "Installer",
             Self::Zip => "ZIP",
             Self::Dmg => "Disk image",
         }
@@ -74,6 +76,7 @@ impl Package {
             Self::Deb => "deb",
             Self::Rpm => "rpm",
             Self::Tar => "tarball",
+            Self::Msi => "msi",
             Self::Zip => "zip",
             Self::Dmg => "dmg",
         }
@@ -86,6 +89,7 @@ impl Package {
             Self::Deb => "linux-x86_64.deb",
             Self::Rpm => "linux-x86_64.rpm",
             Self::Tar => "linux-x86_64.tar.gz",
+            Self::Msi => "windows-x64.msi",
             Self::Zip => "windows-x64.zip",
             Self::Dmg => "macos-aarch64.dmg",
         };

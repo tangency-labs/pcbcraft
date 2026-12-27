@@ -284,6 +284,7 @@ fn save_to(release: Release, package: Package, name: &str, folder: PathBuf) -> R
 
     let next = match package {
         Package::Deb | Package::Rpm => " Install it with your package manager.",
+        Package::Msi => " Quit PCBcraft, then open it to install the update.",
         Package::Zip | Package::Tar => " Extract it into a new folder to run the update.",
         Package::AppImage => " Make it executable before launching it.",
         Package::Dmg => "",
