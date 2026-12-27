@@ -4047,7 +4047,7 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
 
     // 4. Only configured finding commands bypass fold-control focus: unrelated board shortcuts
-    //    (Delete, Escape) stay blocked while the heading owns keyboard focus.
+    //    (Delete, Route track, Move) stay blocked while the heading owns keyboard focus.
     h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
     h.run();
     assert!(h.get_by_label(first_heading).is_focused());
@@ -4057,9 +4057,15 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     h.run();
     assert_eq!(h.state().session.revision(), revision, "Delete must not run while a DRC heading has focus");
     assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
-    h.key_press(Key::Escape);
+    assert!(h.get_by_label(first_heading).is_focused());
+    h.key_press(Key::X);
     h.run();
-    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1, "Escape must not clear selection while a DRC heading has focus");
+    assert!(!h.state().views.active.board.tracks.tool, "Route track must not start while a DRC heading has focus");
+    assert!(h.get_by_label(first_heading).is_focused());
+    h.key_press(Key::M);
+    h.run();
+    assert!(!h.state().views.active.board.move_requested, "Move must not start while a DRC heading has focus");
+    assert!(h.get_by_label(first_heading).is_focused());
 
     // 5. Even if Next finding is rebound to Space, native Space activation wins on the focused heading.
     h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "Space", true).unwrap();
@@ -4090,14 +4096,12 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     assert!(matches!(h.state().dialog, Dialog::None));
 
     // Text-entry guard: Net field keeps F8 blocked.
-    click(&mut h, "Finding filters");
     h.get_by_role_and_label(Role::TextInput, "Net").focus();
     h.run();
     assert!(h.ctx.text_edit_focused());
     h.key_press(Key::F8);
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), before_space, "text entry blocks F8");
-    click(&mut h, "Finding filters");
 
     // Inactive view guard: a second board view cannot step via the first view's focused
     // heading or via an inactive-view shortcut call.
@@ -4121,7 +4125,7 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
 
     h.state_mut().activate_editor(&ctx, peer);
     assert!(!h.state().views.active.board.drc.has_fold_control_focus(&ctx), "peer must not accept owner's focused heading");
-    let _ = ctx.run_ui(
+    ctx.run_ui(
         egui::RawInput {
             focused: true,
             events: vec![egui::Event::Key { key: Key::F8, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
@@ -4133,7 +4137,9 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
             h.state_mut().shortcuts(&ctx, false, peer);
             h.state_mut().shortcuts(&ctx, false, owner);
         },
-    );
+    )
+    .textures_delta
+    .clear();
     assert_eq!(h.state().views.active.board.drc.focused(), None, "peer must not step while owner's heading owns focus");
 
     // Pending-work guard: while a DRC check is running, F8 does not step or clear
