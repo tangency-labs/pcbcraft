@@ -131,8 +131,12 @@ and component models as one AP242 STEP assembly, which SolidCraft's Insert STEP
 opens as a component per part. The caller supplies the models and binds each to
 a placed footprint with an alignment in the model frame. The board is one
 product at the identity, each used model one product written once, and each bound
-footprint one occurrence named `component:<footprint>` at the component pose
-in the board/1 frame:
+footprint one occurrence named by its reference designator at the component pose
+in the board/1 frame. A reference shared by another bound footprint is
+followed by the footprint ID (`R? (footprint-12)`); an empty reference is
+replaced by the footprint ID. `BoardAssembly::build_parts` takes models of several
+bodies each, and fixed parts (such as copper) placed once at the identity after
+the board:
 
 ```text
 P = T(x, −y, 0) · Rz(r) · S · A
@@ -140,14 +144,17 @@ S = I                         on the top side
 S = T(0, 0, −t) · Ry(180°)    on the bottom side
 ```
 
-A bottom part is turned over about Y, not mirrored. The assembly needs a
-declared finished thickness; no nominal value stands in for it. A footprint
+A bottom part is turned over about Y, not mirrored. A board without a Board
+Outline drawing is refused first (`AssemblyError::NoOutline`). The assembly
+needs a declared finished thickness; no nominal value stands in for it. A footprint
 without a binding is listed and gets no body. Unused models are ignored. The
 same input gives the same bytes. If a move leaves the substrate geometry
 unchanged, only the moved model occurrences change geometrically. Moving a
 footprint with drills can also move its openings in the substrate. Nothing is
 stored: the bound-model record, the Craft bridge exchange file and refreshing a
-linked board in place in SolidCraft are later work.
+linked board in place in SolidCraft are later work. The editor, CLI and MCP
+[board STEP export](../pcb/step-export.md) supply the bound models of a project
+to this builder.
 
 ### Later integrations
 
@@ -380,8 +387,19 @@ file listed under [Dependencies](../../ATTRIBUTION.md#dependencies) must include
 - **Size.** A probe outside this workspace measured about 9.5 MB added to a
   native release binary for a full kernel round trip. For the browser, measure the separate
   `pcbcraft-step_bg.wasm` asset under the intended optimization settings.
-- **Distance and viewing.** Body distance and a 3D view are not implemented
-  here. The substrate tessellation supplies geometry only.
+- **Body distance.** `pcbcraft_geometry::distance::minimum` takes two already
+  placed bodies in board nanometres. `against_reference` pairs a board and
+  its component occurrences with one read-only reference. Pass missing or
+  unsupported entries explicitly, including partial STEP imports. Use the
+  accepted occurrence transform once, not the display camera transform.
+  Constructed cuboids under signed axis permutations and translation have
+  analytic separation, contact or penetration and a closest pair. Other
+  bodies (including STEP imports and drilled boards) return estimates only:
+  10 µm chord meshes, triangle features and solid-angle containment for closed,
+  oriented shells. Sheet or inconsistent shell inputs cannot establish solid
+  containment. Above two million triangle pairs per query the estimate is
+  refused. Run these synchronous queries off the UI thread. Neither a mesh
+  estimate nor an error certifies clearance. This adds no viewer or rule UI.
 
 ## Planar adapter for zone fill
 

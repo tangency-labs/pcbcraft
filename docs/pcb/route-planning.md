@@ -708,6 +708,11 @@ coupled runs. `skew_nm` is the positive minus the negative length. It includes v
 when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.
 
+To see which bends of a routed pair add skew, measure it with
+[`pcb.measure_routes`](route-length.md#pair-bend-skew) and its `pair`: each bend both tracks take
+together reports its inner and outer length and the skew it adds, signed to the positive track,
+so mirrored bends cancel in the total.
+
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
 Not yet covered: blind and buried via pairs, routing around obstacles, and skew tuning between
 the members. To lengthen the whole pair, meander both tracks together with
@@ -814,7 +819,7 @@ sizes come from the command's defaults (net class at the start pads, else the bo
 via); there is no pair via-size field yet. The tool and its fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
 `routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
-`track`, `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+`track`, `via`, `pair`, `track_group`, `tune` ([Route › Tune length](length-tuning.md#tune-length-tool)), `follow_circle`, `radius` or null.
 
 ## Rounded corners
 
@@ -828,7 +833,9 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 - An arc lies inside its corner. Where it would come too near other copper or the board edge, or
   enter an area that forbids tracks, the router samples smaller radii from largest to smallest
   and refines the first clear result. A narrow gap between obstacles can fall between samples.
-  A distance that the sharp corner already fell short of does not count against the arc.
+  A distance that the sharp corner already fell short of does not count against the arc. One the
+  sharp corner kept counts even by a fraction of a nanometre, measured on the arc and its legs as
+  stored, so a rounded route passes the design check.
 - An arc never cuts away a joint: a via, a pad centre or the end of another track on a leg stays
   on the track.
 - A corner stays sharp where the width changes, where the path doubles back, where other copper ends
@@ -838,8 +845,8 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `vertex` (zero-based index into `points`) and position `at` where the radius
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
-radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
-refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
+radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops`
+uses the rounded path and keeps its new arcs. A board with teardrops refuses a corner radius on a route with a corner
 to round, as it does every arc edit; a straight route is added as drawn. A circular guide accepts `prefix.corner_radius_nm` for the tracks leading into its arc.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
@@ -898,7 +905,8 @@ a path.
   from its net classes or the board rules, so widths can differ within a bundle.
 - **Fans.** Each track joins its start, and its end, in at most two segments: a 45° leg and a
   straight one. The 45° legs go next to the pads, or next to the bundle when the pads are closer
-  together than the tracks. Where the pads do not leave room for `gap_nm`, the fans come closer
+  together than the tracks. Where a 45° leg would cross the pad beside it, as on a fine-pitch chip,
+  the tracks first run straight to the end of the longest pad. Where the pads do not leave room for `gap_nm`, the fans come closer
   than that, but never within clearance.
 - **Rounded bends.** `corner_radius_nm` turns every bend of the bundle into one arc per track about
   the same centre. The innermost track gets this radius and each other track as much more as it lies
