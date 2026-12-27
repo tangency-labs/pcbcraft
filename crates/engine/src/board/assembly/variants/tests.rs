@@ -2172,7 +2172,7 @@ fn export_variant_preserves_typed_command_errors() {
 
     let component = s.project().unwrap().components().next().unwrap().id();
     let symbol = s.project().unwrap().symbols().iter().find(|symbol| symbol.component_id() == component).unwrap().id();
-    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant": LITE, "population": {component: false}}));
-    apply(&mut s, crate::DELETE_SYMBOLS, json!({"symbols": [symbol]}));
+    populate(&mut s, LITE, json!({component: false}));
+    apply(&mut s, DELETE_SYMBOL, json!({"symbol": symbol}));
     assert!(matches!(s.project().unwrap().export_variant("Lite"), Err(CommandError::Unavailable(message)) if message.contains("Lite")));
 }
