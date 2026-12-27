@@ -821,6 +821,8 @@ impl Session {
             .collect();
         next.retire_components(removed)?;
         next.prune_junctions();
+        next.sheet_mut().connectivity = Arc::default();
+        next.named_graph = Arc::default();
         next.prune_part_group_memberships();
         next.numeric_id_high_water = Some(next.allocation_high_water().max(cursor.saturating_sub(1)));
         let next = validate_candidate(next)?;
