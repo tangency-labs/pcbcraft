@@ -232,24 +232,46 @@ impl Guide {
 
 /// Cache source candidates once per revision, then capture a visible circumference. The start
 /// and destination snap to existing copper, while the analytic solver calculates tangent joins.
-pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    state: &mut State,
+    input: Input<'_>,
+    routing: RoutingPreferences,
+) -> Interaction {
+    enum Action {
+        Resume,
+        Edit(ShapeAction),
+    }
+    let Input { view, active, hidden, source, enabled, popup_suspended, connectivity, per_net_remove_loops } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
             if MenuItem::new("Route normally").tool_icon(ToolIcon::Track).shortcut("X").enabled(!state.committing()).show(ui) {
-                return Some(true);
+                return Some(Action::Resume);
             }
-            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(false)
+            if state.radius.approaching() {
+                return shape_menu(ui, routing, &state.loop_toggle_key, per_net_remove_loops).map(Action::Edit);
+            }
+            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(Action::Edit(ShapeAction::Cancel))
         })
         .and_then(|menu| menu.inner);
-        if let Some(resume) = action {
-            if resume {
-                if let Err(error) = state.resume_route(view, source, layer) {
-                    out.error = Some(error);
+        if let Some(action) = action {
+            match action {
+                Action::Resume => {
+                    if let Err(error) = state.resume_route(view, source, layer, connectivity) {
+                        out.error = Some(error);
+                    }
                 }
-            } else {
-                state.escape();
+                Action::Edit(ShapeAction::Cancel) => {
+                    state.escape();
+                }
+                Action::Edit(toggle) => {
+                    out.toggle_auto_remove_loops = toggle == ShapeAction::ToggleAutoCleanup;
+                    out.toggle_remove_loops_with_vias = toggle == ShapeAction::ToggleRemoveLoopsWithVias;
+                    state.invalidate_preview_preparation();
+                }
             }
             return out;
         }
@@ -278,7 +300,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     if !enabled {
-        if popup_suspended && (state.preparation.committing() || state.planning.committing()) {
+        if (popup_suspended && (state.preparation.committing() || state.planning.committing())) || state.preparation.is_last_route_commit(source) {
             return out;
         }
         if guide.approaching {
@@ -308,7 +330,8 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     let Some((captured, _, circle)) = guide.selected.as_ref() else { return out };
-    let (point, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    let target = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true, None, None);
+    let (point, contact) = (target.point, target.contact);
     // A width change can invalidate a captured fractional radius even when rounding
     // the guide clearance to whole nanometres would put it back on the boundary.
     if let Some((_, radius)) = guide.offset
@@ -386,7 +409,9 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
             spec.to,
             state.bend(),
             (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-            clicked.then_some(planning::Action::CircleEntry),
+            clicked.then(|| planning::Action::CircleEntry {
+                remove_loops_modifier: routing.modifier_loop_removal && routing.remove_loops_modifier.matches(primary_release_modifiers(ui)),
+            }),
         );
         return out;
     }
@@ -517,7 +542,16 @@ mod tests {
         let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
         let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id.to_string();
         let hidden = BTreeSet::new();
-        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
+        let input = Input {
+            view,
+            active: Some(&layer),
+            hidden: &hidden,
+            source: Some(source),
+            enabled: true,
+            popup_suspended: false,
+            connectivity: None,
+            per_net_remove_loops: false,
+        };
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         let camera = Camera::default();
         let center = Point { x_nm: 0, y_nm: 0 };
@@ -554,7 +588,7 @@ mod tests {
                 let events = vec![egui::Event::PointerMoved(egui::pos2(600., 500.))];
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
                     let response = ui.allocate_rect(rect, egui::Sense::click());
-                    let result = super::super::interact(ui, &response, &camera, state, input);
+                    let result = super::super::interact(ui, &response, &camera, state, input, RoutingPreferences::default());
                     assert!(result.error.is_none());
                 });
                 output.textures_delta.clear();
@@ -669,7 +703,16 @@ mod tests {
         let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
         let layer = layer.to_string();
         let hidden = BTreeSet::new();
-        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
+        let input = Input {
+            view,
+            active: Some(&layer),
+            hidden: &hidden,
+            source: Some(source),
+            enabled: true,
+            popup_suspended: false,
+            connectivity: None,
+            per_net_remove_loops: false,
+        };
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
         let head = Point { x_nm: 1_000_000, y_nm: 0 };

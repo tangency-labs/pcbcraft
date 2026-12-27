@@ -2029,7 +2029,9 @@ fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
 /// Run frames until the released copper edit publishes or is refused, and return whether the
 /// release handed a new edit to copper preparation. A small board's job can start and finish
 /// within one frame, so the view's request count is compared rather than its busy state.
-fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
+/// Step until publication or refusal, panicking after 30 seconds. Return whether the
+/// release started another copper request while settling.
+pub(super) fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
     let requests = h.state().views.active.board.tracks.copper_requests();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -9538,7 +9540,13 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let mut h = routable();
-    let listed = crate::preferences::supplementary_shortcut_rows(&h.ctx, crate::Navigation::default(), &h.state().keymap, "Board");
+    let listed = crate::preferences::supplementary_shortcut_rows(
+        &h.ctx,
+        crate::Navigation::default(),
+        h.state().preferences.routing,
+        &h.state().keymap,
+        "Board",
+    );
     assert!(
         listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
         "expected Place next section (Shift+Click) in the Board shortcut rows"

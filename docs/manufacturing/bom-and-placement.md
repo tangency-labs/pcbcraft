@@ -55,8 +55,9 @@ with the table.
 board in one ZIP. The desktop asks where to save it and suggests
 `<project>-assembly.zip` (`<project>-<variant>-assembly.zip` for a variant); the
 browser requests one download. Agents call `pcb.export_assembly`, which returns the
-same files. The ZIP also holds `manifest.json`, with the size and SHA-256 of each
-file, as the fabrication ZIP does. Viewing or exporting changes nothing in the
+same files. The ZIP also holds `manifest.json`, with the size, SHA-256 of each file, and the
+canonical `origin_record` (`kind`, `at`, `units`, `axes` and the profile’s `bottom_side`) used for the placement coordinates, as the
+fabrication ZIP does. Viewing or exporting changes nothing in the
 project, its revision or its undo history.
 
 | File | Rows |
@@ -186,11 +187,15 @@ names are unique without regard to case; `Base` is reserved.
 
 **Analyze → Reports → Variants**, in both design workspaces, opens a table with one
 row per part: its reference, value, Base population and a column for each variant.
+The rows are the parts the BOM or the placement file can list, so power symbols and
+other parts excluded from the board, or from both the BOM and position files, have no
+row. A part a build does not fit keeps its row and reads **Not fitted**.
 Each build shows effective population (including when inherited from Base), field
 overrides and any substitute with its mapping check and electrical suitability.
 Hover over a shortened cell to see its full text. Click a row to locate its units
 and footprints in open views. **Export matrix CSV** writes all columns and rows in
-project order, regardless of table sorting, using the BOM's CSV quoting rules.
+the BOM's natural reference order (R2 before R10), regardless of table sorting, using
+the BOM's CSV quoting rules.
 
 In the schematic, choose **Schematic preview** to mark not-fitted parts and
 substitutes on that canvas. The build name stays on the canvas until you choose
@@ -438,7 +443,7 @@ sessions may run it, and `inspect: false` keeps the result.
 | `project.set_variant_overrides` | Sets `overrides`, an object of component ID to `null` (clear the part's overrides) or an object of field ID (`value`, `manufacturer`, `manufacturer_part_number`, `datasheet`, `description` or a custom field ID) to text or `null` (clear that override); `reference` and `footprint` are refused |
 | `project.set_variant_substitution` | Sets the substitute of `component` to `substitute`: `library`, `definition`, `definition_revision` and `definition_digest` with an optional `package` and `manufacturer`, as for placing the part; a `manufacturer` record needs its `manufacturer_digest`; `null` clears it |
 | `project.delete_variant` | Deletes `variant` |
-| `project.export_variant_matrix` | Read command with no parameters. Returns `revision` and `file` (`name`: `Variants.csv`, `encoding`: `utf-8`, `contents`: CSV text). Includes Base and all named builds, regardless of preview. A stale build refuses the export. |
+| `project.export_variant_matrix` | Read command with no parameters. Returns `revision` and `file` (`name`: `Variants.csv`, `encoding`: `utf-8`, `contents`: CSV text). One row per part the BOM or placement file can list, in natural reference order; power symbols and parts excluded from the board have no row. Includes Base and all named builds, regardless of preview. A stale build refuses the export. |
 | `project.inspect_variants` | Lists the project's variants with their explicit choices only, each with the part's reference (null for a deleted part, whose choice is also listed in `stale`); parts that follow Base are not listed, so a new variant has an empty `population`. Each variant also lists its `overrides` (`component`, `reference`, `fields`, `missing_fields`) and `substitutions` (`component`, `reference`, `part`, `package`, `manufacturer`, `mapping`: `mapping-compatible`, `not mapping-compatible` or `stale`, the first `mismatch`, and `electrical_suitability`: always `not verified`) |
 
 The six edits take `expected_revision`; none needs a board.

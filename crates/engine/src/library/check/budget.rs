@@ -20,7 +20,8 @@ use std::sync::{
 /// Findings add no unbacked work: each package with a symbol is charged for traversing its shared
 /// list of terminals, each distinct pad checked for coverage is charged,
 /// and repeated pads come from charged pads and map entries. A source is therefore charged at most
-/// 22 units per byte (about 738 M units at 32 MiB), and `measure_native_limit_*` asserts that.
+/// 22 units per byte (about 738 M units at 32 MiB) for this capture and mapping work;
+/// geometry evaluations separately charge path expansion, comparisons and boundary sweeps.
 ///
 /// Release measurements of full 32 MiB sources (the ignored `measure_native_limit_*` tests)
 /// charged 18.71 u/B for compact 1:1 terminal-to-pad maps, 16.41 for packages listing every pad
@@ -32,11 +33,9 @@ use std::sync::{
 /// 345,792 packages with long part identities. The measurement excludes the process baseline
 /// and the source text already held when the check begins.
 ///
-/// Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) admits
-/// every full 32 MiB native source, including desktop folder checks that cannot split a folder,
-/// and leaves at least 335 M units for drafts and referenced catalog definitions (roughly 900
-/// distinct 1,024-pad catalog footprints at about 375,000 units each), which bounds catalog
-/// fan-out amplification.
+/// Sizing the budget at `32 * MAX_SOURCE_BYTES` (`1,073,741,824` units) leaves
+/// room beyond capture and mapping for drafts, referenced catalog definitions and geometry.
+/// Dense geometry or catalog fan-out can exhaust the budget even when source bytes fit.
 pub(super) const MAX_WORK: usize = 32 * super::super::sources::MAX_SOURCE_BYTES;
 /// Upper bound on the estimated compact bytes of the findings a report lists. It bounds the
 /// listed rows, never the check: findings past it in report order are counted per rule but not
