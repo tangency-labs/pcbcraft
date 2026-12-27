@@ -784,8 +784,9 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     h.run();
     run_drc_to_completion(&mut h);
     h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.get_by_label("Collapse Properties").click();
     h.run();
-    h.set_size(egui::vec2(720.0, 420.0));
+    h.set_size(egui::vec2(720.0, 560.0));
     h.run();
     assert!(!h.state().views.active.board.pour_inspector.open);
     let narrow_entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
@@ -795,7 +796,13 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     h.key_press(egui::Key::Enter);
     h.run();
     assert!(h.state().views.active.board.pour_inspector.open);
-    assert!(h.state().views.active.camera.has_pending_frame(), "narrow pane opening Pour Inspector must keep deferred frame pending");
+    assert!(
+        h.state().views.active.camera.has_pending_frame(),
+        "narrow pane opening Pour Inspector must keep deferred frame pending (pi={:?}, drc={:?}, cards={:?})",
+        h.state().views.active.board.pour_inspector.rect,
+        h.state().views.active.board.drc.rect,
+        h.state().views.active.canvas_cards
+    );
     assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "narrow pane must display deferred-frame cue");
     h.set_size(egui::vec2(1600.0, 900.0));
     h.run();
