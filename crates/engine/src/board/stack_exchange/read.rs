@@ -4,6 +4,7 @@ use super::{
     Import, ReportedProperty,
     decimal::{length_scale, scaled},
     material_spec_id,
+    write::{dielectric_name, material_refs},
     xml::MAX_XML_BYTES,
 };
 use crate::{
@@ -133,6 +134,14 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     let mut remaining_name_bytes = MAX_REPORTED_NAME_BYTES;
     let mut strata = Vec::new();
     let mut copper_weights = BTreeMap::new();
+    // Copper identity follows the same exact name match used when constructing the new catalog.
+    let same_boundary = |index: usize| {
+        let Some(Stratum::Copper { layer, .. }) = current.stackup().strata.get(index) else {
+            return false;
+        };
+        let name = physical.get(index).and_then(|(_, node, _)| node.attribute("name"));
+        current.layers().iter().any(|old| old.id == *layer && Some(old.name.as_str()) == name)
+    };
     for (position, (entry, layer, function)) in physical.iter().enumerate() {
         let name = layer.attribute("name").ok_or_else(|| invalid("IPC-2581 physical layer name is missing"))?;
         let thickness = dimension(*entry, "thickness", units, &mut warnings)?;
@@ -194,11 +203,14 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
                     return Err(invalid("IPC-2581 material references exceed native catalog limits"));
                 }
                 let spec = *specs.get(key).ok_or_else(|| invalid("IPC-2581 material specification reference is unresolved"))?;
-                let product = children(spec, "Dielectric")
+                let mut products = children(spec, "Dielectric")
                     .filter(|n| n.attribute("type") == Some("PRODUCT_NAME"))
                     .flat_map(|n| children(n, "Property"))
-                    .find_map(|n| n.attribute("text"))
-                    .unwrap_or(key);
+                    .filter_map(|n| n.attribute("text"));
+                let product = products.next().unwrap_or(key);
+                if products.any(|other| other != product) {
+                    return Err(invalid("conflicting IPC-2581 dielectric product names"));
+                }
                 validate_name(product).map_err(CommandError::InvalidParams)?;
                 let properties = properties(spec)?;
                 let matching = current
@@ -248,27 +260,22 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
                 Some(Stratum::Dielectric { id, .. }) => *id,
                 _ => crate::fresh_id()?,
             };
-            let candidate = Stratum::Dielectric { id, material: None, construction, thickness_nm: thickness, thickness_tolerance_nm: tolerance };
-            let unchanged = match (old, &candidate) {
-                (
-                    Some(Stratum::Dielectric { thickness_nm: a, thickness_tolerance_nm: at, construction: ac, .. }),
-                    Stratum::Dielectric { thickness_nm: b, thickness_tolerance_nm: bt, construction: bc, .. },
-                ) => {
-                    a == b
-                        && at == bt
-                        && ac.is_some()
-                        && ((construction_refs(ac.as_ref()) == construction_refs(bc.as_ref())
-                            && refs.len() <= 1
-                            && refs.iter().all(|spec| spec.exact.is_some()))
-                            || (*function == "DIELPREG"
-                                && construction_refs(ac.as_ref()).0 == 2
-                                && refs.iter().all(|spec| spec.exact.is_some())
-                                && construction_refs(ac.as_ref()).1.into_iter().collect::<BTreeSet<_>>()
-                                    == refs.iter().filter_map(|spec| spec.exact).collect()))
-                }
-                _ => false,
-            };
-            strata.push(if unchanged { old.cloned().ok_or_else(|| invalid("missing existing dielectric"))? } else { candidate });
+            // Empty SpecRef lists alone say nothing about native glass, labels or ply recipes.
+            // Retain those only for the same exported gap between the same ordered copper layers.
+            if let Some(existing @ Stratum::Dielectric { thickness_nm, thickness_tolerance_nm, construction: Some(stock), .. }) = old
+                && thickness.is_some()
+                && thickness == *thickness_nm
+                && tolerance.is_some()
+                && tolerance == *thickness_tolerance_nm
+                && name == dielectric_name(current, position)
+                && same_boundary(position - 1)
+                && same_boundary(position + 1)
+                && same_stock(stock, function, &refs)
+            {
+                strata.push(existing.clone());
+            } else {
+                strata.push(Stratum::Dielectric { id, material: None, construction, thickness_nm: thickness, thickness_tolerance_nm: tolerance });
+            }
         }
     }
     let mut candidate = json!(current);
@@ -562,13 +569,13 @@ fn property_keys(material: &Material) -> Vec<(&str, i64, Option<u64>, Option<TgM
     keys
 }
 
-/// Compare construction kinds and material references without inventing ply dimensions or counts.
-fn construction_refs(construction: Option<&Construction>) -> (u8, Vec<MaterialRef>) {
-    match construction {
-        Some(Construction::Core { material, .. }) => (1, material.iter().copied().collect()),
-        Some(Construction::Prepreg { plies }) => (2, plies.iter().filter_map(|p| p.material).collect()),
-        None => (0, Vec::new()),
+/// Match the writer's construction kind and distinct pinned references, not a guessed ply count.
+fn same_stock(stock: &Construction, function: &str, refs: &[DielectricSpec<'_>]) -> bool {
+    if !matches!((stock, function), (Construction::Core { .. }, "DIELCORE") | (Construction::Prepreg { .. }, "DIELPREG")) {
+        return false;
     }
+    let mut expected = material_refs(Some(stock));
+    refs.len() == expected.len() && refs.iter().all(|spec| spec.exact.is_some_and(|key| expected.remove(&key)))
 }
 
 /// Refusals contain no input XML, private names, paths or parser excerpts.

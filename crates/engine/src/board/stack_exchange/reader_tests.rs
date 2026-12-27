@@ -4,7 +4,7 @@ use super::{export, import, step_filter::without_steps, tests::fixture, xml::MAX
 use crate::{
     CommandError,
     board::{
-        materials::{Construction, Material},
+        materials::{Construction, Material, PrepregPly},
         setup::{BoardSetup, LayerPurpose, Stratum},
     },
 };
@@ -167,6 +167,28 @@ fn material_product_name_is_validated_before_building_reports() {
     let invalid_name = "板".repeat(81);
     let invalid = xml.replace("Synthetic laminate", &invalid_name).replace("value=\"4.200001\"", "value=\"invalid\"");
     assert!(matches!(import(setup, &invalid, None), Err(CommandError::InvalidParams(message)) if message.contains("material name requires")));
+}
+
+/// Repeated identical names agree, and an unnamed foreign product still falls back to its Spec key.
+#[test]
+fn dielectric_product_identity_is_consistent_across_blocks() {
+    let session = fixture();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+    let property = r#"<Property text="Synthetic laminate"/>"#;
+    let block = format!("<Dielectric type=\"PRODUCT_NAME\">\n{property}\n</Dielectric>");
+    assert!(xml.contains(&block));
+    for repeated in [xml.replace(property, &property.repeat(2)), xml.replace(&block, &block.repeat(2))] {
+        let imported = import(setup, &repeated, None).unwrap();
+        assert_eq!(&imported.setup, setup);
+        assert!(imported.reported_properties.is_empty());
+    }
+    let key = super::material_spec_id(setup.materials()[0].reference());
+    let unnamed = xml.replace(&key, "external-stock").replace(&block, "");
+    let imported = import(setup, &unnamed, None).unwrap();
+    assert_eq!(imported.reported_properties.len(), 3);
+    assert!(imported.reported_properties.iter().all(|p| p.material == "external-stock"));
+    assert!(imported.setup.materials().iter().any(|m| m.name == "external-stock" && m.dielectric.is_empty()));
 }
 
 /// Interpret only recognized XML boolean spellings at both levels, including when thickness is missing.
@@ -424,6 +446,45 @@ fn foreign_dielectrics_do_not_inherit_legacy_material_or_glass_construction() {
                 assert_eq!(*thickness_tolerance_nm, None);
             }
             other => panic!("expected dielectric stratum for {label}, got {other:?}"),
+        }
+    }
+}
+
+/// Equal dimensions and empty reference lists do not identify a gap. A pinned material can still
+/// attach to a replacement core, but neither glass details nor an old ply recipe travel with it.
+#[test]
+fn native_dielectric_details_require_the_same_gap_and_both_copper_boundaries() {
+    let session = fixture();
+    let base = session.project().unwrap().board_setup().unwrap();
+    for material in [None, Some(base.materials()[0].reference())] {
+        let core = Construction::Core { material, glass_construction: Some("7628".into()) };
+        let mut ply = PrepregPly::new().unwrap();
+        ply.material = material;
+        ply.glass_style = Some("1080".into());
+        ply.resin_content_ppm = Some(550_000);
+        let prepreg = Construction::Prepreg { plies: vec![ply] };
+        for (stock, expected) in [(core, Some(Construction::Core { material, glass_construction: None })), (prepreg, None)] {
+            let mut value = json!(base);
+            let gap = &mut value["stackup"]["strata"][1];
+            gap["material"] = json!("Old FR4");
+            gap["construction"] = json!(stock);
+            let setup: BoardSetup = serde_json::from_value(value).unwrap();
+            let xml = export(&setup, "2026-01-01T00:00:00Z").unwrap().xml;
+            assert_eq!(import(&setup, &xml, None).unwrap().setup, setup);
+            let top = xml.replace("\"Top\"", "\"New top\"");
+            let inner = xml.replace("\"Inner 1\"", "\"New inner\"");
+            let both = top.replace("\"Inner 1\"", "\"New inner\"");
+            for changed in [top, inner, both, xml.replace("dielectric-1", "D1")] {
+                let imported = import(&setup, &changed, None).unwrap();
+                let gap = &imported.setup.stackup().strata[1];
+                let Stratum::Dielectric { material, construction, thickness_nm, thickness_tolerance_nm, .. } = gap else {
+                    panic!("expected a dielectric gap");
+                };
+                assert_eq!(*material, None);
+                assert_eq!(*construction, expected);
+                assert_eq!(*thickness_nm, Some(200_003));
+                assert_eq!(*thickness_tolerance_nm, Some(1001));
+            }
         }
     }
 }

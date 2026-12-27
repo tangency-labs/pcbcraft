@@ -65,8 +65,17 @@ including escaped attributes and closing markup.
 An existing sourced material report survives our own export/re-import into the
 same setup when its exact pinned material revision, name and mapped values match.
 The writer uses a distinct `Spec`/`SpecRef` name for each pinned revision. Its original
-basis, source and conditions are retained, not reconstructed from XML. This is not
-a general lossless native import promise. External Dk, Df and Tg without a stated
+basis, source and conditions are retained, not reconstructed from XML. Conflicting
+`PRODUCT_NAME` texts within one referenced dielectric `Spec` cause refusal, even
+across separate `Dielectric` elements. Identical repeats are accepted; absent
+text falls back to the `Spec` name.
+
+Native dielectric labels, glass details and ply recipes can be retained only
+when the gap matches its exported name and position, both adjacent copper names
+in order, specified thickness and tolerance, construction kind and exact material
+references. Matching dimensions and two empty reference lists alone are not
+evidence of the same gap. This is not a general lossless native import promise.
+External Dk, Df and Tg without a stated
 basis remain in `reported_properties` with a warning. **Such values are reported,
 not stored.** A single material specification referenced by a core can add a
 name-only catalog entry. Re-import reuses a matching name-only IPC-2581 entry,

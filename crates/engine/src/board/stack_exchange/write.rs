@@ -187,7 +187,7 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
 }
 
 /// Generated dielectric names never collide with an authored copper layer name.
-fn dielectric_name(setup: &BoardSetup, index: usize) -> String {
+pub(super) fn dielectric_name(setup: &BoardSetup, index: usize) -> String {
     let mut name = format!("dielectric-{index}");
     while setup.layers().iter().any(|layer| layer.name == name) {
         name.push('-');
@@ -205,7 +205,7 @@ fn group_name(used: &BTreeSet<String>) -> String {
 }
 
 /// Keep references ordered and unique without treating mixed ply materials as one effective material.
-fn material_refs(construction: Option<&Construction>) -> BTreeSet<MaterialRef> {
+pub(super) fn material_refs(construction: Option<&Construction>) -> BTreeSet<MaterialRef> {
     match construction {
         Some(Construction::Core { material, .. }) => material.iter().copied().collect(),
         Some(Construction::Prepreg { plies }) => plies.iter().filter_map(|p| p.material).collect(),

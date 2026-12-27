@@ -230,6 +230,34 @@ fn invalid_exchange_requests_preserve_authority_and_cancel_revokes_it() {
     assert_eq!(session.inspect(), before);
 }
 
+/// Neither matching a pinned revision nor creating a placeholder can choose between two product names.
+#[test]
+fn conflicting_dielectric_products_preserve_prior_preview_authority() {
+    let mut session = fixture();
+    let xml = exported(&mut session);
+    let reviewed = preview(&mut session, &thicker(&xml));
+    let revision = session.revision();
+    let snapshot = session.snapshot().unwrap();
+    let before = session.inspect();
+    let key = super::material_spec_id(snapshot.board_setup().unwrap().materials()[0].reference());
+    let original = r#"<Property text="Synthetic laminate"/>"#;
+    let other = r#"<Property text="Different stock"/>"#;
+    let separate = r#"</Dielectric><Dielectric type="PRODUCT_NAME">"#;
+    for source in [xml.replace(&key, "external-stock"), xml] {
+        for separator in ["", separate] {
+            for (first, second) in [(original, other), (other, original)] {
+                let changed = source.replace(original, &format!("{first}{separator}{second}"));
+                let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml":changed,"expected_revision":revision})).unwrap_err();
+                assert_eq!(error, CommandError::InvalidParams("conflicting IPC-2581 dielectric product names".into()));
+                assert_eq!(json!(session.board_setup_preview().unwrap()), reviewed["board_setup_preview"]);
+                assert_eq!(session.inspect(), before);
+                assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+            }
+        }
+    }
+    assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
+}
+
 /// Open the same exportable six-layer snapshot in a read-only reader and an unrestricted control.
 fn reader_and_control() -> (Session, Session, Arc<crate::Project>) {
     let snapshot = fixture().snapshot().unwrap();
