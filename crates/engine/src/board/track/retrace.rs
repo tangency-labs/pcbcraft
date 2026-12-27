@@ -840,9 +840,10 @@ impl<'a> ParallelGuard<'a> {
         let after = self.runs(&widths).await?;
         let Some(finding) = worse_runs(&self.before, &after).first().and_then(|run| after.get(run)) else { return Ok(None) };
         let own = &self.query.objects()[rows[index].source].intended_nets;
-        let other = finding.items.iter().find(|item| {
-            self.query.objects().iter().any(|obj| obj.kind == ObjectKind::Track && obj.name == **item && &obj.intended_nets != own)
-        });
+        let other = finding
+            .items
+            .iter()
+            .find(|item| self.query.objects().iter().any(|obj| obj.kind == ObjectKind::Track && obj.name == **item && &obj.intended_nets != own));
         Ok(Some(Stop::new("parallel_run", other.map(String::as_str))))
     }
 
