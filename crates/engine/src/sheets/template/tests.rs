@@ -123,6 +123,45 @@ fn the_title_block_resolves_sheet_parameters() {
     assert_eq!(company.unknown, std::iter::once(0..13).collect::<Vec<_>>());
 }
 
+/// A title-block text may run up to the cell's ruled edge, or to the next text on its row such as
+/// `Date` after the revision, less half its size; zone markers keep their size without a room.
+#[test]
+fn title_block_texts_get_the_room_up_to_their_cell_edge() {
+    let s = titled_project();
+    let frame = s.project().unwrap().frame().unwrap();
+    // Zone markers come first and are centred; the row letter B is not the revision.
+    let room = |text: &str| frame.texts.iter().find(|t| t.text == text && t.align == Align::Left).unwrap().room_nm;
+    assert_eq!(room("Power supply"), Some(118_000_000 - 1_750_000), "the title spans the block");
+    assert_eq!(room("B"), Some(15_000_000 - 900_000), "the revision stops before Date");
+    assert_eq!(room("Sheet"), Some(10_000_000 - 700_000), "a label stops before its value");
+    assert!(frame.texts.iter().filter(|t| t.align == Align::Center).all(|t| t.room_nm.is_none()), "zone markers");
+}
+
+/// Fitting keeps a text that fits, prints a wider one smaller, and past the minimum size keeps
+/// the leading characters that fit with the ellipsis, dropping spaces before it.
+#[test]
+fn fit_shrinks_then_shortens_with_an_ellipsis() {
+    let text = |text: &str, room_nm| FrameText {
+        at: Point { x_nm: 0, y_nm: 0 },
+        size_nm: 2_000_000,
+        align: Align::Left,
+        style: TextStyle::Value,
+        text: text.into(),
+        unknown: Vec::new(),
+        room_nm,
+    };
+    // Every character is as wide as the text is tall.
+    let measure = |size: i64, text: &str| Ok::<_, ()>(size * text.chars().count() as i64);
+    let fit = |t: FrameText| t.fit("…", measure).unwrap();
+    assert_eq!(fit(text("abcd", None)), Fitted { size_nm: 2_000_000, text: "abcd".into(), shortened: false });
+    assert_eq!(fit(text("abcd", Some(8_000_000))), Fitted { size_nm: 2_000_000, text: "abcd".into(), shortened: false });
+    assert_eq!(fit(text("abcde", Some(8_000_000))), Fitted { size_nm: 1_600_000, text: "abcde".into(), shortened: false });
+    // 1.2 mm is the smallest size: 6 characters, the ellipsis one of them.
+    assert_eq!(fit(text("abcd efghij", Some(7_200_000))), Fitted { size_nm: 1_200_000, text: "abcd…".into(), shortened: true });
+    assert_eq!(fit(text("abcdefghijkl", Some(7_200_000))), Fitted { size_nm: 1_200_000, text: "abcde…".into(), shortened: true });
+    assert_eq!(fit(text("abc", Some(0))), Fitted { size_nm: 1_200_000, text: "…".into(), shortened: true });
+}
+
 /// New sheets get the Default frame; choosing none or Default again is one undo step each, a
 /// repeated choice changes nothing, the paper keeps its template, and unknown templates are
 /// refused without changing anything.

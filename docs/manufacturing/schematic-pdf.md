@@ -82,6 +82,11 @@ reader needs no installed font for this text. Pages with the same glyph-code
 assignment reuse a subset. Characters the face cannot draw appear as `?` while
 retaining their original search text.
 
+A title-block value too wide for its cell in this face, such as a long sheet
+name, prints smaller, down to 60 % of the template's size (at least 1 mm). Past
+that it is cut short and ends with `…`. A cell ends at the next ruled line or
+the next text on its row. Zone markers keep their size.
+
 ## Fitted parts and variants
 
 A part that the printed build does not fit is crossed out, and a note in the
