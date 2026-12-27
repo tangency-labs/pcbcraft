@@ -1601,3 +1601,13 @@ fn member_pairs_walk_the_whole_product_in_order() {
     assert!(walk(&[], &[2]).is_empty());
     assert!(walk(&[1], &[]).is_empty());
 }
+
+/// The command contract requires at least two track UUIDs for `pcb.propose_parallel_run_fix`
+/// without raising `minItems` on other commands that accept a single track.
+#[test]
+fn tracks_schema_requires_at_least_two_uuids_for_parallel_run_fix_only() {
+    let propose_schema = crate::command(PROPOSE_PARALLEL_RUN_FIX).unwrap().params_schema();
+    assert_eq!(propose_schema["properties"]["tracks"]["minItems"], json!(2));
+    let delete_schema = crate::command(crate::DELETE_TRACKS).unwrap().params_schema();
+    assert_eq!(delete_schema["properties"]["tracks"]["minItems"], json!(1));
+}

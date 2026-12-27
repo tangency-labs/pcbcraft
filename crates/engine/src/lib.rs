@@ -3017,6 +3017,7 @@ impl Command {
                 {"required": ["nets"], "not": {"required": ["tracks"]}},
                 {"required": ["tracks"], "not": {"required": ["nets"]}}
             ]);
+            schema["properties"]["tracks"]["minItems"] = json!(2);
         }
         schema
     }
