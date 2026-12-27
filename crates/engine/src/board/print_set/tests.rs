@@ -868,7 +868,7 @@ fn same_side_silkscreen_and_mask_layers_stay_separate_across_pages_and_copper() 
         .unwrap()
         .with_added_technical_layer("Extra mask".into(), LayerPurpose::Mask, Some(Side::Front))
         .unwrap();
-    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup,"resolve_existing_footprints":true}));
     let all = view(&s).layers();
     let silk_a = layers.silk;
     let silk_b = all.iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Front) && l.id != silk_a).unwrap().id;
@@ -962,7 +962,7 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
         .unwrap()
         .with_added_technical_layer("Extra fabrication".into(), LayerPurpose::Fabrication, Some(Side::Front))
         .unwrap();
-    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup,"resolve_existing_footprints":true}));
     // Add distinctive footprint layer_artwork on the mounting Fabrication layer (resolves to the first front Fabrication UUID).
     let mut snapshot = s.snapshot().unwrap();
     let board_data = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
@@ -979,7 +979,12 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
     }
     s.open_snapshot(snapshot);
 
-    let fabs: Vec<_> = view(&s).layers().into_iter().filter(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front)).map(|l| l.id).collect();
+    let fabs: Vec<_> = view(&s)
+        .layers()
+        .into_iter()
+        .filter(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front))
+        .map(|l| l.id)
+        .collect();
     assert_eq!(fabs.len(), 2);
     let (fab_primary, fab_secondary) = (fabs[0], fabs[1]);
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
