@@ -127,7 +127,9 @@ prevents fully detaching one or more selected pads, `lock_blocked` lists each
 affected group with its `net`, nullable `name`, selected `pads`, blocking
 `locked_tracks` and `locked_vias`, and any other `connected_pads` still joined
 to them. Set `dry_run: true` to preview the same `removed_by_net`, `kept_by_net` and `lock_blocked` without changing copper, revision, or Undo history.
-An unknown footprint returns `not_found`.
+An unknown footprint returns `not_found`. If the compact JSON report with
+`dry_run: false` (excluding `revision`) exceeds 15 MiB, both preview and apply
+return `cap_exceeded` before any edit, headless or live.
 See [Unroute a part](../pcb/unroute.md#unroute-a-part) for preservation rules.
 
 `pcb.escape_pads` takes `board`, `expected_revision` and an ordered list of

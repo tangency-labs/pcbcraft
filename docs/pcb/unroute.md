@@ -48,3 +48,8 @@ nonempty apply on any number of nets is one Undo step; an empty removal leaves
 the board and Undo history unchanged. Like `pcb.unroute_connection`, the
 command refuses boards with non-linear copper such as circular arcs or
 teardrops without modifying the board.
+
+To leave room for the revision and live MCP reply wrapper, both preview and
+apply check the compact JSON report with `dry_run: false`, before adding the
+revision. If it exceeds 15 MiB, both return `cap_exceeded` without changing
+copper, revision, or Undo history. Escaped names count each time they appear.
