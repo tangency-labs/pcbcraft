@@ -155,7 +155,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.windows == 'true'
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-windows-2025' || vars.CI_RUNNER_WINDOWS || 'windows-latest' }}
-    timeout-minutes: 150
+    # A cold standard Windows build took 129 minutes before the engine tests began.
+    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && 210 || 150 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_WINDOWS || '2' }}
     steps:
@@ -223,6 +224,11 @@ jobs:
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
+      - name: Reduce compiler work on standard Intel macOS runners
+        if: github.repository != 'tangency-labs/pcbcraft' && vars.CI_RUNNER_MACOS == 'macos-26-intel'
+        run: |
+          echo 'CARGO_PROFILE_CI_OPT_LEVEL=0' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
 
