@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 std::thread_local! {
     static RESERVE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RESERVE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REPORT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 /// Unroute copper leading from the pads of one placed footprint on an explicit board.
@@ -102,16 +103,23 @@ pub(super) async fn prepare(project: &Project, target: BoardTarget, params: &Val
             .await?;
         }
     }
-    Ok((
-        candidate.filter(|_| !dry_run),
-        json!({
-            "dry_run": dry_run,
-            "footprint": footprint,
-            "removed_by_net": removed_by_net,
-            "kept_by_net": kept_by_net,
-            "lock_blocked": lock_blocked,
-        }),
-    ))
+    // Budget the longer `false` spelling for both modes so a preview cannot fit by one
+    // byte when apply would fail. Leave 1 MiB for the revision and live reply envelope.
+    let mut report = json!({
+        "dry_run": false,
+        "footprint": footprint,
+        "removed_by_net": removed_by_net,
+        "kept_by_net": kept_by_net,
+        "lock_blocked": lock_blocked,
+    });
+    let budget = MERGE_REPORT_MAX_BYTES;
+    #[cfg(test)]
+    let budget = REPORT_BUDGET.get().unwrap_or(budget);
+    if !merge::report_fits(&report, budget) {
+        return Err(CommandError::CapExceeded(format!("the part unroute report would exceed {budget} bytes")));
+    }
+    report["dry_run"] = Value::Bool(dry_run);
+    Ok((candidate.filter(|_| !dry_run), report))
 }
 
 /// Resolve by intrinsic membership, never by the display name, and only walk islands

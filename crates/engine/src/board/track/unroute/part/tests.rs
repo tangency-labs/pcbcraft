@@ -86,6 +86,75 @@ fn unroute_part_keeps_board_local_via_and_far_track_but_removes_automatic_via() 
     }
 }
 
+/// The escaped local name appears in all three groups. Even a preview exactly one byte
+/// smaller than the apply report must refuse if the apply report would not fit.
+#[test]
+fn unroute_part_checks_escaped_report_size_before_publishing() {
+    use crate::board::local_nets::{LocalNets, Row};
+    let source = r#"(kicad_pcb (version 20260206)
+        (net 1 "joined")
+        (footprint "Original:Test" (layer "F.Cu") (at 0 0) (property "Reference" "R1")
+            (pad "1" smd circle (at 0 0) (size 1.2 1.2) (layers "F.Cu") (net "joined"))
+            (pad "2" smd circle (at 10 0) (size 1.2 1.2) (layers "F.Cu") (net "joined")))
+        (segment (start 0 0) (end 3 0) (width 0.25) (layer "F.Cu") (net 1))
+        (segment (start 10 0) (end 13 0) (width 0.25) (layer "F.Cu") (net 1)))"#;
+    let mut project = crate::kicad_import::board::import_standalone("Standalone", source, &mut |_| None).unwrap().project;
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+    let name = "\\".repeat(4096);
+    let mut rows = board.local_nets.rows().to_vec();
+    for row in &mut rows {
+        if let Row::Net { name: local, .. } = row {
+            local.clone_from(&name);
+        }
+    }
+    board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    let mut session = Session::default();
+    session.open_snapshot(project);
+    let board = view(&session);
+    let locked = board.tracks()[0].id;
+    let footprint = board.footprints().next().unwrap().id;
+    let board = board.target.board;
+    let lock = json!({"board":board,"tracks":[locked],"locked":true,"expected_revision":session.revision()});
+    session.apply(SET_COPPER_LOCKED, &lock).unwrap();
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let mut args = json!({"board":board,"footprint":footprint,"expected_revision":revision,"dry_run":true});
+    let mut expected = session.execute(UNROUTE_PART, &args).unwrap();
+    for key in ["removed_by_net", "kept_by_net", "lock_blocked"] {
+        assert_eq!(expected[key][0]["name"], name);
+    }
+    expected.as_object_mut().unwrap().remove("revision");
+    expected["dry_run"] = json!(false);
+    let size = serde_json::to_vec(&expected).unwrap().len();
+    let run = |session: &mut Session, args: &Value, budget| {
+        REPORT_BUDGET.set(Some(budget));
+        let result = session.execute(UNROUTE_PART, args);
+        REPORT_BUDGET.set(None);
+        result
+    };
+    for dry_run in [true, false] {
+        args["dry_run"] = json!(dry_run);
+        let error = run(&mut session, &args, size - 1).unwrap_err();
+        assert_eq!(error.code(), crate::error_codes::ErrorCode::CapExceeded);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), history);
+    }
+    for dry_run in [true, false] {
+        args["dry_run"] = json!(dry_run);
+        let report = run(&mut session, &args, size).unwrap();
+        expected["dry_run"] = json!(dry_run);
+        expected["revision"] = json!(revision + u64::from(!dry_run));
+        assert_eq!(report, expected);
+        assert_eq!(session.undo.len(), history.0 + usize::from(!dry_run));
+    }
+    assert_eq!(view(&session).tracks().len(), 1);
+    assert_eq!(view(&session).tracks()[0].id, locked);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), encode_documents(snapshot).unwrap());
+}
+
 #[test]
 fn unroute_part_reports_lock_even_when_unlocked_via_survives_on_retained_pad() {
     check_rescued_via(9_200_000, false);
