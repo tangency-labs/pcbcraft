@@ -224,10 +224,12 @@ jobs:
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
-      - name: Reduce compiler work on standard Intel macOS runners
+      - name: Limit concurrent tests on standard Intel macOS runners
         if: github.repository != 'tangency-labs/pcbcraft' && vars.CI_RUNNER_MACOS == 'macos-26-intel'
         run: |
-          echo 'CARGO_PROFILE_CI_OPT_LEVEL=0' >> "$GITHUB_ENV"
+          # Live MCP tests use real editor deadlines. Keep the CI profile's optimization
+          # and leave CPU time for the editor and its socket worker.
+          echo 'RUST_TEST_THREADS=2' >> "$GITHUB_ENV"
           echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace
