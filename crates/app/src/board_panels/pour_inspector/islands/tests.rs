@@ -487,11 +487,11 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(vis[0].x_nm <= top_entries[0].location.x_nm && top_entries[0].location.x_nm <= vis[1].x_nm);
     assert!(vis[0].y_nm <= top_entries[0].location.y_nm && top_entries[0].location.y_nm <= vis[1].y_nm);
 
-    // Narrow layout (Compact style, matching DRC's narrow-pane test): panels cover the entire
-    // narrow canvas -> defers frame with cue, then frames outside panels once widened!
+    // Narrow layout (Compact style with Properties closed so Pour Inspector covers 100% of the
+    // narrow 260px canvas): defers frame with cue, then frames outside panels once widened!
     h.state_mut().views.active.camera.set_mirrored(false);
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
-    run_drc_to_completion(&mut h);
+    h.state_mut().properties_open = false;
     h.set_size(egui::vec2(260.0, 420.0));
     h.run();
     assert!(h.state_mut().focus_pour_island(top_entries[1].target.clone(), true));
@@ -500,12 +500,16 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
         h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
         "narrow viewport covered by panels must defer frame and show cue"
     );
+    assert!(h.state().views.active.camera.has_pending_frame());
     h.set_size(egui::vec2(1400.0, 820.0));
     h.run();
     assert!(
         !h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
         "widening viewport must settle deferred frame and clear cue"
     );
+    let vis_after = h.state().views.active.camera.visible_bounds_nm().unwrap();
+    assert!(vis_after[0].x_nm <= top_entries[1].location.x_nm && top_entries[1].location.x_nm <= vis_after[1].x_nm);
+    assert!(vis_after[0].y_nm <= top_entries[1].location.y_nm && top_entries[1].location.y_nm <= vis_after[1].y_nm);
 
     // User stays completely free to arm Place Via manually while reviewing islands.
     h.state_mut().start_via();
