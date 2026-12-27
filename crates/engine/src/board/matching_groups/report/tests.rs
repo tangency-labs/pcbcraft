@@ -1455,3 +1455,488 @@ fn reassigned_pair_cannot_pass_by_counting_the_same_net_twice() {
     update(&mut reopened, nets[1].net);
     assert_eq!(report(&mut reopened)["status"], "pass");
 }
+
+// Design check findings. They are read from the same evaluation as the report above.
+
+/// A board whose one matching group gives each kind of matching group finding once: a net
+/// 1.5 mm longer than its reference against a 1 mm tolerance (length), a pair whose sides
+/// differ by 0.6 mm against a 0.2 mm skew limit (pair skew), and an unrouted net (unchecked).
+/// The design check's schema fixtures read it.
+pub(crate) fn report_board() -> Session {
+    let (mut session, nets) = pad_nets(5);
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_750_000);
+    route(&mut session, &nets[2], 3_000_000);
+    route(&mut session, &nets[3], 3_300_000);
+    let pair = make_pair(&mut session, nets[2].net, nets[3].net);
+    session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"DDR",
+            "members":[{"kind":"net","net":nets[0].net},{"kind":"net","net":nets[1].net},{"kind":"pair","pair":pair},{"kind":"net","net":nets[4].net}],
+            "reference":{"kind":"net","net":nets[0].net},"tolerance":{"kind":"relative_to_reference","length_nm":1_000_000},
+            "max_pair_skew_nm":200_000}),
+        )
+        .unwrap();
+    session
+}
+
+/// The matching group findings of a design check report, in report order.
+fn matching_findings(report: &Value) -> Vec<Value> {
+    report["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|finding| finding["kind"].as_str().is_some_and(|kind| kind.starts_with("matching_group_")))
+        .cloned()
+        .collect()
+}
+
+/// A length in millimetres as the findings print it.
+fn mm(nm: i64) -> String {
+    format!("{:.3} mm", nm as f64 / 1e6)
+}
+
+/// A member further from the reference than the tolerance is one design check finding that
+/// names the group, the member, its length, the target, the deviation and the tolerance, at one
+/// of the member's pads. The report fails the same member. The editor's resumable check lists
+/// the same findings as `pcb.check_design`.
+#[test]
+fn design_check_reports_a_member_outside_tolerance() {
+    let (mut session, nets) = two_nets();
+    let reference = route(&mut session, &nets[0], 3_000_000);
+    let long = route(&mut session, &nets[1], 4_500_000);
+    let group = create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
+    let deviation = long - reference;
+    assert!(deviation > 1_000_000);
+
+    let reply = session.execute(crate::board::drc::CHECK_DESIGN, &json!({})).unwrap();
+    let report = &reply["design_check"];
+    let found = matching_findings(report);
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let finding = &found[0];
+    assert_eq!(finding["kind"], "matching_group_length");
+    assert_eq!(finding["measure"], json!({"value":deviation,"limit":1_000_000}));
+    assert_eq!(report["counts"]["matching_group_length"], 1);
+    let message = finding["message"].as_str().unwrap();
+    let parts =
+        ["\"RGMII RX\"".to_owned(), "net ".into(), mm(long), format!("+{}", mm(deviation)), mm(reference), "the reference".into(), mm(1_000_000)];
+    for part in parts {
+        assert!(message.contains(part.as_str()), "{part:?} in {message}");
+    }
+    let at: Point = serde_json::from_value(finding["at"].clone()).unwrap();
+    assert!(nets[1].ends.contains(&at), "the finding points at a pad of the member: {at:?}");
+    let items: Vec<&str> = finding["items"].as_array().unwrap().iter().map(|item| item.as_str().unwrap()).collect();
+    assert_eq!(items.iter().filter(|item| item.starts_with("footprint-")).count(), 2, "both end pads: {items:?}");
+    assert!(items.len() > 2, "the routed tracks follow the pads: {items:?}");
+
+    let evaluated = &session.execute(REPORT, &json!({"group":group})).unwrap()["matching_group_report"]["groups"][0];
+    assert_eq!(row(evaluated, nets[1].net)["failures"], json!(["length"]), "the report fails the same member");
+
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    let mut steps = 0;
+    while !job.step(64) {
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    let editor = json!(job.take_report().unwrap());
+    assert_eq!(matching_findings(&editor), found, "the editor's check gives the same findings");
+}
+
+/// Two groups may share a name, so each finding also names its group's UUID, which
+/// `matching_groups.update` takes: two identical groups give one finding each, told apart only
+/// by that UUID.
+#[test]
+fn matching_group_findings_name_the_group_uuid() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 4_500_000);
+    let tolerance = json!({"kind":"relative_to_reference","length_nm":1_000_000});
+    let groups = [
+        create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), tolerance.clone()),
+        create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), tolerance),
+    ];
+
+    let found = matching_findings(&session.check_design(&json!({})).unwrap());
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert_eq!(found[0]["items"], found[1]["items"], "the findings name the same copper");
+    let messages: Vec<&str> = found.iter().map(|finding| finding["message"].as_str().unwrap()).collect();
+    for group in groups {
+        let prefix = format!("Matching group \"RGMII RX\" (id {group}): ");
+        assert_eq!(messages.iter().filter(|message| message.starts_with(&prefix)).count(), 1, "{prefix:?} in {messages:?}");
+    }
+}
+
+/// The pad centres the design check resolves together for its findings are the ones each
+/// placement gives when resolved alone, on a board with an accepted baseline; a pad or a
+/// placement that is gone is left out.
+#[test]
+fn matching_finding_pad_centres_match_single_lookups() {
+    use crate::board::matching_groups::findings::pad_centers;
+    let (session, _) = two_nets();
+    let board = view(&session);
+    assert!(session.project().unwrap().board.baseline.is_some(), "the fixture accepts a baseline");
+    let footprints: Vec<_> = board.footprints().collect();
+    let mut names: std::collections::BTreeSet<String> =
+        footprints.iter().flat_map(|footprint| footprint.pads.iter().map(|pad| format!("{}:{}", footprint.id, pad.number))).collect();
+    let pads = names.len();
+    names.insert("footprint-999999:1".into());
+    names.insert(format!("{}:missing", footprints[0].id));
+
+    let centers = pad_centers(board, &names);
+    assert_eq!(centers.len(), pads, "{centers:?}");
+    for (name, center) in &centers {
+        let (footprint, pad) = name.split_once(':').unwrap();
+        let alone = board.footprint(footprint).unwrap().pads.into_iter().find(|candidate| candidate.number == pad).unwrap();
+        assert_eq!(*center, alone.center, "{name}");
+    }
+}
+
+/// A group whose members are within tolerance gives no finding. The board copper is prepared
+/// once for the groups, and not at all without them.
+#[test]
+fn design_check_passes_members_within_tolerance() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_200_000);
+    let prepared = || crate::board::power::voltage_drop::graph::PREPARED.with(std::cell::Cell::get);
+    let start = prepared();
+    let without = session.check_design(&json!({})).unwrap();
+    let baseline = prepared() - start;
+    assert!(matching_findings(&without).is_empty());
+
+    create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":1_000_000}));
+    let start = prepared();
+    let with = session.check_design(&json!({})).unwrap();
+    assert_eq!(prepared() - start, baseline + 1, "the groups share one copper preparation");
+    assert!(matching_findings(&with).is_empty(), "{:#?}", matching_findings(&with));
+    assert_eq!(with["total"], without["total"]);
+}
+
+/// A pair member over the group's skew limit is a skew finding with its signed skew and the
+/// limit, apart from the length check, which it passes.
+#[test]
+fn design_check_reports_pair_skew_over_the_limit() {
+    let (mut session, nets) = pad_nets(3);
+    let positive = route(&mut session, &nets[0], 3_000_000);
+    let negative = route(&mut session, &nets[1], 3_300_000);
+    route(&mut session, &nets[2], 3_150_000);
+    let pair = make_pair(&mut session, nets[0].net, nets[1].net);
+    session
+        .execute(
+            CREATE,
+            &json!({"expected_revision":session.revision(),"name":"USB","members":[{"kind":"net","net":nets[2].net},{"kind":"pair","pair":pair}],
+            "reference":{"kind":"net","net":nets[2].net},"tolerance":{"kind":"relative_to_reference","length_nm":100_000},
+            "max_pair_skew_nm":500_000}),
+        )
+        .unwrap();
+
+    let found = matching_findings(&session.check_design(&json!({})).unwrap());
+    assert_eq!(found.len(), 1, "{found:#?}");
+    let finding = &found[0];
+    assert_eq!(finding["kind"], "matching_group_pair_skew");
+    assert_eq!(finding["measure"], json!({"value":negative - positive,"limit":500_000}));
+    let message = finding["message"].as_str().unwrap();
+    for part in ["\"USB\"".to_owned(), "pair USB_D".into(), mm(positive - negative), mm(500_000)] {
+        assert!(message.contains(part.as_str()), "{part:?} in {message}");
+    }
+    assert_eq!(finding["items"].as_array().unwrap().iter().filter(|item| item.as_str().unwrap().starts_with("footprint-")).count(), 4);
+}
+
+/// An unrouted reference leaves the group without a target: the group and the member are each
+/// listed as unchecked with the reason, the routed member gets no verdict, and nothing passes.
+#[test]
+fn design_check_lists_unmeasured_members_and_unsettled_targets() {
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[1], 3_000_000);
+    create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
+
+    let report = session.check_design(&json!({})).unwrap();
+    let found = matching_findings(&report);
+    assert_eq!(found.len(), 2, "{found:#?}");
+    assert!(found.iter().all(|finding| finding["kind"] == "matching_group_unchecked"), "{found:#?}");
+    assert!(found.iter().all(|finding| finding.get("measure").is_none()));
+    let messages: Vec<&str> = found.iter().map(|finding| finding["message"].as_str().unwrap()).collect();
+    assert!(messages.iter().any(|message| message.contains("its reference net") && message.contains("no target")), "{messages:?}");
+    assert!(messages.iter().any(|message| message.contains("is not checked (not connected")), "{messages:?}");
+    assert_eq!(report["counts"]["matching_group_unchecked"], 2);
+}
+
+/// The findings follow the report's verdicts without copper: with no member measured an
+/// absolute group and each member are unchecked; with one member unmeasured only that member
+/// is, and measured members still waiting on it give no finding; a proven mismatch is a length
+/// finding even while another member is unmeasured.
+#[test]
+fn findings_follow_the_report_verdicts() {
+    use crate::board::drc::Kind::{MatchingGroupLength as Length, MatchingGroupUnchecked as Unchecked};
+    use crate::board::matching_groups::findings::group_findings;
+    let nets = [Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3)];
+    let length = |length_nm: Option<i64>| MemberLength {
+        name: Some("N".into()),
+        status: if length_nm.is_some() { "measured" } else { "not_connected" },
+        reasons: if length_nm.is_some() { Vec::new() } else { vec!["the pads are not joined".into()] },
+        pads: Vec::new(),
+        length_nm,
+        with_vias_nm: length_nm,
+        stubs: 0,
+        series_parts: Vec::new(),
+        objects: Vec::new(),
+        objects_complete: false,
+        nets: Vec::new(),
+        pair: None,
+        segments: Vec::new(),
+    };
+    let group = MatchingGroup {
+        id: Uuid::from_u128(9),
+        name: "lane".into(),
+        members: nets.iter().map(|net| Member::Net { net: *net }).collect(),
+        reference: None,
+        tolerance: Tolerance::Absolute { length_nm: 100 },
+        max_pair_skew_nm: None,
+    };
+    let findings = |lengths: [Option<i64>; 3]| {
+        let lengths: BTreeMap<Member, MemberLength> = nets.iter().zip(lengths).map(|(net, nm)| (Member::Net { net: *net }, length(nm))).collect();
+        let row = evaluate(&group, &lengths, &Default::default());
+        let mut found = Vec::new();
+        group_findings(&group, &row, &lengths, &|_: &str| -> Option<Point> { None }, &mut |finding: crate::board::drc::Violation| {
+            found.push(finding)
+        });
+        found
+    };
+    let kinds = |found: &Vec<crate::board::drc::Violation>| found.iter().map(|finding| finding.kind).collect::<Vec<_>>();
+
+    let none = findings([None, None, None]);
+    assert_eq!(kinds(&none), [Unchecked; 4]);
+    assert!(none[0].message.contains("no member is measured"), "{}", none[0].message);
+    assert!(none[0].message.starts_with("Matching group \"lane\" (id 00000000-0000-0000-0000-000000000009) is not checked"), "{}", none[0].message);
+    assert!(none[1].message.contains("not connected: the pads are not joined"), "{}", none[1].message);
+
+    assert_eq!(kinds(&findings([Some(1_000), Some(1_050), None])), [Unchecked]);
+    let proven = findings([Some(1_000), Some(1_200), None]);
+    assert_eq!(kinds(&proven), [Length, Unchecked]);
+    assert_eq!(proven[0].measure.map(|measure| (measure.value, measure.limit)), Some((200, 100)));
+    assert!(findings([Some(1_000), Some(1_050), Some(1_100)]).is_empty());
+}
+
+/// Route a net along the same three legs as [`route`], up by `rise`, across and down, as at
+/// least `pieces` collinear tracks of about equal length plus a 2 mm lead track at each pad,
+/// added in as many commands as the path point limit needs. The leads start at the pad
+/// centres as [`route`]'s tracks do and end well outside the 0.6 mm pad lands, so no piece
+/// end lies inside a land; each piece starts where the previous one ended and none doubles
+/// back. Returns the routed length.
+fn route_in_pieces(session: &mut Session, net: &PadNet, rise: i64, pieces: i64) -> i64 {
+    const LEAD: i64 = 2_000_000;
+    assert!(rise > 2 * LEAD, "the leads fit inside the rise");
+    let layer = copper_layers(session)[0];
+    let [a, b] = net.ends;
+    let top = a.y_nm.min(b.y_nm) - rise;
+    let corners = [
+        Point { x_nm: a.x_nm, y_nm: a.y_nm - LEAD },
+        Point { x_nm: a.x_nm, y_nm: top },
+        Point { x_nm: b.x_nm, y_nm: top },
+        Point { x_nm: b.x_nm, y_nm: b.y_nm - LEAD },
+    ];
+    let leg = |from: Point, to: Point| (to.x_nm - from.x_nm).abs() + (to.y_nm - from.y_nm).abs();
+    let middle: i64 = corners.windows(2).map(|pair| leg(pair[0], pair[1])).sum();
+    let mut points = vec![a, corners[0]];
+    for pair in corners.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let count = ((pieces * leg(from, to) + middle - 1) / middle).max(1);
+        for step in 1..=count {
+            points.push(Point { x_nm: from.x_nm + (to.x_nm - from.x_nm) * step / count, y_nm: from.y_nm + (to.y_nm - from.y_nm) * step / count });
+        }
+    }
+    points.push(b);
+    let mut start = 0;
+    while start + 1 < points.len() {
+        let end = (start + crate::board::track::MAX_PATH_POINTS - 1).min(points.len() - 1);
+        session
+            .apply(ADD_TRACKS, &json!({"layer":layer,"points":&points[start..=end],"width_nm":200_000,"expected_revision":session.revision()}))
+            .unwrap();
+        start = end;
+    }
+    middle + 2 * LEAD
+}
+
+/// A design check page can end on a matching group finding whatever the length of its route:
+/// the `next` cursor stays within `MAX_CURSOR_LEN` for a member routed as more than 400 tracks
+/// and for one routed as about ten, and the page after it lists exactly the rest of the
+/// findings, not stale, from both `pcb.check_design` and the editor's resumable check. An
+/// unrouted member keeps an unchecked finding after both length findings, so neither is last.
+#[test]
+fn design_check_pages_after_matching_findings_of_long_and_short_routes() {
+    let (mut session, nets) = pad_nets(4);
+    route(&mut session, &nets[0], 3_000_000);
+    // About 200 mm in 400 pieces keeps each track 0.5 mm long, more than twice its width.
+    route_in_pieces(&mut session, &nets[1], 100_000_000, 400);
+    route_in_pieces(&mut session, &nets[2], 10_000_000, 8);
+    let members: Vec<Uuid> = nets.iter().map(|net| net.net).collect();
+    create(&mut session, &members, Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
+
+    let full = session.check_design(&json!({})).unwrap();
+    let violations = full["violations"].as_array().unwrap();
+    assert_eq!(full["total"].as_u64(), Some(violations.len() as u64), "one page holds every finding");
+    let lengths: Vec<usize> =
+        violations.iter().enumerate().filter(|(_, finding)| finding["kind"] == "matching_group_length").map(|(index, _)| index).collect();
+    assert_eq!(lengths.len(), 2, "{:#?}", matching_findings(&full));
+    assert_eq!(full["counts"]["matching_group_unchecked"], 1, "{:#?}", matching_findings(&full));
+    let sizes: Vec<usize> = lengths.iter().map(|&index| violations[index]["items"].as_array().unwrap().len()).collect();
+    assert!(sizes.iter().any(|&size| size > 400), "a long route's finding lists its tracks: {sizes:?}");
+    assert!(sizes.iter().any(|&size| size < 20), "a short route's finding is short: {sizes:?}");
+
+    for index in lengths {
+        let first = session.check_design(&json!({"limit":index + 1})).unwrap();
+        assert_eq!(first["violations"].as_array().unwrap().last(), Some(&violations[index]), "the page ends on the matching finding");
+        let cursor = first["next"].as_str().expect("findings remain after it");
+        assert!(cursor.len() <= crate::board::drc::MAX_CURSOR_LEN, "cursor of {} bytes", cursor.len());
+        let params = json!({"after":cursor,"fingerprint":first["fingerprint"]});
+        let next = session.check_design(&params).unwrap();
+        assert_eq!(next["stale"], false, "the cursor's finding is found again: {next:#}");
+        assert_eq!(next["violations"].as_array().unwrap().as_slice(), &violations[index + 1..]);
+
+        let mut job = session.design_check_job(&params).unwrap();
+        let mut steps = 0;
+        while !job.step(64) {
+            steps += 1;
+            assert!(steps < 100_000);
+        }
+        assert_eq!(json!(job.take_report().unwrap()), next, "the editor's check lists the same page");
+    }
+}
+
+/// The editor's resumable check measures matching groups against the zone fill it captured,
+/// as its zone and connectivity phases do. A same-net zone outline covers one member's track
+/// but its minimum island area removes all of its fill, so the completed fill leaves the
+/// member measured while the outline alone would not. A peer that removes the pours after the
+/// zone phase changes what a new check finds, but not the running check.
+#[test]
+fn design_check_measures_against_its_captured_fill() {
+    use crate::board::zones::Options;
+    let (mut session, nets) = two_nets();
+    route(&mut session, &nets[0], 3_000_000);
+    route(&mut session, &nets[1], 3_000_000);
+    let [a, b] = nets[0].ends;
+    let (x, y) = ((a.x_nm + b.x_nm) / 2, a.y_nm.min(b.y_nm) - 3_000_000);
+    let layer = copper_layers(&session)[0];
+    let board = view(&session).target.board;
+    let edge = view(&session).layers().into_iter().find(|layer| layer.purpose == crate::board::setup::LayerPurpose::Outline).unwrap().id;
+    session
+        .apply(
+            crate::ADD_DRAWING,
+            &json!({"board":board,"layer":edge,"points":[
+                {"x_nm":-20_000_000,"y_nm":-20_000_000},{"x_nm":40_000_000,"y_nm":-20_000_000},
+                {"x_nm":40_000_000,"y_nm":20_000_000},{"x_nm":-20_000_000,"y_nm":20_000_000}],
+                "closed":true,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // The 2 mm square outline encloses 4 mm², so a 5 mm² limit removes all of its fill.
+    let options = Options { min_island_area_nm2: 5_000_000_000_000, ..Options::default() };
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":nets[0].net,"options":options,"points":[
+                {"x_nm":x - 1_000_000,"y_nm":y - 1_000_000},{"x_nm":x + 1_000_000,"y_nm":y - 1_000_000},
+                {"x_nm":x + 1_000_000,"y_nm":y + 1_000_000},{"x_nm":x - 1_000_000,"y_nm":y + 1_000_000}],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    create(&mut session, &[nets[0].net, nets[1].net], None, json!({"kind":"absolute","length_nm":1_000_000}));
+    session.apply(crate::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_some(), "the refill completed");
+    let filled = session.check_design(&json!({})).unwrap();
+    assert!(matching_findings(&filled).is_empty(), "the completed fill leaves the member clear: {:#?}", matching_findings(&filled));
+
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    while job.phase() <= 4 {
+        assert!(!job.step(64), "the check does not finish in its zone phase");
+    }
+    let mut peer = Session::default();
+    peer.open_snapshot(session.snapshot().unwrap());
+    peer.execute(crate::UNFILL_ZONES, &json!({})).unwrap();
+    assert!(view(&session).completed_zone_fill().is_none(), "the peer removed the pours");
+    let removed = matching_findings(&session.check_design(&json!({})).unwrap());
+    assert_eq!(removed.len(), 1, "a new check reads the outline: {removed:#?}");
+    assert_eq!(removed[0]["kind"], "matching_group_unchecked");
+
+    let mut steps = 0;
+    while !job.step(64) {
+        steps += 1;
+        assert!(steps < 100_000);
+    }
+    let editor = json!(job.take_report().unwrap());
+    assert_eq!(matching_findings(&editor), matching_findings(&filled), "the running check keeps its captured fill");
+}
+
+/// The editor's resumable check prepares the matching group copper in one step and then
+/// measures a bounded batch of members per step, so one poll does not measure every member.
+/// With the smallest budget each of the board's four distinct members takes its own step, and
+/// the report is the same as `pcb.check_design`'s, with each kind of matching group finding.
+#[test]
+fn design_check_job_measures_matching_groups_across_steps() {
+    let session = report_board();
+    let expected = session.check_design(&json!({})).unwrap();
+    let kinds: Vec<Value> = matching_findings(&expected).iter().map(|finding| finding["kind"].clone()).collect();
+    assert_eq!(kinds, ["matching_group_length", "matching_group_pair_skew", "matching_group_unchecked"], "{expected:#}");
+
+    let mut job = session.design_check_job(&json!({})).unwrap();
+    while job.phase() < 14 {
+        assert!(!job.step(1));
+    }
+    let mut steps = 0;
+    while !job.step(1) {
+        steps += 1;
+        assert_eq!(job.phase(), 14, "the matching group phase yields without finishing");
+        assert!(steps < 100, "the phase ends");
+    }
+    assert!(steps >= 4, "one step prepares the copper and each member but the last yields: {steps}");
+    assert_eq!(json!(job.take_report().unwrap()), expected);
+}
+
+/// An unmeasured matching group member leaves only the matching group checks incomplete. A
+/// waiver of another kind whose finding is gone stays `resolved` while the group lists an
+/// unchecked member, in `pcb.check_design` and the editor's resumable check, also on a page
+/// that ends before the unchecked finding.
+#[test]
+fn unchecked_matching_group_does_not_reopen_other_waivers() {
+    let (mut session, nets) = two_nets();
+    crate::board::drc::tests::outline_square(&mut session, -10, -10, 50);
+    route(&mut session, &nets[0], 3_000_000);
+    let at = Point { x_nm: 5_000_000, y_nm: 20_000_000 };
+    session.apply(crate::ADD_VIA, &json!({"at":at,"via_diameter_nm":600_000,"via_drill_nm":450_000,"expected_revision":session.revision()})).unwrap();
+    let via = view(&session).vias().iter().find(|via| via.at == at).unwrap().id.to_string();
+    let check = |session: &Session, params: Value| {
+        let report = session.check_design(&params).unwrap();
+        let mut job = session.design_check_job(&params).unwrap();
+        while !job.step(64) {}
+        assert_eq!(json!(job.take_report().unwrap()), report, "the editor's check agrees");
+        report
+    };
+    let first = check(&session, json!({}));
+    let ring = first["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["kind"] == "annular_ring" && finding["items"] == json!([via]))
+        .unwrap_or_else(|| panic!("the via's ring is below the rule: {first:#}"))
+        .clone();
+    let board = view(&session).target.board;
+    session
+        .apply(
+            crate::board::drc::waivers::WAIVE_FINDING,
+            &json!({"board":board,"finding":ring,"reason":"Reviewed","expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(crate::SET_VIA_SIZE, &json!({"vias":[via],"via_diameter_nm":1_000_000,"via_drill_nm":450_000,"expected_revision":session.revision()}))
+        .unwrap();
+    let status = |report: &Value| report["stale_waivers"][0]["status"].clone();
+    let resolved = check(&session, json!({}));
+    assert_eq!(status(&resolved), "resolved", "every check ran: {resolved:#}");
+
+    create(&mut session, &[nets[0].net, nets[1].net], Some(nets[0].net), json!({"kind":"relative_to_reference","length_nm":1_000_000}));
+    for params in [json!({}), json!({"limit":1})] {
+        let report = check(&session, params);
+        assert_eq!(report["counts"]["matching_group_unchecked"], 1, "{report:#}");
+        assert_eq!(status(&report), "resolved", "{report:#}");
+    }
+}
