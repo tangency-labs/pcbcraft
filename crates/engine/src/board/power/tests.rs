@@ -2428,3 +2428,41 @@ pub(crate) mod command {
         }
     }
 }
+
+/// Both classes round-trip an exact width, meet the target at the first sufficient nanometre,
+/// and reject zero rise, zero thickness and an unrepresentable width.
+#[test]
+fn inverse_width_is_minimal_for_both_layer_classes() {
+    for class in [CopperClass::Outer, CopperClass::Inner] {
+        let exact = ipc2221_capacity_a(500_000, 35_000, 10.0, class);
+        assert_eq!(width_min(exact, 10.0, 35_000, class), Some(500_000));
+        let width = width_min(1.0, 10.0, 35_000, class).unwrap();
+        assert!(ipc2221_capacity_a(width, 35_000, 10.0, class) >= 1.0);
+        assert!(ipc2221_capacity_a(width - 1, 35_000, 10.0, class) < 1.0);
+        assert_eq!(width_min(1.0, 0.0, 35_000, class), None);
+        assert_eq!(width_min(1.0, 10.0, 0, class), None);
+        assert_eq!(width_min(1e30, 10.0, 35_000, class), None);
+    }
+}
+
+/// 3 A at a 10 K rise on outer copper needs about 74.2 mil² (k = 0.048):
+/// 3 / (0.048 × 10^0.44) ≈ 22.69, and 22.69^(1/0.725) ≈ 74.16. Over 35 µm
+/// (1.378 mil) of stated copper that is about 53.8 mil, 1.367 mm; over a
+/// fictional 46 µm minimum finished thickness it is about 40.95 mil, 1.040 mm.
+#[test]
+fn three_amps_at_ten_kelvin_on_outer_copper_matches_the_hand_derivation() {
+    let within_one_percent = |actual: i64, expected: f64| (actual as f64 - expected).abs() <= expected * 0.01;
+    let mil = pcbcraft_units::NM_PER_MIL as f64;
+    let stated = width_min(3.0, 10.0, 35_000, CopperClass::Outer).unwrap();
+    assert!(within_one_percent(stated, 1_367_000.), "width over 35 µm was {stated} nm");
+    let area_mil_sq = stated as f64 / mil * (35_000. / mil);
+    assert!((area_mil_sq - 74.2).abs() < 0.1, "cross-section was {area_mil_sq} mil²");
+    let finished = width_min(3.0, 10.0, 46_000, CopperClass::Outer).unwrap();
+    assert_eq!(finished, 1_040_134, "width over 46 µm was {finished} nm");
+    // Thicker copper needs a narrower track for the same cross-section.
+    assert!(finished < stated);
+    // Inner copper has half the coefficient, so it needs 2^(1/0.725) ≈ 2.60 times the area.
+    let inner = width_min(3.0, 10.0, 35_000, CopperClass::Inner).unwrap();
+    let ratio = inner as f64 / stated as f64;
+    assert!((ratio - 2f64.powf(AREA_EXPONENT.recip())).abs() < 1e-3, "inner to outer ratio was {ratio}");
+}

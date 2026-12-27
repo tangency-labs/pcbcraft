@@ -166,6 +166,9 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::DecouplingDistance => "Decoupling distance",
         Kind::DecouplingUnavailable => "Decoupling tie not checked",
+        Kind::MatchingGroupLength => "Matching group length",
+        Kind::MatchingGroupPairSkew => "Matching group pair skew",
+        Kind::MatchingGroupUnchecked => "Matching group not checked",
         Kind::RuleArea => "Rule area",
         Kind::JumperNets => "Jumper joins nets",
     }

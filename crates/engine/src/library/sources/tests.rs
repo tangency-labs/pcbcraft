@@ -28,6 +28,57 @@ fn resistor_documents() -> Documents {
     ])
 }
 
+/// Local errors stop resolution before the later, footprint-dependent package loop can yield.
+#[test]
+fn cooperative_part_validation_meters_packages_and_maps_before_resolving_footprints() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+
+    let docs = resistor_documents();
+    let mut session = Session::default();
+    session.install_library_source("demo", Arc::new(NativeSource::load(&docs).unwrap())).unwrap();
+    let catalog = session.libraries();
+    let check = |part: PartDefinition, reason: &str, minimum: usize| {
+        let part = Arc::new(part);
+        let expected = catalog.validate_part(part.clone()).unwrap_err();
+        assert!(expected.contains(reason), "{expected}");
+        let meter = WorkMeter::default();
+        let mut future = std::pin::pin!(catalog.validate_part_cooperative(part, &meter));
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut yields = 0;
+        loop {
+            meter.set_budget(1);
+            match future.as_mut().poll(&mut cx) {
+                Poll::Pending => yields += 1,
+                Poll::Ready(Err(error)) => {
+                    assert_eq!(error, expected);
+                    assert!(yields >= minimum, "only {yields} yields before {error}");
+                    break;
+                }
+                Poll::Ready(Ok(_)) => panic!("expected {expected}"),
+            }
+        }
+    };
+
+    let mut part = PartDefinition::read(&docs["parts/resistor.json"]).unwrap();
+    let mut package = part.packages["0603"].clone();
+    // Even a single long row must yield before the duplicate at its end.
+    let pads = part.packages.get_mut("0603").unwrap().mapping.get_mut("1").unwrap();
+    *pads = (1..=1023).map(|i| i.to_string()).collect();
+    pads.push("1".into());
+    check(part.clone(), "mapped more than once", 32);
+
+    // Empty maps do no pad work, so only per-package charges can account for this pass.
+    part.format = crate::library::parts::PART_FORMAT.into();
+    part.symbol = None;
+    package.mapping.clear();
+    part.packages = (0..64).map(|i| (format!("pkg-{i:02}"), package.clone())).collect();
+    part.packages.get_mut("pkg-63").unwrap().unconnected_pads.push("1".into());
+    check(part, "without a symbol", 64);
+}
+
 fn git(docs: Documents) -> Arc<NativeSource> {
     let mut source = NativeSource::load(&docs).unwrap();
     source.set_git_origin(GitOrigin {
@@ -83,6 +134,55 @@ fn part_fetch_review_limit_survives_disconnects_and_counts_replacements_once() {
     session.install_library_source("folder", Arc::new(NativeSource::load(&symbols).unwrap())).unwrap();
     assert!(session.libraries().resolve_part(&reference).unwrap_err().contains("reviewed Git source"));
     assert!(session.libraries().placement_parts("parts-demo").is_empty());
+}
+
+#[test]
+fn resolve_part_cooperative_enforces_reviewed_closure_and_caches_digest() {
+    use std::{
+        future::Future,
+        task::{Context, Poll, Waker},
+    };
+    let resolve_coop = |catalog: &Catalog, reference: &Reference| -> Result<ResolvedPart, String> {
+        let meter = WorkMeter::default();
+        let mut future = std::pin::pin!(catalog.resolve_part_cooperative(reference, &meter));
+        let mut cx = Context::from_waker(Waker::noop());
+        loop {
+            meter.set_budget(1);
+            match future.as_mut().poll(&mut cx) {
+                Poll::Pending => continue,
+                Poll::Ready(result) => return result.cloned(),
+            }
+        }
+    };
+
+    let mut session = Session::default();
+    let mut parts = resistor_documents();
+    let symbols = Documents::from([
+        ("library.json".into(), parts["library.json"].clone()),
+        ("symbols/resistor.json".into(), parts.remove("symbols/resistor.json").unwrap()),
+    ]);
+    let offer = session.begin_part_fetch().preview(BTreeMap::from([("parts".into(), git(parts)), ("symbols".into(), git(symbols.clone()))])).unwrap();
+    let key = offer.parts()[0].clone();
+    session.accept_part_fetch(offer, &key).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let cold_sync = session.libraries().clone();
+    assert!(!session.libraries().part_is_cached(&reference));
+    let coop = resolve_coop(session.libraries(), &reference).unwrap();
+    assert!(session.libraries().part_is_cached(&reference));
+    let sync = cold_sync.resolve_part(&reference).unwrap();
+    assert!(coop.reviewed_digest.is_some());
+    assert_eq!(coop.reviewed_digest, sync.reviewed_digest);
+    assert_eq!(part_digest(&coop), part_digest(sync));
+
+    // Replacing the reviewed Git symbol provider with an identical folder copy must fail
+    // on the cooperative path too, never caching an unreviewed success.
+    session.execute(REMOVE, &json!({"source":"symbols"})).unwrap();
+    session.install_library_source("folder", Arc::new(NativeSource::load(&symbols).unwrap())).unwrap();
+    assert!(!session.libraries().part_is_cached(&reference));
+    let error = resolve_coop(session.libraries(), &reference).unwrap_err();
+    assert!(error.contains("reviewed Git source"), "{error}");
+    assert!(session.libraries().resolve_part(&reference).unwrap_err().contains("reviewed Git source"));
 }
 
 /// I2 No poisoning: once the provider loads, `good` validates alone with no alone-valid rival and
@@ -1304,7 +1404,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     let initial = Arc::new(NativeSource::load(&files).unwrap());
     catalog.install("personal", initial.clone()).unwrap();
     let existing_key = initial.items()[0].key.clone();
-    let existing_hex = format!("{:x}", initial.items()[0].digest);
+    let existing_hex = initial.items()[0].digest().to_owned();
 
     files.retain(|path, _| path == "library.json");
     record["revision"] = json!(MAX_FILES);
@@ -1351,7 +1451,7 @@ fn git_history_merge_enforces_revision_cap_on_manifest_only_snapshot() {
     assert_eq!(catalog.generation(), generation);
     assert!(Arc::ptr_eq(&catalog.sources["personal"], &snapshot));
     assert_eq!(catalog.observed["personal"].len(), MAX_FILES);
-    assert_eq!(catalog.observed["personal"].get(&existing_key), Some(&Some(initial.items()[0].digest)));
+    assert_eq!(catalog.observed["personal"].get(&existing_key), Some(&Some(*initial.items()[0].digest_bytes())));
 
     // A manifest-only Git snapshot introducing one distinct retained key exceeds MAX_FILES and
     // leaves the previous registration and generation unchanged.

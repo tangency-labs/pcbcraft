@@ -712,7 +712,7 @@ fn digest_zones(zones: &[Zone]) -> String {
     hasher.update(b"pcbcraft:census:zones:v2\0");
     hash_u64(&mut hasher, sorted.len() as u64);
     for zone in sorted {
-        let Zone { id, layers, net, points, holes, options } = zone;
+        let Zone { id, layers, net, points, holes, options, outline_tie } = zone;
         hasher.update(id.as_bytes());
         hash_u64(&mut hasher, layers.len() as u64);
         for layer in layers {
@@ -765,6 +765,7 @@ fn digest_zones(zones: &[Zone]) -> String {
             }
             None => hasher.update([0]),
         }
+        hash_opt_i64(&mut hasher, outline_tie.map(|tie| tie.pullback_nm));
     }
     finalize_hex(hasher)
 }

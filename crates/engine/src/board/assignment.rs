@@ -619,15 +619,16 @@ pub(crate) fn component_ids(value: &Value) -> Option<Vec<u64>> {
     if values.is_empty() || values.len() > crate::MAX_SYMBOLS {
         return None;
     }
-    let ids: Vec<_> = values
-        .iter()
-        .map(|value| {
-            let text = value.as_str()?;
-            let id = text.strip_prefix("component-")?.parse::<u64>().ok()?;
-            (id > 0 && text == format!("component-{id}")).then_some(id)
-        })
-        .collect::<Option<_>>()?;
+    let ids: Vec<_> = values.iter().map(parse_component_id).collect::<Option<_>>()?;
     (ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()).then_some(ids)
+}
+
+pub(crate) fn parse_component_id(value: &Value) -> Option<u64> {
+    let suffix = value.as_str()?.strip_prefix("component-")?;
+    if suffix.len() > 20 || !matches!(suffix.as_bytes().first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    suffix.parse().ok()
 }
 
 /// A group placement laid out before its anchor and rotation are applied.

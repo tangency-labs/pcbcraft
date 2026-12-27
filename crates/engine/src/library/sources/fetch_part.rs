@@ -188,8 +188,9 @@ impl PartPreview {
             if !git.valid() {
                 return Err(format!("Invalid Git provenance for {name}"));
             }
-            reviewed.insert(key, ReviewedRecord { source_id: id.clone(), git: git.clone(), file: item.file.clone(), digest: item.digest });
-            rows.push(format!("{name} · {id} @ {} · {} · {:x}", git.commit, item.file, item.digest));
+            let digest = *item.digest_bytes();
+            reviewed.insert(key, ReviewedRecord { source_id: id.clone(), git: git.clone(), file: item.file.clone(), digest });
+            rows.push(format!("{name} · {id} @ {} · {} · {}", git.commit, item.file, item.digest()));
         }
         for (id, package) in &resolved.definition.packages {
             rows.push(format!("Package {id}: {}/{} r{}", package.footprint.library, package.footprint.id, package.footprint.revision));

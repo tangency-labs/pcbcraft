@@ -216,13 +216,11 @@ fn draw(
     };
     if text.is_none_or(|text| text.visible) {
         let label_at = text.and_then(|t| t.offset).map_or_else(|| transform(offset), |offset| at + offset);
-        let align = text.map_or_else(
-            || {
-                if matches!(style, Style::Local | Style::Bus) {
-                    if rotation == 180 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
-                } else {
-                    Align2::CENTER_CENTER
-                }
+        let align = text.map_or(
+            if matches!(style, Style::Local | Style::Bus) {
+                if rotation == 180 { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }
+            } else {
+                Align2::CENTER_CENTER
             },
             |t| Align2([t.align, egui::Align::Center]),
         );
