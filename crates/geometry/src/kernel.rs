@@ -486,21 +486,26 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
         let placement_limit = limits.max_placements.map_or(MAX_PLACEMENTS, |limit| MAX_PLACEMENTS.min(limit as u64));
         let work_limit = BASE_EXPANSION_WORK.saturating_add((exchange.entities.len() as u64).saturating_mul(WORK_PER_ENTITY));
         // Enforce placement and work budgets before decoding any B-rep or calling `placed_bodies`.
-        let mut candidate_items: BTreeMap<u64, u64> = BTreeMap::new();
+        let mut candidate_items: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
         for representation in &structure.representations {
             for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
                 candidate_items.entry(item.entity).or_insert_with(|| {
-                    solidcore_step::topology::items(&exchange, item.entity).iter().filter(|id| item_parent.contains_key(id)).count() as u64
+                    solidcore_step::topology::items(&exchange, item.entity).into_iter().filter(|id| item_parent.contains_key(id)).collect()
                 });
             }
         }
-        let candidate_of = |entity: u64| candidate_items.get(&entity).copied().unwrap_or(0);
-        let pre_cost = Expansion::new(&structure, &candidate_of, work_limit).total().map_err(unreadable)?;
+        let candidate_of = |entity: u64| candidate_items.get(&entity).map_or(0, |ids| ids.len() as u64);
+        let mut pre_expansion = Expansion::new(&structure, &candidate_of, work_limit);
+        let pre_cost = pre_expansion.total().map_err(unreadable)?;
         if pre_cost.placements > placement_limit {
             return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
         }
         if pre_cost.work > work_limit {
             return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
+        }
+        let unplaced = unplaced_bodies(&structure, &pre_expansion, &candidate_items, item_parent.len());
+        if pre_cost.placements.saturating_add(unplaced) > placement_limit {
+            return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
         }
         if cancelled() {
             return Ok(None);
@@ -668,6 +673,28 @@ fn step_index(ex: &solidcore_step::p21::Exchange, batch: usize, cancelled: &dyn 
     Some(StepIndex { context, product })
 }
 
+/// Count candidate or decoded bodies (out of `total`) that no reached representation's body item emits.
+fn unplaced_bodies<T: Copy + Ord>(structure: &ProductStructure, expansion: &Expansion<'_>, items: &BTreeMap<u64, Vec<T>>, total: usize) -> u64 {
+    let mut visited = BTreeSet::new();
+    let mut reached = BTreeSet::new();
+    for (rep, representation) in structure.representations.iter().enumerate() {
+        if !expansion.reached_representation(rep) {
+            continue;
+        }
+        for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
+            if visited.insert(item.entity)
+                && let Some(bodies) = items.get(&item.entity)
+            {
+                reached.extend(bodies.iter().copied());
+            }
+        }
+        if reached.len() == total {
+            break;
+        }
+    }
+    total.saturating_sub(reached.len()) as u64
+}
+
 /// Expand placements from a pre-parsed product structure with explicit limits and cancellation.
 fn placements_bounded(
     exchange: &solidcore_step::p21::Exchange,
@@ -689,12 +716,17 @@ fn placements_bounded(
         }
     }
     let bodies_of = |entity: u64| bodies.get(&entity).map_or(0, |list| list.len() as u64);
-    let cost = Expansion::new(structure, &bodies_of, work_limit).total().map_err(unreadable)?;
+    let mut expansion = Expansion::new(structure, &bodies_of, work_limit);
+    let cost = expansion.total().map_err(unreadable)?;
     if cost.placements > placement_limit {
         return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
     }
     if cost.work > work_limit {
         return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
+    }
+    let unplaced = unplaced_bodies(structure, &expansion, &bodies, count);
+    if cost.placements.saturating_add(unplaced) > placement_limit {
+        return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
     }
     if cancelled() {
         return Ok(None);
@@ -906,6 +938,11 @@ impl<'a> Expansion<'a> {
             cost = cost.plus(self.definition(root, 0)?);
         }
         Ok(cost)
+    }
+
+    /// True when the walk reached `representation` from at least one root.
+    fn reached_representation(&self, representation: usize) -> bool {
+        matches!(self.representations.get(representation), Some(Node::Done(_)))
     }
 
     /// The cost of expanding `definition` once: one step, one for each representation its

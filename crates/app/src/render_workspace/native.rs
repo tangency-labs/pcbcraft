@@ -747,22 +747,39 @@ impl Worker {
         }
     }
 
-    /// True while an active STEP preview job is owned or an OS modal file dialog is still open.
+    /// True while a STEP preview worker thread has not exited (including a cancelled worker
+    /// finishing its current step) or an OS modal file dialog is still open.
     #[cfg(not(target_arch = "wasm32"))]
     fn enclosure_busy(&self) -> bool {
         self.enclosure.is_some() || self.picker_open.load(Ordering::Acquire)
     }
 
-    /// Cancel any active STEP preview job and release its slot immediately so another pane can
-    /// start a new preview while the stale worker exits at its next cancel checkpoint.
+    /// The in-flight STEP preview whose result is still wanted. Cancelled workers remain in
+    /// `self.enclosure` until exit so `enclosure_busy` bounds concurrent STEP import resources.
     #[cfg(not(target_arch = "wasm32"))]
-    fn cancel_enclosure(&mut self) {
-        if let Some(job) = self.enclosure.take() {
-            job.cancel();
+    fn active_enclosure(&self) -> Option<&enclosure::Job> {
+        self.enclosure.as_ref().filter(|job| !job.is_cancelled())
+    }
+
+    /// Reclaim a cancelled STEP preview slot once its background worker thread has exited.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reap_cancelled_enclosure(&mut self) {
+        if self.enclosure.as_ref().is_some_and(enclosure::Job::cancelled_exited) {
+            self.enclosure = None;
         }
     }
 
-    /// Cancel and release the active STEP preview job if it belongs to `view`.
+    /// Cancel any active STEP preview job. The worker slot stays occupied until the thread exits
+    /// so aggregate CPU and memory stay bounded to one STEP preview worker across all panes.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn cancel_enclosure(&mut self) {
+        if let Some(job) = &self.enclosure {
+            job.cancel();
+        }
+        self.reap_cancelled_enclosure();
+    }
+
+    /// Cancel the active STEP preview job if it belongs to `view`, keeping the slot until exit.
     #[cfg(not(target_arch = "wasm32"))]
     fn cancel_enclosure_for_view(&mut self, view: ViewId) {
         if self.enclosure.as_ref().is_some_and(|job| job.request.view == view) {
@@ -971,7 +988,7 @@ impl PcbApp {
     pub(crate) fn inspect_render_state(&self, state: &State) -> serde_json::Value {
         let progress = state.request.filter(|_| state.trace.pending).and_then(|request| self.render_worker.raytrace.progress(request));
         // The scene slot is unique to one pane's state, so another pane's import never matches.
-        let pending = self.render_worker.enclosure.as_ref().filter(|job| state.enclosure_request(job.request.view).as_ref() == Some(&job.request));
+        let pending = self.render_worker.active_enclosure().filter(|job| state.enclosure_request(job.request.view).as_ref() == Some(&job.request));
         state.inspect(progress, pending)
     }
 
@@ -1254,9 +1271,9 @@ impl PcbApp {
                 .is_some_and(|state| state.enclosure_request(request.view).as_ref() == Some(request))
     }
 
-    /// Cancel and release any invalidated STEP preview immediately so another pane can start
-    /// a new preview without waiting on obsolete decoding or tessellation. Rejection and
-    /// cancellation leave any existing reference intact.
+    /// Cancel any invalidated STEP preview and release the worker slot once its thread exits.
+    /// Cancelled results are discarded; rejection and cancellation leave any existing reference
+    /// intact.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_enclosure(&mut self, ctx: &Context) {
         // A hidden pane may survive a project replacement without drawing a frame.
@@ -1266,21 +1283,24 @@ impl PcbApp {
             }
         }
         let Some(job) = &self.render_worker.enclosure else { return };
-        if !self.enclosure_job_current(&job.request) {
-            self.render_worker.cancel_enclosure();
-            self.repaint_editors(ctx);
-            return;
+        let current = !job.is_cancelled() && self.enclosure_job_current(&job.request);
+        let newly_cancelled = !current && !job.is_cancelled();
+        if newly_cancelled {
+            job.cancel();
         }
         let result = match job.receiver.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Empty) => {
+                if newly_cancelled {
+                    self.repaint_editors(ctx);
+                }
+                return;
+            }
             Err(mpsc::TryRecvError::Disconnected) => Err("The STEP preview stopped before it completed.".into()),
         };
         let Some(job) = self.render_worker.enclosure.take() else { return };
         let request = job.request;
-        if self.enclosure_job_current(&request)
-            && let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
-        {
+        if current && let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut()) {
             match result {
                 Ok(Some(preview)) => state.replace_enclosure(Some(preview)),
                 Ok(None) => {}
@@ -1300,17 +1320,25 @@ impl PcbApp {
             return Err("Finish the current project operation before previewing a STEP file.".into());
         }
         let host = self.views.owner(view).ok_or("Choose a 3D render pane.")?;
-        let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
-        // A pane that has not painted since the project changed still names the old opening.
-        if state.sync_opening(&self.session) {
+        let opening_changed = {
+            let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+            // A pane that has not painted since the project changed still names the old opening.
+            state.sync_opening(&self.session)
+        };
+        if opening_changed {
             self.render_worker.cancel_enclosure_for_view(view);
         }
+        self.poll_enclosure(ctx);
         if self.render_worker.picker_open.load(Ordering::Acquire) {
             return Err("Close the open STEP file picker first.".into());
         }
-        if self.render_worker.enclosure_busy() {
+        if let Some(job) = &self.render_worker.enclosure {
+            if job.is_cancelled() {
+                return Err("The previous STEP preview is still stopping. Wait for it to finish before starting another.".into());
+            }
             return Err("Another STEP preview is still loading. Wait for it, or clear it in its pane.".into());
         }
+        let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
         let request = state
             .enclosure_request(view)
             .filter(|_| state.mesh.is_some())
@@ -1496,7 +1524,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let current_enclosure = state.enclosure_request(id);
         #[cfg(not(target_arch = "wasm32"))]
-        let pending_enclosure = self.render_worker.enclosure.as_ref().is_some_and(|job| Some(&job.request) == current_enclosure.as_ref());
+        let pending_enclosure = self.render_worker.active_enclosure().is_some_and(|job| Some(&job.request) == current_enclosure.as_ref());
         #[cfg(not(target_arch = "wasm32"))]
         let can_open = state.mesh.is_some() && !self.render_worker.enclosure_busy();
         #[cfg(not(target_arch = "wasm32"))]
@@ -2001,8 +2029,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             let enclosure_notice = state.enclosure_error.as_deref().map(|error| (error, false)).or_else(|| {
                 self.render_worker
-                    .enclosure
-                    .as_ref()
+                    .active_enclosure()
                     .filter(|job| Some(&job.request) == current_enclosure.as_ref())?
                     .progress
                     .message()
@@ -2578,7 +2605,7 @@ mod tests {
         state.enclosure_error = Some("Previous import failed".into());
         let request = state.enclosure_request(id).unwrap();
         assert!(app.enclosure_job_current(&request));
-        let (_sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Progress::new(&ctx, app.views.host, "test");
         app.render_worker.enclosure = Some(enclosure::Job { request: request.clone(), receiver, progress, cancel: Arc::clone(&cancel) });
@@ -2590,6 +2617,10 @@ mod tests {
         assert!(!app.enclosure_job_current(&request));
         app.poll_enclosure(&ctx);
         assert!(cancel.load(Ordering::Acquire));
+        // The slot stays held until the cancelled worker actually exits.
+        assert!(app.render_worker.enclosure_busy());
+        drop(sender);
+        app.poll_enclosure(&ctx);
         assert!(!app.render_worker.enclosure_busy());
         let state = app.views.active.render.as_ref().unwrap();
         assert!(state.enclosure.is_none());
@@ -2628,11 +2659,12 @@ mod tests {
         let state = h.state().views.active.render.as_ref().unwrap();
         let reopened = state.enclosure_request(id).unwrap();
         assert_eq!((reopened.view, reopened.target, reopened.root_revision), (original.view, original.target, original.root_revision));
-        // Leaving and reopening 3D cancels the stale job and immediately releases the slot.
+        // Leaving and reopening 3D cancels the stale job while keeping the slot until exit.
         assert!(cancel.load(Ordering::Acquire));
-        assert!(h.state().render_worker.enclosure.is_none());
+        assert!(h.state().render_worker.enclosure_busy());
 
-        assert!(sender.send(Ok(Some(preview))).is_err());
+        // Even if the cancelled worker finishes with a preview, the result is discarded and the slot is freed.
+        sender.send(Ok(Some(preview))).unwrap();
         h.state_mut().poll_enclosure(&ctx);
         assert!(h.state().render_worker.enclosure.is_none());
         let state = h.state().views.active.render.as_ref().unwrap();
@@ -2641,8 +2673,9 @@ mod tests {
         assert_ne!(state.enclosure_request(id).as_ref(), Some(&original));
     }
 
-    /// Clearing a reference or cancelling a pending import stops the stale background decode
-    /// worker at its next checkpoint and immediately frees the picker slot for another pane.
+    /// Clearing a reference cancels the background decode worker, holds the worker slot until
+    /// that obsolete thread exits so concurrent STEP imports cannot overlap, and then releases
+    /// the slot for another pane.
     #[test]
     fn step_enclosure_cancels_stalled_import_and_releases_slot_for_other_pane() {
         let mut h = harness();
@@ -2666,19 +2699,32 @@ mod tests {
         h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
         let pane_b = h.state().views.active.id();
         assert_ne!(pane_a, pane_b);
-        h.step();
+        wait_for_preview(&mut h);
         let host = h.state().views.host;
 
-        // Start a stalled replacement import on pane A (past the OS picker, in decode/tessellation).
+        let dir = tempfile::tempdir().unwrap();
+        let path_b = dir.path().join("ref_b.step");
+        let body_b = pcbcraft_geometry::Body::cuboid("RefB", [10_000_000, 0, 0], [8_000_000; 3]).unwrap();
+        std::fs::write(&path_b, pcbcraft_geometry::write_step("RefB", &[body_b]).unwrap()).unwrap();
+
+        // Start a replacement import on pane A blocked inside an uncancellable step until released.
         let req_a = h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure_request(pane_a).unwrap();
         let entered = Arc::new(AtomicBool::new(false));
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
         let entered_w = Arc::clone(&entered);
+        let saw_cancel_w = Arc::clone(&saw_cancel);
+        let release_w = Arc::clone(&release);
         let exited_w = Arc::clone(&exited);
         h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, req_a, move |cancel| {
             entered_w.store(true, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            saw_cancel_w.store(cancel.load(Ordering::Acquire), Ordering::Release);
+            while !release_w.load(Ordering::Acquire) && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(5));
             }
             exited_w.store(true, Ordering::Release);
@@ -2691,25 +2737,30 @@ mod tests {
         }
         assert!(h.state().render_worker.enclosure_busy());
 
-        // Clearing pane A invalidates the stalled replacement: the worker stops promptly and the
-        // picker slot is immediately available to pane B.
-        h.state_mut().views.view_mut(pane_a).unwrap().render.as_mut().unwrap().replace_enclosure(None);
-        h.state_mut().poll_enclosure(&ctx);
-        assert!(!h.state().render_worker.enclosure_busy());
+        // Clear STEP on pane A cancels the obsolete worker, immediately marks its result unwanted,
+        // and keeps the worker slot occupied until that thread exits.
+        h.state_mut().clear_step(&ctx, pane_a).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !exited.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "cancelled import worker did not exit promptly");
+        while !saw_cancel.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "clearing pane A did not cancel the worker");
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert!(h.state().render_worker.enclosure_busy());
+        assert!(h.state().render_worker.active_enclosure().is_none());
+        let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(refused.contains("still stopping"), "{refused}");
 
-        // Pane B can immediately start and complete its own STEP preview.
-        let req_b = h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure_request(pane_b).unwrap();
-        let body_b = pcbcraft_geometry::Body::cuboid("RefB", [10_000_000, 0, 0], [8_000_000; 3]).unwrap();
-        let bytes_b = pcbcraft_geometry::write_step("RefB", &[body_b]).unwrap();
-        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, req_b, move |cancel| {
-            pcbcraft_board_solid::enclosure::preview_cancellable(&bytes_b, StepPlacement::default(), &|| cancel.load(Ordering::Acquire))
-                .map(|value| value.map(Arc::new))
-        }));
+        // Once the cancelled worker exits, the slot is reclaimed and pane B can import.
+        release.store(true, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while h.state().render_worker.enclosure_busy() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "cancelled import worker slot was not released after exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(exited.load(Ordering::Acquire));
+
+        h.state_mut().preview_step(&ctx, pane_b, Some(path_b), false).unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         while h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_none() {
             h.state_mut().poll_enclosure(&ctx);
@@ -2748,10 +2799,10 @@ mod tests {
         // Ribbon tools are labelled for AccessKit by their tooltip; this one names the pending cancel.
         queue_click(&mut h, "Cancel the pending STEP preview");
         h.step();
-        assert!(!h.state().render_worker.enclosure_busy());
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !exited.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "Clear STEP did not cancel pending initial import");
+        while !exited.load(Ordering::Acquire) || h.state().render_worker.enclosure_busy() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "Clear STEP did not cancel pending initial import and release its slot");
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -2931,10 +2982,10 @@ mod tests {
         let other_board = BoardTarget { project: req2.target.project, board: Uuid::from_u128(req2.target.board.as_u128() ^ 1) };
         h.state_mut().views.active.render.as_mut().unwrap().set_target(other_board);
         h.state_mut().poll_enclosure(&ctx);
-        assert!(!h.state().render_worker.enclosure_busy());
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !exited.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "board switch did not cancel pending STEP import");
+        while !exited.load(Ordering::Acquire) || h.state().render_worker.enclosure_busy() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "board switch did not cancel pending STEP import and release its slot");
             std::thread::sleep(Duration::from_millis(5));
         }
     }

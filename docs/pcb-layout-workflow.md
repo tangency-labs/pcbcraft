@@ -303,7 +303,8 @@ the STEP file. The reference is rendered in both 3D modes. It is temporary:
 editing the document, undoing or redoing, or toggling layers does not cancel a
 pending STEP import, while **Clear STEP**, switching boards, leaving or
 reopening 3D, or opening another project removes it and cancels any pending
-import. Close an open file picker before starting another preview. Cancelled background
+import. Only one STEP preview worker runs at a time; wait for an open file picker
+to close or a cancelling worker to exit before starting another preview. Cancelled background
 threads stop between 64 KiB file read chunks, between bodies or occurrences,
 and in 1,024-triangle validation batches (an active STEP parse,
 per-body B-rep decode, or per-body tessellation call finishes before the thread
@@ -327,9 +328,11 @@ unbounded surfaces are ignored. The preview can't report a geometry type it
 doesn't recognize, or a product with no geometry in this file, such as a part
 kept in another file. On narrow panes
 the notice truncates to fit and hovering it shows the full detail. Files are limited
-to 8 MiB, 128 bodies or assembly occurrences, and 150,000 display triangles,
-enforced before full B-rep decoding, placement expansion, and mesh welding. The
-preview uses one reference color, not the file's materials.
+to 8 MiB and 128 bodies or assembly occurrences, enforced before full B-rep
+decoding and placement expansion. Display meshes are limited to 150,000 triangles
+across all occurrences, enforced during tessellation after placement transforms,
+with checks before and after mesh welding. The preview uses one reference color,
+not the file's materials.
 
 To refresh a linked SolidCraft assembly after
 saving an outline edit, see the [parametric outline exchange prototype](RFC/parametric-outline-prototype.md)

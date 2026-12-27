@@ -42,8 +42,10 @@ pub struct Preview {
 }
 
 /// Read and place all supported bodies, then tessellate them. Refuse the whole file if the
-/// reader reports an item it could not read, has no decoder for, or any mesh would be incomplete. Body, placement, and triangle
-/// caps are enforced before full decoding, placement expansion, and mesh welding.
+/// reader reports an item it could not read, has no decoder for, or any mesh would be incomplete.
+/// Body and placement caps are enforced before full B-rep decoding and placement expansion; the
+/// display triangle cap is enforced during tessellation after placement transforms, with checks
+/// before and after mesh welding.
 pub fn preview(bytes: &[u8], placement: Placement) -> Result<Preview, String> {
     preview_cancellable(bytes, placement, &|| false)?.ok_or_else(|| "The STEP preview was cancelled.".into())
 }
@@ -223,8 +225,9 @@ mod tests {
         }
     }
 
-    /// Cancellation stops decoding/tessellation cleanly and returns `Ok(None)`; body, placement,
-    /// and triangle bounds are enforced before full decoding, expansion, or mesh welding.
+    /// Cancellation stops decoding/tessellation cleanly and returns `Ok(None)`; body and placement
+    /// bounds are enforced before full decoding and expansion, and triangle bounds during
+    /// tessellation before and after welding.
     #[test]
     fn step_enclosure_enforces_cancellation_and_pre_weld_bounds() {
         let one = Body::cuboid("First", [0; 3], [1_000_000; 3]).unwrap();

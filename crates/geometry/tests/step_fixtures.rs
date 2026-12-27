@@ -627,3 +627,39 @@ fn composition_nested_map_rotates_target_translation() {
     let expected = BoundingBox { min_nm: [17_000_000, 40_000_000, 5_000_000], max_nm: [20_000_000, 42_000_000, 9_000_000] };
     assert!(read.bounding_box().unwrap().unwrap().max_deviation_nm(&expected) <= 1000);
 }
+
+/// Unplaced bodies count toward `max_placements` before B-rep decoding, while one body placed
+/// exactly 128 times stays valid.
+#[test]
+fn unplaced_bodies_count_in_pre_decode_placement_budget() {
+    use pcbcraft_geometry::{ErrorCode, StepReadLimits, read_step_bounded};
+
+    let exact_128 = mapped_tree(&[2; 7], false, (0, 0));
+    let limits_128 = StepReadLimits { max_bodies: Some(128), max_placements: Some(128) };
+    let read = read_step_bounded(&exact_128, limits_128, &|| false).unwrap().unwrap();
+    assert_eq!((read.bodies.len(), read.placements.len()), (1, 128));
+
+    // A second valid solid in an unreached representation pushes total placements to 129.
+    let base = String::from_utf8(exact_128).unwrap();
+    let with_unplaced = append_entities(
+        &base,
+        &["#600001=MANIFOLD_SOLID_BREP('unplaced',#158);".into(), "#600002=ADVANCED_BREP_SHAPE_REPRESENTATION('orphan',(#600001,#167),#9);".into()],
+    );
+    let error = read_step_bounded(with_unplaced.as_bytes(), limits_128, &|| false).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ModelUnreadable, "{error}");
+    assert!(error.to_string().contains("the assembly places more than 128 bodies"), "{error}");
+
+    // With an unreadable unreached solid, decoding first would drop it into `refused` and leave
+    // 128 placements; refusing at limit 128 proves the check runs before the B-rep decode loop.
+    let with_broken_unplaced = append_entities(
+        &base,
+        &["#600001=MANIFOLD_SOLID_BREP('broken',#999999);".into(), "#600002=ADVANCED_BREP_SHAPE_REPRESENTATION('orphan',(#600001,#167),#9);".into()],
+    );
+    let error = read_step_bounded(with_broken_unplaced.as_bytes(), limits_128, &|| false).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::ModelUnreadable, "{error}");
+    assert!(error.to_string().contains("the assembly places more than 128 bodies"), "{error}");
+
+    let limits_129 = StepReadLimits { max_bodies: Some(128), max_placements: Some(129) };
+    let read = read_step_bounded(with_broken_unplaced.as_bytes(), limits_129, &|| false).unwrap().unwrap();
+    assert_eq!((read.bodies.len(), read.placements.len(), read.refused.len()), (1, 128, 1));
+}

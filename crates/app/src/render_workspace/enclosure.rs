@@ -40,10 +40,19 @@ impl Job {
         self.cancel.store(true, Ordering::Release);
     }
 
+    /// True once cancellation has been requested and any result from this worker will be discarded.
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+
+    /// True once a cancelled worker has finished and sent its final message or disconnected.
+    pub(super) fn cancelled_exited(&self) -> bool {
+        self.is_cancelled() && !matches!(self.receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
+    }
+
     /// Read `path`, or the file chosen in one OS picker when it is `None`, and return a result to
-    /// the captured view without touching the project. `picker_open` is true only while the OS
-    /// modal file dialog is open; once file reading and tessellation begin, cancelling this job
-    /// immediately frees the pane slot for new work.
+    /// the captured view without touching the project. `picker_open` is true while the OS modal
+    /// file dialog is open; the worker slot itself stays occupied until the thread exits.
     pub(super) fn start(
         ctx: &egui::Context,
         host: HostId,
@@ -82,6 +91,7 @@ impl Job {
                 preview_cancellable(&bytes, placement, &|| worker_cancel.load(Ordering::Acquire)).map(|value| value.map(Arc::new))
             }))
             .unwrap_or_else(|_| Err("The STEP preview stopped unexpectedly.".into()));
+            let result = if worker_cancel.load(Ordering::Acquire) { Ok(None) } else { result };
             let _ = sender.send(result);
             background.repaint();
         });
