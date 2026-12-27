@@ -2026,3 +2026,104 @@ fn retrace_match_settles_mandatory_attachment_before_growth_conflicts() {
         assert_eq!(view(&s).tracks(), before);
     }
 }
+
+/// In exact Match, eliminating independently impossible solo growth (`branch_d` blocked by
+/// unselected `blocker_e`) before finalizing mutual shrink-vs-shrink losses reveals that
+/// `trunk_c` must stay at 0.60 mm to keep `branch_d`, allowing `branch_b` to shrink to 0.30 mm.
+#[test]
+fn retrace_exact_match_eliminates_impossible_growth_before_mutual_shrink_loss() {
+    use crate::board::geometry::Contour;
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    for ids in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+        let (mut s, b, l) = fixture(300_000);
+        let [branch_b, trunk_c, branch_d, blocker_e] = ids.map(Uuid::from_u128);
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        for (id, width_nm, start, end) in [
+            (trunk_c, 600_000, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }),
+            (branch_b, 600_000, Point { x_nm: 2_000_000, y_nm: 400_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }),
+            (branch_d, 200_000, Point { x_nm: 3_000_000, y_nm: -275_000 }, Point { x_nm: 3_000_000, y_nm: -2_000_000 }),
+            (blocker_e, 200_000, Point { x_nm: 3_350_000, y_nm: -1_000_000 }, Point { x_nm: 3_350_000, y_nm: -2_000_000 }),
+        ] {
+            board.tracks.push(Track { id, layer: l, width_nm, start, end, locked: false });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+
+        let touches = |s: &Session, x, y| copper(track(s, x)).touches(&copper(track(s, y)));
+        assert!(touches(&s, trunk_c, branch_b) && touches(&s, trunk_c, branch_d));
+        let before = view(&s).tracks().to_vec();
+        let findings = counts(&mut s, b);
+
+        let params = json!({"board":b,"tracks":[branch_b, trunk_c, branch_d],"match_preferred":true,"largest_fit":false});
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "ids={ids:?}: {shown}");
+        assert_eq!(shown["changes"][branch_b.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_b)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_b)["narrowed"], true, "{shown}");
+        assert_eq!(segment(&shown, trunk_c)["new_width_nm"], 600_000, "{shown}");
+        assert_eq!(segment(&shown, trunk_c)["stop"], json!({"reason":"attachment","blocker":branch_d}), "{shown}");
+        assert_eq!(segment(&shown, branch_d)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, branch_d)["stop"], json!({"reason":"clearance","blocker":blocker_e}), "{shown}");
+
+        let undo = s.undo.len();
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!(s.undo.len(), undo + 1);
+        assert_eq!([branch_b, trunk_c, branch_d, blocker_e].map(|id| track(&s, id).width_nm), [300_000, 600_000, 200_000, 200_000]);
+        assert!(touches(&s, trunk_c, branch_b) && touches(&s, trunk_c, branch_d));
+        assert_eq!(counts(&mut s, b), findings);
+        let repeat = preview(&mut s, &params);
+        assert_eq!(repeat["changed"], false, "{repeat}");
+        assert_eq!(repeat["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+    }
+}
+
+/// Under `largest_fit`, a trunk held only because shared growth initially left its branch too
+/// narrow is released once the settled branch reaches a supporting width, keeping that branch
+/// width, redistributing remaining room and converging in one apply with no changes on repeat.
+#[test]
+fn retrace_largest_fit_releases_provisional_attachment_hold_and_is_idempotent() {
+    use crate::board::geometry::Contour;
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    for ids in [[1, 2, 3], [3, 2, 1]] {
+        let (mut s, b, l) = fixture(300_000);
+        let [trunk_c, branch_d, neighbour_e] = ids.map(Uuid::from_u128);
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        for (id, width_nm, start, end) in [
+            (trunk_c, 600_000, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }),
+            (branch_d, 200_000, Point { x_nm: 2_000_000, y_nm: 285_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }),
+            (neighbour_e, 200_000, Point { x_nm: 2_385_000, y_nm: 532_000 }, Point { x_nm: 2_385_000, y_nm: 2_000_000 }),
+        ] {
+            board.tracks.push(Track { id, layer: l, width_nm, start, end, locked: false });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+
+        let touches = |s: &Session, x, y| copper(track(s, x)).touches(&copper(track(s, y)));
+        assert!(touches(&s, trunk_c, branch_d));
+        let params = json!({"board":b,"tracks":[trunk_c, branch_d, neighbour_e],"match_preferred":true,"largest_fit":true});
+        let shown = apply_and_undo(&mut s, b, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 3, "ids={ids:?}: {shown}");
+        assert_eq!(segment(&shown, trunk_c)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, trunk_c)["narrowed"], true, "{shown}");
+        assert_eq!(segment(&shown, trunk_c)["stop"], json!({"reason":"last_step"}), "{shown}");
+        assert_eq!(segment(&shown, branch_d)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_d)["stop"], json!({"reason":"last_step"}), "{shown}");
+        assert_eq!(segment(&shown, neighbour_e)["new_width_nm"], 210_000, "{shown}");
+        assert_eq!(segment(&shown, neighbour_e)["stop"], json!({"reason":"clearance","blocker":branch_d}), "{shown}");
+        assert_eq!(
+            shown["narrowed"],
+            json!([{"track":neighbour_e,"preferred_nm":300_000,"retrace_width_nm":210_000,"stop":{"reason":"clearance","blocker":branch_d}}]),
+            "{shown}"
+        );
+
+        let applied = apply(&mut s, &params, &shown["changes"]).unwrap();
+        assert_eq!(applied, shown);
+        assert_eq!([trunk_c, branch_d, neighbour_e].map(|id| track(&s, id).width_nm), [300_000, 300_000, 210_000]);
+        assert!(touches(&s, trunk_c, branch_d));
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+}

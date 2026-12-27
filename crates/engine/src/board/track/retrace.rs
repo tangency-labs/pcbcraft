@@ -640,38 +640,48 @@ async fn grow_together(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, row
     Ok(())
 }
 
-/// Try the exact targets together. Unavoidable contact losses and intrinsic shrink clearance
-/// failures are settled before judging growth conflicts so restoring a held shrink exposes the
-/// real room left for its neighbours. Independently impossible growth is ruled out before the
-/// joint trial so a neighbour blocked only by that trial width can still reach its target.
-/// Restoring a rejected shrink or growth can affect other rows, so repeat until stable. Each
-/// unsuccessful pass permanently excludes at least one row.
+/// Try the exact targets together. Unavoidable contact losses, intrinsic shrink clearance
+/// failures and independently impossible solo growths are settled to a fixed point before
+/// judging mutual shrink-vs-shrink losses or joint growth conflicts, so restoring a held
+/// shrink or impossible growth immediately updates dependent attachment and clearance
+/// decisions. If a later joint growth rejection makes a mutually held shrink independently
+/// impossible, the remaining mutually held shrinks are reopened once. Every non-returning
+/// pass advances at least one row's monotone state (at most 3 steps per row), so there are
+/// at most `3 * MAX_SELECTION + 1` passes.
 async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
-    let mut active = vec![false; rows.len()];
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Active,
+        MutualHeld,
+        Reopened,
+        Permanent,
+    }
+    let is_active = |state: State| matches!(state, State::Active | State::Reopened);
+    let mut states = vec![State::Permanent; rows.len()];
     for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
         yield_unit().await;
         if let Some(target) = target {
             if let Some(stop) = &target.pad_stop {
                 row.stop = Some(stop.clone());
             } else if row.preferred != row.track.width_nm {
-                active[i] = true;
+                states[i] = State::Active;
             }
         }
     }
     loop {
-        let has_shrink = rows.iter().enumerate().any(|(i, row)| active[i] && row.preferred < row.track.width_nm);
+        let has_shrink = rows.iter().enumerate().any(|(i, row)| is_active(states[i]) && row.preferred < row.track.width_nm);
         if has_shrink {
             // Settle shrinking rows that lose a contact even at every neighbour's largest possible
             // width before committing any dependent shrink or growth rejection.
             for (i, row) in rows.iter_mut().enumerate() {
                 yield_unit().await;
-                let width = if active[i] && row.preferred > row.track.width_nm { row.preferred } else { row.track.width_nm };
+                let width = if is_active(states[i]) && row.preferred > row.track.width_nm { row.preferred } else { row.track.width_nm };
                 row.install(overlay, width)?;
             }
             let mut blocked = Vec::new();
             for (i, row) in rows.iter().enumerate() {
                 yield_unit().await;
-                if active[i]
+                if is_active(states[i])
                     && row.preferred < row.track.width_nm
                     && let Some(stop) = row.probe(overlay, around).retain_contacts(row.preferred, &row.contacts)
                 {
@@ -680,50 +690,51 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             }
             if !blocked.is_empty() {
                 for (i, stop) in blocked {
-                    active[i] = false;
+                    states[i] = State::Permanent;
                     rows[i].stop = Some(stop);
                 }
                 continue;
             }
         }
-        // Install active shrinks while holding active growths at original width (the smallest
-        // width every row can occupy in any valid exact solution).
+        // Install the smallest width every row can occupy in any valid exact solution:
+        // active shrinks at preferred, active growths at original width.
         for (i, row) in rows.iter_mut().enumerate() {
             yield_unit().await;
-            let width = if active[i] && row.preferred < row.track.width_nm { row.preferred } else { row.track.width_nm };
+            let width = if is_active(states[i]) && row.preferred < row.track.width_nm { row.preferred } else { row.track.width_nm };
             row.install(overlay, width)?;
         }
+        // Rule out any active shrink or growth that fails clearance even in this most lenient
+        // state. Eliminating an impossible growth lowers max neighbour widths and restarts the
+        // mandatory attachment check before any mutual shrink-vs-shrink rejection.
+        let mut impossible = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            yield_unit().await;
+            if is_active(states[i])
+                && let Some(stop) = row.probe(overlay, around).clearance(row.preferred, &row.contacts)?
+            {
+                impossible.push((i, stop));
+            }
+        }
+        if !impossible.is_empty() {
+            for (i, stop) in impossible {
+                states[i] = State::Permanent;
+                rows[i].stop = Some(stop);
+            }
+            continue;
+        }
+        // Install active growths at preferred alongside active shrinks.
+        for (i, row) in rows.iter_mut().enumerate() {
+            yield_unit().await;
+            if is_active(states[i]) && row.preferred > row.track.width_nm {
+                row.install(overlay, row.preferred)?;
+            }
+        }
         if has_shrink {
-            // Rule out shrinking rows that fail clearance even in this most lenient state.
-            let mut blocked = Vec::new();
-            for (i, row) in rows.iter().enumerate() {
-                yield_unit().await;
-                if active[i]
-                    && row.preferred < row.track.width_nm
-                    && let Some(stop) = row.probe(overlay, around).clearance(row.preferred, &row.contacts)?
-                {
-                    blocked.push((i, stop));
-                }
-            }
-            if !blocked.is_empty() {
-                for (i, stop) in blocked {
-                    active[i] = false;
-                    rows[i].stop = Some(stop);
-                }
-                continue;
-            }
-            // Settle mutual shrink-vs-shrink contact losses before judging growth conflicts,
-            // testing with active growths at their targets so conditional contacts stay intact.
-            for (i, row) in rows.iter_mut().enumerate() {
-                yield_unit().await;
-                if active[i] && row.preferred > row.track.width_nm {
-                    row.install(overlay, row.preferred)?;
-                }
-            }
+            // Settle mutual shrink-vs-shrink contact losses before judging joint growth conflicts.
             let mut lost = Vec::new();
             for (i, row) in rows.iter().enumerate() {
                 yield_unit().await;
-                if active[i]
+                if is_active(states[i])
                     && row.preferred < row.track.width_nm
                     && let Some(stop) = row.probe(overlay, around).retain_contacts(row.preferred, &row.contacts)
                 {
@@ -732,47 +743,16 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             }
             if !lost.is_empty() {
                 for (i, stop) in lost {
-                    active[i] = false;
+                    states[i] = if states[i] == State::Active { State::MutualHeld } else { State::Permanent };
                     rows[i].stop = Some(stop);
                 }
                 continue;
-            }
-            for (i, row) in rows.iter_mut().enumerate() {
-                yield_unit().await;
-                if active[i] && row.preferred > row.track.width_nm {
-                    row.install(overlay, row.track.width_nm)?;
-                }
-            }
-        }
-        // Rule out growth that cannot fit even while every other growing row stays at its
-        // original width and all settled shrinks are installed.
-        let mut impossible = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            yield_unit().await;
-            if active[i]
-                && row.preferred > row.track.width_nm
-                && let Some(stop) = row.probe(overlay, around).clearance(row.preferred, &row.contacts)?
-            {
-                impossible.push((i, stop));
-            }
-        }
-        if !impossible.is_empty() {
-            for (i, stop) in impossible {
-                active[i] = false;
-                rows[i].stop = Some(stop);
-            }
-            continue;
-        }
-        for (i, row) in rows.iter_mut().enumerate() {
-            yield_unit().await;
-            if active[i] && row.preferred > row.track.width_nm {
-                row.install(overlay, row.preferred)?;
             }
         }
         let mut rejected = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             yield_unit().await;
-            if !active[i] {
+            if !is_active(states[i]) {
                 continue;
             }
             let probe = row.probe(overlay, around);
@@ -781,6 +761,32 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             }
         }
         if rejected.is_empty() {
+            let mut settled_permanent = false;
+            for (i, row) in rows.iter_mut().enumerate() {
+                yield_unit().await;
+                if states[i] != State::MutualHeld {
+                    continue;
+                }
+                let probe = row.probe(overlay, around);
+                if let Some(stop) = probe.clearance(row.preferred, &row.contacts)?.or_else(|| probe.retain_contacts(row.preferred, &row.contacts)) {
+                    states[i] = State::Permanent;
+                    row.stop = Some(stop);
+                    settled_permanent = true;
+                }
+            }
+            if settled_permanent {
+                let mut reopened = false;
+                for (i, state) in states.iter_mut().enumerate() {
+                    if *state == State::MutualHeld {
+                        *state = State::Reopened;
+                        rows[i].stop = None;
+                        reopened = true;
+                    }
+                }
+                if reopened {
+                    continue;
+                }
+            }
             return Ok(());
         }
         // Both sides can report the same collision. Remove failed growth first and
@@ -790,26 +796,47 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             if reject_growth && rows[i].width_nm < rows[i].track.width_nm {
                 continue;
             }
-            active[i] = false;
+            states[i] = State::Permanent;
             rows[i].install(overlay, rows[i].track.width_nm)?;
             rows[i].stop = Some(stop);
         }
     }
 }
 
-/// Reserve minimum widths, then recover existing legal copper before sharing remaining
-/// clearance. This settles forced shrinkage (including rule areas) and mandatory attachment
-/// holds before any joint minimum collision or growth. Derive stops from the final overlay,
-/// not from a transient collision during planning.
+/// Rows that had no legal width during `retrace`, distinguishing unavoidable failures from
+/// contact losses caused only by provisional shared-growth allocation.
+enum Unfit {
+    None,
+    Mandatory(Vec<(usize, Stop)>),
+    Provisional(Vec<(usize, Stop)>),
+}
+
+/// Lifecycle of a row's hold across planning passes. Each transition strictly advances the
+/// variant order, bounding retries without preventing conditional release or one growth recovery.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    Initial,
+    Conditional,
+    Released,
+    Fixed,
+    Recovered,
+    Permanent,
+}
+
+/// Reserve minimum widths, then restore supporting contact floors and existing legal copper
+/// before sharing remaining clearance. This settles forced shrinkage (including rule areas)
+/// and mandatory attachment holds before any joint minimum collision or growth. Derive stops
+/// from the final overlay, not from a transient collision during planning.
 ///
-/// Returns the rows with no legal width, each with what blocks it. The caller keeps those at
-/// their original width and plans the others again around them.
+/// Returns rows with no legal width, distinguishing unavoidable holds from provisional
+/// shared-growth attachment losses that `plan` rechecks once neighbours settle.
 async fn retrace(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
     rows: &mut [Row],
     targets: &[Option<Target>],
-) -> Result<Vec<(usize, Stop)>, CommandError> {
+    floors: &[i64],
+) -> Result<Unfit, CommandError> {
     let mut unfit = Vec::new();
     let raised_min = rows.iter().zip(targets).any(|(row, target)| target.as_ref().is_some_and(|target| target.minimum > row.track.width_nm));
     let can_shrink = rows.iter().zip(targets).any(|(row, target)| target.as_ref().is_some_and(|target| target.minimum < row.track.width_nm));
@@ -831,7 +858,7 @@ async fn retrace(
             }
         }
         if !unfit.is_empty() {
-            return Ok(unfit);
+            return Ok(Unfit::Mandatory(unfit));
         }
     }
     let mut solo_caps = None;
@@ -861,7 +888,7 @@ async fn retrace(
             }
         }
         if !unfit.is_empty() {
-            return Ok(unfit);
+            return Ok(Unfit::Mandatory(unfit));
         }
         // Next settle mutual shrink-vs-shrink contact losses at solo ceilings before checking
         // joint raised minima or growth conflicts.
@@ -879,7 +906,7 @@ async fn retrace(
             }
         }
         if !unfit.is_empty() {
-            return Ok(unfit);
+            return Ok(Unfit::Mandatory(unfit));
         }
         if !raised_min {
             solo_caps = Some(caps);
@@ -911,13 +938,17 @@ async fn retrace(
                 caps.push(cap);
             }
             if !unfit.is_empty() {
-                return Ok(unfit);
+                return Ok(Unfit::Mandatory(unfit));
             }
             caps
         }
     };
     let existing: Vec<i64> = rows.iter().zip(&caps).map(|(row, &cap)| row.track.width_nm.min(cap)).collect();
     grow_together(overlay, around, rows, &existing).await?;
+    if floors.iter().any(|&floor| floor > 0) {
+        let supported: Vec<i64> = rows.iter().zip(&caps).zip(floors).map(|((row, &cap), &floor)| row.width_nm.max(floor).min(cap)).collect();
+        grow_together(overlay, around, rows, &supported).await?;
+    }
     grow_together(overlay, around, rows, &caps).await?;
     for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
         yield_unit().await;
@@ -944,7 +975,7 @@ async fn retrace(
                 independent.push((i, stop));
             }
         }
-        return Ok(if independent.is_empty() { unfit } else { independent });
+        return Ok(Unfit::Provisional(if independent.is_empty() { unfit } else { independent }));
     }
     for (row, target) in rows.iter_mut().zip(targets) {
         yield_unit().await;
@@ -956,7 +987,7 @@ async fn retrace(
             row.stop = Some(reason);
         }
     }
-    Ok(unfit)
+    Ok(Unfit::None)
 }
 
 /// Finds the widths at which widened tracks would run beside another net for longer than a
@@ -1284,6 +1315,78 @@ struct Policy<'a> {
     target: BoardTarget,
 }
 
+/// Recheck conditionally held rows against the settled overlay. Rows that still cannot fit
+/// refresh their stop from the settled neighbours; rows that now fit are released, and any
+/// unfixed selected contacts of a released shrinking row retain at least their settled width
+/// as a floor when remaining room is redistributed.
+async fn release_conditional(
+    overlay: &Overlay<'_>,
+    around: &Surroundings<'_>,
+    rows: &mut [Row],
+    targets: &[Option<Target>],
+    holds: &mut [Hold],
+    floors: &mut [i64],
+) -> Result<bool, CommandError> {
+    let mut to_release = Vec::new();
+    for i in 0..rows.len() {
+        yield_unit().await;
+        if holds[i] != Hold::Conditional {
+            continue;
+        }
+        let Some(mut goal) = targets[i].clone() else {
+            holds[i] = Hold::Fixed;
+            continue;
+        };
+        if let Some((cap, stop)) = &rows[i].cap
+            && *cap < goal.capped
+        {
+            goal.capped = *cap;
+            goal.pad_stop = Some(stop.clone());
+        }
+        if goal.capped < goal.minimum {
+            holds[i] = Hold::Fixed;
+            continue;
+        }
+        let probe = rows[i].probe(overlay, around);
+        let blocker = match probe.clearance(goal.minimum, &rows[i].contacts)? {
+            Some(stop) => Some(stop),
+            None => {
+                let (width, _) = probe.largest_clear(goal.minimum, goal.capped, &rows[i].contacts)?;
+                probe.retain_contacts(width, &rows[i].contacts)
+            }
+        };
+        match blocker {
+            Some(stop) => {
+                rows[i].fixed = Some(stop.clone());
+                rows[i].stop = Some(stop);
+            }
+            None => to_release.push((i, goal.capped < rows[i].track.width_nm)),
+        }
+    }
+    if to_release.is_empty() {
+        return Ok(false);
+    }
+    for &(i, shrinking) in &to_release {
+        if !shrinking {
+            continue;
+        }
+        for j in 0..rows.len() {
+            if j != i
+                && rows[j].fixed.is_none()
+                && rows[j].retraced_nm > rows[j].track.width_nm
+                && rows[i].contacts.sources.binary_search(&rows[j].source).is_ok()
+            {
+                floors[j] = floors[j].max(rows[j].retraced_nm);
+            }
+        }
+    }
+    for (i, _) in to_release {
+        rows[i].fixed = None;
+        holds[i] = Hold::Released;
+    }
+    Ok(true)
+}
+
 /// Prefixes isolate whole-board findings but can omit a shrink that frees space. A common
 /// parallel-run allowance can also leave room on one stretch. Try the next legal increment
 /// against the complete, safe plan, then bisect any remaining room up to the original goal.
@@ -1293,11 +1396,15 @@ async fn recover_growth(
     around: &Surroundings<'_>,
     rows: &mut [Row],
     targets: &[Option<Target>],
+    holds: &mut [Hold],
     policy: &Policy<'_>,
     (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
     mut best: Option<Arc<Project>>,
 ) -> Result<Option<Arc<Project>>, CommandError> {
     for i in ordered_rows(rows, |row| row.cap.is_some()) {
+        if holds[i] == Hold::Permanent {
+            continue;
+        }
         let Some(target) = &targets[i] else { continue };
         let row = &rows[i];
         if row.width_nm >= target.capped || row.width_nm < row.track.width_nm {
@@ -1336,7 +1443,11 @@ async fn recover_growth(
             let row = &mut rows[i];
             row.install(overlay, fits)?;
             row.retraced_nm = fits;
-            row.fixed = None;
+            if row.fixed.is_some() {
+                row.fixed = None;
+                holds[i] = Hold::Recovered;
+            }
+            row.cap = stop.clone().map(|reason| (fits, reason));
             row.narrowed = stop.clone().map(|reason| (fits, reason));
             row.stop = stop;
         }
@@ -1346,9 +1457,11 @@ async fn recover_growth(
 
 /// Plan all rows until nothing objects. A row without a legal width keeps its original one, a row
 /// that breaks a whole-board rule gets a cap or keeps its original width too, and the others are
-/// planned again from the start around it.
-/// Every pass but the last [`MAX_LIMIT_PASSES`] holds another row, so there are at most
-/// [`MAX_SELECTION`] + [`MAX_LIMIT_PASSES`] + 1 of them.
+/// planned again from the start around it. Provisional shared-growth attachment holds are
+/// rechecked against the settled neighbours and released with supporting contact floors when they
+/// now fit. Every non-returning pass advances at least one row's monotone [`Hold`] state (at most
+/// 5 steps per row) or consumes one of [`MAX_LIMIT_PASSES`], so there are at most
+/// `5 * MAX_SELECTION + MAX_LIMIT_PASSES + 1` passes.
 async fn plan(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
@@ -1358,6 +1471,8 @@ async fn plan(
     guard: &mut Option<ParallelGuard<'_>>,
     gate: &mut DesignGate<'_>,
 ) -> Result<Option<Arc<Project>>, CommandError> {
+    let mut holds: Vec<Hold> = rows.iter().map(|row| if row.protected || row.fixed.is_some() { Hold::Permanent } else { Hold::Initial }).collect();
+    let mut floors = vec![0_i64; rows.len()];
     let mut limit_passes = 0;
     loop {
         for row in rows.iter_mut() {
@@ -1366,18 +1481,45 @@ async fn plan(
         }
         let goals: Vec<_> = rows.iter().zip(targets).map(|(row, target)| row.goal(target.as_ref())).collect();
         if policy.partial {
-            let unfit = retrace(overlay, around, rows, &goals).await?;
-            if !unfit.is_empty() {
-                for (i, stop) in unfit {
-                    rows[i].fixed = Some(stop);
+            match retrace(overlay, around, rows, &goals, &floors).await? {
+                Unfit::None => {}
+                Unfit::Mandatory(unfit) => {
+                    let provisional = holds.contains(&Hold::Conditional);
+                    for (i, stop) in unfit {
+                        rows[i].fixed = Some(stop);
+                        holds[i] = match holds[i] {
+                            Hold::Initial if provisional => Hold::Conditional,
+                            Hold::Initial | Hold::Released => Hold::Fixed,
+                            Hold::Recovered => Hold::Permanent,
+                            other => other,
+                        };
+                    }
+                    continue;
                 }
+                Unfit::Provisional(unfit) => {
+                    for (i, stop) in unfit {
+                        rows[i].fixed = Some(stop);
+                        holds[i] = match holds[i] {
+                            Hold::Initial => Hold::Conditional,
+                            Hold::Released => Hold::Fixed,
+                            Hold::Recovered => Hold::Permanent,
+                            other => other,
+                        };
+                    }
+                    continue;
+                }
+            }
+            for row in rows.iter_mut() {
+                row.retraced_nm = row.width_nm;
+            }
+            if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
                 continue;
             }
         } else {
             exact(overlay, around, rows, &goals).await?;
-        }
-        for row in rows.iter_mut() {
-            row.retraced_nm = row.width_nm;
+            for row in rows.iter_mut() {
+                row.retraced_nm = row.width_nm;
+            }
         }
         if let Some(spec) = policy.widen {
             widen(overlay, around, rows, spec, policy.whole).await?;
@@ -1389,6 +1531,13 @@ async fn plan(
             if !limits.is_empty() {
                 for (i, width_nm, stop) in limits {
                     rows[i].limit(width_nm, stop, targets[i].as_ref(), last);
+                    if rows[i].fixed.is_some() {
+                        holds[i] = match holds[i] {
+                            Hold::Initial | Hold::Released => Hold::Fixed,
+                            Hold::Recovered => Hold::Permanent,
+                            other => other,
+                        };
+                    }
                 }
                 continue;
             }
@@ -1400,13 +1549,24 @@ async fn plan(
         };
         if limits.is_empty() {
             if policy.partial && limit_passes > 1 {
-                return recover_growth(overlay, around, rows, targets, policy, (guard, gate), next).await;
+                let recovered = recover_growth(overlay, around, rows, targets, &mut holds, policy, (guard, gate), next).await?;
+                if policy.widen.is_none() && release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
+                    continue;
+                }
+                return Ok(recovered);
             }
             return Ok(next);
         }
         for (i, width_nm, stop) in limits {
             let hold = last || width_nm == rows[i].track.width_nm;
             rows[i].limit(width_nm, stop, targets[i].as_ref(), hold);
+            if rows[i].fixed.is_some() {
+                holds[i] = match holds[i] {
+                    Hold::Initial | Hold::Released => Hold::Fixed,
+                    Hold::Recovered => Hold::Permanent,
+                    other => other,
+                };
+            }
         }
     }
 }
