@@ -5156,8 +5156,10 @@ fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_re
         meta
     };
 
-    // Removing the earlier group shifts Bus: B from tie 1 to tie 0; Bus: B must stay focused
-    // rather than moving to Bus: C at tie 1.
+    // Fold the continuation page. Removing the earlier group shifts Bus: B from tie 1 to
+    // tie 0; the rerun must reveal Bus: B, not the new occupant of tie 1 (Bus: C).
+    click(&mut h, "Matching group length · Error · 1 on this page of 3 matches");
+    assert_eq!(h.get_all_by_label_contains("Matching group length · ").count(), 1);
     let revision = h.state().session.revision();
     h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -5170,6 +5172,8 @@ fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_re
         assert_eq!((page.total, page.offset, drc.focused()), (2, 0, Some(0)));
         assert_eq!(page.violations[0].matching_group(), Some(selected));
         assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+        assert!(h.query_by_label("Matching group length · Error · 1 on this page of 2 matches").is_some());
+        assert!(h.query_by_label(&format!("Matching group length · {}", page.violations[0].message)).is_some());
     }
 
     // Renaming the surviving group without changing its UUID must also retain selection.
@@ -5255,6 +5259,9 @@ fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename
     // Select Bus: B's member-level unchecked finding; remove Bus: A and rename Bus: B.
     let member_target = (ids[1], Some(first_member));
     step_to(&mut h, member_target);
+    click(&mut h, "Collapse all");
+    assert!(h.query_by_label("Matching group not checked · Warning · 1 on this page of 9 matches").is_some());
+    assert_eq!(h.get_all_by_label_contains("Matching group not checked · ").count(), 1);
     let revision = h.state().session.revision();
     h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
     assert_eq!(h.state().message, None);
@@ -5267,6 +5274,8 @@ fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename
         assert_eq!(page.total, 6);
         assert_eq!(drc.focused(), Some(page.offset));
         assert_eq!(page.violations[0].matching_group(), Some(member_target));
+        assert!(h.query_by_label("Matching group not checked · Warning · 1 on this page of 6 matches").is_some());
+        assert!(h.query_by_label(&format!("Matching group not checked · {}", page.violations[0].message)).is_some());
         assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
     }
 

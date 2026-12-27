@@ -224,7 +224,7 @@ pub(super) struct Drc {
     folded: BTreeSet<Kind>,
     fold_board: Option<BoardTarget>,
     /// Fold control widget IDs rendered by this view's active DRC card in its last frame
-    /// (at most 2 bulk buttons plus the rendered kind headings, at most 39).
+    /// (two bulk buttons and at most one heading per kind on the page).
     fold_controls: Vec<egui::Id>,
     /// Viewport that rendered `fold_controls`, preventing cross-window focus spoofing.
     fold_viewport: Option<egui::ViewportId>,
