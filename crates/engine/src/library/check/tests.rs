@@ -4047,7 +4047,9 @@ fn translated_silk_arc_preserves_circle_endpoint_and_concentric_oval_endcap_cont
     let mut oval = land("1", 19_500_000, (2_900_000, 1_900_000), PadShape::Oval, None);
     oval.center.y_nm = 20_000_000;
     // The circle is closest at 45 degrees; the right oval cap is equally close throughout.
-    for (pad, radius) in [(circle, 700_000), (oval, 1_000_000)] {
+    for (mut pad, radius) in [(circle, 700_000), (oval, 1_000_000)] {
+        // Keep paste in the coverage band without moving the copper edge under test.
+        pad.process = Some(Process { paste_margin_nm: Some(-150_000), ..Default::default() });
         item.objects.insert(1, Primitive::Pad { pad });
         for (start, sweep) in [(0, 45), (45, -45)] {
             item.objects.insert(3, silk(radius, start, sweep, 100_000));
@@ -4220,7 +4222,9 @@ fn multi_shape_seam_and_circular_contact_keep_exact_zero_margin() {
     // radius 1_000_000 - pad radius 950_000 - half-stroke 50_000 = 0 nm (clean) vs -1 nm.
     let mut silk_item = Item::new(Kind::Footprint).unwrap();
     silk_item.objects.clear();
-    silk_item.objects.insert(1, Primitive::Pad { pad: land("1", 0, (1_900_000, 1_900_000), PadShape::Circle, None) });
+    let mut circle = land("1", 0, (1_900_000, 1_900_000), PadShape::Circle, None);
+    circle.process = Some(Process { paste_margin_nm: Some(-150_000), ..Default::default() });
+    silk_item.objects.insert(1, Primitive::Pad { pad: circle });
     silk_item.objects.insert(2, rect_courtyard(0, 4_000_000, 4_000_000, 0));
     let silk_arc = Geometry::Arc { center: origin, radius_nm: 1_000_000, start_degrees: 4, sweep_degrees: 90 };
     silk_item.objects.insert(3, artwork(GraphicPurpose::Silkscreen, silk_arc.clone(), 100_000));
@@ -5142,7 +5146,7 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
 
     // Stroked convex diamond polygon: vertices at ±600 um + 100 um half-stroke = ±700 um extent,
     // even though width_nm/height_nm are 400 um.
-    let stroked_poly = land(
+    let mut stroked_poly = land(
         "1",
         0,
         (400_000, 400_000),
@@ -5158,6 +5162,8 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
         },
         None,
     );
+    // The copper includes the stroke; the paste uses just the diamond (~66% coverage).
+    stroked_poly.process = Some(Process { paste_margin_nm: Some(-100_000), ..Default::default() });
     let mut poly_cy_fit = build(stroked_poly.clone(), safe_pad2.clone());
     poly_cy_fit.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_400_000, 1_400_000));
     assert!(check(&Capture::from_item(&poly_cy_fit).unwrap()).is_clean());
@@ -5312,7 +5318,8 @@ fn polygon_compound_chamfered_and_trapezoid_pads_use_native_geometry_for_courtya
 
     // 4. Trapezoid: 1.0 x 1.0 mm with delta_nm = [400_000, 0] widens left edge to y in [-700, +700] um
     //    and narrows right edge to y in [-300, +300] um.
-    let trap_pad = land("1", 0, (1_000_000, 1_000_000), PadShape::Trapezoid { delta_nm: [400_000, 0], offset_nm: 0 }, None);
+    let mut trap_pad = land("1", 0, (1_000_000, 1_000_000), PadShape::Trapezoid { delta_nm: [400_000, 0], offset_nm: 0 }, None);
+    trap_pad.process = Some(Process { paste_margin_nm: Some(-100_000), ..Default::default() });
     let mut trap_protrudes = build(trap_pad.clone(), safe_pad2.clone());
     trap_protrudes.objects.insert(4, rect_cy(Point { x_nm: 0, y_nm: 0 }, 1_200_000, 1_000_000));
     let report = check(&Capture::from_item(&trap_protrudes).unwrap());
