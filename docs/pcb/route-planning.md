@@ -289,7 +289,10 @@ separates frame feedback from CPU service cost and physical presentation latency
 
 The solver plans one copper layer at a time. The editor retains its existing through-via
 and layer-change gesture, validating each proposed via with the entire path before
-changing layer. It does not search for a multilayer route or choose via locations.
+changing layer. A placed via that breaks clearance stops the route in every mode, naming
+the copper it is too close to. In **Shove** modes, an unlocked track near the via is pushed
+clear instead (in **Shove through vias**, also an unlocked via). The solver does not
+search for a multilayer route or choose via locations.
 On a board with [copper zones](copper-zone-outlines.md), routing checks authored
 copper and mechanical openings. Filled copper is not a blocking obstacle: a pour
 of another net is derived from the committed copper, so the refill clears around

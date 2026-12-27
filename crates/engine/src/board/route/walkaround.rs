@@ -488,11 +488,13 @@ impl<'a> Walker<'a> {
     /// leg: a contact it does not approve blocks. The via replaces no copper, so unlike a leg
     /// probe it keeps the pickup contact: a via on a tie's member pad thereby proves that pad's
     /// net and may touch the bridge, while a via touching only the bridge stays refused.
+    /// Copper for which `may_move` holds is left to the caller's solver, which may displace it
+    /// and validates the final placement itself.
     ///
     /// # Errors
     ///
     /// [`Stop::Exhausted`] when the budget is spent; [`Stop::Failed`] when the query fails.
-    pub(super) async fn fixed_via_blocked(&mut self, request: &Request) -> Result<Option<Plan>, Stop> {
+    pub(super) async fn fixed_via_blocked(&mut self, request: &Request, may_move: &dyn Fn(usize) -> bool) -> Result<Option<Plan>, Stop> {
         let copper: Vec<Uuid> = {
             let view = self.query.authority().view().ok_or_else(|| Stop::Failed(CommandError::Unavailable("Board unavailable.".into())))?;
             view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect()
@@ -517,6 +519,9 @@ impl<'a> Walker<'a> {
             let mut blockers = Vec::new();
             for decision in &results.decisions {
                 batch.visit().await;
+                if may_move(decision.second) {
+                    continue;
+                }
                 let object = &objects[decision.second];
                 let shares_net = !object.intended_nets.is_empty() && object.intended_nets.iter().all(|net| own.contains(net));
                 let violation = if objects.is_tie_bridge(decision.second) {
