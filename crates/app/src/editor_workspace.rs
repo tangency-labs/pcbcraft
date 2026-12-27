@@ -2504,8 +2504,7 @@ impl PcbApp {
                             view.cancel_board_pending_frame();
                         }
                         let board_view = snapshot.as_deref().and_then(|p| view.board.target.and_then(|t| p.board_view(t)));
-                        let pi_invalidated =
-                            view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, opening, revision, board_view);
+                        let pi_invalidated = view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, opening, revision, board_view);
                         let settled = view.camera.set_uncovered(canvas, uncovered);
                         let drc_cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
                         let pi_hint_changed = view.board.pour_inspector.sync_deferred_frame_hint(

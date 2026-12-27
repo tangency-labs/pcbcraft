@@ -191,11 +191,7 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
         assert_eq!(entry.connectivity, fill_conn, "review entry must use exact fill connectivity");
         let island = &fill.zones[entry.target.zone_index].islands[entry.target.island_index];
         let location = entry.location.expect("retained patch must carry a verified copper point");
-        assert_eq!(
-            island.region.contains([location.x_nm, location.y_nm]).unwrap(),
-            Some(true),
-            "location must lie strictly on retained copper"
-        );
+        assert_eq!(island.region.contains([location.x_nm, location.y_nm]).unwrap(), Some(true), "location must lie strictly on retained copper");
         assert!(entry.area_nm2 > 0.0);
         assert!(!entry.net.is_empty());
         assert!(!entry.layer.is_empty());
@@ -898,10 +894,7 @@ fn deferred_island_frame_cancels_on_stale_transitions_without_canceling_newer_re
     h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
     h.state_mut().views.active.board.pour_inspector.set_open(false);
     h.run();
-    assert!(
-        h.state().views.active.camera.has_pending_frame(),
-        "stale island cancellation must preserve a newer non-island camera frame request"
-    );
+    assert!(h.state().views.active.camera.has_pending_frame(), "stale island cancellation must preserve a newer non-island camera frame request");
     h.set_size(egui::vec2(1600.0, 900.0));
     h.run();
     assert!(!h.state().views.active.camera.has_pending_frame(), "widening settles the preserved non-island frame");
@@ -1203,10 +1196,8 @@ fn skipped_and_mixed_ambiguous_zones_surface_incomplete_diagnostics_without_fals
         let rev = h.state().session.revision();
         h.state_mut().session.apply(CONNECT_PINS, &json!({"from": pins[a], "to": pins[b], "expected_revision": rev})).unwrap();
     }
-    let selection = Selection {
-        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
-        ..Default::default()
-    };
+    let selection =
+        Selection { symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(), ..Default::default() };
     let rev = h.state().session.revision();
     h.state_mut().session.apply(DELETE_ITEMS, &json!({"items": selection, "expected_revision": rev})).unwrap();
     let (valid_net, valid_anchor) = {
@@ -1304,33 +1295,25 @@ fn same_revision_fill_replacement_invalidates_row_focus_and_in_flight_press() {
     h.run();
     assert!(h.state().views.active.board.pour_inspector.review_epoch() > epoch0, "refill must advance review epoch");
     assert_eq!(
-        h.state().views.active.board.pour_inspector.focused_island, None,
+        h.state().views.active.board.pour_inspector.focused_island,
+        None,
         "Enter on stale row focus after same-revision refill must not activate replacement patch"
     );
 
     // (b) In-flight pointer press on row 0 before refill -> release after refill must NOT activate new row 0.
     let row0_center = h.get_by_label(&label0).rect().center();
     h.input_mut().events.push(Event::PointerMoved(row0_center));
-    h.input_mut().events.push(Event::PointerButton {
-        pos: row0_center,
-        button: PointerButton::Primary,
-        pressed: true,
-        modifiers: Modifiers::NONE,
-    });
+    h.input_mut().events.push(Event::PointerButton { pos: row0_center, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
     h.step();
     let epoch1 = h.state().views.active.board.pour_inspector.review_epoch();
     h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
     assert_eq!(h.state().session.revision(), rev0);
-    h.input_mut().events.push(Event::PointerButton {
-        pos: row0_center,
-        button: PointerButton::Primary,
-        pressed: false,
-        modifiers: Modifiers::NONE,
-    });
+    h.input_mut().events.push(Event::PointerButton { pos: row0_center, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run();
     assert!(h.state().views.active.board.pour_inspector.review_epoch() > epoch1);
     assert_eq!(
-        h.state().views.active.board.pour_inspector.focused_island, None,
+        h.state().views.active.board.pour_inspector.focused_island,
+        None,
         "pointer release after same-revision refill must not activate replacement patch"
     );
 
@@ -1348,7 +1331,8 @@ fn same_revision_fill_replacement_invalidates_row_focus_and_in_flight_press() {
     h.key_press(Key::Enter);
     h.run();
     assert_eq!(
-        h.state().views.active.board.pour_inspector.focused_island, None,
+        h.state().views.active.board.pour_inspector.focused_island,
+        None,
         "stale DRC warning focus must not survive fill replacement to activate new row 0"
     );
 }
@@ -1385,10 +1369,7 @@ fn keyboard_warning_activation_browser_event_routing_and_text_field_ownership() 
 
     // 2. Keyboard Space on focused DRC warning activates exact patch 1 without changing native DRC.
     let drc_rect = h.state().views.active.board.drc.rect;
-    h.get_all_by_label(&label1)
-        .find(|node| drc_rect.contains(node.rect().center()))
-        .expect("DRC warning row 1")
-        .focus();
+    h.get_all_by_label(&label1).find(|node| drc_rect.contains(node.rect().center())).expect("DRC warning row 1").focus();
     h.run();
     h.key_press(Key::Space);
     h.run();
@@ -1399,10 +1380,7 @@ fn keyboard_warning_activation_browser_event_routing_and_text_field_ownership() 
     // 3. Shared UI event routing: desktop unfocused blocks stepping; browser policy permits
     //    stepping through the real Pour Inspector event path even when `input.focused == false`.
     let pi_rect = h.state().views.active.board.pour_inspector.rect;
-    h.get_all_by_label(&label1)
-        .find(|node| pi_rect.contains(node.rect().center()))
-        .expect("Pour Inspector island row 1")
-        .focus();
+    h.get_all_by_label(&label1).find(|node| pi_rect.contains(node.rect().center())).expect("Pour Inspector island row 1").focus();
     h.run();
     h.state_mut().views.active.board.pour_inspector.in_browser_keyboard = false;
     h.input_mut().focused = false;
@@ -1467,7 +1445,8 @@ fn keyboard_warning_activation_browser_event_routing_and_text_field_ownership() 
     text_harness.key_press(Key::ArrowDown);
     text_harness.run();
     assert_eq!(
-        text_harness.state().0.highlighted, None,
+        text_harness.state().0.highlighted,
+        None,
         "Pour Inspector must not intercept ArrowDown while a competing text field owns keyboard focus"
     );
     assert_eq!(text_harness.state().0.focused_island, None);
