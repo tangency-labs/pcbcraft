@@ -476,7 +476,7 @@ fn archive_holds_the_reported_files() {
 /// then preview and adopt it on the board through the shared commands. Returns the preview.
 fn adopt_resistor_profile(s: &mut Session, profile: &str) -> Value {
     let resistor = basic_components("resistor-0402").unwrap();
-    let content = json!({"revision":1,"name":"Assembler","provenance":{"kind":"authored"},
+    let content = json!({"revision":1,"name":"Assembler","bottom_side":"viewed_from_bottom","provenance":{"kind":"authored"},
         "corrections":[{"library":resistor.library,"definition":resistor.id,"rotation":90,"centroid":{"x_nm":MM,"y_nm":0}}]});
     apply(s, crate::SET_ASSEMBLY_PROFILE, json!({"profile":profile,"content":content}));
     let board = s.project().unwrap().board_target().unwrap().board;
@@ -509,6 +509,17 @@ fn placement_file_applies_a_named_adopted_profile() {
     let after = export(&mut f.s).unwrap();
     assert_eq!(after["files"], generic["files"], "without assembly_profile the files stay generic after adoption");
     let report = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":profile})).unwrap()["assembly"].clone();
+    assert_eq!(report["manifest"]["origin_record"]["bottom_side"], "viewed_from_bottom");
+    let check =
+        f.s.execute(
+            crate::CHECK_OUTPUT_ORIGINS,
+            &json!({"outputs":[
+                {"name":"generic.csv","origin":generic["manifest"]["origin_record"]},
+                {"name":"profile.csv","origin":report["manifest"]["origin_record"]}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(check["origin_check"]["status"], "aligned");
     for suffix in ["-BOM.csv", "-BOM_Grouped.csv"] {
         assert_eq!(file(&report, suffix), file(&generic, suffix), "the profile changes only the placement file");
     }
@@ -715,6 +726,8 @@ fn placement_columns_preview_edge_counts_overrides_and_escaping() {
     let dry = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id,"dry_run":true})).unwrap()["assembly"].clone();
     let full = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id})).unwrap()["assembly"].clone();
     assert_eq!(dry["origin"]["source"], json!({"kind":"recipe","recipe":recipe_id}));
+    let checked = s.execute(crate::CHECK_OUTPUT_ORIGINS, &json!({"recipe":recipe_id})).unwrap();
+    assert_eq!(checked["origin_check"]["outputs"][0]["origin"], full["manifest"]["origin_record"]);
     let written_configured = file(&full, "-Placement.csv");
     let rows = lines(&written_configured);
     // R1 is at (5, -2) mm with origin (5, -2) mm -> (0, 0), plus adopted resistor profile (+1 mm X, +90 deg).
