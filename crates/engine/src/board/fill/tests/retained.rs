@@ -257,3 +257,24 @@ fn fill_identity_invalidates_on_same_revision_refill_unfill_and_history_steps() 
     let (id_redo, _) = view(&s).completed_zone_fill_identity().unwrap();
     assert_ne!(id_undo, id_redo);
 }
+
+/// Thin curved ring whose bounding-box center falls in a void and whose mesh offers no interior
+/// triangles still yields an analytically verified point on retained copper; a degenerate region
+/// with no strictly interior integer point returns `None` rather than fabricating a coordinate.
+#[test]
+fn island_point_uses_analytic_witness_for_thin_ring_and_none_without_interior() {
+    let outer = Regions::circle([0, 0], 2_000_000).unwrap();
+    let inner = Regions::circle([0, 0], 1_998_000).unwrap();
+    let ring = outer.boolean(&inner, Operation::Difference).unwrap();
+    assert_eq!(ring.contains([0, 0]).unwrap(), Some(false), "ring bbox center must lie in void");
+
+    let ring_island = Island { region: ring.clone(), mesh: DisplayMesh { vertices_nm: Vec::new(), triangles: Vec::new() }, contacts: Vec::new() };
+    let witness = island_point(&ring_island).expect("analytic boundary witness must locate retained ring copper");
+    assert_eq!(ring.contains([witness.x_nm, witness.y_nm]).unwrap(), Some(true), "witness must lie strictly inside retained ring");
+
+    // A region with no strictly interior integer-nanometre point returns None rather than
+    // substituting a void or boundary center.
+    let empty_island =
+        Island { region: Regions::default(), mesh: DisplayMesh { vertices_nm: Vec::new(), triangles: Vec::new() }, contacts: Vec::new() };
+    assert_eq!(island_point(&empty_island), None);
+}

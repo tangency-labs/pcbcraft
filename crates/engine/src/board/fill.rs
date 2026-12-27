@@ -369,9 +369,14 @@ fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
 }
 
 /// Choose a verified point strictly on one retained island's copper, never in a hole or void.
-/// Bounding-box centers and mesh centroids are only candidates: each candidate is checked
-/// against the exact analytic region before acceptance.
+/// Bounding-box centers, mesh centroids and analytic boundary-normal probes are only candidates:
+/// each candidate is checked against the exact analytic region (`contains == Ok(Some(true))`)
+/// before acceptance. Returns `None` when no verified integer-nanometre interior witness exists.
 pub fn island_point(island: &Island) -> Option<Point> {
+    const MAX_TRIANGLE_PROBES: usize = 64;
+    const MAX_BOUNDARY_EDGES: usize = 64;
+    const INWARD_STEPS_NM: [f64; 9] = [1.0, 2.0, 5.0, 10.0, 50.0, 250.0, 1_000.0, 10_000.0, 100_000.0];
+
     let inside = |point| matches!(island.region.contains(point), Ok(Some(true)));
     if let Some([left, top, right, bottom]) = island.region.bounds_nm() {
         let center = [((left + right) / 2.0).round() as i64, ((top + bottom) / 2.0).round() as i64];
@@ -383,7 +388,7 @@ pub fn island_point(island: &Island) -> Option<Point> {
         return Some(Point { x_nm, y_nm });
     }
     // Thin or sharply curved slivers may have centroids slightly outside an arc edge; probe
-    // interior barycentric points of the largest triangles before giving up.
+    // interior barycentric points of the largest triangles before falling back to analytic edges.
     let mut ranked: Vec<(f64, [[f64; 2]; 3])> = island
         .mesh
         .triangles
@@ -397,12 +402,65 @@ pub fn island_point(island: &Island) -> Option<Point> {
         })
         .collect();
     ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, [a, b, c]) in ranked {
+    for (_, [a, b, c]) in ranked.into_iter().take(MAX_TRIANGLE_PROBES) {
         for weights in [[0.5, 0.25, 0.25], [0.25, 0.5, 0.25], [0.25, 0.25, 0.5]] {
             let x_nm = (a[0] * weights[0] + b[0] * weights[1] + c[0] * weights[2]).round() as i64;
             let y_nm = (a[1] * weights[0] + b[1] * weights[1] + c[1] * weights[2]).round() as i64;
             if inside([x_nm, y_nm]) {
                 return Some(Point { x_nm, y_nm });
+            }
+        }
+    }
+    // Analytic interior witness: step inward along the exact outer contour normals (outer loops
+    // are oriented with positive signed area, so the left normal points strictly into copper).
+    if let Ok(boundaries) = island.region.boundaries() {
+        let edge_start = |edge: Edge| match edge {
+            Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+        };
+        let mut tested = 0usize;
+        for boundary in boundaries {
+            let len = boundary.outer.len();
+            if len == 0 {
+                continue;
+            }
+            let stride = (len / MAX_BOUNDARY_EDGES).max(1);
+            for index in (0..len).step_by(stride) {
+                if tested >= MAX_BOUNDARY_EDGES {
+                    break;
+                }
+                tested += 1;
+                let (origin, inward) = match boundary.outer[index] {
+                    Edge::Line { start_nm } => {
+                        let end_nm = edge_start(boundary.outer[(index + 1) % len]);
+                        let dx = end_nm[0] - start_nm[0];
+                        let dy = end_nm[1] - start_nm[1];
+                        let length = dx.hypot(dy);
+                        if !length.is_finite() || length <= 0.0 {
+                            continue;
+                        }
+                        ([(start_nm[0] + end_nm[0]) * 0.5, (start_nm[1] + end_nm[1]) * 0.5], [-dy / length, dx / length])
+                    }
+                    Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                        if !radius_nm.is_finite() || radius_nm <= 0.0 || !sweep_rad.is_finite() || sweep_rad == 0.0 {
+                            continue;
+                        }
+                        let start = (start_nm[1] - center_nm[1]).atan2(start_nm[0] - center_nm[0]);
+                        let mid = start + sweep_rad * 0.5;
+                        let (sin_m, cos_m) = mid.sin_cos();
+                        let sign = sweep_rad.signum();
+                        ([center_nm[0] + radius_nm * cos_m, center_nm[1] + radius_nm * sin_m], [-sign * cos_m, -sign * sin_m])
+                    }
+                };
+                for step in INWARD_STEPS_NM {
+                    let x_nm = (origin[0] + inward[0] * step).round() as i64;
+                    let y_nm = (origin[1] + inward[1] * step).round() as i64;
+                    if inside([x_nm, y_nm]) {
+                        return Some(Point { x_nm, y_nm });
+                    }
+                }
+            }
+            if tested >= MAX_BOUNDARY_EDGES {
+                break;
             }
         }
     }

@@ -136,7 +136,13 @@ enum CenterRequest {
     NextLayout(Point),
     GeometryChange(Point),
     /// Frame these opposite model-space corners once the canvas has settled its geometry.
-    Frame([Point; 2]),
+    Frame {
+        corners: [Point; 2],
+        token: u64,
+        /// When true, skip settling on the current pass so panels opened later in this frame
+        /// enter `covered` before the camera frames or reports a narrow pane.
+        wait_next_layout: bool,
+    },
 }
 
 /// Viewport and snapping state in egui points. Navigation and the snap grid stay outside the
@@ -156,6 +162,8 @@ pub(crate) struct Camera {
     fit_requested: Option<FitRequest>,
     /// Deferred centering uses this canvas's own panel geometry.
     center_requested: Option<CenterRequest>,
+    /// Monotonic token distinguishing ownership of deferred frame requests.
+    next_frame_token: u64,
     /// Usable canvas rectangle relative to its center, clear of floating cards.
     uncovered: Option<Rect>,
     /// Spacing of the points the pointer snaps to, in nanometres. It never changes the scale:
@@ -183,6 +191,7 @@ impl Default for Camera {
             offset: Vec2::ZERO,
             fit_requested: None,
             center_requested: None,
+            next_frame_token: 0,
             uncovered: None,
             snap_nm: grid::SCHEMATIC_SPACING_DEFAULT_NM,
             snap_enabled: true,
@@ -212,14 +221,39 @@ impl Camera {
 
     /// Whether a deferred [`Self::request_frame`] is still waiting for usable canvas geometry.
     pub(crate) fn has_pending_frame(&self) -> bool {
-        matches!(self.center_requested, Some(CenterRequest::Frame(_)))
+        matches!(self.center_requested, Some(CenterRequest::Frame { .. }))
+    }
+
+    /// Monotonic ownership token of the active deferred frame request, if any.
+    pub(crate) fn pending_frame_token(&self) -> Option<u64> {
+        match self.center_requested {
+            Some(CenterRequest::Frame { token, .. }) => Some(token),
+            _ => None,
+        }
+    }
+
+    /// Whether the active deferred frame is waiting for a newly opened/resized panel to lay out
+    /// on the next pass before attempting to frame.
+    pub(crate) fn pending_frame_waiting_layout(&self) -> bool {
+        matches!(self.center_requested, Some(CenterRequest::Frame { wait_next_layout: true, .. }))
     }
 
     /// Cancel a pending deferred [`Self::request_frame`] without disturbing fit or other
     /// centering requests.
     pub(crate) fn cancel_pending_frame(&mut self) {
-        if matches!(self.center_requested, Some(CenterRequest::Frame(_))) {
+        if matches!(self.center_requested, Some(CenterRequest::Frame { .. })) {
             self.center_requested = None;
+        }
+    }
+
+    /// Cancel the pending deferred frame only if it still matches `token`, leaving any newer
+    /// camera request from another caller untouched.
+    pub(crate) fn cancel_pending_frame_if(&mut self, token: u64) -> bool {
+        if matches!(self.center_requested, Some(CenterRequest::Frame { token: active, .. }) if active == token) {
+            self.center_requested = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -654,14 +688,27 @@ impl Camera {
     /// Explicit navigation before then cancels the request. Returns false, requesting nothing,
     /// for empty bounds.
     pub(crate) fn request_frame(&mut self, bounds: Rect) -> bool {
+        self.request_frame_tracked(bounds, false).is_some()
+    }
+
+    /// Like [`Self::request_frame`], returning an ownership token so the caller can later cancel
+    /// only its own request without disturbing newer navigation from another caller. When
+    /// `wait_next_layout` is true, the current frame's `set_uncovered` pass defers framing until
+    /// the following pass includes newly opened or repositioned panels.
+    pub(crate) fn request_frame_tracked(&mut self, bounds: Rect, wait_next_layout: bool) -> Option<u64> {
         if !bounds.is_finite() {
-            return false;
+            return None;
         }
         let corners = [bounds.min, bounds.max].map(|corner| self.unsnapped(corner, Rect::ZERO));
+        self.next_frame_token = self.next_frame_token.wrapping_add(1);
+        if self.next_frame_token == 0 {
+            self.next_frame_token = 1;
+        }
+        let token = self.next_frame_token;
         self.cancel_zoom();
         self.fit_requested = None;
-        self.center_requested = Some(CenterRequest::Frame(corners));
-        true
+        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout });
+        Some(token)
     }
 
     /// Set the rectangle available to Fit and centering, relative to the full canvas. Opening
@@ -677,12 +724,16 @@ impl Camera {
                 CenterRequest::NextLayout(point) => point,
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
-                CenterRequest::Frame(corners) => {
+                CenterRequest::Frame { corners, token, wait_next_layout } => {
+                    if wait_next_layout {
+                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false });
+                        return true;
+                    }
                     // A canvas without usable area cannot frame yet; keep the request for the
                     // first paint that has one, without requesting more frames.
                     let [min, max] = corners.map(|corner| self.screen(corner, Rect::ZERO));
                     if !self.frame_bounds(Rect::from_two_pos(min, max)) || !stable {
-                        self.center_requested = Some(request);
+                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false });
                     }
                     return !stable;
                 }

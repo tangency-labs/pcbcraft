@@ -2256,6 +2256,8 @@ impl PcbApp {
                     authority: board_state.pour_inspector.current_authority(),
                     counts: board_state.pour_inspector.island_counts(),
                     entries: board_state.pour_inspector.island_entries(),
+                    incomplete_zones: board_state.pour_inspector.incomplete_zones(),
+                    review_epoch: board_state.pour_inspector.review_epoch(),
                     focused: board_state.pour_inspector.focused_island.as_ref(),
                 };
                 board_state.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view, pour_islands)
@@ -2502,13 +2504,16 @@ impl PcbApp {
                             view.cancel_board_pending_frame();
                         }
                         let board_view = snapshot.as_deref().and_then(|p| view.board.target.and_then(|t| p.board_view(t)));
-                        let pi_had_deferred = view.board.pour_inspector.has_deferred_frame_hint();
-                        view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, opening, revision, board_view);
-                        let pi_invalidated = pi_had_deferred && !view.board.pour_inspector.has_deferred_frame_hint();
+                        let pi_invalidated =
+                            view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, opening, revision, board_view);
                         let settled = view.camera.set_uncovered(canvas, uncovered);
-                        let cleared = !view.camera.has_pending_frame()
-                            && (view.board.drc.clear_deferred_frame_hint() | view.board.pour_inspector.clear_deferred_frame_hint());
-                        if invalidated || pi_invalidated || settled || cleared {
+                        let drc_cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
+                        let pi_hint_changed = view.board.pour_inspector.sync_deferred_frame_hint(
+                            view.camera.pending_frame_token(),
+                            view.camera.pending_frame_waiting_layout(),
+                            uncovered.is_positive(),
+                        );
+                        if invalidated || pi_invalidated || settled || drc_cleared || pi_hint_changed {
                             ui.ctx().request_repaint();
                         }
                     }

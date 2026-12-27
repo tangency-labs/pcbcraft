@@ -6,7 +6,7 @@
 //! without mutating board documents, revision, undo history or selection state.
 pub(crate) mod islands;
 
-pub(crate) use islands::{FillAuthority, IslandCounts, IslandReviewEntry, IslandTarget};
+pub(crate) use islands::{FillAuthority, IncompleteZone, IslandCounts, IslandReviewEntry, IslandTarget};
 
 use crate::{board_appearance, board_net_choice::net_choices, editor_view::ViewId};
 use egui::{Color32, Event, Id, Key, Pos2, Rect, Ui, pos2};
@@ -226,6 +226,7 @@ struct Cache {
     metrics: BTreeMap<PourKey, ZoneMetrics>,
     island_counts: IslandCounts,
     islands: Vec<IslandReviewEntry>,
+    incomplete_zones: Vec<IncompleteZone>,
     overview: OverviewCache,
 }
 
@@ -238,6 +239,7 @@ impl std::fmt::Debug for Cache {
             .field("fill_state", &self.fill_state)
             .field("metrics_len", &self.metrics.len())
             .field("islands_len", &self.islands.len())
+            .field("incomplete_zones_len", &self.incomplete_zones.len())
             .field("overview_pours", &self.overview.pours.len())
             .finish()
     }
@@ -257,6 +259,16 @@ pub(crate) struct State {
     scroll_to_island: Option<usize>,
     pub(crate) hidden_layer_hint: Option<String>,
     pub(crate) deferred_frame_hint: bool,
+    /// Tracks the camera token and target of a Pour Inspector-owned deferred frame independently
+    /// of the visible cue and focus state so stale requests are always canceled before layout
+    /// without disturbing newer camera requests from other callers.
+    owned_pending_frame: Option<(u64, IslandTarget)>,
+    /// Per-view monotonic epoch incremented whenever the cached fill review changes, scoping
+    /// interactive widget IDs so stale focus/press state never crosses fill replacements.
+    review_epoch: u64,
+    /// Keyboard host policy (`true` for browser, `false` for desktop); defaults to
+    /// [`crate::IN_BROWSER`] and is injectable in tests to drive real UI event routing.
+    pub(crate) in_browser_keyboard: bool,
     prev_button_id: Option<Id>,
     next_button_id: Option<Id>,
     pub(crate) rows: Vec<PourRow>,
@@ -277,6 +289,9 @@ impl Default for State {
             scroll_to_island: None,
             hidden_layer_hint: None,
             deferred_frame_hint: false,
+            owned_pending_frame: None,
+            review_epoch: 0,
+            in_browser_keyboard: crate::IN_BROWSER,
             prev_button_id: None,
             next_button_id: None,
             rows: Vec::new(),
@@ -362,6 +377,16 @@ impl State {
         self.cache.as_ref().map_or(&[], |cache| cache.islands.as_slice())
     }
 
+    /// Authored zones whose fill was skipped or unavailable inside the latest completed fill.
+    pub(crate) fn incomplete_zones(&self) -> &[IncompleteZone] {
+        self.cache.as_ref().map_or(&[], |cache| cache.incomplete_zones.as_slice())
+    }
+
+    /// Per-view review epoch for scoping interactive island list widget IDs.
+    pub(crate) fn review_epoch(&self) -> u64 {
+        self.review_epoch
+    }
+
     /// Current observed fill state from the latest refresh.
     pub(crate) fn fill_state(&self) -> FillState {
         self.cache.as_ref().map_or(FillState::Pending, |cache| cache.fill_state.clone())
@@ -414,19 +439,39 @@ impl State {
         });
     }
 
-    /// Whether Pour Inspector currently owns a deferred narrow-view camera frame request.
+    /// Whether Pour Inspector currently displays a deferred narrow-view frame cue.
     pub(crate) fn has_deferred_frame_hint(&self) -> bool {
         self.deferred_frame_hint
     }
 
-    /// Record whether framing the focused island had to defer for a wider uncovered canvas.
-    pub(crate) fn set_deferred_frame_hint(&mut self, deferred: bool) {
-        self.deferred_frame_hint = deferred;
+    /// Record the camera ownership token for a Pour Inspector deferred frame request and whether
+    /// the narrow-pane cue should already be visible.
+    pub(crate) fn set_owned_pending_frame(&mut self, owned: Option<(u64, IslandTarget)>, show_hint: bool) {
+        self.owned_pending_frame = owned;
+        self.deferred_frame_hint = show_hint;
     }
 
-    /// Clear Pour Inspector's deferred frame hint once the camera satisfies or supersedes it.
-    pub(crate) fn clear_deferred_frame_hint(&mut self) -> bool {
-        std::mem::take(&mut self.deferred_frame_hint)
+    /// Cancel Pour Inspector's own pending camera frame (if the camera still holds its token),
+    /// leaving any newer non-island camera request untouched.
+    pub(crate) fn cancel_owned_frame(&mut self, camera: &mut crate::canvas_camera::Camera) -> bool {
+        let canceled = self.owned_pending_frame.take().is_some_and(|(token, _)| camera.cancel_pending_frame_if(token));
+        let hint_cleared = std::mem::take(&mut self.deferred_frame_hint);
+        canceled || hint_cleared
+    }
+
+    /// Reconcile the deferred-frame cue and ownership against the camera's post-layout state.
+    /// Returns `true` if the visible cue changed so callers can request a repaint.
+    pub(crate) fn sync_deferred_frame_hint(&mut self, pending_token: Option<u64>, waiting_layout: bool, uncovered_positive: bool) -> bool {
+        let next = match self.owned_pending_frame.as_ref() {
+            Some((token, _)) if pending_token == Some(*token) => !waiting_layout && !uncovered_positive,
+            _ => {
+                self.owned_pending_frame = None;
+                false
+            }
+        };
+        let changed = self.deferred_frame_hint != next;
+        self.deferred_frame_hint = next;
+        changed
     }
 
     /// Status-bar cue when the Pour Inspector is collapsed while waiting to frame a focused island.
@@ -435,31 +480,46 @@ impl State {
             .then_some("Expand the Pour Inspector or widen the window to frame the selected copper island.")
     }
 
-    /// Cancel a Pour Inspector-owned deferred frame if the panel closed or its fill target is no
-    /// longer current for `(opening, revision, view)`.
+    /// Cancel a Pour Inspector-owned deferred frame if the panel closed, switched focus away from
+    /// the owned patch, or its fill target is no longer current for `(opening, revision, view)`.
+    /// Never cancels a newer camera request owned by another caller.
     pub(crate) fn discard_stale_deferred_frame(
         &mut self,
         camera: &mut crate::canvas_camera::Camera,
         opening: u64,
         revision: u64,
         view: Option<BoardView<'_>>,
-    ) {
-        let live = self.open
+    ) -> bool {
+        let mut changed = false;
+        let current_identity = view.and_then(|board| board.completed_zone_fill_identity()).map(|(identity, _)| identity);
+        if let Some((token, ref owned_target)) = self.owned_pending_frame {
+            if camera.pending_frame_token() != Some(token) {
+                self.owned_pending_frame = None;
+                changed |= std::mem::take(&mut self.deferred_frame_hint);
+            } else {
+                let live = self.open
+                    && self.focused_island.as_ref() == Some(owned_target)
+                    && owned_target.authority.opening == opening
+                    && owned_target.authority.revision == revision
+                    && current_identity.as_ref() == Some(&owned_target.authority.identity);
+                if !live {
+                    changed |= camera.cancel_pending_frame_if(token);
+                    self.owned_pending_frame = None;
+                    changed |= std::mem::take(&mut self.deferred_frame_hint);
+                }
+            }
+        }
+        let focus_live = self.open
             && self.focused_island.as_ref().is_some_and(|target| {
                 target.authority.opening == opening
                     && target.authority.revision == revision
-                    && view.and_then(|board| board.completed_zone_fill_identity()).is_some_and(|(identity, _)| identity == target.authority.identity)
+                    && current_identity.as_ref() == Some(&target.authority.identity)
             });
-        if !live {
-            if self.deferred_frame_hint {
-                camera.cancel_pending_frame();
-            }
-            if self.focused_island.is_some() {
-                self.clear_island_focus();
-            } else {
-                self.deferred_frame_hint = false;
-            }
+        if !focus_live && self.focused_island.is_some() {
+            self.clear_island_focus();
+            changed = true;
         }
+        changed
     }
 
     /// Move the highlight to the next (`forward = true`) or previous (`forward = false`) pour,
@@ -529,26 +589,27 @@ impl State {
                     }
                 }
             }
-            let (fill_state, metrics, island_counts, islands, authority) = if !fill_enabled {
-                (FillState::Unfilled, BTreeMap::new(), IslandCounts::default(), Vec::new(), None)
+            let (fill_state, metrics, island_counts, islands, incomplete_zones, authority) = if !fill_enabled {
+                (FillState::Unfilled, BTreeMap::new(), IslandCounts::default(), Vec::new(), Vec::new(), None)
             } else {
                 match (&filled, &live_authority, &ready_fill) {
-                    (None, _, _) => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), Vec::new(), None),
+                    (None, _, _) => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), Vec::new(), Vec::new(), None),
                     (Some(Err(message)), _, _) => {
-                        (FillState::Unavailable(message.clone()), BTreeMap::new(), IslandCounts::default(), Vec::new(), None)
+                        (FillState::Unavailable(message.clone()), BTreeMap::new(), IslandCounts::default(), Vec::new(), Vec::new(), None)
                     }
                     (Some(Ok(_)), Some(authority), Some(fill)) => match summarize_fill(view, fill) {
                         Ok(list) => {
                             let map = list.into_iter().map(|item| (PourKey { zone: item.id, layer: item.layer }, item)).collect();
-                            let (counts, entries) = islands::build_island_review(view, fill, authority, &net_names, appearance);
-                            (FillState::Ready, map, counts, entries, Some(authority.clone()))
+                            let (counts, entries, incomplete) = islands::build_island_review(view, fill, authority, &net_names, appearance);
+                            (FillState::Ready, map, counts, entries, incomplete, Some(authority.clone()))
                         }
-                        Err(message) => (FillState::Unavailable(message), BTreeMap::new(), IslandCounts::default(), Vec::new(), None),
+                        Err(message) => (FillState::Unavailable(message), BTreeMap::new(), IslandCounts::default(), Vec::new(), Vec::new(), None),
                     },
-                    _ => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), Vec::new(), None),
+                    _ => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), Vec::new(), Vec::new(), None),
                 }
             };
             let overview = build_overview_cache(view, ready_fill.as_deref());
+            self.review_epoch = self.review_epoch.wrapping_add(1);
             self.cache = Some(Cache {
                 opening,
                 target: view.target,
@@ -561,6 +622,7 @@ impl State {
                 metrics,
                 island_counts,
                 islands,
+                incomplete_zones,
                 overview,
             });
         }
@@ -675,7 +737,8 @@ impl State {
         enabled: bool,
     ) -> (Rect, CardAction) {
         let row_id = |key: PourKey| Id::unique(("pour_inspector_row", view_id.0, key.zone, key.layer));
-        let island_row_id = |idx: usize| Id::unique(("pour_inspector_island_row", view_id.0, idx));
+        let epoch = self.review_epoch;
+        let island_row_id = |idx: usize| Id::unique(("pour_inspector_island_row", view_id.0, epoch, idx));
 
         let focused = ui.memory(|memory| memory.focused());
         let row_focused = focused.is_some_and(|id| self.rows.iter().any(|row| row_id(row.key) == id));
@@ -690,7 +753,7 @@ impl State {
         let mut focus_island_row: Option<usize> = None;
         let window_focused = ui.input(|input| input.focused);
         let kb_ready =
-            islands::keyboard_ready(crate::IN_BROWSER, window_focused, enabled, self.collapsed, egui::Popup::is_any_open(ui.ctx()), tool_busy);
+            islands::keyboard_ready(self.in_browser_keyboard, window_focused, enabled, self.collapsed, egui::Popup::is_any_open(ui.ctx()), tool_busy);
         if kb_ready {
             if island_focused && self.islands_expanded && *fill_state == FillState::Ready && island_count > 0 {
                 let steps = ui.input_mut(consume_vertical_steps);
@@ -728,7 +791,7 @@ impl State {
         let mut overview_rect = Rect::NOTHING;
         let mut center_request = None;
         let counts = self.island_counts();
-        let active_island_point = self.active_island().map(|entry| nm_point_to_mm(entry.location));
+        let active_island_point = self.active_island().and_then(|entry| entry.location.map(nm_point_to_mm));
         let (rect, toggle, header_close) = ui
             .add_enabled_ui(enabled, |ui| {
                 let id = Id::unique(("pour_inspector", view_id.0));
@@ -860,15 +923,23 @@ impl State {
                         match fill_state {
                             FillState::Ready => {
                                 let flagged = counts.flagged();
+                                let incomplete = self.incomplete_zones().len();
                                 let arrow = if self.islands_expanded { "▾" } else { "▸" };
-                                let toggle_text = if flagged == 0 {
-                                    format!("{arrow} Island review · 0 flagged")
-                                } else {
-                                    format!("{arrow} Island review · {flagged} ({})", counts.summary_parts())
+                                let toggle_text = match (flagged, incomplete) {
+                                    (0, 0) => format!("{arrow} Island review · 0 flagged"),
+                                    (n, 0) => format!("{arrow} Island review · {n} ({})", counts.summary_parts()),
+                                    (0, inc) => format!("{arrow} Island review · incomplete ({inc} unavailable)"),
+                                    (n, inc) => format!("{arrow} Island review · {n} flagged (partial; {inc} unavailable)"),
                                 };
                                 let toggle_btn = ui.add(egui::Button::new(toggle_text));
                                 let toggle_accessible = if self.islands_expanded {
-                                    format!("Collapse Island review, {flagged} flagged")
+                                    if incomplete > 0 {
+                                        format!("Collapse Island review, {flagged} flagged (partial; {incomplete} unavailable)")
+                                    } else {
+                                        format!("Collapse Island review, {flagged} flagged")
+                                    }
+                                } else if incomplete > 0 {
+                                    format!("Expand Island review, {flagged} flagged (partial; {incomplete} unavailable)")
                                 } else {
                                     format!("Expand Island review, {flagged} flagged")
                                 };
@@ -891,6 +962,18 @@ impl State {
                                 }
                                 if self.islands_expanded {
                                     ui.add_space(2.0);
+                                    if incomplete > 0 {
+                                        let noun = if incomplete == 1 { "pour is" } else { "pours are" };
+                                        ui.label(shell::error(format!(
+                                            "Incomplete fill: {incomplete} {noun} unavailable — island review is partial."
+                                        )));
+                                        for skipped in self.incomplete_zones().iter().take(3) {
+                                            ui.label(shell::dim(format!("• {}: {}", skipped.net, skipped.message)));
+                                        }
+                                        if incomplete > 3 {
+                                            ui.label(shell::dim(format!("• +{} more unavailable pours", incomplete - 3)));
+                                        }
+                                    }
                                     let entries_len = self.island_entries().len();
                                     let focused_pos = self
                                         .focused_island
@@ -922,24 +1005,39 @@ impl State {
                                             });
                                         }
                                         let pos_text = match focused_pos {
+                                            Some(idx) if incomplete > 0 => format!("{} of {entries_len} (partial)", idx + 1),
                                             Some(idx) => format!("{} of {entries_len}", idx + 1),
+                                            None if entries_len > 0 && incomplete > 0 => format!("{entries_len} flagged (partial)"),
                                             None if entries_len > 0 => format!("{entries_len} flagged"),
+                                            None if incomplete > 0 => "Incomplete".to_owned(),
                                             None => "0 flagged".to_owned(),
                                         };
                                         ui.label(shell::dim(pos_text));
                                     });
 
                                     if entries_len == 0 {
-                                        ui.label(shell::dim("All retained copper patches are connected to their net reference."));
+                                        if incomplete > 0 {
+                                            let noun = if incomplete == 1 { "pour" } else { "pours" };
+                                            ui.label(shell::dim(format!(
+                                                "No flagged patches in filled pours; {incomplete} {noun} could not be reviewed because fill is unavailable."
+                                            )));
+                                        } else {
+                                            ui.label(shell::dim("All retained copper patches are connected to their net reference."));
+                                        }
                                     } else {
                                         let list_height = (height * 0.28).clamp(84.0, 196.0);
+                                        // Match ScrollArea::show_rows pitch (row height + vertical item spacing)
+                                        // so scrolling to high indices always builds and focuses the selected row.
+                                        let row_pitch = chrome::ISLAND_ROW_HEIGHT + ui.spacing().item_spacing.y;
                                         let mut scroll = egui::ScrollArea::vertical()
                                             .id_salt(("pour_inspector_islands", view_id.0))
                                             .max_height(list_height)
                                             .min_scrolled_height(0.0)
                                             .auto_shrink([false, true]);
-                                        if let Some(scroll_idx) = self.scroll_to_island.take() {
-                                            let offset = (scroll_idx as f32 * chrome::ISLAND_ROW_HEIGHT - chrome::ISLAND_ROW_HEIGHT).max(0.0);
+                                        let scrolled_to = self.scroll_to_island.take();
+                                        if let Some(scroll_idx) = scrolled_to {
+                                            let offset =
+                                                (scroll_idx as f32 * row_pitch - (list_height - chrome::ISLAND_ROW_HEIGHT) * 0.5).max(0.0);
                                             scroll = scroll.vertical_scroll_offset(offset);
                                         }
                                         let entries = self.cache.as_ref().map_or(&[][..], |c| c.islands.as_slice());
@@ -971,6 +1069,9 @@ impl State {
                                                     &accessible,
                                                     Some(&handle),
                                                 );
+                                                if scrolled_to == Some(idx) {
+                                                    response.scroll_to_me(None);
+                                                }
                                                 if focus_island_row == Some(idx) {
                                                     response.request_focus();
                                                 }
@@ -998,7 +1099,11 @@ impl State {
                                             ))
                                             .strong(),
                                         );
-                                        ui.label(shell::dim(format!("Area: {} · Copper point: {}", entry.area_text(), entry.location_text(unit))));
+                                        let loc_detail = match entry.location {
+                                            Some(_) => format!("Copper point: {}", entry.location_text(unit)),
+                                            None => "Copper point: unavailable (no verified interior point)".to_owned(),
+                                        };
+                                        ui.label(shell::dim(format!("Area: {} · {loc_detail}", entry.area_text())));
                                         ui.label(shell::dim(format!("Contacts: {}", entry.contacts_summary())));
                                         ui.label(shell::dim(entry.reason()));
                                         if let Some(cue) = self.hidden_layer_hint.as_deref() {
@@ -1118,20 +1223,21 @@ impl crate::PcbApp {
         };
         let Some((live_identity, _)) = board.completed_zone_fill_identity() else {
             self.views.active.board.pour_inspector.clear_island_focus();
-            self.views.active.camera.cancel_pending_frame();
+            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
             self.message = Some("Copper fill is no longer current for that island target.".into());
             return false;
         };
         let live_authority = FillAuthority { opening, revision, identity: live_identity };
         if live_authority != target.authority {
             self.views.active.board.pour_inspector.clear_island_focus();
-            self.views.active.camera.cancel_pending_frame();
+            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
             self.message = Some("Copper fill changed — re-select an island from the current fill.".into());
             return false;
         }
         self.views.active.board.pour_inspector.refresh(board, opening, revision, &self.board_appearance);
         let Some(entry) = self.views.active.board.pour_inspector.island_entries().iter().find(|e| e.target == target).cloned() else {
             self.views.active.board.pour_inspector.clear_island_focus();
+            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
             return false;
         };
 
@@ -1141,14 +1247,15 @@ impl crate::PcbApp {
         let layout_changed = open_inspector
             && (!self.views.active.board.pour_inspector.open
                 || self.views.active.board.pour_inspector.collapsed
-                || !self.views.active.board.pour_inspector.islands_expanded);
+                || !self.views.active.board.pour_inspector.islands_expanded
+                || self.views.active.board.pour_inspector.focused_island.is_none());
         if open_inspector {
             self.views.active.board.pour_inspector.open = true;
             self.views.active.board.pour_inspector.collapsed = false;
             self.views.active.board.pour_inspector.islands_expanded = true;
         }
 
-        if self.views.active.board.pour_inspector.set_focused_island(target).is_none() {
+        if self.views.active.board.pour_inspector.set_focused_island(target.clone()).is_none() {
             return false;
         }
 
@@ -1164,12 +1271,22 @@ impl crate::PcbApp {
         let bounds = Rect::from_two_pos(a, b);
         self.views.active.board.drc.clear_deferred_frame_hint();
         if bounds.is_finite() {
-            let deferred =
-                if layout_changed || !self.views.active.camera.frame_bounds(bounds) { self.views.active.camera.request_frame(bounds) } else { false };
-            self.views.active.board.pour_inspector.set_deferred_frame_hint(deferred);
+            if layout_changed {
+                // Retain the authority-bound request across this pass so newly opened Pour
+                // Inspector and repositioned DRC cards enter `uncovered` before settling.
+                let token = self.views.active.camera.request_frame_tracked(bounds, true);
+                self.views.active.board.pour_inspector.set_owned_pending_frame(token.map(|tok| (tok, target)), false);
+            } else if self.views.active.camera.frame_bounds(bounds) {
+                self.views.active.board.pour_inspector.set_owned_pending_frame(None, false);
+            } else {
+                let token = self.views.active.camera.request_frame_tracked(bounds, false);
+                self.views.active.board.pour_inspector.set_owned_pending_frame(token.map(|tok| (tok, target)), token.is_some());
+            }
+        } else if let Some(location) = entry.location {
+            self.views.active.camera.center_on(location);
+            self.views.active.board.pour_inspector.set_owned_pending_frame(None, false);
         } else {
-            self.views.active.camera.center_on(entry.location);
-            self.views.active.board.pour_inspector.set_deferred_frame_hint(false);
+            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
         }
         true
     }
@@ -2329,6 +2446,7 @@ pub(crate) mod tests {
                 metrics: BTreeMap::new(),
                 island_counts: IslandCounts::default(),
                 islands: Vec::new(),
+                incomplete_zones: Vec::new(),
                 overview,
             }),
             ..Default::default()

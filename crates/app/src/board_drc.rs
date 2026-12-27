@@ -94,6 +94,8 @@ pub(super) struct PourIslandWarnings<'a> {
     pub(super) authority: Option<&'a crate::board_panels::pour_inspector::FillAuthority>,
     pub(super) counts: crate::board_panels::pour_inspector::IslandCounts,
     pub(super) entries: &'a [crate::board_panels::pour_inspector::IslandReviewEntry],
+    pub(super) incomplete_zones: &'a [crate::board_panels::pour_inspector::IncompleteZone],
+    pub(super) review_epoch: u64,
     pub(super) focused: Option<&'a crate::board_panels::pour_inspector::IslandTarget>,
 }
 
@@ -660,14 +662,38 @@ impl Drc {
                             }
                             crate::board_panels::pour_inspector::FillState::Ready => {
                                 let flagged = pour_islands.counts.flagged();
-                                if flagged == 0 {
-                                    ui.label("0 pour island warnings (supplemental).");
-                                } else {
-                                    ui.label(format!(
-                                        "{flagged} pour island warning{} (supplemental): {}",
-                                        if flagged == 1 { "" } else { "s" },
-                                        pour_islands.counts.summary_parts()
-                                    ));
+                                let incomplete = pour_islands.incomplete_zones.len();
+                                match (flagged, incomplete) {
+                                    (0, 0) => {
+                                        ui.label("0 pour island warnings (supplemental).");
+                                    }
+                                    (n, 0) => {
+                                        ui.label(format!(
+                                            "{n} pour island warning{} (supplemental): {}",
+                                            if n == 1 { "" } else { "s" },
+                                            pour_islands.counts.summary_parts()
+                                        ));
+                                    }
+                                    (0, inc) => {
+                                        let noun = if inc == 1 { "pour is" } else { "pours are" };
+                                        ui.label(shell::error(format!(
+                                            "Pour island review incomplete (supplemental): {inc} {noun} unavailable — cannot confirm zero islands."
+                                        )));
+                                    }
+                                    (n, inc) => {
+                                        let noun = if inc == 1 { "pour" } else { "pours" };
+                                        ui.label(format!(
+                                            "{n} pour island warning{} (supplemental, partial): {} · {inc} {noun} unavailable.",
+                                            if n == 1 { "" } else { "s" },
+                                            pour_islands.counts.summary_parts()
+                                        ));
+                                    }
+                                }
+                                if incomplete > 0 {
+                                    if let Some(first) = pour_islands.incomplete_zones.first() {
+                                        let more = if incomplete > 1 { format!(" (+{} more)", incomplete - 1) } else { String::new() };
+                                        ui.label(shell::dim(format!("Unavailable fill — {}: {}{more}", first.net, first.message)));
+                                    }
                                 }
                                 if pour_islands.counts.indirect_connected > 0 {
                                     ui.label(shell::dim(format!(
@@ -687,22 +713,24 @@ impl Drc {
                                                 let entry = &pour_islands.entries[idx];
                                                 let selected = pour_islands.focused == Some(&entry.target);
                                                 let row_text = entry.drc_row_text(unit);
-                                                let row = ui.add_sized(
-                                                    [ui.available_width().max(1.0), 24.0],
-                                                    egui::Button::selectable(selected, row_text).truncate(),
-                                                );
-                                                row.widget_info(|| {
-                                                    egui::WidgetInfo::selected(
-                                                        egui::Role::Button,
-                                                        ui.is_enabled(),
-                                                        selected,
-                                                        entry.accessible_label(unit),
-                                                    )
+                                                ui.push_id(("drc_pour_island", view.0, pour_islands.review_epoch, idx), |ui| {
+                                                    let row = ui.add_sized(
+                                                        [ui.available_width().max(1.0), 24.0],
+                                                        egui::Button::selectable(selected, row_text).truncate(),
+                                                    );
+                                                    row.widget_info(|| {
+                                                        egui::WidgetInfo::selected(
+                                                            egui::Role::Button,
+                                                            ui.is_enabled(),
+                                                            selected,
+                                                            entry.accessible_label(unit),
+                                                        )
+                                                    });
+                                                    automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));
+                                                    if row.clicked() {
+                                                        action = Action::FocusPourIsland(entry.target.clone());
+                                                    }
                                                 });
-                                                automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));
-                                                if row.clicked() {
-                                                    action = Action::FocusPourIsland(entry.target.clone());
-                                                }
                                             }
                                         });
                                 }

@@ -44,8 +44,11 @@ impl PcbApp {
             Panel::Pours => {
                 if !open {
                     self.views.active.panels[crate::workspace_panels::POURS].cancel_drag();
+                    self.views.active.board.pour_inspector.set_open(false);
+                    self.views.active.cancel_pour_inspector_pending_frame();
+                } else {
+                    self.views.active.board.pour_inspector.set_open(true);
                 }
-                self.views.active.board.pour_inspector.set_open(open);
             }
             Panel::Browser => {
                 if !open {

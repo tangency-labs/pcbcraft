@@ -8,7 +8,7 @@ use egui::Color32;
 use pcbcraft_chrome::{pour_inspector as chrome, units};
 use pcbcraft_engine::{
     board::{
-        fill::{Fill, FillIdentity, IslandConnectivity, IslandStatus, island_point},
+        fill::{Fill, FillIdentity, IslandConnectivity, IslandStatus, ProblemKind, island_point},
         setup::LayerPurpose,
         view::BoardView,
     },
@@ -89,6 +89,15 @@ impl IslandCounts {
     }
 }
 
+/// One authored pour whose fill was skipped or unavailable inside a completed `Fill`
+/// (such as `ProblemKind::NetUnavailable` for an inactive or ambiguous net).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IncompleteZone {
+    pub(crate) zone: Uuid,
+    pub(crate) net: String,
+    pub(crate) message: String,
+}
+
 /// One flagged retained copper patch surfaced in the Pour Inspector island review and optional
 /// DRC card supplemental warnings list.
 #[derive(Clone, Debug, PartialEq)]
@@ -105,8 +114,9 @@ pub(crate) struct IslandReviewEntry {
     pub(crate) area_nm2: f64,
     pub(crate) bounds_nm: [f64; 4],
     /// Verified point strictly on retained copper (`island.region.contains == Ok(Some(true))`),
-    /// never the center of a hole or void.
-    pub(crate) location: Point,
+    /// never the center of a hole or void, or `None` when no strictly interior integer point
+    /// could be verified.
+    pub(crate) location: Option<Point>,
 }
 
 impl IslandReviewEntry {
@@ -182,18 +192,25 @@ impl IslandReviewEntry {
     }
 
     pub(crate) fn location_text(&self, unit: units::Unit) -> String {
-        format!("({}, {})", units::label(self.location.x_nm, unit), units::label(self.location.y_nm, unit))
+        match self.location {
+            Some(point) => format!("({}, {})", units::label(point.x_nm, unit), units::label(point.y_nm, unit)),
+            None => "location unavailable".to_owned(),
+        }
     }
 
     pub(crate) fn accessible_label(&self, unit: units::Unit) -> String {
+        let location = match self.location {
+            Some(_) => format!("at {}", self.location_text(unit)),
+            None => "location unavailable".to_owned(),
+        };
         format!(
-            "{} island on {} {} ({}) · area {} · at {} · {} · {}",
+            "{} island on {} {} ({}) · area {} · {} · {} · {}",
             self.status_label(),
             self.net,
             self.layer,
             self.pour_label,
             self.area_text(),
-            self.location_text(unit),
+            location,
             self.contacts_summary(),
             self.reason()
         )
@@ -213,22 +230,24 @@ fn bounds_sort_key(bounds: [f64; 4]) -> (i64, i64, i64, i64) {
     (top.round() as i64, left.round() as i64, bottom.round() as i64, right.round() as i64)
 }
 
-/// Build board-wide counts and the deterministically ordered list of flagged retained copper
-/// patches from one exact completed `Fill` result.
+/// Build board-wide counts, the deterministically ordered list of flagged retained copper
+/// patches, and any skipped/unavailable authored-zone diagnostics from one exact completed `Fill`.
 pub(crate) fn build_island_review(
     view: BoardView<'_>,
     fill: &Fill,
     authority: &FillAuthority,
     net_names: &BTreeMap<Uuid, String>,
     appearance: &crate::board_appearance::Appearance,
-) -> (IslandCounts, Vec<IslandReviewEntry>) {
+) -> (IslandCounts, Vec<IslandReviewEntry>, Vec<IncompleteZone>) {
     let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
     let layer_info: BTreeMap<Uuid, (usize, String, Color32)> = copper_layers
         .iter()
         .enumerate()
         .map(|(stack_index, layer)| (layer.id, (stack_index, layer.name.clone(), appearance.color(view, layer))))
         .collect();
-    let zone_priorities: BTreeMap<Uuid, u16> = view.zones().iter().map(|zone| (zone.id, zone.options.priority)).collect();
+    let authored_zones = view.zones();
+    let zone_priorities: BTreeMap<Uuid, u16> = authored_zones.iter().map(|zone| (zone.id, zone.options.priority)).collect();
+    let zone_nets: BTreeMap<Uuid, Uuid> = authored_zones.iter().map(|zone| (zone.id, zone.net)).collect();
 
     let mut total_counts = IslandCounts::default();
     let mut entries = Vec::new();
@@ -259,10 +278,7 @@ pub(crate) fn build_island_review(
             }
             let area_nm2 = island.region.area().map_or(0.0, |area| area.value_nm2.max(0.0));
             let bounds_nm = island.region.bounds_nm().unwrap_or([0.0; 4]);
-            let location = island_point(island).unwrap_or(Point {
-                x_nm: ((bounds_nm[0] + bounds_nm[2]) / 2.0).round() as i64,
-                y_nm: ((bounds_nm[1] + bounds_nm[3]) / 2.0).round() as i64,
-            });
+            let location = island_point(island);
             entries.push(IslandReviewEntry {
                 target: IslandTarget { authority: authority.clone(), key, zone_index, island_index },
                 stack_index,
@@ -286,13 +302,26 @@ pub(crate) fn build_island_review(
             Reverse(entry.priority),
             entry.target.key.zone,
             bounds_sort_key(entry.bounds_nm),
-            entry.location.y_nm,
-            entry.location.x_nm,
+            entry.location.map(|point| (0u8, point.y_nm, point.x_nm)).unwrap_or((1, i64::MAX, i64::MAX)),
             entry.target.island_index,
         )
     });
 
-    (total_counts, entries)
+    let mut incomplete_by_zone: BTreeMap<Uuid, IncompleteZone> = BTreeMap::new();
+    for problem in &fill.problems {
+        if matches!(problem.kind, ProblemKind::NetUnavailable | ProblemKind::Unavailable) {
+            incomplete_by_zone.entry(problem.zone).or_insert_with(|| {
+                let net = zone_nets
+                    .get(&problem.zone)
+                    .map(|net_id| net_names.get(net_id).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(*net_id)))
+                    .unwrap_or_else(|| "Unknown net".to_owned());
+                IncompleteZone { zone: problem.zone, net, message: problem.message.clone() }
+            });
+        }
+    }
+    let incomplete_zones: Vec<IncompleteZone> = incomplete_by_zone.into_values().collect();
+
+    (total_counts, entries, incomplete_zones)
 }
 
 /// Step forward or backward through a list of length `len`, visiting every element once in

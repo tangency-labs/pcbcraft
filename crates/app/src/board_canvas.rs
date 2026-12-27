@@ -1098,8 +1098,8 @@ pub(super) fn show(
                 ]
             })
             .collect();
-        let marker = camera.screen(entry.location, rect);
-        board::island_highlight_edges(&p, &screen_edges, Some(marker), base);
+        let marker = entry.location.map(|location| camera.screen(location, rect));
+        board::island_highlight_edges(&p, &screen_edges, marker, base);
     } else if let Some(hl) = hovered.or(pour_highlight)
         && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
         && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)

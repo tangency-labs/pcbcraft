@@ -1987,6 +1987,16 @@ impl EditorView {
         }
     }
 
+    /// Cancel a Pour Inspector-owned deferred frame on this view's board camera without
+    /// disturbing any newer camera request from another caller.
+    pub(super) fn cancel_pour_inspector_pending_frame(&mut self) {
+        let camera = match self.workspace {
+            Workspace::Board => &mut self.camera,
+            Workspace::Schematic => &mut self.parked_camera,
+        };
+        self.board.pour_inspector.cancel_owned_frame(camera);
+    }
+
     /// Input and checks that suspending this view would discard, including completed work
     /// still waiting to be polled. Merely arming a tool does not hold up review.
     /// Hidden inspectors may not repaint after suspension; count only drafts still owned by this input.

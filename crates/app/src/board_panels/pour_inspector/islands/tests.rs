@@ -1,11 +1,17 @@
 //! Tests for read-only disconnected copper island review in the Pour Inspector and the optional
 //! supplemental Pour island warnings section in the DRC card.
 use super::*;
-use crate::{PcbApp, board_panels::pour_inspector::FillState};
-use egui::{Key, Modifiers, Vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use crate::{
+    PcbApp,
+    board_panels::pour_inspector::{Cache, FillState, OverviewCache, State},
+};
+use egui::{Event, Key, Modifiers, PointerButton, Vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use pcbcraft_engine::{
-    ADD_TRACKS, ADD_VIA, UNFILL_ZONES,
+    ADD_DRAWING, ADD_TRACKS, ADD_VIA, CONNECT_PINS, DELETE_ITEMS, INITIALIZE_BOARD_SETUP, PLACE_SYMBOL, UNFILL_ZONES,
     board::{
         fill::{IslandStatus, REFILL_ZONES},
         setup::{LayerPurpose, Side},
@@ -13,6 +19,7 @@ use pcbcraft_engine::{
     },
     persistence::encode_documents,
     schematic::Point,
+    selection::Selection,
 };
 use serde_json::json;
 
@@ -186,8 +193,9 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
         let fill_conn = fill.island_connectivity(entry.target.zone_index, entry.target.island_index).unwrap();
         assert_eq!(entry.connectivity, fill_conn, "review entry must use exact fill connectivity");
         let island = &fill.zones[entry.target.zone_index].islands[entry.target.island_index];
+        let location = entry.location.expect("retained patch must carry a verified copper point");
         assert_eq!(
-            island.region.contains([entry.location.x_nm, entry.location.y_nm]).unwrap(),
+            island.region.contains([location.x_nm, location.y_nm]).unwrap(),
             Some(true),
             "location must lie strictly on retained copper"
         );
@@ -223,8 +231,7 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             Reverse(a.priority),
             a.target.key.zone,
             bounds_sort_key(a.bounds_nm),
-            a.location.y_nm,
-            a.location.x_nm,
+            a.location.map(|p| (0u8, p.y_nm, p.x_nm)).unwrap_or((1, i64::MAX, i64::MAX)),
             a.target.island_index,
         );
         let kb = (
@@ -232,8 +239,7 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             Reverse(b.priority),
             b.target.key.zone,
             bounds_sort_key(b.bounds_nm),
-            b.location.y_nm,
-            b.location.x_nm,
+            b.location.map(|p| (0u8, p.y_nm, p.x_nm)).unwrap_or((1, i64::MAX, i64::MAX)),
             b.target.island_index,
         );
         assert!(ka <= kb, "island order must be deterministic: {ka:?} vs {kb:?}");
@@ -312,7 +318,7 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
             },
             area_nm2: 1_500_000_000_000.0,
             bounds_nm: [0.0, 0.0, 1_000_000.0, 1_500_000.0],
-            location: Point { x_nm: 500_000, y_nm: 750_000 },
+            location: Some(Point { x_nm: 500_000, y_nm: 750_000 }),
         })
         .collect();
     let mut vh = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(360.0, 220.0)).build_ui_state(
@@ -473,7 +479,8 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     let (_, fill) = project.board_view(target).unwrap().completed_zone_fill_identity().unwrap();
     for entry in &top_entries {
         let island = &fill.zones[entry.target.zone_index].islands[entry.target.island_index];
-        assert_eq!(island.region.contains([entry.location.x_nm, entry.location.y_nm]).unwrap(), Some(true));
+        let loc = entry.location.expect("holed patch must resolve a verified copper point");
+        assert_eq!(island.region.contains([loc.x_nm, loc.y_nm]).unwrap(), Some(true));
     }
 
     // Hidden layer: hide Bottom copper, focus Bottom island -> active_layer switches, hidden_layers
@@ -495,8 +502,9 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(h.state_mut().focus_pour_island(top_entries[0].target.clone(), false));
     h.run();
     let vis = h.state().views.active.camera.visible_bounds_nm().unwrap();
-    assert!(vis[0].x_nm <= top_entries[0].location.x_nm && top_entries[0].location.x_nm <= vis[1].x_nm);
-    assert!(vis[0].y_nm <= top_entries[0].location.y_nm && top_entries[0].location.y_nm <= vis[1].y_nm);
+    let loc0 = top_entries[0].location.expect("verified location");
+    assert!(vis[0].x_nm <= loc0.x_nm && loc0.x_nm <= vis[1].x_nm);
+    assert!(vis[0].y_nm <= loc0.y_nm && loc0.y_nm <= vis[1].y_nm);
 
     // Narrow layout (same 3-pane Compact WindowEdges layout as DRC's narrow-pane test):
     // panels cover the entire narrow PCB pane -> defers frame with cue, then frames outside
@@ -534,8 +542,9 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     h.run();
     assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening viewport must settle deferred frame and clear cue");
     let vis_after = h.state().views.active.camera.visible_bounds_nm().unwrap();
-    assert!(vis_after[0].x_nm <= top_entries[1].location.x_nm && top_entries[1].location.x_nm <= vis_after[1].x_nm);
-    assert!(vis_after[0].y_nm <= top_entries[1].location.y_nm && top_entries[1].location.y_nm <= vis_after[1].y_nm);
+    let loc1 = top_entries[1].location.expect("verified location");
+    assert!(vis_after[0].x_nm <= loc1.x_nm && loc1.x_nm <= vis_after[1].x_nm);
+    assert!(vis_after[0].y_nm <= loc1.y_nm && loc1.y_nm <= vis_after[1].y_nm);
 
     // User stays completely free to arm Place Via manually while reviewing islands.
     h.state_mut().start_via();
@@ -703,4 +712,757 @@ fn invalidation_across_removed_pending_refill_board_switch_undo_and_redo() {
     h.run();
     assert_eq!(h.state().views.active.board.pour_inspector.focused_island, None, "board switch must clear old island focus");
     assert!(!h.state_mut().focus_pour_island(board1_target, false), "target from board 1 must be rejected on board 2");
+}
+
+/// Helper: project an island's bounds into screen coordinates of the active canvas and assert
+/// that it lies inside the painted canvas and outside every covering workspace card.
+fn assert_island_projected_outside_cards(app: &PcbApp, entry: &IslandReviewEntry) {
+    let canvas = app.views.active.camera.painted_rect().expect("painted board canvas rect");
+    let [left, top, right, bottom] = entry.bounds_nm;
+    let a = app.views.active.camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, canvas);
+    let b = app.views.active.camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, canvas);
+    let projected = egui::Rect::from_two_pos(a, b);
+    assert!(canvas.contains_rect(projected), "projected patch {projected:?} must stay inside canvas {canvas:?}");
+    for card in &app.views.active.canvas_cards {
+        assert!(
+            !card.intersects(projected),
+            "projected patch {projected:?} must stay clear of card {card:?} (cards={:?})",
+            app.views.active.canvas_cards
+        );
+    }
+}
+
+/// 7 (F1): Clicking a DRC warning while Pour Inspector is closed on a stable canvas retains the
+/// authority-bound frame request until the newly docked Pour Inspector and repositioned DRC card
+/// enter layout, keeping the projected patch outside all cards (normal & mirrored) or pending
+/// with a cue when fully covered.
+#[test]
+fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_narrow() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.run();
+
+    // Normal wide view: Inspector starts closed on a stable canvas.
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    let entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
+    let label = entry.accessible_label(h.state().preferences.units);
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert!(!h.state().views.active.camera.has_pending_frame());
+    assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+    assert_island_projected_outside_cards(h.state(), &entry);
+
+    // Mirrored wide view ("Bottom view"): close Inspector, stabilize, click DRC warning again.
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    h.state_mut().views.active.camera.set_mirrored(true);
+    h.run();
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    h.get_by_label(&label).click();
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert!(!h.state().views.active.camera.has_pending_frame());
+    assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+    assert_island_projected_outside_cards(h.state(), &entry);
+
+    // Narrow 3-pane Compact layout (mirrored): Pour Inspector starts closed; clicking the DRC
+    // warning opens Pour Inspector so panels cover the narrow pane -> must NOT settle against
+    // the pre-open canvas, must stay pending with cue, and frame outside cards once widened.
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+        app.views.active.board.target = Some(target);
+        app.views.active.camera.set_mirrored(true);
+    }
+    h.run();
+    run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.get_by_label("Collapse Properties").click();
+    h.run();
+    h.set_size(egui::vec2(720.0, 360.0));
+    h.run();
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    let narrow_entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
+    let narrow_label = narrow_entry.accessible_label(h.state().preferences.units);
+    h.get_by_label(&narrow_label).click();
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert!(h.state().views.active.camera.has_pending_frame(), "narrow pane opening Pour Inspector must keep deferred frame pending");
+    assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "narrow pane must display deferred-frame cue");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame());
+    assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+    assert_island_projected_outside_cards(h.state(), &narrow_entry);
+}
+
+/// 8 (F2): A deferred island frame in a covered pane is canceled on refill, unfill, panel close,
+/// or switching to a whole pour so widening later never jumps to stale copper — while never
+/// canceling a newer non-island camera request.
+#[test]
+fn deferred_island_frame_cancels_on_stale_transitions_without_canceling_newer_request() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+        app.views.active.board.target = Some(target);
+    }
+    h.run();
+    run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.get_by_label("Collapse Properties").click();
+    h.run();
+
+    let defer_in_narrow = |h: &mut Harness<'_, PcbApp>| {
+        h.set_size(egui::vec2(720.0, 360.0));
+        h.run();
+        h.state_mut().refresh_pour_island_review();
+        let entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
+        assert!(h.state_mut().focus_pour_island(entry.target.clone(), true));
+        h.run();
+        assert!(h.state().views.active.camera.has_pending_frame(), "must defer frame in covered narrow pane");
+        assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+    };
+
+    // (a) Refill at same revision cancels the deferred frame -> widening must not jump.
+    defer_in_narrow(&mut h);
+    let cam_before = h.state().views.active.camera.clone();
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "refill must cancel deferred island frame");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert_eq!(h.state().views.active.camera.zoom(), cam_before.zoom(), "widening after refill must not apply stale jump");
+
+    // (b) Unfill cancels the deferred frame -> widening must not jump.
+    defer_in_narrow(&mut h);
+    let cam_before = h.state().views.active.camera.clone();
+    h.state_mut().session.execute(UNFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "unfill must cancel deferred island frame");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert_eq!(h.state().views.active.camera.zoom(), cam_before.zoom(), "widening after unfill must not apply stale jump");
+
+    // Restore ready fill for remaining checks.
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+
+    // (c) Closing Pour Inspector cancels the deferred frame -> widening must not jump.
+    defer_in_narrow(&mut h);
+    let cam_before = h.state().views.active.camera.clone();
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "closing Pour Inspector must cancel deferred island frame");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert_eq!(h.state().views.active.camera.zoom(), cam_before.zoom(), "widening after closing panel must not apply stale jump");
+
+    // (d) Switching focus to a whole pour cancels the deferred island frame -> widening must not jump.
+    defer_in_narrow(&mut h);
+    let cam_before = h.state().views.active.camera.clone();
+    assert!(h.state_mut().views.active.board.pour_inspector.step(true));
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "switching to a whole pour must cancel deferred island frame");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert_eq!(h.state().views.active.camera.zoom(), cam_before.zoom(), "widening after whole-pour switch must not apply stale jump");
+
+    // (e) A newer non-island camera frame request is NOT canceled when Pour Inspector closes or refills.
+    defer_in_narrow(&mut h);
+    let other_bounds = egui::Rect::from_center_size(egui::pos2(12.0, -18.0), egui::vec2(14.0, 14.0));
+    assert!(h.state_mut().views.active.camera.request_frame(other_bounds));
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    h.run();
+    assert!(
+        h.state().views.active.camera.has_pending_frame(),
+        "stale island cancellation must preserve a newer non-island camera frame request"
+    );
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "widening settles the preserved non-island frame");
+}
+
+/// 9 (F3): Long list (300 entries) inside the real Pour Inspector panel (with panel item_spacing)
+/// scrolls accurately to index 299 via Previous, ArrowUp/ArrowDown and direct warning target,
+/// keeping actual row visibility, keyboard focus, and bidirectional wrap intact.
+#[test]
+fn long_list_300_entries_scrolls_focuses_and_wraps_in_real_inspector() {
+    let (app_h, front, _, _) = mixed_multilayer_board();
+    let target_board = app_h.state().session.project().unwrap().board_target().unwrap();
+    let (identity, base_fill) = app_h.state().session.project().unwrap().board_view(target_board).unwrap().completed_zone_fill_identity().unwrap();
+    let authority = FillAuthority { opening: app_h.state().session.history_root_revision(), revision: app_h.state().session.revision(), identity };
+
+    // Build a synthetic 300-island Fill backed by a real island mesh so set_focused_island succeeds.
+    let sample_island = base_fill.zones[0].islands[0].clone();
+    let mut big_fill = (*base_fill).clone();
+    big_fill.zones[0].islands = vec![sample_island; 300];
+    let big_fill = std::sync::Arc::new(big_fill);
+    let zone_id = big_fill.zones[0].id;
+
+    let entries: Vec<IslandReviewEntry> = (0..300)
+        .map(|i| IslandReviewEntry {
+            target: IslandTarget { authority: authority.clone(), key: PourKey { zone: zone_id, layer: front }, zone_index: 0, island_index: i },
+            stack_index: 0,
+            priority: 1,
+            net_id: Uuid::from_u128(100),
+            net: "GND".to_owned(),
+            layer: "Top".to_owned(),
+            layer_color: Color32::RED,
+            pour_label: format!("P1 · #{i:06x}"),
+            connectivity: pcbcraft_engine::board::fill::IslandConnectivity {
+                component: pcbcraft_engine::board::fill::IslandComponent::Floating(i),
+                status: IslandStatus::Floating,
+                direct_pad: false,
+                direct_via: false,
+                direct_pads: 0,
+                direct_vias: 0,
+                group_pads: 0,
+                group_vias: 0,
+            },
+            area_nm2: 1_500_000_000_000.0,
+            bounds_nm: [0.0, 0.0, 1_000_000.0, 1_500_000.0],
+            location: Some(Point { x_nm: 500_000, y_nm: 750_000 }),
+        })
+        .collect();
+    let mut counts = IslandCounts::default();
+    counts.floating = 300;
+
+    let row = crate::board_panels::pour_inspector::PourRow {
+        key: PourKey { zone: zone_id, layer: front },
+        net_id: Uuid::from_u128(100),
+        net: "GND".to_owned(),
+        layer: "Top".to_owned(),
+        layer_color: Color32::RED,
+        priority: 1,
+        pieces: Some(300),
+        coverage_percent: Some(50.0),
+        stitching_vias: Some(0),
+    };
+    let state = State {
+        open: true,
+        islands_expanded: true,
+        rows: vec![row],
+        cache: Some(Cache {
+            opening: authority.opening,
+            target: target_board,
+            revision: authority.revision,
+            fill_enabled: true,
+            authority: Some(authority),
+            fill: Some(big_fill),
+            fill_state: FillState::Ready,
+            net_names: BTreeMap::new(),
+            metrics: BTreeMap::new(),
+            island_counts: counts,
+            islands: entries.clone(),
+            incomplete_zones: Vec::new(),
+            overview: OverviewCache { bounds: egui::Rect::NOTHING, outlines: Vec::new(), pour_keys: Vec::new(), pours: Vec::new() },
+        }),
+        ..Default::default()
+    };
+
+    let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_max_steps(64).with_size(Vec2::new(560.0, 560.0)).build_ui_state(
+        |ui, state: &mut State| {
+            let area = ui.available_rect_before_wrap();
+            let mut panel = pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
+            panel.want_full_height();
+            state.show_card(
+                ui,
+                &mut panel,
+                area,
+                area,
+                crate::editor_view::ViewId(1),
+                &FillState::Ready,
+                None,
+                false,
+                pcbcraft_chrome::units::Unit::Mm,
+                false,
+                true,
+            );
+        },
+        state,
+    );
+    h.run();
+
+    // 1. Clicking Previous from unfocused jumps to last entry (299) and scrolls it into view.
+    h.get_by_label("Previous copper island").click();
+    h.run();
+    assert_eq!(h.state().focused_island.as_ref(), Some(&entries[299].target));
+    let label_299 = entries[299].accessible_label(pcbcraft_chrome::units::Unit::Mm);
+    let node_299 = h.get_by_label(&label_299);
+    assert!(h.state().rect.contains(node_299.rect().center()), "row 299 must be built and visible inside Pour Inspector");
+
+    // 2. Focus row 299, ArrowDown wraps to 0 with focus preserved, ArrowUp wraps back to 299 with focus preserved!
+    h.get_by_label(&label_299).focus();
+    h.run();
+    assert!(h.get_by_label(&label_299).is_focused());
+    h.key_press(Key::ArrowDown);
+    h.run();
+    assert_eq!(h.state().focused_island.as_ref(), Some(&entries[0].target), "ArrowDown on 299 must wrap to 0");
+    let label_0 = entries[0].accessible_label(pcbcraft_chrome::units::Unit::Mm);
+    assert!(h.get_by_label(&label_0).is_focused(), "keyboard focus must follow wrap to row 0");
+
+    h.key_press(Key::ArrowUp);
+    h.run();
+    assert_eq!(h.state().focused_island.as_ref(), Some(&entries[299].target), "ArrowUp on 0 must wrap to 299");
+    assert!(h.get_by_label(&label_299).is_focused(), "keyboard focus must follow wrap back to row 299");
+
+    h.key_press(Key::ArrowUp);
+    h.run();
+    assert_eq!(h.state().focused_island.as_ref(), Some(&entries[298].target), "ArrowUp on 299 must step to 298");
+    let label_298 = entries[298].accessible_label(pcbcraft_chrome::units::Unit::Mm);
+    assert!(h.get_by_label(&label_298).is_focused(), "keyboard focus must remain on row 298");
+
+    // 3. Direct warning jump to row 250 builds and scrolls row 250 into view.
+    assert_eq!(h.state_mut().set_focused_island(entries[250].target.clone()), Some(250));
+    h.run();
+    let label_250 = entries[250].accessible_label(pcbcraft_chrome::units::Unit::Mm);
+    let node_250 = h.get_by_label(&label_250);
+    assert!(h.state().rect.contains(node_250.rect().center()), "direct jump to row 250 must scroll it into view");
+}
+
+/// 10 (F4): An entry without a verified interior copper point discloses unavailability instead of
+/// fabricating a bounding-box or void coordinate, while remaining reviewable with its bounds.
+#[test]
+fn entry_without_verified_copper_point_discloses_unavailable_and_omits_marker() {
+    let (app_h, front, _, _) = mixed_multilayer_board();
+    let target_board = app_h.state().session.project().unwrap().board_target().unwrap();
+    let (identity, base_fill) = app_h.state().session.project().unwrap().board_view(target_board).unwrap().completed_zone_fill_identity().unwrap();
+    let authority = FillAuthority { opening: app_h.state().session.history_root_revision(), revision: app_h.state().session.revision(), identity };
+    let zone_id = base_fill.zones[0].id;
+
+    let entry = IslandReviewEntry {
+        target: IslandTarget { authority: authority.clone(), key: PourKey { zone: zone_id, layer: front }, zone_index: 0, island_index: 0 },
+        stack_index: 0,
+        priority: 1,
+        net_id: Uuid::from_u128(100),
+        net: "GND".to_owned(),
+        layer: "Top".to_owned(),
+        layer_color: Color32::RED,
+        pour_label: "P1 · #000001".to_owned(),
+        connectivity: pcbcraft_engine::board::fill::IslandConnectivity {
+            component: pcbcraft_engine::board::fill::IslandComponent::Floating(0),
+            status: IslandStatus::Floating,
+            direct_pad: false,
+            direct_via: false,
+            direct_pads: 0,
+            direct_vias: 0,
+            group_pads: 0,
+            group_vias: 0,
+        },
+        area_nm2: 12_000.0,
+        bounds_nm: [0.0, 0.0, 1_000_000.0, 1_000_000.0],
+        location: None,
+    };
+    assert_eq!(entry.location_text(pcbcraft_chrome::units::Unit::Mm), "location unavailable");
+    assert!(entry.accessible_label(pcbcraft_chrome::units::Unit::Mm).contains("location unavailable"));
+    assert!(entry.drc_row_text(pcbcraft_chrome::units::Unit::Mm).contains("location unavailable"));
+
+    let mut counts = IslandCounts::default();
+    counts.floating = 1;
+    let mut state = State {
+        open: true,
+        islands_expanded: true,
+        rows: vec![crate::board_panels::pour_inspector::PourRow {
+            key: PourKey { zone: zone_id, layer: front },
+            net_id: Uuid::from_u128(100),
+            net: "GND".to_owned(),
+            layer: "Top".to_owned(),
+            layer_color: Color32::RED,
+            priority: 1,
+            pieces: Some(1),
+            coverage_percent: Some(10.0),
+            stitching_vias: Some(0),
+        }],
+        cache: Some(Cache {
+            opening: authority.opening,
+            target: target_board,
+            revision: authority.revision,
+            fill_enabled: true,
+            authority: Some(authority),
+            fill: Some(base_fill),
+            fill_state: FillState::Ready,
+            net_names: BTreeMap::new(),
+            metrics: BTreeMap::new(),
+            island_counts: counts,
+            islands: vec![entry.clone()],
+            incomplete_zones: Vec::new(),
+            overview: OverviewCache { bounds: egui::Rect::NOTHING, outlines: Vec::new(), pour_keys: Vec::new(), pours: Vec::new() },
+        }),
+        ..Default::default()
+    };
+    assert_eq!(state.set_focused_island(entry.target.clone()), Some(0));
+    assert!(state.active_island().unwrap().location.is_none());
+
+    let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(560.0, 460.0)).build_ui_state(
+        |ui, state: &mut State| {
+            let area = ui.available_rect_before_wrap();
+            let mut panel = pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
+            panel.want_full_height();
+            state.show_card(
+                ui,
+                &mut panel,
+                area,
+                area,
+                crate::editor_view::ViewId(1),
+                &FillState::Ready,
+                None,
+                false,
+                pcbcraft_chrome::units::Unit::Mm,
+                false,
+                true,
+            );
+        },
+        state,
+    );
+    h.run();
+    let _ = h.get_by_label_contains("Copper point: unavailable (no verified interior point)");
+}
+
+/// 11 (F5): Zones skipped with `ProblemKind::NetUnavailable` inside a completed `Ok(fill)`
+/// surface incomplete-fill diagnostics in both Pour Inspector and DRC supplemental warnings
+/// without reporting "0 flagged" / clean, while preserving valid patches on mixed boards.
+#[test]
+fn skipped_and_mixed_ambiguous_zones_surface_incomplete_diagnostics_without_false_clean() {
+    let mut h = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(1280.0, 820.0)).build_state(
+        |ctx, app: &mut PcbApp| app.ui(ctx),
+        PcbApp::default(),
+    );
+    h.state_mut().run("project.new", &json!({"name": "AmbiguousPour", "create_board": true}));
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+    for x in 0..8 {
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .apply(
+                PLACE_SYMBOL,
+                &json!({"definition": "resistor", "x_nm": x * 25_400_000, "y_nm": if x < 6 { 0 } else { 25_400_000 }, "expected_revision": rev}),
+            )
+            .unwrap();
+    }
+    let pins: Vec<serde_json::Value> =
+        h.state().session.project().unwrap().symbols().iter().map(|s| json!({"symbol": s.id(), "terminal": "1"})).collect();
+    // Connect pins 0 and 1 first so there is a single registered net -> guaranteed competitor_net.
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(CONNECT_PINS, &json!({"from": pins[0], "to": pins[1], "expected_revision": rev})).unwrap();
+    let (target_board, front, back, outline_layer, competitor_anchor) = {
+        let p = h.state().session.project().unwrap();
+        let target = p.board_target().unwrap();
+        let v = p.board_view(target).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let back = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let outline = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let registry = p.inspect_net_registry().unwrap();
+        let anchor = registry["nets"].as_array().unwrap()[0]["anchor"].clone();
+        (target, front, back, outline, anchor)
+    };
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_DRAWING,
+            &json!({"layer": outline_layer.to_string(), "points": rect_mm(-20, 20, -20, 20), "closed": true, "width_nm": 150_000, "expected_revision": rev}),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({"target": {"kind": "derived", "anchor": competitor_anchor}, "layer": front, "points": rect_mm(-10, 10, -10, 10), "options": Options { connection: Connection::Solid, priority: 1, ..Options::default() }, "expected_revision": rev}),
+        )
+        .unwrap();
+    let competitor_net = h.state().session.project().unwrap().board_view(target_board).unwrap().zones()[0].net;
+
+    // Now connect pins 6 and 7 for a second independent active net, and split competitor_net
+    // into two subnets by deleting symbols 0 and 1 so competitor_net becomes "ambiguous".
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(CONNECT_PINS, &json!({"from": pins[6], "to": pins[7], "expected_revision": rev})).unwrap();
+    for (a, b) in [(0, 2), (2, 3), (0, 4), (4, 5)] {
+        let rev = h.state().session.revision();
+        h.state_mut().session.apply(CONNECT_PINS, &json!({"from": pins[a], "to": pins[b], "expected_revision": rev})).unwrap();
+    }
+    let selection = Selection {
+        symbols: [pins[0]["symbol"].as_str().unwrap().into(), pins[1]["symbol"].as_str().unwrap().into()].into(),
+        ..Default::default()
+    };
+    let rev = h.state().session.revision();
+    h.state_mut().session.apply(DELETE_ITEMS, &json!({"items": selection, "expected_revision": rev})).unwrap();
+    let (valid_net, valid_anchor) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(target_board).unwrap();
+        let registry = p.inspect_net_registry().unwrap();
+        let entry = registry["nets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| {
+                row["id"].as_str().and_then(|s| Uuid::parse_str(s).ok()).is_some_and(|id| id != competitor_net && v.zone_net_state(id) == "active")
+            })
+            .expect("active non-competitor net");
+        (Uuid::parse_str(entry["id"].as_str().unwrap()).unwrap(), entry["anchor"].clone())
+    };
+    assert_eq!(h.state().session.project().unwrap().board_view(target_board).unwrap().zone_net_state(competitor_net), "ambiguous");
+    assert_eq!(h.state().session.project().unwrap().board_view(target_board).unwrap().zone_net_state(valid_net), "active");
+
+    // Case A: All-skipped board (only the ambiguous zone exists).
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
+    h.state_mut().views.active.board.target = Some(target_board);
+    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Board;
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    h.run();
+    run_drc_to_completion(&mut h);
+    let drc_status_before = h.state().views.active.board.drc.status(Some(target_board), &h.state().session);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.run();
+
+    assert_eq!(h.state().views.active.board.pour_inspector.incomplete_zones().len(), 1);
+    assert!(h.query_by_label("All retained copper patches are connected to their net reference.").is_none());
+    assert!(h.query_by_label("0 pour island warnings (supplemental).").is_none());
+    let _ = h.get_by_label_contains("Incomplete fill: 1 pour is unavailable");
+    let _ = h.get_by_label_contains("Pour island review incomplete (supplemental): 1 pour is unavailable");
+    assert_eq!(h.state().views.active.board.drc.status(Some(target_board), &h.state().session), drc_status_before);
+
+    // Case B: Mixed board (ambiguous zone + valid zone producing a floating patch on Back).
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({"target": {"kind": "derived", "anchor": valid_anchor}, "layer": back, "points": rect_mm(-8, 8, -8, 8), "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() }, "expected_revision": rev}),
+        )
+        .unwrap();
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
+    h.run();
+    run_drc_to_completion(&mut h);
+    h.run();
+
+    assert_eq!(h.state().views.active.board.pour_inspector.incomplete_zones().len(), 1);
+    assert!(
+        !h.state().views.active.board.pour_inspector.island_entries().is_empty(),
+        "valid zone's flagged patch must remain reviewable alongside an unavailable pour"
+    );
+    let _ = h.get_by_label_contains("partial; 1 unavailable");
+    let _ = h.get_by_label_contains("(supplemental, partial)");
+    let valid_row = h.state().views.active.board.pour_inspector.rows.iter().find(|r| r.net_id == valid_net).unwrap();
+    let skipped_row = h.state().views.active.board.pour_inspector.rows.iter().find(|r| r.net_id == competitor_net).unwrap();
+    assert!(valid_row.pieces.is_some(), "valid pour keeps original fill metrics");
+    assert!(skipped_row.pieces.is_none(), "skipped pour keeps unavailable metrics");
+}
+
+/// 12 (F6): Same-revision fill replacement bumps the per-view review epoch so keyboard focus or
+/// an in-flight pointer press on row 0 in either Pour Inspector or DRC cannot activate a
+/// replacement patch at the same index.
+#[test]
+fn same_revision_fill_replacement_invalidates_row_focus_and_in_flight_press() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    let target_board = h.state().session.project().unwrap().board_target().unwrap();
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    h.run();
+
+    let rev0 = h.state().session.revision();
+    let epoch0 = h.state().views.active.board.pour_inspector.review_epoch();
+    let label0 = h.state().views.active.board.pour_inspector.island_entries()[0].accessible_label(h.state().preferences.units);
+
+    // (a) Keyboard focus held on row 0 across same-revision refill -> Enter must NOT activate new row 0.
+    h.get_by_label(&label0).focus();
+    h.run();
+    assert!(h.get_by_label(&label0).is_focused());
+    assert_eq!(h.state().views.active.board.pour_inspector.focused_island, None);
+
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
+    assert_eq!(h.state().session.revision(), rev0);
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.review_epoch() > epoch0, "refill must advance review epoch");
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.focused_island, None,
+        "Enter on stale row focus after same-revision refill must not activate replacement patch"
+    );
+
+    // (b) In-flight pointer press on row 0 before refill -> release after refill must NOT activate new row 0.
+    let row0_center = h.get_by_label(&label0).rect().center();
+    h.input_mut().events.push(Event::PointerMoved(row0_center));
+    h.input_mut().events.push(Event::PointerButton {
+        pos: row0_center,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    });
+    h.step();
+    let epoch1 = h.state().views.active.board.pour_inspector.review_epoch();
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
+    assert_eq!(h.state().session.revision(), rev0);
+    h.input_mut().events.push(Event::PointerButton {
+        pos: row0_center,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.review_epoch() > epoch1);
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.focused_island, None,
+        "pointer release after same-revision refill must not activate replacement patch"
+    );
+
+    // (c) DRC supplemental warning row focus across same-revision refill + DRC re-run must not
+    //     remain focused on the replacement row's widget ID.
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.run();
+    h.get_by_label(&label0).focus();
+    h.run();
+    assert!(h.get_by_label(&label0).is_focused());
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
+    run_drc_to_completion(&mut h);
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.focused_island, None,
+        "stale DRC warning focus must not survive fill replacement to activate new row 0"
+    );
+}
+
+/// 13 (F7): Drive the shared UI event path for keyboard activation (Enter/Space) of DRC warnings,
+/// desktop vs browser host policy (`in_browser_keyboard`), and non-interception when a competing
+/// text field or canvas tool owns keyboard input.
+#[test]
+fn keyboard_warning_activation_browser_event_routing_and_text_field_ownership() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    let target_board = h.state().session.project().unwrap().board_target().unwrap();
+    run_drc_to_completion(&mut h);
+    let drc_status_before = h.state().views.active.board.drc.status(Some(target_board), &h.state().session);
+    let drc_markers_before = h.state().views.active.board.drc.markers(Some(target_board), &h.state().session);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.run();
+
+    let entries = h.state().views.active.board.pour_inspector.island_entries().to_vec();
+    assert!(entries.len() >= 2);
+    let label0 = entries[0].accessible_label(h.state().preferences.units);
+    let label1 = entries[1].accessible_label(h.state().preferences.units);
+
+    // 1. Keyboard Enter on focused DRC warning activates exact patch 0 and opens Pour Inspector
+    //    without altering native DRC status or markers.
+    assert!(!h.state().views.active.board.pour_inspector.open);
+    h.get_by_label(&label0).focus();
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.state().views.active.board.pour_inspector.open);
+    assert_eq!(h.state().views.active.board.pour_inspector.focused_island.as_ref(), Some(&entries[0].target));
+    assert_eq!(h.state().views.active.board.drc.status(Some(target_board), &h.state().session), drc_status_before);
+    assert_eq!(h.state().views.active.board.drc.markers(Some(target_board), &h.state().session), drc_markers_before);
+
+    // 2. Keyboard Space on focused DRC warning activates exact patch 1 without changing native DRC.
+    let drc_rect = h.state().views.active.board.drc.rect;
+    h.get_all_by_label(&label1)
+        .find(|node| drc_rect.contains(node.rect().center()))
+        .expect("DRC warning row 1")
+        .focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert_eq!(h.state().views.active.board.pour_inspector.focused_island.as_ref(), Some(&entries[1].target));
+    assert_eq!(h.state().views.active.board.drc.status(Some(target_board), &h.state().session), drc_status_before);
+    assert_eq!(h.state().views.active.board.drc.markers(Some(target_board), &h.state().session), drc_markers_before);
+
+    // 3. Shared UI event routing: desktop unfocused blocks stepping; browser policy permits
+    //    stepping through the real Pour Inspector event path even when `input.focused == false`.
+    let pi_rect = h.state().views.active.board.pour_inspector.rect;
+    h.get_all_by_label(&label1)
+        .find(|node| pi_rect.contains(node.rect().center()))
+        .expect("Pour Inspector island row 1")
+        .focus();
+    h.run();
+    h.state_mut().views.active.board.pour_inspector.in_browser_keyboard = false;
+    h.input_mut().focused = false;
+    h.key_press(Key::ArrowDown);
+    h.run();
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.focused_island.as_ref(),
+        Some(&entries[1].target),
+        "desktop mode with unfocused window must not step"
+    );
+
+    h.state_mut().views.active.board.pour_inspector.in_browser_keyboard = true;
+    h.input_mut().focused = false;
+    h.key_press(Key::ArrowDown);
+    h.run();
+    let expected_next = &entries[2 % entries.len()].target;
+    assert_eq!(
+        h.state().views.active.board.pour_inspector.focused_island.as_ref(),
+        Some(expected_next),
+        "browser mode must step through real UI event path even when OS window_focused is false"
+    );
+
+    // 4. Competing text field owning focus must prevent Pour Inspector from intercepting arrows.
+    let mut text_harness = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(720.0, 480.0)).build_ui_state(
+        |ui, (state, query): &mut (State, String)| {
+            ui.horizontal(|ui| {
+                let edit = ui.add(egui::TextEdit::singleline(query).hint_text("Search filter"));
+                edit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Competing search field"));
+            });
+            let area = ui.available_rect_before_wrap();
+            let mut panel = pcbcraft_chrome::workspace::panels::Panel::new(pcbcraft_chrome::workspace::panels::Position::Right);
+            panel.want_full_height();
+            state.show_card(
+                ui,
+                &mut panel,
+                area,
+                area,
+                crate::editor_view::ViewId(1),
+                &FillState::Ready,
+                None,
+                false,
+                pcbcraft_chrome::units::Unit::Mm,
+                false,
+                true,
+            );
+        },
+        (
+            State {
+                open: true,
+                islands_expanded: true,
+                in_browser_keyboard: true,
+                rows: h.state().views.active.board.pour_inspector.rows.clone(),
+                ..Default::default()
+            },
+            String::from("GND"),
+        ),
+    );
+    text_harness.run();
+    text_harness.get_by_label("Competing search field").focus();
+    text_harness.run();
+    assert!(text_harness.get_by_label("Competing search field").is_focused());
+    text_harness.key_press(Key::ArrowDown);
+    text_harness.run();
+    assert_eq!(
+        text_harness.state().0.highlighted, None,
+        "Pour Inspector must not intercept ArrowDown while a competing text field owns keyboard focus"
+    );
+    assert_eq!(text_harness.state().0.focused_island, None);
 }
