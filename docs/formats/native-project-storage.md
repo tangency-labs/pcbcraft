@@ -882,7 +882,7 @@ making the last hatched zone solid returns the board to the format its other rec
 
 ### Waivers
 
-Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/97` (unless format 98, 99, 100 or 101 applies) and a `waivers` array in
+Boards with [waived findings](../pcb/waivers.md) use `pcbcraft-board/97` (unless format 98, 99, 100, 101 or 102 applies) and a `waivers` array in
 UUID order. Each record has its `id`, the finding's `kind`, the sorted `items` it names, the
 accepted `measure` (`value` and `limit` in nanometres, or numbers of spokes for `thermal_spokes`;
 `parallel_run` adds the `gap_limit` in nanometres, `thermal_spokes` the zone `layer` UUID and
