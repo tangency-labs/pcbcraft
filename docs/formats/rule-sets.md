@@ -154,10 +154,13 @@ Class-membership import rules:
 - Omitting the `class_memberships` section leaves existing memberships untouched.
 - Without `remove_missing`, existing memberships stay and CSV entries are added while preserving
   inherited binding origins. With `remove_missing`, removing a membership from a class that
-  enforces hard limits (directly, via an active limiting scoped rule, or via a parallel-run limit)
-  is listed as `kept` unless `apply_looser_limits` is also set.
-- Fabrication profiles, stackups, and electrical intent remain outside the CSV and are never
-  modified by import.
+  enforces hard limits (directly, via a pairwise clearance in either direction, via an active
+  limiting scoped rule, or via a parallel-run limit) is listed as `kept` unless
+  `apply_looser_limits` is also set.
+- Fabrication profiles, stackups, and electrical intent remain outside the CSV: fabrication
+  profiles and stackups are never modified by import, surviving classes and nets retain their
+  authored electrical intent, and removing a class with `remove_missing` also removes its
+  class-level intent.
 
 ## The file
 
@@ -303,7 +306,7 @@ need a project with a board. `rules.diff` compares two documents directly and ne
 | `rules.preview_csv_import` | `csv`, `remove_missing`, `apply_looser_limits` | The preview below (including `class_memberships` rows). Edits nothing |
 | `rules.import_csv` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
 
-Read-only sessions can export, preview and diff (both JSON and CSV).
+Read-only sessions can export and preview JSON and CSV, and diff JSON rule sets.
 
 | Field of the preview | Meaning |
 | --- | --- |
