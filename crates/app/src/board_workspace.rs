@@ -1604,6 +1604,7 @@ impl PcbApp {
             },
             #[cfg(not(target_arch = "wasm32"))]
             compare: view.board.compare.overlay(project.target),
+            canvas_cards: &view.canvas_cards,
             read_only: false,
         };
         let fixed = view.board.tracks.pair.fixed_count();

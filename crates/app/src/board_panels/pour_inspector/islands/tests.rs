@@ -708,20 +708,33 @@ fn invalidation_across_removed_pending_refill_board_switch_undo_and_redo() {
     assert!(!h.state_mut().focus_pour_island(board1_target, false), "target from board 1 must be rejected on board 2");
 }
 
+/// Extract the painted copper warning legend backdrop and warning text labels on `canvas`.
+fn painted_warning_legend(h: &Harness<'_, PcbApp>, canvas: egui::Rect) -> (Option<egui::Rect>, Vec<(String, egui::Rect)>) {
+    let mut backdrop = None;
+    let mut labels = Vec::new();
+    for shape in h.output().shapes.iter().filter(|shape| shape.clip_rect == canvas) {
+        match &shape.shape {
+            egui::Shape::Rect(rect) if rect.fill == crate::board_fills::LEGEND_BG => {
+                assert!(backdrop.is_none(), "expected at most one copper warning legend backdrop on {canvas:?}");
+                backdrop = Some(rect.rect);
+            }
+            egui::Shape::Text(text) if matches!(text.galley.text(), "Floating copper" | "Split / unanchored" | "Unknown connection") => {
+                labels.push((text.galley.text().to_owned(), text.visual_bounding_rect()));
+            }
+            _ => {}
+        }
+    }
+    (backdrop, labels)
+}
+
 /// Helper: project an island's bounds, highlight halo and optional copper-point marker into
 /// screen coordinates of the active canvas and assert that every part lies strictly inside the
-/// painted canvas and outside every covering workspace card.
-fn assert_island_projected_outside_cards(app: &PcbApp, entry: &IslandReviewEntry) {
+/// painted canvas and outside every covering workspace card and any painted warning legend.
+fn assert_island_projected_outside_cards(h: &Harness<'_, PcbApp>, entry: &IslandReviewEntry) {
+    let app = h.state();
     let canvas = app.views.active.camera.painted_rect().expect("painted board canvas rect");
-    let [left, top, right, bottom] = entry.bounds_nm;
-    let a = app.views.active.camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, canvas);
-    let b = app.views.active.camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, canvas);
-    let projected = egui::Rect::from_two_pos(a, b);
-    let mut painted = projected.expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD);
-    if let Some(location) = entry.location {
-        let at = app.views.active.camera.screen(location, canvas);
-        painted = painted.union(egui::Rect::from_center_size(at, egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)));
-    }
+    let painted = crate::board_fills::island_painted_rect(&app.views.active.camera, canvas, entry.bounds_nm, entry.location, &[])
+        .expect("finite island painted rect");
     assert!(canvas.contains_rect(painted), "projected patch + clearance {painted:?} must stay inside canvas {canvas:?}");
     for card in &app.views.active.canvas_cards {
         assert!(
@@ -729,6 +742,16 @@ fn assert_island_projected_outside_cards(app: &PcbApp, entry: &IslandReviewEntry
             "projected patch + clearance {painted:?} must stay clear of card {card:?} (cards={:?})",
             app.views.active.canvas_cards
         );
+    }
+    let (legend_rect, legend_labels) = painted_warning_legend(h, canvas);
+    if let Some(legend) = legend_rect {
+        assert!(
+            !legend.intersects(painted),
+            "projected patch + clearance {painted:?} must stay clear of painted warning legend {legend:?} (labels={legend_labels:?})"
+        );
+    }
+    for (label, bounds) in &legend_labels {
+        assert!(!bounds.intersects(painted), "projected patch + clearance {painted:?} must stay clear of warning legend text '{label}' {bounds:?}");
     }
 }
 
@@ -752,7 +775,7 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     assert!(h.state().views.active.board.pour_inspector.open);
     assert!(!h.state().views.active.camera.has_pending_frame());
     assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-    assert_island_projected_outside_cards(h.state(), &entry);
+    assert_island_projected_outside_cards(&h, &entry);
 
     // Mirrored wide view ("Bottom view"): close Inspector, stabilize, click DRC warning again.
     h.state_mut().views.active.board.pour_inspector.set_open(false);
@@ -764,7 +787,7 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     assert!(h.state().views.active.board.pour_inspector.open);
     assert!(!h.state().views.active.camera.has_pending_frame());
     assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-    assert_island_projected_outside_cards(h.state(), &entry);
+    assert_island_projected_outside_cards(&h, &entry);
 
     // Narrow 3-pane Compact layout (mirrored): Pour Inspector starts closed; clicking the DRC
     // warning opens Pour Inspector so panels cover the narrow pane -> must NOT settle against
@@ -811,7 +834,7 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     h.run();
     assert!(!h.state().views.active.camera.has_pending_frame());
     assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-    assert_island_projected_outside_cards(h.state(), &narrow_entry);
+    assert_island_projected_outside_cards(&h, &narrow_entry);
 }
 
 /// 8 (F2): A deferred island frame in a covered pane is canceled on refill, unfill, panel close,
@@ -1822,7 +1845,7 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         h.run();
         assert!(!h.state().views.active.camera.has_pending_frame());
         assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-        assert_island_projected_outside_cards(h.state(), &entry);
+        assert_island_projected_outside_cards(&h, &entry);
     }
 
     // 3 (F1): Fresh, expanded, unselected docked Pour Inspector with a ~24-point pre-click clear
@@ -1884,10 +1907,10 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
             h.run();
             assert!(!h.state().views.active.camera.has_pending_frame(), "widening after Next click must settle deferred frame");
             assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening after Next click must clear cue");
-            assert_island_projected_outside_cards(h.state(), &entry);
+            assert_island_projected_outside_cards(&h, &entry);
         } else {
             assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-            assert_island_projected_outside_cards(h.state(), &entry);
+            assert_island_projected_outside_cards(&h, &entry);
         }
     }
 }
@@ -2069,11 +2092,196 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
                 h.run();
                 assert!(!h.state().views.active.camera.has_pending_frame(), "widening must settle deferred frame");
                 assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening must clear cue");
-                assert_island_projected_outside_cards(h.state(), &back_entry);
+                assert_island_projected_outside_cards(&h, &back_entry);
             } else {
                 assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-                assert_island_projected_outside_cards(h.state(), &back_entry);
+                assert_island_projected_outside_cards(&h, &back_entry);
             }
         }
     }
+}
+
+/// 17. With mixed Floating and Split copper warnings visible and a narrow top strip
+/// (~300x96) above a floating Pour Inspector, framing a small 0.25 mm square patch must keep the
+/// entire projected island, highlight halo and copper-point marker clear of both workspace cards
+/// and the actual painted copper warning legend in normal and mirrored views — while preserving
+/// normal top-left legend placement outside island review, relocating when another clear corner
+/// exists, and leaving native DRC framing unchanged.
+#[test]
+fn floating_split_warning_legend_stays_clear_of_focused_small_patch_normal_and_mirrored() {
+    use pcbcraft_chrome::workspace::panels::Position;
+
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    let (front, main_zone, net_target) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let line = v.ratsnest().unwrap().lines[0].clone();
+        let net_target =
+            v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap();
+        (front, v.zones()[0].id, net_target)
+    };
+
+    // Split main zone into Connected (left pad) and Split (right pad), and add a small 0.25 mm x
+    // 0.25 mm Floating square zone on the same net inside the central gap so both "Floating copper"
+    // and "Split / unanchored" appear in the painted warning legend.
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            SET_ZONE,
+            &json!({
+                "zone": main_zone,
+                "points": rect_mm(-6, 16, -7, 9),
+                "holes": [rect_mm(2, 7, -6, 8)],
+                "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    let small_square = [[4_000_000, 0], [4_250_000, 0], [4_250_000, 250_000], [4_000_000, 250_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    h.state_mut()
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "target": net_target,
+                "layer": front,
+                "points": small_square,
+                "options": Options { connection: Connection::Solid, priority: 1, ..Options::default() },
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    let small_zone_id = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(target).unwrap().zones().iter().find(|z| z.id != main_zone).expect("small floating zone").id
+    };
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+
+    // Hide side panels so the narrow window exposes the exact top strip above a floating Inspector.
+    h.state_mut().browser.open = false;
+    h.state_mut().views.active.board.properties_panel_hidden = true;
+    h.state_mut().views.active.board.layers_panel_hidden = true;
+    h.state_mut().views.active.board.drc.open = false;
+    h.state_mut().views.active.board.pour_inspector.set_open(false);
+    h.set_size(egui::vec2(300.0, 760.0));
+    h.run();
+
+    // Normal non-review mode: both Floating and Split warnings paint the standard top-left legend.
+    let canvas_before = h.state().views.active.camera.painted_rect().expect("painted board canvas");
+    let expected_default = crate::board_fills::legend_rect(canvas_before, 2, None, &[]).expect("default 2-row legend rect");
+    let (backdrop_before, labels_before) = painted_warning_legend(&h, canvas_before);
+    assert_eq!(backdrop_before, Some(expected_default), "non-review legend must keep fixed top-left rect");
+    let label_names: Vec<&str> = labels_before.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(label_names, ["Floating copper", "Split / unanchored"]);
+
+    // Float Pour Inspector at y=96 spanning the lower canvas so the uncovered region is the
+    // exact ~300x96 top strip above the floating Inspector.
+    let panel_w = (canvas_before.width() - 24.0).max(240.0);
+    let panel_h = (canvas_before.height() - 108.0).max(180.0);
+    h.state_mut().views.active.panels[crate::workspace_panels::POURS] =
+        pcbcraft_chrome::workspace::panels::Panel::from_state(pcbcraft_chrome::workspace::panels::PanelState {
+            position: Position::Floating,
+            at: Some([0.0, 96.0]),
+            size: Some([panel_w, panel_h]),
+            ..pcbcraft_chrome::workspace::panels::PanelState::default()
+        });
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.collapsed = false;
+    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    h.run();
+
+    let entries = h.state().views.active.board.pour_inspector.island_entries().to_vec();
+    let small_entry = entries
+        .iter()
+        .find(|e| e.target.key.zone == small_zone_id && e.connectivity.status == IslandStatus::Floating)
+        .expect("0.25 mm floating square patch")
+        .clone();
+    assert!(entries.iter().any(|e| e.connectivity.status == IslandStatus::Split), "board must also include a Split patch");
+    assert!(
+        (small_entry.bounds_nm[2] - small_entry.bounds_nm[0]) <= 300_000.0 && (small_entry.bounds_nm[3] - small_entry.bounds_nm[1]) <= 300_000.0,
+        "expected ~0.25 mm square patch, got bounds {:?}",
+        small_entry.bounds_nm
+    );
+
+    for mirrored in [false, true] {
+        h.state_mut().views.active.camera.set_mirrored(mirrored);
+        h.state_mut().views.active.board.pour_inspector.clear_island_focus();
+        h.set_size(egui::vec2(300.0, 760.0));
+        h.run();
+
+        let canvas = h.state().views.active.camera.painted_rect().expect("narrow canvas");
+        let clear = pcbcraft_chrome::workspace::catalog::uncovered(canvas, &h.state().views.active.canvas_cards);
+        assert!(
+            clear.is_positive() && clear.width() <= 305.0 && (90.0..=102.0).contains(&clear.height()),
+            "expected ~300x96 top strip above floating Inspector (mirrored={mirrored}), got {clear:?} (cards={:?})",
+            h.state().views.active.canvas_cards
+        );
+        let default_legend = crate::board_fills::legend_rect(canvas, 2, None, &[]).expect("default legend rect");
+        assert!(
+            default_legend.contains(clear.center()),
+            "strip center {:?} must fall inside the default top-left legend {default_legend:?} so the legend would otherwise cover the focused patch",
+            clear.center()
+        );
+
+        assert!(h.state_mut().focus_pour_island(small_entry.target.clone(), false));
+        h.run();
+
+        assert!(!h.state().views.active.camera.has_pending_frame(), "small patch must settle in ~300x96 top strip (mirrored={mirrored})");
+        assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+        // Must stay clear of BOTH workspace cards AND the actual painted warning legend.
+        assert_island_projected_outside_cards(&h, &small_entry);
+        let (narrow_legend, narrow_labels) = painted_warning_legend(&h, canvas);
+        assert!(
+            narrow_legend.is_none() && narrow_labels.is_empty(),
+            "narrow ~300x96 strip with no clear corner must omit the warning legend instead of covering the focused patch (got {narrow_legend:?})"
+        );
+
+        // When the canvas is wider and the focused patch sits under the default top-left legend,
+        // the legend relocates to another clear corner rather than disappearing or covering the patch.
+        h.set_size(egui::vec2(820.0, 760.0));
+        h.run();
+        let wide_canvas = h.state().views.active.camera.painted_rect().expect("wide canvas");
+        let wide_clear = pcbcraft_chrome::workspace::catalog::uncovered(wide_canvas, &h.state().views.active.canvas_cards);
+        let patch_center = small_entry.location.expect("verified copper point on 0.25 mm square");
+        let under_top_left = wide_canvas.left_top() + egui::vec2(90.0, 35.0);
+        let shifted = {
+            let cam = &h.state().views.active.camera;
+            cam.unsnapped(cam.screen(patch_center, wide_canvas) + (wide_clear.center() - under_top_left), wide_canvas)
+        };
+        h.state_mut().views.active.camera.center_on(shifted);
+        h.run();
+        assert_island_projected_outside_cards(&h, &small_entry);
+        let wide_default = crate::board_fills::legend_rect(wide_canvas, 2, None, &[]).expect("wide default legend");
+        let (relocated_legend, relocated_labels) = painted_warning_legend(&h, wide_canvas);
+        let relocated = relocated_legend.expect("wide canvas should relocate legend to a non-intersecting clear corner");
+        assert_ne!(relocated, wide_default, "relocated legend must move away from the occupied top-left corner");
+        assert_eq!(relocated_labels.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["Floating copper", "Split / unanchored"]);
+        for card in &h.state().views.active.canvas_cards {
+            assert!(!card.intersects(relocated), "relocated legend {relocated:?} must stay clear of card {card:?}");
+        }
+
+        // Clearing island focus restores the standard top-left legend immediately.
+        h.state_mut().views.active.board.pour_inspector.clear_island_focus();
+        h.run();
+        let (restored_legend, restored_labels) = painted_warning_legend(&h, wide_canvas);
+        assert_eq!(restored_legend, Some(wide_default), "clearing island focus must restore default top-left legend");
+        assert_eq!(restored_labels.iter().map(|(s, _)| s.as_str()).collect::<Vec<_>>(), ["Floating copper", "Split / unanchored"]);
+    }
+
+    // Native DRC framing stays unchanged on the same narrow top strip.
+    h.set_size(egui::vec2(300.0, 760.0));
+    h.run();
+    let narrow_canvas = h.state().views.active.camera.painted_rect().expect("narrow canvas");
+    let narrow_clear = pcbcraft_chrome::workspace::catalog::uncovered(narrow_canvas, &h.state().views.active.canvas_cards);
+    let mut native_cam = crate::canvas_camera::Camera::default();
+    native_cam.set_uncovered(narrow_canvas, narrow_clear);
+    assert!(native_cam.frame_bounds(egui::Rect::from_center_size(egui::pos2(0.0, 0.0), egui::vec2(16.0, 16.0))));
 }

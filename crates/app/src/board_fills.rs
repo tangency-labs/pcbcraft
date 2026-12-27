@@ -20,6 +20,8 @@ use std::collections::BTreeSet;
 mod warnings;
 use warnings::Pattern;
 pub(super) use warnings::legend;
+#[cfg(test)]
+pub(crate) use warnings::{LEGEND_BG, legend_rect};
 
 /// PCB and 3D panes share the board's existing fill owner and worker.
 fn fill_target(view: &crate::editor_view::EditorView) -> Option<BoardTarget> {
@@ -281,6 +283,33 @@ pub(super) enum Highlight<'a> {
     Pour(uuid::Uuid, uuid::Uuid),
     /// Single retained copper patch within its exact completed fill result.
     Island { identity: &'a pcbcraft_engine::board::fill::FillIdentity, zone: uuid::Uuid, layer: uuid::Uuid, zone_index: usize, island_index: usize },
+}
+
+/// Screen-space bounding rectangle covering a focused island's projected copper bounds, its
+/// highlight halo stroke, and its optional verified copper-point marker on `canvas`.
+pub(crate) fn island_painted_rect(
+    camera: &Camera,
+    canvas: egui::Rect,
+    bounds_nm: [f64; 4],
+    location: Option<Point>,
+    screen_edges: &[[egui::Pos2; 2]],
+) -> Option<egui::Rect> {
+    let mut copper = egui::Rect::NOTHING;
+    let [left, top, right, bottom] = bounds_nm;
+    if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite() {
+        let a = camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, canvas);
+        let b = camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, canvas);
+        copper = copper.union(egui::Rect::from_two_pos(a, b));
+    }
+    for &[a, b] in screen_edges {
+        copper = copper.union(egui::Rect::from_two_pos(a, b));
+    }
+    let mut painted = if copper.is_finite() { copper.expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD) } else { egui::Rect::NOTHING };
+    if let Some(location) = location {
+        let at = camera.screen(location, canvas);
+        painted = painted.union(egui::Rect::from_center_size(at, egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)));
+    }
+    painted.is_finite().then_some(painted)
 }
 
 /// Extract the exact boundary edges (outer contour and hole contours) of one triangulated
