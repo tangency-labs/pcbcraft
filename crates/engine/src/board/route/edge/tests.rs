@@ -585,46 +585,34 @@ fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
         "replacements": [],
         "endpoint_contacts": true,
     });
-    let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
-        ("three_points", Box::new(|v| v["points"] = json!([p(-10_000_000, -19_400_000), p(-5_000_000, -19_400_000), p(0, -19_400_000)]))),
-        (
-            "missing_replacements",
-            Box::new(|v| {
-                v.as_object_mut().unwrap().remove("replacements");
-            }),
-        ),
-        (
-            "nonempty_replacements",
-            Box::new(move |v| v["replacements"] = json!([{"track": existing, "points": [p(10_000_000, -15_000_000), p(12_000_000, -15_000_000)]}])),
-        ),
-        ("via_moves", Box::new(move |v| v["via_moves"] = json!([{"via": via, "at": p(11_000_000, -10_000_000)}]))),
-        (
-            "missing_revision",
-            Box::new(|v| {
-                v.as_object_mut().unwrap().remove("expected_revision");
-            }),
-        ),
-        (
-            "missing_width",
-            Box::new(|v| {
-                v.as_object_mut().unwrap().remove("width_nm");
-            }),
-        ),
-        ("layer_changes", Box::new(move |v| v["layer_changes"] = json!([{"at": 1, "layer": back}]))),
-        ("corner_radius", Box::new(|v| v["corner_radius_nm"] = json!(500_000))),
-        ("segment_widths", Box::new(|v| v["segment_widths_nm"] = json!([200_000]))),
-        ("merge_same_net", Box::new(|v| v["merge_same_net"] = json!(true))),
-        ("remove_loops", Box::new(|v| v["remove_loops"] = json!(true))),
-    ];
     let before = session.snapshot().unwrap();
     let state = (session.revision(), session.undo.len(), session.redo.len());
-    for (label, mutate) in mutations {
+    let mut check = |label: &str, mutate: &dyn Fn(&mut Value)| {
         let mut bad = base.clone();
         mutate(&mut bad);
         assert!(matches!(session.apply(ADD_TRACKS, &bad), Err(CommandError::InvalidParams(_))), "{label}");
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{label}");
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state, "{label}");
-    }
+    };
+    check("three_points", &|v| v["points"] = json!([p(-10_000_000, -19_400_000), p(-5_000_000, -19_400_000), p(0, -19_400_000)]));
+    check("missing_replacements", &|v| {
+        v.as_object_mut().unwrap().remove("replacements");
+    });
+    check("nonempty_replacements", &|v| {
+        v["replacements"] = json!([{"track": existing, "points": [p(10_000_000, -15_000_000), p(12_000_000, -15_000_000)]}]);
+    });
+    check("via_moves", &|v| v["via_moves"] = json!([{"via": via, "at": p(11_000_000, -10_000_000)}]));
+    check("missing_revision", &|v| {
+        v.as_object_mut().unwrap().remove("expected_revision");
+    });
+    check("missing_width", &|v| {
+        v.as_object_mut().unwrap().remove("width_nm");
+    });
+    check("layer_changes", &|v| v["layer_changes"] = json!([{"at": 1, "layer": back}]));
+    check("corner_radius", &|v| v["corner_radius_nm"] = json!(500_000));
+    check("segment_widths", &|v| v["segment_widths_nm"] = json!([200_000]));
+    check("merge_same_net", &|v| v["merge_same_net"] = json!(true));
+    check("remove_loops", &|v| v["remove_loops"] = json!(true));
     // `endpoint_contacts` must not leak into `pcb.route_circular_guide`'s `prefix` schema.
     let guide_schema = crate::command(crate::board::circular_guide::ROUTE_GUIDE).unwrap().to_json();
     assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
