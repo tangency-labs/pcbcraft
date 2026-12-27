@@ -172,7 +172,8 @@ impl Project {
     /// move, so turning or mirroring in place does not take the label off its net.
     /// A pin that lands on another symbol's pin is treated as `landing` says.
     /// Invalid indices, coordinates, orientations or bounded contact allocations fail atomically,
-    /// as does a pose that would leave another net's label on a pin or a following wire.
+    /// as does a pose that would leave another net's label on a pin or a following wire, or lay a
+    /// following wire along another net's wire or over its pin.
     pub(crate) fn retained_symbol_pose(
         &self,
         index: usize,
@@ -190,6 +191,7 @@ impl Project {
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged, landing)?;
         next.check_followed_wires(self, &unchanged, landing)?;
+        next.check_followed_crossings(self, &unchanged)?;
         Ok(next)
     }
 

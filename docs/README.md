@@ -49,6 +49,7 @@ before treating an older plan as implemented behavior.
 | Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
+| Follow a supply through converters to its loads | [Power tree](schematic/power-tree.md) |
 | Part voltage ratings against net voltages | [Voltage ratings](schematic/voltage-ratings.md) |
 | Accept an ERC finding with a reason | [Waived ERC findings](schematic/erc-waivers.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
@@ -71,6 +72,7 @@ before treating an older plan as implemented behavior.
 | Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
+| Add a meander from the canvas with the pointer | [Length tuning: Tune length tool](pcb/length-tuning.md#tune-length-tool) |
 | Route both tracks of a differential pair along one centerline | [Differential pairs](pcb/route-planning.md#differential-pairs) |
 | Route a differential pair alongside another net | [Track group walkthrough and practice board](pcb/track-group-spacing.md) |
 | Outer-layer trace impedance, effective Dk and delay | [Impedance estimate](pcb/impedance.md) · [Solder mask entries](pcb/board-materials.md#solder-mask-entries) |
@@ -110,6 +112,8 @@ supported versions and deferred work before extending a format or consumer.
 | Length-matching groups | [Board-scoped groups, commands and storage](formats/matching-groups.md) · [evaluation against routed lengths](formats/matching-groups.md#evaluating-groups) · [Matching groups window](pcb/net-class-editor.md#matching-groups) |
 | KiCad interchange | [Schematic import](schematic/kicad-import.md) · [Symbol libraries](libraries/kicad-symbol-libraries.md): reader and per-symbol conversion, without UI |
 | Altium interchange | [Import one ASCII schematic](altium-import.md) · [Altium ASCII reader](formats/altium-ascii-reader.md): schematic record framing, limits, property value decoders, inventory, single-sheet net membership, loss reporting and a synthetic size benchmark |
+| EasyEDA Pro interchange | [Overview](formats/easyeda-pro-interchange.md) · [EasyEDA Pro board and schematic reader and import](formats/easyeda-pro-reader.md): `.epru`/`.epro2` framing, supported board/footprint and schematic conversion, reported omissions and refusals · [Board export](formats/easyeda-pro-export.md): `pcb.export_easyeda_pro` and `pcbcraft-cli export-easyeda` |
+| EasyEDA Pro schematic export | [Schematic export, observed format and unverified areas](formats/easyeda-pro-schematic-export.md) |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
 | Schematic document output | [Schematic PDF](manufacturing/schematic-pdf.md) |
@@ -128,6 +132,7 @@ supported versions and deferred work before extending a format or consumer.
 | Shared geometry | [Snapshot copper queries](pcb/copper-clearance-query.md) · [Exact circular copper records](pcb/circular-copper-records.md) · [Straight via teardrop records](pcb/teardrop-records.md) · [Walkaround route planning](pcb/route-planning.md) · [Circular guide and radius routing](pcb/radius-routing.md) |
 | Planar regions, solid bodies and STEP | [Geometry kernel and STEP library](design/geometry-kernel.md) · [3D model records, bindings and frames](design/3d-model-records.md) (proposed) · [Model record schema](schemas/model-v1.schema.json) |
 | 3D board views | [Net Inspector, layer opacity, named views and headless PNG snapshots](pcb/board-3d-view.md) |
+| Board assembly STEP | [Board and placed part models as one STEP assembly from the editor, CLI and MCP](pcb/step-export.md) |
 | Shared interface toolkit | [Craft UI migration and current pin](design/shared-ui-migration.md) |
 | Automation contracts | [MCP command API and errors](automation/command-api.md) · [Part commands](automation/part-commands.md) · [Board and connectivity commands](automation/board-commands.md) · [Craft control protocol](../crates/craft-control/README.md) |
 

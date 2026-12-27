@@ -1790,11 +1790,7 @@ fn machining_schedule(frame: Frame, recesses: impl Iterator<Item = super::post_m
 /// A tool for holes with a tolerance or press-fit also carries the Gerber `.DrillTolerance`
 /// (§5.6.11) and `.AperFunction` attributes as XNC tool attributes, cleared after the tool.
 fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, [first, last]: [usize; 2], copper: usize, mut holes: DrillHits) -> String {
-    let depth = match (first == 1, last == copper) {
-        (true, true) => "PTH",
-        (false, false) => "Buried",
-        _ => "Blind",
-    };
+    let depth = depth([first, last], copper);
     let (description, kind, function) = match plating {
         DrillPlating::Plated if depth == "Blind" => ("plated blind via", "PLATED", format!("Plated,{first},{last},Blind")),
         DrillPlating::Plated if depth == "Buried" => ("plated buried via", "PLATED", format!("Plated,{first},{last},Buried")),
@@ -1845,6 +1841,16 @@ fn drill_file(frame: Frame, same_coordinates: &str, plating: DrillPlating, [firs
 /// The copper layers of `setup` in physical stack order, top first.
 fn copper_order(setup: &super::setup::BoardSetup) -> Vec<Uuid> {
     setup.stackup().strata.iter().filter_map(|stratum| if let Stratum::Copper { layer, .. } = stratum { Some(*layer) } else { None }).collect()
+}
+
+/// How a plated hole between the 1-based copper layers `first` and `last` of `copper` crosses the
+/// board: `PTH` through all of them, `Blind` from an outer layer and `Buried` between inner ones.
+fn depth([first, last]: [usize; 2], copper: usize) -> &'static str {
+    match (first == 1, last == copper) {
+        (true, true) => "PTH",
+        (false, false) => "Buried",
+        _ => "Blind",
+    }
 }
 
 /// Pack the outputs and their `manifest.json` with fixed timestamps and Unix file metadata.

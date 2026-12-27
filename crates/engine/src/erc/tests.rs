@@ -28,6 +28,7 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "pin_conflict",
             "voltage_rating",
             "capacitor_polarity",
+            "multiple_net_names",
             "missing_pull",
             "single_pin_net",
             "passive_only_net",
@@ -63,9 +64,12 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[7].title, "Capacitor polarity");
     assert_eq!(report.rules[7].total_findings, 0);
     assert!(!report.rules[7].truncated);
-    assert_eq!(report.rules[8].title, "Missing pull resistors");
+    assert_eq!(report.rules[8].title, "Nets with several names");
     assert_eq!(report.rules[8].total_findings, 0);
     assert!(!report.rules[8].truncated);
+    assert_eq!(report.rules[9].title, "Missing pull resistors");
+    assert_eq!(report.rules[9].total_findings, 0);
+    assert!(!report.rules[9].truncated);
     let single = report.single_pin_net().unwrap();
     assert_eq!(single.total_findings, 1);
     let finding = &single.findings[0];
