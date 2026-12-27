@@ -376,13 +376,7 @@ fn group_title(kind: Kind, listed: usize, matches: usize) -> String {
 }
 
 /// Use all matching kinds, including those not listed here. Leave filtered-out choices alone.
-fn group_controls(
-    ui: &mut Ui,
-    report: &Report,
-    view: crate::ViewId,
-    folded: &mut BTreeSet<Kind>,
-    fold_controls: &mut Vec<egui::Id>,
-) -> bool {
+fn group_controls(ui: &mut Ui, report: &Report, view: crate::ViewId, folded: &mut BTreeSet<Kind>, fold_controls: &mut Vec<egui::Id>) -> bool {
     if report.total == 0 {
         return false;
     }
@@ -416,12 +410,7 @@ fn group_controls(
 /// Release keyboard focus from a fold control that stopped rendering (for example, after
 /// stepping to a page without that kind or collapsing/closing the card) so invisible focus
 /// cannot block subsequent shortcuts.
-fn surrender_vanished_fold_focus(
-    ctx: &egui::Context,
-    previous_viewport: Option<egui::ViewportId>,
-    previous: &[egui::Id],
-    current: &[egui::Id],
-) {
+fn surrender_vanished_fold_focus(ctx: &egui::Context, previous_viewport: Option<egui::ViewportId>, previous: &[egui::Id], current: &[egui::Id]) {
     if previous_viewport == Some(ctx.viewport_id())
         && let Some(focused) = ctx.memory(|memory| memory.focused())
         && previous.contains(&focused)
