@@ -2,7 +2,7 @@
 
 use super::{
     Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_candidate_for_preview,
-    apply_selected_candidate, apply_selected_candidate_for_preview, preview_for_board, relink, require_unlocked_removals, selection::Selection,
+    apply_selected_candidate, apply_selected_candidate_for_preview, relink, require_unlocked_removals, selection::Selection,
 };
 use crate::{
     CommandError, Session,
@@ -335,34 +335,13 @@ impl Session {
         let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
         let partial_consent = requested.is_some();
         let excluded = requested.unwrap_or_default();
-        let source = super::capture_source(&snapshot)?;
         let relink_by_designator = match params.get("relink_by_designator") {
             None => false,
             Some(Value::Bool(enabled)) => *enabled,
             Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
         };
-        let mut accepted = if let Some(baseline) = &snapshot.board.baseline {
-            Arc::clone(baseline)
-        } else if snapshot.board.footprints().is_empty() {
-            let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
-            Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
-        } else {
-            return Err(CommandError::Unavailable(
-                "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
-            ));
-        };
-        let mut desired = Baseline::current_choices(&snapshot);
-        let recovered =
-            if relink_by_designator && !accepted.components.is_empty() { relink::pairs(&snapshot, &accepted, &mut desired) } else { BTreeMap::new() };
+        let super::Reconciliation { accepted, proposed, changes, recovered } = super::reconcile_with_relinks(&snapshot, relink_by_designator)?;
         let has_relinks = !recovered.is_empty();
-        let proposed = Baseline::proposed(&snapshot, &desired, source).map_err(CommandError::InvalidParams)?;
-        if has_relinks {
-            relink::remap(Arc::make_mut(&mut accepted), &recovered);
-        }
-        let mut changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
-        changes
-            .components
-            .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::EcoDiff);
