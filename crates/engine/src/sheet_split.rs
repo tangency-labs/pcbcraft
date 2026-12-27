@@ -110,6 +110,8 @@ struct Moved {
     net_labels: BTreeSet<u64>,
     texts: BTreeSet<u64>,
     graphics: BTreeSet<u64>,
+    buses: BTreeSet<u64>,
+    bus_entries: BTreeSet<u64>,
 }
 
 #[derive(Serialize)]
@@ -128,6 +130,12 @@ struct Preview {
     /// Selected standalone drawings, which move with the selection.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     graphics: Vec<String>,
+    /// Selected buses, which move with the selection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    buses: Vec<String>,
+    /// Selected bus entries, which move with the selection.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bus_entries: Vec<String>,
     no_connects: Vec<Attachment>,
     /// Selected wires that stay on this sheet, because neither of their ends moves.
     staying_wires: Vec<String>,
@@ -227,12 +235,16 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
     }
     moved.texts = project.texts().iter().filter(|text| items.texts.contains(&text.object_id())).map(|text| text.id).collect();
     moved.graphics = project.graphics().iter().filter(|graphic| items.graphics.contains(&graphic.object_id())).map(|graphic| graphic.id).collect();
-    // Wires, markers, notes and drawings follow the circuitry, so they cannot be split off on their own.
+    moved.buses = project.buses().iter().filter(|bus| items.buses.contains(&bus.object_id())).map(|bus| bus.id).collect();
+    moved.bus_entries = project.bus_entries().iter().filter(|entry| items.bus_entries.contains(&entry.object_id())).map(|entry| entry.id).collect();
+    // Wires, markers, notes, drawings and buses follow the circuitry, so they cannot be split off on their own.
     if moved.symbols.is_empty() && moved.net_labels.is_empty() {
         return Err(CommandError::InvalidParams(if !moved.texts.is_empty() {
             "Text notes move to a new sheet only with a symbol or net label; select one too.".into()
         } else if !moved.graphics.is_empty() {
             "Drawings move to a new sheet only with a symbol or net label; select one too.".into()
+        } else if !moved.buses.is_empty() || !moved.bus_entries.is_empty() {
+            "Buses and bus entries move to a new sheet only with a symbol or net label; select one too.".into()
         } else {
             "Select at least one symbol or net label to move.".into()
         }));
@@ -423,6 +435,8 @@ fn plan(project: &Project, items: &Selection, name: String) -> Result<Preview, C
         net_labels: items.net_labels.iter().cloned().collect(),
         texts: items.texts.iter().cloned().collect(),
         graphics: items.graphics.iter().cloned().collect(),
+        buses: items.buses.iter().cloned().collect(),
+        bus_entries: items.bus_entries.iter().cloned().collect(),
         no_connects: travelling_markers,
         staying_wires,
         staying_no_connects: staying_markers,
@@ -543,7 +557,7 @@ fn unreached(sheet: &SheetEndpoints<'_>, nets: &EndpointNets<'_>, hub: WireEndpo
 }
 
 /// Apply a plan to the sheet projection it was built on and return the edited project.
-/// Moved objects keep their identities and coordinates. Each port becomes a hierarchical
+/// Moved objects, buses and bus entries included, keep their identities and coordinates. Each port becomes a hierarchical
 /// label on the child, placed where its first cut wire left the selection; the cut wires
 /// of a port end on that label and the parent reaches the matching sheet pin by new wires.
 /// Cut wires of global nets are removed, and each side rejoins through its global anchor.
@@ -559,6 +573,8 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     child.no_connect_ends = Arc::new(project.no_connect_ends.iter().filter(|id| moved.junctions.contains(id)).copied().collect());
     child.texts = Arc::new(project.texts.iter().filter(|text| moved.texts.contains(&text.id)).cloned().collect());
     child.graphics = Arc::new(project.graphics.iter().filter(|graphic| moved.graphics.contains(&graphic.id)).cloned().collect());
+    child.buses = Arc::new(project.buses.iter().filter(|bus| moved.buses.contains(&bus.id)).cloned().collect());
+    child.bus_entries = Arc::new(project.bus_entries.iter().filter(|entry| moved.bus_entries.contains(&entry.id)).cloned().collect());
 
     let mut labels = Vec::new();
     let mut slots = [0_u8; 2];
@@ -628,6 +644,8 @@ fn split(project: &Project, plan: &Preview, anchor: Option<Point>, cursor: &mut 
     Arc::make_mut(&mut sheet.net_labels).retain(|label| !moved.net_labels.contains(&label.id));
     Arc::make_mut(&mut sheet.texts).retain(|text| !moved.texts.contains(&text.id));
     Arc::make_mut(&mut sheet.graphics).retain(|graphic| !moved.graphics.contains(&graphic.id));
+    Arc::make_mut(&mut sheet.buses).retain(|bus| !moved.buses.contains(&bus.id));
+    Arc::make_mut(&mut sheet.bus_entries).retain(|entry| !moved.bus_entries.contains(&entry.id));
     Arc::make_mut(&mut sheet.generated_legs).retain(|leg| !moved.wires.contains(&leg.wire) && !cut.contains_key(&leg.wire));
     Arc::make_mut(&mut sheet.no_connect_ends).retain(|id| !moved.junctions.contains(id));
     Arc::make_mut(&mut sheet.subsheets).push(block);
