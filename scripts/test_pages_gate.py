@@ -205,11 +205,11 @@ class PagesGateTests(unittest.TestCase):
                 }))
         self.assertFalse(job_allowed("nightly-release", workflow=NIGHTLY, cancelled=True))
 
-    def test_desktop_packaging_uses_blacksmith_for_manual_runs_and_callers(self):
+    def test_upstream_desktop_packaging_uses_blacksmith_for_manual_runs_and_callers(self):
         source = DESKTOP_PREVIEW.read_text(encoding="utf-8")
         self.assertIn("  workflow_dispatch:\n  workflow_call:", source)
         package = jobs(DESKTOP_PREVIEW)["package"]
-        self.assertIn("runs-on: ${{ matrix.runner }}", package)
+        self.assertIn("runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || matrix.hosted }}", package)
         self.assertEqual(dict(re.findall(r"^          - platform: (\S+)\n            runner: (\S+)$",
                                          package, re.MULTILINE)), {
             "linux-x86_64": "blacksmith-8vcpu-ubuntu-2204",

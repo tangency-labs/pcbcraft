@@ -243,6 +243,9 @@ impl PcbApp {
         if self.views.active.board.tracks.bundle.tool {
             return self.group_size_controls(ui, compact);
         }
+        if self.views.active.board.tracks.tune.tool {
+            return self.tune_controls(ui, compact);
+        }
         let unit = self.preferences.units;
         let width = Size::Width(self.views.active.board.tracks.width_nm);
         let via = Size::Via([self.views.active.board.tracks.via_diameter_nm, self.views.active.board.tracks.via_drill_nm]);
@@ -436,6 +439,74 @@ impl PcbApp {
                 routing_error(ui, row.view, key, &mut self.message, Some(format!("{title}: {error}")));
             }
         }
+    }
+}
+
+impl PcbApp {
+    /// Route › Tune length's two options in place of the track and via sizes: the meander's
+    /// spacing, which reads "Auto" while the rules set it, and whether the bumps rise on the
+    /// pointer's side or alternate on both. A typed spacing confirmed with Enter or by leaving the
+    /// changed field applies to the next preview; a refused one is reported in the status bar
+    /// with the field restored. The live targets are `routing_size:{view}:tune_spacing` and
+    /// `routing_size:{view}:tune_sides` with its rows `…:tune_sides:one` and `…:tune_sides:both`.
+    pub(super) fn tune_controls(&mut self, ui: &mut egui::Ui, compact: bool) {
+        const SPACING: &str = "Spacing";
+        let unit = self.preferences.units;
+        let view = self.views.active.id();
+        let enabled = !self.views.active.board.tracks.committing();
+        let tune = &mut self.views.active.board.tracks.tune;
+        tune.unit = unit;
+        let shown = tune.spacing_label(unit);
+        if !tune.editing {
+            tune.text.clone_from(&shown);
+        }
+        let response = workspace::ribbon_field(ui, SPACING, compact, |ui| {
+            pcbcraft_chrome::rule_form::length_field(ui, &mut tune.text, enabled, "Meander spacing")
+        });
+        automation::publish(ui, &response, format!("routing_size:{}:tune_spacing", view.0));
+        if response.gained_focus() {
+            (tune.editing, tune.edited) = (true, false);
+        }
+        tune.edited |= response.changed();
+        if response.lost_focus() {
+            tune.editing = false;
+            routing_error(ui, view, "tune_spacing", &mut self.message, None);
+            if tune.edited && tune.text != shown {
+                let text = tune.text.clone();
+                if let Err(error) = tune.select_spacing(&text, unit) {
+                    routing_error(ui, view, "tune_spacing", &mut self.message, Some(format!("{SPACING}: {error}")));
+                }
+            }
+        }
+        // The same ribbon dropdown as the track width and via size pickers, so it sits on their
+        // line with their caption and fits their slot.
+        const SIDES: &str = "Bumps";
+        let handle = format!("routing_size:{}:tune_sides", view.0);
+        let choices = [(false, "one", "One side"), (true, "both", "Both sides")];
+        let current = choices.iter().find(|(both, _, _)| *both == tune.both_sides).map_or("", |(_, _, name)| *name);
+        let mut both = tune.both_sides;
+        workspace::ribbon_field(ui, SIDES, compact, |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                // The last field of the strip: keep the box, its arrow and its border inside the
+                // ribbon's visible controls area, which the wider Active layer field can push it past.
+                let visible = ui.clip_rect().right() - ui.max_rect().left() - pcbcraft_chrome::Tokens::get().space_4;
+                let choice =
+                    controls::Choice::from_id_salt(SIDES).selected_text(current).width(ui.available_width().min(visible)).show_ui(ui, |ui| {
+                        for (value, key, name) in choices {
+                            let response = ui.selectable_label(value == both, name);
+                            automation::publish(ui, &response, format!("{handle}:{key}"));
+                            if response.clicked() {
+                                both = value;
+                            }
+                        }
+                    });
+                let response = choice.response;
+                automation::publish(ui, &response, &handle);
+                response.accessible_name("Meander bumps")
+            })
+            .inner
+        });
+        tune.both_sides = both;
     }
 }
 
