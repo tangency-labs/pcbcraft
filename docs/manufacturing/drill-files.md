@@ -35,6 +35,19 @@ from the resolved export frame (origin, axis convention and unit), matching the
 Gerber layers of that export. Readers that ignore attributes see ordinary
 comments.
 
+### Blind and buried vias
+
+A [blind or buried via](../automation/headless-mcp.md#blind-and-buried-vias) is
+drilled only between its first and last copper layer, so it is not in
+`-PTH.drl`. Each pair of copper layers that such vias join gets its own plated
+file, named by the layers counted from the top: `-PTH-L1-L2.drl` for vias from
+the top layer to the first inner layer, for example. Its header says
+`FileFunction,Plated,A,B,Blind` when the pair includes an outer layer and
+`FileFunction,Plated,A,B,Buried` otherwise. Through vias and pad drills stay in
+`-PTH.drl`. The copper layers flash a via's pad only on the layers it reaches,
+and a solder mask opens over it only on a face it reaches. The drill chart and
+the census below give these files' rows their `layers`, `[A, B]`.
+
 ### Hole tolerance and press-fit
 
 Holes of one size with different
@@ -72,14 +85,14 @@ a longer slot whose cap centres fall on the same board grid point (possible at
 rotations other than quarter turns). Curved or general rout paths are not written.
 
 Vias with a stated [via protection](../pcb/via-protection.md#fabrication-output)
-stay in `-PTH.drl` under their ordinary tool. The package lists them, with their
+stay in their plated drill file under their ordinary tool. The package lists them, with their
 IPC-4761 type, in `-Via-Protection.csv` at the same positions and drill sizes,
 and the Manufacturing review refuses a schedule row without a matching plated hit.
 
 ### Export check
 
 The export record also carries a `drill_census` check that reads back the
-written `-PTH.drl` and, when present, `-NPTH.drl` files and compares their hit
+written `-PTH.drl`, any blind and buried via files and, when present, `-NPTH.drl` files and compares their hit
 and routed-slot counts per plating kind, tool number and finished diameter (at the 0.001 mm
 drill unit) against the board snapshot. It reports `matched`, plated and
 non-plated totals, ordered per-tool `entries`, any `mismatches`, and

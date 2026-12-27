@@ -99,7 +99,21 @@
   change which layers a via runs between. The editor has no control for it yet, and fabrication
   output refuses a board with such a via.
 - MCP can place [linear and circular arrays of standalone plated vias](../pcb-layout-workflow.md#place-a-via-array)
-  in one edit. Footprint arrays are not supported.
+  in one edit.
+- Modify › Place Array… and `pcb.place_footprint_array` repeat a selection of unlocked footprints
+  in a bounded grid (rows, columns, signed row/column pitch and corner anchor) or circular
+  (count, center, even or set angle step, direction and optional copy rotation) array in the
+  board-zero or saved placement-origin frame. Each copy receives a fresh stable footprint
+  identity and its own new schematic counterpart with paste-renumbered references. Copies keep
+  the source side. Grids preserve rotation; circular arrays rotate copies by default. Set
+  `rotate_copies: false` to preserve rotation in a circle. Dry run and apply both report
+  new symbols, wires, junctions and net labels by sheet in `placement.schematic_additions`.
+  If a preview exceeds the live MCP reply limit, reduce the selection or array size. An
+  oversized apply can return just the committed revision and omission flags (`report_omitted`);
+  inspect the project instead of repeating the edit.
+  The command refuses locked or out-of-bounds/off-board placements by name, applies in one
+  undo step and survives save and reopen. Arrays of tracks,
+  zones, drawings and linked parametric array objects are not supported.
 - [Explicit via net assignments](../pcb/via-net-assignments.md) use searchable placement and
   Properties choosers with bounded result pages, automatic contact inheritance, a net menu at the
   click point when zones of several nets overlap, unresolved-target diagnostics and same-board
@@ -184,6 +198,25 @@
   measured values at or below their limits. This comparison is not a package qualification,
   a measurement of interactive performance or a fabrication sign-off. The report lists
   unsupported checks separately; no HDI or large-package workload is qualified by this API.
+- `Session::routing_job` captures the same review as a resumable job, so a long review can run
+  on the shared bounded snapshot queue or behind a receipt. Building the candidate, checking the
+  baseline, checking the candidate and assembling the report are four phases (incomplete,
+  canceled and failed runs only assemble); one budget unit is one phase, at most one full design
+  check of a proposal within the 8,192-item limit. `Session::routing_job_report` runs the same
+  job at once, so both give equal reports. A host-owned `RoutingJobs` returns `done` when a
+  submit finishes within its budget. Otherwise it returns `pending` with an opaque UUID receipt
+  and stage progress; later asks advance the job by their own budget and return `pending` or
+  `done`. A report can be collected at most once. An edit, undo, redo, reopen or pour change
+  since capture makes the job stale, so the store discards it without publishing a report.
+  The store remembers the last 64 collected or stale receipts. While a record is retained, a
+  repeat ask from the owning session returns “already collected” or `StaleRevision`. The oldest
+  record is evicted first; asking for an evicted receipt returns `NotFound`. Sessions sharing a
+  store share four live slots. A submit retires only that session’s stale jobs and is refused if
+  the store is still full. Asking from another session returns `NotFound` for both live and
+  closed receipts without disturbing the review. Hosts should cancel outstanding receipts when a
+  session closes. Receipts are
+  runtime state only: never saved, never in undo history, with no format number. Requesting and
+  asking are read-only. No MCP command exposes routing receipts yet.
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
@@ -208,6 +241,7 @@
   minimum [solder mask sliver](../pcb/board-rules.md#solder-mask-sliver) between same-side mask
   openings, optional limits on [parallel runs](../pcb/board-rules.md#parallel-runs) of two nets,
   the distance from [decoupling capacitors](../pcb/decoupling.md) to the pins they are tied to,
+  [matching group](../formats/matching-groups.md#design-check-findings) lengths and pair skew,
   unrouted connections, board edges and courtyard overlap. Findings appear in the results card, canvas and status.
   A reviewed finding can be [waived](../pcb/waivers.md) with a reason.
 - `pcb.census` counts footprints, pads, tracks, vias, drawings and zones without editing the board.
@@ -277,6 +311,9 @@
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.placement_forces` suggests, for each placed footprint, the move that makes its
+  airwires shortest, read-only; **Layers → Force vectors** draws the same moves as arrows. See
+  [Force vectors](../pcb/board-ratsnest.md#force-vectors).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
   relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
@@ -295,7 +332,10 @@
 - `pcb.measure_routes` reports one addressed net's routed length per copper layer with via barrels
   per layer pair, and the routed path between two of its pads with stubs listed separately.
   Parallel routes and pour-joined pads are `ambiguous`, never guessed; track inspection
-  carries `length_nm`. See [Route length](../pcb/route-length.md).
+  carries `length_nm`. With a differential `pair` it reports the skew each bend of the pair adds.
+  A bend with no partner counts as uncoupled; the pair is `unmatched` when the pairing is
+  ambiguous (a bend runs beside two), out of order, or one conductor bends on its own between two
+  paired bends. See [Route length](../pcb/route-length.md).
 - `pcb.measure_signal_path` measures one path from a pad to a pad across nets through two-pad
   series parts: each segment, each part's pad-centre span and the total. Two candidate chains of any length,
   a branching `through` list or a part with more than two pads are statuses with reasons. See
@@ -307,7 +347,9 @@
   needs an explicit error bound. See [Impedance estimate](../pcb/impedance.md).
 - `pcb.tune_track_length` replaces one straight segment with a 45° meander that adds a length
   or reaches a net, pad-to-pad or matching-group target, in one undo step, refusing bumps that would break
-  clearance. No canvas tool yet. See [Length tuning](../pcb/length-tuning.md).
+  clearance. A signal path member is tuned on its longest unshared segment unless a track is
+  named. **Route › Tune length** runs it and `pcb.tune_pair_length` from the canvas, with the
+  meander's height and side following the pointer. See [Length tuning](../pcb/length-tuning.md).
 - `pcb.tune_pair_length` meanders both tracks of a straight differential-pair run together,
   keeping the gap and adding no skew, to add a length or reach a mean-length or matching-group
   target, in one undo step. See [Length tuning](../pcb/length-tuning.md#differential-pairs).
@@ -346,6 +388,10 @@
   autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
+- **File → Export EasyEDA Pro Board…** and `pcb.export_easyeda_pro` write the board as an EasyEDA Pro `.epru` row database: outline,
+  top-side footprints with pad nets, tracks and vias; content it cannot write is listed in its
+  findings, and footprints or pads it cannot express exactly refuse the export. See
+  [EasyEDA Pro board export](../formats/easyeda-pro-export.md).
 - Closed outlines use even-odd nesting for cutouts. Meeting outlines form one union component and
   report `ambiguous_outline`, while disjoint cutouts stay cutouts.
 - Native background and browser incremental DRC support cancellation, stage progress, coalesced
@@ -476,6 +522,8 @@
   list marked test points for each test purpose with board revision, coordinate origin, units,
   same-side probe clearance and spacing findings, optional density findings, and digest
   metadata for checking staleness.
+- [Plot Test Points](../automation/board-commands.md#test-point-plot) exports a vector PDF
+  with one page per marked side, viewed from above or below.
 - [Choose test points](../pcb/test-points.md) for many nets at once from existing pads and vias
   (Manufacture › **Test Points** or `pcb.choose_test_points`),
   with limits for probe spacing, land size, parts and the board edge, and the kept and new points
@@ -534,10 +582,15 @@
   `pcbcraft-cli mcp --project` startup still opens through the in-place reader, which can acquire
   the writer lock and run recovery).
 
+- **File → Export STEP…**, `pcbcraft-cli export-step` and headless MCP `pcb.export_step` write
+  the [board assembly as STEP](../pcb/step-export.md): the board solid, each placed footprint's
+  bound model named by reference designator and, optionally, the outer copper. Do-not-populate
+  parts can be left out; parts without a readable model are listed. A board without an outline
+  is refused, and the same project gives the same bytes.
+
 ### Remaining scope
 
-- Part bodies, picking, measuring and sectioning, and CLI STEP export
-  (`pcbcraft-board-solid` already provides library STEP assembly export)
+- Part bodies, picking, measuring and sectioning, and variant-aware STEP export
   ([#86](https://github.com/tangency-labs/pcbcraft/issues/86)).
 
 ## Implementation notes
@@ -625,7 +678,9 @@ a group with a signal path needs `pcbcraft-board/89`, and one with a pair or a p
 limit `pcbcraft-board/93`, which earlier versions refuse to open.
 `pcb.matching_group_report` evaluates them read-only against routed lengths: each
 member's length, the target, the deviation and pass/fail, with unmeasurable members
-named. DRC and the router do not use them yet.
+named; a path member adds each segment's length, the length it still needs and its default
+tuning segment. DRC reports the same verdicts as
+[findings](../formats/matching-groups.md#design-check-findings); the router does not use them yet.
 [Net-class assignments](../formats/net-class-assignments.md)
 can be authored through shared commands, with retained origins, split inheritance,
 merge conflicts and protected class removal. [Class-aware routing, clearance
@@ -642,7 +697,11 @@ instances in 256 groups. Copy/Cut leave groups project-owned; pasted independent
 parts start ungrouped. Rules that consume groups are later work. Net-class and
 part-group removal commands expose referencing record identities, support
 read-only `dry_run` previews, and can explicitly rebind references in one undo
-step without cascade deletion.
+step without cascade deletion. Bulk assignment commands accept 1–4096 complete
+target sets, subject to transport byte limits, with per-target dry-run previews.
+A changed, accepted request creates one Undo step; a no-op creates none and a bad
+target refuses all entries. The schematic Properties panel supports relative class
+changes on multiple nets. There is no part-group multi-select widget.
 
 The boardless PCB workspace explains setup, footprint updates and routing, with
 explicit Create board and Open schematic actions. Create board opens a disposable

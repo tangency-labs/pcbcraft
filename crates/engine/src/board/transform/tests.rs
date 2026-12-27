@@ -1400,6 +1400,7 @@ fn courtyard_move_report_matches_the_design_check_on_a_routed_board() {
 fn courtyard_overlap_reports_are_bounded() {
     use crate::board::drc::{CourtyardOverlaps, Kind, MAX_REPORTED_COURTYARD_OVERLAPS, Violation};
     let overlap = |n: usize| Violation {
+        origin: Default::default(),
         kind: Kind::CourtyardOverlap,
         message: "Footprint courtyards overlap".into(),
         at: Point { x_nm: n as i64, y_nm: 0 },

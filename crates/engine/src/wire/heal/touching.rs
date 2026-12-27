@@ -60,10 +60,10 @@ enum Group {
     End(WireEndpoint),
 }
 
-/// Two established nets that a pin would join.
+/// Two established nets that a pin would join: a symbol's pin, or a sheet symbol's pin.
 struct Merge {
     nets: [Option<String>; 2],
-    pin: Terminal,
+    pin: WireEndpoint,
     at: Point,
 }
 
@@ -199,7 +199,7 @@ impl Connections {
                 && let Some(b) = self.added_net(a, pin)
             {
                 let nets = [net_label(&self.before, a), net_label(self.added(), b)];
-                self.note(nets, pin, at);
+                self.note(nets, WireEndpoint::Terminal(pin), at);
             }
             return;
         };
@@ -209,11 +209,11 @@ impl Connections {
             return;
         }
         let nets = [a, b].map(|index| net_label(&self.before, index));
-        self.note(nets, pin, at);
+        self.note(nets, WireEndpoint::Terminal(pin), at);
     }
 
     /// Add a merge to the review, once per point and pair of nets.
-    fn note(&mut self, nets: [Option<String>; 2], pin: Terminal, at: Point) {
+    fn note(&mut self, nets: [Option<String>; 2], pin: WireEndpoint, at: Point) {
         if !self.merges.iter().any(|merge| merge.at == at && merge.nets == nets) {
             self.merges.push(Merge { nets, pin, at });
         }
@@ -238,7 +238,7 @@ impl Connections {
                 (Group::End(WireEndpoint::Terminal(pin)), _) => Some(crate::schematic::align::pin_name(&self.project, pin)),
                 _ => None,
             };
-            self.merges.push(Merge { nets: own.map(name), pin, at });
+            self.merges.push(Merge { nets: own.map(name), pin: WireEndpoint::Terminal(pin), at });
         }
         let established = self.is_established(a) || self.is_established(b) || matches!((a, b), (Group::End(_), Group::End(_)));
         self.parents.insert(b, a);
@@ -249,25 +249,93 @@ impl Connections {
         true
     }
 
+    /// What a review calls the pin of a merge: `("pin", number, part reference)` for a symbol's
+    /// pin, `("sheet pin", name, child sheet name)` for a sheet symbol's pin. Parts that are gone
+    /// and other endpoints get empty names.
+    fn pin_owner(&self, pin: WireEndpoint) -> (&'static str, String, String) {
+        let project = &self.project;
+        match pin {
+            WireEndpoint::Terminal(pin) => {
+                let part = project.terminal_symbol(pin).map_or_else(String::new, |symbol| project.reference(symbol));
+                ("pin", pin.number().to_owned(), part)
+            }
+            WireEndpoint::SheetPin(id) => project
+                .sheet_symbols()
+                .iter()
+                .find_map(|block| {
+                    let pin = project.sheet_pins(block).find(|pin| pin.label.id == id)?;
+                    Some(("sheet pin", pin.label.name.clone(), project.child_name(block).to_owned()))
+                })
+                .unwrap_or(("sheet pin", String::new(), String::new())),
+            _ => ("pin", String::new(), String::new()),
+        }
+    }
+
+    /// Note the established nets that the sheet pins of this sheet join where an edit moved them,
+    /// as a moved, resized or reshaped sheet symbol does. A pin joins whatever its net holds after
+    /// the edit: the named contacts at the point where it landed, and those on the wires that
+    /// follow it. Each net that results is compared with the nets of `before`, and each established
+    /// net ([`established_net`]) in it other than the pin's own is noted as joined to that one, at
+    /// the first moved pin in it. A pin that lands on a loose wire, or on its own net, joins nothing.
+    fn land_sheet_pins(&mut self) {
+        let old: HashMap<WireEndpoint, Point> =
+            self.before.hierarchy_endpoints().filter(|(end, _)| matches!(end, WireEndpoint::SheetPin(_))).collect();
+        let moved: Vec<(WireEndpoint, Point)> = self
+            .project
+            .hierarchy_endpoints()
+            .filter(|(end, at)| matches!(end, WireEndpoint::SheetPin(_)) && old.get(end).is_some_and(|old| old != at))
+            .collect();
+        let mut visited = BTreeSet::new();
+        let mut found = Vec::new();
+        {
+            let (before, after) = (self.before.borrowed_electrical_connectivity(), self.graph());
+            for (pin, at) in moved {
+                let Some(net) = after.net_index_for_endpoint(pin) else { continue };
+                if !visited.insert(net) {
+                    continue;
+                }
+                let own = before.net_index_for_endpoint(pin);
+                let joined: BTreeSet<usize> = after
+                    .endpoints(net)
+                    .filter_map(|end| before.net_index_for_endpoint(end))
+                    .filter(|&index| established_net(&self.before, index))
+                    .collect();
+                let Some(first) = own.filter(|own| joined.contains(own)).or_else(|| joined.first().copied()) else { continue };
+                found.extend(joined.into_iter().filter(|&index| index != first).map(|other| ([first, other], pin, at)));
+            }
+        }
+        for (nets, pin, at) in found {
+            let nets = nets.map(|index| net_label(&self.before, index));
+            self.note(nets, pin, at);
+        }
+    }
+
     /// Refuse the edit when it merges nets and `landing` does not accept that. The error lists every
     /// merge, so that they can be reviewed together and accepted at the same revision.
     pub(super) fn review(self, landing: Landing) -> Result<(), CommandError> {
         if landing.join_nets || self.merges.is_empty() {
             return Ok(());
         }
-        let part = |pin| self.project.terminal_symbol(pin).map_or_else(String::new, |symbol| self.project.reference(symbol));
         let pairs: Vec<_> = self
             .merges
             .iter()
             .map(|merge| {
                 let [a, b] = merge.nets.each_ref().map(|net| net.as_deref().unwrap_or("an unnamed net"));
-                format!("{a} and {b} at pin {} of {}", merge.pin.number(), part(merge.pin))
+                let (kind, pin, part) = self.pin_owner(merge.pin);
+                format!("{a} and {b} at {kind} {pin} of {part}")
             })
             .collect();
         let merges: Vec<_> = self
             .merges
             .iter()
-            .map(|merge| json!({"nets": merge.nets, "pin": merge.pin.inspect(), "part": part(merge.pin), "at": merge.at}))
+            .map(|merge| {
+                let (_, pin, part) = self.pin_owner(merge.pin);
+                let mut entry = json!({"nets": merge.nets, "pin": merge.pin.inspect(), "part": part, "at": merge.at});
+                if matches!(merge.pin, WireEndpoint::SheetPin(_)) {
+                    entry["pin_name"] = json!(pin);
+                }
+                entry
+            })
             .collect();
         Err(CommandError::JoinsNets {
             message: format!("This would join nets: {}", pairs.join("; ")),
@@ -277,6 +345,24 @@ impl Connections {
 }
 
 impl Project {
+    /// Refuse a hierarchy edit of `before` that moves sheet pins onto other established nets, as
+    /// moving a sheet symbol, resizing it or moving one of its pins can, unless `landing` accepts
+    /// joined nets. The refusal is the one that landing symbol pins get, with the reason
+    /// `joins_nets` and a `merges` entry for each pair of nets. A pin that lands on a loose wire
+    /// or on its own net is accepted.
+    ///
+    /// # Errors
+    /// [`CommandError::JoinsNets`] when the edit joins established nets and `landing.join_nets`
+    /// is false.
+    pub(crate) fn review_sheet_pins(&self, before: &Project, landing: Landing) -> Result<(), CommandError> {
+        if landing.join_nets {
+            return Ok(());
+        }
+        let mut connections = Connections::new(self, before);
+        connections.land_sheet_pins();
+        connections.review(landing)
+    }
+
     /// Connect the pins of the symbols that `before` does not have, as a paste adds them, to the pins of
     /// its symbols at exactly the same point. Wires are left alone.
     pub(crate) fn landed(&self, before: &Project, landing: Landing) -> Result<Project, CommandError> {

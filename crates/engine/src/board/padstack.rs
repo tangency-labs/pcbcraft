@@ -379,6 +379,11 @@ impl LandGeometry {
         })
     }
 
+    /// Graphics are authored in footprint space, unlike the land-local ring queries below.
+    pub(crate) fn footprint_contour(&self, center: Point) -> Option<super::geometry::Contour> {
+        self.valid(center).then(|| self.place(center, &|point| point).contour())
+    }
+
     /// Validate the actual placement but keep the contour relative to its land center.
     /// Translating analytic edges in floating point can change an exact minimum ring.
     pub(super) fn native_contour(&self, center: Point) -> Option<(Point, super::geometry::Contour)> {

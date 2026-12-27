@@ -1,5 +1,6 @@
-//! Side-by-side assembly review, including parts excluded from manufacturing outputs.
-use super::{Grid, variants};
+//! Side-by-side assembly review of the parts the BOM or placement file can list, in the BOM's
+//! natural reference order.
+use super::{Grid, board_parts, in_assembly_outputs, variants};
 use crate::Project;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -39,18 +40,20 @@ impl variants::Variant {
 }
 
 impl Project {
-    /// Build in component-table order, not the current dialog sort order.
+    /// One row per part an assembly output can list (`in_assembly_outputs`), in natural
+    /// reference order as the BOM sorts, not the current dialog sort order. Power symbols and
+    /// other parts excluded from the board, or from both the BOM and the placement file, have no
+    /// row; a part a build does not fit keeps its row and reads `Not fitted`.
     pub fn variant_matrix(&self) -> Matrix {
         let builds = self.assembly_variants();
         let mut header = vec!["Reference".into(), "Value".into(), "Base".into()];
         header.extend(builds.iter().map(|build| build.name.clone()));
         let assignments =
             if builds.iter().any(|build| !build.substitutions.is_empty()) { self.effective_package_assignments() } else { BTreeMap::new() };
-        let parts: BTreeMap<_, _> = self.components().map(|part| (part.id(), part)).collect();
         let mut rows = Vec::new();
-        for row in self.component_rows() {
-            let part = parts[&row.component];
-            let mut cells = vec![row.reference, row.value, fitted(!part.metadata.attributes.do_not_populate).to_owned()];
+        for part in board_parts(self, in_assembly_outputs) {
+            let mut cells =
+                vec![part.reference().to_owned(), part.display_value().into_owned(), fitted(!part.metadata.attributes.do_not_populate).to_owned()];
             for build in builds {
                 let mut cell = fitted(build.fitted(part)).to_owned();
                 if build.choice(part).is_none() {
@@ -82,7 +85,7 @@ impl Project {
                 }
                 cells.push(cell);
             }
-            rows.push((row.component, cells));
+            rows.push((part.id(), cells));
         }
         Matrix { header, rows }
     }

@@ -1458,7 +1458,7 @@ fn unroute_part_assigned_via_builds_net_graph_cooperatively() {
         let project = session.project().unwrap();
         let expected_intent = project.accepted_net_memberships();
         let accepted = project.board.baseline.as_ref().map(|b| b.terminal_net_index());
-        let mut intent_future = Box::pin(project.board_intent_memberships_cooperative(accepted.as_ref()));
+        let mut intent_future = std::pin::pin!(project.board_intent_memberships_cooperative(accepted.as_ref()));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         let mut intent_steps = 0usize;
         let cooperative_intent = loop {
