@@ -1231,8 +1231,12 @@ impl Drc {
                 // stepping backwards scrolled this page to its last finding.
                 let outer_clip = ui.clip_rect();
                 let used = ui.next_widget_position().y - ui.min_rect().top();
-                let list_height = (outer_clip.height() - used - 4.).max(96.0_f32.min(outer_clip.height().max(32.)));
-                let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
+                let list_height = (outer_clip.height() - used - 4.).max(96.0_f32.min(outer_clip.height()));
+                let mut list = egui::ScrollArea::vertical()
+                    .id_salt("board_drc_list")
+                    .min_scrolled_height(list_height)
+                    .max_height(list_height)
+                    .auto_shrink([false, true]);
                 if std::mem::take(&mut self.reset_scroll) && scroll_to.is_none() {
                     list = list.vertical_scroll_offset(0.);
                 }
