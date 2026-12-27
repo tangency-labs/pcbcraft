@@ -154,7 +154,8 @@ mod tests {
     /// Appending a unit never excuses a change to the existing units, terminals or pins.
     #[test]
     fn appended_units_still_check_the_existing_ones() {
-        let cases: [(&str, fn(&mut Value)); 5] = [
+        type Edit = fn(&mut Value);
+        let cases: [(&str, Edit); 5] = [
             ("units are added, removed, renamed or reordered", |later| {
                 append_unit(later, "B", "2");
                 later["units"].as_array_mut().unwrap().swap(0, 1);

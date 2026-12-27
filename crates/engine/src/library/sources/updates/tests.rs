@@ -1855,7 +1855,8 @@ fn adoption_native_part_appends_unit_without_new_terminals_keeps_assignments_unc
 /// selections are all refused without editing the project.
 #[test]
 fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
-    let run_refused = |edit: Box<dyn FnOnce(&mut Documents, &mut Value, &mut PartDefinition)>| -> String {
+    type PartEdit = fn(&mut Documents, &mut Value, &mut PartDefinition);
+    let run_refused = |edit: PartEdit| -> String {
         let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1);
         sym_r2["revision"] = json!(2);
         part_r2.revision = 2;
@@ -1871,16 +1872,16 @@ fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
     };
 
     // 1. Missing added-terminal mapping in one package variant (`qfn` left unmapped).
-    let err = run_refused(Box::new(|_, sym, part| {
+    let err = run_refused(|_, sym, part| {
         append_unit(sym, "B", "3");
         let soic = part.packages.get_mut("soic").unwrap();
         soic.mapping.insert("3".into(), vec!["3".into()]);
         soic.unconnected_pads.clear();
-    }));
+    });
     assert!(err.contains("missing terminal 3"), "{err}");
 
     // 2. Existing connected terminal reassigned to another pad while adding terminal 3.
-    let err = run_refused(Box::new(|_, sym, part| {
+    let err = run_refused(|_, sym, part| {
         append_unit(sym, "B", "3");
         let soic = part.packages.get_mut("soic").unwrap();
         soic.mapping.insert("2".into(), vec!["3".into()]);
@@ -1889,20 +1890,20 @@ fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
         let qfn = part.packages.get_mut("qfn").unwrap();
         qfn.mapping.insert("3".into(), vec!["3".into()]);
         qfn.unconnected_pads = vec!["4".into()];
-    }));
+    });
     assert!(err.contains("changes part semantics or exact dependencies"), "{err}");
 
     // 3. Arbitrary mapping/unconnected-pad change when appended unit adds no new terminal.
-    let err = run_refused(Box::new(|_, sym, part| {
+    let err = run_refused(|_, sym, part| {
         append_unit(sym, "B", "2");
         let soic = part.packages.get_mut("soic").unwrap();
         soic.mapping.insert("2".into(), vec!["2".into(), "3".into()]);
         soic.unconnected_pads.clear();
-    }));
+    });
     assert!(err.contains("changes part semantics or exact dependencies"), "{err}");
 
     // 4. Changing footprint revision (e.g. adding a pad) to accommodate the added terminal.
-    let err = run_refused(Box::new(|documents, sym, part| {
+    let err = run_refused(|documents, sym, part| {
         append_unit(sym, "B", "3");
         documents.insert("footprints/pkg3-r2.json".into(), multipad_footprint("part-units", "pkg3", 2, 4));
         let soic = part.packages.get_mut("soic").unwrap();
@@ -1911,22 +1912,22 @@ fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
         let qfn = part.packages.get_mut("qfn").unwrap();
         qfn.mapping.insert("3".into(), vec!["3".into()]);
         qfn.unconnected_pads = vec!["4".into()];
-    }));
+    });
     assert!(err.contains("changes part semantics or exact dependencies"), "{err}");
 
     // 5. Renaming an existing pin while appending a unit.
-    let err = run_refused(Box::new(|_, sym, part| {
+    let err = run_refused(|_, sym, part| {
         append_unit(sym, "B", "3");
         sym["terminals"][0]["name"] = json!("RENAMED");
         for pkg in part.packages.values_mut() {
             pkg.mapping.insert("3".into(), vec!["3".into()]);
             pkg.unconnected_pads.retain(|pad| pad != "3");
         }
-    }));
+    });
     assert!(err.contains("changes pin names"), "{err}");
 
     // 6. Removing an existing pin while appending a unit.
-    let err = run_refused(Box::new(|_, sym, part| {
+    let err = run_refused(|_, sym, part| {
         append_unit(sym, "B", "3");
         sym["terminals"].as_array_mut().unwrap().remove(1);
         sym["units"][0]["pins"].as_array_mut().unwrap().remove(1);
@@ -1936,7 +1937,7 @@ fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
             pkg.unconnected_pads.retain(|pad| pad != "3");
             pkg.unconnected_pads.push("2".into());
         }
-    }));
+    });
     assert!(err.contains("changes connections: pins are added, removed, renumbered or reordered"), "{err}");
 
     // 7. Reassigning a pad already connected to a multi-pad existing terminal to an added terminal.
@@ -2002,6 +2003,61 @@ fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
         let id = session.snapshot().unwrap().components().next().unwrap().id();
         let err = session.execute(PREVIEW_ADOPTION, &json!({"instances": [id], "expected_revision": session.revision()})).unwrap_err();
         assert!(err.to_string().contains("changes part semantics or exact dependencies"), "{err}");
+        state.assert_unchanged(&session);
+    }
+
+    // 8. Native part with an orderable MPN selection cannot carry forward an additive-unit revision.
+    {
+        use crate::{
+            library::sources::{manufacturer_digest, part_digest},
+            part_instances::PLACE_PART,
+        };
+        let mut docs: Documents = [
+            ("library.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/library.json"))),
+            ("symbols/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/symbols/resistor.json"))),
+            (
+                "footprints/resistor-0603.json",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/footprints/resistor-0603.json")),
+            ),
+            ("categories/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/categories/resistor.json"))),
+            ("parts/resistor.json", include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/parts/resistor.json"))),
+            (
+                "manufacturer-parts/test-resistor-100m.json",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+            ),
+        ]
+        .into_iter()
+        .map(|(path, text)| (path.into(), text.into()))
+        .collect();
+        let mut sym_r2: Value = serde_json::from_str(&docs["symbols/resistor.json"]).unwrap();
+        sym_r2["format"] = json!("pcbcraft-symbol/4");
+        sym_r2["revision"] = json!(2);
+        append_unit(&mut sym_r2, "B", "2");
+        docs.insert("symbols/resistor-r2.json".into(), sym_r2.to_string());
+        let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+        part["fixed_parameters"] = json!({"pcbcraft:resistance":{"type":"quantity","value":"0.1","unit":"Ohm"}});
+        docs.insert("parts/resistor.json".into(), part.to_string());
+        part["revision"] = json!(2);
+        part["symbol"]["revision"] = json!(2);
+        docs.insert("parts/resistor-r2.json".into(), part.to_string());
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &json!({"source":"native-parts","documents":docs})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(session.libraries().resolve_part(&reference).unwrap());
+        let record = session.libraries().manufacturers_for(&reference).pop().unwrap();
+        session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                    "manufacturer":record.reference(),"manufacturer_digest":manufacturer_digest(&record),"x_nm":0,"y_nm":0,
+                    "expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let state = AdoptionState::capture(&session);
+        let id = session.snapshot().unwrap().components().next().unwrap().id();
+        let err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[id],"expected_revision":session.revision()})).unwrap_err();
+        assert!(err.to_string().contains("orderable selection names the old exact generic part revision"), "{err}");
         state.assert_unchanged(&session);
     }
 }
