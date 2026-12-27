@@ -74,7 +74,6 @@ fn a_picture_paints_what_the_editor_paints() {
             None,
             false,
             None,
-            None,
             &Selection::default(),
             None,
             &[],

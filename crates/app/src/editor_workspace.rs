@@ -731,7 +731,6 @@ impl EditorViews {
                     local.retain(&current);
                     view.inspection.clear();
                     view.schematic.selected_hierarchy = None;
-                    view.schematic.selected_bus = None;
                     view.schematic.selected_leg = None;
                     // Frame a real unit after layout, not empty space between distant units.
                     if let Some(id) = local.symbols.iter().next() {
@@ -767,7 +766,6 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
-        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -2229,6 +2227,14 @@ impl PcbApp {
             };
         }
         cards[BROWSER] = covered[0];
+        let mut docked_tree = None;
+        if project_focus && !board {
+            let rect = self.power_tree_card(ui, area, &covered);
+            covered.push(rect);
+            if self.power_tree.is_docked() && rect.is_positive() {
+                docked_tree = Some(rect);
+            }
+        }
         // Everything appended after the movable cards is reserved workspace UI.
         let reserved_start = covered.len();
 
@@ -2347,6 +2353,7 @@ impl PcbApp {
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        docked.extend(docked_tree);
         if let Some((_, rect)) = catalog {
             docked.push(rect);
         }
@@ -2585,7 +2592,6 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
-                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,

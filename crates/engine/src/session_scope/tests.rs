@@ -203,6 +203,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | crate::schematic::overlaps::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST
@@ -476,6 +477,9 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             sources::PREVIEW_PIN_REMAP => json!({"item":remap_item,"pins":[{"unit":"main","object":"1","number":"7"}]}),
             sources::PREVIEW_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
             sources::GENERATE_SYMBOL_FROM_PIN_TABLE => json!({"text":"Number,Name,Type,Unit,Side\n1,VCC,power_in,main,top\n"}),
+            sources::PREVIEW_BSDL => {
+                json!({"text":"entity TINY is port (TDI : in bit; TDO : out bit); constant SOT : PIN_MAP_STRING := \"TDI:1, TDO:2\"; end TINY;"})
+            }
             sources::GENERATE_LAND_PATTERN_FOOTPRINT => json!({
                 "input": {
                     "family": "chip",
@@ -489,6 +493,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 },
                 "footprint": {"id": "r-0603-generated", "name": "R_0603_generated"}
             }),
+            sources::LAND_PATTERN_PRESETS => json!({}),
             sources::CHECK_LAND_PATTERN_DEVIATION => json!({
                 "library": "basic-components",
                 "definition": "resistor-0603",
@@ -692,6 +697,13 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             assert_eq!(actual["rows"].as_array().map(Vec::len), Some(1));
             assert_eq!(actual["findings"], json!([]));
             assert_eq!(actual["can_accept"], true);
+            assert_eq!(actual["created"], false);
+            assert_eq!(actual["saved"], false);
+        }
+        if id == sources::PREVIEW_BSDL {
+            assert_eq!(actual["pin_count"], 2);
+            assert_eq!(actual["preview"]["can_accept"], true);
+            assert_eq!(actual["not_mapped"], json!(["SOT"]));
             assert_eq!(actual["created"], false);
             assert_eq!(actual["saved"], false);
         }

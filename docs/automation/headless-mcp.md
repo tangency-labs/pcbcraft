@@ -628,12 +628,13 @@ whole board from then on, also when layers are added again later. Undo brings th
 the spans with the ones the fabricator offers; without a profile any two layers are accepted.
 
 Until they support these vias, the following are refused on a board that has one, with the via
-named: IPC-2581 export, the fabrication drawing, Specctra export, DXF export of holes,
+named: IPC-2581 export, Specctra export, DXF export of holes,
 copying the via or a block's layout, and guided, pair and group routing and length tuning. Fan-out
 and signal escape work on such a board: they add through vias, keep clearance to a blind or
 buried via's copper on its own layers, and measure hole-to-copper spacing to its hole only on the
 layers the hole passes. Fabrication files write each pair of layers such vias join to its own
-[plated drill file](../manufacturing/drill-files.md#blind-and-buried-vias). The 2D board view draws such a via
+[plated drill file](../manufacturing/drill-files.md#blind-and-buried-vias), and the fabrication drawing lists them
+under those files' tools. The 2D board view draws such a via
 like any other. The 3D view shows its copper on the layers it reaches, and its hole with a
 copper-coloured wall from its first to its last layer. The exported board model drills the same hole
 in the substrate but has no separate plating body. A blind hole opens one face, a buried one is
@@ -943,8 +944,10 @@ counterclockwise degrees, defaulting to 0.
 
 `schematic.move_items` and `schematic.delete_items` perform the same atomic group
 edits as the editor. Both accept `items: {"symbols": ["symbol-2"], "wires": []}`
-and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Obtain IDs from
-inspection. Missing IDs, stale revisions and invalid geometry reject the complete
+and `expected_revision`; moving also takes `dx_nm` and `dy_nm`. Optional
+`net_labels`, `no_connects`, `texts`, `graphics`, `buses` and `bus_entries` lists
+add those objects; buses and bus entries move rigidly and are deleted with the rest.
+Obtain IDs from inspection. Missing IDs, stale revisions and invalid geometry reject the complete
 operation. Selecting a group and the live rectangle remain window state. Moves
 report the nets they split, join or rename; see
 [net changes from schematic moves](#net-changes-from-schematic-moves).
