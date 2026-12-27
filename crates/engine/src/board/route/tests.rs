@@ -1846,7 +1846,9 @@ fn a_fixed_via_touching_a_net_tie_bridge_blocks_every_mode() {
             req.fixed = vec![FixedCopper::Segment { start, end: via, layer: front, width_nm: WIDTH }, FixedCopper::Via { at: via, diameter_nm: VIA }];
             let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
             assert_eq!(result.start_blocked, !legal, "{mode:?} at {rise}: {result:?}");
-            if !legal {
+            if legal {
+                assert_eq!(result.outcome, Outcome::Reached, "{mode:?} at {rise}: {result:?}");
+            } else {
                 assert_eq!(result.points, vec![via], "{mode:?}");
             }
         }
@@ -1884,7 +1886,39 @@ fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
             req.fixed = vec![FixedCopper::Via { at: a, diameter_nm: 600_000 }];
             let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
             assert_eq!(result.start_blocked, !joined, "{mode:?} joined {joined}: {result:?}");
+            if joined {
+                assert_eq!(result.outcome, Outcome::Reached, "{mode:?}: {result:?}");
+            }
         }
+    }
+}
+
+/// A gesture via dropped on a net-tie member pad may overlap the tie's bridge: the pad it starts
+/// from proves the via's net is a member, as candidate validation accepts. Every mode reaches,
+/// while a via touching only the bridge stays refused (#1927).
+#[test]
+fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_in_every_mode() {
+    let mut s = crate::board::track::preparation::tests::tie_bridge_fixture();
+    outline(&mut s);
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let q = query(&s);
+    let placed = view(&s);
+    let lead = placed.footprints().next().unwrap().pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+    const VIA: i64 = 400_000;
+    // The member pad sits 1 mm from the footprint and the bridge spans ±0.9 mm, so the via overlaps it.
+    let bridge = (0..q.objects().len()).find(|&index| q.is_tie_bridge(index)).unwrap();
+    assert!(Contour::capsule(lead, lead, VIA as f64 / 2.).gap(&q.objects()[bridge].contour) < 0.);
+    let target = p(lead.x_nm, lead.y_nm + 3_000_000);
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        let mut req = request(&s, lead, target);
+        req.mode = mode;
+        req.layer = back;
+        req.origin = Some((lead, front));
+        req.fixed = vec![FixedCopper::Via { at: lead, diameter_nm: VIA }];
+        let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+        assert!(!result.start_blocked, "{mode:?}: {result:?}");
+        assert_eq!(result.outcome, Outcome::Reached, "{mode:?}: {result:?}");
     }
 }
 

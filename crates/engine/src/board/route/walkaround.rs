@@ -485,7 +485,9 @@ impl<'a> Walker<'a> {
     /// the back. Copper the via touches without joining distinct nets is a contact, not an
     /// obstacle, and copper on the route's or those contacts' nets, or in the pickup's own
     /// islands (even without a net), needs no clearance. A net-tie bridge is judged as for any
-    /// leg: a contact it does not approve blocks.
+    /// leg: a contact it does not approve blocks. The via replaces no copper, so unlike a leg
+    /// probe it keeps the pickup contact: a via on a tie's member pad thereby proves that pad's
+    /// net and may touch the bridge, while a via touching only the bridge stays refused.
     ///
     /// # Errors
     ///
@@ -505,11 +507,7 @@ impl<'a> Walker<'a> {
             self.progress.store(self.probes, std::sync::atomic::Ordering::Relaxed);
             let contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
             let mut batch = RouteBatch::default();
-            let results = self
-                .query
-                .probe_membership_batched(&contour, &copper, &self.route_nets, self.intended_from, &mut batch)
-                .await
-                .map_err(Stop::Failed)?;
+            let results = self.query.probe_membership_batched(&contour, &copper, &self.route_nets, None, &mut batch).await.map_err(Stop::Failed)?;
             let objects = self.query;
             // The nets the via joins: the route's own and those of copper it touches.
             let mut own: BTreeSet<usize> = self.route_nets.iter().copied().collect();
