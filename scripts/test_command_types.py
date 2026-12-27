@@ -28,6 +28,18 @@ class CommandTypes(unittest.TestCase):
         self.assertEqual(names, sorted([*contracts["commands"], *contracts["window_commands"]]))
         self.assertEqual(generator.OUTPUT.read_bytes(), output.encode("utf-8"))
 
+    def test_library_source_needs_a_view_except_refresh_with_source(self):
+        # The editor refuses every app.library_source action without a view except a refresh
+        # that names its source; the generated client keeps that split on regeneration.
+        source = generator.SCHEMAS / "command-contracts.json"
+        contracts = json.loads(source.read_text(encoding="utf-8"))
+        params = contracts["window_commands"]["app.library_source"]["params"]
+        self.assertNotIn("view", params["required"])
+        output = generator.SchemaTypes(contracts).render(params, params)
+        self.assertIn('"view"?: number;', output)
+        self.assertIn('"view": unknown;', output)
+        self.assertIn('{\n  "view": unknown;\n} | {\n  "action": "refresh";\n  "source": unknown;\n}', output)
+
     def test_check_rejects_missing_and_crlf_without_rewriting(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
             path = Path(directory) / "commands.d.ts"

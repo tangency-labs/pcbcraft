@@ -173,7 +173,9 @@ fn rounded_rectangle_profile_reads_back_four_exact_arcs() {
     assert_eq!(exported["fabrication"]["files"], json!(shifted));
     assert_eq!(s.apply(EXPORT_FABRICATION, &addressed).unwrap(), revision);
     let capture = s.export_fabrication_archive(&addressed).unwrap();
-    assert_eq!(capture.bytes(), zip(&shifted).unwrap().as_slice());
+    let mut expected_manifest = Manifest::from_outputs(&shifted, false);
+    expected_manifest.origin_record = Some(view(&s).placement_origin().unwrap().record().unwrap());
+    assert_eq!(capture.bytes(), Archive::with_manifest(&shifted, &expected_manifest).unwrap().bytes());
     assert_eq!(exported["fabrication"]["manifest"], embedded_manifest(&capture));
     let package = review::Package::read(capture.bytes()).unwrap();
     let layer = package.layers.iter().find(|layer| layer.role == review::LayerRole::Profile).unwrap();

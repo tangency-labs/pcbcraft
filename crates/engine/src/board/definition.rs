@@ -1102,29 +1102,34 @@ impl RectPad {
         }
     }
 
-    /// Land centers and land-local contours for the external faces (mounting and, when distinct
-    /// on a through-hole pad, opposite). Deliberately omitted faces produce `None`.
-    pub(crate) fn external_copper_contours(&self) -> [Option<(Point, super::geometry::Contour)>; 2] {
-        use super::padstack::{CopperSelector, LayerFeature};
-        let mounting = self.mounting_land().and_then(|land| land.geometry.native_contour(land.center(self.center)?));
+    /// Authored copper lands on the external faces (mounting and, when distinct on a
+    /// through-hole pad, opposite). Deliberately omitted faces produce `None`.
+    pub(crate) fn external_copper_lands(&self) -> [Option<super::padstack::OffsetLand>; 2] {
+        use super::padstack::{CopperSelector, LayerFeature, OffsetLand};
+        let centered = |geometry| OffsetLand { geometry, offset: Point { x_nm: 0, y_nm: 0 } };
         let opposite = if self.copper != CopperBinding::AllCopper {
             None
         } else if let Some(opposite) = &self.opposite_copper {
-            opposite.native_contour(self.center)
+            Some(centered(opposite.as_ref().clone()))
         } else if let Some(entry) =
             self.pad_stack.as_ref().and_then(|stack| stack.copper.iter().find(|entry| entry.layer == CopperSelector::Opposite))
         {
             match &entry.feature {
                 LayerFeature::Omitted => None,
-                LayerFeature::Shape { land } => land.center(self.center).and_then(|center| land.geometry.native_contour(center)),
+                LayerFeature::Shape { land } => Some(land.clone()),
             }
         } else if self.pad_stack.as_ref().is_some_and(|stack| stack.copper.iter().any(|entry| entry.layer == CopperSelector::Mounting)) {
             // An unlisted opposite face still inherits the shared land when mounting was overridden.
-            self.land().native_contour(self.center)
+            Some(centered(self.land()))
         } else {
             None
         };
-        [mounting, opposite]
+        [self.mounting_land(), opposite]
+    }
+
+    /// Centers and land-local contours of the same authored external copper lands.
+    pub(crate) fn external_copper_contours(&self) -> [Option<(Point, super::geometry::Contour)>; 2] {
+        self.external_copper_lands().map(|land| land.and_then(|land| land.geometry.native_contour(land.center(self.center)?)))
     }
 
     /// Carry a saved opposite-face land into the general per-layer editor model.

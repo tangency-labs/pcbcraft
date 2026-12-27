@@ -220,6 +220,27 @@ fn snapshot_needs_layout_upgrade(snapshot: &Project) -> bool {
 /// interrupted earlier is recovered under the writer lock first, and the lock is released
 /// before returning. Unsupported layouts and unreadable or invalid documents are errors.
 pub fn open(path: &Path) -> Result<(Arc<Project>, Baseline), String> {
+    open_using(path, |root| open_folder(root, None))
+}
+
+/// Open as for [`open`], retaining the directory used to read split documents for later output checks.
+/// Packed archives have no project folder.
+///
+/// # Errors
+/// Also refuses a split project whose directory or payloads cannot be confirmed during the read.
+pub fn open_for_export(path: &Path) -> Result<(Arc<Project>, Baseline, Option<crate::SessionFolder>), String> {
+    let mut folder = None;
+    let (project, baseline) = open_using(path, |root| {
+        let binding = crate::PreviewFolder::for_project(root).map_err(|error| error.to_string())?;
+        let opened = open_folder(root, Some(&binding))?;
+        folder = Some(binding.into_session().map_err(|error| error.to_string())?);
+        Ok(opened)
+    })?;
+    Ok((project, baseline, folder))
+}
+
+/// Route directory and entry-point forms through the same caller-selected split reader.
+fn open_using(path: &Path, open_folder: impl FnOnce(&Path) -> Result<(Arc<Project>, Baseline), String>) -> Result<(Arc<Project>, Baseline), String> {
     let path = if path.file_name().is_none() {
         fs::canonicalize(path).map(crate::plain_path_if_equivalent).map_err(|error| error.to_string())?
     } else {
@@ -268,8 +289,8 @@ pub fn open(path: &Path) -> Result<(Arc<Project>, Baseline), String> {
 }
 
 /// Read and cross-validate all folder documents before returning an adoptable snapshot.
-fn open_folder(root: &Path) -> Result<(Arc<Project>, Baseline), String> {
-    let (documents, migrated_documents) = crate::folder::load_with_upgrade(root)?;
+fn open_folder(root: &Path, binding: Option<&crate::PreviewFolder>) -> Result<(Arc<Project>, Baseline), String> {
+    let (documents, migrated_documents) = crate::folder::load_for_edit(root, binding)?;
     let snapshot = decode_documents(&documents)?;
     let needs_upgrade = migrated_documents || !has_current_write_formats(&documents, &snapshot) || snapshot_needs_layout_upgrade(&snapshot);
     let baseline = Baseline {

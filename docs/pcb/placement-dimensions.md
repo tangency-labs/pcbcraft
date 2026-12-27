@@ -254,7 +254,7 @@ dimension-connected group as one rigid body:
 For boards with dimensions, the first applicable feature in this list selects
 the board format:
 
-- A hatched copper zone (95), non-default readable reference text (94), pair
+- An outline-tied plane (101), a jumper waiver (100), a blind or buried via (99), drill or slot limits or their waivers (98), a waiver (97), a hatched copper zone (95), non-default readable reference text (94), pair
   members or pair skew limits in matching groups (93), parallel run rules (92),
   or code drawings (91).
 - [Keep layout](#keep-layout) (90) or path members in matching groups (89).
