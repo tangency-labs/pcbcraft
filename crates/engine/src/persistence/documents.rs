@@ -3316,9 +3316,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // Missing or unreadable model records are recoverable. Their package bindings survive even
     // when the lost record was the only reason for the newer envelope.
     if variant_model_storage_format && substitute_only.is_empty() && !substitute_parts.any(missing_embed_record) {
-        return Err(format!(
-            "{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."
-        ));
+        return Err(format!("{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."));
     }
     embedded.extend(substitute_only.iter().cloned());
     if !storage_format
