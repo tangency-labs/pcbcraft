@@ -215,6 +215,9 @@ pub(crate) struct State {
     enclosure: Option<Arc<Preview>>,
     #[cfg(not(target_arch = "wasm32"))]
     enclosure_error: Option<String>,
+    /// The last settled import, not necessarily the source on screen (a refusal keeps it).
+    #[cfg(not(target_arch = "wasm32"))]
+    enclosure_result_id: Option<u64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -391,6 +394,7 @@ impl State {
     fn replace_enclosure(&mut self, preview: Option<Arc<Preview>>) {
         self.enclosure = preview;
         self.enclosure_error = None;
+        self.enclosure_result_id = None;
         // A pane id can survive closing and reopening the workspace. Never reuse its old cache entry.
         self.scene = next_scene();
         self.frame = None;
@@ -655,6 +659,7 @@ impl State {
             "source": shown.map(|preview| &preview.source),
             "occurrences": shown.map(|preview| preview.occurrences.len()),
             "bounds": shown.map(|preview| serde_json::json!({"min_nm":preview.bounds.min_nm,"max_nm":preview.bounds.max_nm})),
+            "request_id": pending.map(|job| job.id).or(self.enclosure_result_id),
             "pending": pending.is_some(),
             "progress": pending.and_then(|job| job.progress.message()),
             "error": self.enclosure_error,
@@ -747,8 +752,7 @@ impl Worker {
         }
     }
 
-    /// True while a STEP preview worker thread has not exited (including a cancelled worker
-    /// finishing its current step) or an OS modal file dialog is still open.
+    /// True while the STEP slot is occupied (including a result awaiting collection) or the picker is open.
     #[cfg(not(target_arch = "wasm32"))]
     fn enclosure_busy(&self) -> bool {
         self.enclosure.is_some() || self.picker_open.load(Ordering::Acquire)
@@ -761,22 +765,12 @@ impl Worker {
         self.enclosure.as_ref().filter(|job| !job.is_cancelled())
     }
 
-    /// Reclaim a cancelled STEP preview slot once its background worker thread has exited.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn reap_cancelled_enclosure(&mut self) {
-        if self.enclosure.as_ref().is_some_and(enclosure::Job::cancelled_exited) {
-            self.enclosure = None;
-        }
-    }
-
-    /// Cancel any active STEP preview job. The worker slot stays occupied until the thread exits
-    /// so aggregate CPU and memory stay bounded to one STEP preview worker across all panes.
+    /// Only poll_enclosure releases the slot, after the worker finishes.
     #[cfg(not(target_arch = "wasm32"))]
     fn cancel_enclosure(&mut self) {
         if let Some(job) = &self.enclosure {
             job.cancel();
         }
-        self.reap_cancelled_enclosure();
     }
 
     /// Cancel the active STEP preview job if it belongs to `view`, keeping the slot until exit.
@@ -1288,23 +1282,29 @@ impl PcbApp {
         if newly_cancelled {
             job.cancel();
         }
-        let result = match job.receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => {
-                if newly_cancelled {
-                    self.repaint_editors(ctx);
-                }
-                return;
+        if !job.worker.is_finished() {
+            // The completion repaint can arrive before the worker returns. Never join on the UI thread.
+            if !self.render_worker.picker_open.load(Ordering::Acquire) {
+                ctx.request_repaint_after(Duration::from_millis(40));
             }
-            Err(mpsc::TryRecvError::Disconnected) => Err("The STEP preview stopped before it completed.".into()),
-        };
+            if newly_cancelled {
+                self.repaint_editors(ctx);
+            }
+            return;
+        }
         let Some(job) = self.render_worker.enclosure.take() else { return };
-        let request = job.request;
-        if current && let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut()) {
+        if current && let Some(state) = self.views.view_mut(job.request.view).and_then(|view| view.render.as_mut()) {
+            let result = job.receiver.try_recv().unwrap_or_else(|_| Err("The STEP preview stopped before it completed.".into()));
             match result {
-                Ok(Some(preview)) => state.replace_enclosure(Some(preview)),
+                Ok(Some(preview)) => {
+                    state.replace_enclosure(Some(preview));
+                    state.enclosure_result_id = Some(job.id);
+                }
                 Ok(None) => {}
-                Err(error) => state.enclosure_error = Some(error),
+                Err(error) => {
+                    state.enclosure_error = Some(error);
+                    state.enclosure_result_id = Some(job.id);
+                }
             }
         }
         self.repaint_editors(ctx);
@@ -1346,6 +1346,7 @@ impl PcbApp {
         let placement = StepPlacement { y_up, ..StepPlacement::default() };
         let job = enclosure::Job::start(ctx, host, request, placement, path, Arc::clone(&self.render_worker.picker_open))?;
         state.enclosure_error = None;
+        state.enclosure_result_id = None;
         self.render_worker.enclosure = Some(job);
         self.repaint_editors(ctx);
         Ok(())
@@ -1364,6 +1365,7 @@ impl PcbApp {
             state.replace_enclosure(None);
         } else {
             state.enclosure_error = None;
+            state.enclosure_result_id = None;
         }
         self.repaint_editors(ctx);
         Ok(())
@@ -1610,6 +1612,7 @@ impl PcbApp {
                 && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
             {
                 state.enclosure_error = Some(error);
+                state.enclosure_result_id = None;
             }
         }
     }
@@ -2514,6 +2517,15 @@ mod tests {
         assert_eq!(state.camera, camera);
     }
 
+    fn wait_for_enclosure(app: &mut PcbApp, ctx: &Context) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.render_worker.enclosure_busy() {
+            app.poll_enclosure(ctx);
+            assert!(Instant::now() < deadline, "STEP preview slot was not released");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// Import a real STEP reference into an offset board's preview and simulate a late result
     /// after clearing. Fit changes; the board coordinate frame, document and revision do not.
     #[test]
@@ -2540,15 +2552,8 @@ mod tests {
         let preview = Arc::new(pcbcraft_board_solid::enclosure::preview(&bytes, StepPlacement::default()).unwrap());
         // Bypass only the OS picker; use the real asynchronous completion and scene rebuild.
         let finish = |app: &mut PcbApp, request, result| {
-            let (sender, receiver) = mpsc::channel();
-            sender.send(result).unwrap();
-            app.render_worker.enclosure = Some(enclosure::Job {
-                request,
-                receiver,
-                progress: Progress::new(&ctx, app.views.host, "test"),
-                cancel: Arc::new(AtomicBool::new(false)),
-            });
-            app.poll_enclosure(&ctx);
+            app.render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, app.views.host, request, move |_| result));
+            wait_for_enclosure(app, &ctx);
         };
         finish(h.state_mut(), request, Ok(Some(Arc::clone(&preview))));
         wait_for_preview(&mut h);
@@ -2605,10 +2610,13 @@ mod tests {
         state.enclosure_error = Some("Previous import failed".into());
         let request = state.enclosure_request(id).unwrap();
         assert!(app.enclosure_job_current(&request));
-        let (sender, receiver) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let progress = Progress::new(&ctx, app.views.host, "test");
-        app.render_worker.enclosure = Some(enclosure::Job { request: request.clone(), receiver, progress, cancel: Arc::clone(&cancel) });
+        let (sender, receiver) = mpsc::channel::<()>();
+        let job = enclosure::Job::start_with(&ctx, app.views.host, request.clone(), move |_| {
+            let _ = receiver.recv_timeout(Duration::from_secs(10));
+            Ok(None)
+        });
+        let cancel = Arc::clone(&job.cancel);
+        app.render_worker.enclosure = Some(job);
         assert!(app.render_worker.enclosure_busy());
 
         app.session.apply("project.new", &json!({"create_board": true})).unwrap();
@@ -2620,8 +2628,7 @@ mod tests {
         // The slot stays held until the cancelled worker actually exits.
         assert!(app.render_worker.enclosure_busy());
         drop(sender);
-        app.poll_enclosure(&ctx);
-        assert!(!app.render_worker.enclosure_busy());
+        wait_for_enclosure(app, &ctx);
         let state = app.views.active.render.as_ref().unwrap();
         assert!(state.enclosure.is_none());
         assert!(state.enclosure_error.is_none());
@@ -2645,10 +2652,11 @@ mod tests {
         let id = h.state().views.active.id();
         let original = h.state().views.active.render.as_ref().unwrap().enclosure_request(id).unwrap();
         let (sender, receiver) = mpsc::channel();
-        let host = h.state().views.host;
-        let cancel = Arc::new(AtomicBool::new(false));
-        h.state_mut().render_worker.enclosure =
-            Some(enclosure::Job { request: original.clone(), receiver, progress: Progress::new(&ctx, host, "test"), cancel: Arc::clone(&cancel) });
+        let job = enclosure::Job::start_with(&ctx, h.state().views.host, original.clone(), move |_| {
+            receiver.recv_timeout(Duration::from_secs(30)).unwrap()
+        });
+        let cancel = Arc::clone(&job.cancel);
+        h.state_mut().render_worker.enclosure = Some(job);
 
         h.state_mut().enter_workspace(&ctx, "board", Placement::Here).unwrap();
         // Workspace changes are queued until the current frame finishes on all hosts.
@@ -2665,8 +2673,7 @@ mod tests {
 
         // Even if the cancelled worker finishes with a preview, the result is discarded and the slot is freed.
         sender.send(Ok(Some(preview))).unwrap();
-        h.state_mut().poll_enclosure(&ctx);
-        assert!(h.state().render_worker.enclosure.is_none());
+        wait_for_enclosure(h.state_mut(), &ctx);
         let state = h.state().views.active.render.as_ref().unwrap();
         assert!(state.enclosure.is_none());
         assert!(state.enclosure_error.is_none());
@@ -2707,66 +2714,39 @@ mod tests {
         let body_b = pcbcraft_geometry::Body::cuboid("RefB", [10_000_000, 0, 0], [8_000_000; 3]).unwrap();
         std::fs::write(&path_b, pcbcraft_geometry::write_step("RefB", &[body_b]).unwrap()).unwrap();
 
-        // Start a replacement import on pane A blocked inside an uncancellable step until released.
+        // Hold the worker in its notification callback, after it has sent a successful result.
         let req_a = h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure_request(pane_a).unwrap();
-        let entered = Arc::new(AtomicBool::new(false));
-        let saw_cancel = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(AtomicBool::new(false));
-        let exited = Arc::new(AtomicBool::new(false));
-        let entered_w = Arc::clone(&entered);
-        let saw_cancel_w = Arc::clone(&saw_cancel);
-        let release_w = Arc::clone(&release);
-        let exited_w = Arc::clone(&exited);
-        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with(&ctx, host, req_a, move |cancel| {
-            entered_w.store(true, Ordering::Release);
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !cancel.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            saw_cancel_w.store(cancel.load(Ordering::Acquire), Ordering::Release);
-            while !release_w.load(Ordering::Acquire) && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            exited_w.store(true, Ordering::Release);
-            Ok(None)
-        }));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !entered.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "stalled import worker did not start");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(h.state().render_worker.enclosure_busy());
+        let (sent, received) = mpsc::channel();
+        let (release, hold) = mpsc::channel();
+        let job = enclosure::Job::spawn(
+            req_a,
+            Progress::new(&ctx, host, "test"),
+            move |_, _| Ok(Some(preview_a)),
+            move |_| {
+                sent.send(()).unwrap();
+                hold.recv_timeout(Duration::from_secs(10)).unwrap();
+            },
+        )
+        .unwrap();
+        h.state_mut().render_worker.enclosure = Some(job);
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+        h.state_mut().poll_enclosure(&ctx);
+        assert!(h.state().render_worker.active_enclosure().is_some());
+        let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(refused.contains("still loading"), "{refused}");
 
-        // Clear STEP on pane A cancels the obsolete worker, immediately marks its result unwanted,
-        // and keeps the worker slot occupied until that thread exits.
+        // Neither Clear nor a subsequent poll can release the slot based on receipt alone.
         h.state_mut().clear_step(&ctx, pane_a).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !saw_cancel.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "clearing pane A did not cancel the worker");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        h.state_mut().poll_enclosure(&ctx);
         assert!(h.state().render_worker.enclosure_busy());
         assert!(h.state().render_worker.active_enclosure().is_none());
         let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
         assert!(refused.contains("still stopping"), "{refused}");
 
-        // Once the cancelled worker exits, the slot is reclaimed and pane B can import.
-        release.store(true, Ordering::Release);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while h.state().render_worker.enclosure_busy() {
-            h.state_mut().poll_enclosure(&ctx);
-            assert!(Instant::now() < deadline, "cancelled import worker slot was not released after exit");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(exited.load(Ordering::Acquire));
-
+        release.send(()).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
         h.state_mut().preview_step(&ctx, pane_b, Some(path_b), false).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_none() {
-            h.state_mut().poll_enclosure(&ctx);
-            assert!(Instant::now() < deadline, "pane B preview did not complete");
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_enclosure(h.state_mut(), &ctx);
         assert!(h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure.is_none());
         assert!(h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_some());
     }
@@ -2846,7 +2826,8 @@ mod tests {
 
         assert!(h.state_mut().run_window_command(&ctx, "app.preview_step", &load).unwrap_err().contains("not ready"));
         wait_for_preview(&mut h);
-        let empty = json!({"source": null, "occurrences": null, "bounds": null, "pending": false, "progress": null, "error": null});
+        let empty =
+            json!({"source": null, "occurrences": null, "bounds": null, "request_id": null, "pending": false, "progress": null, "error": null});
         assert_eq!(reference(&h), empty);
         for (command, params) in [
             ("app.preview_step", json!({"view": view, "path": "enclosure.step"})),
@@ -2859,7 +2840,9 @@ mod tests {
 
         h.state_mut().run_window_command(&ctx, "app.preview_step", &load).unwrap();
         assert_eq!(reference(&h)["pending"], true);
+        let first = reference(&h)["request_id"].as_u64().unwrap();
         let loaded = settle(&mut h);
+        assert_eq!(loaded["request_id"], first);
         assert!(loaded["error"].is_null(), "{loaded}");
         assert_eq!(loaded["source"]["size_bytes"], bytes.len());
         assert_eq!(loaded["source"]["sha256"].as_str().unwrap().len(), 64);
@@ -2871,11 +2854,24 @@ mod tests {
             }
         }
 
+        // A slower client must not mistake the same bytes in a different orientation for its result.
+        wait_for_preview(&mut h);
+        h.state_mut().run_window_command(&ctx, "app.preview_step", &json!({"view": view, "path": path})).unwrap();
+        let mut previous = reference(&h)["request_id"].as_u64().unwrap();
+        assert_ne!(previous, first);
+        let rotated = settle(&mut h);
+        assert_eq!(rotated["request_id"], previous);
+        assert_eq!(rotated["source"], loaded["source"]);
+        assert_ne!(rotated["bounds"], loaded["bounds"]);
         wait_for_preview(&mut h);
         std::fs::write(&path, b"not a STEP file").unwrap();
         for refused in [path.clone(), dir.path().join("missing.step")] {
             h.state_mut().run_window_command(&ctx, "app.preview_step", &json!({"view": view, "path": refused})).unwrap();
+            let current = reference(&h)["request_id"].as_u64().unwrap();
+            assert_ne!(current, previous);
+            previous = current;
             let state = settle(&mut h);
+            assert_eq!(state["request_id"], current);
             assert!(state["error"].is_string(), "{state}");
             assert_eq!(state["source"], loaded["source"], "a refused file keeps the shown reference");
         }
@@ -2893,7 +2889,10 @@ mod tests {
             observed.store(cancel.load(Ordering::Acquire), Ordering::Release);
             Ok(None)
         }));
+        let pending = reference(&h)["request_id"].as_u64().unwrap();
+        assert_ne!(pending, previous);
         assert!(h.state_mut().run_window_command(&ctx, "app.preview_step", &load).unwrap_err().contains("still loading"));
+        assert_eq!(reference(&h)["request_id"], pending);
         h.state_mut().run_window_command(&ctx, "app.clear_step", &json!({"view": view})).unwrap();
         assert_eq!(reference(&h), empty);
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -2946,6 +2945,12 @@ mod tests {
                 .unwrap();
             session.execute("edit.undo", &serde_json::Value::Null).unwrap();
             assert_ne!(session.revision(), initial_revision);
+            // A same-project version restore is an edit, not a new opening.
+            let version = session.snapshot().unwrap();
+            session.apply("project.rename", &json!({"name": "Later"})).unwrap();
+            let restore = pcbcraft_engine::version_restore::PreparedRestore::new(session.snapshot().unwrap(), &version).unwrap();
+            assert!(restore.is_effectful());
+            session.restore_version(restore, "v1").unwrap();
         }
         h.state_mut().views.active.render.as_mut().unwrap().toggle_layer(None);
         h.step();

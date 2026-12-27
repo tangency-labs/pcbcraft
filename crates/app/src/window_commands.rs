@@ -994,7 +994,7 @@ mod live {
         WindowCommand {
             id: "app.preview_step",
             title: "Preview STEP Enclosure",
-            summary: "Start showing a STEP file as a temporary, read-only reference in the addressed 3D render pane, in board coordinates and the file's units. The file is read off the editor loop; inspect_editor reports the result or refusal as `render.step_reference` once `pending` is false. A refused file keeps the reference already shown. No project edits.",
+            summary: "Start showing a STEP file as a temporary, read-only reference in the addressed 3D render pane, in board coordinates and the file's units. Keep `render.step_reference.request_id` from this command's reply (leave `inspect` enabled). Poll inspect_editor while the ID matches and `pending` is true. A changed or missing ID means cancellation or supersession. For a matching completed request, check `error` first: a refused file keeps the reference already shown. No project edits.",
             params: &[
                 VIEW,
                 Param { name: "path", summary: "Absolute path of a STEP file of at most 8 MiB", required: true, kind: Kind::Path },

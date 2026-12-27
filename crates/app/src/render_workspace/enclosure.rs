@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -17,7 +17,9 @@ use std::{
 pub(super) type ResultPreview = Result<Option<Arc<Preview>>, String>;
 
 pub(super) struct Job {
+    pub(super) id: u64,
     pub(super) request: EnclosureRequest,
+    pub(super) worker: std::thread::JoinHandle<()>,
     pub(super) receiver: mpsc::Receiver<ResultPreview>,
     pub(super) progress: Progress,
     pub(super) cancel: Arc<AtomicBool>,
@@ -45,11 +47,6 @@ impl Job {
         self.cancel.load(Ordering::Acquire)
     }
 
-    /// True once a cancelled worker has finished and sent its final message or disconnected.
-    pub(super) fn cancelled_exited(&self) -> bool {
-        self.is_cancelled() && !matches!(self.receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
-    }
-
     /// Read `path`, or the file chosen in one OS picker when it is `None`, and return a result to
     /// the captured view without touching the project. `picker_open` is true while the OS modal
     /// file dialog is open; the worker slot itself stays occupied until the thread exits.
@@ -62,20 +59,19 @@ impl Job {
         picker_open: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         const READING: &str = "Reading and tessellating STEP…";
-        let (sender, receiver) = mpsc::channel();
         let picking = path.is_none();
         let progress = Progress::new(ctx, host, if picking { "Choose a STEP enclosure…" } else { READING });
-        let background = progress.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        if picking {
+        // Capture the guard before spawning so a failed spawn also releases the picker.
+        let picker = picking.then(|| {
             picker_open.store(true, Ordering::Release);
-        }
-        let thread_picker = Arc::clone(&picker_open);
-        let spawned = std::thread::Builder::new().name("pcbcraft-step-preview".into()).spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            PickerGuard(picker_open)
+        });
+        Self::spawn(
+            request,
+            progress,
+            move |worker_cancel, background| {
                 let path = path.or_else(|| {
-                    let _guard = PickerGuard(thread_picker);
+                    let _guard = picker;
                     rfd::FileDialog::new().set_title("Preview a STEP enclosure").add_filter("STEP model", &["step", "stp", "STEP", "STP"]).pick_file()
                 });
                 let Some(path) = path else {
@@ -89,19 +85,37 @@ impl Job {
                     return Ok(None);
                 };
                 preview_cancellable(&bytes, placement, &|| worker_cancel.load(Ordering::Acquire)).map(|value| value.map(Arc::new))
-            }))
-            .unwrap_or_else(|_| Err("The STEP preview stopped unexpectedly.".into()));
-            let result = if worker_cancel.load(Ordering::Acquire) { Ok(None) } else { result };
-            let _ = sender.send(result);
-            background.repaint();
-        });
-        if let Err(error) = spawned {
-            if picking {
-                picker_open.store(false, Ordering::Release);
-            }
-            return Err(format!("Could not start a STEP preview. {error}"));
-        }
-        Ok(Self { request, receiver, progress, cancel })
+            },
+            Progress::repaint,
+        )
+    }
+
+    /// Notification can run before the thread returns. Keep the handle independently of the result.
+    pub(super) fn spawn(
+        request: EnclosureRequest,
+        progress: Progress,
+        load: impl FnOnce(Arc<AtomicBool>, &Progress) -> ResultPreview + Send + 'static,
+        notify: impl FnOnce(&Progress) + Send + 'static,
+    ) -> Result<Self, String> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let (sender, receiver) = mpsc::channel();
+        let background = progress.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
+        let worker = std::thread::Builder::new()
+            .name("pcbcraft-step-preview".into())
+            .spawn(move || {
+                let mut result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| load(Arc::clone(&worker_cancel), &background)))
+                    .unwrap_or_else(|_| Err("The STEP preview stopped unexpectedly.".into()));
+                if worker_cancel.load(Ordering::Acquire) {
+                    // Drop even a fully built preview before notifying the editor.
+                    result = Ok(None);
+                }
+                let _ = sender.send(result);
+                notify(&background);
+            })
+            .map_err(|error| format!("Could not start a STEP preview. {error}"))?;
+        Ok(Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), request, worker, receiver, progress, cancel })
     }
 
     /// Spawn a background enclosure job with a custom loader, bypassing only the OS file picker.
@@ -112,18 +126,8 @@ impl Job {
         request: EnclosureRequest,
         loader: impl FnOnce(Arc<AtomicBool>) -> ResultPreview + Send + 'static,
     ) -> Self {
-        let (sender, receiver) = mpsc::channel();
         let progress = Progress::new(ctx, host, "Reading and tessellating STEP…");
-        let background = progress.clone();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        let _ = std::thread::Builder::new().name("pcbcraft-step-preview-test".into()).spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loader(worker_cancel)))
-                .unwrap_or_else(|_| Err("The STEP preview stopped unexpectedly.".into()));
-            let _ = sender.send(result);
-            background.repaint();
-        });
-        Self { request, receiver, progress, cancel }
+        Self::spawn(request, progress, move |cancel, _| loader(cancel), Progress::repaint).unwrap()
     }
 }
 

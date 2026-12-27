@@ -300,10 +300,11 @@ On desktop, compare the board with an enclosure using **Preview STEP…** for a 
 in the board/1 frame, or **Preview Y-up STEP…** to turn the file's +Y to board
 +Z about +X. Both keep the origin at board zero and use the units declared in
 the STEP file. The reference is rendered in both 3D modes. It is temporary:
-editing the document, undoing or redoing, or toggling layers does not cancel a
-pending STEP import, while **Clear STEP**, switching boards, leaving or
-reopening 3D, or opening another project removes it and cancels any pending
-import. Only one STEP preview worker runs at a time; wait for an open file picker
+document edits, undo/redo and layer toggles keep the reference and any pending
+import. Restoring a version of the same project counts as an edit while the
+pane still targets the same board and that board exists. **Clear STEP**, switching
+or removing the target board, leaving and reopening 3D, or opening another
+project removes the reference and cancels any pending import. Only one STEP preview worker runs at a time; wait for an open file picker
 to close or a cancelling worker to exit before starting another preview. Cancelled background
 threads stop between 64 KiB file read chunks, between bodies or occurrences,
 and in 1,024-triangle validation batches (an active STEP parse,
@@ -312,8 +313,9 @@ exits). The reference is not saved, linked, or included in electrical data,
 fabrication or export. This is a visual reference, not a clearance check or
 face mating tool. It fades with the rest of the assembly while a net is
 highlighted. Live MCP clients use `app.preview_step` with an absolute path and
-`app.clear_step`, and read the result from `render.step_reference` in
-`inspect_editor`.
+`app.clear_step`. Match `render.step_reference.request_id` in the preview reply
+and `inspect_editor` before using the result; a changed or missing ID means
+that request no longer owns the pane's result. See [live commands](mcp.md).
 
 The preview reads boundary solids and surface models from AP203, AP214 or AP242
 files. An edge with no exact curve on its face is fitted within the accuracy the
