@@ -1394,9 +1394,8 @@ async fn release_conditional(
 async fn recover_growth(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
-    rows: &mut [Row],
+    (rows, holds): (&mut [Row], &mut [Hold]),
     targets: &[Option<Target>],
-    holds: &mut [Hold],
     policy: &Policy<'_>,
     (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
     mut best: Option<Arc<Project>>,
@@ -1549,7 +1548,7 @@ async fn plan(
         };
         if limits.is_empty() {
             if policy.partial && limit_passes > 1 {
-                let recovered = recover_growth(overlay, around, rows, targets, &mut holds, policy, (guard, gate), next).await?;
+                let recovered = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?;
                 if policy.widen.is_none() && release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
                     continue;
                 }
