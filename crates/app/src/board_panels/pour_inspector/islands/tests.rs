@@ -719,10 +719,7 @@ fn assert_island_projected_outside_cards(app: &PcbApp, entry: &IslandReviewEntry
     let mut painted = projected.expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD);
     if let Some(location) = entry.location {
         let at = app.views.active.camera.screen(location, canvas);
-        painted = painted.union(egui::Rect::from_center_size(
-            at,
-            egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS),
-        ));
+        painted = painted.union(egui::Rect::from_center_size(at, egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)));
     }
     assert!(canvas.contains_rect(painted), "projected patch + clearance {painted:?} must stay inside canvas {canvas:?}");
     for card in &app.views.active.canvas_cards {
@@ -1612,38 +1609,45 @@ fn parked_board_deferred_island_frame_cancels_on_refill_unfill_without_touching_
 /// `Camera::frame_bounds` behavior.
 #[test]
 fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_mirrored() {
-    let mut h = crate::tests::board_fill::board();
-    h.set_size(egui::vec2(1280.0, 820.0));
-    h.run();
-
-    // Create a 100 mm wide floating copper patch on Top (4.0 pt wide at MIN_ZOOM = 0.005).
-    let (front, zone_id) = {
-        let p = h.state().session.project().unwrap();
-        let b = p.board_target().unwrap();
-        let v = p.board_view(b).unwrap();
-        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
-        (front, v.zones()[0].id)
+    let mut h = crate::tests::board_ratsnest::board(true);
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut value: serde_json::Value| {
+        value["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &value);
+        assert!(h.state().message.is_none(), "{:?}", h.state().message);
     };
-    let rev = h.state().session.revision();
-    h.state_mut()
-        .session
-        .apply(
-            SET_ZONE,
-            &json!({
-                "zone": zone_id,
-                "points": rect_mm(20, 120, 20, 40),
-                "holes": [],
-                "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
-                "expected_revision": rev
-            }),
+    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
+    let (front, outline, net_target) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let line = v.ratsnest().unwrap().lines[0].clone();
+        (
+            v.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id,
+            v.layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id,
+            v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap(),
         )
-        .unwrap();
-    let target = h.state().session.project().unwrap().board_target().unwrap();
-    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    };
+    // Outline comfortably holds a 100 mm wide floating copper patch (4.0 pt wide at MIN_ZOOM = 0.005).
+    edit(&mut h, ADD_DRAWING, json!({"layer": outline, "points": rect_mm(-10, 140, -10, 60), "closed": true}));
+    edit(
+        &mut h,
+        ADD_ZONE,
+        json!({
+            "target": net_target,
+            "layer": front,
+            "points": rect_mm(20, 120, 20, 40),
+            "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() }
+        }),
+    );
+    h.set_size(egui::vec2(1280.0, 820.0));
     h.state_mut().views.active.board.pour_inspector.set_open(true);
     h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
     h.run();
 
+    let zone_id = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        v.zones()[0].id
+    };
     let entry = h
         .state()
         .views
@@ -1655,11 +1659,7 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         .find(|e| e.target.key.zone == zone_id && e.target.key.layer == front)
         .expect("100 mm wide floating copper patch")
         .clone();
-    assert!(
-        (entry.bounds_nm[2] - entry.bounds_nm[0]) >= 99_000_000.0,
-        "expected ~100 mm wide island, got bounds {:?}",
-        entry.bounds_nm
-    );
+    assert!((entry.bounds_nm[2] - entry.bounds_nm[0]) >= 99_000_000.0, "expected ~100 mm wide island, got bounds {:?}", entry.bounds_nm);
     assert!(entry.location.is_some(), "expected verified copper point on 100 mm island");
 
     // 1. Direct immediate & deferred settlement check on an exact positive 2-point strip and a
@@ -1729,10 +1729,8 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         let mut painted = egui::Rect::from_two_pos(a, b).expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD);
         if let Some(loc) = entry.location {
             let at = h.state().views.active.camera.screen(loc, canvas);
-            painted = painted.union(egui::Rect::from_center_size(
-                at,
-                egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS),
-            ));
+            let marker_size = egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS);
+            painted = painted.union(egui::Rect::from_center_size(at, marker_size));
         }
         assert!(
             wide_uncovered.contains_rect(painted),
@@ -1748,28 +1746,31 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
     h.run();
     let full_canvas = h.state().views.active.camera.painted_rect().expect("painted canvas");
     let full_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(full_canvas, &h.state().views.active.canvas_cards);
-    let covered_width = full_canvas.width() - full_uncovered.width();
-    let strip_width = (1280.0 - full_canvas.width()) + covered_width + 2.0;
+    let mut strip_width = 1280.0 - full_uncovered.width() + 2.0;
 
     for mirrored in [false, true] {
         h.state_mut().views.active.camera.set_mirrored(mirrored);
-        h.set_size(egui::vec2(strip_width, 820.0));
-        h.run();
-        let strip_canvas = h.state().views.active.camera.painted_rect().expect("strip canvas");
-        let strip_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(strip_canvas, &h.state().views.active.canvas_cards);
+        let mut strip_uncovered = egui::Rect::NOTHING;
+        for _ in 0..4 {
+            h.set_size(egui::vec2(strip_width, 820.0));
+            h.run();
+            let strip_canvas = h.state().views.active.camera.painted_rect().expect("strip canvas");
+            strip_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(strip_canvas, &h.state().views.active.canvas_cards);
+            if strip_uncovered.is_positive() && strip_uncovered.width() <= 3.5 {
+                break;
+            }
+            strip_width += 2.0 - strip_uncovered.width();
+        }
         assert!(
-            strip_uncovered.is_positive() && strip_uncovered.width() <= 4.0,
-            "expected a positive thin clear strip between docked cards, got {strip_uncovered:?} (canvas={strip_canvas:?}, cards={:?})",
+            strip_uncovered.is_positive() && strip_uncovered.width() <= 3.5,
+            "expected a positive ~2-point clear strip between docked cards, got {strip_uncovered:?} (cards={:?})",
             h.state().views.active.canvas_cards
         );
 
         let cam_before = h.state().views.active.camera.saved_state();
         assert!(h.state_mut().focus_pour_island(entry.target.clone(), false));
         h.run();
-        assert!(
-            h.state().views.active.camera.has_pending_frame(),
-            "real positive thin strip (mirrored={mirrored}) must retain pending frame"
-        );
+        assert!(h.state().views.active.camera.has_pending_frame(), "real positive thin strip (mirrored={mirrored}) must retain pending frame");
         assert!(
             h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
             "real positive thin strip (mirrored={mirrored}) must display narrow cue"
