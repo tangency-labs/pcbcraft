@@ -198,6 +198,82 @@ fn retained_connectivity_canvas_matches_on_native_and_worker_refill() {
     assert_eq!(shown(&h), (vec![], vec![]));
 }
 
+/// CPU layout rendering (`pcb.render_layout`) must repeat both floating and split warning patterns
+/// even on islands several 16-pixel tiles above and left of canvas center (negative UVs).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retained_connectivity_offscreen_render_repeats_both_warning_patterns_at_negative_uvs() {
+    use pcbcraft_engine::board::fill::IslandStatus;
+
+    let mut h = board();
+    let project = h.state().session.project().unwrap();
+    let target = project.board_target().unwrap();
+    let zone = project.board_view(target).unwrap().zones()[0].clone();
+    let front = zone.layers[0];
+    let rect = |left, right, top, bottom| {
+        [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
+    };
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::board::zones::SET_ZONE,
+            &json!({"zone":zone.id,"points":rect(-6,16,-7,9),"holes":[rect(2,3,-6,8),rect(6,7,-6,8)],"expected_revision":revision}),
+        )
+        .unwrap();
+    let project = h.state().session.project().unwrap();
+    let view = project.board_view(target).unwrap();
+    let fill = view.fill_for_check().unwrap();
+
+    // Frame a 16 mm × 12 mm window at 640 × 480 px (40 px/mm) so the entire warning island lies
+    // above and left of canvas centre (320, 240) — all negative UVs — and its clear interior
+    // patch lands at [56..104] × [96..144] (below the legend, U in [-16.5, -13.5], V in [-9, -6]).
+    let close = |a: [u8; 4], b: [u8; 4]| a.into_iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
+    let inspect_patch = |status: IslandStatus| {
+        let index = (0..fill.zones[0].islands.len()).find(|&i| fill.island_connectivity(0, i).unwrap().status == status).unwrap();
+        let island = &fill.zones[0].islands[index];
+        let [min_x, _, _, max_y] = island.region.bounds_nm().unwrap();
+        let (min_x, max_y) = (min_x.round() as i64, max_y.round() as i64);
+        // Verify the sampled interior box stays strictly inside the copper island (well away from pads at y = 0).
+        for (dx, dy) in [(700_000, -2_300_000), (2_300_000, -2_300_000), (700_000, -700_000), (2_300_000, -700_000)] {
+            assert_eq!(island.region.contains([min_x + dx, max_y + dy]).unwrap(), Some(true), "{status:?}");
+        }
+        let region = [Point { x_nm: min_x - 500_000, y_nm: max_y - 4_500_000 }, Point { x_nm: min_x + 15_500_000, y_nm: max_y + 7_500_000 }];
+        let layout = crate::layout_snapshot::LayoutView { region: Some(region), layers: Some(vec![front]), bottom: false, dark: true };
+        let snapshot = crate::layout_snapshot::render_layout(view, &layout, [640, 480]).unwrap();
+        // Sample a 48 × 48 px (3 × 3 tile) block inside the patch at [56..104] × [96..144].
+        let mut tile = Vec::with_capacity(16 * 16);
+        for dy in 0..16_u32 {
+            for dx in 0..16_u32 {
+                let base = snapshot.image.pixel(56 + dx, 96 + dy).unwrap();
+                for (rx, ry, axis) in [
+                    (72 + dx, 96 + dy, "horizontal"),
+                    (88 + dx, 96 + dy, "2nd horizontal"),
+                    (56 + dx, 112 + dy, "vertical"),
+                    (56 + dx, 128 + dy, "2nd vertical"),
+                ] {
+                    let other = snapshot.image.pixel(rx, ry).unwrap();
+                    assert!(close(base, other), "{status:?} {axis} repeat at ({dx},{dy}): {base:?} vs {other:?}");
+                }
+                tile.push(base);
+            }
+        }
+        let distinct: std::collections::BTreeSet<[u8; 4]> = tile.iter().copied().collect();
+        assert!(distinct.len() >= 2, "{status:?} collapsed to a flat tint: {distinct:?}");
+        let luma = |px: [u8; 4]| u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]);
+        let darkest = tile.iter().copied().map(luma).min().unwrap();
+        let marked = tile.iter().copied().filter(|&px| luma(px) > darkest + 30).count();
+        assert!(marked > 0 && marked < tile.len(), "{status:?} marked count {marked}");
+        (tile, marked)
+    };
+
+    let (floating_tile, floating_marked) = inspect_patch(IslandStatus::Floating);
+    let (split_tile, split_marked) = inspect_patch(IslandStatus::Split);
+    // Crosshatch marks both diagonals (~87/256 texels) while stripes mark one diagonal (~48/256 texels).
+    assert!(floating_marked > split_marked + 20, "floating={floating_marked}, split={split_marked}");
+    assert_ne!(floating_tile, split_tile);
+}
+
 /// Count the actual canvas fill triangles, independently from pads, traces and chrome.
 fn poured_triangles(h: &Harness<'_, PcbApp>) -> usize {
     let canvas = h.get_by_label("PCB canvas").rect();

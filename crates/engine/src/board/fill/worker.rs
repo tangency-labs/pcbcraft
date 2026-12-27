@@ -231,6 +231,20 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
         .unwrap_or_else(|_| "{\"version\":1,\"source\":\"\",\"result\":{\"Err\":\"Fill response encoding failed\"}}".into())
 }
 
+/// Round display-mesh coordinates to whole nanometres (matching the canvas) so every value is
+/// an exact integer in `f64` and survives JSON transport without floating-point drift or `-0.0`.
+fn canonical_mesh(mesh: &DisplayMesh) -> Result<DisplayMesh, String> {
+    let round = |v: f64| {
+        if v.is_finite() && v.abs() <= pcbcraft_units::MAX_LENGTH_NM as f64 {
+            Ok((v.round() as i64) as f64)
+        } else {
+            Err("Invalid fill worker display mesh.".to_owned())
+        }
+    };
+    let vertices_nm = mesh.vertices_nm.iter().map(|&[x, y]| Ok([round(x)?, round(y)?])).collect::<Result<Vec<_>, String>>()?;
+    Ok(DisplayMesh { vertices_nm, triangles: mesh.triangles.clone() })
+}
+
 /// Keep transport independent of JSON's object-key limitations for tuple-addressed pads.
 fn encode_fill(fill: &Fill, source: &str) -> Result<WireFill, String> {
     let zones = fill
@@ -246,7 +260,7 @@ fn encode_fill(fill: &Fill, source: &str) -> Result<WireFill, String> {
                     Ok(WireIsland {
                         component: fill.island_component(z, i).ok_or("Missing fill partition.")?,
                         region: island.region.worker_bytes().map_err(|e| e.to_string())?,
-                        mesh: island.mesh.clone(),
+                        mesh: canonical_mesh(&island.mesh)?,
                         contacts: island.contacts.clone(),
                     })
                 })
@@ -277,16 +291,30 @@ fn encode_fill(fill: &Fill, source: &str) -> Result<WireFill, String> {
     Ok(wire)
 }
 
-/// Detect accidental substitution even between two otherwise valid, contact-free islands.
-/// This is an integrity check for the same-build worker, not authentication of another host.
+/// Detect accidental substitution even between two otherwise valid, contact-free islands,
+/// including display-mesh swaps within a zone. This is an integrity check for the same-build
+/// worker, not authentication of another host.
 fn partition_digest(wire: &WireFill, source: &str) -> Result<String, String> {
     let mut hash = Sha256::new();
     serde_json::to_writer(&mut hash, &(source, &wire.pads, &wire.tracks, &wire.vias, &wire.arcs, &wire.members)).map_err(|e| e.to_string())?;
     for zone in &wire.zones {
         serde_json::to_writer(&mut hash, &(zone.id, zone.net, zone.layer, zone.islands.len())).map_err(|e| e.to_string())?;
         for island in &zone.islands {
-            serde_json::to_writer(&mut hash, &(island.component, &island.contacts, island.region.len())).map_err(|e| e.to_string())?;
+            serde_json::to_writer(
+                &mut hash,
+                &(island.component, &island.contacts, island.region.len(), island.mesh.vertices_nm.len(), island.mesh.triangles.len()),
+            )
+            .map_err(|e| e.to_string())?;
             hash.update(&island.region);
+            for &[x, y] in &island.mesh.vertices_nm {
+                hash.update(x.to_bits().to_le_bytes());
+                hash.update(y.to_bits().to_le_bytes());
+            }
+            for &[a, b, c] in &island.mesh.triangles {
+                hash.update(a.to_le_bytes());
+                hash.update(b.to_le_bytes());
+                hash.update(c.to_le_bytes());
+            }
         }
     }
     Ok(format!("{:x}", hash.finalize()))
@@ -308,6 +336,13 @@ fn validate_partition(wire: &WireFill, source: &str) -> Result<(), String> {
     let mut backed = BTreeMap::new();
     for zone in &wire.zones {
         for island in &zone.islands {
+            if island.mesh.vertices_nm.len() > MAX
+                || island.mesh.triangles.len() > MAX
+                || island.mesh.vertices_nm.iter().flatten().any(|v| !v.is_finite() || v.abs() > pcbcraft_units::MAX_LENGTH_NM as f64)
+                || island.mesh.triangles.iter().flatten().any(|i| *i as usize >= island.mesh.vertices_nm.len())
+            {
+                return Err("Invalid fill worker display mesh.".into());
+            }
             match island.component {
                 IslandComponent::Floating(id) => {
                     if id == floating.len() {
@@ -366,13 +401,6 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>, source: &str) -> Result<Fill
         island_components.push(zone.islands.iter().map(|island| island.component).collect());
         let mut islands = Vec::new();
         for island in zone.islands {
-            if island.mesh.vertices_nm.len() > 1_000_000
-                || island.mesh.triangles.len() > 1_000_000
-                || island.mesh.vertices_nm.iter().flatten().any(|v| !v.is_finite() || v.abs() > pcbcraft_units::MAX_LENGTH_NM as f64)
-                || island.mesh.triangles.iter().flatten().any(|i| *i as usize >= island.mesh.vertices_nm.len())
-            {
-                return Err("Invalid fill worker display mesh.".into());
-            }
             islands.push(Island {
                 region: Regions::from_worker_bytes(&island.region).map_err(|e| e.to_string())?,
                 mesh: island.mesh,
