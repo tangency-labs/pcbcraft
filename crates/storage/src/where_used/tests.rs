@@ -653,7 +653,7 @@ fn saved_where_used_refuses_retired_power_markers_without_migrating() {
             .unwrap();
         let marker = session.project().unwrap().net_labels()[0].id;
         let mut old = encode_documents(session.snapshot().unwrap()).unwrap();
-        let sheet_path = format!("sheets/{}.json", session.project().unwrap().sheet_target().sheet);
+        let sheet_path = old.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
         let mut sheet: Value = serde_json::from_slice(&old[&sheet_path]).unwrap();
         sheet["net_labels"][0]["style"] = json!(style);
         sheet["wires"][0]["from"] = json!({"net_label":marker});
@@ -662,9 +662,8 @@ fn saved_where_used_refuses_retired_power_markers_without_migrating() {
         let package = encode_packed_documents(old.clone()).unwrap();
         // Prove the fixture really triggers edit-time migration under ordinary open.
         let migrated = decode_packed(&package).unwrap();
-        assert!(
-            migrated.project.symbols().iter().any(|s| s.definition.library == "power" && s.definition.id == definition && s.definition.revision == 1)
-        );
+        let symbols = migrated.project.symbols();
+        assert!(symbols.iter().any(|s| s.definition.library == "power" && s.definition.id == definition && s.definition.revision() == 1));
 
         let case_dir = dir.join(style);
         let split_dir = case_dir.join("retired-split");
@@ -677,8 +676,7 @@ fn saved_where_used_refuses_retired_power_markers_without_migrating() {
         fs::write(&packed_file, &package).unwrap();
 
         let before = crate::tests::tree(&case_dir);
-        let paths: Vec<_> =
-            [split_dir, packed_file, neighbor_file.clone()].into_iter().map(|p| p.into_os_string().into_string().unwrap()).collect();
+        let paths: Vec<_> = [split_dir, packed_file, neighbor_file.clone()].into_iter().map(|p| p.into_os_string().into_string().unwrap()).collect();
 
         let power_item = Key { kind: Kind::Symbol, library: "power".into(), id: definition.into(), revision: 1 };
         for all in [false, true] {

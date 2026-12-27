@@ -427,7 +427,10 @@ impl Target {
     fn read(self) -> Result<Arc<Project>, String> {
         match self {
             Self::Folder { root, parent, path } => decode_documents(&folder::selected_documents(&root, &parent, &path)?),
-            Self::Archive(file) => decode_packed_without_migration(&read_bytes(file).map_err(|error| error.to_string())?).map(|packed| packed.project),
+            Self::Archive(file) => {
+                let bytes = read_bytes(file).map_err(|error| error.to_string())?;
+                decode_packed_without_migration(&bytes).map(|packed| packed.project)
+            }
         }
     }
 }
