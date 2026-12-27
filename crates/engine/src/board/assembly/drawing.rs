@@ -149,8 +149,8 @@ impl Part {
     fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2], left_out: &BTreeSet<String>) -> Self {
         let side = if footprint.bottom { Side::Back } else { Side::Front };
         let layer = fabrication[usize::from(footprint.bottom)];
-        let (mut outlines, label) = shared_assembly_part(view, footprint, layer.is_some());
-        outlines.extend(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)));
+        let extra = footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed));
+        let (outlines, label) = shared_assembly_part(view, footprint, layer.is_some(), extra);
         let fitted = !left_out.contains(&footprint.component);
         Self { side, outlines, label, fitted }
     }
@@ -185,9 +185,14 @@ fn cross_lines(points: impl Iterator<Item = Point>, fallback: Option<Point>) -> 
     Some([[corner(left, top), corner(right, bottom)], [corner(left, bottom), corner(right, top)]])
 }
 
-/// Resolve shared assembly outlines (without layer-keyed `user_graphics`) and the assembly label
-/// for one footprint given whether its mounting-side Fabrication layer artwork is included.
-fn shared_assembly_part(view: BoardView<'_>, footprint: &FootprintView<'_>, has_fabrication_layer: bool) -> (Vec<(Vec<Point>, bool)>, Option<Label>) {
+/// Resolve shared assembly outlines (plus any `extra_fabrication` paths before body fallbacks) and
+/// the assembly label for one footprint given whether its mounting-side Fabrication layer artwork is included.
+fn shared_assembly_part(
+    view: BoardView<'_>,
+    footprint: &FootprintView<'_>,
+    has_fabrication_layer: bool,
+    extra_fabrication: impl IntoIterator<Item = (Vec<Point>, bool)>,
+) -> (Vec<(Vec<Point>, bool)>, Option<Label>) {
     use super::super::definition::{AssemblyLabel, BodySource, FootprintDefinition, GraphicPurpose, ResolvedAssemblyLabel};
     let placement = view.placement(&footprint.id);
     let definition = placement.and_then(|placed| view.project().board.definition_for(placed));
@@ -199,7 +204,7 @@ fn shared_assembly_part(view: BoardView<'_>, footprint: &FootprintView<'_>, has_
             .filter(move |graphic| graphic.purpose == purpose && !graphic.reference)
             .map(|graphic| (graphic.points.clone(), graphic.closed))
     };
-    let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication).collect();
+    let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication).chain(extra_fabrication).collect();
     let body = placement.zip(definition).and_then(|(placed, definition)| {
         let pads = definition.pads.iter().map(|pad| placed.pad_overrides.get(&pad.number).unwrap_or(pad));
         definition.body_with_fabrication_layer(has_fabrication_layer, pads)
@@ -451,8 +456,8 @@ impl BoardView<'_> {
                     .collect();
                 PrintPart {
                     side,
-                    shared_with_layer: shared_assembly_part(self, &footprint, true),
-                    shared_without_layer: shared_assembly_part(self, &footprint, false),
+                    shared_with_layer: shared_assembly_part(self, &footprint, true, []),
+                    shared_without_layer: shared_assembly_part(self, &footprint, false, []),
                     layer_artwork,
                     fitted: !left_out.contains(&footprint.component),
                 }
