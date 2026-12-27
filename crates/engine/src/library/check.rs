@@ -729,6 +729,18 @@ pub struct Limit {
     pub comparator: Comparator,
 }
 
+impl Limit {
+    /// Compare before rounding to the integral value carried in the report.
+    fn broken_by(self, value: f64) -> bool {
+        let limit = self.value as f64;
+        match self.comparator {
+            Comparator::Min => value < limit,
+            Comparator::Max => value > limit,
+            Comparator::ExclusiveMin => value <= limit,
+        }
+    }
+}
+
 /// Where a rule comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -809,7 +821,7 @@ impl Finding {
         basis: Basis,
         occurrences: Vec<PadOccurrenceRef>,
     ) -> Self {
-        Self { rule, severity: Severity::Error, subject, occurrences, measured, limit, basis }
+        Self { rule, severity: Severity::Error, subject, occurrences, fabrication: Vec::new(), measured, limit, basis }
     }
 }
 
