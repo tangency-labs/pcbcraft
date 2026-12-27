@@ -2264,3 +2264,46 @@ fn retrace_exact_match_defers_joint_rivals_across_provisional_reopen() {
         assert_eq!(segment(&shown, rival_f)["stop"], json!({"reason":"clearance","blocker":rival_e}), "{shown}");
     }
 }
+
+/// When a shrinking track depends on a provisionally held growth to keep its junction, the final
+/// viability pass recovers that shrink in the same pass once the growth reopens and succeeds,
+/// leaving an empty repeat, unchanged DRC and one Undo step in both UUID orders.
+#[test]
+fn retrace_exact_match_viability_recovers_shrink_after_provisional_growth_reopens() {
+    use crate::board::geometry::Contour;
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    for ids in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+        let (mut s, b, l) = fixture(300_000);
+        let [branch_b, trunk_c, branch_d, branch_x] = ids.map(Uuid::from_u128);
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        for (id, width_nm, start, end) in [
+            (trunk_c, 600_000, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }),
+            (branch_b, 600_000, Point { x_nm: 2_000_000, y_nm: 400_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }),
+            (branch_d, 200_000, Point { x_nm: 2_550_000, y_nm: 275_000 }, Point { x_nm: 2_550_000, y_nm: 2_500_000 }),
+            (branch_x, 600_000, Point { x_nm: 2_550_000, y_nm: 2_775_000 }, Point { x_nm: 4_500_000, y_nm: 2_775_000 }),
+        ] {
+            board.tracks.push(Track { id, layer: l, width_nm, start, end, locked: false });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+
+        let touches = |s: &Session, x, y| copper(track(s, x)).touches(&copper(track(s, y)));
+        assert!(touches(&s, trunk_c, branch_b) && touches(&s, trunk_c, branch_d) && touches(&s, branch_d, branch_x));
+
+        let params = json!({"board":b,"tracks":[branch_b, trunk_c, branch_d, branch_x],"match_preferred":true,"largest_fit":false});
+        let shown = apply_and_undo(&mut s, b, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 3, "ids={ids:?}: {shown}");
+        assert_eq!(shown["changes"][branch_b.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(shown["changes"][branch_d.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(shown["changes"][branch_x.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_b)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_b)["narrowed"], true, "{shown}");
+        assert_eq!(segment(&shown, branch_d)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_x)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, branch_x)["narrowed"], true, "{shown}");
+        assert_eq!(segment(&shown, branch_x)["stop"], json!({"reason":"last_step"}), "{shown}");
+        assert_eq!(segment(&shown, trunk_c)["new_width_nm"], 600_000, "{shown}");
+        assert_eq!(segment(&shown, trunk_c)["stop"], json!({"reason":"attachment","blocker":branch_b}), "{shown}");
+    }
+}
