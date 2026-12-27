@@ -179,16 +179,16 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
 }
 
-/// A gap 1 nm below the 0.2 mm clearance reads `0.199 mm`, not the rule value rounded up
-/// (#1871). The track sits 24 999 nm nearer the second pad than in the edge-to-edge test, so
-/// the first pad's gap grows from 175 000 nm to 199 999 nm.
+/// A gap 4 nm below the 0.2 mm clearance, just past the 3 nm rounding slack, reads `0.199 mm`,
+/// not the rule value rounded up (#1871). The track sits 24 996 nm nearer the second pad than in
+/// the edge-to-edge test, so the first pad's gap grows from 175 000 nm to 199 996 nm.
 #[test]
 fn a_gap_just_below_the_clearance_never_reads_as_the_rule() {
     let mut s = routed_fixture();
     outline(&mut s);
     let front = copper_layers(&s)[0];
     let (a, b) = two_net_pads(&s);
-    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_999;
+    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_996;
     s.apply(
         ADD_TRACKS,
         &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
