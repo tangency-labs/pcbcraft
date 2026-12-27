@@ -946,7 +946,7 @@ async fn retrace(
         }
         return Ok(if independent.is_empty() { unfit } else { independent });
     }
-    for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
+    for (row, target) in rows.iter_mut().zip(targets) {
         yield_unit().await;
         let Some(target) = target else { continue };
         let width = row.width_nm;
