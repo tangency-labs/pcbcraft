@@ -1747,32 +1747,50 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         );
     }
 
-    // 2. End-to-end UI harness check: resize the real window so real docked cards leave a
-    //    positive ~2-point clear strip, trigger island focus in both normal and mirrored views,
-    //    confirm deferral + narrow cue, then widen and assert the 100 mm patch + clearance stay
-    //    outside every workspace card.
-    h.set_size(egui::vec2(1280.0, 820.0));
+    // 2. End-to-end UI harness check: use Compact WindowEdges in a 3-pane layout with only Pour
+    //    Inspector docked in the PCB pane, resize until the real pane leaves a positive ~2-point
+    //    clear strip beside Pour Inspector, trigger island focus in both normal and mirrored
+    //    views, confirm deferral + narrow cue, then widen and assert the 100 mm patch + clearance
+    //    stay outside every workspace card.
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+        app.views.active.board.target = Some(target);
+        app.views.active.board.properties_panel_hidden = true;
+        app.views.active.board.layers_panel_hidden = true;
+        app.views.active.board.pour_inspector.set_open(true);
+        app.views.active.board.pour_inspector.islands_expanded = true;
+    }
+    let mut win_width = 1280.0_f32;
+    h.set_size(egui::vec2(win_width, 820.0));
     h.run();
     let full_canvas = h.state().views.active.camera.painted_rect().expect("painted canvas");
     let full_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(full_canvas, &h.state().views.active.canvas_cards);
-    let mut strip_width = 1280.0 - full_uncovered.width() + 2.0;
+    win_width -= 3.0 * (full_uncovered.width() - 2.0);
 
     for mirrored in [false, true] {
         h.state_mut().views.active.camera.set_mirrored(mirrored);
         let mut strip_uncovered = egui::Rect::NOTHING;
-        for _ in 0..4 {
-            h.set_size(egui::vec2(strip_width, 820.0));
+        for _ in 0..6 {
+            h.set_size(egui::vec2(win_width, 820.0));
             h.run();
             let strip_canvas = h.state().views.active.camera.painted_rect().expect("strip canvas");
             strip_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(strip_canvas, &h.state().views.active.canvas_cards);
             if strip_uncovered.is_positive() && strip_uncovered.width() <= 3.5 {
                 break;
             }
-            strip_width += 2.0 - strip_uncovered.width();
+            win_width += 3.0 * (2.0 - strip_uncovered.width());
         }
         assert!(
             strip_uncovered.is_positive() && strip_uncovered.width() <= 3.5,
-            "expected a positive ~2-point clear strip between docked cards, got {strip_uncovered:?} (cards={:?})",
+            "expected a positive ~2-point clear strip beside Pour Inspector, got {strip_uncovered:?} (cards={:?})",
             h.state().views.active.canvas_cards
         );
 
