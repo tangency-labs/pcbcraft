@@ -706,9 +706,11 @@ async fn one_junction(
             let at = if let Some(arm) = track(hit) {
                 let landing = arm_lands.get(&hit).copied();
                 if let Some(trunk) = trunk {
-                    junction_site(trunk, arm).or_else(|| cap_junction(trunk, arm, landing?))
+                    junction_site(trunk, arm)
+                        .or_else(|| landing_crossing(trunk, arm, landing?))
+                        .or_else(|| cap_junction(trunk, arm, landing?))
                 } else {
-                    center.filter(|p| *p == arm.start || *p == arm.end).or_else(|| {
+                    center.filter(|&p| on_centerline(arm, p)).or_else(|| {
                         let land = landing?;
                         let via = center?;
                         let end = facing_end(arm, via)?;
@@ -809,13 +811,39 @@ fn on_centerline(track: &Track, p: Point) -> bool {
         && (track.start.y_nm.min(track.end.y_nm)..=track.start.y_nm.max(track.end.y_nm)).contains(&p.y_nm)
 }
 
-/// Certify a single transverse endpoint junction on the retained centerline. Parallel
-/// overlaps, contour-only contacts, and crossings without an endpoint are ambiguous.
+/// Certify a single transverse endpoint junction between the two centerlines.
+/// Parallel overlaps, contour-only contacts, and crossings without an endpoint are ambiguous.
 fn branch_site(trunk: &Track, arm: &Track) -> Option<Point> {
     if cross(trunk.start, trunk.end, arm.start, arm.end) == 0 {
         return None;
     }
-    [arm.start, arm.end].into_iter().find(|&p| on_centerline(trunk, p))
+    if let Some(p) = [arm.start, arm.end].into_iter().find(|&p| on_centerline(trunk, p)) {
+        return Some(p);
+    }
+    [trunk.start, trunk.end].into_iter().find(|&p| on_centerline(arm, p))
+}
+
+/// Certify a single transverse crossing at an exact point inside a contacted surviving land.
+fn landing_crossing(trunk: &Track, arm: &Track, land: &PadContour) -> Option<Point> {
+    let denom = cross(trunk.start, trunk.end, arm.start, arm.end);
+    if denom == 0 {
+        return None;
+    }
+    let (sign, denom) = if denom > 0 { (1i128, denom) } else { (-1i128, denom.checked_neg()?) };
+    let num_t = sign.checked_mul(cross(trunk.start, arm.start, arm.start, arm.end))?;
+    let num_u = sign.checked_mul(cross(trunk.start, arm.start, trunk.start, trunk.end))?;
+    if !(0..=denom).contains(&num_t) || !(0..=denom).contains(&num_u) {
+        return None;
+    }
+    let prod_x = num_t.checked_mul(i128::from(trunk.end.x_nm - trunk.start.x_nm))?;
+    let prod_y = num_t.checked_mul(i128::from(trunk.end.y_nm - trunk.start.y_nm))?;
+    if prod_x % denom != 0 || prod_y % denom != 0 {
+        return None;
+    }
+    let x_nm = trunk.start.x_nm.checked_add(i64::try_from(prod_x / denom).ok()?)?;
+    let y_nm = trunk.start.y_nm.checked_add(i64::try_from(prod_y / denom).ok()?)?;
+    let at = Point { x_nm, y_nm };
+    land.covers_point(at).then_some(at)
 }
 
 fn dot(a: Point, b: Point, c: Point, d: Point) -> i128 {
