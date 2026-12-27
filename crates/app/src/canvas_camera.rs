@@ -131,6 +131,16 @@ impl FitRequest {
     }
 }
 
+/// Screen-space clearance required so a framed target's highlight stroke and optional marker stay
+/// completely inside the uncovered canvas rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FrameClearance {
+    /// Half-width in points of the outer highlight stroke drawn around the target bounds.
+    pub(crate) edge_pad: f32,
+    /// Optional model-space marker point and its outer screen-space radius in points.
+    pub(crate) marker: Option<(Point, f32)>,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum CenterRequest {
     NextLayout(Point),
@@ -142,6 +152,9 @@ enum CenterRequest {
         /// When true, skip settling on the current pass so panels opened later in this frame
         /// enter `covered` before the camera frames or reports a narrow pane.
         wait_next_layout: bool,
+        /// When set, verify that the achievable projected bounds (including highlight and marker
+        /// clearance) fit inside the actual uncovered rectangle before consuming the request.
+        clearance: Option<FrameClearance>,
     },
 }
 
@@ -588,6 +601,99 @@ impl Camera {
         true
     }
 
+    /// Screen-space patch and painted (highlight + optional marker) rectangles relative to
+    /// `offset = Vec2::ZERO` at `zoom`.
+    fn painted_extent_at(&self, corners: [Point; 2], zoom: f32, clearance: FrameClearance) -> Option<(Rect, Rect)> {
+        let scale = (theme::SCHEMATIC_GRID_SPACING * zoom) / GRID_NM as f32;
+        if !scale.is_finite() || scale <= 0.0 {
+            return None;
+        }
+        let sign = self.sign();
+        let a = pos2(sign * corners[0].x_nm as f32 * scale, corners[0].y_nm as f32 * scale);
+        let b = pos2(sign * corners[1].x_nm as f32 * scale, corners[1].y_nm as f32 * scale);
+        let patch = Rect::from_two_pos(a, b);
+        let edge_pad = clearance.edge_pad.max(0.0);
+        let mut painted = patch.expand(edge_pad);
+        if let Some((marker, radius)) = clearance.marker {
+            let at = pos2(sign * marker.x_nm as f32 * scale, marker.y_nm as f32 * scale);
+            painted = painted.union(Rect::from_center_size(at, Vec2::splat(2.0 * radius.max(0.0))));
+        }
+        (patch.is_finite() && painted.is_finite()).then_some((patch, painted))
+    }
+
+    /// Zoom and pan so `corners` together with `clearance` (highlight stroke and optional marker)
+    /// fit strictly inside the actual uncovered canvas rectangle without touching covering cards.
+    /// Returns `false`, leaving the camera unchanged, when the uncovered rectangle is missing,
+    /// non-positive, or too small to contain the projected bounds and clearance even at
+    /// [`MIN_ZOOM`].
+    pub(crate) fn frame_model_bounds_fitting(&mut self, corners: [Point; 2], clearance: FrameClearance) -> bool {
+        // Require a small strict separation from card edges so float rounding and inclusive
+        // rectangle intersection checks never clip copper or marker pixels under a card.
+        const CARD_GAP: f32 = 0.5;
+        let Some(uncovered) = self.uncovered.filter(|rect| rect.is_positive()) else {
+            return false;
+        };
+        let safe = uncovered.shrink(CARD_GAP);
+        if !safe.is_positive() {
+            return false;
+        }
+        let scale_unit = theme::SCHEMATIC_GRID_SPACING / GRID_NM as f32;
+        let width_unit = (corners[1].x_nm as f64 - corners[0].x_nm as f64).abs() as f32 * scale_unit;
+        let height_unit = (corners[1].y_nm as f64 - corners[0].y_nm as f64).abs() as f32 * scale_unit;
+        if !width_unit.is_finite() || !height_unit.is_finite() {
+            return false;
+        }
+        let available = (uncovered.size() - Vec2::splat(2.0 * theme::SCHEMATIC_FIT_MARGIN)).max(Vec2::splat(1.0));
+        let mut zoom = (available.x / width_unit).min(available.y / height_unit).clamp(MIN_ZOOM, SELECTION_MAX_ZOOM);
+
+        let fits = |rect: Rect| rect.width() <= safe.width() && rect.height() <= safe.height();
+        let Some((mut patch, mut painted)) = self.painted_extent_at(corners, zoom, clearance) else {
+            return false;
+        };
+        if !fits(painted) {
+            let Some((min_patch, min_painted)) = self.painted_extent_at(corners, MIN_ZOOM, clearance).filter(|(_, rect)| fits(*rect)) else {
+                return false;
+            };
+            let max_pad = clearance.edge_pad.max(0.0).max(clearance.marker.map_or(0.0, |(_, r)| r.max(0.0)));
+            let inner = safe.size() - Vec2::splat(2.0 * max_pad);
+            let reduced = if inner.x > 0.0 && inner.y > 0.0 {
+                (inner.x / width_unit).min(inner.y / height_unit).clamp(MIN_ZOOM, zoom)
+            } else {
+                MIN_ZOOM
+            };
+            if let Some((cand_patch, cand_painted)) = self.painted_extent_at(corners, reduced, clearance).filter(|(_, rect)| fits(*rect)) {
+                zoom = reduced;
+                patch = cand_patch;
+                painted = cand_painted;
+            } else {
+                zoom = MIN_ZOOM;
+                patch = min_patch;
+                painted = min_painted;
+            }
+        }
+
+        // Prefer centering the patch itself when that already keeps highlight + marker strictly
+        // inside `safe`; otherwise center the combined painted extent so neither edge nor marker
+        // touches a covering card.
+        let patch_offset = safe.center().to_vec2() - patch.center().to_vec2();
+        let offset = if safe.contains_rect(painted.translate(patch_offset)) {
+            patch_offset
+        } else {
+            let painted_offset = safe.center().to_vec2() - painted.center().to_vec2();
+            if !safe.contains_rect(painted.translate(painted_offset)) {
+                return false;
+            }
+            painted_offset
+        };
+
+        self.cancel_zoom();
+        self.center_requested = None;
+        self.fit_requested = None;
+        self.zoom = zoom;
+        self.offset = offset;
+        true
+    }
+
     /// Whether canvas-relative bounds lie inside the usable region. False before the canvas
     /// has geometry or for non-finite bounds.
     pub(crate) fn shows(&self, bounds: Rect) -> bool {
@@ -688,18 +794,23 @@ impl Camera {
     /// Explicit navigation before then cancels the request. Returns false, requesting nothing,
     /// for empty bounds.
     pub(crate) fn request_frame(&mut self, bounds: Rect) -> bool {
-        self.request_frame_tracked(bounds, false).is_some()
-    }
-
-    /// Like [`Self::request_frame`], returning an ownership token so the caller can later cancel
-    /// only its own request without disturbing newer navigation from another caller. When
-    /// `wait_next_layout` is true, the current frame's `set_uncovered` pass defers framing until
-    /// the following pass includes newly opened or repositioned panels.
-    pub(crate) fn request_frame_tracked(&mut self, bounds: Rect, wait_next_layout: bool) -> Option<u64> {
         if !bounds.is_finite() {
-            return None;
+            return false;
         }
         let corners = [bounds.min, bounds.max].map(|corner| self.unsnapped(corner, Rect::ZERO));
+        self.queue_frame(corners, false, None);
+        true
+    }
+
+    /// Queue a deferred model-space frame request carrying an ownership token and required
+    /// screen-space clearance. When `wait_next_layout` is true, the current pass skips settling
+    /// so newly opened or repositioned panels enter `uncovered` before checking whether the
+    /// projected target and clearance fit.
+    pub(crate) fn request_frame_model_tracked(&mut self, corners: [Point; 2], wait_next_layout: bool, clearance: FrameClearance) -> u64 {
+        self.queue_frame(corners, wait_next_layout, Some(clearance))
+    }
+
+    fn queue_frame(&mut self, corners: [Point; 2], wait_next_layout: bool, clearance: Option<FrameClearance>) -> u64 {
         self.next_frame_token = self.next_frame_token.wrapping_add(1);
         if self.next_frame_token == 0 {
             self.next_frame_token = 1;
@@ -707,8 +818,8 @@ impl Camera {
         let token = self.next_frame_token;
         self.cancel_zoom();
         self.fit_requested = None;
-        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout });
-        Some(token)
+        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout, clearance });
+        token
     }
 
     /// Set the rectangle available to Fit and centering, relative to the full canvas. Opening
@@ -724,16 +835,22 @@ impl Camera {
                 CenterRequest::NextLayout(point) => point,
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
-                CenterRequest::Frame { corners, token, wait_next_layout } => {
+                CenterRequest::Frame { corners, token, wait_next_layout, clearance } => {
                     if wait_next_layout {
-                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false });
+                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance });
                         return true;
                     }
-                    // A canvas without usable area cannot frame yet; keep the request for the
-                    // first paint that has one, without requesting more frames.
-                    let [min, max] = corners.map(|corner| self.screen(corner, Rect::ZERO));
-                    if !self.frame_bounds(Rect::from_two_pos(min, max)) || !stable {
-                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false });
+                    // A canvas without sufficient usable area cannot frame yet; keep the request
+                    // for the first paint that has one, without requesting more frames.
+                    let framed = match clearance {
+                        Some(clearance) => self.frame_model_bounds_fitting(corners, clearance),
+                        None => {
+                            let [min, max] = corners.map(|corner| self.screen(corner, Rect::ZERO));
+                            self.frame_bounds(Rect::from_two_pos(min, max))
+                        }
+                    };
+                    if !framed || !stable {
+                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance });
                     }
                     return !stable;
                 }

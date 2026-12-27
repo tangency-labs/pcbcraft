@@ -1997,6 +1997,22 @@ impl EditorView {
         self.board.pour_inspector.cancel_owned_frame(camera);
     }
 
+    /// Reconcile Pour Inspector's owned deferred frame and island focus against this view's board
+    /// camera, whether the board workspace is active or parked behind the schematic workspace.
+    /// Never inspects or cancels pending frames on the schematic camera.
+    pub(super) fn discard_stale_pour_inspector_deferred_frame(
+        &mut self,
+        opening: u64,
+        revision: u64,
+        board: Option<pcbcraft_engine::BoardView<'_>>,
+    ) -> bool {
+        let camera = match self.workspace {
+            Workspace::Board => &mut self.camera,
+            Workspace::Schematic => &mut self.parked_camera,
+        };
+        self.board.pour_inspector.discard_stale_deferred_frame(camera, opening, revision, board)
+    }
+
     /// Input and checks that suspending this view would discard, including completed work
     /// still waiting to be polled. Merely arming a tool does not hold up review.
     /// Hidden inspectors may not repaint after suspension; count only drafts still owned by this input.
@@ -2265,6 +2281,10 @@ impl EditorView {
         if self.board.drc.invalidate_stale_deferred_frame(session, self.board.target) {
             self.cancel_board_pending_frame();
         }
+        let pi_opening = session.history_root_revision();
+        let pi_revision = session.revision();
+        let pi_board = self.board.target.and_then(|target| session.project()?.board_view(target));
+        changed |= self.discard_stale_pour_inspector_deferred_frame(pi_opening, pi_revision, pi_board);
         self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
     }

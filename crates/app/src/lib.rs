@@ -4817,7 +4817,9 @@ impl PcbApp {
             let pi_opening = self.session.history_root_revision();
             let pi_revision = self.session.revision();
             let pi_board = view.board.target.and_then(|target| self.session.project()?.board_view(target));
-            view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, pi_opening, pi_revision, pi_board);
+            if view.discard_stale_pour_inspector_deferred_frame(pi_opening, pi_revision, pi_board) {
+                ctx.request_repaint();
+            }
         }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();

@@ -707,19 +707,28 @@ fn invalidation_across_removed_pending_refill_board_switch_undo_and_redo() {
     assert!(!h.state_mut().focus_pour_island(board1_target, false), "target from board 1 must be rejected on board 2");
 }
 
-/// Helper: project an island's bounds into screen coordinates of the active canvas and assert
-/// that it lies inside the painted canvas and outside every covering workspace card.
+/// Helper: project an island's bounds, highlight halo and optional copper-point marker into
+/// screen coordinates of the active canvas and assert that every part lies strictly inside the
+/// painted canvas and outside every covering workspace card.
 fn assert_island_projected_outside_cards(app: &PcbApp, entry: &IslandReviewEntry) {
     let canvas = app.views.active.camera.painted_rect().expect("painted board canvas rect");
     let [left, top, right, bottom] = entry.bounds_nm;
     let a = app.views.active.camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, canvas);
     let b = app.views.active.camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, canvas);
     let projected = egui::Rect::from_two_pos(a, b);
-    assert!(canvas.contains_rect(projected), "projected patch {projected:?} must stay inside canvas {canvas:?}");
+    let mut painted = projected.expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD);
+    if let Some(location) = entry.location {
+        let at = app.views.active.camera.screen(location, canvas);
+        painted = painted.union(egui::Rect::from_center_size(
+            at,
+            egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS),
+        ));
+    }
+    assert!(canvas.contains_rect(painted), "projected patch + clearance {painted:?} must stay inside canvas {canvas:?}");
     for card in &app.views.active.canvas_cards {
         assert!(
-            !card.intersects(projected),
-            "projected patch {projected:?} must stay clear of card {card:?} (cards={:?})",
+            !card.intersects(painted),
+            "projected patch + clearance {painted:?} must stay clear of card {card:?} (cards={:?})",
             app.views.active.canvas_cards
         );
     }
@@ -1450,4 +1459,327 @@ fn keyboard_warning_activation_browser_event_routing_and_text_field_ownership() 
         "Pour Inspector must not intercept ArrowDown while a competing text field owns keyboard focus"
     );
     assert_eq!(text_harness.state().0.focused_island, None);
+}
+
+/// 14 (F1): Switching a covered board view with a deferred island frame to Schematic parks its
+/// board camera; running frames in Schematic must preserve ownership against the parked board
+/// camera so refill or unfill from another pane cancels the parked stale island frame without
+/// touching unrelated Schematic or newer board camera requests, and returning to Board + widening
+/// never jumps to the stale patch.
+#[test]
+fn parked_board_deferred_island_frame_cancels_on_refill_unfill_without_touching_schematic_or_newer_board_frame() {
+    let (mut h, _, _, _) = mixed_multilayer_board();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    let (other_pane, pcb_pane) = {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(peer, crate::editor_view::Workspace::Board, &app.session);
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        if let Some(view) = app.views.view_mut(peer) {
+            view.board.target = Some(target);
+        }
+        if let Some(view) = app.views.view_mut(pcb) {
+            view.board.target = Some(target);
+        }
+        app.views.bind(pcb);
+        (peer, pcb)
+    };
+    h.run();
+    run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.get_by_label("Collapse Properties").click();
+    h.run();
+
+    let defer_and_park_in_schematic = |h: &mut Harness<'_, PcbApp>| -> crate::canvas_camera::CameraState {
+        h.state_mut().views.bind(pcb_pane);
+        h.set_size(egui::vec2(720.0, 360.0));
+        h.run();
+        h.state_mut().refresh_pour_island_review();
+        let cam_before = h.state().views.active.camera.saved_state();
+        let entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
+        assert!(h.state_mut().focus_pour_island(entry.target.clone(), true));
+        h.run();
+        assert!(h.state().views.active.camera.has_pending_frame(), "covered board must defer island frame");
+        assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+
+        // Switch the same view to Schematic (parking the board camera) and run a full frame while
+        // the active Schematic camera is empty — ownership of the parked board frame must survive.
+        {
+            let app = h.state_mut();
+            app.views.switch_workspace(pcb_pane, crate::editor_view::Workspace::Schematic, &app.session);
+        }
+        h.run();
+        assert!(
+            h.state().views.view(pcb_pane).unwrap().board.pour_inspector.has_deferred_frame_hint(),
+            "running a frame in Schematic must not drop ownership of the parked board island frame"
+        );
+        cam_before
+    };
+
+    // (a) Refill from another pane while parked in Schematic cancels the parked stale island frame
+    //     and leaves an unrelated Schematic camera request intact.
+    let cam_before = defer_and_park_in_schematic(&mut h);
+    let sch_bounds = egui::Rect::from_center_size(egui::pos2(8.0, -6.0), egui::vec2(24.0, 24.0));
+    assert!(h.state_mut().views.view_mut(pcb_pane).unwrap().camera.request_frame(sch_bounds));
+    h.state_mut().views.bind(other_pane);
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    {
+        let app = h.state_mut();
+        app.views.sync(&app.session);
+    }
+    assert!(
+        h.state().views.view(pcb_pane).unwrap().camera.has_pending_frame(),
+        "stale board island cancellation must never cancel an unrelated Schematic camera frame"
+    );
+    assert!(
+        !h.state().views.view(pcb_pane).unwrap().board.pour_inspector.has_deferred_frame_hint(),
+        "refill while parked must clear Pour Inspector deferred-frame ownership and cue"
+    );
+    h.run();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb_pane, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb_pane);
+    }
+    assert!(!h.state().views.active.camera.has_pending_frame(), "parked stale board island frame must already be canceled on return");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), cam_before, "widening after parked refill must not jump to the stale patch");
+
+    // (b) Unfill from another pane while parked in Schematic cancels the parked stale island frame.
+    let cam_before = defer_and_park_in_schematic(&mut h);
+    h.state_mut().views.bind(other_pane);
+    h.state_mut().session.execute(UNFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb_pane, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb_pane);
+    }
+    assert!(!h.state().views.active.camera.has_pending_frame(), "parked stale board island frame must be canceled after unfill");
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert_eq!(h.state().views.active.camera.saved_state(), cam_before, "widening after parked unfill must not jump to the stale patch");
+
+    // Restore ready fill for (c).
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+
+    // (c) A newer non-island board frame queued before parking survives refill while parked and
+    //     executes normally after switching back to Board and widening.
+    h.state_mut().views.bind(pcb_pane);
+    h.set_size(egui::vec2(720.0, 360.0));
+    h.run();
+    h.state_mut().refresh_pour_island_review();
+    let entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
+    assert!(h.state_mut().focus_pour_island(entry.target.clone(), true));
+    h.run();
+    assert!(h.state().views.active.camera.has_pending_frame());
+    let newer_board_bounds = egui::Rect::from_center_size(egui::pos2(16.0, -20.0), egui::vec2(18.0, 18.0));
+    assert!(h.state_mut().views.active.camera.request_frame(newer_board_bounds));
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb_pane, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    h.run();
+    h.state_mut().views.bind(other_pane);
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.run();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(pcb_pane, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb_pane);
+    }
+    assert!(
+        h.state().views.active.camera.has_pending_frame(),
+        "stale island cancellation while parked must preserve a newer non-island board frame"
+    );
+    h.set_size(egui::vec2(1600.0, 900.0));
+    h.run();
+    assert!(!h.state().views.active.camera.has_pending_frame(), "widening must settle the preserved newer board frame");
+}
+
+/// 15 (F2): Both immediate and deferred island framing check the achievable projected bounds
+/// (including highlight stroke and copper-point marker clearance) against the actual uncovered
+/// rectangle before consuming the request. A positive 2-point clear strip cannot contain a 100 mm
+/// wide patch (4 points wide at MIN_ZOOM, plus halo/marker), so framing retains the token and
+/// narrow cue until widened — in both normal and mirrored views — without altering native DRC
+/// `Camera::frame_bounds` behavior.
+#[test]
+fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_mirrored() {
+    let mut h = crate::tests::board_fill::board();
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    // Create a 100 mm wide floating copper patch on Top (4.0 pt wide at MIN_ZOOM = 0.005).
+    let (front, zone_id) = {
+        let p = h.state().session.project().unwrap();
+        let b = p.board_target().unwrap();
+        let v = p.board_view(b).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        (front, v.zones()[0].id)
+    };
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            SET_ZONE,
+            &json!({
+                "zone": zone_id,
+                "points": rect_mm(20, 120, 20, 40),
+                "holes": [],
+                "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
+    h.state_mut().views.active.board.pour_inspector.set_open(true);
+    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    h.run();
+
+    let entry = h
+        .state()
+        .views
+        .active
+        .board
+        .pour_inspector
+        .island_entries()
+        .iter()
+        .find(|e| e.target.key.zone == zone_id && e.target.key.layer == front)
+        .expect("100 mm wide floating copper patch")
+        .clone();
+    assert!(
+        (entry.bounds_nm[2] - entry.bounds_nm[0]) >= 99_000_000.0,
+        "expected ~100 mm wide island, got bounds {:?}",
+        entry.bounds_nm
+    );
+    assert!(entry.location.is_some(), "expected verified copper point on 100 mm island");
+
+    // 1. Direct immediate & deferred settlement check on an exact positive 2-point strip and a
+    //    positive 14-point strip (fits 4 pt copper + 5 pt halo, but NOT 16 pt marker) in both
+    //    normal and mirrored views, plus unchanged native DRC `frame_bounds` behavior.
+    let canvas = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(600.0, 500.0));
+    let strip_2pt = egui::Rect::from_min_size(egui::pos2(299.0, 0.0), egui::vec2(2.0, 500.0));
+    let strip_14pt = egui::Rect::from_min_size(egui::pos2(293.0, 0.0), egui::vec2(14.0, 500.0));
+    let wide_uncovered = egui::Rect::from_min_size(egui::pos2(120.0, 40.0), egui::vec2(360.0, 420.0));
+    assert!(strip_2pt.is_positive() && strip_14pt.is_positive());
+
+    // Native DRC framing (`frame_bounds`) stays unchanged on a positive strip.
+    let mut native_cam = crate::canvas_camera::Camera::default();
+    native_cam.set_uncovered(canvas, strip_2pt);
+    assert!(
+        native_cam.frame_bounds(egui::Rect::from_center_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 160.0))),
+        "native DRC frame_bounds behavior must remain unchanged"
+    );
+
+    for mirrored in [false, true] {
+        h.state_mut().views.active.camera.set_mirrored(mirrored);
+        h.state_mut().views.active.camera.set_zoom(1.0);
+        h.state_mut().views.active.camera.center_on(Point { x_nm: 0, y_nm: 0 });
+        // Stabilize camera on the positive 2-point strip.
+        h.state_mut().views.active.camera.set_uncovered(canvas, strip_2pt);
+        let cam_before = h.state().views.active.camera.saved_state();
+
+        // Immediate path (`open_inspector = false`, Pour Inspector already open): must NOT settle
+        // into the 2-point strip; must retain token + narrow cue and leave camera untouched.
+        assert!(h.state_mut().focus_pour_island(entry.target.clone(), false));
+        let token = h.state().views.active.camera.pending_frame_token().expect("2-point strip must retain pending frame token");
+        assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "2-point strip must show narrow cue");
+        assert_eq!(h.state().views.active.camera.saved_state(), cam_before, "camera must not move when patch cannot fit 2-point strip");
+
+        // Deferred path on the same positive 2-point strip must keep the token and cue.
+        let settling = h.state_mut().views.active.camera.set_uncovered(canvas, strip_2pt);
+        let pending = h.state().views.active.camera.pending_frame_token();
+        let waiting = h.state().views.active.camera.pending_frame_waiting_layout();
+        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, waiting, settling);
+        assert_eq!(pending, Some(token), "deferred settlement on 2-point strip must keep token");
+        assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "deferred settlement on 2-point strip must keep cue");
+        assert_eq!(h.state().views.active.camera.saved_state(), cam_before);
+
+        // Positive 14-point strip still cannot fit the 16-point copper-point marker halo -> must stay deferred.
+        h.state_mut().views.active.camera.set_uncovered(canvas, strip_14pt);
+        let settling = h.state_mut().views.active.camera.set_uncovered(canvas, strip_14pt);
+        let pending = h.state().views.active.camera.pending_frame_token();
+        let waiting = h.state().views.active.camera.pending_frame_waiting_layout();
+        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, waiting, settling);
+        assert_eq!(pending, Some(token), "14-point strip cannot fit 16-point marker and must keep token");
+        assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+        assert_eq!(h.state().views.active.camera.saved_state(), cam_before);
+
+        // Widening to a usable uncovered rectangle settles the deferred frame and keeps the
+        // entire 100 mm patch + halo + marker strictly inside `wide_uncovered`.
+        h.state_mut().views.active.camera.set_uncovered(canvas, wide_uncovered);
+        let settling = h.state_mut().views.active.camera.set_uncovered(canvas, wide_uncovered);
+        let pending = h.state().views.active.camera.pending_frame_token();
+        let waiting = h.state().views.active.camera.pending_frame_waiting_layout();
+        h.state_mut().views.active.board.pour_inspector.sync_deferred_frame_hint(pending, waiting, settling);
+        assert_eq!(pending, None, "widening must consume deferred island frame");
+        assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening must clear narrow cue");
+
+        let [left, top, right, bottom] = entry.bounds_nm;
+        let a = h.state().views.active.camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, canvas);
+        let b = h.state().views.active.camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, canvas);
+        let mut painted = egui::Rect::from_two_pos(a, b).expand(pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD);
+        if let Some(loc) = entry.location {
+            let at = h.state().views.active.camera.screen(loc, canvas);
+            painted = painted.union(egui::Rect::from_center_size(
+                at,
+                egui::Vec2::splat(2.0 * pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS),
+            ));
+        }
+        assert!(
+            wide_uncovered.contains_rect(painted),
+            "widened frame (mirrored={mirrored}) must keep 100 mm patch + clearance {painted:?} inside {wide_uncovered:?}"
+        );
+    }
+
+    // 2. End-to-end UI harness check: resize the real window so real docked cards leave a
+    //    positive ~2-point clear strip, trigger island focus in both normal and mirrored views,
+    //    confirm deferral + narrow cue, then widen and assert the 100 mm patch + clearance stay
+    //    outside every workspace card.
+    h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+    let full_canvas = h.state().views.active.camera.painted_rect().expect("painted canvas");
+    let full_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(full_canvas, &h.state().views.active.canvas_cards);
+    let covered_width = full_canvas.width() - full_uncovered.width();
+    let strip_width = (1280.0 - full_canvas.width()) + covered_width + 2.0;
+
+    for mirrored in [false, true] {
+        h.state_mut().views.active.camera.set_mirrored(mirrored);
+        h.set_size(egui::vec2(strip_width, 820.0));
+        h.run();
+        let strip_canvas = h.state().views.active.camera.painted_rect().expect("strip canvas");
+        let strip_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(strip_canvas, &h.state().views.active.canvas_cards);
+        assert!(
+            strip_uncovered.is_positive() && strip_uncovered.width() <= 4.0,
+            "expected a positive thin clear strip between docked cards, got {strip_uncovered:?} (canvas={strip_canvas:?}, cards={:?})",
+            h.state().views.active.canvas_cards
+        );
+
+        let cam_before = h.state().views.active.camera.saved_state();
+        assert!(h.state_mut().focus_pour_island(entry.target.clone(), false));
+        h.run();
+        assert!(
+            h.state().views.active.camera.has_pending_frame(),
+            "real positive thin strip (mirrored={mirrored}) must retain pending frame"
+        );
+        assert!(
+            h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
+            "real positive thin strip (mirrored={mirrored}) must display narrow cue"
+        );
+        assert_eq!(h.state().views.active.camera.saved_state(), cam_before);
+
+        h.set_size(egui::vec2(1600.0, 900.0));
+        h.run();
+        assert!(!h.state().views.active.camera.has_pending_frame());
+        assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+        assert_island_projected_outside_cards(h.state(), &entry);
+    }
 }

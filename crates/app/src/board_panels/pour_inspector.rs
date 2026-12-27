@@ -468,10 +468,12 @@ impl State {
     }
 
     /// Reconcile the deferred-frame cue and ownership against the camera's post-layout state.
+    /// Shows the narrow-pane cue whenever Pour Inspector's owned frame is still pending once
+    /// layout has settled (neither waiting for a newly opened panel nor mid-transition).
     /// Returns `true` if the visible cue changed so callers can request a repaint.
-    pub(crate) fn sync_deferred_frame_hint(&mut self, pending_token: Option<u64>, waiting_layout: bool, uncovered_positive: bool) -> bool {
+    pub(crate) fn sync_deferred_frame_hint(&mut self, pending_token: Option<u64>, waiting_layout: bool, layout_settling: bool) -> bool {
         let next = match self.owned_pending_frame.as_ref() {
-            Some((token, _)) if pending_token == Some(*token) => !waiting_layout && !uncovered_positive,
+            Some((token, _)) if pending_token == Some(*token) => !waiting_layout && !layout_settling,
             _ => {
                 self.owned_pending_frame = None;
                 false
@@ -1231,21 +1233,21 @@ impl crate::PcbApp {
         };
         let Some((live_identity, _)) = board.completed_zone_fill_identity() else {
             self.views.active.board.pour_inspector.clear_island_focus();
-            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
+            self.views.active.cancel_pour_inspector_pending_frame();
             self.message = Some("Copper fill is no longer current for that island target.".into());
             return false;
         };
         let live_authority = FillAuthority { opening, revision, identity: live_identity };
         if live_authority != target.authority {
             self.views.active.board.pour_inspector.clear_island_focus();
-            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
+            self.views.active.cancel_pour_inspector_pending_frame();
             self.message = Some("Copper fill changed — re-select an island from the current fill.".into());
             return false;
         }
         self.views.active.board.pour_inspector.refresh(board, opening, revision, &self.board_appearance);
         let Some(entry) = self.views.active.board.pour_inspector.island_entries().iter().find(|e| e.target == target).cloned() else {
             self.views.active.board.pour_inspector.clear_island_focus();
-            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
+            self.views.active.cancel_pour_inspector_pending_frame();
             return false;
         };
 
@@ -1272,29 +1274,36 @@ impl crate::PcbApp {
         let hidden_layers = self.views.active.board.hidden_layers.clone();
         self.views.active.board.pour_inspector.sync_hidden_layer_hint(&hidden_layers);
 
-        // Compute exact patch screen bounds (automatically respects mirrored "Bottom view").
+        // Compute exact patch model corners and highlight/marker clearance (mirrored "Bottom view"
+        // is handled directly by the camera's projection).
         let [left, top, right, bottom] = entry.bounds_nm;
-        let a = self.views.active.camera.screen(Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Rect::ZERO);
-        let b = self.views.active.camera.screen(Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }, Rect::ZERO);
-        let bounds = Rect::from_two_pos(a, b);
+        let bounds_finite = left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite();
         self.views.active.board.drc.clear_deferred_frame_hint();
-        if bounds.is_finite() {
+        if bounds_finite {
+            let corners = [
+                Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 },
+                Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 },
+            ];
+            let clearance = crate::canvas_camera::FrameClearance {
+                edge_pad: pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD,
+                marker: entry.location.map(|loc| (loc, pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)),
+            };
             if layout_changed {
                 // Retain the authority-bound request across this pass so newly opened Pour
                 // Inspector and repositioned DRC cards enter `uncovered` before settling.
-                let token = self.views.active.camera.request_frame_tracked(bounds, true);
-                self.views.active.board.pour_inspector.set_owned_pending_frame(token.map(|tok| (tok, target)), false);
-            } else if self.views.active.camera.frame_bounds(bounds) {
+                let token = self.views.active.camera.request_frame_model_tracked(corners, true, clearance);
+                self.views.active.board.pour_inspector.set_owned_pending_frame(Some((token, target)), false);
+            } else if self.views.active.camera.frame_model_bounds_fitting(corners, clearance) {
                 self.views.active.board.pour_inspector.set_owned_pending_frame(None, false);
             } else {
-                let token = self.views.active.camera.request_frame_tracked(bounds, false);
-                self.views.active.board.pour_inspector.set_owned_pending_frame(token.map(|tok| (tok, target)), token.is_some());
+                let token = self.views.active.camera.request_frame_model_tracked(corners, false, clearance);
+                self.views.active.board.pour_inspector.set_owned_pending_frame(Some((token, target)), true);
             }
         } else if let Some(location) = entry.location {
             self.views.active.camera.center_on(location);
             self.views.active.board.pour_inspector.set_owned_pending_frame(None, false);
         } else {
-            self.views.active.board.pour_inspector.cancel_owned_frame(&mut self.views.active.camera);
+            self.views.active.cancel_pour_inspector_pending_frame();
         }
         true
     }

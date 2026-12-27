@@ -1768,12 +1768,17 @@ pub fn pour_highlight_outline(p: &Painter, points: Vec<Pos2>, color: Color32) {
     p.add(egui::Shape::closed_line(points, Stroke::new(2.2, accent)));
 }
 
+/// Screen-space half-width in points of the outer halo stroke drawn around a focused island.
+pub const ISLAND_HIGHLIGHT_EDGE_PAD: f32 = 2.5;
+/// Screen-space outer radius in points of the focused island's copper-point marker halo.
+pub const ISLAND_HIGHLIGHT_MARKER_RADIUS: f32 = 8.0;
+
 /// Highlight a single retained copper island's exact boundary edges (outer contour and holes)
 /// together with a target marker at a verified point on its retained copper. Purely read-only
 /// without edit handles.
 pub fn island_highlight_edges(p: &Painter, edges: &[[Pos2; 2]], point: Option<Pos2>, color: Color32) {
     let accent = selected_copper(color, canvas_scheme::active().selection);
-    let halo = Stroke::new(5.0, accent.gamma_multiply(0.35));
+    let halo = Stroke::new(ISLAND_HIGHLIGHT_EDGE_PAD * 2.0, accent.gamma_multiply(0.35));
     let crisp = Stroke::new(2.2, accent);
     for &segment in edges {
         p.line_segment(segment, halo);
@@ -1782,7 +1787,8 @@ pub fn island_highlight_edges(p: &Painter, edges: &[[Pos2; 2]], point: Option<Po
         p.line_segment(segment, crisp);
     }
     if let Some(at) = point {
-        p.circle_stroke(at, 6.5, Stroke::new(3.0, accent.gamma_multiply(0.35)));
+        let marker_halo_width = 3.0;
+        p.circle_stroke(at, ISLAND_HIGHLIGHT_MARKER_RADIUS - marker_halo_width * 0.5, Stroke::new(marker_halo_width, accent.gamma_multiply(0.35)));
         p.circle_stroke(at, 4.5, Stroke::new(1.8, accent));
         p.circle_filled(at, 1.8, accent);
     }
