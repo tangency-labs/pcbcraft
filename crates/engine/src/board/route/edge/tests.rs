@@ -461,11 +461,11 @@ fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_c
         )
         .unwrap();
     let stub_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
-    let stub_rev = session.revision();
     for (reversed, expected_points) in [(false, forward_points), (true, reversed_points)] {
+        let before_plan_rev = session.revision();
         let req = request(&session, reversed);
         let plan = session.execute(PLAN, &req).unwrap();
-        assert_eq!(session.revision(), stub_rev);
+        assert_eq!(session.revision(), before_plan_rev);
         let placement = &plan["edge_route_plan"]["placement"];
         assert_eq!(placement["points"], json!(expected_points));
         assert_eq!(placement["replacements"], json!([]));
