@@ -1362,7 +1362,8 @@ fn csv_round_trip_exports_and_imports_rules_and_class_memberships() {
     let src_signal = named(&src, "Signal").id;
     bind_net(&mut src, src_net_a, &[src_power, hv]);
     bind_net(&mut src, src_net_b, &[src_signal, empty_class]);
-    rule(&mut src, "Clock net", json!({"boards":[board(&src)],"nets":[src_net_b]}));
+    let src_board = board(&src);
+    rule(&mut src, "Clock net", json!({"boards":[src_board],"nets":[src_net_b]}));
 
     let reply = src.execute(EXPORT_CSV, &json!({"name":"=Shared, \"CSV\""})).unwrap();
     let csv = reply["csv"].as_str().unwrap().to_owned();
