@@ -953,7 +953,10 @@ fn same_side_silkscreen_and_mask_layers_stay_separate_across_pages_and_copper() 
 #[test]
 fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
     use crate::{
-        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        board::{
+            definition::CURRENT_FORMAT,
+            user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        },
         library_graphics::{Fill, Geometry, Graphic},
     };
     let (mut s, layers) = board_with_parts(wide, [20_000_000, 40_000_000]);
@@ -968,6 +971,7 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
     let board_data = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
     for definition in board_data.definitions.values_mut() {
         let definition = Arc::make_mut(definition);
+        definition.format = CURRENT_FORMAT.into();
         definition.layer_artwork.push(Artwork::Shape {
             layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
             shape: Graphic {
