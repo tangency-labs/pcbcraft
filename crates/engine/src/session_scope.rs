@@ -129,6 +129,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
+            | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -139,6 +140,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | crate::EXPORT_TEST_POINT_PLOT
             | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
@@ -146,6 +148,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::CHECK_OUTPUT_ORIGINS
@@ -167,6 +170,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::SHEET_OVERVIEW
             | crate::page_references::LIST
             | crate::schematic_pdf::EXPORT_PDF
+            | crate::easyeda_export::EXPORT_SCHEMATIC
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET

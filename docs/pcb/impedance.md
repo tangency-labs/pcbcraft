@@ -162,3 +162,74 @@ compared, and that is different from `too_close_to_call`.
   "target": {"min_milliohm": 45000, "max_milliohm": 55000},
   "error_bound_millionths": 20000}}
 ```
+
+## Routed nets (`pcb.solve_routed_net`)
+
+`pcb.solve_routed_net` runs a read-only per-segment impedance solve across one
+addressed routed net without mutating the board, revision or undo history. It
+uses the same `{revision, routed_impedance}` report for direct engine calls,
+headless MCP (`inspect: false`) and the live editor.
+
+- **Grouping, paging and reply bounds:** Every non-zero-length straight track
+  and circular arc on the resolved net is grouped deterministically by
+  `(copper layer in stack order, width_nm)`. Groups are paged by `offset`
+  (default `0`) and `limit` (`1` to `200`, default `100`). The engine includes
+  the first available group so paging makes progress, then stops if adding
+  another group would exceed its 12 MiB budget. If the reply still exceeds
+  the 16 MiB live frame limit, the editor returns `cap_exceeded`. Retry
+  with a smaller `limit` at the same `offset`. If even one group is too large,
+  use the direct engine or headless MCP on the same project snapshot.
+  `group_count` reports total groups across the net,
+  `returned_groups` counts the current page, `next_offset` gives the next
+  page's `offset` (or `null`), and `truncated` flags either remaining pages or
+  capped per-group segment ID lists. Each group emits up to 1,024 track UUIDs
+  and 1,024 arc UUIDs alongside exact `track_count`, `arc_count`,
+  `segments_truncated` and total copper `length_nm` (matching
+  `pcb.measure_routes`). `solved_groups`, `unsolved_groups` and `not_solved`
+  describe the returned page. In the live editor, board-net resolution,
+  geometry preparation, grouping, hatched-reference checks, solving and
+  proximity scans run on the deferred snapshot worker off the UI thread.
+  Repeated reads on the same snapshot can reuse cached clearance geometry.
+  If the cache is busy or clearance queries don't support the board, the
+  worker rebuilds the geometry instead. Compare `revision` between
+  pages: if it changed, start again from `offset: 0`.
+- **Per-group model dispatch:**
+  - Outer copper layers with an adjacent reference plane (from an explicit
+    board-local `profile` or an inward non-`signal` stackup copper stratum,
+    excluding hatched zones) delegate to the same Hammerstad–Jensen
+    coated/uncoated microstrip solver as `pcb.estimate_impedance`.
+    If the adjacent material reports different Dk values, the group stays
+    `missing_input`: `selector` applies only to inner-layer stripline. Update
+    the stackup to supply an unambiguous Dk, or use `pcb.estimate_impedance`
+    with `side` from the group's `result.side`, the group's `width_nm` and
+    `section.dk_millionths` for the frequency of interest.
+    `pcb.solve_routed_net` does not accept `section`.
+  - Inner copper layers with bracketing reference planes (from an explicit
+    board-local `profile` or adjacent non-`signal` stackup copper strata,
+    excluding hatched zones) delegate to the same Cohn symmetric/asymmetric
+    stripline solver as `pcb.calculate_impedance`.
+  - Missing stackup setup, missing dielectric/thickness inputs, invalid or
+    missing reference planes, hatched references or layers with no registered
+    model return explicit `missing_input` or `unsupported` statuses with
+    reasons and no `estimate` figure.
+- **Unverified estimate status:** Built-in routed-net solves are closed-form
+  estimates (`status: "estimated"`, `"partial"`, `"missing_input"`,
+  `"unsupported"` or `"empty"` with `unverified: true`). They are never
+  labeled `field-solved` or `qualified`.
+- **Geometry-only neighbour proximity:** Each group's `coupling` object reports
+  nearest edge-to-edge distances on the same layer within `search_nm` (default
+  1 mm, max 100 mm), separating copper with an identified single foreign net
+  (`nearest_gap_nm`) from copper with unknown net membership
+  (`nearest_unknown_gap_nm`) and conflicting-net islands
+  (`nearest_conflicting_gap_nm`). It always sets `basis: "geometry_only"` and
+  `coupled_impedance_calculated: false`; no coupled or crosstalk impedance is
+  computed. Each page has its own 65,536 segment–object visits,
+  shared across its groups and including objects rejected by layer, distance or
+  net. With `truncated: true`, the group may have closer neighbours than those
+  reported, or a gap may be missing.
+  Filled-zone copper is excluded. `zones_omitted: true` means the layer has a
+  zone and proximity coverage is incomplete even when `truncated` is false.
+  A null gap does not rule out nearby zone copper.
+- **Not checked:** Differential impedance, via/pad discontinuities, reference
+  plane fill coverage and return-path continuity, dispersion/loss and coupled
+  impedance remain explicitly listed in `not_checked`.
