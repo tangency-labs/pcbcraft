@@ -83,16 +83,24 @@ fn strict_export_does_not_guess_missing_values_or_timestamp() {
     );
 }
 
-/// Attribute escaping preserves authored names, including names matching generated dielectric labels.
+/// Attribute escaping preserves authored names, including names matching generated dielectric or group labels.
 #[test]
 fn layer_names_are_escaped_and_generated_names_do_not_collide() {
     let session = fixture();
     let mut value = json!(session.project().unwrap().board_setup().unwrap());
     let top = value["stackup"]["strata"][0]["layer"].clone();
+    let inner_1 = value["stackup"]["strata"][2]["layer"].clone();
+    let inner_2 = value["stackup"]["strata"][4]["layer"].clone();
     let bottom = value["stackup"]["strata"][10]["layer"].clone();
     for layer in value["layers"].as_array_mut().unwrap() {
         if layer["id"] == top {
             layer["name"] = json!("Top & \"signal\"");
+        }
+        if layer["id"] == inner_1 {
+            layer["name"] = json!("laminate");
+        }
+        if layer["id"] == inner_2 {
+            layer["name"] = json!("laminate-");
         }
         if layer["id"] == bottom {
             layer["name"] = json!("dielectric-1");
@@ -102,10 +110,24 @@ fn layer_names_are_escaped_and_generated_names_do_not_collide() {
     let result = export(&setup, "2026-01-01T00:00:00Z").unwrap();
     let doc = roxmltree::Document::parse(&result.xml).unwrap();
     let names: Vec<_> = doc.descendants().filter(|n| n.tag_name().name() == "Layer").map(|n| n.attribute("name").unwrap()).collect();
+    let groups: Vec<_> = doc.descendants().filter(|n| n.tag_name().name() == "StackupGroup").map(|n| n.attribute("name").unwrap()).collect();
     assert!(names.contains(&"Top & \"signal\""));
+    assert!(names.contains(&"laminate"));
+    assert!(names.contains(&"laminate-"));
+    assert!(names.contains(&"dielectric-1"));
     assert!(names.contains(&"dielectric-1-"));
-    let unique: std::collections::BTreeSet<_> = names.iter().collect();
-    assert_eq!(names.len(), unique.len());
+    assert_eq!(groups, ["laminate--"]);
+    let all_targets: Vec<_> = names.iter().chain(&groups).copied().collect();
+    let unique: std::collections::BTreeSet<_> = all_targets.iter().copied().collect();
+    assert_eq!(all_targets.len(), unique.len());
+    for entry in doc.descendants().filter(|n| n.tag_name().name() == "StackupLayer") {
+        let target = entry.attribute("layerOrGroupRef").unwrap();
+        assert_eq!(names.iter().filter(|&&name| name == target).count(), 1, "layer target {target}");
+        assert_eq!(groups.iter().filter(|&&name| name == target).count(), 0, "group target {target}");
+        assert_eq!(all_targets.iter().filter(|&&name| name == target).count(), 1, "combined target {target}");
+    }
+    let round_trip = import(&setup, &result.xml, None).unwrap();
+    assert_eq!(round_trip.setup, setup);
 }
 
 /// Own-export material identities and exactly matching numeric properties retain sourced records.

@@ -90,7 +90,14 @@ Dk/Df are dimensionless, without a `unit` attribute.
 
 Missing or zero physical thickness stays unknown with a warning. `tolPercent`
 accepts `true`/`1`, `false`/`0`, or omission (absolute); other explicit values are
-refused. Asymmetric or inexact percentage tolerances are not guessed. A unique complete sequence orders
+refused. Asymmetric or inexact percentage tolerances are not guessed. Only
+`whereMeasured` values `MASK` and `OTHER` populate finished board thickness and
+tolerance; `METAL`, `LAMINATE` or omitted `whereMeasured` leave both finished
+values unknown with a warning, and unsupported `whereMeasured` values are
+refused. Export allocates a `StackupGroup` name distinct from every emitted
+copper and dielectric layer name, and import refuses any `layerOrGroupRef` that
+matches a selected `StackupGroup` (whether ambiguous with a layer or referencing
+a group directly). A unique complete sequence orders
 the stack; missing or duplicate sequence keeps document order with a warning.
 Coatings and unsupported non-laminate entries are omitted with warnings, not
 stored as native strata. Other board sections are not adopted or schema-validated.

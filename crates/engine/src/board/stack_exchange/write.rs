@@ -84,6 +84,8 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
     }
     xml.end("CadHeader")?;
     xml.tag("CadData", &[], false)?;
+    let mut layer_names = Vec::with_capacity(stack.strata.len());
+    let mut emitted_names = BTreeSet::new();
     for (index, stratum) in stack.strata.iter().enumerate() {
         let (name, function, side) = match stratum {
             Stratum::Copper { layer, role, .. } => {
@@ -114,21 +116,19 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
         if name.matches(':').count() > 1 {
             return Err(invalid("layer name cannot be represented as an IPC-2581 qualified name"));
         }
+        if !emitted_names.insert(name.clone()) {
+            return Err(invalid("duplicate IPC-2581 stack layer name"));
+        }
+        layer_names.push(name.clone());
         xml.tag("Layer", &[("name", name), ("layerFunction", function.into()), ("side", side.into()), ("polarity", "POSITIVE".into())], true)?;
     }
     let mut attributes = dimensions("overallThickness", finished, tolerance);
     attributes.extend([("name", "stackup".into()), ("whereMeasured", "OTHER".into()), ("stackupStatus", "PROPOSED".into())]);
     xml.tag("Stackup", &attributes, false)?;
     let mut attributes = dimensions("thickness", total, total_tolerance);
-    attributes.push(("name", "laminate".into()));
+    attributes.push(("name", group_name(&emitted_names)));
     xml.tag("StackupGroup", &attributes, false)?;
-    for (index, stratum) in stack.strata.iter().enumerate() {
-        let name = match stratum {
-            Stratum::Copper { layer, .. } => {
-                setup.layers().iter().find(|l| l.id == *layer).map(|l| l.name.clone()).ok_or_else(|| invalid("stack copper layer is missing"))?
-            }
-            Stratum::Dielectric { .. } => dielectric_name(setup, index),
-        };
+    for (index, (stratum, name)) in stack.strata.iter().zip(layer_names).enumerate() {
         let mut attributes =
             dimensions("thickness", known(stratum.thickness_nm(), "stratum thickness")?, known(stratum_tolerance(stratum), "stratum tolerance")?);
         attributes.extend([("layerOrGroupRef", name), ("sequence", (index + 1).to_string())]);
@@ -190,6 +190,15 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
 fn dielectric_name(setup: &BoardSetup, index: usize) -> String {
     let mut name = format!("dielectric-{index}");
     while setup.layers().iter().any(|layer| layer.name == name) {
+        name.push('-');
+    }
+    name
+}
+
+/// Generated stackup group name never collides with any emitted copper or dielectric layer name.
+fn group_name(used: &BTreeSet<String>) -> String {
+    let mut name = String::from("laminate");
+    while used.contains(&name) {
         name.push('-');
     }
     name

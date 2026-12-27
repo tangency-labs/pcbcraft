@@ -73,6 +73,7 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     let stack = stacks[0];
     let catalog = index(children(data, "Layer"), "name")?;
     let specs = index(children(header, "Spec"), "name")?;
+    let groups = index(children(stack, "StackupGroup"), "name")?;
     let mut entries = Vec::new();
     for group in children(stack, "StackupGroup") {
         entries.extend(children(group, "StackupLayer"));
@@ -99,7 +100,12 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     let mut skipped_surface_coating = false;
     for entry in entries {
         let name = entry.attribute("layerOrGroupRef").ok_or_else(|| invalid("IPC-2581 stack layer reference is missing"))?;
-        let layer = *catalog.get(name).ok_or_else(|| invalid("IPC-2581 stack layer reference is unresolved"))?;
+        let layer = match (catalog.get(name), groups.get(name)) {
+            (Some(_), Some(_)) => return Err(invalid("IPC-2581 stack layer reference is ambiguous between layer and stackup group")),
+            (None, Some(_)) => return Err(invalid("IPC-2581 stackup group references are not supported")),
+            (None, None) => return Err(invalid("IPC-2581 stack layer reference is unresolved")),
+            (Some(layer), None) => *layer,
+        };
         let function = layer.attribute("layerFunction").unwrap_or("");
         match function {
             "CONDUCTOR" | "SIGNAL" | "PLANE" | "MIXED" | "DIELCORE" | "DIELPREG" | "DIELBASE" => {
@@ -272,15 +278,36 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     for field in ["finished_thickness_nm", "finished_thickness_tolerance_nm"] {
         candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?.remove(field);
     }
-    let thickness = dimension(stack, "overallThickness", units, &mut warnings)?;
-    let stack_tolerance = tolerance(stack, thickness, units, &mut warnings)?;
-    if let Some(thickness) = thickness {
-        candidate["stackup"]["finished_thickness_nm"] = json!(thickness);
-        if let Some(tolerance) = stack_tolerance {
-            candidate["stackup"]["finished_thickness_tolerance_nm"] = json!(tolerance);
+    match stack.attribute("whereMeasured") {
+        Some("MASK" | "OTHER") => {
+            let thickness = dimension(stack, "overallThickness", units, &mut warnings)?;
+            let stack_tolerance = tolerance(stack, thickness, units, &mut warnings)?;
+            if let Some(thickness) = thickness {
+                candidate["stackup"]["finished_thickness_nm"] = json!(thickness);
+                if let Some(tolerance) = stack_tolerance {
+                    candidate["stackup"]["finished_thickness_tolerance_nm"] = json!(tolerance);
+                }
+            } else if stack_tolerance.is_some() {
+                warnings.insert("tolerance without a known thickness is not stored");
+            }
         }
-    } else if stack_tolerance.is_some() {
-        warnings.insert("tolerance without a known thickness is not stored");
+        Some(basis @ ("METAL" | "LAMINATE")) => {
+            let mut ignored_warnings = BTreeSet::new();
+            let thickness = dimension(stack, "overallThickness", units, &mut ignored_warnings)?;
+            let _ = tolerance(stack, thickness, units, &mut ignored_warnings)?;
+            warnings.insert(if basis == "METAL" {
+                "metal-to-metal overallThickness is not finished board thickness; finished thickness and tolerance left unknown"
+            } else {
+                "laminate-only overallThickness is not finished board thickness; finished thickness and tolerance left unknown"
+            });
+        }
+        None => {
+            let mut ignored_warnings = BTreeSet::new();
+            let thickness = dimension(stack, "overallThickness", units, &mut ignored_warnings)?;
+            let _ = tolerance(stack, thickness, units, &mut ignored_warnings)?;
+            warnings.insert("missing stackup whereMeasured basis; finished thickness and tolerance left unknown");
+        }
+        Some(_) => return Err(invalid("unsupported IPC-2581 stackup whereMeasured value")),
     }
     let finished_changed = candidate["stackup"]["finished_thickness_nm"] != json!(current.stackup().finished_thickness_nm)
         || candidate["stackup"]["finished_thickness_tolerance_nm"] != json!(current.stackup().finished_thickness_tolerance_nm);

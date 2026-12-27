@@ -440,3 +440,34 @@ fn export_stackup_runs_on_teardrop_board_while_preview_stays_gated() {
         session.execute(PREVIEW_STACKUP_IPC2581, &json!({"board": target.board, "xml": xml, "expected_revision": session.revision()})).unwrap_err();
     assert_eq!(preview_err, CommandError::Unavailable(UNSUPPORTED.into()));
 }
+
+/// Renaming the selected StackupGroup to a referenced layer or referencing a group directly fails
+/// preview without revoking an earlier valid preview token.
+#[test]
+fn ambiguous_stackup_group_reference_is_refused_without_revoking_preview() {
+    let mut session = fixture();
+    let xml = exported(&mut session);
+    let reviewed = preview(&mut session, &thicker(&xml));
+    let token = reviewed["board_setup_preview"]["plan_token"].clone();
+    let revision = session.revision();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let first_layer = doc.descendants().find(|n| n.tag_name().name() == "StackupLayer").unwrap().attribute("layerOrGroupRef").unwrap();
+    let colliding = xml.replacen("name=\"laminate\"", &format!("name=\"{first_layer}\""), 1);
+    let group_target = xml.replacen(&format!("layerOrGroupRef=\"{first_layer}\""), "layerOrGroupRef=\"laminate\"", 1);
+
+    for (candidate_xml, reason) in [
+        (colliding, "ambiguous between layer and stackup group"),
+        (group_target, "stackup group references are not supported"),
+    ] {
+        let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml": candidate_xml, "expected_revision": revision})).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(ref message) if message.contains(reason)), "{error:?}");
+        assert_eq!(json!(session.board_setup_preview().unwrap())["plan_token"], token);
+        assert_eq!(session.inspect(), before);
+        assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    }
+
+    assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
+}

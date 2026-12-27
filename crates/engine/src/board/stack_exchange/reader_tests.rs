@@ -463,3 +463,96 @@ fn solder_mask_is_preserved_on_own_round_trip_and_cleared_on_changed_or_coated_i
     assert_eq!(coated.setup.stackup().back_solder_mask, None);
     assert!(coated.warnings.iter().any(|w| w == "surface coating data is not imported by IPC-2581 stackup exchange"));
 }
+
+/// Selected stackup group names participate in layerOrGroupRef resolution so collisions and group
+/// targets are refused instead of silently choosing a layer, while unselected stacks stay isolated.
+#[test]
+fn stackup_group_name_collisions_and_group_references_are_refused() {
+    let session = fixture();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let first_ref = doc.descendants().find(|n| n.tag_name().name() == "StackupLayer").unwrap().attribute("layerOrGroupRef").unwrap();
+
+    let colliding = xml.replacen("name=\"laminate\"", &format!("name=\"{first_ref}\""), 1);
+    assert!(
+        matches!(import(setup, &colliding, None), Err(CommandError::InvalidParams(message)) if message.contains("ambiguous between layer and stackup group"))
+    );
+
+    let group_ref = xml.replacen(&format!("layerOrGroupRef=\"{first_ref}\""), "layerOrGroupRef=\"laminate\"", 1);
+    assert!(
+        matches!(import(setup, &group_ref, None), Err(CommandError::InvalidParams(message)) if message.contains("stackup group references are not supported"))
+    );
+
+    let duplicate_group = xml.replacen("</Stackup>", "<StackupGroup name=\"laminate\" thickness=\"0\"/></Stackup>", 1);
+    assert!(matches!(import(setup, &duplicate_group, None), Err(CommandError::InvalidParams(message)) if message.contains("duplicate")));
+
+    let unnamed_group = xml.replacen(" name=\"laminate\"", "", 1);
+    assert!(matches!(import(setup, &unnamed_group, None), Err(CommandError::InvalidParams(message)) if message.contains("identity is missing")));
+
+    let start = xml.find("<Stackup ").unwrap();
+    let end = xml.find("</Stackup>").unwrap() + "</Stackup>".len();
+    let other_stack =
+        xml[start..end].replacen("name=\"stackup\"", "name=\"alternate\"", 1).replacen("name=\"laminate\"", &format!("name=\"{first_ref}\""), 1);
+    let multi = xml.replacen("</CadData>", &format!("{other_stack}</CadData>"), 1);
+    assert_eq!(&import(setup, &multi, Some("stackup")).unwrap().setup, setup);
+}
+
+/// Only finished-board measurement bases populate finished thickness and tolerance; metal-to-metal,
+/// laminate-only and missing bases leave both unknown with warnings, and invalid bases are refused.
+#[test]
+fn where_measured_basis_controls_finished_thickness_import() {
+    let session = fixture();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+
+    let mut unspecified_json = json!(setup);
+    unspecified_json["stackup"].as_object_mut().unwrap().remove("finished_thickness_nm");
+    unspecified_json["stackup"].as_object_mut().unwrap().remove("finished_thickness_tolerance_nm");
+    let unspecified: BoardSetup = serde_json::from_value(unspecified_json).unwrap();
+
+    // Complete laminate with whereMeasured="METAL", nonzero overallThickness and symmetric zero tolerance.
+    let metal_xml = xml
+        .replacen("whereMeasured=\"OTHER\"", "whereMeasured=\"METAL\"", 1)
+        .replacen("tolPlus=\"0.100001\"", "tolPlus=\"0.000000\"", 1)
+        .replacen("tolMinus=\"0.100001\"", "tolMinus=\"0.000000\"", 1);
+    for base in [setup, &unspecified] {
+        let imported = import(base, &metal_xml, None).unwrap();
+        assert_eq!(imported.setup.stackup().finished_thickness_nm, None);
+        assert_eq!(imported.setup.stackup().finished_thickness_tolerance_nm, None);
+        assert_eq!(imported.setup.stackup().strata, base.stackup().strata);
+        assert!(imported.warnings.iter().any(|w| w.contains("metal-to-metal overallThickness is not finished board thickness")));
+    }
+
+    let laminate_xml = xml.replacen("whereMeasured=\"OTHER\"", "whereMeasured=\"LAMINATE\"", 1);
+    let laminate = import(setup, &laminate_xml, None).unwrap();
+    assert_eq!(laminate.setup.stackup().finished_thickness_nm, None);
+    assert_eq!(laminate.setup.stackup().finished_thickness_tolerance_nm, None);
+    assert!(laminate.warnings.iter().any(|w| w.contains("laminate-only overallThickness is not finished board thickness")));
+
+    let missing_basis_xml = xml.replacen(" whereMeasured=\"OTHER\"", "", 1);
+    let missing_basis = import(setup, &missing_basis_xml, None).unwrap();
+    assert_eq!(missing_basis.setup.stackup().finished_thickness_nm, None);
+    assert_eq!(missing_basis.setup.stackup().finished_thickness_tolerance_nm, None);
+    assert!(missing_basis.warnings.iter().any(|w| w.contains("missing stackup whereMeasured basis")));
+
+    let mask_xml = xml.replacen("whereMeasured=\"OTHER\"", "whereMeasured=\"MASK\"", 1);
+    let mask = import(setup, &mask_xml, None).unwrap();
+    assert_eq!(mask.setup, *setup);
+    assert_eq!(mask.setup.stackup().finished_thickness_nm, Some(1_210_021));
+    assert_eq!(mask.setup.stackup().finished_thickness_tolerance_nm, Some(100_001));
+
+    let own = import(setup, &xml, None).unwrap();
+    assert_eq!(own.setup, *setup);
+
+    for bad_basis in ["UNKNOWN", "", "metal"] {
+        let invalid_xml = xml.replacen("whereMeasured=\"OTHER\"", &format!("whereMeasured=\"{bad_basis}\""), 1);
+        assert!(
+            matches!(import(setup, &invalid_xml, None), Err(CommandError::InvalidParams(message)) if message.contains("unsupported IPC-2581 stackup whereMeasured value")),
+            "{bad_basis:?}"
+        );
+    }
+
+    let bad_metal_thickness = metal_xml.replacen("overallThickness=\"1.210021\"", "overallThickness=\"-1\"", 1);
+    assert!(matches!(import(setup, &bad_metal_thickness, None), Err(CommandError::InvalidParams(message)) if message.contains("cannot be negative")));
+}
