@@ -88,6 +88,22 @@ impl BoardView<'_> {
             .collect()
     }
 
+    /// Placement IDs (`footprint-<id>`) of footprints that supply Board Outline exterior segments.
+    /// Returns empty when the board has no Outline layer.
+    pub(crate) fn footprint_exterior_owners(self) -> Vec<String> {
+        if !self.layers().iter().any(|layer| layer.purpose == LayerPurpose::Outline) {
+            return Vec::new();
+        }
+        let project = self.project();
+        project
+            .board
+            .footprints()
+            .iter()
+            .filter(|footprint| project.board.definition_for(footprint).is_some_and(|definition| !definition.outline_segments.is_empty()))
+            .map(|footprint| format!("footprint-{}", footprint.id))
+            .collect()
+    }
+
     /// Footprint-owned Board Outline paths projected at the current placement.
     pub fn footprint_outline(self) -> impl Iterator<Item = Drawing> {
         let layer = self.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).map(|layer| layer.id);
