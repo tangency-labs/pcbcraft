@@ -1878,3 +1878,158 @@ fn retrace_largest_fit_keeps_legal_growth_when_neighbour_minimum_is_blocked() {
         assert_eq!(view(&s).tracks(), before);
     }
 }
+
+/// Two selected 0.60 mm tracks touching at a junction where the trunk also touches an unselected
+/// 0.30 mm branch that forces the trunk to stay at 0.60 mm. Restoring the trunk lets the selected
+/// branch shrink to 0.30 mm and keep both junctions under both exact and partial Match modes.
+#[test]
+fn retrace_match_keeps_branch_shrink_when_trunk_holds_for_fixed_neighbour() {
+    use crate::board::geometry::Contour;
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    for ids in [[1, 2, 3], [3, 2, 1]] {
+        let (mut s, b, l) = fixture(300_000);
+        let [branch_b, trunk_c, fixed_d] = ids.map(Uuid::from_u128);
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        for (id, width_nm, start, end) in [
+            (trunk_c, 600_000, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }),
+            (branch_b, 600_000, Point { x_nm: 2_000_000, y_nm: 400_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }),
+            (fixed_d, 300_000, Point { x_nm: 3_000_000, y_nm: -350_000 }, Point { x_nm: 3_000_000, y_nm: -2_000_000 }),
+        ] {
+            board.tracks.push(Track { id, layer: l, width_nm, start, end, locked: false });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+
+        let touches = |s: &Session, x, y| copper(track(s, x)).touches(&copper(track(s, y)));
+        assert!(touches(&s, trunk_c, branch_b) && touches(&s, trunk_c, fixed_d));
+        let before = view(&s).tracks().to_vec();
+        let findings = counts(&mut s, b);
+
+        for largest_fit in [false, true] {
+            let params = json!({"board":b,"tracks":[branch_b, trunk_c],"match_preferred":true,"largest_fit":largest_fit});
+            let shown = preview(&mut s, &params);
+            assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "ids={ids:?} largest_fit={largest_fit}: {shown}");
+            assert_eq!(shown["changes"][branch_b.to_string()]["new_width_nm"], 300_000, "{shown}");
+            assert_eq!(segment(&shown, branch_b)["new_width_nm"], 300_000, "{shown}");
+            assert_eq!(segment(&shown, branch_b)["narrowed"], true, "{shown}");
+            assert_eq!(segment(&shown, trunk_c)["new_width_nm"], 600_000, "{shown}");
+            assert_eq!(segment(&shown, trunk_c)["stop"], json!({"reason":"attachment","blocker":fixed_d}), "{shown}");
+
+            let undo = s.undo.len();
+            assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+            assert_eq!(s.undo.len(), undo + 1);
+            assert_eq!([branch_b, trunk_c, fixed_d].map(|id| track(&s, id).width_nm), [300_000, 600_000, 300_000]);
+            assert!(touches(&s, trunk_c, branch_b) && touches(&s, trunk_c, fixed_d));
+            assert_eq!(counts(&mut s, b), findings);
+            let repeat = preview(&mut s, &params);
+            assert_eq!(repeat["changed"], false);
+            assert_eq!(repeat["changes"], json!({}));
+            s.apply("edit.undo", &json!({})).unwrap();
+            assert_eq!(view(&s).tracks(), before);
+        }
+    }
+}
+
+/// Settling a mandatory shrink attachment hold before judging growth conflicts lets an
+/// unobstructed neighbour reach 0.30 mm in exact Match and under raised-minimum `largest_fit`,
+/// while keeping the symmetric rejection when both competing growths are truly feasible.
+#[test]
+fn retrace_match_settles_mandatory_attachment_before_growth_conflicts() {
+    use crate::board::geometry::Contour;
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    for ids in [[1, 2, 3, 4], [4, 3, 2, 1]] {
+        let (mut s, b, l) = fixture(300_000);
+        let [a, b_id, c, d] = ids.map(Uuid::from_u128);
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        for (id, width_nm, y_nm) in [(a, 200_000, 0), (b_id, 200_000, 385_000), (c, 600_000, 935_000)] {
+            board.tracks.push(Track {
+                id,
+                layer: l,
+                width_nm,
+                start: Point { x_nm: 0, y_nm },
+                end: Point { x_nm: 5_000_000, y_nm },
+                locked: false,
+            });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+
+        // Without branch D, C shrinks to 0.30 mm and A and B are both feasible alone, so exact
+        // Match rejects the two competing growths symmetrically.
+        let exact_params = json!({"board":b,"tracks":[a, b_id, c],"match_preferred":true,"largest_fit":false});
+        let symmetric = preview(&mut s, &exact_params);
+        assert_eq!(symmetric["changes"].as_object().unwrap().len(), 1, "ids={ids:?}: {symmetric}");
+        assert_eq!(symmetric["changes"][c.to_string()]["new_width_nm"], 300_000, "{symmetric}");
+        for id in [a, b_id] {
+            assert_eq!(segment(&symmetric, id)["new_width_nm"], 200_000, "{symmetric}");
+            assert_eq!(segment(&symmetric, id)["stop"]["reason"], "clearance", "{symmetric}");
+        }
+
+        // Add unselected 0.30 mm branch D touching C: C must stay 0.60 mm, which blocks B at
+        // 0.30 mm (exact) and 0.26 mm (raised minimum) and leaves room for A to reach 0.30 mm.
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        board.tracks.push(Track {
+            id: d,
+            layer: l,
+            width_nm: 300_000,
+            start: Point { x_nm: 2_000_000, y_nm: 1_285_000 },
+            end: Point { x_nm: 2_000_000, y_nm: 3_000_000 },
+            locked: false,
+        });
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+        assert!(copper(track(&s, c)).touches(&copper(track(&s, d))));
+
+        // Variant 1: exact Match (`largest_fit: false`).
+        let before = view(&s).tracks().to_vec();
+        let findings = counts(&mut s, b);
+        let shown = preview(&mut s, &exact_params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "ids={ids:?}: {shown}");
+        assert_eq!(shown["changes"][a.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, a)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["stop"], json!({"reason":"clearance","blocker":c}), "{shown}");
+        assert_eq!(segment(&shown, c)["new_width_nm"], 600_000, "{shown}");
+        assert_eq!(segment(&shown, c)["stop"], json!({"reason":"attachment","blocker":d}), "{shown}");
+        let undo = s.undo.len();
+        assert_eq!(apply(&mut s, &exact_params, &shown["changes"]).unwrap(), shown);
+        assert_eq!(s.undo.len(), undo + 1);
+        assert_eq!([a, b_id, c, d].map(|id| track(&s, id).width_nm), [300_000, 200_000, 600_000, 300_000]);
+        assert!(copper(track(&s, c)).touches(&copper(track(&s, d))));
+        assert_eq!(counts(&mut s, b), findings);
+        assert_eq!(preview(&mut s, &exact_params)["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+
+        // Variant 2: `largest_fit: true` with hard minimum raised to 0.26 mm after drawing.
+        let stricter = RuleValues { min_track_width_nm: 260_000, preferred_track_width_nm: 300_000, clearance_nm: 130_000, ..RuleValues::default() };
+        s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":stricter})).unwrap();
+        let before = view(&s).tracks().to_vec();
+        let mut expected_counts = counts(&mut s, b);
+        let width_errors = expected_counts["track_width"].as_u64().unwrap();
+        assert!(width_errors >= 2, "{expected_counts}");
+        expected_counts["track_width"] = json!(width_errors - 1);
+
+        let partial_params = json!({"board":b,"tracks":[a, b_id, c],"match_preferred":true,"largest_fit":true});
+        let shown = preview(&mut s, &partial_params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "ids={ids:?}: {shown}");
+        assert_eq!(shown["changes"][a.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, a)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["stop"], json!({"reason":"clearance","blocker":c}), "{shown}");
+        assert_eq!(segment(&shown, c)["new_width_nm"], 600_000, "{shown}");
+        assert_eq!(segment(&shown, c)["stop"], json!({"reason":"attachment","blocker":d}), "{shown}");
+        let undo = s.undo.len();
+        assert_eq!(apply(&mut s, &partial_params, &shown["changes"]).unwrap(), shown);
+        assert_eq!(s.undo.len(), undo + 1);
+        assert_eq!([a, b_id, c, d].map(|id| track(&s, id).width_nm), [300_000, 200_000, 600_000, 300_000]);
+        assert!(copper(track(&s, c)).touches(&copper(track(&s, d))));
+        assert_eq!(counts(&mut s, b), expected_counts);
+        assert_eq!(preview(&mut s, &partial_params)["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+    }
+}

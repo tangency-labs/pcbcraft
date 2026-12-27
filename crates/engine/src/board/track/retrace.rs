@@ -640,10 +640,12 @@ async fn grow_together(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, row
     Ok(())
 }
 
-/// Try the exact targets together. Independently impossible growth is ruled out before the joint
-/// trial so a neighbour blocked only by that trial width can still reach its target. Restoring a
-/// rejected shrink can invalidate a neighbour's growth, so repeat until stable. Each unsuccessful
-/// pass permanently excludes at least one row.
+/// Try the exact targets together. Unavoidable contact losses and intrinsic shrink clearance
+/// failures are settled before judging growth conflicts so restoring a held shrink exposes the
+/// real room left for its neighbours. Independently impossible growth is ruled out before the
+/// joint trial so a neighbour blocked only by that trial width can still reach its target.
+/// Restoring a rejected shrink or growth can affect other rows, so repeat until stable. Each
+/// unsuccessful pass permanently excludes at least one row.
 async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
     let mut active = vec![false; rows.len()];
     for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
@@ -657,13 +659,93 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
         }
     }
     loop {
+        let has_shrink = rows.iter().enumerate().any(|(i, row)| active[i] && row.preferred < row.track.width_nm);
+        if has_shrink {
+            // Settle shrinking rows that lose a contact even at every neighbour's largest possible
+            // width before committing any dependent shrink or growth rejection.
+            for (i, row) in rows.iter_mut().enumerate() {
+                yield_unit().await;
+                let width = if active[i] && row.preferred > row.track.width_nm { row.preferred } else { row.track.width_nm };
+                row.install(overlay, width)?;
+            }
+            let mut blocked = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                yield_unit().await;
+                if active[i]
+                    && row.preferred < row.track.width_nm
+                    && let Some(stop) = row.probe(overlay, around).retain_contacts(row.preferred, &row.contacts)
+                {
+                    blocked.push((i, stop));
+                }
+            }
+            if !blocked.is_empty() {
+                for (i, stop) in blocked {
+                    active[i] = false;
+                    rows[i].stop = Some(stop);
+                }
+                continue;
+            }
+        }
+        // Install active shrinks while holding active growths at original width (the smallest
+        // width every row can occupy in any valid exact solution).
         for (i, row) in rows.iter_mut().enumerate() {
             yield_unit().await;
             let width = if active[i] && row.preferred < row.track.width_nm { row.preferred } else { row.track.width_nm };
             row.install(overlay, width)?;
         }
+        if has_shrink {
+            // Rule out shrinking rows that fail clearance even in this most lenient state.
+            let mut blocked = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                yield_unit().await;
+                if active[i]
+                    && row.preferred < row.track.width_nm
+                    && let Some(stop) = row.probe(overlay, around).clearance(row.preferred, &row.contacts)?
+                {
+                    blocked.push((i, stop));
+                }
+            }
+            if !blocked.is_empty() {
+                for (i, stop) in blocked {
+                    active[i] = false;
+                    rows[i].stop = Some(stop);
+                }
+                continue;
+            }
+            // Settle mutual shrink-vs-shrink contact losses before judging growth conflicts,
+            // testing with active growths at their targets so conditional contacts stay intact.
+            for (i, row) in rows.iter_mut().enumerate() {
+                yield_unit().await;
+                if active[i] && row.preferred > row.track.width_nm {
+                    row.install(overlay, row.preferred)?;
+                }
+            }
+            let mut lost = Vec::new();
+            for (i, row) in rows.iter().enumerate() {
+                yield_unit().await;
+                if active[i]
+                    && row.preferred < row.track.width_nm
+                    && let Some(stop) = row.probe(overlay, around).retain_contacts(row.preferred, &row.contacts)
+                {
+                    lost.push((i, stop));
+                }
+            }
+            if !lost.is_empty() {
+                for (i, stop) in lost {
+                    active[i] = false;
+                    rows[i].stop = Some(stop);
+                }
+                continue;
+            }
+            for (i, row) in rows.iter_mut().enumerate() {
+                yield_unit().await;
+                if active[i] && row.preferred > row.track.width_nm {
+                    row.install(overlay, row.track.width_nm)?;
+                }
+            }
+        }
         // Rule out growth that cannot fit even while every other growing row stays at its
-        // original width and all remaining shrinks are installed.
+        // original width and all settled shrinks are installed.
         let mut impossible = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             yield_unit().await;
@@ -674,9 +756,12 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
                 impossible.push((i, stop));
             }
         }
-        for (i, stop) in impossible {
-            active[i] = false;
-            rows[i].stop = Some(stop);
+        if !impossible.is_empty() {
+            for (i, stop) in impossible {
+                active[i] = false;
+                rows[i].stop = Some(stop);
+            }
+            continue;
         }
         for (i, row) in rows.iter_mut().enumerate() {
             yield_unit().await;
@@ -713,8 +798,9 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
 }
 
 /// Reserve minimum widths, then recover existing legal copper before sharing remaining
-/// clearance. This settles forced shrinkage (including rule areas) before any growth.
-/// Derive stops from the final overlay, not from a transient collision during planning.
+/// clearance. This settles forced shrinkage (including rule areas) and mandatory attachment
+/// holds before any joint minimum collision or growth. Derive stops from the final overlay,
+/// not from a transient collision during planning.
 ///
 /// Returns the rows with no legal width, each with what blocks it. The caller keeps those at
 /// their original width and plans the others again around them.
@@ -725,9 +811,11 @@ async fn retrace(
     targets: &[Option<Target>],
 ) -> Result<Vec<(usize, Stop)>, CommandError> {
     let mut unfit = Vec::new();
-    // Distinguish intrinsic minimum failures from collisions with another row's provisional
-    // minimum growth: hold the former before checking whether remaining minima fit together.
-    if rows.iter().zip(targets).any(|(row, target)| target.as_ref().is_some_and(|target| target.minimum > row.track.width_nm)) {
+    let raised_min = rows.iter().zip(targets).any(|(row, target)| target.as_ref().is_some_and(|target| target.minimum > row.track.width_nm));
+    let can_shrink = rows.iter().zip(targets).any(|(row, target)| target.as_ref().is_some_and(|target| target.minimum < row.track.width_nm));
+    // Install each row's smallest possible width first to distinguish intrinsic minimum failures
+    // and mandatory shrink attachment holds from collisions with provisional minimum growth.
+    if raised_min || can_shrink {
         for (row, target) in rows.iter_mut().zip(targets) {
             yield_unit().await;
             if let Some(target) = target {
@@ -746,44 +834,123 @@ async fn retrace(
             return Ok(unfit);
         }
     }
+    let mut solo_caps = None;
+    if can_shrink {
+        let mut caps = Vec::with_capacity(rows.len());
+        for (row, target) in rows.iter().zip(targets) {
+            yield_unit().await;
+            let cap = match target {
+                Some(target) => row.probe(overlay, around).largest_clear(target.minimum, target.capped, &row.contacts)?.0,
+                None => row.width_nm,
+            };
+            caps.push(cap);
+        }
+        // First catch shrinking rows that lose a contact even at every neighbour's largest
+        // achievable width, before committing dependent shrink or growth rejections.
+        for (i, row) in rows.iter_mut().enumerate() {
+            yield_unit().await;
+            row.install(overlay, caps[i].max(row.track.width_nm))?;
+        }
+        for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
+            yield_unit().await;
+            if target.is_some()
+                && caps[i] < row.track.width_nm
+                && let Some(stop) = row.probe(overlay, around).retain_contacts(caps[i], &row.contacts)
+            {
+                unfit.push((i, stop));
+            }
+        }
+        if !unfit.is_empty() {
+            return Ok(unfit);
+        }
+        // Next settle mutual shrink-vs-shrink contact losses at solo ceilings before checking
+        // joint raised minima or growth conflicts.
+        for (i, row) in rows.iter_mut().enumerate() {
+            yield_unit().await;
+            row.install(overlay, caps[i])?;
+        }
+        for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
+            yield_unit().await;
+            if target.is_some()
+                && caps[i] < row.track.width_nm
+                && let Some(stop) = row.probe(overlay, around).retain_contacts(caps[i], &row.contacts)
+            {
+                unfit.push((i, stop));
+            }
+        }
+        if !unfit.is_empty() {
+            return Ok(unfit);
+        }
+        if !raised_min {
+            solo_caps = Some(caps);
+        }
+    }
     for (row, target) in rows.iter_mut().zip(targets) {
         yield_unit().await;
         if let Some(target) = target {
             row.install(overlay, target.minimum)?;
         }
     }
-    let mut caps = Vec::with_capacity(rows.len());
-    let mut existing = Vec::with_capacity(rows.len());
-    for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
-        yield_unit().await;
-        let probe = row.probe(overlay, around);
-        let cap = match target {
-            Some(target) => match probe.clearance(target.minimum, &row.contacts)? {
-                Some(stop) => {
-                    unfit.push((i, stop));
-                    continue;
-                }
-                None => probe.largest_clear(target.minimum, target.capped, &row.contacts)?.0,
-            },
-            None => row.width_nm,
-        };
-        caps.push(cap);
-        existing.push(row.track.width_nm.min(cap));
-    }
-    if !unfit.is_empty() {
-        return Ok(unfit);
-    }
+    let caps = match solo_caps {
+        Some(caps) => caps,
+        None => {
+            let mut caps = Vec::with_capacity(rows.len());
+            for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
+                yield_unit().await;
+                let probe = row.probe(overlay, around);
+                let cap = match target {
+                    Some(target) => match probe.clearance(target.minimum, &row.contacts)? {
+                        Some(stop) => {
+                            unfit.push((i, stop));
+                            continue;
+                        }
+                        None => probe.largest_clear(target.minimum, target.capped, &row.contacts)?.0,
+                    },
+                    None => row.width_nm,
+                };
+                caps.push(cap);
+            }
+            if !unfit.is_empty() {
+                return Ok(unfit);
+            }
+            caps
+        }
+    };
+    let existing: Vec<i64> = rows.iter().zip(&caps).map(|(row, &cap)| row.track.width_nm.min(cap)).collect();
     grow_together(overlay, around, rows, &existing).await?;
     grow_together(overlay, around, rows, &caps).await?;
+    for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
+        yield_unit().await;
+        if target.is_some()
+            && let Some(stop) = row.probe(overlay, around).shrink_stop(row.width_nm, &row.contacts)
+        {
+            unfit.push((i, stop));
+        }
+    }
+    if !unfit.is_empty() {
+        // Prefer independent contact losses against non-shrinking or restored neighbours before
+        // returning mutual shrink-vs-shrink losses.
+        let achieved: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
+        for row in rows.iter_mut() {
+            yield_unit().await;
+            row.install(overlay, row.width_nm.max(row.track.width_nm))?;
+        }
+        let mut independent = Vec::new();
+        for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
+            yield_unit().await;
+            if target.is_some()
+                && let Some(stop) = row.probe(overlay, around).shrink_stop(achieved[i], &row.contacts)
+            {
+                independent.push((i, stop));
+            }
+        }
+        return Ok(if independent.is_empty() { unfit } else { independent });
+    }
     for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
         yield_unit().await;
         let Some(target) = target else { continue };
         let width = row.width_nm;
         let stop = if width < target.capped { row.probe(overlay, around).clearance(width + 1, &row.contacts)? } else { None };
-        if let Some(stop) = row.probe(overlay, around).shrink_stop(width, &row.contacts) {
-            unfit.push((i, stop));
-            continue;
-        }
         if let Some(reason) = stop.or_else(|| target.pad_stop.clone()) {
             row.narrowed = Some((width, reason.clone()));
             row.stop = Some(reason);
