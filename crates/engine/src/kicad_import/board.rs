@@ -285,14 +285,53 @@ fn resolve_models(
 
 /// Decide whether a round non-plated hole needs the dropped-mask-opening note.
 ///
-/// The source opening is the written pad size grown by the signed resolved mask margin on each
-/// side. It needs a note only when it is wider than the drill on some axis. When the copper path
-/// has already reported the dropped margin, the note is kept only if the written pad alone is wider
-/// than the drill as well, so the same margin is not named twice.
-fn round_hole_mask_note_needed(pad_size_nm: [i64; 2], drill_nm: i64, mask_margin_nm: i64, margin_reported: bool) -> bool {
-    let opening_wider = pad_size_nm.iter().any(|&size| size.saturating_add(mask_margin_nm.saturating_mul(2)) > drill_nm);
-    let pad_wider = pad_size_nm.iter().any(|&size| size > drill_nm);
+/// The source opening is the pad's written outline grown by the signed resolved mask margin. It
+/// needs a note only when that opening does not fit inside the drill circle; see
+/// [`mask_opening_fits_round_hole`] for how each pad shape is measured. When the copper path has
+/// already reported the dropped margin, the note is kept only if the written pad alone does not fit
+/// either, so the same margin is not named twice.
+fn round_hole_mask_note_needed(pad: &source::Pad, drill_nm: i64, mask_margin_nm: i64, margin_reported: bool) -> bool {
+    let opening_wider = !mask_opening_fits_round_hole(pad, drill_nm, mask_margin_nm);
+    let pad_wider = !mask_opening_fits_round_hole(pad, drill_nm, 0);
     opening_wider && (!margin_reported || pad_wider)
+}
+
+/// Whether the pad's outline, grown by `margin_nm` on every side, lies inside a centred round
+/// drill of `drill_nm`.
+///
+/// A margin that closes the opening on either axis fits. A circle fits when its grown diameter
+/// does not exceed the drill and an oval when its grown length does not. Rectangles and rounded
+/// rectangles fit when the farthest point of a grown corner, its corner circle's centre distance
+/// plus its radius, is within the drill radius; the corner radius is the shorter side times the
+/// written rounding ratio, grown by the margin and never negative. Chamfered and trapezoid pads are
+/// measured by their bounding box, a trapezoid's widened by its written delta. Custom outlines and
+/// other altered pads can reach past their anchor size and are never assumed to fit. A rounded
+/// rectangle without a readable ratio is measured as a plain rectangle. Half a nanometre absorbs
+/// floating-point rounding at the exact boundary.
+fn mask_opening_fits_round_hole(pad: &source::Pad, drill_nm: i64, margin_nm: i64) -> bool {
+    let unmeasured = pad.shape == "custom" || pad.custom.is_some() || (pad.altered_shape && pad.straight_corners.is_none());
+    if unmeasured {
+        return false;
+    }
+    let extra_nm = match pad.straight_corners {
+        Some(source::StraightCorners::Trapezoid { delta_nm: [dx, dy] }) => dx.saturating_abs().max(dy.saturating_abs()) as f64,
+        _ => 0.,
+    };
+    let margin = margin_nm as f64;
+    let [width, height] = pad.size_nm.map(|size| size as f64 + extra_nm + 2. * margin);
+    if width <= 0. || height <= 0. {
+        return true;
+    }
+    let shorter = width.min(height);
+    let written_radius = |ratio: f64| (pad.size_nm[0].min(pad.size_nm[1]) as f64 * ratio.clamp(0., 0.5) + margin).clamp(0., shorter / 2.);
+    let corner_radius = match (pad.shape.as_str(), pad.straight_corners) {
+        (_, Some(_)) => 0.,
+        ("circle" | "oval", None) => shorter / 2.,
+        ("roundrect", None) => pad.roundrect_ratio.filter(|ratio| ratio.is_finite()).map_or(0., written_radius),
+        _ => 0.,
+    };
+    let centre = (width / 2. - corner_radius).hypot(height / 2. - corner_radius);
+    centre + corner_radius <= drill_nm as f64 / 2. + 0.5
 }
 
 /// Convert geometry once in any [`Pairing`]. Only paired imports consult schematic terminals;
@@ -640,7 +679,7 @@ fn convert(
                                 pad.process_clearances,
                             )
                             .mask_margin_nm();
-                            if masked && round_hole_mask_note_needed(pad.size_nm, drill.size_nm[0], mask_margin_nm, mask_margin_reported) {
+                            if masked && round_hole_mask_note_needed(pad, drill.size_nm[0], mask_margin_nm, mask_margin_reported) {
                                 imported.report.note(&format!(
                                     "footprint {:?}, pad record {}: mask opening wider than its round non-plated hole was left out",
                                     footprint.reference, pad.record
@@ -5142,6 +5181,29 @@ mod tests {
     fn a_copper_round_hole_reports_its_dropped_mask_margin_once() {
         assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (0, 1));
         assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (1, 1));
+    }
+
+    /// Count the wider-mask notes after replacing the mounting hole's shape, size, drill and layers.
+    fn shaped_round_hole_mask_notes(hole: &str) -> usize {
+        let source = MECHANICAL_BOARD.replace("circle (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", hole);
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), &source).unwrap();
+        imported.report.notes().filter(|(note, _)| note.contains("mask opening wider than its round non-plated hole")).count()
+    }
+
+    /// A square opening as wide as the drill reaches past it at the corners, while a circle does not.
+    #[test]
+    fn a_rectangular_mask_opening_as_wide_as_a_round_hole_is_reported() {
+        assert_eq!(shaped_round_hole_mask_notes("rect (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 1);
+        assert_eq!(shaped_round_hole_mask_notes("circle (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 0);
+    }
+
+    /// Corner rounding that keeps the opening inside the drill leaves nothing to report, though the
+    /// same square with sharp corners would reach past it.
+    #[test]
+    fn a_rounded_rectangle_mask_opening_inside_a_round_hole_is_not_reported() {
+        let rounded = "roundrect (at -2 1 90) (size 1.6 1.6) (drill 2) (roundrect_rratio 0.25) (layers \"*.Cu\" \"*.Mask\")";
+        assert_eq!(shaped_round_hole_mask_notes(rounded), 0);
+        assert_eq!(shaped_round_hole_mask_notes("rect (at -2 1 90) (size 1.6 1.6) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 1);
     }
 
     /// Preserve two independent user layers, private text, solid fills and an ordinary footprint arc.
