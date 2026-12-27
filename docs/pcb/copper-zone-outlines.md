@@ -530,12 +530,16 @@ direct contact counts or mesh proximity.
 - **Classification & contacts**: Lists **Floating**, **Split**, **Unanchored** and **Unknown**
   retained patches with their net, copper layer, pour label, status, plain-English reason,
   exact area, a verified coordinate strictly on retained copper (never the center of a cutout
-  or void), and direct versus indirect pad/via contact counts. Retained patches that reach the
+  or void, disclosing **location unavailable** and omitting the point marker if no verified
+  interior point exists), and direct versus indirect pad/via contact counts. Retained patches that reach the
   net's reference group indirectly through tracks, arcs or overlapping copper are distinguished
   from genuinely isolated material and are not flagged.
-- **Deterministic order & virtualization**: Rows are ordered deterministically by copper stack
+- **Deterministic order, incomplete fills & virtualization**: Rows are ordered deterministically by copper stack
   layer, pour priority and UUID, and island position, and rendered through a virtualized scroll
-  area so long lists remain bounded. Each island target is bound to its exact fill result;
+  area so long lists remain bounded. When a completed fill skips one or more zones (for example
+  because a zone's net is unavailable or ambiguous), both the Pour Inspector and DRC supplemental
+  section report an incomplete fill rather than claiming zero islands while still listing valid
+  flagged patches. Each island target is bound to its exact fill result;
   pending, failed, stale, canceled or removed fills, same-revision refills, edits, undo, redo
   and board switches invalidate prior targets rather than jumping to stale geometry or implying
   zero problems.
