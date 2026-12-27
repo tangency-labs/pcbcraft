@@ -2322,7 +2322,7 @@ fn unavailable_imported_step_bodies_are_reported_in_rows_and_inspection() {
                 "footprint": fp_id,
                 "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
                 "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
-                "dry_run": true
+                "expected_revision": session.revision()
             }),
         )
         .unwrap_err();
@@ -2342,4 +2342,16 @@ fn unavailable_imported_step_bodies_are_reported_in_rows_and_inspection() {
     assert_eq!(resolved.status, ModelBindingStatus::GeometryUnavailable);
     assert_eq!(resolved.reason.as_deref(), Some("linked STEP body unavailable"));
     assert!(resolved.bodies.is_empty());
+    let err = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id,
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "expected_revision": session.revision()
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
 }
