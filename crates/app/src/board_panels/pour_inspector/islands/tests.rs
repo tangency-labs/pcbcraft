@@ -1958,8 +1958,20 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
             let pi_bottom = h.state().views.active.board.pour_inspector.rect.bottom();
             let drc_bottom = if drc_open { h.state().views.active.board.drc.rect.bottom() } else { 0.0 };
             let cards_bottom = pi_bottom.max(drc_bottom);
+            let nav_reserve = if drc_open {
+                h.state()
+                    .views
+                    .active
+                    .canvas_cards
+                    .iter()
+                    .filter(|card| card.left() > canvas.left() + 1.0 && card.right() < canvas.right() - 1.0)
+                    .map(|nav| canvas.bottom() - nav.top())
+                    .fold(0.0_f32, f32::max)
+            } else {
+                0.0
+            };
             let bottom_margin = window_h - canvas.bottom();
-            window_h = (cards_bottom + bottom_margin + target_gap).max(400.0);
+            window_h = (cards_bottom + nav_reserve + bottom_margin + target_gap).max(400.0);
         }
         strip
     };
