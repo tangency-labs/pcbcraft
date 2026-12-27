@@ -140,7 +140,10 @@ impl PcbApp {
     /// open, Home must not cover the main window, the window's focused view must be a schematic
     /// or PCB Layout view, and the card must be open and expanded.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn browser_shown(&self, host: crate::editor_layout::HostId) -> Result<(), &'static str> {
+    pub(super) fn browser_shown(
+        &self,
+        host: crate::editor_layout::HostId,
+    ) -> Result<(crate::editor_view::ViewId, Option<crate::editor_view::DocumentTarget>), &'static str> {
         if self.session.project().is_none() {
             return Err("No project is open. Open or create one first.");
         }
@@ -158,19 +161,20 @@ impl PcbApp {
         if collapsed {
             return Err("Expand the Browser with window.set_panel before folding its rows.");
         }
-        Ok(())
+        Ok((view.id(), view.target()))
     }
 
     /// Expand or fold one row of `host`'s Browser tree as its disclosure arrow does. `node` is
     /// the row's address: its `ui.handles` name after `browser:<view>:`. The Browser must show
     /// the row, so an unknown or stale address, a row of the other workspace and a row under a
-    /// folded parent are refused. A refusal changes nothing. Keyboard focus, the selection, the
-    /// project and its history are never touched.
+    /// folded parent are refused, also while the window has not drawn since the fold or the
+    /// workspace change. A refusal changes nothing. Keyboard focus, the selection, the project
+    /// and its history are never touched.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_browser_node(&mut self, host: crate::editor_layout::HostId, node: &str, open: bool) -> Result<(), String> {
-        self.browser_shown(host)?;
+        let (view, active) = self.browser_shown(host)?;
         self.bind_editor_host(host);
-        let found = self.browser.set_row(node, open);
+        let found = active.is_some_and(|active| self.browser.set_row(view, active, node, open));
         self.bind_editor_host(self.views.main);
         if found {
             Ok(())
@@ -2643,12 +2647,14 @@ mod live {
     const BROWSER_NODE_LIMIT: usize = 64;
 
     /// The folding rows `host`'s Browser shows, top to bottom, as `{node, open}` entries, and
-    /// how many more it shows past [`BROWSER_NODE_LIMIT`]. A window that shows no tree has none.
+    /// how many more it shows past [`BROWSER_NODE_LIMIT`]. A window that shows no tree has none,
+    /// and neither has one whose last drawn tree was of another view or document.
     fn browser_nodes(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
-        let Some(browser) = app.browser_shown(host).ok().and_then(|()| app.host_browser(host)) else {
+        let Some((browser, view, active)) = app.browser_shown(host).ok().and_then(|(view, active)| Some((app.host_browser(host)?, view, active?)))
+        else {
             return (Vec::new(), 0);
         };
-        let rows = browser.rows();
+        let rows = browser.rows(view, active);
         let omitted = rows.len().saturating_sub(BROWSER_NODE_LIMIT);
         (rows.take(BROWSER_NODE_LIMIT).map(|(node, open)| json!({"node": node, "open": open})).collect(), omitted)
     }

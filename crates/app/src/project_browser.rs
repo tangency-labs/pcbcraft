@@ -367,16 +367,19 @@ pub(crate) struct ProjectBrowser {
     /// Whether the card is folded to its header.
     pub(super) collapsed: bool,
     rect: Rect,
-    /// Folding rows the tree drew in its last pass, top to bottom, each with its state. The
-    /// live window commands read them, which the browser build does not have.
+    /// Folding rows the tree drew in its last pass, top to bottom, each with its state and
+    /// depth. The live window commands read them, which the browser build does not have.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    shown: Vec<(Node, bool)>,
+    shown: Vec<(Node, bool, usize)>,
+    /// The view and document the last pass drew `shown` for. The rows are those of no other.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    drawn: Option<(ViewId, DocumentTarget)>,
 }
 
 impl Default for ProjectBrowser {
     /// The Browser starts open, as KiCad's hierarchy navigator and PCBcraft Next's Browser do.
     fn default() -> Self {
-        Self { open: true, toggled: HashMap::new(), lists: None, collapsed: false, rect: Rect::NOTHING, shown: Vec::new() }
+        Self { open: true, toggled: HashMap::new(), lists: None, collapsed: false, rect: Rect::NOTHING, shown: Vec::new(), drawn: None }
     }
 }
 
@@ -399,21 +402,37 @@ impl ProjectBrowser {
 
     /// The address and state of each folding row the tree drew in its last pass, top to bottom.
     /// An address is the row's `ui.handles` name after `browser:<view>:`. A card that is closed
-    /// or folded to its header draws no tree and keeps the rows of its last one.
+    /// or folded to its header draws no tree and keeps the rows of its last one. There are none
+    /// when that pass drew another view or document than `view` shows as `active` now.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn rows(&self) -> impl ExactSizeIterator<Item = (String, bool)> + '_ {
-        self.shown.iter().map(|&(node, open)| (node.key(), open))
+    pub(super) fn rows(&self, view: ViewId, active: DocumentTarget) -> impl ExactSizeIterator<Item = (String, bool)> + '_ {
+        let shown = if self.drawn == Some((view, active)) { self.shown.as_slice() } else { &[] };
+        shown.iter().map(|&(node, open, _)| (node.key(), open))
     }
 
     /// Expand or fold the drawn row at `address`, as its disclosure arrow does. Return false
-    /// and change nothing when the last drawn tree has no folding row with that address.
+    /// and change nothing when the last drawn tree has no folding row with that address, or
+    /// drew another view or document than `view` shows as `active` now. A fold takes the rows
+    /// below the row out of the drawn rows at once, so a window that does not draw neither
+    /// lists nor changes a hidden row. An expanded row gets the rows below it at the next draw.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn set_row(&mut self, address: &str, open: bool) -> bool {
-        let Some(row) = self.shown.iter_mut().find(|(node, _)| node.key() == address) else {
+    pub(super) fn set_row(&mut self, view: ViewId, active: DocumentTarget, address: &str, open: bool) -> bool {
+        if self.drawn != Some((view, active)) {
+            return false;
+        }
+        let Some(index) = self.shown.iter().position(|(node, ..)| node.key() == address) else {
+            return false;
+        };
+        let mut rows = self.shown.iter_mut().skip(index);
+        let Some(row) = rows.next() else {
             return false;
         };
         row.1 = open;
-        let node = row.0;
+        let (node, _, depth) = *row;
+        if !open {
+            let below = rows.take_while(|row| row.2 > depth).count();
+            self.shown.drain(index + 1..index + 1 + below);
+        }
         self.fold(node, open);
         true
     }
@@ -481,6 +500,7 @@ impl ProjectBrowser {
     ) -> Option<Action> {
         let mut shown = std::mem::take(&mut self.shown);
         shown.clear();
+        self.drawn = Some((view, active));
         if !self.lists.as_ref().is_some_and(|lists| Arc::ptr_eq(&lists.project, &snapshot)) {
             if self.lists.as_ref().is_some_and(|lists| lists.project.sheet_target() != snapshot.sheet_target()) {
                 self.toggled.clear();
@@ -706,8 +726,8 @@ struct Tree<'a> {
     folded: Option<(Node, bool)>,
     reset: Option<Node>,
     picked: Option<Action>,
-    /// Every folding row drawn in this pass, top to bottom, with its state.
-    shown: Vec<(Node, bool)>,
+    /// Every folding row drawn in this pass, top to bottom, with its state and depth.
+    shown: Vec<(Node, bool, usize)>,
 }
 
 impl Tree<'_> {
@@ -943,7 +963,7 @@ impl Tree<'_> {
     #[allow(clippy::too_many_arguments)]
     fn branch(&mut self, ui: &mut Ui, node: Node, depth: usize, icon: TreeIcon, label: &str, selected: bool, pick: Option<Action>) -> bool {
         let open = self.open(node);
-        self.shown.push((node, open));
+        self.shown.push((node, open, depth));
         let access = matches!(node, Node::Board(_)).then(|| format!("Board {label}"));
         let row = TreeRow { depth, fold: Some(open), icon: Some(icon), label, accessibility_label: access.as_deref(), tip: "", selected };
         let handle = format!("browser:{}:{}", self.view.0, node.key());

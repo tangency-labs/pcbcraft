@@ -12,13 +12,20 @@ const ROWS: [&str; 7] = ["Main", "Symbols", "R1  R", "R2  R", "R3  R", "Net-0001
 /// Send one command through the production live dispatcher, as an attached client does, then
 /// paint so the tree settles as it does after a click.
 fn live(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
+    let result = undrawn(h, id, params);
+    h.run();
+    result
+}
+
+/// Send one command as [`live`] does, without the paint that follows it. A minimized or covered
+/// window runs its commands this way, on passes that draw nothing.
+fn undrawn(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
     let ctx = h.ctx.clone();
-    let result = pcbcraft_mcp::live::call_editor(
+    pcbcraft_mcp::live::call_editor(
         &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
         &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
-    );
-    h.run();
-    result.map_err(|failure| failure.to_string())
+    )
+    .map_err(|failure| failure.to_string())
 }
 
 /// The folding rows `inspect_editor` reports for the main window, as address and state.
@@ -123,8 +130,12 @@ fn the_command_folds_and_expands_as_the_disclosure_arrow_does() {
     let project = sent.state().session.snapshot().unwrap();
     let before = document(&sent);
 
+    sent.get_by_label("Expand Nets").focus();
+    sent.run();
+    assert!(sent.get_by_label("Expand Nets").is_focused(), "another row's arrow holds the keyboard focus");
     click(&mut clicked, "Expand Symbols");
     live(&mut sent, COMMAND, json!({"window": 0, "node": node("symbols"), "open": true})).unwrap();
+    assert!(sent.get_by_label("Expand Nets").is_focused(), "the command leaves the keyboard focus where it was");
     assert_eq!(shown(&sent), ["Main", "Symbols", "R1  R", "R2  R", "R3  R"], "the command expands the list");
     assert_eq!(shown(&sent), shown(&clicked), "the command and the arrow show the same rows");
     assert_eq!(kinds(&sent), kinds(&clicked), "inspection reports the same states from either side");
@@ -221,6 +232,59 @@ fn a_refused_fold_changes_nothing() {
     assert_eq!(shown(&h), ["Main", "Symbols", "Net-0001", "Net-0002"]);
     assert!(std::sync::Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
     assert_eq!(document(&h), before);
+}
+
+/// A window that is not drawn still runs its commands, so a fold takes the rows below it out
+/// of the reported rows at once, and a row hidden that way is refused before any paint, as it
+/// is after one. A row expanded while nothing draws lists the rows below it after the next draw.
+#[test]
+fn a_fold_hides_the_rows_below_it_before_the_next_draw() {
+    let mut h = chain();
+    let sheet = sheet_id(&h);
+    let node = |kind: &str| format!("{kind}:{sheet}");
+    let rows = nodes(&h);
+    let folded = [("project".to_owned(), true), ("sheets".to_owned(), true), (node("sheet"), false)];
+
+    undrawn(&mut h, COMMAND, json!({"window": 0, "node": node("sheet"), "open": false})).unwrap();
+    assert_eq!(nodes(&h), folded, "the folded sheet's lists leave the reported rows at once");
+    let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": node("symbols"), "open": true})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "a row under the folded sheet is refused before any paint: {refused}");
+    undrawn(&mut h, COMMAND, json!({"window": 0, "node": node("sheet"), "open": true})).unwrap();
+    assert_eq!(nodes(&h)[..3], [folded[0].clone(), folded[1].clone(), (node("sheet"), true)]);
+    h.run();
+    assert_eq!(nodes(&h), rows, "the next draw lists the expanded sheet's rows, folded as before");
+    assert_eq!(shown(&h), ["Main", "Symbols"], "the refused command left Symbols folded");
+
+    undrawn(&mut h, COMMAND, json!({"window": 0, "node": "project", "open": false})).unwrap();
+    assert_eq!(nodes(&h), [("project".to_owned(), false)], "a folded project hides every row below it");
+    let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": "sheets", "open": false})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "{refused}");
+    live(&mut h, COMMAND, json!({"window": 0, "node": "project", "open": true})).unwrap();
+    assert_eq!(nodes(&h), rows);
+}
+
+/// A workspace change that is not drawn yet leaves no row of the tree it left: inspection
+/// lists none and a schematic row is refused in PCB Layout before any paint. The next draw
+/// lists the board tree, and the schematic tree comes back with its folds as they were.
+#[test]
+fn an_undrawn_workspace_change_shows_no_row_of_the_tree_it_left() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    resistor_with_board_at_origin(&mut h);
+    let view = h.state().views.active.id().0;
+    let rows = nodes(&h);
+    assert_eq!(rows[..2], [("project".to_owned(), true), ("sheets".to_owned(), true)], "{rows:?}");
+
+    undrawn(&mut h, "view.set_workspace", json!({"view": view, "workspace": "board"})).unwrap();
+    assert!(nodes(&h).is_empty(), "the schematic rows are not rows of the PCB Layout tree: {:?}", nodes(&h));
+    let refused = undrawn(&mut h, COMMAND, json!({"window": 0, "node": "sheets", "open": false})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "{refused}");
+    h.run();
+    assert_eq!(nodes(&h)[..2], [("project".to_owned(), true), ("boards".to_owned(), true)]);
+
+    let view = h.state().views.active.id().0;
+    live(&mut h, "view.set_workspace", json!({"view": view, "workspace": "schematic"})).unwrap();
+    assert_eq!(nodes(&h), rows, "the refused fold left Sheets expanded");
 }
 
 /// Inspection lists at most 64 folding rows of a window and counts the rest, so a sheet with
