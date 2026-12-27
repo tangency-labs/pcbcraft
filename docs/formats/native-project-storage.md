@@ -962,6 +962,7 @@ waivers, hatched zones and text readability, and requires `removal_limit`, an un
 integer other than 10. Earlier headers refuse the field. With the default of 10 the field is
 omitted, leaving existing board bytes unchanged. Restoring 10 selects the format required by
 the other records. Readers through format 101 refuse a format 102 board as newer.
+
 ### Straight-via teardrop intents
 
 Board format `pcbcraft-board/37` requires a copper board setup and a nonempty
