@@ -15,14 +15,17 @@ impl PcbApp {
     /// The navigation bar keeps clear of `covered`, what the window floats over the pane.
     pub(crate) fn manufacturing_pane(&mut self, ui: &mut Ui, id: ViewId, covered: &[Rect]) {
         let navigation = self.preferences.navigation;
+        let pane_focused = self.views.active.id() == id;
         let (name, blocked) = (self.canvas_name(id, "Fabrication canvas"), self.navigation_blocked());
         let revision = self.session.revision();
-        let Some(state) = self.views.view_mut(id).and_then(|view| view.manufacturing.as_mut()) else { return };
+        let Some(view) = self.views.view_mut(id) else { return };
+        let (Some(state), nav_toggle) = (view.manufacturing.as_mut(), &mut view.nav_toggle) else { return };
         let tokens = Tokens::get();
         let scheme = review_scheme();
         let reading = self.manufacturing_files.reading(id, &state.binding);
         let checking = self.manufacturing_checks.checking(id, &state.binding);
         let Some(opened) = state.opened.as_ref() else {
+            nav_toggle.reset_last_pos();
             ui.painter().rect_filled(ui.max_rect(), 0, scheme.background);
             let label = if reading { "Opening fabrication ZIP…" } else { state.failure.as_deref().unwrap_or("Open a PCBcraft fabrication ZIP") };
             ui.centered_and_justified(|ui| {
@@ -136,7 +139,7 @@ impl PcbApp {
             state.camera.set_uncovered(canvas, pcbcraft_chrome::workspace::catalog::uncovered(canvas, &[bar.rect]));
             let (_, response) = ui.allocate_exact_size(canvas.size(), Sense::click_and_drag());
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::GenericContainer, ui.is_enabled(), "Fabrication canvas"));
-            paint(ui, response, state, navigation);
+            paint(ui, response, state, navigation, nav_toggle, pane_focused && !blocked);
             if let Some(command) = crate::editor_workspace::pane_navigation(ui, blocked, id, &bar, &name, false, false) {
                 state.camera.navigate_bar(command);
                 ui.ctx().request_repaint();
@@ -208,7 +211,14 @@ fn pad_list(pads: &[PadRef]) -> String {
 }
 
 /// Use the same pan, zoom and Fit semantics as the definition editors, with Y-up output.
-fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation: Navigation) {
+fn paint(
+    ui: &Ui,
+    response: egui::Response,
+    state: &mut super::State,
+    navigation: Navigation,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_enabled: bool,
+) {
     let Some(opened) = state.opened.as_ref() else { return };
     let camera = &mut state.camera;
     let visible = &state.visible;
@@ -217,7 +227,7 @@ fn paint(ui: &Ui, response: egui::Response, state: &mut super::State, navigation
     let scheme = review_scheme();
     painter.rect_filled(rect, 0, scheme.background);
     let bounds = opened.package.bounds.into_iter().flatten().map(view_point);
-    camera.navigate_definition(&response, rect, bounds, ui.is_enabled(), navigation);
+    camera.navigate_definition(&response, rect, bounds, ui.is_enabled(), navigation, nav_toggle, nav_enabled && ui.is_enabled());
     let screen = |at| camera.screen(view_point(at), rect);
     let points_per_nm = camera.unit_step() / pcbcraft_engine::schematic::GRID_NM as f32;
     for drill in [false, true] {
