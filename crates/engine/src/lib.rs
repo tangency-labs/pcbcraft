@@ -522,6 +522,8 @@ enum ParamKind {
     BoardProperty,
     /// The value `pcb.set_property` sets: nanometers or a boolean.
     BoardPropertyValue,
+    /// Board object query text (`docs/design/object-queries.md`), bounded to `MAX_QUERY_BYTES` UTF-8 bytes.
+    BoardQuery,
     /// Optional limit on the full selection, including objects already at the requested value.
     PropertyCap,
     LayerChanges,
@@ -1234,6 +1236,7 @@ impl ParamKind {
             }
             Self::BoardProperty => json!({"type":"string","enum":board::track::property::NAMES}),
             Self::BoardPropertyValue => board::track::property::value_schema(),
+            Self::BoardQuery => json!({"type":"string","maxLength":crate::query::MAX_QUERY_BYTES}),
             Self::PropertyCap => json!({"type":"integer","minimum":0,"maximum":board::track::MAX_TRACKS}),
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
@@ -1852,6 +1855,7 @@ impl ParamKind {
             }
             Self::BoardProperty if value.as_str().is_some_and(|name| board::track::property::NAMES.contains(&name)) => Ok(()),
             Self::BoardPropertyValue if board::track::property::valid_value(value) => Ok(()),
+            Self::BoardQuery if value.as_str().is_some_and(|text| text.len() <= crate::query::MAX_QUERY_BYTES) => Ok(()),
             Self::PropertyCap if value.as_u64().is_some_and(|n| n <= board::track::MAX_TRACKS as u64) => Ok(()),
             Self::LayerChanges
                 if serde_json::from_value::<Vec<board::track::LayerChange>>(value.clone())
@@ -2365,6 +2369,7 @@ impl ParamKind {
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
             Self::BoardProperty => Err("must be width_nm, diameter_nm, drill_nm or locked"),
             Self::BoardPropertyValue => Err("must be a size from 10000 to 10000000 nanometers, or true or false"),
+            Self::BoardQuery => Err("must be a string of at most 16384 UTF-8 bytes"),
             Self::PropertyCap => Err("must be an integer from 0 to 65536"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
             Self::SplitLine => Err("must contain 2–64 bounded vertices"),
@@ -2849,6 +2854,9 @@ impl Command {
         }
         if self.id == STRAIGHTEN_TRACKS {
             schema["oneOf"] = json!([{"required": ["tracks"]}, {"required": ["target"]}]);
+        }
+        if self.id == SET_PROPERTY {
+            schema["oneOf"] = json!([{"required": ["ids"]}, {"required": ["query"]}]);
         }
         if self.id == TUNE_TRACK_LENGTH {
             // An added length alone, a target length with the net (and optional pads) it measures,
@@ -6407,12 +6415,23 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: SET_PROPERTY,
         title: "Set Object Property",
-        summary: "Set one property on tracks and vias in one undo step. Tracks take width_nm; vias take diameter_nm and drill_nm; both take locked. Every listed object must have the property, or nothing changes. Refused if resized copper would join two different nets or a resized object is locked. Returns property_edit counts and each changed object's old and new values. dry_run runs the same checks without editing.",
+        summary: "Set one property on tracks and vias in one undo step. Select targets with ids or a board object query. Tracks take width_nm; vias take diameter_nm and drill_nm; both take locked. Every selected object must have the property, or nothing changes. Refused if resized copper would join two different nets or a resized object is locked. Returns property_edit counts and each changed object's old and new values. dry_run runs the same checks without editing.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
-            Param { name: "ids", required: true, summary: "Unique track segment and via UUIDs from board inspection", kind: ParamKind::TrackIds },
-            Param { name: "property", required: true, summary: "Property to set on every listed object", kind: ParamKind::BoardProperty },
+            Param {
+                name: "ids",
+                required: false,
+                summary: "Unique track segment and via UUIDs from board inspection; give ids or query",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "query",
+                required: false,
+                summary: "Board object expression (docs/design/object-queries.md); give ids or query",
+                kind: ParamKind::BoardQuery,
+            },
+            Param { name: "property", required: true, summary: "Property to set on every selected object", kind: ParamKind::BoardProperty },
             Param {
                 name: "value",
                 required: true,
@@ -13843,6 +13862,9 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
             param.kind.validate(value).map_err(str::to_owned)
         };
         checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))?;
+    }
+    if command.id == SET_PROPERTY && given.contains_key("ids") == given.contains_key("query") {
+        return Err(CommandError::InvalidParams("`pcb.set_property` needs either `ids` or `query`, not both".into()));
     }
     Ok(())
 }

@@ -167,7 +167,9 @@ revision, because separately edited copies of a project can reuse it. If the
 identity inventory changes, results follow it. A result position, a display
 name or a path is never an identity, and a parsed reference or name is a
 selector, not an object ID. Rule-scope resolution, rectangle and
-polygon predicates, deterministic paging and bulk commands remain separate work.
+polygon predicates, deterministic paging and other bulk commands remain separate work
+(`pcb.set_property` accepts this board copper query directly through its `query` parameter;
+see [Set one property on many objects](../automation/headless-mcp.md#set-one-property-on-many-objects)).
 The non-exhaustive expression/predicate/selector enums leave room for those
 predicates without adding a second parser or changing saved documents.
 

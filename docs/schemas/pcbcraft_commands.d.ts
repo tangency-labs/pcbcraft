@@ -5148,15 +5148,22 @@ export interface CommandSignatures {
       "y_nm": number;
     });
   }): unknown;
-  "pcb.set_property"(options: {
+  "pcb.set_property"(options: ({
     "board"?: string;
     "dry_run"?: boolean;
     "expected_revision": number;
-    "ids": Array<string>;
+    "ids"?: Array<string>;
     "max_objects"?: number;
     "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
+    "query"?: string;
     "value": (number | boolean);
-  }): unknown;
+  } & ({
+    "ids": unknown;
+    "query"?: never;
+  } | {
+    "ids"?: never;
+    "query": unknown;
+  }))): unknown;
   "pcb.set_rules"(options: {
     "board": string;
     "expected_revision": number;

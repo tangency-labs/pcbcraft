@@ -128,7 +128,7 @@
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
   attached (`pcb.reshape_tracks`). Properties edits track width and via size, and
   [`pcb.set_property`](../automation/headless-mcp.md#set-one-property-on-many-objects) sets one
-  property on a list of tracks and vias in one undo step. Footprint moves,
+  property on tracks and vias selected by ID list or board object query in one undo step. Footprint moves,
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - On a board with placement dimensions, footprint moves, turns and alignments keep the driving
   and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),

@@ -1,8 +1,10 @@
-//! `pcb.set_property`: one property set to one value over an explicit list of tracks and vias.
+//! `pcb.set_property`: one property set to one value over tracks and vias selected by `ids` or a
+//! board object `query`.
 //!
 //! The edit joins the shared copper preparation, so preview and apply run the same revision, lock,
 //! geometry, short and relation checks as the commands that change one kind of copper.
 use super::*;
+use crate::board::query::{self, ObjectKind};
 
 /// Set one property on every addressed track or via.
 pub const SET_PROPERTY: &str = "pcb.set_property";
@@ -35,6 +37,55 @@ enum Edit {
     ViaLock(usize, bool),
 }
 
+#[derive(Clone, Copy)]
+enum TypedValue {
+    Size(i64),
+    Flag(bool),
+}
+
+fn resolve_edit(property: &str, typed: TypedValue, track: Option<usize>, via: Option<usize>) -> Option<Edit> {
+    match (property, typed, track, via) {
+        ("width_nm", TypedValue::Size(nm), Some(i), _) => Some(Edit::Width(i, nm)),
+        ("diameter_nm", TypedValue::Size(nm), _, Some(i)) => Some(Edit::Diameter(i, nm)),
+        ("drill_nm", TypedValue::Size(nm), _, Some(i)) => Some(Edit::Drill(i, nm)),
+        ("locked", TypedValue::Flag(locked), Some(i), _) => Some(Edit::TrackLock(i, locked)),
+        ("locked", TypedValue::Flag(locked), _, Some(i)) => Some(Edit::ViaLock(i, locked)),
+        _ => None,
+    }
+}
+
+fn query_error(error: query::Error) -> CommandError {
+    use query::Error;
+    match error {
+        Error::Syntax(_) | Error::UnknownValue { .. } | Error::AmbiguousValue { .. } | Error::UnsupportedPredicate { .. } => {
+            CommandError::InvalidParams(error.to_string())
+        }
+        Error::UnknownBoard => CommandError::NotFound(error.to_string()),
+        Error::UnsupportedGeometry | Error::UnsupportedTeardrops => CommandError::Unavailable(error.to_string()),
+    }
+}
+
+fn unsupported_kinds_error(property: &str, tracks: usize, arcs: usize, vias: usize) -> CommandError {
+    let mut parts = Vec::new();
+    for (count, singular, plural) in [(tracks, "track", "tracks"), (arcs, "arc", "arcs"), (vias, "via", "vias")] {
+        if count > 0 {
+            parts.push(format!("{count} {}", if count == 1 { singular } else { plural }));
+        }
+    }
+    let matched = match parts.as_slice() {
+        [one] => one.clone(),
+        [first, second] => format!("{first} and {second}"),
+        _ => parts.join(", "),
+    };
+    let (applies_to, hint) = match property {
+        "width_nm" => ("straight tracks", "add kind = \"track\""),
+        "diameter_nm" | "drill_nm" => ("vias", "add kind = \"via\""),
+        "locked" => ("straight tracks and vias", "add kind != \"arc\""),
+        _ => ("supported copper objects", "filter by kind"),
+    };
+    CommandError::InvalidParams(format!("the query matched {matched}; `{property}` applies only to {applies_to} — {hint}"))
+}
+
 /// Resolve the whole selection before enforcing its cap. Count unchanged objects too, but
 /// include only changes in the detailed report and only resized copper in the short check.
 pub(super) fn set(
@@ -46,32 +97,78 @@ pub(super) fn set(
 ) -> Result<Value, CommandError> {
     let property: String = param(params, "property")?;
     let value = &params["value"];
-    let size = || value.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("`{property}` takes an integer number of nanometers")));
-    let flag = || value.as_bool().ok_or_else(|| CommandError::InvalidParams("`locked` takes true or false".into()));
-    let mut seen = BTreeSet::new();
-    let ids: Vec<Uuid> = param(params, "ids")?;
-    let matched = ids.len();
-    let mut edits = Vec::with_capacity(matched);
-    for id in ids {
-        if !seen.insert(id) {
-            return Err(CommandError::InvalidParams(format!("{id} is listed more than once")));
+    let typed = match property.as_str() {
+        "width_nm" | "diameter_nm" | "drill_nm" => {
+            let nm = value.as_i64().ok_or_else(|| CommandError::InvalidParams(format!("`{property}` takes an integer number of nanometers")))?;
+            TypedValue::Size(nm)
         }
-        let track = tracks.binary_search_by_key(&id, |track| track.id).ok();
-        let via = vias.binary_search_by_key(&id, |via| via.id).ok();
-        let edit = match (property.as_str(), track, via) {
-            ("width_nm", Some(i), _) => Edit::Width(i, size()?),
-            ("diameter_nm", _, Some(i)) => Edit::Diameter(i, size()?),
-            ("drill_nm", _, Some(i)) => Edit::Drill(i, size()?),
-            ("locked", Some(i), _) => Edit::TrackLock(i, flag()?),
-            ("locked", _, Some(i)) => Edit::ViaLock(i, flag()?),
-            (_, None, None) => return Err(CommandError::NotFound(format!("{id} is not a straight track or via on this board"))),
-            (_, track, _) => {
-                let kind = if track.is_some() { "track" } else { "via" };
-                return Err(CommandError::InvalidParams(format!("{id} is a {kind}, which has no `{property}`")));
-            }
-        };
-        edits.push((id, edit));
+        "locked" => TypedValue::Flag(value.as_bool().ok_or_else(|| CommandError::InvalidParams("`locked` takes true or false".into()))?),
+        _ => return Err(CommandError::InvalidParams("`property` must be width_nm, diameter_nm, drill_nm or locked".into())),
+    };
+    let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+    let (has_ids, has_query) = (params.get("ids").is_some(), params.get("query").is_some());
+    if has_ids == has_query {
+        return Err(CommandError::InvalidParams("`pcb.set_property` needs either `ids` or `query`, not both".into()));
     }
+    let edits = if has_ids {
+        let mut seen = BTreeSet::new();
+        let ids: Vec<Uuid> = param(params, "ids")?;
+        let mut edits = Vec::with_capacity(ids.len());
+        for id in ids {
+            if !seen.insert(id) {
+                return Err(CommandError::InvalidParams(format!("{id} is listed more than once")));
+            }
+            let track = tracks.binary_search_by_key(&id, |track| track.id).ok();
+            let via = vias.binary_search_by_key(&id, |via| via.id).ok();
+            let edit = match resolve_edit(&property, typed, track, via) {
+                Some(edit) => edit,
+                None if track.is_none() && via.is_none() => {
+                    return Err(CommandError::NotFound(format!("{id} is not a straight track or via on this board")));
+                }
+                None => {
+                    let kind = if track.is_some() { "track" } else { "via" };
+                    return Err(CommandError::InvalidParams(format!("{id} is a {kind}, which has no `{property}`")));
+                }
+            };
+            edits.push((id, edit));
+        }
+        edits
+    } else {
+        let text: String = param(params, "query")?;
+        let matches = query::evaluate(project, target, &text).map_err(query_error)?;
+        let (mut unsupported_tracks, mut unsupported_arcs, mut unsupported_vias) = (0usize, 0usize, 0usize);
+        let mut edits = Vec::with_capacity(matches.len());
+        for matched in matches {
+            match matched.kind {
+                ObjectKind::Track => {
+                    let index = tracks
+                        .binary_search_by_key(&matched.id, |track| track.id)
+                        .map_err(|_| CommandError::Unavailable("matched track missing from board".into()))?;
+                    if let Some(edit) = resolve_edit(&property, typed, Some(index), None) {
+                        edits.push((matched.id, edit));
+                    } else {
+                        unsupported_tracks += 1;
+                    }
+                }
+                ObjectKind::Via => {
+                    let index = vias
+                        .binary_search_by_key(&matched.id, |via| via.id)
+                        .map_err(|_| CommandError::Unavailable("matched via missing from board".into()))?;
+                    if let Some(edit) = resolve_edit(&property, typed, None, Some(index)) {
+                        edits.push((matched.id, edit));
+                    } else {
+                        unsupported_vias += 1;
+                    }
+                }
+                ObjectKind::Arc => unsupported_arcs += 1,
+            }
+        }
+        if unsupported_tracks > 0 || unsupported_arcs > 0 || unsupported_vias > 0 {
+            return Err(unsupported_kinds_error(&property, unsupported_tracks, unsupported_arcs, unsupported_vias));
+        }
+        edits
+    };
+    let matched = edits.len();
     if let Some(max_objects) = params["max_objects"].as_u64().map(|n| n as usize)
         && matched > max_objects
     {
@@ -106,11 +203,10 @@ pub(super) fn set(
             }
         }
     }
-    let board = project.resolve_board(params.get("board").and_then(Value::as_str))?.board;
     let dry_run = params["dry_run"].as_bool() == Some(true);
     let changed = changes.len();
     Ok(json!({
-        "set_property": {"board": board, "property": property, "changes": changes, "dry_run": dry_run},
+        "set_property": {"board": target.board, "property": property, "changes": changes, "dry_run": dry_run},
         "property_edit": {"matched": matched, "changed": changed, "already_ok": matched - changed, "refused": 0}
     }))
 }

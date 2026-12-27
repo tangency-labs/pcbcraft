@@ -278,3 +278,246 @@ fn a_width_that_joins_two_nets_refuses_the_whole_edit() {
     assert!(error.contains("would connect nets"), "{error}");
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
+
+/// The arguments of one query-driven edit at the current revision.
+fn query_args(s: &Session, query: &str, property: &str, value: impl Into<Value>) -> Value {
+    let value: Value = value.into();
+    json!({"query":query,"property":property,"value":value,"expected_revision":s.revision()})
+}
+
+/// Preview and apply a query-driven edit, checking report parity, counts, and single-step revision.
+fn set_query(s: &mut Session, query: &str, property: &str, value: impl Into<Value>, expected_matched: usize) -> Value {
+    let mut params = query_args(s, query, property, value);
+    let (before, revision) = (s.snapshot().unwrap(), s.revision());
+    params["dry_run"] = json!(true);
+    let preview = s.execute(SET_PROPERTY, &params).unwrap();
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((s.revision(), &preview["revision"]), (revision, &json!(revision)));
+    params["dry_run"] = json!(false);
+    let applied = s.execute(SET_PROPERTY, &params).unwrap();
+    assert_eq!((s.revision(), &applied["revision"]), (revision + 1, &json!(revision + 1)));
+    let report = |dry_run| json!({"board":view(s).target.board,"property":property,"changes":applied["set_property"]["changes"],"dry_run":dry_run});
+    assert_eq!(preview["set_property"], report(true));
+    assert_eq!(applied["set_property"], report(false));
+    let changed = applied["set_property"]["changes"].as_array().unwrap().len();
+    let counts = json!({"matched":expected_matched,"changed":changed,"already_ok":expected_matched-changed,"refused":0});
+    assert_eq!(preview["property_edit"], counts);
+    assert_eq!(applied["property_edit"], counts);
+    applied["set_property"]["changes"].clone()
+}
+
+#[test]
+fn query_selects_tracks_and_vias_by_layer_and_kind_in_one_undo_step() {
+    let (mut s, front_tracks, vias) = fixture();
+    let [front, back]: [Uuid; 2] = copper_layers(&s).try_into().unwrap();
+    let p = |x_nm| Point { x_nm, y_nm: 35_000_000 };
+    route(&mut s, back, &[p(0), p(2_000_000)]).unwrap();
+    let back_track = view(&s).tracks().iter().find(|t| t.layer == back).unwrap().id;
+    let layer_name = |id| view(&s).layers().into_iter().find(|layer| layer.id == id).unwrap().name;
+    let front_query = format!("kind = \"track\" and layer = {}", json!(layer_name(front)));
+
+    let before = s.snapshot().unwrap();
+    let changes = set_query(&mut s, &front_query, "width_nm", 400_000, front_tracks.len());
+    let changed_ids: BTreeSet<_> = changes.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect();
+    let expected_ids: BTreeSet<_> = front_tracks.iter().map(Uuid::to_string).collect();
+    assert_eq!(changed_ids, expected_ids);
+    assert_eq!(view(&s).tracks().iter().find(|t| t.id == back_track).unwrap().width_nm, DEFAULT_WIDTH_NM);
+
+    let after = s.snapshot().unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    crate::assert_same_content(&before, &s.snapshot().unwrap());
+    s.execute("edit.redo", &json!({})).unwrap();
+    crate::assert_same_content(&after, &s.snapshot().unwrap());
+
+    // Repeating the same query edit is a no-op with accurate counts and untouched history.
+    let (revision, undo, redo) = (s.revision(), s.undo.len(), s.redo.len());
+    let repeat = s.execute(SET_PROPERTY, &query_args(&s, &front_query, "width_nm", 400_000)).unwrap();
+    assert_eq!(repeat["property_edit"], json!({"matched":3,"changed":0,"already_ok":3,"refused":0}));
+    assert_eq!(repeat["set_property"]["changes"], json!([]));
+    assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (revision, undo, redo));
+
+    // Querying vias edits via sizes, and querying both tracks and vias edits `locked`.
+    set_query(&mut s, "kind = \"via\"", "diameter_nm", 800_000, vias.len());
+    assert!(view(&s).vias().iter().all(|v| v.diameter_nm == 800_000 && v.drill_nm == 300_000));
+    set_query(&mut s, "kind = \"track\" or kind = \"via\"", "locked", true, front_tracks.len() + 1 + vias.len());
+    assert!(view(&s).tracks().iter().all(|t| t.locked) && view(&s).vias().iter().all(|v| v.locked));
+}
+
+#[test]
+fn query_net_selection_matches_query_board_objects_and_evaluate() {
+    let mut s = routed_fixture();
+    let [front, back]: [Uuid; 2] = copper_layers(&s).try_into().unwrap();
+    let registry = s.project().unwrap().inspect_net_registry().unwrap();
+    let accepted = registry["nets"].as_array().unwrap().iter().find(|row| row["name"] == "ACCEPTED").unwrap();
+    let target_net = json!({"kind":"derived","anchor":accepted["anchor"]});
+    let at = Point { x_nm: -30_000_000, y_nm: -30_000_000 };
+    s.apply(ADD_VIA, &json!({"at":at,"target":target_net,"expected_revision":s.revision()})).unwrap();
+    route(&mut s, front, &[at, Point { x_nm: -27_000_000, y_nm: -30_000_000 }]).unwrap();
+    route(&mut s, back, &[at, Point { x_nm: -32_000_000, y_nm: -30_000_000 }]).unwrap();
+    route(&mut s, front, &[Point { x_nm: 0, y_nm: 30_000_000 }, Point { x_nm: 2_000_000, y_nm: 30_000_000 }]).unwrap();
+
+    let board_target = view(&s).target;
+    let net_query = "kind = \"track\" and net = \"ACCEPTED\"";
+    let via_session = s.query_board_objects(board_target, net_query).unwrap().objects;
+    let via_evaluate = query::evaluate(s.snapshot().unwrap().as_ref(), board_target, net_query).unwrap();
+    assert_eq!(via_evaluate, via_session);
+    assert_eq!(via_session.len(), 2);
+
+    let changes = set_query(&mut s, net_query, "width_nm", 350_000, via_session.len());
+    let changed_ids: Vec<_> = changes.as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap().to_owned()).collect();
+    let expected_ids: Vec<_> = via_session.iter().map(|m| m.id.to_string()).collect();
+    assert_eq!(changed_ids, expected_ids);
+}
+
+#[test]
+fn query_refuses_unsupported_kinds_with_counts_and_allows_supported_kinds_on_arc_board() {
+    let (mut s, tracks, vias) = fixture();
+    let front = copper_layers(&s)[0];
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    Arc::make_mut(&mut project.board).arcs.push(crate::board::arc::ArcTrack {
+        id: Uuid::from_u128(0xabc1),
+        layer: front,
+        width_nm: DEFAULT_WIDTH_NM,
+        center: Point { x_nm: 20_000_000, y_nm: 40_000_000 },
+        start: Point { x_nm: 22_000_000, y_nm: 40_000_000 },
+        end: Point { x_nm: 20_000_000, y_nm: 42_000_000 },
+        direction: crate::board::arc::Direction::Clockwise,
+    });
+    s.open_snapshot(Arc::new(project));
+
+    let width_err = refused_with(&mut s, query_args(&s, "true", "width_nm", 400_000));
+    assert!(width_err.contains("1 arc and 2 vias") && width_err.contains("kind = \"track\""), "{width_err}");
+
+    let dia_err = refused_with(&mut s, query_args(&s, "true", "diameter_nm", 800_000));
+    assert!(dia_err.contains("3 tracks and 1 arc") && dia_err.contains("kind = \"via\""), "{dia_err}");
+
+    let lock_err = refused_with(&mut s, query_args(&s, "true", "locked", true));
+    assert!(lock_err.contains("1 arc") && lock_err.contains("kind != \"arc\""), "{lock_err}");
+
+    // Narrowing to supported kinds succeeds even though an arc exists on the board.
+    set_query(&mut s, "kind = \"track\"", "width_nm", 400_000, tracks.len());
+    assert!(view(&s).tracks().iter().all(|t| t.width_nm == 400_000));
+    set_query(&mut s, "kind != \"arc\"", "locked", true, tracks.len() + vias.len());
+    assert!(view(&s).tracks().iter().all(|t| t.locked) && view(&s).vias().iter().all(|v| v.locked));
+}
+
+#[test]
+fn query_zero_matches_is_noop_and_preserves_redo_while_rejecting_bad_values() {
+    let (mut s, tracks, _) = fixture();
+    let back = copper_layers(&s)[1];
+    let back_name = view(&s).layers().into_iter().find(|layer| layer.id == back).unwrap().name;
+    let empty_query = format!("kind = \"track\" and layer = {}", json!(back_name));
+
+    // Create a redo entry so we verify zero-match query leaves undo and redo intact.
+    set(&mut s, &tracks[..1], "width_nm", 350_000);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (before, revision, undo, redo) = (s.snapshot().unwrap(), s.revision(), s.undo.len(), s.redo.len());
+
+    for dry_run in [true, false] {
+        let mut params = query_args(&s, &empty_query, "width_nm", 400_000);
+        params["dry_run"] = json!(dry_run);
+        params["max_objects"] = json!(0);
+        let reply = s.execute(SET_PROPERTY, &params).unwrap();
+        assert_eq!(reply["revision"], json!(revision));
+        assert_eq!(reply["set_property"]["changes"], json!([]));
+        assert_eq!(reply["set_property"]["dry_run"], json!(dry_run));
+        assert_eq!(reply["property_edit"], json!({"matched":0,"changed":0,"already_ok":0,"refused":0}));
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!((s.revision(), s.undo.len(), s.redo.len()), (revision, undo, redo));
+    }
+
+    // Wrong value type for the property must still fail even when the query matches nothing.
+    assert!(refused_with(&mut s, query_args(&s, &empty_query, "width_nm", true)).contains("integer number of nanometers"));
+    assert!(refused_with(&mut s, query_args(&s, &empty_query, "locked", 400_000)).contains("true or false"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(view(&s).tracks()[0].width_nm, 350_000);
+}
+
+#[test]
+fn query_validation_offsets_byte_limit_cap_revision_and_board() {
+    let (mut s, tracks, _) = fixture();
+    let revision = s.revision();
+
+    // Both `ids` and `query`, or neither, are refused.
+    let both = json!({"ids":tracks,"query":"kind = \"track\"","property":"width_nm","value":400_000,"expected_revision":revision});
+    assert!(refused_with(&mut s, both).contains("either `ids` or `query`"));
+    let neither = json!({"property":"width_nm","value":400_000,"expected_revision":revision});
+    assert!(refused_with(&mut s, neither).contains("either `ids` or `query`"));
+
+    // Syntax and semantic errors keep zero-based UTF-8 byte offsets (including multibyte text).
+    let syntax = refused_with(&mut s, query_args(&s, "kind = @", "width_nm", 400_000));
+    assert!(syntax.contains("byte 7"), "{syntax}");
+    let multibyte = refused_with(&mut s, query_args(&s, "net = \"電源\" and )", "width_nm", 400_000));
+    assert!(multibyte.contains("byte 19"), "{multibyte}");
+    let unknown_layer = refused_with(&mut s, query_args(&s, "layer = \"Missing\"", "width_nm", 400_000));
+    assert!(unknown_layer.contains("byte 0"), "{unknown_layer}");
+
+    // UTF-8 byte cap (16,384 bytes) enforced before tokenization, even when char count is smaller.
+    let too_long_ascii = " ".repeat(crate::query::MAX_QUERY_BYTES + 1);
+    assert!(refused_with(&mut s, query_args(&s, &too_long_ascii, "width_nm", 400_000)).contains("16384 UTF-8 bytes"));
+    let too_long_multibyte = "電".repeat(5_462); // 5462 chars < 16384, but 16386 UTF-8 bytes > 16384
+    assert!(too_long_multibyte.chars().count() < crate::query::MAX_QUERY_BYTES);
+    assert!(too_long_multibyte.len() > crate::query::MAX_QUERY_BYTES);
+    assert!(refused_with(&mut s, query_args(&s, &too_long_multibyte, "width_nm", 400_000)).contains("16384 UTF-8 bytes"));
+
+    // Exact 16,384-byte query is accepted.
+    let exact_query = format!("{}{}", " ".repeat(crate::query::MAX_QUERY_BYTES - "kind = \"track\"".len()), "kind = \"track\"");
+    assert_eq!(exact_query.len(), crate::query::MAX_QUERY_BYTES);
+    let mut exact_params = query_args(&s, &exact_query, "width_nm", 400_000);
+    exact_params["dry_run"] = json!(true);
+    assert_eq!(s.execute(SET_PROPERTY, &exact_params).unwrap()["property_edit"]["matched"], 3);
+
+    // `max_objects` applies to query matches identically to `ids`.
+    let mut capped = query_args(&s, "kind = \"track\"", "width_nm", 400_000);
+    capped["max_objects"] = json!(2);
+    let err = s.execute(SET_PROPERTY, &capped).unwrap_err();
+    assert_eq!(err.code(), crate::error_codes::ErrorCode::CapExceeded);
+    assert_eq!(err.details(), json!({"matched":3,"changed":0,"already_ok":0,"refused":3,"max_objects":2}));
+    assert!(refused_with(&mut s, capped).contains("exceeding max_objects"));
+
+    // Stale revision fails before query evaluation even when the query is malformed.
+    let mut stale = query_args(&s, "kind = @", "width_nm", 400_000);
+    stale["expected_revision"] = json!(revision - 1);
+    let stale_err = s.execute(SET_PROPERTY, &stale).unwrap_err();
+    assert_eq!(stale_err.code(), crate::error_codes::ErrorCode::StaleRevision);
+
+    // Unknown board UUID is refused cleanly.
+    let mut unknown_board = query_args(&s, "kind = \"track\"", "width_nm", 400_000);
+    unknown_board["board"] = json!(Uuid::from_u128(7));
+    assert!(refused_with(&mut s, unknown_board).contains("board"));
+}
+
+#[test]
+fn query_refuses_teardrops_and_unsupported_pad_geometry() {
+    use crate::board::{
+        compound_pad::{Anchor, CompoundPad},
+        definition::PadShape,
+        teardrop::{UNSUPPORTED, tests::regeneration::checked_site},
+    };
+
+    let (mut s, _) = checked_site();
+    for (property, value) in [("width_nm", json!(120_000)), ("locked", json!(true))] {
+        let params = query_args(&s, "kind = \"track\"", property, value);
+        let err = s.execute(SET_PROPERTY, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+        assert_eq!(refused_with(&mut s, params), UNSUPPORTED);
+    }
+
+    let (mut s, _, _) = fixture();
+    let mut project = s.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[0].shape = PadShape::Compound {
+            geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: Vec::new() }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        };
+    }
+    s.open_snapshot(Arc::new(project));
+    let params = query_args(&s, "kind = \"track\"", "width_nm", 400_000);
+    let err = s.execute(SET_PROPERTY, &params).unwrap_err();
+    assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+    assert!(refused_with(&mut s, params).contains("unsupported"));
+}

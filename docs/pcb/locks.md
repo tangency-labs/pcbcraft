@@ -37,7 +37,7 @@ selectable and inspectable, while its size controls are read-only. The shared
 `locked` boolean and at least one track/via UUID. One atomic edit changes only
 lock flags; no-op requests leave revision/history unchanged.
 [`pcb.set_property`](../automation/headless-mcp.md#set-one-property-on-many-objects) with
-`"property": "locked"` makes the same edit from one list of track and via UUIDs.
+`"property": "locked"` makes the same edit from a list of track and via UUIDs or a board object query.
 
 An edit fails as a whole if it would change or delete any existing locked track
 or via. This includes positions, track ends/layers/widths, via diameters/drills,
