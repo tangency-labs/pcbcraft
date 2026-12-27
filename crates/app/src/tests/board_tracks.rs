@@ -4023,7 +4023,15 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
             // Alternate Space and Enter to fold via the still-focused Collapse all button.
             h.key_press(if index % 2 == 0 { Key::Space } else { Key::Enter });
             h.run();
-            assert!(h.get_by_label("Collapse all").is_focused());
+            assert!(
+                h.get_by_label("Collapse all").is_focused(),
+                "back={back} index={index} focused={:?} wants_kb={} has_fold_focus={} drc_focused={:?} offset={:?}",
+                h.ctx.memory(|m| m.focused()),
+                h.ctx.egui_wants_keyboard_input(),
+                h.state().views.active.board.drc.has_fold_control_focus(&h.ctx),
+                h.state().views.active.board.drc.focused(),
+                h.state().views.active.board.drc.report().map(|r| r.offset),
+            );
             assert!(h.ctx.egui_wants_keyboard_input());
             h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
             h.run();
