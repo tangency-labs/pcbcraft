@@ -23,6 +23,7 @@ fn rect_mm(left: i64, right: i64, top: i64, bottom: i64) -> [Point; 4] {
 /// Build a real 2-layer board with:
 /// - Top pour split into Connected (left pad), Floating (middle orphan), and Split (right pad)
 /// - Bottom pour on the same net with a floating copper island
+///
 /// Returns `(harness, top_layer, bottom_layer, primary_zone)`.
 fn mixed_multilayer_board() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
     let mut h = crate::tests::board_fill::board();

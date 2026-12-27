@@ -213,15 +213,15 @@ fn bounds_sort_key(bounds: [f64; 4]) -> (i64, i64, i64, i64) {
     (top.round() as i64, left.round() as i64, bottom.round() as i64, right.round() as i64)
 }
 
-/// Build board-wide counts, per-pour counts, and the deterministically ordered list of flagged
-/// retained copper patches from one exact completed `Fill` result.
+/// Build board-wide counts and the deterministically ordered list of flagged retained copper
+/// patches from one exact completed `Fill` result.
 pub(crate) fn build_island_review(
     view: BoardView<'_>,
     fill: &Fill,
     authority: &FillAuthority,
     net_names: &BTreeMap<Uuid, String>,
     appearance: &crate::board_appearance::Appearance,
-) -> (IslandCounts, BTreeMap<PourKey, IslandCounts>, Vec<IslandReviewEntry>) {
+) -> (IslandCounts, Vec<IslandReviewEntry>) {
     let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
     let layer_info: BTreeMap<Uuid, (usize, String, Color32)> = copper_layers
         .iter()
@@ -231,7 +231,6 @@ pub(crate) fn build_island_review(
     let zone_priorities: BTreeMap<Uuid, u16> = view.zones().iter().map(|zone| (zone.id, zone.options.priority)).collect();
 
     let mut total_counts = IslandCounts::default();
-    let mut per_pour_counts: BTreeMap<PourKey, IslandCounts> = BTreeMap::new();
     let mut entries = Vec::new();
 
     for (zone_index, zone_fill) in fill.zones.iter().enumerate() {
@@ -242,7 +241,6 @@ pub(crate) fn build_island_review(
         let net = net_names.get(&zone_fill.net).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(zone_fill.net));
         let simple = zone_fill.id.simple().to_string();
         let pour_label = format!("P{priority} · #{}", &simple[..6]);
-        let pour_counts = per_pour_counts.entry(key).or_default();
 
         for (island_index, island) in zone_fill.islands.iter().enumerate() {
             let connectivity = fill.island_connectivity(zone_index, island_index).unwrap_or(IslandConnectivity {
@@ -256,7 +254,6 @@ pub(crate) fn build_island_review(
                 group_vias: 0,
             });
             total_counts.observe(connectivity);
-            pour_counts.observe(connectivity);
             if connectivity.status == IslandStatus::Connected {
                 continue;
             }
@@ -295,7 +292,7 @@ pub(crate) fn build_island_review(
         )
     });
 
-    (total_counts, per_pour_counts, entries)
+    (total_counts, entries)
 }
 
 /// Step forward or backward through a list of length `len`, visiting every element once in

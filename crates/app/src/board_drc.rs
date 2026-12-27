@@ -694,7 +694,7 @@ impl Drc {
                                                         egui::Role::Button,
                                                         ui.is_enabled(),
                                                         selected,
-                                                        &entry.accessible_label(unit),
+                                                        entry.accessible_label(unit),
                                                     )
                                                 });
                                                 automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));

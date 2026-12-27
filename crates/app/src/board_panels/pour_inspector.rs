@@ -225,7 +225,6 @@ struct Cache {
     net_names: BTreeMap<Uuid, String>,
     metrics: BTreeMap<PourKey, ZoneMetrics>,
     island_counts: IslandCounts,
-    per_pour_islands: BTreeMap<PourKey, IslandCounts>,
     islands: Vec<IslandReviewEntry>,
     overview: OverviewCache,
 }
@@ -355,12 +354,7 @@ impl State {
 
     /// Current cached island counts (zeroed when fill is not ready).
     pub(crate) fn island_counts(&self) -> IslandCounts {
-        self.cache.as_ref().map_or_default(|cache| cache.island_counts)
-    }
-
-    /// Per-pour cached island counts for the current fill.
-    pub(crate) fn pour_island_counts(&self, key: PourKey) -> IslandCounts {
-        self.cache.as_ref().and_then(|cache| cache.per_pour_islands.get(&key).copied()).unwrap_or_default()
+        self.cache.as_ref().map_or(IslandCounts::default(), |cache| cache.island_counts)
     }
 
     /// Current cached flagged island review entries in deterministic board order.
@@ -535,25 +529,23 @@ impl State {
                     }
                 }
             }
-            let (fill_state, metrics, island_counts, per_pour_islands, islands, authority) = if !fill_enabled {
-                (FillState::Unfilled, BTreeMap::new(), IslandCounts::default(), BTreeMap::new(), Vec::new(), None)
+            let (fill_state, metrics, island_counts, islands, authority) = if !fill_enabled {
+                (FillState::Unfilled, BTreeMap::new(), IslandCounts::default(), Vec::new(), None)
             } else {
                 match (&filled, &live_authority, &ready_fill) {
-                    (None, _, _) => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), BTreeMap::new(), Vec::new(), None),
+                    (None, _, _) => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), Vec::new(), None),
                     (Some(Err(message)), _, _) => {
-                        (FillState::Unavailable(message.clone()), BTreeMap::new(), IslandCounts::default(), BTreeMap::new(), Vec::new(), None)
+                        (FillState::Unavailable(message.clone()), BTreeMap::new(), IslandCounts::default(), Vec::new(), None)
                     }
                     (Some(Ok(_)), Some(authority), Some(fill)) => match summarize_fill(view, fill) {
                         Ok(list) => {
                             let map = list.into_iter().map(|item| (PourKey { zone: item.id, layer: item.layer }, item)).collect();
-                            let (counts, per_pour, entries) = islands::build_island_review(view, fill, authority, &net_names, appearance);
-                            (FillState::Ready, map, counts, per_pour, entries, Some(authority.clone()))
+                            let (counts, entries) = islands::build_island_review(view, fill, authority, &net_names, appearance);
+                            (FillState::Ready, map, counts, entries, Some(authority.clone()))
                         }
-                        Err(message) => {
-                            (FillState::Unavailable(message), BTreeMap::new(), IslandCounts::default(), BTreeMap::new(), Vec::new(), None)
-                        }
+                        Err(message) => (FillState::Unavailable(message), BTreeMap::new(), IslandCounts::default(), Vec::new(), None),
                     },
-                    _ => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), BTreeMap::new(), Vec::new(), None),
+                    _ => (FillState::Pending, BTreeMap::new(), IslandCounts::default(), Vec::new(), None),
                 }
             };
             let overview = build_overview_cache(view, ready_fill.as_deref());
@@ -568,7 +560,6 @@ impl State {
                 net_names,
                 metrics,
                 island_counts,
-                per_pour_islands,
                 islands,
                 overview,
             });
@@ -1173,9 +1164,7 @@ impl crate::PcbApp {
         let bounds = Rect::from_two_pos(a, b);
         self.views.active.board.drc.clear_deferred_frame_hint();
         if bounds.is_finite() {
-            let deferred = if layout_changed {
-                self.views.active.camera.request_frame(bounds)
-            } else if !self.views.active.camera.frame_bounds(bounds) {
+            let deferred = if layout_changed || !self.views.active.camera.frame_bounds(bounds) {
                 self.views.active.camera.request_frame(bounds)
             } else {
                 false
@@ -2342,7 +2331,6 @@ pub(crate) mod tests {
                 net_names: BTreeMap::new(),
                 metrics: BTreeMap::new(),
                 island_counts: IslandCounts::default(),
-                per_pour_islands: BTreeMap::new(),
                 islands: Vec::new(),
                 overview,
             }),
