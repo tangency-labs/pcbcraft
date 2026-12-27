@@ -783,7 +783,11 @@ impl State {
                                 Some(row) => format!("Board overview: highlighting {} on {}", row.net, row.layer),
                                 None => "Board overview: no pour selected".to_owned(),
                             };
-                            let overview_height = (height * 0.36).min(ui.available_width()).min(height - 260.0).max(84.0);
+                            let overview_height = if self.islands_expanded {
+                                (height * 0.20).min(ui.available_width()).min((height - 260.0).max(56.0)).clamp(56.0, 96.0)
+                            } else {
+                                (height * 0.36).min(ui.available_width()).min(height - 260.0).max(84.0)
+                            };
                             let ov_data = chrome::Overview {
                                 bounds: overview.bounds,
                                 outlines: &overview.outlines,
@@ -856,7 +860,7 @@ impl State {
                             }
                         };
                         let rows_max_height = if self.islands_expanded {
-                            (height - overview_shown_height - 280.0).clamp(64.0, 140.0)
+                            (height * 0.22).clamp(52.0, 96.0)
                         } else {
                             (height - overview_shown_height - 190.0).max(72.0)
                         };
@@ -896,6 +900,9 @@ impl State {
                                 automation::publish(ui, &toggle_btn, format!("{scope}:islands:toggle"));
                                 if toggle_btn.clicked() {
                                     self.islands_expanded = !self.islands_expanded;
+                                }
+                                if self.islands_expanded && self.scroll_to_island.is_some() {
+                                    toggle_btn.scroll_to_me(Some(egui::Align::TOP));
                                 }
                                 if counts.indirect_connected > 0 {
                                     ui.label(shell::dim(format!(

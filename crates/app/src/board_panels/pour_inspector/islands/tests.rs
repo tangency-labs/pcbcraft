@@ -487,11 +487,12 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(vis[0].x_nm <= top_entries[0].location.x_nm && top_entries[0].location.x_nm <= vis[1].x_nm);
     assert!(vis[0].y_nm <= top_entries[0].location.y_nm && top_entries[0].location.y_nm <= vis[1].y_nm);
 
-    // Narrow layout: panels cover the narrow canvas -> defers frame with cue, then frames outside
-    // panels once widened!
+    // Narrow layout (Compact style, matching DRC's narrow-pane test): panels cover the entire
+    // narrow canvas -> defers frame with cue, then frames outside panels once widened!
     h.state_mut().views.active.camera.set_mirrored(false);
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
     run_drc_to_completion(&mut h);
-    h.set_size(egui::vec2(240.0, 420.0));
+    h.set_size(egui::vec2(260.0, 420.0));
     h.run();
     assert!(h.state_mut().focus_pour_island(top_entries[1].target.clone(), true));
     h.run();
