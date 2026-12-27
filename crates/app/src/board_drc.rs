@@ -387,11 +387,13 @@ fn group_controls(
         return false;
     }
     let mut changed = false;
-    ui.push_id(("board_drc_group_controls", view.0), |ui| {
+    let controls_id = ui.make_persistent_id(("board_drc_group_controls", view.0));
+    ui.scope_builder(egui::UiBuilder::new().scope_id(controls_id), |ui| {
         ui.horizontal_wrapped(|ui| {
             for (title, id, collapse) in [("Expand all", "expand_all", false), ("Collapse all", "collapse_all", true)] {
                 let handle = format!("board_drc:{}:{id}", view.0);
-                let response = ui.push_id(&handle, |ui| controls::named_button(ui, true, title, &handle)).inner;
+                let button = egui::UiBuilder::new().scope_id(controls_id.with(&handle));
+                let response = ui.scope_builder(button, |ui| controls::named_button(ui, true, title, &handle)).inner;
                 fold_controls.push(response.id);
                 if response.clicked() {
                     changed = true;

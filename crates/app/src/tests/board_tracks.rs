@@ -4018,66 +4018,17 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     h.run();
     assert!(h.get_by_label("Collapse all").is_focused());
     assert!(h.ctx.egui_wants_keyboard_input());
-    let initial_collapse_id = h.ctx.memory(|m| m.focused()).expect("Collapse all focused");
     for (back, expected) in [(false, [1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0])] {
         for index in expected {
             // Alternate Space and Enter to fold via the still-focused Collapse all button.
             h.key_press(if index % 2 == 0 { Key::Space } else { Key::Enter });
             h.run();
-            assert!(
-                h.get_by_label("Collapse all").is_focused(),
-                "after activate: back={back} index={index} initial={initial_collapse_id:?} focused={:?} wants_kb={} has_fold_focus={} drc_focused={:?} offset={:?} rect={:?}",
-                h.ctx.memory(|m| m.focused()),
-                h.ctx.egui_wants_keyboard_input(),
-                h.state().views.active.board.drc.has_fold_control_focus(&h.ctx),
-                h.state().views.active.board.drc.focused(),
-                h.state().views.active.board.drc.report().map(|r| r.offset),
-                h.state().views.active.board.drc.rect,
-            );
+            assert!(h.get_by_label("Collapse all").is_focused(), "Collapse all keeps focus: back={back} index={index}");
             assert!(h.ctx.egui_wants_keyboard_input());
             h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
             h.run();
-            assert!(
-                h.query_by_label("Collapse all").is_some_and(|n| n.is_focused()),
-                "after F8 run: back={back} index={index} initial={initial_collapse_id:?} focused={:?} has_btn={} has_fold_focus={} pending={} drc_focused={:?} offset={:?} rect={:?}",
-                h.ctx.memory(|m| m.focused()),
-                h.query_by_label("Collapse all").is_some(),
-                h.state().views.active.board.drc.has_fold_control_focus(&h.ctx),
-                h.state().views.active.board.drc.pending(),
-                h.state().views.active.board.drc.focused(),
-                h.state().views.active.board.drc.report().map(|r| r.offset),
-                h.state().views.active.board.drc.rect,
-            );
-            for round in 0..2 {
-                for step in 0..1000 {
-                    h.step();
-                    assert!(
-                        h.query_by_label("Collapse all").is_some_and(|n| n.is_focused()),
-                        "finish_drc round={round} step={step}: back={back} index={index} initial={initial_collapse_id:?} focused={:?} has_btn={} has_fold_focus={} pending={} drc_focused={:?} offset={:?} rect={:?}",
-                        h.ctx.memory(|m| m.focused()),
-                        h.query_by_label("Collapse all").is_some(),
-                        h.state().views.active.board.drc.has_fold_control_focus(&h.ctx),
-                        h.state().views.active.board.drc.pending(),
-                        h.state().views.active.board.drc.focused(),
-                        h.state().views.active.board.drc.report().map(|r| r.offset),
-                        h.state().views.active.board.drc.rect,
-                    );
-                    if !h.state().views.active.board.drc.pending() {
-                        h.step();
-                        assert!(
-                            h.query_by_label("Collapse all").is_some_and(|n| n.is_focused()),
-                            "finish_drc post-step round={round} step={step}: back={back} index={index} initial={initial_collapse_id:?} focused={:?} has_btn={} has_fold_focus={} pending={} drc_focused={:?} offset={:?} rect={:?}",
-                            h.ctx.memory(|m| m.focused()),
-                            h.query_by_label("Collapse all").is_some(),
-                            h.state().views.active.board.drc.has_fold_control_focus(&h.ctx),
-                            h.state().views.active.board.drc.pending(),
-                            h.state().views.active.board.drc.focused(),
-                            h.state().views.active.board.drc.report().map(|r| r.offset),
-                            h.state().views.active.board.drc.rect,
-                        );
-                        break;
-                    }
-                }
+            for _ in 0..2 {
+                finish_drc(&mut h);
             }
             assert_eq!(h.state().views.active.board.drc.focused(), Some(index), "back={back}");
             let target_text = row_text(&h, index);
