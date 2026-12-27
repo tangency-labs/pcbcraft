@@ -2079,6 +2079,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
                 assert_eq!(props.remove("side"), Some(json!({"type":"string","enum":["front","back"]})));
             }
+            // Continue a publisher-note review (#312); the original preview parameters remain unchanged.
+            crate::library::sources::PREVIEW_ADOPTION => {
+                assert_eq!(props.remove("note_offset"), Some(json!({"type":"integer","minimum":0,"maximum":u32::MAX})));
+                assert_eq!(props.remove("preview"), Some(json!({"type":"string","pattern":"^[0-9a-f]{64}$"})));
+            }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
                 // Optional captured symbol for the pin-table re-import difference preview.
