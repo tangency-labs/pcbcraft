@@ -836,7 +836,7 @@ applies to.
 | `symbol.contact.mixed` | Terminals share one pin position in a unit of a transported symbol (`pcbcraft-symbol/7` and later) but do not belong together: they have different names or different electrical types, for example a `power_out` with a `power_in`. The measured count is the number of groups the contact joins. Terminals with the same name and electrical type form one group and stay silent whatever their pin numbers, such as GND pins 1, 2 and 3; unnamed terminals of one type form one group of their own. |
 | `pad.annular_ring.plated` | A plated through-hole land leaves less than 0.050 mm of copper around its circular drill or slot on an external face (IPC-2221A 2003, 9.1.2, Table 9-2, external supported hole). |
 | `hole.annular_ring.non_plated` | A land whose copper contains the centre of a non-plated hole leaves less than 0.150 mm around it (IPC-2221A 2003, 9.1.2, Table 9-2, external unsupported hole). |
-| `pad.paste.area_ratio` | A resolved paste aperture has an area ratio of 0.66 or less, including an explicit paste override or windowed paste opening on either side of a pad (IPC-7525 May 2000, 3.2.1.1). |
+| `pad.paste.area_ratio` | A resolved paste aperture on either side of a pad has an area ratio at or below the configured threshold (default 0.66, IPC-7525 May 2000, 3.2.1.1). One finding per pad reports the lowest failing ratio. |
 | `footprint.courtyard.missing` | A footprint with pads has no closed, positive-area courtyard outline, whether or not `courtyard_required` is set (IPC-7351 2005, 3.1.5.4). |
 | `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
 | `pad.silkscreen.overlap` | Exposed mounting-side copper overlaps footprint silkscreen ink (IPC-2221A 2003, 4.6). |
@@ -845,8 +845,8 @@ applies to.
 
 The checker compares before rounding down reported rings to whole nanometres
 and ratios to thousandths. An annular ring exactly at its minimum passes;
-the paste area ratio must exceed 0.66 (`exclusive_min` in the report). A plated
-ring is the shortest distance from the drill edge or the slot outline
+the paste area ratio must exceed its limit (`exclusive_min` in the report).
+A plated ring is the shortest distance from the drill edge or the slot outline
 (including its ends) to each external land outline (including format-8
 `opposite_copper` and format-9 external copper overrides). A non-plated ring is
 the copper from the hole edge to the nearest point of the land outline,

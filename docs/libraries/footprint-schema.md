@@ -675,9 +675,9 @@ stored displacement.
 
 ### Paste coverage
 
-`library.check` checks thermal-pad paste coverage and split paste-window
-stencil release using exact copper and aperture areas (never bounding-box
-approximations) in fixed-point arithmetic:
+`library.check` uses the copper and aperture contours, not their bounding
+boxes. It uses fixed-point formulas for rectangles, rounded rectangles,
+circles and ovals, and floating-point geometry for more complex shapes.
 
 - **Exposed-pad coverage (`paste.pad.coverage`):** By default, the checker
   flags an exposed pad when its total mounting-side paste coverage falls
@@ -689,12 +689,12 @@ approximations) in fixed-point arithmetic:
   (the single largest component-side pad with copper area at least `1 mm²` and
   at least twice the next largest pad) and records `exposed_pad_basis` as
   `"largest_pad_heuristic"` (or `"explicit"` when supplied).
-- **Aperture area ratio (`pad.paste.area_ratio`):** For every resolved paste
-  aperture (including explicit split windows in
-  `pad_stack.mounting_paste_openings`), the checker computes the stencil
-  aperture area ratio `area / (perimeter × thickness)` (rounded down in
-  thousandths, `per_mille`) and flags apertures at or below **0.660**
-  (`660` `per_mille`, `exclusive_min`), following the general stencil design
+- **Aperture area ratio (`pad.paste.area_ratio`):** The checker measures
+  `area / (perimeter × thickness)` for resolved apertures on both faces,
+  including split paste windows. It compares before rounding and reports
+  the lowest failing ratio per pad, rounded down to thousandths (`per_mille`).
+  By default, ratios at or below **0.660** fail (`660` `per_mille`,
+  `exclusive_min`), following the general stencil design
   guideline of greater than 0.66 for area ratio in IPC-7525 (May 2000)
   §3.2.1.1 (thermal-pad stencil context in IPC-7093 §7.2.4.2). The default
   stencil foil thickness of **0.125 mm** (`125_000` nm, inside the IPC-7525
