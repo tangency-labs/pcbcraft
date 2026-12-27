@@ -357,19 +357,33 @@ fn truncation_marker(value: &Value) -> Value {
     json!({"truncated": true, "bytes": value.to_string().len()})
 }
 
+fn is_property_counts(value: &Value) -> bool {
+    value.as_object().is_some_and(|map| map.len() == 4) && ["matched", "changed", "already_ok", "refused"].iter().all(|&key| value[key].is_u64())
+}
+
+fn is_property_truncation_marker(value: &Value) -> bool {
+    value.as_object().is_some_and(|obj| obj.len() == 3)
+        && value["truncated"] == true
+        && value["bytes"].is_u64()
+        && value.get("property_edit").is_some_and(is_property_counts)
+}
+
+fn is_step_result_marker(property: bool, value: &Value) -> bool {
+    is_truncation_marker(value) || (property && is_property_truncation_marker(value))
+}
+
 /// Keep the engine's fixed-size property counts when the MCP envelope forces a second
 /// truncation. Custom backends must not be able to smuggle unbounded data through the marker.
 fn step_result_marker(property: bool, result: &Value, bytes: usize) -> Value {
+    if is_step_result_marker(property, result) {
+        return result.clone();
+    }
     let mut marker = json!({"truncated": true, "bytes": bytes});
     if property
         && let Some(counts) = result.get("property_edit")
-        && counts.as_object().is_some_and(|map| map.len() == 4)
-        && ["matched", "changed", "already_ok", "refused"].iter().all(|&key| counts[key].is_u64())
+        && is_property_counts(counts)
     {
         marker["property_edit"] = counts.clone();
-        if result["truncated"] == true && result["bytes"].is_u64() {
-            marker["bytes"] = result["bytes"].clone();
-        }
     }
     marker
 }
@@ -494,8 +508,14 @@ fn bound_step_entry(step: &mut Value, compact_error: bool) {
             bounded.insert(flag.into(), kept);
         }
     }
+    let property = map.get("command").and_then(Value::as_str) == Some(pcbcraft_engine::SET_PROPERTY);
     if let Some(result) = map.get("result") {
-        let kept = if is_truncation_marker(result) || result.to_string().len() <= 48 { result.clone() } else { truncation_marker(result) };
+        let kept = if is_step_result_marker(property, result) {
+            result.clone()
+        } else {
+            let bytes = result.to_string().len();
+            if bytes <= 48 { result.clone() } else { step_result_marker(property, result, bytes) }
+        };
         bounded.insert("result".into(), kept);
     }
     if let Some(mut error) = map.get("error").cloned() {
@@ -532,7 +552,7 @@ fn enforce_step_payload_limits(body: &mut Value, is_error: bool) {
         };
         let property = map.get("command").and_then(Value::as_str) == Some(pcbcraft_engine::SET_PROPERTY);
         if let Some(result) = map.get_mut("result")
-            && !is_truncation_marker(result)
+            && !is_step_result_marker(property, result)
         {
             let bytes = result.to_string().len();
             if bytes > BATCH_STEP_RESULT_LIMIT {
@@ -594,7 +614,7 @@ fn batch_reply(result: Result<(Value, Vec<Value>), Failure>) -> Value {
         for step in steps.iter_mut().rev() {
             let property = step["command"] == pcbcraft_engine::SET_PROPERTY;
             let Some(result) = step.get_mut("result") else { continue };
-            if is_truncation_marker(result) {
+            if is_step_result_marker(property, result) {
                 continue;
             }
             let raw = result.to_string();

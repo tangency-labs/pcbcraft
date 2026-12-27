@@ -567,6 +567,72 @@ fn batch_caps_custom_backend_oversized_error_message_details_and_non_step_fields
         assert_eq!(result["property_edit"], counts);
     }
 
+    // Final step-entry compaction keeps valid property_edit counts and original byte sizes on
+    // retained pcb.set_property steps while stripping oversized sibling step metadata and refusing
+    // arbitrary third keys or non-property commands.
+    let oversized_property_result = json!({
+        "revision": 2,
+        "set_property": {"board": "b", "property": "width_nm", "changes": "x".repeat(5_000), "dry_run": false},
+        "property_edit": counts
+    });
+    let oversized_property_bytes = oversized_property_result.to_string().len();
+    assert!(oversized_property_bytes > MAX_STEP_RESULT_BYTES);
+    let compacted = run(Ok((
+        json!({
+            "revision": 2,
+            "committed": true,
+            "steps": [
+                {
+                    "index": 0,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": oversized_property_result,
+                    "extra_step_payload": "p".repeat(300_000)
+                },
+                {
+                    "index": 1,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 12_345, "property_edit": counts},
+                    "extra_step_payload": "q".repeat(100)
+                },
+                {
+                    "index": 2,
+                    "command": INSPECT_SHEET,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 9_999, "property_edit": counts}
+                },
+                {
+                    "index": 3,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 9_999, "smuggled": "s".repeat(100)}
+                },
+                {
+                    "index": 4,
+                    "command": pcbcraft_engine::SET_PROPERTY,
+                    "ok": true,
+                    "result": {"truncated": true, "bytes": 9_999, "property_edit": {"matched": 1, "changed": 1, "already_ok": 0, "refused": 0, "extra": 1}}
+                }
+            ]
+        }),
+        Vec::new(),
+    )));
+    assert!(compacted.to_string().len() <= MAX_BATCH_REPLY_BYTES);
+    let compacted_body = body(&compacted);
+    let compacted_steps = compacted_body["steps"].as_array().unwrap();
+    assert_eq!(compacted_steps.len(), 5);
+    assert!(compacted_steps[0].get("extra_step_payload").is_none());
+    assert_eq!(compacted_steps[0]["result"], json!({"truncated": true, "bytes": oversized_property_bytes, "property_edit": counts}));
+    assert!(compacted_steps[1].get("extra_step_payload").is_none());
+    assert_eq!(compacted_steps[1]["result"], json!({"truncated": true, "bytes": 12_345, "property_edit": counts}));
+    for idx in [2, 3, 4] {
+        let result = compacted_steps[idx]["result"].as_object().unwrap();
+        assert_eq!(result.len(), 2, "step {idx} must collapse to a plain two-key marker: {result:?}");
+        assert_eq!(result["truncated"], true);
+        assert!(result["bytes"].is_u64());
+    }
+
     // 1. Oversized top-level error message (heavily escaped quotes) with valid step identities.
     let mut details = serde_json::Map::new();
     details.insert("committed".into(), json!(false));
