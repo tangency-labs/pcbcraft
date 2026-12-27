@@ -1188,7 +1188,7 @@ impl Drc {
                     if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
                         self.waiver = None;
                         scroll_to = Some(index);
-                        self.reveal = Some(Reveal { index, awaiting_focus: true, scroll_inner: true, remaining: 3 });
+                        self.reveal = Some(Reveal { index, awaiting_focus: true, scroll_inner: false, remaining: 5 });
                         action = Action::Focus { at: row.at, board: ran.source.target(), index };
                     } else {
                         // A backwards wrap from the first page may not have a last-page cursor
@@ -1337,12 +1337,14 @@ impl Drc {
                     if let Some(row_rect) = shown.inner {
                         let inner_ok = vertically_visible(row_rect, shown.inner_rect);
                         let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
-                        let outer_ok = vertically_visible(row_rect, outer_clip.intersect(shown.inner_rect))
-                            && (!inner_fits || vertically_visible(shown.inner_rect, outer_clip));
+                        let outer_aligned = !inner_fits || vertically_visible(shown.inner_rect, outer_clip);
+                        let outer_ok = vertically_visible(row_rect, outer_clip.intersect(shown.inner_rect)) && outer_aligned;
                         if inner_ok && outer_ok {
                             self.reveal = None;
                         } else {
-                            reveal.scroll_inner = !inner_ok;
+                            // Only scroll the inner list once its viewport sits inside the outer
+                            // clip; otherwise egui scrolls against the clipped outer bounds.
+                            reveal.scroll_inner = !inner_ok && outer_aligned;
                             let target = if inner_fits || !inner_ok { shown.inner_rect } else { row_rect };
                             if !vertically_visible(target, outer_clip) {
                                 ui.scroll_to_rect(target, Some(egui::Align::Center));
