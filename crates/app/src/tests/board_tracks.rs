@@ -3847,12 +3847,14 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     let owner = h.state().views.active.id();
     h.state_mut().views.open_at(owner, Some(pcbcraft_chrome::editor::DockSide::Right)).unwrap();
     h.state_mut().views.bind(owner);
-    h.set_size(egui::vec2(760., 460.));
+    h.set_size(egui::vec2(800., 560.));
     h.run();
 
     h.state_mut().run_drc();
     finish_drc(&mut h);
     h.run();
+    let canvas = h.state().views.active.board.drc.canvas;
+    assert!(h.state().views.active.board.drc.lower_strip(canvas).is_some(), "expected narrow lower strip: {canvas:?}");
 
     let heading = "Annular ring · Error · 6 matches";
     let (first_text, last_index, last_text) = {
@@ -3868,8 +3870,14 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     let fold_rings = |h: &mut Harness<'_, PcbApp>, context: &str| {
         h.get_by_label(heading).scroll_to_me();
         h.run();
+        let drc_rect = h.state().views.active.board.drc.rect;
+        let heading_rect = h.get_by_label(heading).rect();
         click(h, heading);
-        assert!(h.query_by_label(&first_text).is_none(), "{context}: first via row still visible after folding");
+        assert!(
+            h.query_by_label(&first_text).is_none(),
+            "{context}: first via row still visible after folding (drc={drc_rect:?}, heading={heading_rect:?}, visible={:?})",
+            painted_visible_texts(h, drc_rect)
+        );
         assert!(h.query_by_label(&last_text).is_none(), "{context}: last via row still visible after folding");
     };
     let assert_row_painted = |h: &Harness<'_, PcbApp>, expected: &str, context: &str| {
