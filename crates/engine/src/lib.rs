@@ -2836,6 +2836,7 @@ impl Command {
     /// (and optional `from`/`to`), or `group` with `member`. `pcb.tune_pair_length` takes
     /// `add_length_nm` alone, `target_length_nm` alone, or `group` with `member`.
     /// `pcb.route_pair` takes both end pads or neither.
+    /// `pcb.export_assembly` uses the single-board subset of the fabrication configuration.
     /// `pcb.estimate_impedance` takes either `track` alone or `side` with `width_nm`.
     /// `comment.add` takes `sheet` or `board` but not both, and needs `at` without an object or
     /// for a net.
@@ -2846,6 +2847,12 @@ impl Command {
         let mut params: Map<String, Value> = included()
             .map(|p| {
                 let mut schema = p.kind.schema();
+                if self.id == EXPORT_ASSEMBLY && p.name == "configuration" {
+                    // The object arm is closed, so omitting panel also forbids it in JSON Schema.
+                    if let Some(properties) = schema["oneOf"][1]["properties"].as_object_mut() {
+                        properties.remove("panel");
+                    }
+                }
                 schema["description"] = json!(p.summary);
                 (p.name.to_owned(), schema)
             })
@@ -8010,7 +8017,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "configuration",
                 required: false,
-                summary: "Pass the same fabrication configuration to use its board, selected outline layers and origin for placement coordinates",
+                summary: "Pass a single-board fabrication configuration without a panel to use its board, selected outline layers and origin for placement coordinates",
                 kind: ParamKind::OutputRecipeContent,
             },
             Param {
@@ -8216,7 +8223,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::fabrication::review::connectivity::CHECK_CONNECTIVITY,
         title: "Check Fabrication Connectivity",
-        summary: "Check that a fabrication package connects the pads the schematic nets require, through the board's accepted footprint-to-pad mapping. Contact is read from the package's Gerber copper, board profile and Excellon drill geometry: plated holes join layers, non-plated holes and profile cut-outs remove copper, and X2 pin attributes only identify pads. Returns verdict match, mismatch or incomplete, with opens, shorts, missing pads and why evidence is incomplete (a missing required file, schematic and board out of sync, or unsupported geometry). Edits nothing.",
+        summary: "Check that a fabrication package connects the pads the schematic nets require, through the board's accepted footprint-to-pad mapping. Contact is read from the package's Gerber copper, board profile and Excellon drill geometry: plated holes join layers, non-plated holes and profile cut-outs remove copper, and X2 pin attributes only identify pads. Returns verdict match, mismatch or incomplete, with opens, shorts, missing pads and why evidence is incomplete (a missing required file, schematic and board out of sync, a panel of several copies, or unsupported geometry). Edits nothing.",
         params: &[
             BOARD,
             Param {
@@ -9221,6 +9228,14 @@ pub enum CommandError {
         reason: &'static str,
         message: String,
     },
+    /// A refused value like [`Self::InvalidValue`] that names the objects it is about: their IDs
+    /// sit in [`Self::details`] beside `reason`, so clients need not parse the message.
+    InvalidObjects {
+        reason: &'static str,
+        message: String,
+        /// Object IDs by role, such as `via` and `track`; `reason` is added beside them.
+        objects: serde_json::Map<String, Value>,
+    },
     /// Zones of several nets contain a via's point, so the caller must choose its net. Reported as
     /// `invalid_params` with reason `choose_via_net` and the active nets in `choices`.
     ChooseViaNet {
@@ -9238,6 +9253,7 @@ impl CommandError {
             Self::InvalidParams(_)
             | Self::CopperCollision { .. }
             | Self::InvalidValue { .. }
+            | Self::InvalidObjects { .. }
             | Self::JoinsNets { .. }
             | Self::ChooseViaNet { .. } => ErrorCode::InvalidParams,
             Self::Unavailable(_) | Self::RelationRefused { .. } => ErrorCode::Unavailable,
@@ -9263,6 +9279,11 @@ impl CommandError {
             Self::CopperCollision { blockers } => json!({"blockers": blockers}),
             Self::ClassReferenced { references, .. } => json!({"references": references}),
             Self::InvalidValue { reason, .. } => json!({"reason": reason}),
+            Self::InvalidObjects { reason, objects, .. } => {
+                let mut details = objects.clone();
+                details.insert("reason".into(), json!(reason));
+                Value::Object(details)
+            }
             Self::JoinsNets { details, .. } => details.clone(),
             Self::ChooseViaNet { choices, .. } => json!({"reason": "choose_via_net", "choices": choices}),
             _ => json!({}),
@@ -9280,6 +9301,7 @@ impl std::fmt::Display for CommandError {
             | Self::NotFound(m)
             | Self::CapExceeded(m)
             | Self::InvalidValue { message: m, .. }
+            | Self::InvalidObjects { message: m, .. }
             | Self::JoinsNets { message: m, .. }
             | Self::ChooseViaNet { message: m, .. } => f.write_str(m),
             Self::CopperCollision { .. } => f.write_str("The compound route violates copper clearance or intended net membership."),

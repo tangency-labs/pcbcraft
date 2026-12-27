@@ -25,6 +25,24 @@ and stays in the list until removed. Empty and unavailable previews have
 placeholders; previews load in the background without opening or changing a project. Browser uploads have no reusable local path,
 so recent projects are desktop-only. Home does not automatically reopen a project.
 
+**Quick tools** holds tools that need no project. **Gerber Viewer** shows the
+fabrication ZIP picker of the Manufacturing workspace straight from Home. It opens
+fabrication ZIPs exported by PCBcraft, which carry a manifest with the size and
+SHA-256 hash of each file. Single Gerber or drill files, and ZIPs made by other
+tools, are not supported yet: they are refused with the reason in the status bar.
+Home stays up until the package has loaded, so cancelling the picker or choosing a
+file that cannot be read changes nothing. If you leave Home or open a project before
+the package has loaded, it is not opened and the status bar says so: choose
+**Gerber Viewer** again. A valid package opens in Manufacturing
+without creating a project, a recent-project entry or a save question. It takes the
+place of a saved fabrication ZIP that was waiting to open in Manufacturing when you
+chose the card. **Last export** then opens the file that is at that ZIP's path now,
+without comparing it with what was exported. An open
+project keeps its unsaved edits and Undo history, and the package is not attached
+to it; choose its workspace from the workspace picker to go back. The house button
+returns to Home. For automation the card is the live target
+`home:gerber_viewer_tile`.
+
 **Example projects** shows the bundled demos, the sensor node and the dual LED
 flasher described in [`examples/`](../examples/README.md), with a schematic
 preview and a one-line description. Home previews prefer a 3D board view when
@@ -625,7 +643,10 @@ net with its authored names and terminal count. Applying also returns the new ju
 to the segment when its ends are anchored. It uses the same
 geometry as the canvas preview and commits one undo step. Optional `connect_ends` names
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
-ordinary geometry-only commands omit it. These commands are available in
+ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_wire_segment`,
+`schematic.move_wire_corner`) that would heal the wire onto another net's wire is refused with a
+`joins_nets` error listing the nets, and changes nothing; draw a wire between them to connect
+them on purpose. These commands are available in
 headless MCP and through the live desktop connection.
 
 Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
@@ -1571,7 +1592,8 @@ chosen User layer. **Export DXF** beside Output Setup saves chosen layers and th
 holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
-Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
+Fabrication** in PCB Layout. **Gerber Viewer** under **Quick tools** on Home opens
+the same review with no project. In Manufacturing, **Open ZIP** opens a PCBcraft
 fabrication archive and verifies each member against the sizes and SHA-256
 hashes in its manifest. On desktop, the **Generate ZIP** save dialog and
 **Open ZIP** start in the saved project’s folder, or beside its `.pc` archive.

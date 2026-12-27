@@ -621,6 +621,8 @@ pub struct PcbApp {
     library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
+    /// The package read that Home's Gerber Viewer started, until its result has been applied.
+    home_package: Option<manufacturing::HomePackage>,
     manufacturing_checks: manufacturing::Checks,
     render_worker: render_workspace::Worker,
     /// The 3D workspace's latest model state check, shared by its views.
@@ -4817,6 +4819,9 @@ impl PcbApp {
             }
             self.repaint_editors(ctx);
         }
+        // After the project result: a project opened in this tick closes Home first, and the
+        // reason for a dropped package is not cleared with the old status.
+        self.finish_gerber_viewer(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.clear_idle_import_loading();
         #[cfg(not(target_arch = "wasm32"))]
