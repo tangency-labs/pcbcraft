@@ -144,6 +144,7 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod power_tree;
 mod precision;
 mod preferences;
 mod project_browser;
@@ -694,6 +695,7 @@ pub struct PcbApp {
     fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     comments: comments::Comments,
+    power_tree: power_tree::View,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -3238,7 +3240,6 @@ impl PcbApp {
                             self.views.active.schematic.selected_leg.as_ref(),
                             self.views.active.schematic.whole_wire_drag,
                             self.views.active.schematic.selected_hierarchy,
-                            self.views.active.schematic.selected_bus,
                             &highlight,
                             net.as_deref(),
                             &self.views.active.inspection,
@@ -3637,8 +3638,9 @@ impl PcbApp {
         }
     }
 
-    /// Select supported items on the focused sheet, respecting its category filters. No model
-    /// data or revision changes; cross-probe highlights never supply editing targets.
+    /// Select supported items on the focused sheet, buses and bus entries included, respecting
+    /// its category filters. No model data or revision changes; cross-probe highlights never
+    /// supply editing targets.
     fn select_all_schematic(&mut self) {
         let Some(project) = self.views.active.snapshot(&self.session) else { return };
         let mut selected = Selection {
@@ -3648,6 +3650,8 @@ impl PcbApp {
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
             texts: project.texts().iter().map(|text| text.object_id()).collect(),
             graphics: project.graphics().iter().map(|graphic| graphic.object_id()).collect(),
+            buses: project.buses().iter().map(|bus| bus.object_id()).collect(),
+            bus_entries: project.bus_entries().iter().map(|entry| entry.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);

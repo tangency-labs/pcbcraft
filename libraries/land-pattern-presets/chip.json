@@ -1,0 +1,237 @@
+{
+  "format": "pcbcraft-land-pattern-presets/1",
+  "presets": [
+    {
+      "id": "chip-resistor-1005",
+      "revision": 1,
+      "name": "Chip resistor 0402 (1005 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 1000000,
+        "lead_span": {
+          "min_nm": 950000,
+          "max_nm": 1050000
+        },
+        "terminal_length": {
+          "min_nm": 200000,
+          "max_nm": 300000
+        },
+        "terminal_width": {
+          "min_nm": 450000,
+          "max_nm": 550000
+        }
+      },
+      "source": {
+        "manufacturer": "Panasonic",
+        "document": "Fixed Resistors, Products Catalog",
+        "edition": "2026.12",
+        "page": 7,
+        "table": "Dimensions, ERJ2G"
+      }
+    },
+    {
+      "id": "chip-resistor-1608",
+      "revision": 1,
+      "name": "Chip resistor 0603 (1608 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 1600000,
+        "lead_span": {
+          "min_nm": 1450000,
+          "max_nm": 1750000
+        },
+        "terminal_length": {
+          "min_nm": 150000,
+          "max_nm": 450000
+        },
+        "terminal_width": {
+          "min_nm": 750000,
+          "max_nm": 950000
+        }
+      },
+      "source": {
+        "manufacturer": "Panasonic",
+        "document": "Fixed Resistors, Products Catalog",
+        "edition": "2026.12",
+        "page": 7,
+        "table": "Dimensions, ERJ3G"
+      }
+    },
+    {
+      "id": "chip-resistor-2012",
+      "revision": 1,
+      "name": "Chip resistor 0805 (2012 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 2000000,
+        "lead_span": {
+          "min_nm": 1800000,
+          "max_nm": 2200000
+        },
+        "terminal_length": {
+          "min_nm": 200000,
+          "max_nm": 600000
+        },
+        "terminal_width": {
+          "min_nm": 1150000,
+          "max_nm": 1350000
+        }
+      },
+      "source": {
+        "manufacturer": "Panasonic",
+        "document": "Fixed Resistors, Products Catalog",
+        "edition": "2026.12",
+        "page": 7,
+        "table": "Dimensions, ERJ6G"
+      }
+    },
+    {
+      "id": "chip-resistor-3216",
+      "revision": 1,
+      "name": "Chip resistor 1206 (3216 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 3200000,
+        "lead_span": {
+          "min_nm": 3000000,
+          "max_nm": 3250000
+        },
+        "terminal_length": {
+          "min_nm": 300000,
+          "max_nm": 700000
+        },
+        "terminal_width": {
+          "min_nm": 1450000,
+          "max_nm": 1650000
+        }
+      },
+      "source": {
+        "manufacturer": "Panasonic",
+        "document": "Fixed Resistors, Products Catalog",
+        "edition": "2026.12",
+        "page": 43,
+        "table": "Dimensions, ERJP08"
+      }
+    },
+    {
+      "id": "chip-capacitor-1005",
+      "revision": 1,
+      "name": "Chip capacitor 0402 (1005 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 1000000,
+        "lead_span": {
+          "min_nm": 900000,
+          "max_nm": 1100000
+        },
+        "terminal_length": {
+          "min_nm": 150000,
+          "max_nm": 350000
+        },
+        "terminal_width": {
+          "min_nm": 400000,
+          "max_nm": 600000
+        }
+      },
+      "source": {
+        "manufacturer": "Yageo",
+        "document": "Surface Mount Multilayer Ceramic Capacitors, General purpose & High capacitance, Class 2, X5R, 4 V to 50 V",
+        "edition": "V.32, September 16, 2026",
+        "page": 3,
+        "table": "Table 1, dimension code CB"
+      }
+    },
+    {
+      "id": "chip-capacitor-1608",
+      "revision": 1,
+      "name": "Chip capacitor 0603 (1608 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 1600000,
+        "lead_span": {
+          "min_nm": 1450000,
+          "max_nm": 1750000
+        },
+        "terminal_length": {
+          "min_nm": 200000,
+          "max_nm": 600000
+        },
+        "terminal_width": {
+          "min_nm": 650000,
+          "max_nm": 950000
+        }
+      },
+      "source": {
+        "manufacturer": "Yageo",
+        "document": "Surface Mount Multilayer Ceramic Capacitors, General purpose & High capacitance, Class 2, X5R, 4 V to 50 V",
+        "edition": "V.32, September 16, 2026",
+        "page": 3,
+        "table": "Table 1, dimension code DB"
+      }
+    },
+    {
+      "id": "chip-capacitor-2012",
+      "revision": 1,
+      "name": "Chip capacitor 0805 (2012 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 2000000,
+        "lead_span": {
+          "min_nm": 1800000,
+          "max_nm": 2200000
+        },
+        "terminal_length": {
+          "min_nm": 250000,
+          "max_nm": 750000
+        },
+        "terminal_width": {
+          "min_nm": 1050000,
+          "max_nm": 1450000
+        }
+      },
+      "source": {
+        "manufacturer": "Yageo",
+        "document": "Surface Mount Multilayer Ceramic Capacitors, General purpose & High capacitance, Class 2, X5R, 4 V to 50 V",
+        "edition": "V.32, September 16, 2026",
+        "page": 3,
+        "table": "Table 1, dimension code EA"
+      }
+    },
+    {
+      "id": "chip-capacitor-3216",
+      "revision": 1,
+      "name": "Chip capacitor 1206 (3216 metric)",
+      "license": "MIT OR Apache-2.0",
+      "dimensions": {
+        "family": "chip",
+        "nominal_length_nm": 3200000,
+        "lead_span": {
+          "min_nm": 2900000,
+          "max_nm": 3500000
+        },
+        "terminal_length": {
+          "min_nm": 250000,
+          "max_nm": 750000
+        },
+        "terminal_width": {
+          "min_nm": 1400000,
+          "max_nm": 1800000
+        }
+      },
+      "source": {
+        "manufacturer": "Yageo",
+        "document": "Surface Mount Multilayer Ceramic Capacitors, General purpose & High capacitance, Class 2, X5R, 4 V to 50 V",
+        "edition": "V.32, September 16, 2026",
+        "page": 3,
+        "table": "Table 1, dimension code FB"
+      }
+    }
+  ]
+}

@@ -80,6 +80,7 @@ pub fn is_read_command(id: &str) -> bool {
         no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
@@ -198,6 +199,8 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
+            | sources::PREVIEW_BSDL
+            | sources::LAND_PATTERN_PRESETS
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREVIEW_LOCAL_SYMBOL

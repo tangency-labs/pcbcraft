@@ -832,7 +832,7 @@ export interface CommandSignatures {
       })>;
     })>;
   }): unknown;
-  "library.generate_land_pattern_footprint"(options: {
+  "library.generate_land_pattern_footprint"(options: ({
     "footprint": {
       "body_length"?: {
         "max_nm": number;
@@ -843,7 +843,7 @@ export interface CommandSignatures {
       "name": string;
       "reference_prefix"?: string;
     };
-    "input": {
+    "input"?: {
       "body_width"?: {
         "max_nm": number;
         "min_nm": number;
@@ -868,7 +868,19 @@ export interface CommandSignatures {
         "min_nm": number;
       };
     };
-  }): unknown;
+    "preset"?: {
+      "density": ("a" | "b" | "c");
+      "fabrication_tolerance_nm": number;
+      "id": string;
+      "placement_tolerance_nm": number;
+    };
+  } & ({
+    "input": unknown;
+    "preset"?: never;
+  } | {
+    "input"?: never;
+    "preset": unknown;
+  }))): unknown;
   "library.generate_symbol_from_pin_table"(options: {
     "delimiter"?: ("auto" | "comma" | "tab" | "semicolon");
     "has_header"?: boolean;
@@ -882,6 +894,7 @@ export interface CommandSignatures {
     };
     "text": string;
   }): unknown;
+  "library.land_pattern_presets"(options: Record<string, never>): unknown;
   "library.lifecycle_assertion"(options: {
     "assertion": string;
     "assertion_revision": number;
@@ -942,6 +955,14 @@ export interface CommandSignatures {
   "library.preview_adoption"(options: {
     "expected_revision": number;
     "instances": Array<string>;
+  }): unknown;
+  "library.preview_bsdl"(options: {
+    "footprints"?: Record<string, {
+      "id": string;
+      "library": string;
+      "revision": number;
+    }>;
+    "text": string;
   }): unknown;
   "library.preview_footprint_revision"(options: {
     "board": string;
@@ -2316,6 +2337,16 @@ export interface CommandSignatures {
     "board"?: string;
     "clearance_nm"?: number;
     "edge_clearance_nm"?: number;
+    "fabrication_profile"?: OpenRecord<{
+      "constraints": unknown;
+      "format": unknown;
+      "id": unknown;
+      "name": unknown;
+      "provenance": unknown;
+      "revision": unknown;
+      "units": unknown;
+      "version_date": unknown;
+    }>;
     "fingerprint"?: string;
     "hole_to_copper_nm"?: number;
     "hole_to_hole_nm"?: number;
@@ -3957,6 +3988,8 @@ export interface CommandSignatures {
       "command": "schematic.cut";
       "params": {
         "items": {
+          "bus_entries"?: Array<string>;
+          "buses"?: Array<string>;
           "graphics"?: Array<string>;
           "net_labels"?: Array<string>;
           "no_connects"?: Array<({
@@ -3979,6 +4012,8 @@ export interface CommandSignatures {
       "command": "schematic.delete_items";
       "params": {
         "items": {
+          "bus_entries"?: Array<string>;
+          "buses"?: Array<string>;
           "graphics"?: Array<string>;
           "net_labels"?: Array<string>;
           "no_connects"?: Array<({
@@ -6096,6 +6131,8 @@ export interface CommandSignatures {
   "schematic.capture_block"(options: {
     "expected_revision": number;
     "items"?: {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6120,6 +6157,8 @@ export interface CommandSignatures {
   "schematic.clean_up_wires"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6158,6 +6197,8 @@ export interface CommandSignatures {
   "schematic.copy"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6186,6 +6227,8 @@ export interface CommandSignatures {
   "schematic.cut"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6230,6 +6273,8 @@ export interface CommandSignatures {
   "schematic.delete_items"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6499,6 +6544,8 @@ export interface CommandSignatures {
   "schematic.heal_wires"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6591,6 +6638,8 @@ export interface CommandSignatures {
     "dry_run"?: boolean;
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6627,6 +6676,8 @@ export interface CommandSignatures {
     "dy_nm": number;
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6906,6 +6957,7 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "schematic.power_tree"(options: Record<string, never>): unknown;
   "schematic.prepare_text_paste"(options: {
     "expected_revision": number;
     "net_name_suffix"?: string;
@@ -6920,6 +6972,8 @@ export interface CommandSignatures {
   "schematic.preview_split_sheet"(options: {
     "expected_revision"?: number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -6941,6 +6995,8 @@ export interface CommandSignatures {
   "schematic.preview_wire_cleanup"(options: {
     "expected_revision"?: number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -7208,6 +7264,8 @@ export interface CommandSignatures {
   "schematic.set_wires_locked"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -7238,6 +7296,8 @@ export interface CommandSignatures {
   "schematic.split_sheet"(options: {
     "expected_revision": number;
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
@@ -7596,6 +7656,8 @@ export interface CommandSignatures {
   /** Window command. */
   "view.select"(options: {
     "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
       "graphics"?: Array<string>;
       "net_labels"?: Array<string>;
       "no_connects"?: Array<({
