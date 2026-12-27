@@ -619,6 +619,8 @@ enum ParamKind {
     FabricationProfile,
     /// A complete rule set document.
     RuleSet,
+    /// A versioned rules and class memberships CSV document.
+    RuleCsv,
     TestPointTarget,
     PlacedPadProperties,
     PhysicalPadId,
@@ -1130,6 +1132,7 @@ impl ParamKind {
             Self::DxfUnits => json!({"type":"string","enum":["mm","inch"]}),
             Self::FabricationProfile => board::drc::capability::profile_schema(),
             Self::RuleSet => rule_set::document_schema(),
+            Self::RuleCsv => json!({"type":"string","maxLength":rule_set::MAX_BYTES}),
             Self::TestPointTarget => board::test_points::target_schema(),
             Self::PlacedPadProperties => {
                 json!({"type":["object","null"],"description":"Complete footprint pad properties in native coordinates, or null to reset the placed pad"})
@@ -2103,6 +2106,8 @@ impl ParamKind {
             Self::FabricationProfile => Err("must be a fabrication profile document"),
             Self::RuleSet if value.is_object() => Ok(()),
             Self::RuleSet => Err("must be a rule set document"),
+            Self::RuleCsv if value.as_str().is_some_and(|s| s.len() <= rule_set::MAX_BYTES) => Ok(()),
+            Self::RuleCsv => Err("must be UTF-8 CSV text of at most 1 MiB"),
             Self::ParallelRuns if board::rules::parse_parallel_runs(value).is_ok() => Ok(()),
             Self::ParallelRuns => Err("must list at most 64 different limits, each with two classes (UUID or null), layers, gap_nm and length_nm"),
             Self::PlacementOrigin if board::origin::parse(value).is_ok() => Ok(()),
@@ -3021,6 +3026,12 @@ const RULE_SET: Param = Param {
     name: "document",
     summary: "A complete pcbcraft-rule-set/1 document, /2 with drill or slot limits, or /3 with net scopes",
     kind: ParamKind::RuleSet,
+};
+const RULE_CSV: Param = Param {
+    required: true,
+    name: "csv",
+    summary: "A versioned pcbcraft-rules-csv/1 UTF-8 CSV document of at most 1 MiB",
+    kind: ParamKind::RuleCsv,
 };
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
@@ -6720,6 +6731,34 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: rule_set::EXPORT_CSV,
+        title: "Export Rules CSV",
+        summary: "Export board rules, classes, and memberships as CSV. Returns a versioned pcbcraft-rules-csv/1 text with board limits, net classes, scoped rules and active class memberships. Edits nothing.",
+        params: &[
+            BOARD,
+            Param { name: "name", required: false, summary: "Name of the rule set; the project's name when omitted", kind: ParamKind::Text },
+        ],
+    },
+    Command {
+        id: rule_set::PREVIEW_CSV,
+        title: "Preview Rules CSV Import",
+        summary: "Preview importing rules and class memberships from CSV. Compares pcbcraft-rules-csv/1 text with the open board and project without editing, reporting differences, unresolved references and the acceptance digest.",
+        params: &[BOARD, RULE_CSV, RULE_SET_REMOVE_MISSING, RULE_SET_APPLY_LOOSER],
+    },
+    Command {
+        id: rule_set::IMPORT_CSV,
+        title: "Import Rules CSV",
+        summary: "Apply a previewed rules CSV import in one undo step. Give the preview's csv, options and acceptance digest. Tighter existing limits and limiting class memberships are kept unless apply_looser_limits is on.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            RULE_CSV,
+            RULE_SET_REMOVE_MISSING,
+            RULE_SET_APPLY_LOOSER,
+            Param { name: "acceptance", required: true, summary: "Acceptance digest from the CSV preview", kind: ParamKind::LibraryDigest },
+        ],
+    },
+    Command {
         id: SET_PLACEMENT_ORIGIN,
         title: "Set Placement Origin",
         summary: "Set the origin fabrication and placement outputs measure from, in one undo step; null restores board zero. Outputs are written with Y up.",
@@ -10074,7 +10113,10 @@ impl Session {
             | rule_set::EXPORT
             | rule_set::EXPORT_TEMPLATE
             | rule_set::PREVIEW
-            | rule_set::IMPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
+            | rule_set::IMPORT
+            | rule_set::EXPORT_CSV
+            | rule_set::PREVIEW_CSV
+            | rule_set::IMPORT_CSV => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
             SET_BOARD_SETUP | PREVIEW_BOARD_SETUP | INSPECT_LAYER_GROUPS => self.project.as_ref().is_some_and(|p| p.board.setup.is_some()),
             CANCEL_BOARD_SETUP_PREVIEW => self.board_setup_preview().is_some(),
@@ -10738,6 +10780,14 @@ impl Session {
         if id == rule_set::DIFF {
             self.validate_project_command(id, params)?;
             return self.diff_rule_sets(params);
+        }
+        if id == rule_set::EXPORT_CSV {
+            self.validate_project_command(id, params)?;
+            return self.export_rule_csv(params);
+        }
+        if id == rule_set::PREVIEW_CSV {
+            self.validate_project_command(id, params)?;
+            return self.preview_rule_csv(params);
         }
         if id == board::census::CENSUS {
             self.validate_project_command(id, params)?;
@@ -11716,6 +11766,9 @@ impl Session {
                 | rule_set::EXPORT_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
+                | rule_set::EXPORT_CSV
+                | rule_set::PREVIEW_CSV
+                | rule_set::IMPORT_CSV
                     if self.project.is_some() =>
                 {
                     "no physical board exists; create a board first".to_owned()
@@ -11756,6 +11809,9 @@ impl Session {
                 | rule_set::EXPORT_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
+                | rule_set::EXPORT_CSV
+                | rule_set::PREVIEW_CSV
+                | rule_set::IMPORT_CSV
                 | net_classes::RESOLVE
                 | nets::CREATE_PAIR
                 | nets::UPDATE_PAIR
@@ -12227,6 +12283,13 @@ impl Session {
                 self.preview_rule_set(params)?;
             }
             rule_set::IMPORT => self.import_rule_set(params)?,
+            rule_set::EXPORT_CSV => {
+                self.export_rule_csv(params)?;
+            }
+            rule_set::PREVIEW_CSV => {
+                self.preview_rule_csv(params)?;
+            }
+            rule_set::IMPORT_CSV => self.import_rule_csv(params)?,
             SET_PLACEMENT_ORIGIN => self.set_placement_origin(params)?,
             SET_ASSEMBLY_PROFILE => self.set_assembly_profile(params)?,
             SET_OUTPUT_RECIPE => self.set_output_recipe(params)?,

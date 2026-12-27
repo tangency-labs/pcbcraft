@@ -196,6 +196,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
                 json!({"before":document,"after":document})
             }
+            crate::rule_set::EXPORT_CSV => json!({"board":board,"name":"Review rules"}),
+            crate::rule_set::PREVIEW_CSV => {
+                let csv = control.execute(crate::rule_set::EXPORT_CSV, &json!({})).unwrap()["csv"].clone();
+                json!({"board":board,"csv":csv})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
