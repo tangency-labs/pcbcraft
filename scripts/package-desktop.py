@@ -30,6 +30,12 @@ REPO_NOTICES = (
     "crates/chrome/assets/shared-ui/SOLIDCRAFT-UI-LICENSE",
     "crates/chrome/assets/ribbon/SOLIDCRAFT-NOTICE",
 )
+# A function of each shipped Linux binary that its separate symbols must resolve to its source line.
+KNOWN_FRAMES = {
+    "pcbcraft": ("pcbcraft::main", ROOT / "apps/pcbcraft/src/main.rs"),
+    "pcbcraft-cli": ("pcbcraft_cli::main", ROOT / "apps/pcbcraft-cli/src/bin/pcbcraft-cli.rs"),
+    "pcbcraft-cli-bundle": ("pcbcraft_cli_bundle::main", ROOT / "apps/pcbcraft-cli-bundle/src/main.rs"),
+}
 
 
 def command(*args, capture=False, env=None, timeout=None):
@@ -182,6 +188,80 @@ def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
         print(f"Warning: omitting optional macOS CLI archive. {error}", file=sys.stderr)
 
 
+def build_id(binary):
+    """Return the GNU build ID that identifies one Linux build of a binary, stripped or not."""
+    found = re.search(r"Build ID: ([0-9a-f]+)", command("readelf", "--notes", binary, capture=True))
+    if not found:
+        raise ValueError(f"{binary.name} has no GNU build ID")
+    return found.group(1)
+
+
+def debug_path(symbols, identifier):
+    """Place a debug file where GDB and other debuggers look it up by build ID."""
+    return symbols / ".build-id" / identifier[:2] / f"{identifier[2:]}.debug"
+
+
+def keep_linux_symbols(binary, symbols):
+    """Copy the symbols and line tables of an unstripped binary into the build ID tree.
+
+    Refuse a binary without line tables, since its symbols could not resolve frames to source lines.
+    """
+    sections = command("readelf", "--section-headers", "--wide", binary, capture=True)
+    if not re.search(r"\s\.debug_line\s", sections):
+        raise ValueError(f"{binary.name} has no source line information; "
+                         "build Linux packages with CARGO_PROFILE_RELEASE_DEBUG=line-tables-only")
+    identifier = build_id(binary)
+    destination = debug_path(symbols, identifier)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    command("objcopy", "--only-keep-debug", binary, destination)
+    return identifier
+
+
+def strip_linux(symbols, *pairs):
+    """Strip packaged copies after keeping their originals' symbols, then resolve a known frame of each.
+
+    Each pair is an unstripped original and its packaged copy. Return one build ID line per copy.
+    Without a symbols directory, only strip the copies and return no lines.
+    """
+    if symbols is None:
+        command("strip", "--strip-all", *(copy for _, copy in pairs))
+        return []
+    for original, copy in pairs:
+        keep_linux_symbols(original, symbols)
+    command("strip", "--strip-all", *(copy for _, copy in pairs))
+    lines = []
+    for original, copy in pairs:
+        verify_known_frame(copy, symbols, *KNOWN_FRAMES[original.name])
+        lines.append(f"{copy.relative_to(copy.parent.parent)} ({original.name}): {build_id(copy)}")
+    return lines
+
+
+def verify_known_frame(binary, symbols, function, source):
+    """Resolve a function's address in a stripped binary through the symbols of its build ID.
+
+    Return the function, source file and line. Raise a ValueError naming the build ID when the
+    symbols are missing or belong to another build, and when the frame resolves elsewhere.
+    """
+    identifier = build_id(binary)
+    debug = debug_path(symbols, identifier)
+    if not debug.is_file():
+        raise ValueError(f"No symbols for {binary.name} with build ID {identifier}")
+    found = build_id(debug)
+    if found != identifier:
+        raise ValueError(f"Symbols for {binary.name} have build ID {found}, not {identifier}")
+    names = command("nm", "--defined-only", "--demangle", debug, capture=True)
+    # Link-time optimization can make the function local to its binary (type t rather than T).
+    rows = (line.split(maxsplit=2) for line in names.splitlines())
+    address = next((row[0] for row in rows if row[1:] in (["T", function], ["t", function])), None)
+    if address is None:
+        raise ValueError(f"Symbols for {binary.name} do not define {function}")
+    name, _, where = command("addr2line", "--functions", "--demangle", "--exe", debug, f"0x{address}", capture=True).partition("\n")
+    location = re.match(r"(.+):(\d+)", where)
+    if name != function or not location or Path(location[1]) != source:
+        raise ValueError(f"{function} resolved to {name} at {where.strip()}, expected {source}")
+    return name, source, int(location[2])
+
+
 def package_linux(artifacts, resources, portable, version):
     """Package the same Linux binaries as a DEB and RPM with runtime dependencies."""
     glibc_versions = []
@@ -240,8 +320,14 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
     )
 
 
-def package(platform, bin_dir, output):
-    """Publish complete artifacts and checksums only after packaging and CLI smoke checks."""
+def package(platform, bin_dir, output, symbols=None):
+    """Publish complete artifacts and checksums only after packaging and CLI smoke checks.
+
+    On Linux, a new symbols directory apart from the output keeps the debug files of the stripped
+    binaries; without one, the packaged binaries are only stripped.
+    """
+    if symbols is not None and (symbols == output or output in symbols.parents or symbols in output.parents):
+        raise ValueError(f"Keep the symbols directory apart from the output directory: {symbols}")
     target = TARGETS[platform]
     host = next(line.removeprefix("host: ") for line in command("rustc", "-vV", capture=True).splitlines() if line.startswith("host: "))
     if host != target:
@@ -253,6 +339,9 @@ def package(platform, bin_dir, output):
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         raise ValueError(f"Choose a new output directory: {output}")
+    linux = platform.startswith("linux-")
+    if linux and symbols is not None and symbols.exists():
+        raise ValueError(f"Choose a new directory for the Linux symbols: {symbols}")
 
     with tempfile.TemporaryDirectory(prefix=".pcbcraft-package-", dir=output.parent) as scratch:
         work = Path(scratch)
@@ -270,16 +359,17 @@ def package(platform, bin_dir, output):
         else:
             shutil.copytree(resources, standalone)
             shutil.copy2(cli, standalone / cli.name)
-            if platform.startswith("linux-"):
-                command("strip", "--strip-all", standalone / cli.name)
+            if linux:
+                debug = work / "symbols" if symbols is not None else None
+                identifiers = strip_linux(debug, (cli, standalone / cli.name))
             smoke_cli(standalone / cli.name, version, work)
             shutil.make_archive(str(artifacts / standalone.name), archive_format, work, standalone.name)
             portable = work / stem
             shutil.copytree(resources, portable)
             shutil.copy2(desktop, portable / desktop.name)
             shutil.copy2(launcher, portable / cli.name)
-            if platform.startswith("linux-"):
-                command("strip", "--strip-all", portable / desktop.name, portable / cli.name)
+            if linux:
+                identifiers += strip_linux(debug, (desktop, portable / desktop.name), (launcher, portable / cli.name))
             smoke_cli(portable / cli.name, version, work)
             smoke_cancellation(portable / cli.name, work)
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
@@ -293,6 +383,10 @@ def package(platform, bin_dir, output):
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
             checksums.append(f"{digest}  {path.name}")
         (artifacts / "SHA256SUMS.txt").write_text("\n".join(checksums) + "\n", encoding="utf-8", newline="\n")
+        if linux and symbols is not None:
+            build = (resources / "BUILD.txt").read_text(encoding="utf-8")
+            (debug / "BUILD.txt").write_text(build + "".join(f"Build ID {line}\n" for line in identifiers), encoding="utf-8")
+            shutil.move(debug, symbols)
         artifacts.rename(output)
 
 
@@ -301,9 +395,10 @@ def main():
     parser.add_argument("platform", choices=TARGETS)
     parser.add_argument("--bin-dir", type=Path, required=True, help="directory containing the editor, CLI and bundle launcher")
     parser.add_argument("--output", type=Path, required=True, help="new directory for the completed packages")
+    parser.add_argument("--symbols", type=Path, help="new directory for the Linux debug files, kept out of the packages")
     args = parser.parse_args()
     try:
-        package(args.platform, args.bin_dir.resolve(), args.output.resolve())
+        package(args.platform, args.bin_dir.resolve(), args.output.resolve(), args.symbols and args.symbols.resolve())
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Desktop packaging failed: {error}\n")
 

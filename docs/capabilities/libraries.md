@@ -223,6 +223,22 @@ is unchanged. The dialog lists affected terminal numbers above the change rows.
 `has_terminal_number_changes` flags additions or removals so renumbering can be reviewed
 separately in Remap pins.
 
+Read-only `library.preview_bsdl` reads a BSDL (IEEE 1149.1) file of up to 1 MiB as a pin
+table: one pin per port bit in declaration order (`PORT` or `PORT[i]`, vector bits from the left
+bound of the declared range), numbered `1` to `N`, typed from the port mode (`in` input, `out`
+and `buffer` output, `inout` bidirectional; `linkage` ports are power inputs for supply names such
+as `VCC`/`GND`, no-connects for `NC`/`DNC` names and passive otherwise), at most 1024 pins in
+units of up to 42 (`main`, or `part-1`, `part-2`, … in order). The reader rejects pin names
+longer than 32 characters, including the brackets and index of a vector bit. The reply carries
+the pins, the generated tab-separated `pin_table` (accepted unchanged by the pin-table dialog and
+`library.generate_symbol_from_pin_table`) and its `preview`. Each `PIN_MAP_STRING` package named
+in `footprints` (package name to an exact loaded footprint `{library, id, revision}`) is mapped in
+one step to a native package whose terminal map covers every pin and every footprint pad;
+unknown or missing ports, pad-count mismatches, repeated pads and pads absent from or left over
+on the footprint are package findings. Every other package is listed in `not_mapped`: no package
+is chosen or guessed, even the `PHYSICAL_PIN_MAP` default. The symbol **Library → Preview pin
+table…** dialog loads `.bsd`/`.bsdl` files through the same reader.
+
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
@@ -235,6 +251,9 @@ Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wi
 footprint draft from the same inputs (pads, fabrication outline, courtyard and
 silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
 see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
+Instead of typed dimensions it takes a built-in preset for 0402, 0603, 0805 and 1206 chip
+resistors and capacitors; read-only `library.land_pattern_presets` lists them with their
+[data sheet sources](../libraries/footprint-library.md#chip-package-presets).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective

@@ -50,6 +50,7 @@ pub mod selection_filters;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
+pub mod supply_tree;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;
