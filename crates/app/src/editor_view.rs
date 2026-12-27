@@ -1068,6 +1068,18 @@ impl BoardState {
         self.draft.is_some() || self.reference_drag.is_some() || self.movement.active()
     }
 
+    /// Whether an uncommitted board gesture or captured revision authority would be discarded by
+    /// another board edit. Merely arming a tool without points or captured source returns `false`.
+    pub(super) fn has_pending_edit(&self) -> bool {
+        self.clipboard.active()
+            || self.editing_footprint()
+            || self.tracks.has_pending_edit()
+            || self.drawing.has_pending_edit()
+            || self.zones.has_pending_edit()
+            || self.placement.is_some()
+            || self.box_drag.is_some()
+    }
+
     /// Reuse connectivity for the same board and view/revision authority. Missing authority
     /// recomputes without caching, so disposable previews cannot borrow another opening's data.
     pub(super) fn copper_connectivity(
@@ -1458,6 +1470,8 @@ pub(super) struct EditorView {
     pub(super) simulation: Option<crate::circuit_flow::Flow>,
     pub(super) camera: Camera,
     parked_camera: Camera,
+    /// Transient pointer-motion navigation toggle state (Pan, Orbit, Zoom) for this view.
+    pub(crate) nav_toggle: crate::nav_mode::NavToggleState,
     pub(super) schematic: SchematicState,
     pub(super) board: BoardState,
     unavailable: Option<ViewState>,
@@ -1754,6 +1768,12 @@ impl EditorView {
         self.unavailable.is_some()
     }
 
+    /// Whether the pane paints the unavailable-document placeholder. A library, fabrication or 3D
+    /// workspace opened in such a pane covers it, while the missing document stays recorded.
+    pub(super) fn shows_unavailable_document(&self) -> bool {
+        self.unavailable() && !self.auxiliary()
+    }
+
     /// Create an unbound schematic presentation with fresh navigation and interaction state.
     pub(super) fn new(id: ViewId) -> Self {
         Self::new_in_workspace(id, Workspace::Schematic)
@@ -1785,6 +1805,7 @@ impl EditorView {
             simulation: None,
             camera,
             parked_camera,
+            nav_toggle: crate::nav_mode::NavToggleState::default(),
             schematic: SchematicState::default(),
             board: BoardState::default(),
             unavailable: None,
@@ -2026,6 +2047,12 @@ impl EditorView {
 
     /// Drop unfinished gestures without altering selection or the document.
     pub(super) fn cancel_gesture(&mut self) {
+        self.nav_toggle.clear();
+        self.cancel_edit_gesture();
+    }
+
+    /// Drop editing previews without undoing a navigation command run from Command Search.
+    pub(super) fn cancel_edit_gesture(&mut self) {
         if self.board.drc.cancel() {
             self.cancel_board_pending_frame();
         }
@@ -2166,6 +2193,9 @@ impl EditorView {
             self.binding = binding;
         }
         self.board.target = board_target;
+        if self.board.tracks.last_route.as_ref().is_some_and(|last| !last.matches(self.board.target, session.revision())) {
+            self.board.tracks.last_route = None;
+        }
         let snapshot_changed = !self.snapshot_root.as_ref().zip(root.as_ref()).is_some_and(|(old, new)| std::sync::Arc::ptr_eq(old, new));
         if snapshot_changed || self.sheet_snapshot.as_ref().map(|p| p.sheet_target()) != self.sheet {
             self.sheet_snapshot = root.as_ref().and_then(|p| {

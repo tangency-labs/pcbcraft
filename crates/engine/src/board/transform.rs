@@ -7,6 +7,7 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod array;
 pub mod circle;
 
 /// Align or distribute the addressed footprints by their bounds or at a set pitch, in one undo step.

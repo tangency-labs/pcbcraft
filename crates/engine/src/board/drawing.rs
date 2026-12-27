@@ -33,7 +33,7 @@ pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
 pub(crate) const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
-const MAX_TOTAL_TEXT_CHARS: usize = 4096;
+pub(crate) const MAX_TOTAL_TEXT_CHARS: usize = 4096;
 const MAX_TOTAL_CODE_BYTES: usize = 8192;
 
 /// One circular-arc edge on a drawing, replacing the straight segment from `points[edge]` to
@@ -188,12 +188,13 @@ impl BoardView<'_> {
                 name = format!("Board Outline {suffix}");
                 suffix += 1;
             }
-            layers.push(Layer {
-                id: compatibility_id(self.target.board, b"pcbcraft:board-edge-layer:1\0"),
-                name,
-                purpose: LayerPurpose::Outline,
-                side: None,
-            });
+            let mut id = compatibility_id(self.target.board, b"pcbcraft:board-edge-layer:1\0");
+            let mut id_suffix = 2u32;
+            while layers.iter().any(|layer| layer.id == id) {
+                id = compatibility_id(self.target.board, format!("pcbcraft:board-edge-layer:1:{id_suffix}\0").as_bytes());
+                id_suffix += 1;
+            }
+            layers.push(Layer { id, name, purpose: LayerPurpose::Outline, side: None });
         }
         layers
     }
@@ -289,7 +290,7 @@ impl BoardView<'_> {
         let layer = edge.next()?;
         // Older rectangles were not layer-addressed. A compatibility layer avoids choosing
         // an arbitrary layer when the old setup has several outline layers.
-        let id = if edge.next().is_some() { compatibility_id(self.target.board, b"pcbcraft:board-edge-layer:1\0") } else { layer.id };
+        let id = if edge.next().is_some() { layers.last().map_or(layer.id, |last| last.id) } else { layer.id };
         Some(Drawing {
             id: compatibility_id(self.target.board, b"pcbcraft:legacy-outline:1\0"),
             layer: id,

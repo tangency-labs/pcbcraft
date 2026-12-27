@@ -318,7 +318,7 @@ impl Pours {
                 )
             };
             for island in &zone.islands {
-                outline_guard.check(&island.region).map_err(&refuse)?;
+                outline_guard.check(&island.region).map_err(refuse)?;
                 let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
                     let authored = view.zones().iter().find(|authored| authored.id == zone.id);
                     refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
