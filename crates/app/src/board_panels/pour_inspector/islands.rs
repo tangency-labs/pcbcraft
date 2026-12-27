@@ -266,7 +266,7 @@ pub(crate) fn build_island_review(
 
         for (island_index, island) in zone_fill.islands.iter().enumerate() {
             let connectivity = fill.island_connectivity(zone_index, island_index).unwrap_or(IslandConnectivity {
-                component: pcbcraft_engine::board::fill::IslandComponent::Zone { zone: zone_index, island: island_index },
+                component: pcbcraft_engine::board::fill::IslandComponent::Floating(island_index),
                 status: IslandStatus::Unknown,
                 direct_pad: false,
                 direct_via: false,

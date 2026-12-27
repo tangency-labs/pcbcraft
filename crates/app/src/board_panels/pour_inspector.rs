@@ -448,7 +448,7 @@ impl State {
     /// longer current for `(opening, revision, view)`.
     pub(crate) fn discard_stale_deferred_frame(
         &mut self,
-        camera: &mut crate::canvas::Camera,
+        camera: &mut crate::canvas_camera::Camera,
         opening: u64,
         revision: u64,
         view: Option<BoardView<'_>>,

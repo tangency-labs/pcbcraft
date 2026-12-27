@@ -263,7 +263,7 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
             layer_color: Color32::RED,
             pour_label: format!("P1 · #{i:06x}"),
             connectivity: pcbcraft_engine::board::fill::IslandConnectivity {
-                component: pcbcraft_engine::board::fill::IslandComponent::Zone { zone: 0, island: i },
+                component: pcbcraft_engine::board::fill::IslandComponent::Floating(i),
                 status: IslandStatus::Floating,
                 direct_pad: false,
                 direct_via: false,
@@ -473,7 +473,7 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     );
 
     // User stays completely free to arm Place Via manually while reviewing islands.
-    h.state_mut().start_place_via();
+    h.state_mut().start_via();
     assert!(crate::board_clipboard::busy(&h.state().views.active.board));
 }
 
@@ -514,7 +514,7 @@ fn desktop_and_browser_keyboard_gating_and_non_interception() {
     assert_eq!(h.state().views.active.board.pour_inspector.focused_island.as_ref(), Some(&entries[1].target));
 
     // Active canvas tool (Place Via) owns keys -> Pour Inspector must NOT intercept ArrowDown.
-    h.state_mut().start_place_via();
+    h.state_mut().start_via();
     h.key_press(Key::ArrowDown);
     h.run();
     assert_eq!(
