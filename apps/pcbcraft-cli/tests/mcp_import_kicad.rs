@@ -455,3 +455,37 @@ fn the_import_is_described_and_is_one_undo_step() {
     assert!(replies[5].ok()["report"].is_array(), "{:?}", replies[5]);
     assert_eq!(replies[6].ok()["project"]["name"], "From text");
 }
+
+/// One session offers the import beside the saved-design comparison: an edit session describes
+/// both, compares the design it has just imported without changing it, and a read-only session
+/// refuses both before reading anything.
+#[test]
+fn the_import_and_the_design_comparison_share_one_session() {
+    const COMPARE: &str = "file.compare_design";
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = project(&dir.path().join("kicad"));
+    let describe = |command: &str| ("describe_command", json!({"command": command}));
+    let compare = || execute(COMPARE, json!({"source": "outstanding"}));
+    let replies = session(&[], &[describe(IMPORT), describe(COMPARE), import(&manifest), compare(), inspect()]);
+    assert_eq!(replies[0].ok()["id"], IMPORT);
+    assert_eq!(replies[1].ok()["id"], COMPARE);
+    let imported = replies[2].ok();
+    // The engine answers, not the window-command refusal: an imported board has no accepted
+    // baseline yet, so the comparison may be `unavailable`.
+    match &replies[3].0 {
+        Ok(compared) => assert_eq!(compared["revision"], imported["revision"]),
+        Err(error) => assert_eq!(error["code"], "unavailable", "{error:?}"),
+    }
+    assert_eq!(replies[4].ok()["revision"], imported["revision"]);
+    assert_eq!(replies[4].ok()["project"]["name"], "Divider");
+
+    let archive = dir.path().join("Kept.pc");
+    let saved = saved_project(&archive);
+    let replies = session(&["--read-only".as_ref(), "--project".as_ref(), archive.as_os_str()], &[import(&manifest), compare(), inspect()]);
+    for (refused, command) in replies[..2].iter().zip([IMPORT, COMPARE]) {
+        assert_eq!(refused.code(), "out_of_scope", "{refused:?}");
+        assert_eq!(refused.error()["details"], json!({"command": command, "scope": "read_only"}));
+    }
+    assert_eq!(replies[2].ok()["project"]["name"], "Kept");
+    assert_eq!(std::fs::read(&archive).unwrap(), saved);
+}
