@@ -559,13 +559,23 @@ impl<'a> Walker<'a> {
             }
             touched.push(nets);
         }
+        // At each point, ends on one layer join that layer's first end, vias join the first
+        // via, and that via joins every layer's representative: linear in the ends.
         for at_point in ends.values() {
-            for (position, &(first, first_layer)) in at_point.iter().enumerate() {
-                for &(second, second_layer) in &at_point[position + 1..] {
-                    if first_layer.is_none() || second_layer.is_none() || first_layer == second_layer {
-                        let (a, b) = (root(&mut parent, first), root(&mut parent, second));
-                        parent[a] = b;
-                    }
+            let mut via = None;
+            let mut by_layer: BTreeMap<Uuid, usize> = BTreeMap::new();
+            for &(node, layer) in at_point {
+                let representative = match layer {
+                    None => *via.get_or_insert(node),
+                    Some(layer) => *by_layer.entry(layer).or_insert(node),
+                };
+                let (a, b) = (root(&mut parent, node), root(&mut parent, representative));
+                parent[a] = b;
+            }
+            if let Some(via) = via {
+                for &representative in by_layer.values() {
+                    let (a, b) = (root(&mut parent, representative), root(&mut parent, via));
+                    parent[a] = b;
                 }
             }
         }
