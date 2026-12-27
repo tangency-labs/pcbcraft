@@ -45,6 +45,8 @@ impl AdoptionState {
     }
 }
 
+/// Load `documents` as a Git-backed source with deterministic commit/snapshot metadata,
+/// extending any prior revision history already recorded for `id`.
 pub(super) fn install_git(session: &mut Session, id: &str, documents: &Documents, commit: &str) {
     use crate::library::sources::{GitOrigin, NativeSource};
     let mut source = NativeSource::load(documents).unwrap();
@@ -2495,6 +2497,8 @@ fn opening_or_creating_a_project_clears_pending_adoption_preview() {
     assert!(matches!(err, CommandError::InvalidParams(_)) && err.to_string().contains("no review is pending in this session"), "{err}");
 }
 
+/// Refusing an adoption because adding Git provenance exceeds `MAX_DOCUMENT_BYTES` still
+/// appends the proposed revision's publisher note and leaves the project unchanged.
 #[test]
 fn git_provenance_document_limit_refusal_keeps_publisher_note() {
     use crate::library::revision_change::{Change, Reason};

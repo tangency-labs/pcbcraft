@@ -621,6 +621,14 @@ These are the publisher's statements, not evidence that the checker was run. The
 checker-gated authoring path and reporting are not part of this source slice.
 **Save Library Copy** still saves the draft without running publication checks.
 
+**Format compatibility:** Sources that publish only ordinary native records keep the same
+cached Git snapshots and history digests as earlier builds. Once a Git registration caches a
+snapshot containing a `pcbcraft-library-release/1` record, older builds that do not support
+release records refuse to reopen or refresh that cached snapshot rather than discarding records
+or resetting history; the refusal leaves the cache and placed project items untouched. Keep a
+compatible build to preserve that registration's saved revision history, or disconnect it if
+rolling back to an older build with a plain-native branch.
+
 ## Lifecycle assertions
 
 A publisher may supply separate `lifecycle-assertions/*.json` documents in a

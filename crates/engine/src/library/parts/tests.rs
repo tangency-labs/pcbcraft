@@ -1904,19 +1904,38 @@ fn noted_part_refusal_reports_same_reason_through_resolve_part() {
     }
 }
 
-/// A broken note must not mask a readable address, but two `native` fields do not identify
-/// one part. Keep the file error in both cases and attribute only the unambiguous one.
+/// A broken note must not mask a readable address, but duplicate `native` fields or duplicate
+/// enclosed `library`, `id`, or `revision` keys do not identify one part. Keep the file error
+/// in every case and attribute only unambiguous identities.
 #[test]
 fn noted_part_diagnostics_skip_invalid_unicode_without_guessing_between_documents() {
     use crate::CommandError;
 
     let mut docs = documents();
-    let native = serde_json::to_string(&docs.remove("parts/resistor.json").unwrap()).unwrap();
+    let raw_native = docs.remove("parts/resistor.json").unwrap();
+    let native = serde_json::to_string(&raw_native).unwrap();
+    let dup_id = serde_json::to_string(&raw_native.replacen(r#""id": "resistor""#, r#""id": "other", "id": "resistor""#, 1)).unwrap();
+    let dup_library =
+        serde_json::to_string(&raw_native.replacen(r#""library": "parts-demo""#, r#""library": "other", "library": "parts-demo""#, 1)).unwrap();
+    let dup_revision = serde_json::to_string(&raw_native.replacen(r#""revision": 1"#, r#""revision": 2, "revision": 1"#, 1)).unwrap();
+    let null_library = serde_json::to_string(&raw_native.replacen(r#""library": "parts-demo""#, r#""library": null"#, 1)).unwrap();
+    assert_ne!(dup_id, native);
+    assert_ne!(dup_library, native);
+    assert_ne!(dup_revision, native);
+    assert_ne!(null_library, native);
+
     let path = "parts/resistor.pcrelease.json";
     let reference = json!({"library":"parts-demo","definition":"resistor","definition_revision":1});
-    let cases = [(r"\uD800", "", true), ("Two documents", r#""native":"{}","#, false)];
-    for (note, extra, attributed) in cases {
-        let wrapper = format!(r#"{{"format":"pcbcraft-library-release/1","change":{{"reason":"other","note":"{note}"}},{extra}"native":{native}}}"#);
+    let cases = [
+        (r"\uD800", "", &native, true),
+        ("Two documents", r#""native":"{}","#, &native, false),
+        (r"\uD800", "", &dup_id, false),
+        (r"\uD800", "", &dup_library, false),
+        (r"\uD800", "", &dup_revision, false),
+        (r"\uD800", "", &null_library, false),
+    ];
+    for (note, extra, enclosed, attributed) in cases {
+        let wrapper = format!(r#"{{"format":"pcbcraft-library-release/1","change":{{"reason":"other","note":"{note}"}},{extra}"native":{enclosed}}}"#);
         docs.insert(path.into(), wrapper);
         let mut session = crate::Session::default();
         let loaded = session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs})).unwrap();

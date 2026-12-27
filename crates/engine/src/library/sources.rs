@@ -1462,6 +1462,9 @@ impl NativeSource {
         Ok(&self.git_history)
     }
 
+    /// Merge previously recorded item digests with this snapshot's release-aware source digests,
+    /// refusing foreign libraries, malformed or duplicate history entries, content/note conflicts
+    /// at an existing address, and histories exceeding [`MAX_FILES`].
     fn git_item_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
         if previous.len() > MAX_FILES {
             return Err("Git revision history limit reached".into());
@@ -1592,10 +1595,10 @@ impl NativeSource {
         Ok(source)
     }
 
-    /// Read the identity a refused item file declares, without validating anything else.
-    /// Returns `None` when the directory is not an item kind or the JSON lacks a string `id`
-    /// and a 32-bit `revision`. The manifest library is used, as for accepted items; a file
-    /// naming another library is never keyed under it.
+    /// Read the unambiguous identity a refused item file declares, without validating anything else.
+    /// Returns `None` when the directory is not an item kind, the JSON lacks a string `id` and
+    /// 32-bit `revision`, or any identity field is duplicated. The manifest library is used, as for
+    /// accepted items; a file naming another library or non-string `library` is never keyed under it.
     fn declared_key(&self, path: &str, text: &str) -> Option<Key> {
         let kind = match path.split_once('/')?.0 {
             "symbols" => Kind::Symbol,
@@ -1606,13 +1609,11 @@ impl NativeSource {
             "models" => Kind::Model,
             _ => return None,
         };
-        let value = super::revision_change::rejected_document(path, text)?;
-        if value.get("library").is_some_and(|library| library.as_str() != Some(self.library.as_str())) {
+        let identity = super::revision_change::rejected_identity(path, text)?;
+        if identity.library.as_deref().is_some_and(|library| library != self.library) {
             return None;
         }
-        let id = value.get("id")?.as_str()?.to_owned();
-        let revision = u32::try_from(value.get("revision")?.as_u64()?).ok()?;
-        Some(Key { library: self.library.clone(), kind, id, revision })
+        Some(Key { library: self.library.clone(), kind, id: identity.id, revision: identity.revision })
     }
 
     /// The file diagnostic of a refused item file that declared exactly `key`, if any.
@@ -2398,6 +2399,10 @@ impl Catalog {
         Ok(())
     }
 
+    /// Validate a staged Git source against peer registrations before accepting it: reject
+    /// conflicting Git revision histories, item content or release-metadata conflicts across
+    /// non-project sources, conflicting category field types, unresolvable parts or manufacturer
+    /// records, and conflicting lifecycle assertions.
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
         // A revision can move between folders after the first folder has already dropped it.
         for (peer_id, peer) in &self.sources {
@@ -2462,6 +2467,10 @@ impl Catalog {
         self.sources.iter().find(|(_, peer)| !std::ptr::eq(source, peer.as_ref()) && holds(peer)).map(|(id, _)| id)
     }
 
+    /// Install or refresh a writable source registration after validating its ID, catalog byte
+    /// budget, and per-registration Git and session histories. Compares items by release-aware
+    /// source digest, refuses history cap overflows or Git history conflicts before mutating state,
+    /// retains quarantined conflict entries across refreshes, and increments the catalog generation.
     fn install_inner(&mut self, id: &str, source: Arc<NativeSource>) -> Result<(), CommandError> {
         self.check_writable(id).map_err(CommandError::InvalidParams)?;
         if !crate::board::definition::valid_id(id) {

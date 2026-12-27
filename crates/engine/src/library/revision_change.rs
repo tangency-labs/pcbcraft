@@ -135,10 +135,24 @@ fn is_release_format(format: &str) -> bool {
     format.starts_with(RECORD_FORMAT_PREFIX)
 }
 
-/// Recover the native identity for diagnostics only. Skip `change` entirely: an invalid
-/// Unicode escape in the note can prevent decoding the wrapper as a JSON value. Do not
-/// pick a winner if the wrapper declares more than one native document.
-pub(super) fn rejected_document(file: &str, text: &str) -> Option<serde_json::Value> {
+/// Decode an optional string field while rejecting explicit `null` or non-string values.
+fn present_string<'de, D: de::Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+/// Unambiguous item identity recovered from a rejected native or release document for diagnostics.
+#[derive(Deserialize)]
+pub(super) struct RejectedIdentity {
+    #[serde(default, deserialize_with = "present_string")]
+    pub library: Option<String>,
+    pub id: String,
+    pub revision: u32,
+}
+
+/// Recover the unambiguous native identity for diagnostics only. Skip `change` entirely: an invalid
+/// Unicode escape in the note can prevent decoding the wrapper as a JSON value. Refuse duplicate
+/// wrapper fields or duplicate `library`, `id`, or `revision` keys instead of picking a winner.
+pub(super) fn rejected_identity(file: &str, text: &str) -> Option<RejectedIdentity> {
     if file.ends_with(SUFFIX) {
         #[derive(Deserialize)]
         struct Envelope {
@@ -147,10 +161,10 @@ pub(super) fn rejected_document(file: &str, text: &str) -> Option<serde_json::Va
         }
         let Keyed(envelope): Keyed<Envelope> = serde_json::from_str(text).ok()?;
         if envelope.format.as_deref().is_some_and(is_release_format) {
-            return serde_json::from_str(&envelope.native?).ok();
+            return serde_json::from_str::<Keyed<RejectedIdentity>>(&envelope.native?).ok().map(|Keyed(identity)| identity);
         }
     }
-    serde_json::from_str(text).ok()
+    serde_json::from_str::<Keyed<RejectedIdentity>>(text).ok().map(|Keyed(identity)| identity)
 }
 
 /// A suffix is not enough to opt in: older sources could use it for ordinary native items.

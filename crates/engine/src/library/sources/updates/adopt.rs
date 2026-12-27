@@ -275,6 +275,8 @@ impl AdoptionJob {
         }
     }
 
+    /// Cooperatively validate parameters, check any pending preview token for `Apply`, build the
+    /// candidate project and adoption report, and yield through `meter` between bounded work steps.
     async fn prepare(self, meter: WorkMeter) -> Result<PreparedAdoption, CommandError> {
         meter.charge(1).await;
         let id = self.command();
@@ -595,6 +597,8 @@ async fn prepare_project(
     Ok((candidate, changes, notes, content, refused))
 }
 
+/// Append one formatted publisher-note line per distinct noted target to a selection-wide refusal
+/// message, charging `meter` cooperatively so large refusal batches stay interruptible.
 async fn append_target_notes(mut reason: String, target_notes: Vec<(&Key, &crate::library::revision_change::Change)>, meter: &WorkMeter) -> String {
     // The entire selection failed, not one instance. Identify each distinct noted target once.
     for (key, change) in target_notes {
@@ -612,6 +616,8 @@ async fn append_target_notes(mut reason: String, target_notes: Vec<(&Key, &crate
     reason
 }
 
+/// Verify the candidate project's catalog inventory and native save limits incrementally through
+/// `meter`, returning an error if the post-edit project cannot be saved.
 async fn validate_candidate(candidate: &Arc<Project>, meter: &WorkMeter) -> Result<(), String> {
     #[cfg(test)]
     meter.candidate_inventory.store(true, Ordering::Relaxed);

@@ -554,7 +554,9 @@ mod tests {
                     {"number": "1", "center": {"x_nm": -800_000, "y_nm": 0}, "width_nm": 800_000, "height_nm": 800_000, "rotation": 0, "shape": "rectangle", "copper": "component_side"},
                     {"number": second, "center": {"x_nm": 800_000, "y_nm": 0}, "width_nm": 800_000, "height_nm": 800_000, "rotation": 0, "shape": "rectangle", "copper": "component_side"}
                 ],
-                "graphics": []
+                "graphics": [
+                    {"purpose": "courtyard", "center": {"x_nm": 0, "y_nm": 0}, "width_nm": 3_000_000, "height_nm": 1_200_000, "rotation": 0}
+                ]
             }))
             .unwrap()
                 + "\n"

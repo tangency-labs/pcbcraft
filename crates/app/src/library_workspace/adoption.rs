@@ -373,6 +373,7 @@ fn change_view(report: Value) -> ChangeView {
     }
 }
 
+/// Render the first page of `report`'s adoption changes in widget tests.
 #[cfg(test)]
 pub(super) fn show_report(ui: &mut egui::Ui, report: &Value) {
     let mut page = 0;
