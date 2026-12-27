@@ -108,7 +108,7 @@ pub(super) async fn fixed_via_gate(
     request: &Request,
     budget: usize,
     progress: Arc<AtomicUsize>,
-    may_move: &dyn Fn(usize) -> bool,
+    may_move: &(dyn Fn(usize) -> bool + Sync),
 ) -> Result<Option<Plan>, CommandError> {
     if !request.fixed.iter().any(|piece| matches!(piece, FixedCopper::Via { .. })) {
         return Ok(None);

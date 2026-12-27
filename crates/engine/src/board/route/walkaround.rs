@@ -494,7 +494,7 @@ impl<'a> Walker<'a> {
     /// # Errors
     ///
     /// [`Stop::Exhausted`] when the budget is spent; [`Stop::Failed`] when the query fails.
-    pub(super) async fn fixed_via_blocked(&mut self, request: &Request, may_move: &dyn Fn(usize) -> bool) -> Result<Option<Plan>, Stop> {
+    pub(super) async fn fixed_via_blocked(&mut self, request: &Request, may_move: &(dyn Fn(usize) -> bool + Sync)) -> Result<Option<Plan>, Stop> {
         let copper: Vec<Uuid> = {
             let view = self.query.authority().view().ok_or_else(|| Stop::Failed(CommandError::Unavailable("Board unavailable.".into())))?;
             view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect()
