@@ -877,10 +877,18 @@ fn same_side_silkscreen_and_mask_layers_stay_separate_across_pages_and_copper() 
     let (mask_a, mask_b) = (masks[0], masks[1]);
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
     // Mark A inside the board (0.25 mm stroke); overhanging mark B at x = EDGE (0.40 mm stroke).
-    apply(&mut s, crate::ADD_DRAWING, json!({"layer":silk_a,"points":[p(30_000_000,10_000_000),p(40_000_000,10_000_000)],"closed":false,"stroke_nm":250_000}));
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":silk_a,"points":[p(30_000_000,10_000_000),p(40_000_000,10_000_000)],"closed":false,"stroke_nm":250_000}),
+    );
     apply(&mut s, crate::ADD_DRAWING, json!({"layer":silk_b,"points":[p(EDGE,10_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":400_000}));
     // Same isolation check for two front mask layers: mark_b overhangs while mark_a stays inside.
-    apply(&mut s, crate::ADD_DRAWING, json!({"layer":mask_a,"points":[p(30_000_000,15_000_000),p(40_000_000,15_000_000)],"closed":false,"stroke_nm":300_000}));
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":mask_a,"points":[p(30_000_000,15_000_000),p(40_000_000,15_000_000)],"closed":false,"stroke_nm":300_000}),
+    );
     apply(&mut s, crate::ADD_DRAWING, json!({"layer":mask_b,"points":[p(EDGE,15_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":450_000}));
 
     let board = s.project().unwrap().board_target().unwrap().board;
@@ -960,11 +968,8 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
         library_graphics::{Fill, Geometry, Graphic},
     };
     let (mut s, layers) = board_with_parts(wide, [20_000_000, 40_000_000]);
-    let setup = view(&s)
-        .setup()
-        .unwrap()
-        .with_added_technical_layer("Extra fabrication".into(), LayerPurpose::Fabrication, Some(Side::Front))
-        .unwrap();
+    let setup =
+        view(&s).setup().unwrap().with_added_technical_layer("Extra fabrication".into(), LayerPurpose::Fabrication, Some(Side::Front)).unwrap();
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup,"resolve_existing_footprints":true}));
     // Add distinctive footprint layer_artwork on the mounting Fabrication layer (resolves to the first front Fabrication UUID).
     let mut snapshot = s.snapshot().unwrap();
@@ -983,18 +988,22 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
     }
     s.open_snapshot(snapshot);
 
-    let fabs: Vec<_> = view(&s)
-        .layers()
-        .into_iter()
-        .filter(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front))
-        .map(|l| l.id)
-        .collect();
+    let fabs: Vec<_> =
+        view(&s).layers().into_iter().filter(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front)).map(|l| l.id).collect();
     assert_eq!(fabs.len(), 2);
     let (fab_primary, fab_secondary) = (fabs[0], fabs[1]);
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
     // Distinctive 0.35 mm stroke inside board on primary; overhanging 0.50 mm stroke on secondary.
-    apply(&mut s, crate::ADD_DRAWING, json!({"layer":fab_primary,"points":[p(50_000_000,10_000_000),p(70_000_000,10_000_000)],"closed":false,"stroke_nm":350_000}));
-    apply(&mut s, crate::ADD_DRAWING, json!({"layer":fab_secondary,"points":[p(EDGE,5_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":500_000}));
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":fab_primary,"points":[p(50_000_000,10_000_000),p(70_000_000,10_000_000)],"closed":false,"stroke_nm":350_000}),
+    );
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":fab_secondary,"points":[p(EDGE,5_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":500_000}),
+    );
 
     let board = s.project().unwrap().board_target().unwrap().board;
     let mut content = json!({"name":"Fab layers","pages":[
@@ -1080,8 +1089,16 @@ fn explicit_outline_layers_draw_and_measure_only_chosen_contours() {
     let [front, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
     // Outer contour on A is 280 x 40 mm (too wide for A4 landscape at 1:1); inner loop on B is 20 x 20 mm (fits 1:1).
-    apply(&mut s, crate::ADD_DRAWING, json!({"layer":outline_a,"closed":true,"points":[p(0,0),p(280_000_000,0),p(280_000_000,40_000_000),p(0,40_000_000)]}));
-    apply(&mut s, crate::ADD_DRAWING, json!({"layer":outline_b,"closed":true,"points":[p(10_000_000,10_000_000),p(30_000_000,10_000_000),p(30_000_000,30_000_000),p(10_000_000,30_000_000)]}));
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":outline_a,"closed":true,"points":[p(0,0),p(280_000_000,0),p(280_000_000,40_000_000),p(0,40_000_000)]}),
+    );
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":outline_b,"closed":true,"points":[p(10_000_000,10_000_000),p(30_000_000,10_000_000),p(30_000_000,30_000_000),p(10_000_000,30_000_000)]}),
+    );
     add_resistor(&mut s, 0, Point { x_nm: 20_000_000, y_nm: 20_000_000 }, "front");
 
     let board = s.project().unwrap().board_target().unwrap().board;

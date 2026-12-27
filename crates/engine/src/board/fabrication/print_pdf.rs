@@ -504,9 +504,7 @@ impl BoardView<'_> {
                     }
                 }
                 if extent.is_none() {
-                    return Err(CommandError::Unavailable(format!(
-                        "Print set page {number} selects an Outline layer with no closed Board Outline."
-                    )));
+                    return Err(CommandError::Unavailable(format!("Print set page {number} selects an Outline layer with no closed Board Outline.")));
                 }
             } else {
                 include_box(&mut extent, at(outline.min), at(outline.max));
@@ -642,11 +640,9 @@ impl BoardView<'_> {
                                 Mode::Colour => crate::board::assembly::drawing::CROSS_INK,
                             };
                             parts
-                                .draw(
-                                    PrintLayer { side: *side, layer: layer.id, selected, include_shared, scale, cross_ink },
-                                    &mut page,
-                                    |point| view.map(output(point)),
-                                )
+                                .draw(PrintLayer { side: *side, layer: layer.id, selected, include_shared, scale, cross_ink }, &mut page, |point| {
+                                    view.map(output(point))
+                                })
                                 .map_err(pdf)?;
                         }
                         if let Some(drawings) = fab_drawings.get(&layer.id) {

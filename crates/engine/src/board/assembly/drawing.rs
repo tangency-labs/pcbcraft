@@ -150,9 +150,7 @@ impl Part {
         let side = if footprint.bottom { Side::Back } else { Side::Front };
         let layer = fabrication[usize::from(footprint.bottom)];
         let (mut outlines, label) = shared_assembly_part(view, footprint, layer.is_some());
-        outlines.extend(
-            footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)),
-        );
+        outlines.extend(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)));
         let fitted = !left_out.contains(&footprint.component);
         Self { side, outlines, label, fitted }
     }
@@ -226,10 +224,8 @@ fn shared_assembly_part(view: BoardView<'_>, footprint: &FootprintView<'_>, has_
             label.rotation
         };
         let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
-        let along = Point {
-            x_nm: label.position.x_nm + (1_000_000. * cos).round() as i64,
-            y_nm: label.position.y_nm - (1_000_000. * sin).round() as i64,
-        };
+        let along =
+            Point { x_nm: label.position.x_nm + (1_000_000. * cos).round() as i64, y_nm: label.position.y_nm - (1_000_000. * sin).round() as i64 };
         Label { text: footprint.reference.to_string(), at: place(label.position), toward: place(along), height_nm: label.size.height_nm }
     });
     (outlines, label)
@@ -380,12 +376,7 @@ impl PrintParts {
         Ok(())
     }
 
-    pub(in crate::board) fn draw(
-        &self,
-        target: PrintLayer<'_>,
-        page: &mut Page,
-        map: impl Fn(Point) -> [f64; 2],
-    ) -> Result<(), PdfError> {
+    pub(in crate::board) fn draw(&self, target: PrintLayer<'_>, page: &mut Page, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
         let default_layer = self.default_fabrication[usize::from(target.side == Side::Back)];
         for part in self.parts.iter().filter(|part| part.side == target.side) {
             let (outlines, label, cross) = part.selected(target.selected, default_layer);
