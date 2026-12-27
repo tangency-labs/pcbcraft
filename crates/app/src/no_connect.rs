@@ -331,6 +331,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
+        erc::unwired_sheet_pin::RULE_ID => "Sheet pin has nothing attached on this sheet",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -404,6 +405,13 @@ impl<'a> Rows<'a> {
                 let label = format!("{} ({})", finding.name, finding.child.sheet.path);
                 let summary = format!("{label} · {}", rule_label(finding.rule));
                 row(label, summary, vec![Navigation::from(&finding.appearance)], finding.rule)
+            }
+            Finding::UnwiredSheetPin(finding) => {
+                // Show opens the parent sheet at the pin, where the missing wire belongs.
+                let label = format!("{} ({})", finding.name, finding.child_name);
+                let summary = format!("{label} · {} (warning)", rule_label(finding.rule));
+                let position = Navigation { sheet: finding.sheet, selection: Selection::default(), at: finding.at };
+                row(label, summary, vec![position], finding.rule)
             }
             Finding::UndrivenInput(finding) => {
                 let label = finding.net_name.clone();
@@ -494,6 +502,9 @@ impl<'a> Rows<'a> {
         }
         if let Some(pairing) = report.hierarchy_pairing() {
             rows.extend(pairing.findings.iter().map(|found| self.open(&found.key, None, &Finding::HierarchyPairing(found.clone()))));
+        }
+        if let Some(check) = report.unwired_sheet_pin() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::UnwiredSheetPin(found.clone()))));
         }
         if let Some(check) = report.undriven_input() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::UndrivenInput(found.clone()))));
@@ -696,6 +707,7 @@ impl PcbApp {
                 let shown_findings = no_connect.map_or(0, |report| report.findings.len() + report.wire_findings.len())
                     + ran.bus().map_or(0, |report| report.findings.len())
                     + pairing.map_or(0, |report| report.findings.len())
+                    + ran.unwired_sheet_pin().map_or(0, |report| report.findings.len())
                     + conflicts.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())

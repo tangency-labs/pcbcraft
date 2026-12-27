@@ -13,7 +13,8 @@
 //! nets whose drivers conflict ([`multiply_driven::check`]). The sixth checks per-net pin-type and
 //! hierarchical-interface conflicts ([`Project::check_pin_conflicts`]). The seventh compares part
 //! voltage ratings with declared net voltages ([`voltage_rating::check`]). The eighth compares
-//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]).
+//! the signed DC potentials of polarized capacitor terminals ([`capacitor_polarity`]). The ninth
+//! warns for sheet pins with nothing attached on their parent sheet ([`unwired_sheet_pin::check`]).
 //! A run leaves out findings that a waiver of the project accepts and lists them apart ([`waivers`]);
 //! `schematic.check_no_connects` ignores waivers and still reports them.
 
@@ -31,6 +32,7 @@ pub mod multiply_driven;
 mod net_pins;
 pub mod pin_conflict;
 pub mod undriven_input;
+pub mod unwired_sheet_pin;
 pub mod voltage_rating;
 pub mod waivers;
 pub use conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind, DefaultCell};
@@ -87,8 +89,12 @@ pub const VOLTAGE_RATING: Rule = Rule { id: "voltage_rating", title: "Voltage ra
 /// Polarized capacitors with their positive terminal at the lower DC potential.
 pub const CAPACITOR_POLARITY: Rule = Rule { id: capacitor_polarity::RULE_ID, title: "Capacitor polarity", evaluate: capacitor_polarity::evaluate };
 
+/// Warn for each sheet pin with nothing attached on its parent sheet.
+pub const UNWIRED_SHEET_PIN: Rule = Rule { id: unwired_sheet_pin::RULE_ID, title: "Unwired sheet pins", evaluate: unwired_sheet_pin_rule };
+
 /// The registry, in evaluation and report order. Later rules append here.
-static RULES: &[Rule] = &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY];
+static RULES: &[Rule] =
+    &[NO_CONNECT, BUS, HIERARCHY_PAIRING, UNDRIVEN_INPUT, MULTIPLY_DRIVEN, PIN_CONFLICT, VOLTAGE_RATING, CAPACITOR_POLARITY, UNWIRED_SHEET_PIN];
 
 /// Every registered rule, in the order a run evaluates and reports them.
 pub fn rules() -> &'static [Rule] {
@@ -130,6 +136,11 @@ fn voltage_rating_rule(project: &Project, revision: u64, screen: &mut Screen) ->
     RuleResult::VoltageRating(voltage_rating::screen(project, revision, screen))
 }
 
+/// Report sheet pins with nothing attached on their parent sheet.
+fn unwired_sheet_pin_rule(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
+    RuleResult::UnwiredSheetPin(unwired_sheet_pin::screen(project, revision, screen))
+}
+
 /// The output of one rule, in that rule's existing result shape.
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,6 +161,8 @@ pub enum RuleResult {
     VoltageRating(voltage_rating::Report),
     /// Reversed polarized capacitors, and polarized parts that could not be checked.
     CapacitorPolarity(capacitor_polarity::Report),
+    /// Sheet pins with nothing attached on their parent sheet.
+    UnwiredSheetPin(unwired_sheet_pin::Report),
 }
 
 impl RuleResult {
@@ -164,11 +177,13 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.total_findings,
             Self::VoltageRating(report) => report.total_findings,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::UnwiredSheetPin(report) => report.total_findings,
         }
     }
 
     /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
-    /// beyond the detailed list. Every unmatched hierarchical label is an error.
+    /// beyond the detailed list. Every unmatched hierarchical label is an error, and every unwired
+    /// sheet pin a warning.
     pub fn total_errors(&self) -> usize {
         match self {
             Self::NoConnectCheck(report) => report.total_errors,
@@ -179,6 +194,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.error_count,
             Self::VoltageRating(report) => report.total_errors,
             Self::CapacitorPolarity(report) => report.total_findings,
+            Self::UnwiredSheetPin(_) => 0,
         }
     }
 
@@ -193,6 +209,7 @@ impl RuleResult {
             Self::PinConflictCheck(report) => report.truncated,
             Self::VoltageRating(report) => report.truncated,
             Self::CapacitorPolarity(report) => report.truncated,
+            Self::UnwiredSheetPin(report) => report.truncated,
         }
     }
 
@@ -248,6 +265,14 @@ impl RuleResult {
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         match self {
             Self::VoltageRating(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the unwired sheet pin report, when it is that rule's result.
+    pub fn unwired_sheet_pin(&self) -> Option<&unwired_sheet_pin::Report> {
+        match self {
+            Self::UnwiredSheetPin(report) => Some(report),
             _ => None,
         }
     }
@@ -346,6 +371,11 @@ impl Report {
     /// The voltage rating rule's report, which the schematic findings list navigates.
     pub fn voltage_rating(&self) -> Option<&voltage_rating::Report> {
         self.rules.iter().find_map(|run| run.result.voltage_rating())
+    }
+
+    /// The unwired sheet pin rule's report, which the schematic findings list navigates.
+    pub fn unwired_sheet_pin(&self) -> Option<&unwired_sheet_pin::Report> {
+        self.rules.iter().find_map(|run| run.result.unwired_sheet_pin())
     }
 }
 

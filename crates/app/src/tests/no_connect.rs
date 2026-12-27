@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Unwired sheet pins"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Unwired sheet pins"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1576,8 +1576,107 @@ fn erc_dialog_lists_hierarchy_pairing_findings_and_navigates() {
     h.state_mut().run(PLACE_SHEET, &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": revision}));
     h.run();
     open_erc(&mut h);
+    // The label is matched now; its new parent pin has no wire yet.
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    assert!(h.query_by_label("CLK (Sub) · Hierarchical label has no parent sheet placement").is_none());
+    h.get_by_label("CLK (Sub) · Sheet pin has nothing attached on this sheet (warning)");
+}
+
+/// A sheet pin with nothing attached on its parent sheet is listed as a warning for that pin.
+/// Show opens the parent sheet with the pin in the middle of the canvas, also when a child sheet
+/// is in view. A waived pin moves to the waived rows, and wiring the pins clears the list.
+#[test]
+fn erc_dialog_lists_unwired_sheet_pins_and_shows_them_on_the_parent() {
+    use crate::editor_view::DocumentTarget;
+    use pcbcraft_engine::{
+        DRAW_WIRE, erc,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+        schematic::WireEndpoint,
+    };
+    const WARNING: &str = "Sheet pin has nothing attached on this sheet (warning)";
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    let mut pins = Vec::new();
+    for (name, direction, x_nm) in [("Driver", "output", 10_160_000_i64), ("Receiver", "input", 76_200_000)] {
+        app.run(
+            CREATE_CHILD,
+            &json!({"sheet": main.id(), "name": name, "x_nm": x_nm, "y_nm": 5_080_000, "expected_revision": app.session.revision()}),
+        );
+        let child = app.session.project().unwrap().sheets().find(|sheet| sheet.name == name).unwrap().target;
+        app.run(
+            PLACE_SYMBOL,
+            &json!({"sheet": child.id(), "definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": app.session.revision()}),
+        );
+        app.run(
+            ADD_LABEL,
+            &json!({"sheet": child.id(), "name": "CTRL", "direction": direction, "x_nm": 25_400_000, "y_nm": 0, "expected_revision": app.session.revision()}),
+        );
+        let view = app.session.project().unwrap().for_sheet(child).unwrap();
+        let (label, pin) = (view.hierarchical_labels()[0].id, view.symbols()[0].terminals()[0]);
+        app.run(
+            DRAW_WIRE,
+            &json!({"sheet": child.id(), "from": pin.inspect(), "to": WireEndpoint::Label(label).inspect(), "bends": [], "auto_heal": false, "expected_revision": app.session.revision()}),
+        );
+        assert_eq!(app.message, None);
+        pins.push((child, label));
+    }
+    let [(driver_sheet, driver), (_, receiver)] = pins[..] else { panic!("two child sheets") };
+    app.views.active.open_document(DocumentTarget::Sheet(driver_sheet), &app.session);
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(driver_sheet)));
+
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 2");
+    h.get_by_label(format!("CTRL (Driver) · {WARNING}").as_str());
+    h.get_by_label(format!("CTRL (Receiver) · {WARNING}").as_str());
+    click(&mut h, "Show CTRL (Driver)");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.active.target(), Some(DocumentTarget::Sheet(main)));
+    let at = h.state().session.project().unwrap().for_sheet(main).unwrap().endpoint_position(WireEndpoint::SheetPin(driver)).unwrap();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let shown = h.state().views.active.camera.screen(at, canvas);
+    assert!((shown - canvas.center()).length() < 1., "the pin is at {shown:?}, the canvas center at {:?}", canvas.center());
+
+    let key = h
+        .state()
+        .session
+        .erc_report()
+        .unwrap()
+        .0
+        .unwired_sheet_pin()
+        .unwrap()
+        .findings
+        .iter()
+        .find(|f| f.label == format!("label-{driver}"))
+        .unwrap()
+        .key
+        .clone();
+    let revision = h.state().session.revision();
+    h.state_mut().run(erc::waivers::WAIVE, &json!({"finding": {"key": key}, "reason": "Driver output is not used", "expected_revision": revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    open_erc(&mut h);
+    h.get_by_label("No-connect markers: 0 · Findings: 1");
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label(format!("Waived · CTRL (Driver) · {WARNING}").as_str());
+    h.get_by_label(format!("CTRL (Receiver) · {WARNING}").as_str());
+    click(&mut h, "Close");
+
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        DRAW_WIRE,
+        &json!({"sheet": main.id(), "from": WireEndpoint::SheetPin(driver).inspect(), "to": WireEndpoint::SheetPin(receiver).inspect(), "bends": [], "auto_heal": false, "expected_revision": revision}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    open_erc(&mut h);
     h.get_by_label("No-connect markers: 0 · Findings: 0");
-    h.get_by_label("No problems found.");
+    assert!(h.query_by_label(format!("CTRL (Receiver) · {WARNING}").as_str()).is_none());
+    assert!(h.query_by_label(format!("Waived · CTRL (Driver) · {WARNING}").as_str()).is_none(), "the waived pin is wired now");
 }
 
 /// A run whose only finding a waiver accepts says how many findings were waived instead of
