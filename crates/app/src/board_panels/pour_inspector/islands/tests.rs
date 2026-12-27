@@ -1609,45 +1609,54 @@ fn parked_board_deferred_island_frame_cancels_on_refill_unfill_without_touching_
 /// `Camera::frame_bounds` behavior.
 #[test]
 fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_mirrored() {
-    let mut h = crate::tests::board_ratsnest::board(true);
-    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut value: serde_json::Value| {
-        value["expected_revision"] = json!(h.state().session.revision());
-        h.state_mut().run(id, &value);
-        assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    };
-    edit(&mut h, INITIALIZE_BOARD_SETUP, json!({"copper_layers": 2, "resolve_existing_footprints": true}));
-    let (front, outline, net_target) = {
-        let p = h.state().session.project().unwrap();
-        let v = p.board_view(p.board_target().unwrap()).unwrap();
-        let line = v.ratsnest().unwrap().lines[0].clone();
-        (
-            v.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id,
-            v.layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id,
-            v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap(),
-        )
-    };
-    // Outline comfortably holds a 100 mm wide floating copper patch (4.0 pt wide at MIN_ZOOM = 0.005).
-    edit(&mut h, ADD_DRAWING, json!({"layer": outline, "points": rect_mm(-10, 140, -10, 60), "closed": true}));
-    edit(
-        &mut h,
-        ADD_ZONE,
-        json!({
-            "target": net_target,
-            "layer": front,
-            "points": rect_mm(20, 120, 20, 40),
-            "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() }
-        }),
-    );
+    let mut h = crate::tests::board_fill::board();
     h.set_size(egui::vec2(1280.0, 820.0));
+    h.run();
+
+    // Expand the board outline so a 100 mm wide floating copper patch (4.0 pt wide at MIN_ZOOM = 0.005)
+    // stays completely inside the board and clear of all pads.
+    let (front, outline_drawing, zone_id) = {
+        let p = h.state().session.project().unwrap();
+        let b = p.board_target().unwrap();
+        let v = p.board_view(b).unwrap();
+        let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+        let outline_layer = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let outline_drawing = v.drawings().into_iter().find(|d| d.layer == outline_layer && d.closed).unwrap().id;
+        (front, outline_drawing, v.zones()[0].id)
+    };
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            pcbcraft_engine::board::drawing::SET_DRAWING,
+            &json!({
+                "drawing": outline_drawing,
+                "points": rect_mm(-10, 140, -10, 60),
+                "closed": true,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            SET_ZONE,
+            &json!({
+                "zone": zone_id,
+                "points": rect_mm(20, 120, 20, 40),
+                "holes": [],
+                "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let target = h.state().session.project().unwrap().board_target().unwrap();
+    h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
     h.state_mut().views.active.board.pour_inspector.set_open(true);
     h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
     h.run();
 
-    let zone_id = {
-        let p = h.state().session.project().unwrap();
-        let v = p.board_view(p.board_target().unwrap()).unwrap();
-        v.zones()[0].id
-    };
     let entry = h
         .state()
         .views
