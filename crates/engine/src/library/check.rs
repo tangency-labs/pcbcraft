@@ -33,6 +33,7 @@ use crate::{
         geometry::Contour,
         pad_process::Process,
         padstack::{LandGeometry, LayerFeature, OffsetLand},
+        user_artwork,
     },
     library_graphics::{Fill, Geometry},
     part_authoring::Record,
@@ -135,6 +136,9 @@ pub struct FootprintCapture {
     pub graphics: Vec<GraphicRect>,
     /// Parameterized artwork (fabrication, silkscreen, courtyard) in authored order.
     pub artwork: Vec<Artwork>,
+    /// Mounting-side copper outlines by owner pad, in footprint coordinates.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub mounting_copper: BTreeMap<String, Vec<Vec<Point>>>,
     /// Silkscreen centreline paths in authored order.
     pub silkscreen: Vec<SilkPath>,
     /// Footprint-level process defaults inherited by pads without per-pad overrides.
@@ -708,8 +712,20 @@ pub enum Unit {
 /// A measured value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Quantity {
-    pub value: i64,
+    /// Raw coverage of a tiny land can exceed even the unsigned JSON integer range.
+    #[serde(serialize_with = "serialize_measurement")]
+    pub value: i128,
     pub unit: Unit,
+}
+
+/// Match `pcb.inspect_pad_openings`: keep ordinary measurements numeric, and preserve
+/// the exact decimal for values that cannot be represented by a serde_json integer.
+fn serialize_measurement<S: serde::Serializer>(value: &i128, serializer: S) -> Result<S::Ok, S::Error> {
+    if (i128::from(i64::MIN)..=i128::from(u64::MAX)).contains(value) {
+        serializer.serialize_i128(*value)
+    } else {
+        json!({"status":"overflow","decimal":value.to_string()}).serialize(serializer)
+    }
 }
 
 /// How a measured value must compare with its limit.
@@ -801,7 +817,7 @@ impl Finding {
             subject,
             occurrences,
             fabrication: Vec::new(),
-            measured: Quantity { value, unit: limit.unit },
+            measured: Quantity { value: value.into(), unit: limit.unit },
             limit,
             basis: rule.basis(),
         }
@@ -1116,6 +1132,7 @@ where
 {
     graphics: R,
     artwork: A,
+    layer_artwork: &'a [user_artwork::Artwork],
     silkscreen: S,
     courtyard_required: bool,
     has_courtyard: bool,
@@ -1196,6 +1213,7 @@ fn capture_footprint<'a>(
         holes: captured,
         graphics: captured_graphics,
         artwork: captured_artwork,
+        mounting_copper: paste::capture_copper(graphic_input.layer_artwork, work)?,
         silkscreen: captured_silkscreen,
         courtyard_required: graphic_input.courtyard_required,
         has_courtyard: graphic_input.has_courtyard,
@@ -1221,6 +1239,7 @@ fn capture_definition(
         FootprintGraphics {
             graphics: definition.graphics.iter(),
             artwork: definition.artwork.iter(),
+            layer_artwork: &definition.layer_artwork,
             silkscreen: definition.silkscreen.iter(),
             courtyard_required: definition.courtyard_required,
             has_courtyard: definition.has_courtyard(),
@@ -1264,7 +1283,14 @@ fn draft_footprint(item: &Item, work: &mut Budget) -> Result<FootprintCapture, C
         CaptureSource::Draft,
         pads,
         holes,
-        FootprintGraphics { graphics, artwork, silkscreen, courtyard_required: item.courtyard_required, has_courtyard: item.has_courtyard() },
+        FootprintGraphics {
+            graphics,
+            artwork,
+            layer_artwork: &item.layer_artwork,
+            silkscreen,
+            courtyard_required: item.courtyard_required,
+            has_courtyard: item.has_courtyard(),
+        },
         item.process,
         work,
     )
@@ -1712,7 +1738,7 @@ fn geometry_findings(
             listing.offer(paste, pad_key, Some(&occ_ref), pad_bytes, || {
                 let subject =
                     Subject::Pad { footprint: footprint.reference.clone(), number: occurrence.number.clone(), source: footprint.source.clone() };
-                Finding::with_limit_and_basis(paste, subject, Quantity { value, unit: Unit::PerMille }, limit, basis, vec![occ_ref])
+                Finding::with_limit_and_basis(paste, subject, Quantity { value: value.into(), unit: Unit::PerMille }, limit, basis, vec![occ_ref])
             })?;
         }
 

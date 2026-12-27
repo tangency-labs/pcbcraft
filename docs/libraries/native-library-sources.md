@@ -750,8 +750,8 @@ real terminals still produce findings. Invalid JSON, unknown fields and
 repeated keys in the files the check reads are `invalid_params` errors, never a
 clean report. Invalid assignments, an unsupported or mismatched format, an
 unresolved reference, more than 1024 pads in one footprint, more than 128
-non-plated holes, 64 technical rectangles, 256 artwork objects or 64 silkscreen
-paths in one footprint, or more than 64 packages in one part or 1024 terminals
+non-plated holes, 64 technical rectangles, 256 artwork objects, 512 separate
+layer artwork objects or 64 silkscreen paths in one footprint, or more than 64 packages in one part or 1024 terminals
 or pads in one package also return
 `invalid_params`, as does any document over the 1 MiB file limit.
 
@@ -821,7 +821,10 @@ for drafts, count outlines or artwork separately in primitive-ID order), the
 `measured` value, the `limit` (`value`, `unit` and `comparator`: `min` for an
 inclusive minimum, `max` for an inclusive maximum or `exclusive_min` for a
 strict minimum) and its `basis`. Units are `count`, `nm`, `per_mille`
-(thousandths) or `ppm` (parts per million). A `project_rule` basis names the
+(thousandths) or `ppm` (parts per million). `measured.value` is an integer
+unless paste coverage exceeds the unsigned 64-bit range. In that case it is
+an object such as `{"status":"overflow","decimal":"25000000000000000000"}`
+with the exact ppm count, as in `pcb.inspect_pad_openings`. A `project_rule` basis names the
 document and section here; a `standard` basis names the standard's `doc`,
 `edition`, `clause`, `table` when there is one and the `condition` the limit
 applies to.
@@ -864,8 +867,11 @@ default (a thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP,
 (`pcbcraft-footprint/14` and later, inherited from footprint process defaults),
 or the mounting land on an ordinary surface pad. Explicitly omitted or closed
 paste apertures produce no area-ratio finding, but the absence of mounting paste
-counts as zero coverage on selected exposed pads. Lands without the positive size the
-format requires are not measured; strict loading reports them.
+counts as zero coverage on selected exposed pads. For both exposed-pad selection
+and the coverage denominator, the checker unites the mounting land with its
+pad-owned mounting-side copper artwork. Overlaps count once. Default and
+process-derived paste still use the base land. Lands without the positive size
+the format requires are not measured; strict loading reports them.
 
 The courtyard check uses the union of positive-area technical rectangles,
 artwork rectangles, circles and closed polylines, and measures all native land

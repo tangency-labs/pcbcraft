@@ -6,7 +6,7 @@ use crate::board::{
     view::PadLand,
 };
 use crate::schematic::Point;
-use pcbcraft_geometry::planar::{Boundary, Edge};
+use pcbcraft_geometry::planar::{Boundary, Edge, Regions};
 
 // Fixed-point pi (3.14159265358979). A factor of four keeps half-nanometer
 // radii exact. At the supported dimensions even the scaled area times 1,000,000 fits i128.
@@ -41,8 +41,7 @@ impl Area {
     /// without changing its nominal dimensions. Otherwise use fixed-point basic formulas.
     pub(crate) fn of(land: &PadLand) -> Result<Self, String> {
         if let Some(regions) = land.analytic_material() {
-            let area = regions.area().map_err(|error| format!("Pad opening analytic area could not be resolved: {error}"))?;
-            return Self::from_nm2_f64(area.value_nm2);
+            return Self::of_regions(regions);
         }
         match &land.shape {
             PadShape::Rectangle => {
@@ -76,6 +75,11 @@ impl Area {
         }
     }
 
+    fn of_regions(regions: &Regions) -> Result<Self, String> {
+        let area = regions.area().map_err(|error| format!("Pad opening analytic area could not be resolved: {error}"))?;
+        Self::from_nm2_f64(area.value_nm2)
+    }
+
     /// Convert a planar kernel area in square nanometers into fixed-point representation.
     fn from_nm2_f64(value_nm2: f64) -> Result<Self, String> {
         if !value_nm2.is_finite() || value_nm2 < 0. {
@@ -86,7 +90,9 @@ impl Area {
         if !scaled.is_finite() || scaled > max {
             return Err("Pad opening area is outside the supported numeric range.".into());
         }
-        Ok(Self(scaled as i128))
+        // Scale whole nm² as integers so a rectangular union exactly at a selection
+        // threshold compares equal to the same area from the basic land formulas.
+        Ok(Self(value_nm2.trunc() as i128 * SCALE + (value_nm2.fract() * SCALE as f64).round() as i128))
     }
 
     /// Sum disjoint opening areas before rounding once to nm² or ppm.
@@ -260,8 +266,12 @@ pub(crate) struct DefinitionPaste {
 /// 3. Explicit `pad_stack.mounting_paste_openings` (windowed stencil).
 /// 4. Explicit `pad_stack.mounting_paste` (`Shape` or `Omitted`).
 /// 5. Inherited process paste margin / ratio (`pad.process` over `footprint_process`).
-/// 6. Default 1:1 paste matching the mounting copper land.
-pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>) -> Result<Option<DefinitionPaste>, String> {
+/// 6. Default 1:1 paste matching the base land, without pad-owned copper artwork.
+pub(crate) fn definition_paste(
+    pad: &RectPad,
+    footprint_process: Option<Process>,
+    outlines: &[Vec<Point>],
+) -> Result<Option<DefinitionPaste>, String> {
     if pad.copper != CopperBinding::ComponentSide || pad.drill_nm.is_some() || pad.plated_slot.is_some() {
         return Ok(None);
     }
@@ -277,7 +287,8 @@ pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>
     let Some(copper_placed) = copper_offset.place(pad.center, &identity) else {
         return Ok(None);
     };
-    let copper = Area::of(&copper_placed)?;
+    let base = Area::of(&copper_placed)?;
+    let copper = if outlines.is_empty() { base } else { Area::of_regions(&copper_placed.copper_union(outlines.iter().map(Vec::as_slice))?)? };
 
     if let Some(stack) = &pad.pad_stack {
         let authored_windows = stack.paste_openings(true);
@@ -323,7 +334,7 @@ pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>
         };
     }
 
-    Ok(Some(DefinitionPaste { copper, total_paste: copper, explicit_window_count: 0 }))
+    Ok(Some(DefinitionPaste { copper, total_paste: base, explicit_window_count: 0 }))
 }
 
 #[cfg(test)]

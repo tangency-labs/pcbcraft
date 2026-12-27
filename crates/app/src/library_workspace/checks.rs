@@ -177,16 +177,20 @@ fn format_mm(nm: i64) -> String {
 }
 
 /// Format parts per million as a percentage without rounding failing values onto a limit.
-fn format_ppm_percent(ppm: i64) -> String {
-    let sign = if ppm < 0 { "-" } else { "" };
-    let abs = ppm.unsigned_abs();
-    let whole = abs / 10_000;
-    let frac = abs % 10_000;
+fn format_ppm_percent(value: &Value) -> String {
+    let ppm = if value["status"] == "overflow" {
+        value["decimal"].as_str().and_then(|digits| digits.parse::<u128>().ok())
+    } else {
+        value.as_u64().map(u128::from)
+    };
+    let Some(ppm) = ppm else { return format!("{value} ppm") };
+    let whole = ppm / 10_000;
+    let frac = ppm % 10_000;
     if frac.is_multiple_of(1_000) {
-        format!("{sign}{whole}.{}%", frac / 1_000)
+        format!("{whole}.{}%", frac / 1_000)
     } else {
         let decimals = format!("{frac:04}");
-        format!("{sign}{whole}.{}%", decimals.trim_end_matches('0'))
+        format!("{whole}.{}%", decimals.trim_end_matches('0'))
     }
 }
 
@@ -237,7 +241,7 @@ fn finding_text(finding: &Value) -> String {
     let format_quantity = |value: &Value, unit: &str| match (value.as_i64(), unit) {
         (Some(nm), "nm") => format_mm(nm),
         (Some(per_mille), "per_mille") => format!("{:.3}", per_mille as f64 / 1_000.0),
-        (Some(ppm), "ppm") => format_ppm_percent(ppm),
+        (_, "ppm") => format_ppm_percent(value),
         (_, "count") => format!("count {value}"),
         (_, "") => value.to_string(),
         (_, unit) => format!("{value} {unit}"),
@@ -520,6 +524,10 @@ mod tests {
             "basis": {"kind":"project_rule","doc":"docs/libraries/footprint-schema.md","section":"Paste coverage"}
         });
         assert_eq!(finding_text(&coverage_high), "warning · paste.pad.coverage: acme/fp r1 · pad EP (80.004%, max 80.0%)");
+        let mut huge = coverage_high.clone();
+        huge["measured"]["value"] = json!({"status":"overflow","decimal":"25000000000000000000"});
+        assert_eq!(finding_text(&huge), "warning · paste.pad.coverage: acme/fp r1 · pad EP (2500000000000000.0%, max 80.0%)");
+        assert_eq!(format_ppm_percent(&json!(u64::MAX)), "1844674407370955.1615%");
         let coverage_low = json!({
             "rule": "paste.pad.coverage",
             "severity": "warning",

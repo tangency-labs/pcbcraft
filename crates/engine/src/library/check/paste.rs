@@ -2,6 +2,40 @@
 //! and runner-up while walking a footprint; explicit selections replace the heuristic.
 use super::*;
 
+/// Capture only the outlines that can extend mounting lands, not net ties, annotations
+/// or opposite-face copper. Check native geometry limits before copying a draft path.
+pub(super) fn capture_copper(artwork: &[user_artwork::Artwork], work: &mut Budget) -> Result<BTreeMap<String, Vec<Vec<Point>>>, CheckError> {
+    use user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide, MAX_ARTWORK, copper_outline};
+
+    if artwork.len() > MAX_ARTWORK {
+        return Err(CheckError::TooLarge { what: "Footprint layer artwork".into(), limit: MAX_ARTWORK });
+    }
+    work.charge(artwork.len())?;
+    let mut copper = BTreeMap::<String, Vec<Vec<Point>>>::new();
+    for item in artwork {
+        let Artwork::Shape { layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number } }, shape } = item else {
+            continue;
+        };
+        let vertices = match &shape.geometry {
+            Geometry::Rectangle { .. } => 4,
+            Geometry::Polyline { points, closed: true } => points.len(),
+            _ => continue,
+        };
+        work.text(number)?;
+        work.charge(64usize.saturating_add(16usize.saturating_mul(vertices)))?;
+        if shape.validate_geometry(MAX_OFFSET_NM, 0).is_err() {
+            continue;
+        }
+        if let Some(mut points) = copper_outline(shape) {
+            if points.first() == points.last() {
+                points.pop();
+            }
+            copper.entry(number.clone()).or_default().push(points);
+        }
+    }
+    Ok(copper)
+}
+
 pub(super) fn evaluate(
     footprints: &[FootprintCapture],
     options: &PasteOptions,
@@ -34,17 +68,23 @@ pub(super) fn evaluate(
             }
             if selected.contains(&pad.number) {
                 found.insert(&pad.number);
+            } else if options.exposed_pads.is_some() {
+                continue;
             }
-            let Some(paste) = opening_area::definition_paste(&pad.pad, footprint.process).map_err(malformed)? else {
+            let outlines = footprint.mounting_copper.get(&pad.number).map_or(&[][..], Vec::as_slice);
+            if !outlines.is_empty() {
+                // Account for pairwise outline interactions before invoking the planar union.
+                let vertices: usize = outlines.iter().map(Vec::len).sum();
+                work.charge(vertices.saturating_mul(vertices))?;
+            }
+            let Some(paste) = opening_area::definition_paste(&pad.pad, footprint.process, outlines).map_err(malformed)? else {
                 continue;
             };
             if paste.explicit_window_count > 0 {
                 work.charge(paste.explicit_window_count.saturating_mul(32))?;
             }
             if options.exposed_pads.is_some() {
-                if selected.contains(&pad.number) {
-                    coverage(footprint, pad, &paste, options, listing)?;
-                }
+                coverage(footprint, pad, &paste, options, listing)?;
             } else if paste.copper > largest {
                 second = largest;
                 largest = paste.copper;
@@ -88,14 +128,16 @@ fn coverage(
     } else {
         return Ok(());
     };
-    let measured = i64::try_from(ppm).map_err(|_| malformed("Paste coverage exceeds numeric range".into()))?;
+    let measured = Quantity { value: ppm, unit: Unit::Ppm };
     let limit = Limit { value: i64::from(value), unit: Unit::Ppm, comparator };
     let (reference, number, source) = (&footprint.reference, pad.number.as_str(), &footprint.source);
     let key = SubjectKey::Pad { footprint: reference, number, source };
     let occurrence = PadOccurrenceRef { index: pad.index, ordinal: pad.ordinal };
-    let bytes = Budget::finding_bytes(reference, source, None, number, 1);
+    // Reserve the overflow envelope and up to 39 decimal digits when needed.
+    let extra = if ppm > i128::from(u64::MAX) { 80 } else { 0 };
+    let bytes = Budget::finding_bytes(reference, source, None, number, 1).saturating_add(extra);
     listing.offer(RuleId::PastePadCoverage, key, Some(&occurrence), bytes, || {
         let subject = Subject::Pad { footprint: reference.clone(), number: number.into(), source: source.clone() };
-        Finding::with_limit(RuleId::PastePadCoverage, subject, Quantity { value: measured, unit: Unit::Ppm }, limit, vec![occurrence])
+        Finding::with_limit(RuleId::PastePadCoverage, subject, measured, limit, vec![occurrence])
     })
 }

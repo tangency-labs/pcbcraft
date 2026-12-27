@@ -688,7 +688,10 @@ circles and ovals, and floating-point geometry for more complex shapes.
   checker identifies a footprint's exposed pad with a largest-pad heuristic
   (the single largest component-side pad with copper area at least `1 mm²` and
   at least twice the next largest pad) and records `exposed_pad_basis` as
-  `"largest_pad_heuristic"` (or `"explicit"` when supplied).
+  `"largest_pad_heuristic"` (or `"explicit"` when supplied). Both selection
+  and coverage use the union of the mounting land and its pad-owned copper
+  artwork, counting overlaps once. The extra copper does not enlarge the
+  default paste opening or the land used for process-derived paste.
 - **Aperture area ratio (`pad.paste.area_ratio`):** The checker measures
   `area / (perimeter × thickness)` for resolved apertures on both faces,
   including split paste windows. It compares before rounding and reports
