@@ -150,7 +150,7 @@ fn a_long_build_note_keeps_clear_of_the_title_block() {
 const MM: f64 = 72. / 25.4;
 
 /// Each text run on `page`: its text, start point and font size, in points.
-fn sized_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2], f64)> {
+fn sized_runs(objects: &[&str], page: usize) -> Vec<SizedRun> {
     use crate::schematic_pdf::tests::{reference, text_runs};
     let contents = reference(objects[page - 1], "/Contents ").unwrap();
     let (mut sizes, mut size) = (Vec::new(), None);
@@ -171,9 +171,15 @@ fn title_and_sheet_cell(name: &str) -> [(String, f64, bool); 2] {
     title_block(name, None).0
 }
 
+/// A title-block cell as printed: its text, its size in millimetres, and whether it ends inside
+/// the block.
+type Cell = (String, f64, bool);
+/// A text run as printed: its text, its position and its size, in PDF units.
+type SizedRun = (String, [f64; 2], f64);
+
 /// As [`title_and_sheet_cell`], with the sheet's Title parameter set to `title` when given. Also
 /// returns every text run on the page and the page's content stream.
-fn title_block(name: &str, title: Option<&str>) -> ([(String, f64, bool); 2], Vec<(String, [f64; 2], f64)>, String) {
+fn title_block(name: &str, title: Option<&str>) -> ([Cell; 2], Vec<SizedRun>, String) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Monitor"})).unwrap();
     let sheet = s.project().unwrap().sheet_target();
