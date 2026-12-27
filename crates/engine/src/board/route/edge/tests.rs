@@ -150,6 +150,7 @@ fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
     let placement = &leg["placement"];
     assert_eq!(placement["points"], json!([p(-10_000_000, -19_400_000), p(0, -19_400_000)]));
     assert_eq!(placement["replacements"], json!([]));
+    assert_eq!(placement["endpoint_contacts"], json!(true));
     assert_eq!(session.apply(PLAN, &params).unwrap(), rev);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 
@@ -187,9 +188,14 @@ fn edge_route_checks_existing_circular_copper_without_editing_it() {
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
         if start_y == -19_150_000 {
             assert!(matches!(result, Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
-            let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
-                "width_nm":params["width_nm"],"points":[p(-10_000_000,-19_400_000),p(0,-19_400_000)],"replacements":[]});
-            assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
+            for endpoint_contacts in [false, true] {
+                let mut placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+                    "width_nm":params["width_nm"],"points":[p(-10_000_000,-19_400_000),p(0,-19_400_000)],"replacements":[]});
+                if endpoint_contacts {
+                    placement["endpoint_contacts"] = json!(true);
+                }
+                assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
+            }
             assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         } else {
             session.apply(ADD_TRACKS, &result.unwrap()["edge_route_plan"]["placement"]).unwrap();
@@ -411,4 +417,215 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
     wrong_layer["expected_revision"] = json!(session.revision());
     assert!(matches!(session.execute(PLAN, &wrong_layer), Err(CommandError::InvalidParams(msg)) if msg.contains("Board Outline layer")));
     assert!(view(&session).tracks().is_empty());
+}
+
+#[test]
+fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_copper() {
+    let (mut session, params) = fixture();
+    let [front, back] = copper_layers(&session)[..] else { panic!("expected front and back layers") };
+    assert_eq!(params["layer"], json!(front));
+    let forward_points = [p(-10_000_000, -19_400_000), p(0, -19_400_000)];
+    let reversed_points = [forward_points[1], forward_points[0]];
+
+    let request = |session: &Session, reversed: bool| {
+        let mut req = params.clone();
+        req["expected_revision"] = json!(session.revision());
+        if reversed {
+            req["from"] = params["to"].clone();
+            req["to"] = params["from"].clone();
+        }
+        req
+    };
+    let direct_placement = |session: &Session, reversed: bool, endpoint_contacts: bool| {
+        let mut payload = json!({
+            "board": params["board"],
+            "expected_revision": session.revision(),
+            "layer": front,
+            "width_nm": 200_000,
+            "points": if reversed { reversed_points } else { forward_points },
+            "replacements": [],
+        });
+        if endpoint_contacts {
+            payload["endpoint_contacts"] = json!(true);
+        }
+        payload
+    };
+
+    // Single stub at (0, -19.4) -> (0, -18) mm meets the proposed end on front copper.
+    // Both forward and reversed traversals must plan and place identically, while ordinary
+    // compound routing without `endpoint_contacts` keeps its existing pickup-only rule.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":front,"width_nm":200_000,"points":[p(0,-19_400_000),p(0,-18_000_000)],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let stub_bytes = encode_documents(session.snapshot().unwrap()).unwrap();
+    let stub_rev = session.revision();
+    for (reversed, expected_points) in [(false, forward_points), (true, reversed_points)] {
+        let req = request(&session, reversed);
+        let plan = session.execute(PLAN, &req).unwrap();
+        assert_eq!(session.revision(), stub_rev);
+        let placement = &plan["edge_route_plan"]["placement"];
+        assert_eq!(placement["points"], json!(expected_points));
+        assert_eq!(placement["replacements"], json!([]));
+        assert_eq!(placement["endpoint_contacts"], json!(true));
+        session.apply(ADD_TRACKS, placement).unwrap();
+        let added = view(&session).tracks().iter().find(|t| [t.start, t.end] == expected_points).unwrap().clone();
+        let report = view(&session).check_design(view(&session).effective_rules().values);
+        assert!(report.violations.iter().all(|v| !v.items.contains(&added.id.to_string())), "{:?}", report.violations);
+        session.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), stub_bytes);
+    }
+    let ordinary_forward = direct_placement(&session, false, false);
+    assert!(matches!(session.apply(ADD_TRACKS, &ordinary_forward), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), stub_bytes);
+
+    // Mid-span blockers stay refused in both directions: first an unrelated track, then a
+    // branch connected to the same stub island (proving same-island membership never exempts
+    // mid-span crossings).
+    for blocker in [
+        vec![p(-5_000_000, -19_500_000), p(-5_000_000, -18_000_000)],
+        vec![p(0, -18_000_000), p(-5_000_000, -18_000_000), p(-5_000_000, -19_500_000)],
+    ] {
+        session
+            .apply(ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":blocker,"expected_revision":session.revision()}))
+            .unwrap();
+        let before = session.snapshot().unwrap();
+        let state = (session.revision(), session.undo.len(), session.redo.len());
+        for reversed in [false, true] {
+            assert!(session.execute(PLAN, &request(&session, reversed)).is_err(), "reversed={reversed}");
+            assert!(session.apply(ADD_TRACKS, &direct_placement(&session, reversed, true)).is_err(), "reversed={reversed}");
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+        }
+        session.apply("edit.undo", &json!({})).unwrap();
+    }
+
+    // Remove the touching stub and test a clearance miss at the endpoint (50 µm copper gap).
+    session.apply("edit.undo", &json!({})).unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":front,"width_nm":200_000,"points":[p(0,-19_150_000),p(0,-18_000_000)],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    // Adding a back-layer stub at the exact endpoint must not exempt the front clearance miss.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":back,"width_nm":200_000,"points":[p(0,-19_400_000),p(0,-18_000_000)],"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    for reversed in [false, true] {
+        assert!(session.execute(PLAN, &request(&session, reversed)).is_err(), "miss reversed={reversed}");
+        assert!(session.apply(ADD_TRACKS, &direct_placement(&session, reversed, true)).is_err(), "miss reversed={reversed}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    }
+    session.apply("edit.undo", &json!({})).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
+
+    // Conflicting nets arriving at the two endpoints are refused in both directions.
+    let fp = view(&session).footprints().min_by_key(|f| f.position.x_nm).unwrap();
+    assert_eq!(fp.pads.len(), 2);
+    let (pad_a, pad_b) = (fp.pads[0].center, fp.pads[1].center);
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":front,"width_nm":200_000,
+                "points":[pad_a,p(pad_a.x_nm,6_000_000),p(-10_000_000,6_000_000),p(-10_000_000,-19_400_000)],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":front,"width_nm":200_000,
+                "points":[pad_b,p(pad_b.x_nm,-10_000_000),p(0,-10_000_000),p(0,-19_400_000)],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    for reversed in [false, true] {
+        assert!(session.execute(PLAN, &request(&session, reversed)).is_err(), "conflict reversed={reversed}");
+        assert!(session.apply(ADD_TRACKS, &direct_placement(&session, reversed, true)).is_err(), "conflict reversed={reversed}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+    }
+}
+
+#[test]
+fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
+    let (mut session, params) = fixture();
+    let [front, back] = copper_layers(&session)[..] else { panic!("expected front and back layers") };
+    // Add one existing track and one via so non-empty displacement mutations reference real IDs.
+    session
+        .apply(
+            ADD_TRACKS,
+            &json!({"layer":front,"width_nm":200_000,"points":[p(10_000_000,-15_000_000),p(12_000_000,-15_000_000)],
+                "expected_revision":session.revision()}),
+        )
+        .unwrap();
+    session
+        .apply(
+            crate::ADD_VIA,
+            &json!({"at":p(10_000_000,-10_000_000),"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let existing = view(&session).tracks()[0].id;
+    let via = view(&session).vias()[0].id;
+    let base = json!({
+        "board": params["board"],
+        "expected_revision": session.revision(),
+        "layer": front,
+        "width_nm": 200_000,
+        "points": [p(-10_000_000, -19_400_000), p(0, -19_400_000)],
+        "replacements": [],
+        "endpoint_contacts": true,
+    });
+    let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        ("three_points", Box::new(|v| v["points"] = json!([p(-10_000_000, -19_400_000), p(-5_000_000, -19_400_000), p(0, -19_400_000)]))),
+        (
+            "missing_replacements",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("replacements");
+            }),
+        ),
+        (
+            "nonempty_replacements",
+            Box::new(move |v| v["replacements"] = json!([{"track": existing, "points": [p(10_000_000, -15_000_000), p(12_000_000, -15_000_000)]}])),
+        ),
+        ("via_moves", Box::new(move |v| v["via_moves"] = json!([{"via": via, "at": p(11_000_000, -10_000_000)}]))),
+        (
+            "missing_revision",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("expected_revision");
+            }),
+        ),
+        (
+            "missing_width",
+            Box::new(|v| {
+                v.as_object_mut().unwrap().remove("width_nm");
+            }),
+        ),
+        ("layer_changes", Box::new(move |v| v["layer_changes"] = json!([{"at": 1, "layer": back}]))),
+        ("corner_radius", Box::new(|v| v["corner_radius_nm"] = json!(500_000))),
+        ("segment_widths", Box::new(|v| v["segment_widths_nm"] = json!([200_000]))),
+        ("merge_same_net", Box::new(|v| v["merge_same_net"] = json!(true))),
+        ("remove_loops", Box::new(|v| v["remove_loops"] = json!(true))),
+    ];
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    for (label, mutate) in mutations {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        assert!(matches!(session.apply(ADD_TRACKS, &bad), Err(CommandError::InvalidParams(_))), "{label}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{label}");
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state, "{label}");
+    }
+    // `endpoint_contacts` must not leak into `pcb.route_circular_guide`'s `prefix` schema.
+    let guide_schema = crate::command(crate::board::circular_guide::ROUTE_GUIDE).unwrap().to_json();
+    assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
 }

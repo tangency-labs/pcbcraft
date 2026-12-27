@@ -6672,6 +6672,9 @@
           "dry_run": {
             "type": "boolean"
           },
+          "endpoint_contacts": {
+            "type": "boolean"
+          },
           "expected_revision": {
             "minimum": 0,
             "type": "integer"

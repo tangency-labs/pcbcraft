@@ -1871,6 +1871,7 @@ export interface CommandSignatures {
     "board"?: string;
     "corner_radius_nm"?: number;
     "dry_run"?: boolean;
+    "endpoint_contacts"?: boolean;
     "expected_revision": number;
     "layer": string;
     "layer_changes"?: Array<{

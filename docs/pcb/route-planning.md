@@ -202,7 +202,9 @@ plated pads and placed pad overrides, validation checks the resolved copper
 contour on each copper layer. Preview and Place schedule clearance checks; editing
 the draft or canceling it discards pending work. Submit `edge_route_plan.placement`
 unchanged to `pcb.add_tracks`; it contains the exact width and points, captured
-revision, and empty replacements to request full validation. Placement uses one
+revision, empty replacements to request full validation, and `endpoint_contacts: true`
+so genuine copper contact at either endpoint on the addressed layer is validated
+symmetrically without loosening mid-span clearance or ordinary compound routing. Placement uses one
 normal undo step and the existing native track format. Open and non-outline
 graphics, curved edges and joining several edges are outside this straight-edge tool.
 

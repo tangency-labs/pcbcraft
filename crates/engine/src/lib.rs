@@ -1066,7 +1066,7 @@ impl ParamKind {
                 let Some(route) = command(ADD_TRACKS) else { return json!({"not":{}}) };
                 let mut schema = route.parameter_schema(Some("expected_revision"));
                 if let Some(properties) = schema["properties"].as_object_mut() {
-                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias"] {
+                    for name in ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "endpoint_contacts"] {
                         properties.remove(name);
                     }
                 }
@@ -2492,7 +2492,11 @@ impl ParamKind {
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer, round or fillet)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object() || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias"].iter().any(|name| value.get(name).is_some()) {
+                if !value.is_object()
+                    || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "endpoint_contacts"]
+                        .iter()
+                        .any(|name| value.get(name).is_some())
+                {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {
@@ -6020,6 +6024,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "dry_run",
                 required: false,
                 summary: "Preview `pcb.add_tracks` without changing revision or history; set both `dry_run` and `remove_loops` to true to preview loop removals (`dry_run: true` alone skips loop removal and reports added copper plus any teardrops dropped by regeneration)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "endpoint_contacts",
+                required: false,
+                summary: "Allow validated copper contact at both endpoints of one two-point straight segment with empty replacements and explicit width_nm and expected_revision, without loosening mid-span clearance",
                 kind: ParamKind::Flag,
             },
         ],

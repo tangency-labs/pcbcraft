@@ -622,6 +622,28 @@ impl Session {
         if command == ADD_TRACKS && params.get("segment_widths_nm").is_some() && params.get("expected_revision").is_none() {
             return Err(CommandError::InvalidParams("Segment widths require expected_revision.".into()));
         }
+        if command == ADD_TRACKS && params.get("endpoint_contacts").and_then(Value::as_bool) == Some(true) {
+            let two_points = params.get("points").and_then(Value::as_array).is_some_and(|points| points.len() == 2);
+            let empty_replacements = params.get("replacements").and_then(Value::as_array).is_some_and(Vec::is_empty);
+            let no_via_moves = params.get("via_moves").and_then(Value::as_array).is_none_or(Vec::is_empty);
+            let no_layer_changes = params.get("layer_changes").and_then(Value::as_array).is_none_or(Vec::is_empty);
+            let no_extras = params.get("corner_radius_nm").is_none()
+                && params.get("segment_widths_nm").is_none()
+                && params.get("merge_same_net").and_then(Value::as_bool) != Some(true)
+                && params.get("remove_loops").and_then(Value::as_bool) != Some(true);
+            if params.get("expected_revision").is_none()
+                || params.get("width_nm").is_none()
+                || !two_points
+                || !empty_replacements
+                || !no_via_moves
+                || !no_layer_changes
+                || !no_extras
+            {
+                let message = "Endpoint contacts require expected_revision, explicit width_nm, two points, empty replacements, \
+                    and no via moves, layer changes, rounding, segment widths, merge_same_net or remove_loops.";
+                return Err(CommandError::InvalidParams(message.into()));
+            }
+        }
         if params["allow_copper_collisions"].as_bool() == Some(true) && (command != RESHAPE_TRACKS || params["mode"].as_str() != Some("highlight")) {
             return Err(CommandError::InvalidParams("Copper collision warnings require a connected Highlight collisions drag.".into()));
         }
@@ -2544,6 +2566,15 @@ impl CopperEditJob {
                     )?;
                     let validation = if self.command == crate::board::circular_guide::ROUTE_GUIDE && self.circular_prefix.is_some() {
                         validation.with_route_landing(param(&self.params, "to")?, param(&self.params, "layer")?, param(&self.params, "width_nm")?)
+                    } else if matches!(self.command, PLAN_EDGE_ROUTE | ADD_TRACKS)
+                        && self.params.get("endpoint_contacts").and_then(Value::as_bool) == Some(true)
+                    {
+                        let points: Vec<Point> = param(&self.params, "points")?;
+                        let width = self.first_segment_width_nm.ok_or_else(|| CommandError::Unavailable("Missing new route copper.".into()))?;
+                        if points.len() != 2 {
+                            return Err(CommandError::InvalidParams("Endpoint contacts require exactly two route points.".into()));
+                        }
+                        validation.with_route_landing(points[1], param(&self.params, "layer")?, width)
                     } else {
                         validation
                     };

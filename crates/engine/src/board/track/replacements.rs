@@ -186,7 +186,7 @@ pub(super) struct CandidateGeometry {
 }
 
 impl Validation {
-    /// The enclosing circular command owns this landing and activates per-operand source
+    /// The enclosing command owns this landing and activates per-operand source
     /// contact permissions while preserving the route's internal joints.
     pub(super) fn with_route_landing(mut self, at: Point, layer: Uuid, width: i64) -> Self {
         self.route_landing = Some((at, layer, width));
@@ -572,9 +572,10 @@ impl Validation {
         Ok(true)
     }
 
-    /// New circular-route copper retains class intent without inheriting permission to touch
-    /// an entire source island. Each operand must meet a picked endpoint itself. Internal
-    /// prefix/lead/arc joints keep the existing new-copper policy, including layer-change vias.
+    /// New circular-route and straight-edge copper retain class intent without inheriting
+    /// permission to touch an entire source island. Each operand must meet a picked endpoint
+    /// itself. Internal prefix/lead/arc joints keep the existing new-copper policy, including
+    /// layer-change vias.
     fn circular_operand_contact(&self, query: &ClearanceQuery, a: usize, b: usize) -> Option<bool> {
         self.route_landing?;
         let (left, right) = (&query.objects()[a], &query.objects()[b]);

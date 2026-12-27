@@ -150,10 +150,17 @@ pub(in crate::board) fn edge_proposal(source: &Source, params: &Value) -> Result
     let (points, achieved) = parallel_points([start, end], span, params["side"] == "left", width, offset)?;
 
     // An explicit empty replacement list requests the real compound copper validator,
-    // even though this route never displaces anything. Return the exact validated input
-    // so the caller can place it under the same rules and revision, in one undo step.
-    let placement =
-        json!({"board":target.board,"expected_revision":source.revision(),"layer":layer,"points":points,"width_nm":width,"replacements":[]});
+    // even though this route never displaces anything. `endpoint_contacts` carries narrow
+    // two-endpoint contact intent so legal terminal joints do not depend on traversal order.
+    let placement = json!({
+        "board": target.board,
+        "expected_revision": source.revision(),
+        "layer": layer,
+        "points": points,
+        "width_nm": width,
+        "replacements": [],
+        "endpoint_contacts": true
+    });
     Ok(json!({"revision":source.revision(),"edge_route_plan":{
         "drawing":drawing_id,"edge_index":index,"offset_nm":offset,"achieved_offset_nm":achieved,"placement":placement
     }}))

@@ -187,6 +187,83 @@ fn straight_board_edge_tool_previews_cancels_and_places_one_track() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Mirroring the board into bottom view flips screen X without flipping authored edge side,
+/// board-space endpoints, or the active back-copper destination layer.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn straight_board_edge_tool_places_same_authored_offset_in_mirrored_bottom_view() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut results = Vec::new();
+    for mirrored in [false, true] {
+        let mut h = board();
+        let revision = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+        h.run();
+        let b = h.state().session.project().unwrap().boards().next().unwrap();
+        let layers = b.layers();
+        let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let back = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
+        let revision = h.state().session.revision();
+        // Edge 0 runs downward along x = 20 mm; its authored Left normal points inward (-X),
+        // which maps left on screen unmirrored and right on screen in mirrored bottom view.
+        h.state_mut().run(
+            ADD_DRAWING,
+            &json!({"layer":edge,"closed":true,
+            "points":[p(20_000_000,0),p(20_000_000,20_000_000),p(0,20_000_000),p(0,0)],"expected_revision":revision}),
+        );
+        h.state_mut().views.active.board.active_layer = Some(back.to_string());
+        h.run();
+        if mirrored {
+            click(&mut h, "View");
+            click(&mut h, "View the board from below");
+            assert!(h.state().views.active.camera.mirrored());
+            assert!(h.query_by_label_contains("Bottom view").is_some());
+            assert!(at(&h, 19_400_000, 2_000_000).x > at(&h, 20_000_000, 2_000_000).x);
+        } else {
+            assert!(!h.state().views.active.camera.mirrored());
+            assert!(at(&h, 19_400_000, 2_000_000).x < at(&h, 20_000_000, 2_000_000).x);
+        }
+        let revision = h.state().session.revision();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        h.state_mut().begin_board_edge_route();
+        h.run();
+        h.get_by_label("Authored edge: (20000000, 0) → (20000000, 20000000) nm");
+        click(&mut h, "Preview edge route");
+        for _ in 0..60 {
+            if h.query_by_label("Preview gap: 500000.000 nm").is_some() {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        h.get_by_label("Preview gap: 500000.000 nm");
+        assert_eq!(h.state().session.revision(), revision);
+        click(&mut h, "Place edge route");
+        for _ in 0..60 {
+            if h.state().session.revision() != revision {
+                break;
+            }
+            h.step();
+        }
+        h.run();
+        let b = h.state().session.project().unwrap().boards().next().unwrap();
+        assert_eq!(b.tracks().len(), 1);
+        let track = &b.tracks()[0];
+        let center_x = 20_000_000 - (500_000 + (track.width_nm + 1) / 2);
+        assert_eq!(track.layer, back);
+        assert_eq!((track.start, track.end), (p(center_x, 2_000_000), p(center_x, 18_000_000)));
+        assert_eq!(20_000_000 - track.start.x_nm - track.width_nm / 2, 500_000);
+        let report = b.check_design(b.effective_rules().values);
+        assert!(report.violations.iter().all(|v| !v.items.contains(&track.id.to_string())), "{:?}", report.violations);
+        results.push((track.start, track.end, track.width_nm, track.layer == back));
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 /// Editing an input while a preview is in flight cancels the stale job and repaints out of the
 /// busy state without waiting for another input event.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
