@@ -362,6 +362,18 @@ fn board_with_error(view: BoardView<'_>) -> Result<(Regions, i64), String> {
     board_from_outline(&view.outline_edges(), view.effective_rules().values.edge_clearance_nm)
 }
 
+/// The board material a zone with board-edge clearance `edge_nm` may fill: `board` moved in by
+/// that clearance and the numerical reserve, less the same band around open Board Outline paths.
+/// Flattened curved edges can lie up to `chord_error_nm` outside the true curve, so the board
+/// moves in that much farther to hold the clearance from the curve itself.
+fn edge_inset(board: &Regions, outline: &super::drc::Outline, edge_nm: i64, chord_error_nm: i64) -> Result<Regions, String> {
+    let inset = keep_away(board, -(edge_nm + CLEARANCE_RESERVE_NM + chord_error_nm))?;
+    match outline.open_edge_exclusions(edge_nm + CLEARANCE_RESERVE_NM)? {
+        Some(open) => clip(&inset, &open, Operation::Difference),
+        None => Ok(inset),
+    }
+}
+
 /// Choose a camera target on retained copper, falling back to the authored zone when
 /// unfilled. Mesh centroids are only candidates: check against the analytic region so
 /// chord approximations, holes and rounding cannot put the camera in empty space.
@@ -1031,19 +1043,7 @@ pub(in crate::board) fn compute_cancellable(
                     return Ok(None);
                 }
                 let edge_nm = zone_edges[&zone.net];
-                let inset = insets[&edge_nm]
-                    .get_or_init(|| {
-                        // Flattened curved edges can lie up to the chord error outside the true
-                        // curve, so keep that much farther away to hold the clearance from it.
-                        let edge = edge_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
-                        let inset = keep_away(&board, -edge)?;
-                        match outline.open_edge_exclusions(edge_nm + CLEARANCE_RESERVE_NM)? {
-                            Some(open) => clip(&inset, &open, Operation::Difference),
-                            None => Ok(inset),
-                        }
-                    })
-                    .as_ref()
-                    .map_err(Clone::clone)?;
+                let inset = insets[&edge_nm].get_or_init(|| edge_inset(&board, &outline, edge_nm, chord_error_nm)).as_ref().map_err(Clone::clone)?;
                 zone.layers
                     .iter()
                     .map(|&layer| {
@@ -1128,8 +1128,11 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
     let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
     let (board, chord_error_nm) = board_from_outline(&outline, edge_clearance_nm)?;
     let has_open_edges = outline.has_open_edges();
-    let inset = std::cell::OnceCell::new();
-    let zone_edges: BTreeMap<_, _> = zone_rules.keys().map(|&net| (net, edge_clearance_nm)).collect();
+    // As in `compute_cancellable`: a class on a zone's net can ask for more edge clearance than
+    // the board rule, so each distinct value gets its own inset board when a zone first needs it.
+    let zone_edges: BTreeMap<_, _> =
+        zone_rules.keys().map(|&net| (net, super::class_rules::zone_edge_clearance_nm(view, net, edge_clearance_nm))).collect();
+    let insets: BTreeMap<_, _> = zone_edges.values().map(|&edge_nm| (edge_nm, std::cell::OnceCell::new())).collect();
     let memo = view.project().zone_geometry_memo();
     let mut zones: Vec<_> = view.zones().iter().collect();
     zones.sort_by_key(|z| (std::cmp::Reverse(z.options.priority), z.id));
@@ -1147,19 +1150,8 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
                 measure: None,
             });
         } else {
-            let inset = inset
-                .get_or_init(|| {
-                    // Flattened curved edges can lie up to the chord error outside the true
-                    // curve, so keep that much farther away to hold the clearance from it.
-                    let edge = edge_clearance_nm + CLEARANCE_RESERVE_NM + chord_error_nm;
-                    let inset = keep_away(&board, -edge)?;
-                    match outline.open_edge_exclusions(edge_clearance_nm + CLEARANCE_RESERVE_NM)? {
-                        Some(open) => clip(&inset, &open, Operation::Difference),
-                        None => Ok(inset),
-                    }
-                })
-                .as_ref()
-                .map_err(Clone::clone)?;
+            let edge_nm = zone_edges[&zone.net];
+            let inset = insets[&edge_nm].get_or_init(|| edge_inset(&board, &outline, edge_nm, chord_error_nm)).as_ref().map_err(Clone::clone)?;
             for &layer in &zone.layers {
                 super::work::yield_unit().await;
                 check_cancel(Some(canceled))?;
@@ -1181,7 +1173,7 @@ pub(in crate::board) async fn compute_incremental(view: BoardView<'_>, canceled:
                         check_cancel(Some(canceled))?;
                         // At zero rule retain 1 nm of the numerical reserve, so rounding
                         // the containment witness cannot move it across the boundary.
-                        let required = edge_clearance_nm.max(1);
+                        let required = result.edge_clearance_nm.max(1);
                         let clear = if chord_error_nm != 0 {
                             outline.clears_copper(&island.region, required)?
                         } else {
@@ -1298,39 +1290,90 @@ async fn join_contacts_incremental(
     Ok(())
 }
 
-/// Incremental, cancellable zone diagnostics for a fill computed under the board's own
-/// effective rules (yields once per retained island without repeating kernel cuts).
+/// The board moved in by `edge_nm`, for checking a pour that recorded a smaller board-edge
+/// clearance against straight closed edges. Built once for each distinct clearance in `insets`.
+fn recheck_inset<'a>(
+    view: BoardView<'_>,
+    outline: Option<&super::drc::Outline>,
+    insets: &'a mut BTreeMap<i64, Regions>,
+    edge_nm: i64,
+) -> Result<&'a Regions, String> {
+    Ok(match insets.entry(edge_nm) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let (board, chord_error_nm) = match outline {
+                Some(outline) => board_from_outline(outline, view.effective_rules().values.edge_clearance_nm)?,
+                None => board_with_error(view)?,
+            };
+            entry.insert(board.offset(-(edge_nm + chord_error_nm)).map_err(|e| e.to_string())?)
+        }
+    })
+}
+
+/// Whether one poured island is nearer the board edge than `edge_nm`. A board with curved
+/// contours (`curved`) is measured against its original curves. Otherwise the island must lie
+/// inside `inset` when the pour needs the straight-edge recheck, and keep clear of the open
+/// Board Outline paths of `open`.
+fn island_violates_edge(
+    region: &Regions,
+    edge_nm: i64,
+    curved: Option<&super::drc::Outline>,
+    open: Option<&super::drc::Outline>,
+    inset: Option<&Regions>,
+) -> Result<bool, String> {
+    if let Some(outline) = curved {
+        return Ok(!outline.clears_copper(region, edge_nm)?);
+    }
+    if let Some(inset) = inset
+        && !clip(region, inset, Operation::Difference)?.is_empty()
+    {
+        return Ok(true);
+    }
+    match open {
+        Some(outline) => Ok(!outline.clears_open_edges(region, edge_nm)?),
+        None => Ok(false),
+    }
+}
+
+/// Incremental, cancellable zone diagnostics for a fill under the board's own effective rules.
+/// Like [`diagnostics_for_fill`], each zone's copper is held to the board-edge clearance of its
+/// own net: the board rule or the net's larger class rule. Yields once per retained island and
+/// repeats a kernel cut only for a pour that recorded less edge clearance than its net now needs.
 pub(in crate::board) async fn diagnostics_for_fill_incremental(
     view: BoardView<'_>,
     fill: &Fill,
     canceled: &AtomicBool,
 ) -> Result<Vec<Problem>, String> {
     let mut problems = fill.problems.clone();
-    let edge_clearance_nm = view.effective_rules().values.edge_clearance_nm;
+    let board_rule_nm = view.effective_rules().values.edge_clearance_nm;
+    // Inset boards for the straight-edge recheck, one for each distinct required clearance.
+    let mut insets = BTreeMap::new();
     let needs_outline = view.authored_outline().into_iter().chain(view.footprint_outline()).any(|d| !d.arcs.is_empty() || !d.closed);
     let outline = needs_outline.then(|| view.outline_edges());
     let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
     let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
+    let (curved_outline, open_outline) = (outline.as_ref().filter(|_| curved), outline.as_ref().filter(|_| has_open));
     let frame = view.placement_origin().map_or(super::origin::Frame::BOARD_ZERO, |origin| origin.frame());
     for zone in &fill.zones {
         let Some(authored) = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)) else {
             return Ok(unavailable(view, "Missing authored fill zone".into()));
         };
+        let edge_nm = super::class_rules::zone_edge_clearance_nm(view, zone.net, board_rule_nm);
+        // The pour already kept its own edge clearance from straight closed edges.
+        let inset = if !curved && edge_nm > zone.edge_clearance_nm {
+            match recheck_inset(view, outline.as_ref(), &mut insets, edge_nm) {
+                Ok(inset) => Some(inset),
+                Err(message) => return Ok(unavailable(view, message)),
+            }
+        } else {
+            None
+        };
         for island in &zone.islands {
             super::work::yield_unit().await;
             check_cancel(Some(canceled))?;
-            let violates_edge = if let Some(outline) = outline.as_ref().filter(|_| curved) {
-                match outline.clears_copper(&island.region, edge_clearance_nm) {
-                    Ok(clear) => !clear,
-                    Err(message) => return Ok(unavailable(view, message)),
-                }
-            } else if let Some(outline) = outline.as_ref().filter(|_| has_open) {
-                match outline.clears_open_edges(&island.region, edge_clearance_nm) {
-                    Ok(clear) => !clear,
-                    Err(message) => return Ok(unavailable(view, message)),
-                }
-            } else {
-                false
+            let violates_edge = match island_violates_edge(&island.region, edge_nm, curved_outline, open_outline, inset) {
+                Ok(violates) => violates,
+                Err(message) => return Ok(unavailable(view, message)),
             };
             if violates_edge {
                 problems.push(Problem {
@@ -1563,6 +1606,7 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
         let outline = needs_outline.then(|| view.outline_edges());
         let curved = outline.as_ref().is_some_and(super::drc::Outline::has_curved_contours);
         let has_open = outline.as_ref().is_some_and(super::drc::Outline::has_open_edges);
+        let (curved_outline, open_outline) = (outline.as_ref().filter(|_| curved), outline.as_ref().filter(|_| has_open));
         // Inset boards for the straight-edge recheck, one for each distinct required clearance.
         let mut insets = BTreeMap::new();
         // Fabrication writes pours in the placement origin's frame unless an output setup names
@@ -1573,34 +1617,10 @@ pub(super) fn diagnostics_for_fill(view: BoardView<'_>, geometry: &BoardGeometry
             let authored = view.zones().iter().find(|z| z.id == zone.id && z.on_layer(zone.layer)).ok_or("Missing authored fill zone")?;
             let edge_nm = super::class_rules::zone_edge_clearance_nm(view, zone.net, rules.edge_clearance_nm);
             // The pour already kept its own edge clearance from straight closed edges.
-            let inset: Option<&Regions> = if !curved && edge_nm > zone.edge_clearance_nm {
-                Some(match insets.entry(edge_nm) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        let (board, chord_error_nm) = match &outline {
-                            Some(outline) => board_from_outline(outline, authored_rules.edge_clearance_nm)?,
-                            None => board_with_error(view)?,
-                        };
-                        entry.insert(board.offset(-(edge_nm + chord_error_nm)).map_err(|e| e.to_string())?)
-                    }
-                })
-            } else {
-                None
-            };
+            let inset =
+                if !curved && edge_nm > zone.edge_clearance_nm { Some(recheck_inset(view, outline.as_ref(), &mut insets, edge_nm)?) } else { None };
             for island in &zone.islands {
-                let violates_edge = if let Some(outline) = outline.as_ref().filter(|_| curved) {
-                    !outline.clears_copper(&island.region, edge_nm)?
-                } else {
-                    let violates_closed = match inset {
-                        Some(inset) => !clip(&island.region, inset, Operation::Difference)?.is_empty(),
-                        None => false,
-                    };
-                    let violates_open = match outline.as_ref().filter(|_| has_open) {
-                        Some(outline) => !outline.clears_open_edges(&island.region, edge_nm)?,
-                        None => false,
-                    };
-                    violates_closed || violates_open
-                };
+                let violates_edge = island_violates_edge(&island.region, edge_nm, curved_outline, open_outline, inset)?;
                 if violates_edge {
                     problems.push(Problem {
                         kind: ProblemKind::BoardEdge,

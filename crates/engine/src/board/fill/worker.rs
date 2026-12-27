@@ -228,7 +228,8 @@ fn same_material(a: &Fill, b: &Fill) -> bool {
         && a.problems == b.problems
         && a.zones.len() == b.zones.len()
         && a.zones.iter().zip(&b.zones).all(|(x, y)| {
-            (x.id, x.net, x.layer, x.dropped, x.clearance_nm) == (y.id, y.net, y.layer, y.dropped, y.clearance_nm)
+            (x.id, x.net, x.layer, x.dropped, x.clearance_nm, x.edge_clearance_nm)
+                == (y.id, y.net, y.layer, y.dropped, y.clearance_nm, y.edge_clearance_nm)
                 && x.removed == y.removed
                 && x.islands.len() == y.islands.len()
                 && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region == n.region && m.contacts == n.contacts)

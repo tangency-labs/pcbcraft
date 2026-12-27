@@ -216,3 +216,146 @@ fn worker_fill_keeps_the_class_edge_clearance() {
     assert_eq!(recorded(&native), vec![CLASS_EDGE_NM; native.zones.len()]);
     assert_eq!(recorded(&accepted), recorded(&native));
 }
+
+/// Run a resumable fill step to its end on this thread.
+fn finish<T>(work: impl std::future::Future<Output = T>) -> T {
+    let mut work = std::pin::pin!(work);
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    loop {
+        if let std::task::Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut context) {
+            break result;
+        }
+    }
+}
+
+/// The resumable fill that `pcb.stitch_zones` runs when no pour is ready, for the session's board.
+fn incremental(s: &Session) -> Arc<Fill> {
+    finish(compute_incremental(view(s), &AtomicBool::new(false), false)).unwrap()
+}
+
+/// The resumable zone check of `pcb.stitch_zones` for `fill` against the session's board.
+fn incremental_check(s: &Session, fill: &Fill) -> Vec<Problem> {
+    finish(diagnostics_for_fill_incremental(view(s), fill, &AtomicBool::new(false))).unwrap()
+}
+
+/// Board-edge findings for `zone` in a zone check result.
+fn edge_count(problems: &[Problem], zone: Uuid) -> usize {
+    problems.iter().filter(|problem| problem.zone == zone && problem.kind == ProblemKind::BoardEdge).count()
+}
+
+/// Author an open straight Board Outline path at x = 15 mm, y in [10, 14] mm.
+fn add_open_outline_path(s: &mut Session) {
+    let layer = view(s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let points = [Point { x_nm: 15_000_000, y_nm: 10_000_000 }, Point { x_nm: 15_000_000, y_nm: 14_000_000 }];
+    s.apply(crate::ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":false,"expected_revision":s.revision()})).unwrap();
+}
+
+/// A foreign zone 3 mm inside the top and right board edges, farther than the 1 mm class rule.
+/// The open path of [`add_open_outline_path`] and the cut-out of [`add_closed_curved_drawing`]
+/// both lie on its copper.
+fn add_inner_zone(s: &mut Session) -> Uuid {
+    add_foreign_zone(s, [[8_000_000, -2_000_000], [22_000_000, -2_000_000], [22_000_000, 15_000_000], [8_000_000, 15_000_000]])
+}
+
+/// The resumable fill pours the same copper as the full fill: the classed net keeps its class
+/// rule, the other net the board rule, each zone records its own value and the check accepts both.
+#[test]
+fn incremental_fill_keeps_each_zone_net_class_edge_clearance() {
+    let mut s = fixture(Connection::Solid, 0);
+    let classed = view(&s).zones()[0].id;
+    let plain = add_foreign_zone(&mut s, [[8_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 15_000_000], [8_000_000, 15_000_000]]);
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, classed, &[class]);
+    let board_rule = view(&s).effective_rules().values.edge_clearance_nm;
+    let fill = incremental(&s);
+    assert_edge_gap(&fill, classed, CLASS_EDGE_NM);
+    assert_edge_gap(&fill, plain, board_rule);
+    let poured = |fill: &Fill| -> BTreeMap<Uuid, (i64, Vec<Vec<u8>>)> {
+        let copper = |zone: &ZoneFill| zone.islands.iter().map(|island| island.region.worker_bytes().unwrap()).collect();
+        fill.zones.iter().map(|zone| (zone.id, (zone.edge_clearance_nm, copper(zone)))).collect()
+    };
+    let full = poured(&compute(view(&s)).unwrap());
+    assert_eq!((full[&classed].0, full[&plain].0), (CLASS_EDGE_NM, board_rule));
+    assert_eq!(poured(&fill), full);
+    let problems = incremental_check(&s, &fill);
+    assert_checked(&problems);
+    assert_eq!((edge_count(&problems, classed), edge_count(&problems, plain)), (0, 0), "{problems:?}");
+}
+
+/// Both fills keep the class rule from an open Board Outline path and from a circular cut-out,
+/// and both zone checks accept that copper.
+#[test]
+fn class_edge_clearance_holds_at_open_and_curved_outlines_in_both_fills() {
+    for curved in [false, true] {
+        let mut s = fixture(Connection::Solid, 0);
+        add_open_outline_path(&mut s);
+        if curved {
+            add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+        }
+        let zone = view(&s).zones()[0].id;
+        let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+        assign(&mut s, zone, &[class]);
+        let v = view(&s);
+        let outline = v.outline_edges();
+        for (path, fill) in [("full", compute(v).unwrap()), ("incremental", incremental(&s))] {
+            assert_eq!(fill.zones[0].edge_clearance_nm, CLASS_EDGE_NM, "curved={curved} {path}");
+            assert!(!fill.zones[0].islands.is_empty(), "curved={curved} {path}");
+            for island in &fill.zones[0].islands {
+                assert!(outline.clears_open_edges(&island.region, CLASS_EDGE_NM).unwrap(), "curved={curved} {path}: open path");
+                assert!(!curved || outline.clears_copper(&island.region, CLASS_EDGE_NM).unwrap(), "{path}: curved cut-out");
+            }
+            let problems = incremental_check(&s, &fill);
+            assert_checked(&problems);
+            assert_eq!(edge_count(&problems, zone), 0, "curved={curved} {path}: {problems:?}");
+        }
+        assert_eq!(edge_findings(&s, zone, v.effective_rules().values), 0, "curved={curved}");
+    }
+}
+
+/// The resumable zone check reports copper poured before the class rule: at a straight board
+/// edge, at an open Board Outline path and at a circular cut-out. The refilled copper passes.
+#[test]
+fn incremental_drc_reports_copper_poured_before_the_class_edge_rule() {
+    for outline in ["closed", "open", "curved"] {
+        let mut s = fixture(Connection::Solid, 0);
+        // The inner zone is far from the closed board edges, so only the added outline is near it.
+        let zone = match outline {
+            "open" => {
+                add_open_outline_path(&mut s);
+                add_inner_zone(&mut s)
+            }
+            "curved" => {
+                add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+                add_inner_zone(&mut s)
+            }
+            _ => view(&s).zones()[0].id,
+        };
+        let poured = compute(view(&s)).unwrap();
+        assert!(poured.zones.iter().any(|filled| filled.id == zone && !filled.islands.is_empty()), "{outline}");
+        let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+        assign(&mut s, zone, &[class]);
+        let stale = incremental_check(&s, &poured);
+        assert_checked(&stale);
+        assert!(edge_count(&stale, zone) > 0, "{outline}: {stale:?}");
+        let current = incremental_check(&s, &incremental(&s));
+        assert_checked(&current);
+        assert_eq!(edge_count(&current, zone), 0, "{outline}: {current:?}");
+    }
+}
+
+/// The resumable zone check measures the copper too: an older pour that already keeps the new
+/// class rule from every board edge is accepted without a refill.
+#[test]
+fn incremental_drc_accepts_an_older_pour_that_already_keeps_the_class_edge_rule() {
+    let mut s = fixture(Connection::Solid, 0);
+    let inner = add_inner_zone(&mut s);
+    let poured = compute(view(&s)).unwrap();
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, inner, &[class]);
+    let filled = poured.zones.iter().find(|zone| zone.id == inner).unwrap();
+    assert!(!filled.islands.is_empty());
+    assert!(filled.edge_clearance_nm < CLASS_EDGE_NM, "poured at the board rule");
+    let stale = incremental_check(&s, &poured);
+    assert_checked(&stale);
+    assert_eq!(edge_count(&stale, inner), 0, "{stale:?}");
+}
