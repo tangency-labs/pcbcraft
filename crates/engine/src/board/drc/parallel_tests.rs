@@ -631,6 +631,104 @@ fn retrace_keeps_an_existing_parallel_run_from_growing_on_repeat() {
     assert_eq!(findings(&s)[0]["measure"]["value"], 25_015_001);
 }
 
+/// Waiving an existing overlong parallel run does not let recovery grow past the raw parallel
+/// limit within waiver slack, nor behave differently between full and reduced reviewed sets.
+#[test]
+fn retrace_waived_parallel_run_keeps_raw_guard_during_recovery_and_review() {
+    let mut s = fixture(2);
+    width_limits(&mut s, 280_000);
+    let corner = (36 * MM, 9_909_000);
+    let end = (36_800_000, 9_309_000);
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (33 * MM, 9_800_000), (33 * MM, 8 * MM), (36 * MM, 8 * MM), corner, end]);
+    route(&mut s, 15, &[(8 * MM, 10_250_000), (42 * MM, 10_250_000)]);
+    let [first, other] = long_tracks(&s);
+    let leg = view(&s).tracks().iter().find(|track| track.start.x_nm == end.0 || track.end.x_nm == end.0).unwrap().id;
+    let layer = copper_layers(&s)[0];
+    let before_free: std::collections::BTreeSet<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+    apply(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":[{"x_nm":10*MM,"y_nm":20*MM},{"x_nm":15*MM,"y_nm":20*MM}]}));
+    let free = view(&s).tracks().iter().find(|track| !before_free.contains(&track.id)).unwrap().id;
+    set_width(&mut s, first, 440_000);
+    set_width(&mut s, other, 200_000);
+    set_width(&mut s, leg, 200_000);
+    let original = findings(&s);
+    assert_eq!(original.len(), 1);
+    assert_eq!(original[0]["measure"]["value"], 25_015_000);
+
+    let board = view(&s).target.board;
+    apply(&mut s, super::waivers::WAIVE_FINDING, json!({"board":board,"finding":original[0],"reason":"Accepted existing run"}));
+    assert!(findings(&s).is_empty());
+    let waived_value = |s: &Session| s.check_design(&json!({})).unwrap()["waived"][0]["finding"]["measure"]["value"].as_i64().unwrap();
+    assert_eq!(waived_value(&s), 25_015_000);
+
+    // Selecting the angled leg alone keeps it capped at 200_000 across repeated fits.
+    let solo = json!({"tracks":[leg],"largest_fit":true});
+    let revision = s.revision();
+    for _ in 0..2 {
+        let shown = retrace(&mut s, solo.clone(), None).unwrap();
+        assert_eq!(shown["segments"][0]["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(shown["segments"][0]["stop"], json!({"reason":"parallel_run","blocker":other}), "{shown}");
+        assert_eq!(shown["changes"], json!({}), "{shown}");
+        assert_eq!(retrace(&mut s, solo.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!(width(&s, leg), 200_000);
+        assert_eq!(s.revision(), revision);
+        assert_eq!(waived_value(&s), 25_015_000);
+    }
+
+    // With an unrelated track selected too, full review and excluding the unrelated track agree:
+    // `leg` stays at 200_000 and only `free` grows.
+    let both = json!({"tracks":[leg, free],"largest_fit":true});
+    let shown = retrace(&mut s, both.clone(), None).unwrap();
+    let seg = |report: &Value, id: Uuid| report["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap().clone();
+    assert_eq!(seg(&shown, leg)["new_width_nm"], 200_000, "{shown}");
+    assert_eq!(seg(&shown, leg)["stop"], json!({"reason":"parallel_run","blocker":other}), "{shown}");
+    assert_eq!(seg(&shown, free)["new_width_nm"], 280_000, "{shown}");
+    assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "{shown}");
+    assert_eq!(shown["changes"][free.to_string()]["new_width_nm"], 280_000, "{shown}");
+
+    let excluded = retrace(&mut s, both.clone(), Some(&json!({}))).unwrap();
+    assert_eq!(excluded["changed"], false, "{excluded}");
+    assert_eq!(seg(&excluded, free)["stop"]["reason"], "excluded");
+    assert_eq!([width(&s, leg), width(&s, free)], [200_000, 200_000]);
+    assert_eq!(s.revision(), revision);
+
+    assert_eq!(retrace(&mut s, both.clone(), Some(&shown["changes"])).unwrap(), shown);
+    assert_eq!([width(&s, leg), width(&s, free)], [200_000, 280_000]);
+    assert_eq!(waived_value(&s), 25_015_000);
+    assert!(findings(&s).is_empty());
+    assert_eq!(retrace(&mut s, both, None).unwrap()["changes"], json!({}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!([width(&s, leg), width(&s, free)], [200_000, 200_000]);
+
+    // Global waiver semantics are unchanged: +1 nm still matches the waiver within 100 nm slack.
+    set_width(&mut s, leg, 200_001);
+    assert!(findings(&s).is_empty());
+    assert_eq!(waived_value(&s), 25_015_001);
+
+    // A separate stretch beside a waived run still keeps its valid capped width rather than failing preview.
+    let mut s = fixture(2);
+    width_limits(&mut s, 300_000);
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (33 * MM, 9_800_000), (33 * MM, 8 * MM), (36 * MM, 8 * MM), (36 * MM, 9_880_000), (42 * MM, 9_880_000)]);
+    route(&mut s, 15, &[(8 * MM, 10_250_000), (42 * MM, 10_250_000)]);
+    let [first, other] = long_tracks(&s);
+    let grow = view(&s).tracks().iter().find(|track| track.start.y_nm == 9_880_000 && track.end.y_nm == 9_880_000).unwrap().id;
+    set_width(&mut s, first, 440_000);
+    set_width(&mut s, other, 200_000);
+    set_width(&mut s, grow, 200_000);
+    let original = findings(&s);
+    let board = view(&s).target.board;
+    apply(&mut s, super::waivers::WAIVE_FINDING, json!({"board":board,"finding":original[0],"reason":"Accepted existing run"}));
+    let params = json!({"tracks":[grow],"largest_fit":true});
+    let shown = retrace(&mut s, params.clone(), None).unwrap();
+    assert_eq!(shown["segments"][0]["new_width_nm"], 240_000, "{shown}");
+    assert_eq!(shown["segments"][0]["stop"], json!({"reason":"parallel_run","blocker":other}), "{shown}");
+    assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+    assert_eq!(width(&s, grow), 240_000);
+    assert!(findings(&s).is_empty());
+    assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(width(&s, grow), 200_000);
+}
+
 /// An explicit widening step that would make a run too long is not taken; the preferred width
 /// below it still is.
 #[test]

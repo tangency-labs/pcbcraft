@@ -640,24 +640,54 @@ async fn grow_together(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, row
     Ok(())
 }
 
-/// Try the exact targets together. Restoring a rejected shrink can invalidate a neighbour's
-/// growth, so repeat until stable. Each unsuccessful pass permanently excludes at least one row.
+/// Try the exact targets together. Independently impossible growth is ruled out before the joint
+/// trial so a neighbour blocked only by that trial width can still reach its target. Restoring a
+/// rejected shrink can invalidate a neighbour's growth, so repeat until stable. Each unsuccessful
+/// pass permanently excludes at least one row.
 async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
-    for (row, target) in rows.iter_mut().zip(targets) {
+    let mut active = vec![false; rows.len()];
+    for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
         yield_unit().await;
         if let Some(target) = target {
             if let Some(stop) = &target.pad_stop {
                 row.stop = Some(stop.clone());
-            } else {
-                row.install(overlay, row.preferred)?;
+            } else if row.preferred != row.track.width_nm {
+                active[i] = true;
             }
         }
     }
     loop {
+        for (i, row) in rows.iter_mut().enumerate() {
+            yield_unit().await;
+            let width = if active[i] && row.preferred < row.track.width_nm { row.preferred } else { row.track.width_nm };
+            row.install(overlay, width)?;
+        }
+        // Rule out growth that cannot fit even while every other growing row stays at its
+        // original width and all remaining shrinks are installed.
+        let mut impossible = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            yield_unit().await;
+            if active[i]
+                && row.preferred > row.track.width_nm
+                && let Some(stop) = row.probe(overlay, around).clearance(row.preferred, &row.contacts)?
+            {
+                impossible.push((i, stop));
+            }
+        }
+        for (i, stop) in impossible {
+            active[i] = false;
+            rows[i].stop = Some(stop);
+        }
+        for (i, row) in rows.iter_mut().enumerate() {
+            yield_unit().await;
+            if active[i] && row.preferred > row.track.width_nm {
+                row.install(overlay, row.preferred)?;
+            }
+        }
         let mut rejected = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             yield_unit().await;
-            if row.width_nm == row.track.width_nm {
+            if !active[i] {
                 continue;
             }
             let probe = row.probe(overlay, around);
@@ -672,12 +702,12 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
         // recheck the narrower neighbour against the copper that will actually remain.
         let reject_growth = rejected.iter().any(|&(i, _)| rows[i].width_nm > rows[i].track.width_nm);
         for (i, stop) in rejected {
-            let row = &mut rows[i];
-            if reject_growth && row.width_nm < row.track.width_nm {
+            if reject_growth && rows[i].width_nm < rows[i].track.width_nm {
                 continue;
             }
-            row.install(overlay, row.track.width_nm)?;
-            row.stop = Some(stop);
+            active[i] = false;
+            rows[i].install(overlay, rows[i].track.width_nm)?;
+            rows[i].stop = Some(stop);
         }
     }
 }
@@ -694,6 +724,28 @@ async fn retrace(
     rows: &mut [Row],
     targets: &[Option<Target>],
 ) -> Result<Vec<(usize, Stop)>, CommandError> {
+    let mut unfit = Vec::new();
+    // Distinguish intrinsic minimum failures from collisions with another row's provisional
+    // minimum growth: hold the former before checking whether remaining minima fit together.
+    if rows.iter().zip(targets).any(|(row, target)| target.as_ref().is_some_and(|target| target.minimum > row.track.width_nm)) {
+        for (row, target) in rows.iter_mut().zip(targets) {
+            yield_unit().await;
+            if let Some(target) = target {
+                row.install(overlay, target.minimum.min(row.track.width_nm))?;
+            }
+        }
+        for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
+            yield_unit().await;
+            if let Some(target) = target
+                && let Some(stop) = row.probe(overlay, around).clearance(target.minimum, &row.contacts)?
+            {
+                unfit.push((i, stop));
+            }
+        }
+        if !unfit.is_empty() {
+            return Ok(unfit);
+        }
+    }
     for (row, target) in rows.iter_mut().zip(targets) {
         yield_unit().await;
         if let Some(target) = target {
@@ -702,7 +754,6 @@ async fn retrace(
     }
     let mut caps = Vec::with_capacity(rows.len());
     let mut existing = Vec::with_capacity(rows.len());
-    let mut unfit = Vec::new();
     for (i, (row, target)) in rows.iter().zip(targets).enumerate() {
         yield_unit().await;
         let probe = row.probe(overlay, around);
@@ -781,6 +832,18 @@ impl<'a> ParallelGuard<'a> {
     async fn violation(&mut self, rows: &[Row]) -> Result<Option<String>, CommandError> {
         let after = self.runs(&rows.iter().map(|row| (row.track.id, row.width_nm)).collect::<Vec<_>>()).await?;
         Ok(worse_runs(&self.before, &after).first().and_then(|run| after.get(run)).map(|finding| finding.message.clone()))
+    }
+
+    /// Parallel-run stop when `rows[index]` takes `width_nm` beside the other rows' accepted widths.
+    async fn trial_stop(&mut self, rows: &[Row], index: usize, width_nm: i64) -> Result<Option<Stop>, CommandError> {
+        let widths: Vec<_> = rows.iter().enumerate().map(|(j, row)| (row.track.id, if j == index { width_nm } else { row.width_nm })).collect();
+        let after = self.runs(&widths).await?;
+        let Some(finding) = worse_runs(&self.before, &after).first().and_then(|run| after.get(run)) else { return Ok(None) };
+        let own = &self.query.objects()[rows[index].source].intended_nets;
+        let other = finding.items.iter().find(|item| {
+            self.query.objects().iter().any(|obj| obj.kind == ObjectKind::Track && obj.name == **item && &obj.intended_nets != own)
+        });
+        Ok(Some(Stop::new("parallel_run", other.map(String::as_str))))
     }
 
     /// Largest widths that keep every run within its limit, for the rows that must give way.
@@ -1063,7 +1126,7 @@ async fn recover_growth(
     rows: &mut [Row],
     targets: &[Option<Target>],
     policy: &Policy<'_>,
-    gate: &mut DesignGate<'_>,
+    (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
     mut best: Option<Arc<Project>>,
 ) -> Result<Option<Arc<Project>>, CommandError> {
     for i in ordered_rows(rows, |row| row.cap.is_some()) {
@@ -1079,6 +1142,12 @@ async fn recover_growth(
         while fits < trial && trial < fails {
             yield_unit().await;
             if let Some(reason) = row.probe(overlay, around).clearance(trial, &row.contacts)? {
+                fails = trial;
+                stop = Some(reason);
+            } else if let Some(reason) = match guard {
+                Some(guard) => guard.trial_stop(rows, i, trial).await?,
+                None => None,
+            } {
                 fails = trial;
                 stop = Some(reason);
             } else {
@@ -1163,7 +1232,7 @@ async fn plan(
         };
         if limits.is_empty() {
             if policy.partial && limit_passes > 1 {
-                return recover_growth(overlay, around, rows, targets, policy, gate, next).await;
+                return recover_growth(overlay, around, rows, targets, policy, (guard, gate), next).await;
             }
             return Ok(next);
         }
@@ -1425,24 +1494,21 @@ async fn prepare(
     if !report_fits(&report, report_budget) {
         return Err(CommandError::CapExceeded("Retrace report exceeds 1 MiB; select fewer tracks.".into()));
     }
-    // The full proposal passed the whole-board checks. A reviewed subset is another board: check
-    // it as it is, without adjusting it.
-    let candidate = if changed.len() == proposed {
-        planned
-    } else {
-        let subset = candidate(snapshot, &rows, |i| rows[i].width_nm)?;
-        if let Some(next) = &subset {
-            if let Some(guard) = &mut guard
-                && let Some(message) = guard.violation(&rows).await?
-            {
-                return Err(CommandError::InvalidParams(format!("Reviewed set is unsafe: {message}")));
-            }
-            if let Some(finding) = gate.new_findings(next).await?.first() {
-                return Err(finding.refusal("Reviewed set"));
-            }
+    // The full proposal passed the whole-board design check; a reviewed subset is another board
+    // and must pass it as submitted. Both full and reduced selections pass the raw parallel guard.
+    let candidate = if changed.len() == proposed { planned } else { candidate(snapshot, &rows, |i| rows[i].width_nm)? };
+    if let Some(next) = &candidate {
+        if let Some(guard) = &mut guard
+            && let Some(message) = guard.violation(&rows).await?
+        {
+            return Err(CommandError::InvalidParams(format!("Reviewed set is unsafe: {message}")));
         }
-        subset
-    };
+        if changed.len() != proposed
+            && let Some(finding) = gate.new_findings(next).await?.first()
+        {
+            return Err(finding.refusal("Reviewed set"));
+        }
+    }
     let envelope = json!({"revision": revision, "retrace_tracks": report});
     Ok(PreparedRetrace { candidate: candidate.map(Arc::unwrap_or_clone), report: envelope })
 }

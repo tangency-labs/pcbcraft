@@ -365,7 +365,7 @@ The result must also pass the full design check without a new finding. A paralle
 reports `parallel_run` and a track of the other net. Exact retracing keeps the original width
 when the target would break the limit. With `largest_fit`, tracks that share a limiting run
 start with the same growth allowance, up to their respective targets. An existing overlong
-run does not rule out growth elsewhere that neither lengthens it nor adds contributors.
+run (including a waived one) does not rule out growth elsewhere that neither lengthens it nor adds contributors.
 A track whose new width causes another finding is limited alone, and the others are planned
 again. Partial growth is checked against the resulting widths, including space freed by a
 narrower neighbour. Without partial fits, or when narrowing causes the finding, the track

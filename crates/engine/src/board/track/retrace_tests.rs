@@ -1767,3 +1767,114 @@ fn retrace_takes_the_largest_width_outside_a_foreign_mask_opening() {
         }
     }
 }
+
+/// Two free 0.20 mm tracks beside a track-restricting footprint rule area: in exact mode, the
+/// neighbour blocked by the area cannot grow, leaving room for the other to reach 0.30 mm.
+/// Without the area both targets are individually feasible and compete symmetrically.
+#[test]
+fn retrace_exact_keeps_legal_growth_beside_rule_area_blocked_neighbour() {
+    for first_lower in [true, false] {
+        let mut s = super::tests::routed_fixture();
+        let b = view(&s).target.board;
+        let l = super::tests::copper_layers(&s)[0];
+        let rules = RuleValues { min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, clearance_nm: 130_000, ..RuleValues::default() };
+        s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":rules})).unwrap();
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let [a, b_id] = if first_lower { [1, 2] } else { [2, 1] }.map(Uuid::from_u128);
+        for (id, y_nm) in [(a, 10_000_000), (b_id, 10_385_000)] {
+            board.tracks.push(Track {
+                id,
+                layer: l,
+                width_nm: 200_000,
+                start: Point { x_nm: 0, y_nm },
+                end: Point { x_nm: 6_000_000, y_nm },
+                locked: false,
+            });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+
+        // Without the rule area both 0.30 mm targets are feasible alone but leave 0.085 mm
+        // together, so default exact widening leaves both tracks alone in either UUID order.
+        let params = json!({"board":b,"tracks":[a, b_id]});
+        let competing = preview(&mut s, &params);
+        assert_eq!(competing["changed"], false, "order {first_lower}: {competing}");
+        for id in [a, b_id] {
+            assert_eq!(segment(&competing, id)["new_width_nm"], 200_000, "{competing}");
+            assert_eq!(segment(&competing, id)["stop"]["reason"], "clearance", "{competing}");
+            assert_eq!(segment(&competing, id)["steps_taken_nm"], json!([]));
+        }
+
+        // Adding the Width Limit area makes `b_id` independently impossible; restoring it leaves
+        // 0.135 mm clearance so `a` reaches 0.30 mm cleanly.
+        restrict_tracks(&mut s, 10_505_000);
+        let shown = apply_and_undo(&mut s, b, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "order {first_lower}: {shown}");
+        assert_eq!(shown["changes"][a.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, a)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, a)["steps_taken_nm"], json!([]));
+        assert_eq!(segment(&shown, b_id)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["stop"]["reason"], "rule_area", "{shown}");
+        assert!(segment(&shown, b_id)["stop"]["blocker"].as_str().unwrap().contains("Width Limit"), "{shown}");
+    }
+}
+
+/// With the hard minimum raised to 0.26 mm after drawing two 0.20 mm tracks, `b_id`'s minimum
+/// intrinsically hits the rule area while `a`'s only collided with `b_id`'s provisional minimum.
+/// Restoring `b_id` lets `a` reach 0.30 mm under `largest_fit` and clears `a`'s width violation.
+#[test]
+fn retrace_largest_fit_keeps_legal_growth_when_neighbour_minimum_is_blocked() {
+    for first_lower in [true, false] {
+        let mut s = super::tests::routed_fixture();
+        let b = view(&s).target.board;
+        let l = super::tests::copper_layers(&s)[0];
+        let initial = RuleValues { min_track_width_nm: 200_000, preferred_track_width_nm: 300_000, clearance_nm: 130_000, ..RuleValues::default() };
+        s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":initial})).unwrap();
+        let mut project = s.project().unwrap().clone();
+        let board = Arc::make_mut(&mut project.board);
+        let [a, b_id] = if first_lower { [1, 2] } else { [2, 1] }.map(Uuid::from_u128);
+        for (id, y_nm) in [(a, 10_000_000), (b_id, 10_385_000)] {
+            board.tracks.push(Track {
+                id,
+                layer: l,
+                width_nm: 200_000,
+                start: Point { x_nm: 0, y_nm },
+                end: Point { x_nm: 6_000_000, y_nm },
+                locked: false,
+            });
+        }
+        board.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+        restrict_tracks(&mut s, 10_505_000);
+        let stricter = RuleValues { min_track_width_nm: 260_000, preferred_track_width_nm: 300_000, clearance_nm: 130_000, ..RuleValues::default() };
+        s.apply(SET_RULES, &json!({"board":b,"expected_revision":s.revision(),"rules":stricter})).unwrap();
+
+        let before = view(&s).tracks().to_vec();
+        let mut expected_counts = counts(&mut s, b);
+        let width_errors = expected_counts["track_width"].as_u64().unwrap();
+        assert!(width_errors >= 2, "{expected_counts}");
+        expected_counts["track_width"] = json!(width_errors - 1);
+
+        let params = json!({"board":b,"tracks":[a, b_id],"largest_fit":true});
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "order {first_lower}: {shown}");
+        assert_eq!(shown["changes"][a.to_string()]["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, a)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, b_id)["stop"]["reason"], "rule_area", "{shown}");
+        assert!(segment(&shown, b_id)["stop"]["blocker"].as_str().unwrap().contains("Width Limit"), "{shown}");
+        assert_eq!(shown["narrowed"].as_array().unwrap().len(), 1, "{shown}");
+        assert_eq!(shown["narrowed"][0]["track"], json!(b_id));
+        assert_eq!(shown["narrowed"][0]["retrace_width_nm"], 200_000);
+
+        let undo = s.undo.len();
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!(s.undo.len(), undo + 1);
+        assert_eq!([a, b_id].map(|id| track(&s, id).width_nm), [300_000, 200_000]);
+        assert_eq!(counts(&mut s, b), expected_counts);
+        assert_eq!(preview(&mut s, &params)["changed"], false);
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+    }
+}
