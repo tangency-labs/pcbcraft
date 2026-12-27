@@ -844,7 +844,7 @@ fn exact_retrace_rechecks_parallel_viability_after_blocked_shrink() {
         let layer = copper_layers(&s)[0];
         let add_seg = |s: &mut Session, x: i64, y0: i64, y1: i64| {
             let before: std::collections::BTreeSet<_> = view(s).tracks().iter().map(|t| t.id).collect();
-            apply(s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH,"points":[{"x_nm":x,"y_nm":y0},{"x_nm":x,"y_nm":y1}]}));
+            apply(s, ADD_TRACKS, json!({"layer":layer,"width_nm":200_000,"points":[{"x_nm":x,"y_nm":y0},{"x_nm":x,"y_nm":y1}]}));
             view(s).tracks().iter().find(|t| !before.contains(&t.id)).unwrap().id
         };
         let b = add_seg(&mut s, 15 * MM, 8_440_000, 9_440_000);
