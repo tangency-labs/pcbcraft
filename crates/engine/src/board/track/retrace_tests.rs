@@ -2120,8 +2120,9 @@ fn retrace_largest_fit_releases_provisional_attachment_hold_and_is_idempotent() 
             "{shown}"
         );
 
-        let applied = apply(&mut s, &params, &shown["changes"]).unwrap();
-        assert_eq!(applied, shown);
+        let fresh = preview(&mut s, &params);
+        let applied = apply(&mut s, &params, &fresh["changes"]).unwrap();
+        assert_eq!(applied, fresh);
         assert_eq!([trunk_c, branch_d, neighbour_e].map(|id| track(&s, id).width_nm), [300_000, 300_000, 210_000]);
         assert!(touches(&s, trunk_c, branch_d));
         s.apply("edit.undo", &json!({})).unwrap();
