@@ -9,7 +9,7 @@ use pcbcraft_chrome::{automation, controls, properties, shell};
 use pcbcraft_engine::board::{
     view::BoardView,
     zones::{
-        Connection, Hatch, Options, Zone,
+        Connection, DEFAULT_MIN_WIDTH_NM, Hatch, Options, Zone,
         reshape::{COPY_ZONE, MERGE_ZONES, SPLIT_ZONE, differing_settings},
     },
 };
@@ -118,10 +118,11 @@ pub(super) fn menu(
     match zones.as_slice() {
         [] => return None,
         [zone] => {
-            if MenuItem::new("Split zone").tool_icon(ToolIcon::Slice).show(ui) {
+            let tied = zone.outline_tie.is_some();
+            if MenuItem::new("Split zone").tool_icon(ToolIcon::Slice).enabled(!tied).show(ui) {
                 action = Some(MenuAction::Draw(zone.id, Reshape::Split));
             }
-            if MenuItem::new("Subtract shape from zone").tool_icon(ToolIcon::Shared("cut")).show(ui) {
+            if MenuItem::new("Subtract shape from zone").tool_icon(ToolIcon::Shared("cut")).enabled(!tied).show(ui) {
                 action = Some(MenuAction::Draw(zone.id, Reshape::Subtract));
             }
             if zone.layers.len() > 1 && MenuItem::new("Split zone by layer").tool_icon(ToolIcon::Shared("split_body")).show(ui) {
@@ -143,8 +144,9 @@ pub(super) fn menu(
         }
         several => {
             let ids: Vec<_> = several.iter().map(|zone| zone.id).collect();
+            let tied = several.iter().any(|zone| zone.outline_tie.is_some());
             let differing = differing_settings(several);
-            let item = MenuItem::new("Merge zones").tool_icon(ToolIcon::Shared("combine"));
+            let item = MenuItem::new("Merge zones").tool_icon(ToolIcon::Shared("combine")).enabled(!tied);
             if differing.is_empty() {
                 if item.show(ui) {
                     action = run(MERGE_ZONES, json!({"zones":ids}));
@@ -263,15 +265,37 @@ pub(super) fn properties(
     let mut changed = net_changed;
     let (layers, layers_changed) = layer_choice(ui, view, zone, &handle);
     changed |= layers_changed;
+    let mut outline_tie_edit: Option<Value> = None;
+    if let Some(tie) = zone.outline_tie {
+        properties::section(ui, "Board Outline tie");
+        ui.label(format!("Follows Board Outline ({} pullback)", pcbcraft_chrome::units::edit_label(tie.pullback_nm, unit)));
+        ui.label("Outline pullback");
+        let (next_pullback, _) = crate::board_panels::properties::pullback_length(
+            ui,
+            ("Outline pullback", &format!("{handle}:outline_pullback")),
+            tie.pullback_nm,
+            unit,
+            (revision, false),
+        );
+        if let Some(pullback_nm) = next_pullback {
+            outline_tie_edit = Some(json!({"pullback_nm": pullback_nm}));
+        }
+        if controls::named_button(ui, true, "Break outline tie", format!("{handle}:break_outline_tie")).clicked() {
+            outline_tie_edit = Some(Value::Null);
+        }
+    }
     let mut options = zone.options.clone();
     let board_min_nm = view.effective_rules().values.min_track_width_nm;
     edit_options(ui, &mut options, &handle, unit, (revision, false), board_min_nm);
     class_thermal_note(ui, view, zone, &handle, unit);
-    changed |= options != zone.options;
+    changed |= options != zone.options || outline_tie_edit.is_some();
     changed.then(|| {
         let mut params = json!({"zone":zone.id,"layers":layers,"options":options});
         if let Some(choice) = choices.iter().find(|choice| choice.key() == net) {
             params["target"] = json!(choice.target);
+        }
+        if let Some(tie) = outline_tie_edit {
+            params["outline_tie"] = tie;
         }
         (pcbcraft_engine::board::zones::SET_ZONE, params)
     })
@@ -469,7 +493,7 @@ pub(super) fn discard_options_input(ui: &egui::Ui, handle: &str) {
     }
 }
 
-/// The optional fill minimum width: a checkbox enables it with a 0.1 mm starting value, and
+/// The optional fill minimum width: a checkbox enables it with the value of new zones, and
 /// the length field then edits it within the shared dimension bounds. Clearing the checkbox
 /// stores 0, which turns the option off and discards any draft text. Returns whether the
 /// length field holds text that is not yet committed.
@@ -487,7 +511,7 @@ fn minimum_width(ui: &mut egui::Ui, handle: &str, width_nm: &mut i64, unit: pcbc
         *width_nm = 0;
         return false;
     }
-    let current = if *width_nm == 0 { 100_000 } else { *width_nm };
+    let current = if *width_nm == 0 { DEFAULT_MIN_WIDTH_NM } else { *width_nm };
     let (next, waiting) = zone_length(ui, (MINIMUM_COPPER_WIDTH, &key), current, unit, source);
     *width_nm = next.unwrap_or(current);
     waiting
@@ -631,6 +655,7 @@ mod tests {
             points: Vec::new(),
             holes: Vec::new(),
             options: Options { thermal_gap_nm, ..Options::default() },
+            outline_tie: None,
         };
         let zones = [zone(1, 300_000), zone(2, 300_040), zone(3, 300_000), zone(4, 400_000)];
         let zones: Vec<_> = zones.iter().collect();

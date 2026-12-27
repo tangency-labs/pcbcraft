@@ -47,6 +47,10 @@ impl Applied {
             max_via_diameter_nm: value(MaxViaDiameterNm, baseline.max_via_diameter_nm),
             min_via_drill_nm: value(MinViaDrillNm, baseline.min_via_drill_nm),
             max_via_drill_nm: value(MaxViaDrillNm, baseline.max_via_drill_nm),
+            min_plated_drill_nm: value(MinPlatedDrillNm, baseline.min_plated_drill_nm),
+            max_plated_drill_nm: value(MaxPlatedDrillNm, baseline.max_plated_drill_nm),
+            min_plated_slot_width_nm: value(MinPlatedSlotWidthNm, baseline.min_plated_slot_width_nm),
+            max_plated_slot_width_nm: value(MaxPlatedSlotWidthNm, baseline.max_plated_slot_width_nm),
             ..baseline
         }
     }
@@ -311,18 +315,32 @@ impl BoardView<'_> {
         self.route_rules_for_points(&[at], layer).map(|mut results| results.pop().flatten())
     }
 
+    /// As [`Self::route_rules_at`] for a via with `span`, or through the whole board without one.
+    /// Copper on layers the via does not reach is ignored.
+    pub(crate) fn via_rules_at(self, at: crate::schematic::Point, span: Option<&super::via_span::ViaSpan>) -> Result<Option<Applied>, CommandError> {
+        let layers = span.map(super::via_span::ViaSpan::layers);
+        self.contact_rules(&[at], layers.as_deref()).map(|mut results| results.pop().flatten())
+    }
+
     /// Resolve a group of contacts in input order using one geometry snapshot and rule resolver.
     /// Invalid points and query errors reject the batch. A successful batch can include
     /// unresolved preferences in an Applied result. Check each requested dimension separately.
     pub fn route_rules_for_points(self, points: &[crate::schematic::Point], layer: Option<Uuid>) -> Result<Vec<Option<Applied>>, CommandError> {
+        self.contact_rules(points, layer.as_ref().map(std::slice::from_ref))
+    }
+
+    /// Resolve the classes of the copper at each point, on `layers` or on every copper layer.
+    fn contact_rules(self, points: &[crate::schematic::Point], layers: Option<&[Uuid]>) -> Result<Vec<Option<Applied>>, CommandError> {
         if points.iter().any(|at| !crate::wire::valid_point(at)) {
             return Err(CommandError::InvalidParams("Route contact is out of range.".into()));
         }
         self.require_no_teardrops().map_err(CommandError::Unavailable)?;
-        if let Some(layer) = layer
-            && !self.layers().iter().any(|record| record.id == layer && record.purpose == super::setup::LayerPurpose::Copper)
-        {
-            return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
+        if let Some(layers) = layers {
+            let copper: BTreeSet<_> =
+                self.layers().into_iter().filter(|record| record.purpose == super::setup::LayerPurpose::Copper).map(|record| record.id).collect();
+            if layers.iter().any(|layer| !copper.contains(layer)) {
+                return Err(CommandError::InvalidParams("Route rules require a copper layer of the addressed board.".into()));
+            }
         }
         let Some(rules) = NetRules::new(self, self.effective_rules())? else { return Ok(vec![None; points.len()]) };
         let geometry = if self.arc_tracks().is_empty() {
@@ -337,7 +355,9 @@ impl BoardView<'_> {
                 let members: Vec<_> = geometry
                     .items
                     .iter()
-                    .filter(|item| layer.is_none_or(|layer| item.layers.contains(&layer)) && item.contour.gap(&contact) <= 0.)
+                    .filter(|item| {
+                        layers.is_none_or(|layers| item.layers.iter().any(|layer| layers.contains(layer))) && item.contour.gap(&contact) <= 0.
+                    })
                     .flat_map(|item| item.intended_nets.iter().copied())
                     .collect::<BTreeSet<_>>()
                     .into_iter()

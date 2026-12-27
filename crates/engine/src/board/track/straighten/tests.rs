@@ -384,6 +384,76 @@ fn a_shortcut_divides_no_zone_that_joins_other_copper() {
     assert!(joined(&s));
 }
 
+/// Finish a planning job as the browser does, with `answer` as the worker. Returns the number of
+/// fills it asked for and its report.
+fn plan_with_worker(mut job: crate::board::track::preparation::CopperEditJob, answer: &dyn Fn(&str) -> String) -> Result<(usize, Value), String> {
+    let mut requests = 0;
+    while !job.step(64) {
+        if let Some(request) = job.next_browser_fill_request() {
+            requests += 1;
+            job.accept_browser_fill(&answer(&request))?;
+        }
+    }
+    Ok((requests, job.take_result().unwrap().unwrap().report().unwrap().clone()))
+}
+
+/// In the browser a worker fills the zones in the middle of planning, and the plan is the same as
+/// when they are filled in place, also when a removed track holds a board-local net. A board too
+/// large for the worker is filled in place.
+#[test]
+fn a_worker_fills_the_zones_during_planning() {
+    use crate::board::fill::worker::{TEST_REQUEST_LIMIT, execute};
+    let mut s = routed_fixture();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (_, _, target) = net_pads(&s);
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    for x in [0, 20] {
+        run(&mut s, crate::ADD_VIA, json!({"at":p(x, 40),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    }
+    let outline = [p(-2, 38), p(22, 38), p(22, 42), p(-2, 42)];
+    run(&mut s, crate::board::zones::ADD_ZONE, json!({"layer":front,"target":target,"points":outline}));
+    let tracks = route(&mut s, &[p(10, 34), p(26, 34), p(26, 46), p(10, 46)]);
+    assign_local_nets(&mut s, &[(1, "LOCAL", &tracks[1..2])]);
+    let worker = |request: &str| execute(request);
+    for shortened in [false, true] {
+        if shortened {
+            // Joined elsewhere too, the vias no longer need the zone in one piece.
+            run(&mut s, ADD_TRACKS, json!({"layer":back,"width_nm":DEFAULT_WIDTH_NM,"points":[p(0, 40), p(20, 40)]}));
+        }
+        let params = json!({"tracks":tracks,"dry_run":true,"expected_revision":s.revision()});
+        let prepare = || s.prepare_copper_edit(STRAIGHTEN_TRACKS, &params).unwrap();
+        let browser = || {
+            let mut job = prepare();
+            assert!(job.browser_fill_request().is_none(), "no fill is needed before planning");
+            job
+        };
+        // A host that serves no fills is asked for none.
+        let (requests, expected) = plan_with_worker(prepare(), &worker).unwrap();
+        assert_eq!((requests, &expected["straighten_tracks"]["changed"]), (0, &json!(shortened)), "{expected}");
+
+        let longest = std::cell::Cell::new(0);
+        let measured = |request: &str| {
+            longest.set(longest.get().max(request.len()));
+            execute(request)
+        };
+        // One fill of the board and one with the shorter route.
+        assert_eq!(plan_with_worker(browser(), &measured).unwrap(), (2, expected.clone()));
+        assert!(view(&s).filled_zones().is_none());
+        assert!(plan_with_worker(browser(), &|_| "{}".to_owned()).is_err());
+
+        // The longest request fits its exact size; one byte less, or almost nothing, and the board is
+        // filled in place.
+        for (limit, sent) in [(longest.get(), 2..=2), (longest.get() - 1, 0..=1), (1, 0..=0)] {
+            TEST_REQUEST_LIMIT.set(limit);
+            let planned = plan_with_worker(browser(), &worker);
+            TEST_REQUEST_LIMIT.set(usize::MAX);
+            let (requests, report) = planned.unwrap();
+            assert!(sent.contains(&requests), "{requests} requests of at most {limit} bytes");
+            assert_eq!(report, expected, "a limit of {limit} bytes");
+        }
+    }
+}
+
 /// A route that holds back a zone stays when that zone would grow and separate the vias that a zone
 /// of lower priority joins, although the shorter path reaches neither zone.
 #[test]

@@ -113,6 +113,34 @@ fn dragging_reference_and_value_preserves_the_symbol_and_undoes_once() {
     }
 }
 
+#[test]
+fn only_the_dragged_field_has_a_preview_frame() {
+    let mut h = fixture();
+    let hatched = |h: &Harness<'_, PcbApp>, text| {
+        let bounds = field_ink(h, text).visual_bounding_rect().expand(5.);
+        h.output().shapes.iter().any(|s| match &s.shape {
+            egui::Shape::LineSegment { points, stroke } => {
+                (stroke.width - pcbcraft_chrome::preview_style::HATCH_STROKE_WIDTH).abs() < 0.01 && bounds.contains(points[0].lerp(points[1], 0.5))
+            }
+            _ => false,
+        })
+    };
+    let start = text_center(&h, "R1");
+    let end = start + egui::vec2(101.6, 50.8);
+    h.drag_at(start);
+    h.run();
+    h.hover_at(end);
+    h.run();
+    assert!(!hatched(&h, "R1"));
+    h.state_mut().preferences.hatch_unconfirmed_previews = true;
+    h.run_steps(3);
+    assert!(hatched(&h, "R1"));
+    assert!(!hatched(&h, "R"));
+    h.drop_at(end);
+    h.run_steps(3);
+    assert!(!hatched(&h, "R1"));
+}
+
 /// Cancel, outside release, focus loss and a concurrent revision must discard previews.
 #[test]
 fn field_drag_cancellation_never_mutates_the_document() {
@@ -672,7 +700,7 @@ fn property_sections_and_value_columns_stay_aligned() {
     }
 }
 
-/// Property actions open the existing library-source manager or an independent symbol copy.
+/// Property actions open the existing library-source manager or a Project-only symbol copy.
 /// Unapplied edits disable those exits, and stale forms cannot fork another selected definition.
 #[test]
 fn library_property_actions_keep_pinned_geometry_and_pending_edits_safe() {
@@ -683,7 +711,7 @@ fn library_property_actions_keep_pinned_geometry_and_pending_edits_safe() {
     h.run();
     type_field(&mut h, "Value", "pending");
     click(&mut h, "Library");
-    for label in ["Edit symbol copy…", "Manage libraries…"] {
+    for label in ["Edit symbol in this project…", "Manage libraries…"] {
         assert!(h.get_by_label(label).accesskit_node().is_disabled());
     }
     click(&mut h, "Cancel");
@@ -702,7 +730,7 @@ fn library_property_actions_keep_pinned_geometry_and_pending_edits_safe() {
     click(&mut h, "Library");
     h.state_mut().session.apply("project.rename", &json!({"name":"Concurrent"})).unwrap();
     h.run();
-    click(&mut h, "Edit symbol copy…");
+    click(&mut h, "Edit symbol in this project…");
     assert!(h.state().library_editors.active_kind().is_none());
     assert!(matches!(h.state().dialog, Dialog::EditFields(_)));
     click(&mut h, "Cancel");
@@ -710,7 +738,7 @@ fn library_property_actions_keep_pinned_geometry_and_pending_edits_safe() {
     h.run();
     click(&mut h, "Library");
     let before = h.state().session.snapshot().unwrap();
-    click(&mut h, "Edit symbol copy…");
+    click(&mut h, "Edit symbol in this project…");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert_eq!(h.state().library_editors.active_kind(), Some(pcbcraft_engine::authoring::Kind::Symbol));
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));

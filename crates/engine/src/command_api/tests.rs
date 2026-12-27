@@ -1137,6 +1137,92 @@ fn if_then_for_newly_added_enum_variant_is_compatible() {
     assert!(changes.iter().any(|c| c.breaking), "{changes:?}");
 }
 
+/// An `anyOf` added to a schema that always required `view`, whose first alternative is only
+/// `required: ["view"]`, accepts every old call, so loosening `view` to "required except for a
+/// refresh with source" is compatible. An alternative with other keywords, one naming a name the
+/// old schema did not require, or an existing `anyOf` stays breaking (review of #1819).
+#[test]
+fn an_added_any_of_covering_old_required_names_is_compatible() {
+    let old = json!({"params": {
+        "type": "object", "additionalProperties": false, "required": ["view", "action"],
+        "properties": {"view": {"type": "integer"}, "action": {"enum": ["refresh", "remove"]}, "source": {"type": "string"}},
+    }});
+    let rule = json!([{"required": ["view"]}, {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]}]);
+    let mut new = old.clone();
+    new["params"]["required"] = json!(["action"]);
+    new["params"]["anyOf"] = rule.clone();
+    let changes = compare("app.library_source", &old, &new);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    let mut typed = new.clone();
+    typed["params"]["anyOf"][0] = json!({"properties": {"view": {"type": "integer"}}, "required": ["view"]});
+    let mut uncovered = new.clone();
+    uncovered["params"]["anyOf"][0] = json!({"required": ["source"]});
+    let mut empty = new.clone();
+    empty["params"]["anyOf"][0] = json!({"required": []});
+    let mut existing = old.clone();
+    existing["params"]["anyOf"] = json!([{"required": ["action"]}]);
+    for (old, new) in [(&old, typed), (&old, uncovered), (&old, empty), (&existing, new)] {
+        let changes = compare("app.library_source", old, &new);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.anyOf")), "{changes:?}");
+    }
+}
+
+/// Adding `oneOf: [{"required":["netlist"]}, {"required":["inputs"]}]` to `project.compare_netlist`
+/// is compatible with the older closed single-`netlist` contract, whereas open schemas, extra
+/// branch keywords, branches matching existing optional keys, or pre-existing `oneOf` stay breaking.
+#[test]
+fn compare_netlist_one_of_is_compatible_with_single_netlist_contract() {
+    let current = contract_of(&crate::command(crate::netlist::COMPARE_NETLIST).unwrap().to_json());
+    let params = &current["params"];
+    assert_eq!(params["oneOf"], json!([{"required":["netlist"]}, {"required":["inputs"]}]));
+    assert_eq!(params["required"], json!([]));
+    assert_eq!(params["additionalProperties"], json!(false));
+
+    let old = json!({
+        "params": {
+            "additionalProperties": false,
+            "properties": {
+                "netlist": params["properties"]["netlist"].clone()
+            },
+            "required": ["netlist"],
+            "type": "object"
+        }
+    });
+    let changes = compare(crate::netlist::COMPARE_NETLIST, &old, &current);
+    assert!(!changes.is_empty() && changes.iter().all(|change| !change.breaking), "{changes:?}");
+
+    // Negative controls: open schema, patternProperties, missing type: "object", or pre-existing oneOf.
+    let mut open = old.clone();
+    open["params"]["additionalProperties"] = json!(true);
+    let mut pattern = old.clone();
+    pattern["params"]["patternProperties"] = json!({"^inputs$":true});
+    let mut untyped = old.clone();
+    untyped["params"].as_object_mut().unwrap().remove("type");
+    let mut existing_one_of = old.clone();
+    existing_one_of["params"]["oneOf"] = json!([{"required":["netlist"]}]);
+    for invalid_old in [open, pattern, untyped, existing_one_of] {
+        let changes = compare(crate::netlist::COMPARE_NETLIST, &invalid_old, &current);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+    }
+
+    // Alternative requiring an existing optional property could match twice on valid old inputs.
+    let mut with_optional = old.clone();
+    with_optional["params"]["properties"]["inputs"] = params["properties"]["inputs"].clone();
+    let changes = compare(crate::netlist::COMPARE_NETLIST, &with_optional, &current);
+    assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+
+    // Extra keyword in a oneOf branch or two branches matching old required keys is breaking.
+    let mut extra_keyword = current.clone();
+    extra_keyword["params"]["oneOf"] = json!([{"required":["netlist"], "maxProperties": 1}, {"required":["inputs"]}]);
+    let mut duplicate_match = current.clone();
+    duplicate_match["params"]["oneOf"] = json!([{"required":["netlist"]}, {"required":["netlist"]}]);
+    for bad_new in [extra_keyword, duplicate_match] {
+        let changes = compare(crate::netlist::COMPARE_NETLIST, &old, &bad_new);
+        assert!(changes.iter().any(|change| change.breaking && change.what.contains("params.oneOf")), "{changes:?}");
+    }
+}
+
 /// An `allOf` of `if`/`then` pairs added beside an existing top-level `if`/`then`, or appended
 /// to an existing `allOf` with earlier entries unchanged, is compatible when each added guard
 /// matches only a newly added enum value; a guard on an old value, an `else`, a non-conditional

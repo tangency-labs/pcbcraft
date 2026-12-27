@@ -1,5 +1,7 @@
 # Schematic keyboard shortcuts
 
+See [platform defaults and delivery limits](../shortcut-platforms.md) for the native and browser keys.
+
 This page inventories the schematic editor's current keyboard bindings and the
 application-level shortcuts that apply while a schematic view is focused. It is a
 record of observed behavior, not a policy: each entry describes what the key
@@ -44,7 +46,15 @@ it starts a wire even with a symbol selected. Plain **Delete** and
 popup or card drag, closes the parts chooser or releases its search focus,
 cancels the active tool, and finally clears the selection. Pressing it
 repeatedly walks down that list. On the **Home** screen it returns to the open
-project.
+project. While Pan, Orbit or Zoom Mode is on, the first **Esc** only turns that
+mode off.
+
+**Pan Mode**, **Orbit Mode** and **Zoom Mode** (`View` section of the Shortcuts
+page, also in Command Search) have no default keys. Once bound, pressing the key
+with the pointer over a canvas or its navigation bar turns the mode on; plain
+pointer motion with no button held then pans, orbits (3D Render only) or zooms
+(vertical motion, following Preferences → Navigation) until the same key or
+**Esc** turns it off. Another mode's key switches modes directly.
 
 ## Application and edit keys
 
@@ -65,7 +75,7 @@ here.
 | Ctrl+Shift+Z | Redo | Same as Ctrl+Y; never undoes |
 | Ctrl+A | Select all | Idle focused canvas; selects supported items on the current sheet and respects Selection filters |
 | Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste | Canvas owns input; uses the OS clipboard, so fields keep normal editing |
-| Ctrl+Alt+F | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md) |
+| Ctrl+Alt+F (desktop) | Find and replace | Idle focused schematic canvas; opens [Find and Replace](find-and-replace.md). In a browser use Capture → Modify → Find and Replace…; Ctrl+Alt with a letter is kept for AltGr text there |
 | Ctrl+Shift+V | Paste with options | Reference, named-net and original-position choices |
 | Ctrl+D | Duplicate | Duplicates the selection without replacing the clipboard |
 | N / Shift+N | Finer / coarser grid | Applies to the focused pane's snap spacing |
@@ -90,7 +100,7 @@ focus — still apply.
 | W | Draw wire | `begin_wire` resets the draft and replaces any active tool; click to place vertices |
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
-| Ctrl+L | Place global label | Same path producing a project-wide net name |
+| Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |
 | H | Place hierarchical label | `begin_hierarchy` replaces the tool with label placement; names a net exported to the parent sheet |
 | S | Place hierarchical sheet | Same path; draws a subsheet symbol on the canvas |
 
@@ -153,6 +163,7 @@ listed beside it.
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
 | Delete/Backspace | `Keymap::consume_schematic_delete` guards selection, bus, net label, text and hierarchy deletion | `clipboard/tests.rs` (recorded shortcuts and unbound deletion) |
 | Esc layers | `workspace_panels.rs` `take_panel_escape` → `parts_browser.rs` `take_escape` → `PcbApp::shortcuts` tool cancel → `select` clear | `tests/selection_move.rs` (`group_m_cancels_on_escape_…`) |
+| Pan/Orbit/Zoom Mode | `PcbApp::nav_mode_shortcuts` → `NavToggleState` ([nav_mode.rs](../../crates/app/src/nav_mode.rs)), applied by `Camera::interact` and the 3D Render `navigate` | `tests/nav_modes.rs` |
 | Alt+Backspace | `PcbApp::shortcuts` → `leave_sheet` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | Wire Space/Backspace/Enter | `PcbApp::shortcuts` toggles `wire_draft.horizontal_first` for Space, calls `Draft::back` for Backspace, and sets `finish_requested` for Enter; [schematic_canvas/wires.rs](../../crates/app/src/schematic_canvas/wires.rs) `pick` consumes the finish request using the pointer's in-canvas target | `tests/tool_modes.rs` (Enter finish, right-click cancel) |
 | Ctrl grid bypass | `schematic_canvas/wires.rs` `preview` reads `input.modifiers.ctrl` | — |

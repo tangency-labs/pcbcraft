@@ -65,13 +65,13 @@ PCB contact query `pcb.route_rules`.
 on a saved net or class. Choose the owner under **Declared on**; a selected net
 with a saved identity is chosen already. Check **Declare working voltage**, then
 enter the value in volts, a **DC** or **Peak AC** basis and an **Earth** or net
-reference, and choose **Save working voltage**. Clearing the check removes the
-requirement. **Status** reports where the value was entered and that nothing has
+reference, and choose **Save working voltage**. Clearing the check removes only the voltage. On the same page, enter maximum **Continuous current** (A) and **Allowed rise** (K) as positive decimals, or leave either blank to clear it. **Save working voltage** saves all three together, even with no voltage declared. **Status** reports where the value was entered and that nothing has
 verified it. When the net or its reference was removed, split or merged, or when
 resolving a split retired its provisional identity, a **Needs review** notice
 names the reason. The original value and reference stay selected until you change
-them. After a split that kept the identities, choose **Save working voltage** to
-record the review. An ambiguous or retired net that still carries a declaration
+them. After a split that kept the owner's identity, choose **Save working voltage** to
+record the split review even if a retained voltage reference still needs review;
+any remaining reference warning stays active until addressed. An ambiguous or retired net that still carries a declaration
 is listed under **Declared on** as **Former net**; its declaration can be reviewed
 and cleared, but not changed. If resolving a split restored the original net,
 declare the voltage on that net or select it as a reference if it still applies.
@@ -137,6 +137,21 @@ previous relationship. The [MCP commands](../automation/board-commands.md#differ
 validation and history. This records intent only: no pair classes, suffix
 inference, split/merge repair or differential routing are applied. MCP can route
 a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).
+
+Choose **Review pair suggestions… → Build review list** to inspect current
+names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,
+`+`/`-` and `_DP`/`_DN` exactly, including case. **Use custom suffixes** replaces
+those defaults with one literal positive/negative suffix pair (1–32 Unicode
+code points, trimmed, control-free, non-overlapping). Local labels and ports
+match within the same sheet occurrence; global names can match across sheets,
+and identical spellings on the same hierarchical nets count as one match. Each
+result shows the exact labels to select in the pair form, even when a different
+spelling matched the suffix. The list shows proposed polarity and explains
+skipped nets, such as a missing partner, ambiguous name, or an existing pair.
+The review builds incrementally in the background, stays cancellable via **Back
+to pairs**, and is discarded when the project revision changes. To keep a
+suggestion, return to the pair form and create it explicitly; there is no bulk
+Apply action.
 
 ## Matching groups
 

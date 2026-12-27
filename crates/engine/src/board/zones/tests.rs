@@ -95,12 +95,31 @@ fn mixed_zone_selection_deletes_atomically_and_refuses_partial_copy() {
     s.apply("edit.redo", &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), after);
 }
+/// A zone on the first copper layer and net, with every setting stated so its format does not
+/// follow the settings new zones start with.
 fn add_params(s: &Session) -> Value {
     let p = s.project().unwrap();
     let board = p.board_view(p.board_target().unwrap()).unwrap();
     let layer = board.setup().unwrap().layers().iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Copper).unwrap().id;
     let nets = p.inspect_net_registry().unwrap();
-    json!({"layer":layer,"points":points(),"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}})
+    json!({"layer":layer,"points":points(),"options":Options::default(),"target":{"kind":"derived","anchor":nets["nets"][0]["anchor"]}})
+}
+/// A zone created without settings gets the new-zone minimum width; stated settings are kept as
+/// given, with an absent minimum width read as none.
+#[test]
+fn only_zones_created_without_settings_get_the_minimum_width() {
+    let mut s = fixture();
+    let width = |s: &mut Session, params: Value| {
+        edit(s, ADD_ZONE, params).unwrap();
+        let width = s.project().unwrap().board.zones[0].options.min_width_nm;
+        s.apply("edit.undo", &Value::Null).unwrap();
+        width
+    };
+    let stated = add_params(&s);
+    assert_eq!(width(&mut s, stated.clone()), 0);
+    let mut unstated = stated;
+    unstated.as_object_mut().unwrap().remove("options");
+    assert_eq!(width(&mut s, unstated), super::DEFAULT_MIN_WIDTH_NM);
 }
 /// Identity promotion and creation are one undo step, without conductive copper or fill.
 #[test]
@@ -482,6 +501,7 @@ fn zone_outlines_contain_interior_and_edge_points_only() {
         points: vec![p(0, 0), p(10, 0), p(10, 10), p(5, 5), p(0, 10)],
         holes: vec![vec![p(3, 1), p(6, 1), p(6, 4), p(3, 4)]],
         options: Options::default(),
+        outline_tie: None,
     };
     for (at, inside) in [(p(2, 2), true), (p(5, 0), true), (p(10, 10), true), (p(5, 8), false), (p(11, 5), false), (p(-1, 0), false), (p(8, 6), true)]
     {
@@ -669,7 +689,7 @@ fn stored_zone_layer_lists_are_canonical() {
     }
     let min_width = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
     let error = min_width.unwrap_err();
-    assert!(error.contains("layers list requires board format 70, 75 or 79–96"), "format 69 keeps one layer per zone: {error}");
+    assert!(error.contains("layers list requires board format 70, 75 or 79–101"), "format 69 keeps one layer per zone: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.

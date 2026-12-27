@@ -316,6 +316,13 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
     let pads = native["pads"].as_array_mut().unwrap();
     let duplicate = pads[0].clone();
     pads.push(duplicate);
+    native["graphics"].as_array_mut().unwrap().push(json!({
+        "purpose": "courtyard",
+        "center": {"x_nm": 0, "y_nm": 0},
+        "width_nm": 2_200_000,
+        "height_nm": 1_400_000,
+        "rotation": 0,
+    }));
     let native = native.to_string();
     fs::write(root.path().join(path), &native).unwrap();
 
@@ -350,7 +357,7 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
 /// Install a source with a renamed and redrawn second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
-fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
+pub(crate) fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
     use pcbcraft_engine::{
         authoring::{
             Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
@@ -396,8 +403,17 @@ fn adoption_review(renamed: bool) -> (Harness<'static, PcbApp>, String, String) 
     let (label, name) = place_reviewable_symbol(h.state_mut(), renamed);
     h.run();
     click(&mut h, "Review library updates");
-    h.get_by_label("Available library revisions");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
     (h, label, name)
+}
+
+fn wait_for_adoption_ui(h: &mut Harness<'static, PcbApp>, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.query_by_label(label).is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        h.run();
+    }
+    h.get_by_label(label);
 }
 
 /// Open the actual desktop pane and complete a preview for one placed revision.
@@ -407,6 +423,7 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
     h
 }
@@ -444,11 +461,33 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
-    h.get_by_label("Review selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
     h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A changed 3D model names its package, since a part can have several.
+#[test]
+fn adoption_review_names_the_package_of_a_changed_model() {
+    let report = json!({"changes":[{"reference":"U1","from":{"revision":1},"to":{"library":"demo","id":"part","revision":2},
+        "fields":[{"field":"model","package":"qfn48","before":"none","after":"demo/qfn48 r1"}],"drawing_changed":false}]});
+    // The app's fonts, which have the arrow, apply from the frame after they are set.
+    let mut h = Harness::new_ui_state(
+        move |ui, ready| {
+            if *ready {
+                super::adoption::show_report(ui, &report);
+            } else {
+                pcbcraft_chrome::fonts::install(ui.ctx());
+                *ready = true;
+            }
+        },
+        false,
+    );
+    h.run();
+    h.get_by_label("U1: demo/part r1 → r2");
+    h.get_by_label("3D model, package qfn48: none → demo/qfn48 r1");
 }
 
 /// A source with no newer revision gives an explicit empty state and no reviewable rows.
@@ -645,13 +684,16 @@ fn adoption_review_is_keyboard_operable() {
     assert!(h.get_by_label("Preview selected updates").is_focused());
     h.key_press(egui::Key::Enter);
     h.run();
-    h.get_by_label("Review selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    // The interim preparation view removes the controls from the focus chain.
+    h.get_by_label("Preview selected updates").focus();
+    h.run();
     h.key_press(egui::Key::Tab);
     h.run();
     assert!(h.get_by_label("Apply reviewed updates").is_focused());
     h.key_press(egui::Key::Enter);
     h.run();
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
 }
 
@@ -666,7 +708,7 @@ fn ribbon_updates_opens_the_adoption_review() {
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, "Libraries");
     click(&mut h, "Review newer library revisions of placed parts");
-    h.get_by_label("Available library revisions");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
     h.get_by_label(&label);
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
@@ -677,7 +719,7 @@ fn review_library_updates_through_the_desktop_panel() {
     let mut h = adoption_fixture();
     let before = h.state().session.snapshot().unwrap();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
     click(&mut h, "Undo adoption");
     h.get_by_label("Review library updates");
@@ -691,7 +733,7 @@ fn review_library_updates_through_the_desktop_panel() {
 fn undo_adoption_never_undoes_a_later_local_edit() {
     let mut h = adoption_fixture();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     let adopted = h.state().session.snapshot().unwrap();
     let revision = h.state().session.revision();
     // A personal color change records this kind of entry without changing the revision.
@@ -737,8 +779,78 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
     h.run();
     // The generation did not change on cancellation; obtain fresh confirmation then apply.
     click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
+}
+
+/// The browser uses the actual frame adapter: a second pass cannot resume a large job.
+#[test]
+fn browser_adoption_yields_between_frames_at_the_selection_limit() {
+    let mut session = pcbcraft_engine::Session::default();
+    let initial = session.inspect();
+    let instances: Vec<_> = (1..=4096).map(|id| format!("component-{id}")).collect();
+    let params = json!({"instances":instances,"expected_revision":session.revision()});
+    let job = session.prepare_library_adoption(sources::PREVIEW_ADOPTION, params.clone()).unwrap();
+    let mut pending = crate::adoption_work::BrowserPreparation::start(0, job);
+    assert!(pending.poll(0).is_none());
+    const YIELDING_FRAMES: u64 = (4096 / sources::WORK_BUDGET) as u64;
+    for frame in 1..=YIELDING_FRAMES {
+        for _ in 0..3 {
+            assert!(pending.poll(frame).is_none(), "unexpected result in frame {frame}");
+        }
+    }
+    assert!(matches!(pending.poll(YIELDING_FRAMES + 1), Some(Err(pcbcraft_engine::CommandError::Unavailable(_)))));
+    assert!(matches!(session.execute(sources::PREVIEW_ADOPTION, &params), Err(pcbcraft_engine::CommandError::Unavailable(_))));
+    assert_eq!(session.inspect(), initial);
+}
+
+/// A worker reaches a barrier while the editor remains free to hide and restore the pane.
+/// The two history markers detect a publication or loss of undo/redo across Home and Back.
+#[test]
+fn home_drops_pending_library_apply_without_publishing_on_back() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+    let mut h = adoption_fixture();
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+    let session = &mut h.state_mut().session;
+    let before = session.snapshot().unwrap();
+    session.record_local_edit("before Home undo");
+    session.record_local_edit("before Home redo");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = session.take_local_history_step();
+    let state = session.inspect();
+    click(&mut h, "Apply reviewed updates");
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    assert_eq!(h.state().session.inspect(), state);
+    click(&mut h, "Home");
+    assert!(h.state().home);
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(!h.state().home);
+    h.get_by_label("Apply reviewed updates");
+    assert!(h.query_by_label("Preparing library adoption…").is_none());
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    for (command, marker) in [("edit.redo", "before Home redo"), ("edit.undo", "before Home redo"), ("edit.undo", "before Home undo")] {
+        session.apply(command, &Value::Null).unwrap();
+        assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// An Undo through live control invalidates the originating pane's now-historical result.
@@ -747,7 +859,7 @@ fn pending_refresh_interlocks_desktop_and_live_adoption() {
 fn external_undo_clears_the_desktop_adoption_result() {
     let mut h = adoption_fixture();
     click(&mut h, "Apply reviewed updates");
-    h.get_by_label("Library revisions adopted");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
     let ctx = h.ctx.clone();
     let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
     let request = json!({"method":"engine.execute","params":{"command":"edit.undo","params":{},"inspect":false}});
@@ -1104,8 +1216,8 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
     assert!(!h.state().views.is_split());
 }
 
-/// Source acquisition is an anchored Craft menu with full-width rows; dismissing
-/// or clicking future connections never opens a file picker or project modal.
+/// Source acquisition is an anchored Craft menu with full-width rows for native folders and
+/// bundles only; Git connections live under **Add connection +** with no disabled placeholders.
 #[test]
 fn add_library_uses_standard_menu_rows_and_dismissal() {
     let mut h = fixture(1800.);
@@ -1117,8 +1229,9 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(folder.width() > 200. && (folder.width() - bundle.width()).abs() < 1., "folder={folder:?}, bundle={bundle:?}");
     assert!(folder.top() >= trigger.bottom() - 1.);
     assert!((folder.left() - bundle.left()).abs() < 1.);
-    assert!(h.get_by_label("Connect Git…").accesskit_node().is_disabled());
-    assert!(h.get_by_label("Connect remote catalog…").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Connect Git…").is_none(), "Git moved out of Add library");
+    assert!(h.query_by_label("Git").is_none(), "Git moved out of Add library");
+    assert!(h.query_by_label("Connect remote catalog…").is_none(), "no disabled placeholder rows");
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(h.query_by_label("Choose folder…").is_none());
@@ -1131,6 +1244,8 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     h.get_all_by_label("Add library").last().unwrap().click();
     h.run();
     h.get_by_label("Choose folder…");
+    assert!(h.query_by_label("Connect Git…").is_none());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
     let report = h.state().dialog_report().expect("the menu is reported while open");
     assert_eq!((report.kind, report.dismiss.clone()), ("add_library", None));
     let refusal = crate::dialog_report::Blocker::Dialog(report).message("view.fit");
@@ -1141,6 +1256,399 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(h.state().dialog_report().is_none());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), project);
+}
+
+/// **Add connection +** sits beside **Add library**, lists **Git** as the only available provider
+/// with no disabled placeholders, previews a fixture Git repository before saving, and exposes the
+/// saved connection in both the Library workspace and the Parts Catalog (#93).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn git(root: &std::path::Path, empty_config: &std::path::Path, args: &[&str], input: &str) -> String {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", empty_config)
+            .env("GIT_CONFIG_GLOBAL", empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(&empty_config, "").unwrap();
+    git(&remote, &empty_config, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Fixture Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-demo\"")
+        .replace("\"Generic resistor\"", "\"Git fixture resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &empty_config, &["add", "native"], "");
+    let tree = git(&remote, &empty_config, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &empty_config,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &empty_config, &["update-ref", "refs/heads/stable", &commit], "");
+
+    let mut h = fixture(1800.);
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache.clone()).unwrap()));
+    h.run();
+
+    git(&remote, &empty_config, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    // The ribbon shortcut remains beside Add library.
+    let add_lib = h.get_by_label("Add library").rect();
+    let add_conn = h.get_by_label("Add connection").rect();
+    assert!(add_conn.left() >= add_lib.right() - 1., "add_lib={add_lib:?}, add_conn={add_conn:?}");
+
+    // Add library no longer offers Git or disabled remote placeholders.
+    click(&mut h, "Add library");
+    assert!(h.query_by_label("Connect Git…").is_none());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Add connection + opens a provider choice with Git as the only provider.
+    let before_buttons: BTreeSet<String> =
+        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
+    // The live-handle test exercises the Browser +; this path tests its ribbon shortcut.
+    click(&mut h, "Add connection");
+    let git_row = h.get_by_label("Git");
+    assert!(!git_row.accesskit_node().is_disabled());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    let after_buttons: BTreeSet<String> = h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
+    let added: Vec<String> = after_buttons.difference(&before_buttons).cloned().collect();
+    assert_eq!(added, vec!["Git".to_owned()], "Git must be the only provider in Add connection +");
+
+    // Choosing Git opens the shared connection setup flow at the Git form.
+    click(&mut h, "Git");
+    assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
+    let origin_text = remote.to_str().unwrap().to_owned();
+
+    // Invalid input stays in the form with entries preserved.
+    h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").focus();
+    h.run();
+    h.event(egui::Event::Text("https://user@example.invalid/repo".into()));
+    h.run();
+    click(&mut h, "Test & preview");
+    let start = std::time::Instant::now();
+    while h.query_by_label("Test & preview").is_none_or(|node| node.accesskit_node().is_disabled()) {
+        assert!(start.elapsed().as_secs() < 10);
+        h.step();
+    }
+    assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
+        Some("https://user@example.invalid/repo"),
+        "validation error must keep the entered repository"
+    );
+
+    let set_field = |h: &mut Harness<'_, PcbApp>, label: &str, value: &str| {
+        h.get_by_role_and_label(egui::Role::TextInput, label).focus();
+        h.run();
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.run();
+        h.event(egui::Event::Text(value.to_owned()));
+        h.run();
+    };
+
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Test & preview").click();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if !h.state().library_sources.busy() && h.query_by_label("Connect").is_some() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
+    // Test & preview resolves the fixture repo and shows pre-save details before saving.
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    assert!(h.query_by_label("Library subfolder (optional)").is_none());
+    test_and_wait(&mut h);
+    assert!(h.state().library_sources.registered.is_empty(), "preview must not save before confirmation");
+    assert!(h.query_by_label("Fixture Git Parts (git-demo)").is_some());
+    assert!(h.query_by_label(&origin_text).is_some());
+    assert!(h.query_by_label(&commit).is_some());
+    assert!(
+        h.get_all_by_role(egui::accesskit::Role::Label)
+            .filter_map(|node| node.accesskit_node().value().or_else(|| node.accesskit_node().label()))
+            .any(|text| text.contains("Shared project files record this repository origin"))
+    );
+
+    // Back from preview returns to the form with entries preserved; Back from the form returns
+    // to the shared provider choice with Git as the only provider.
+    click(&mut h, "Back");
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
+        Some(origin_text.as_str()),
+        "Back from preview must keep the entered repository"
+    );
+    click(&mut h, "Back");
+    h.get_by_label("Git");
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    click(&mut h, "Git");
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    click(&mut h, "Advanced");
+    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
+    set_field(&mut h, "Library subfolder (optional)", "native");
+    test_and_wait(&mut h);
+
+    // Cancelling leaves existing registrations and catalog unchanged.
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().library_sources.registered.is_empty());
+    assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
+
+    // Connecting again and clicking Connect verifies the cache on a background worker and registers
+    // the source in Library workspace and Parts Catalog.
+    click(&mut h, "Add connection");
+    click(&mut h, "Git");
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    test_and_wait(&mut h);
+    h.get_by_label("Connect").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if !h.state().library_sources.busy() && matches!(h.state().dialog, Dialog::None) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+
+    // Library workspace shows the connected source, current revision, offline availability,
+    // and Refresh / Disconnect actions.
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts");
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+    assert!(!h.get_by_label("Refresh Git connection").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Disconnect Git connection").accesskit_node().is_disabled());
+
+    // Local edits to the cache file fail Refresh verification: the in-memory catalog entry stays
+    // loaded, and the header reports that its cache cannot reopen offline until re-verified.
+    let cache_file = std::fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_str().is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())))
+        .unwrap()
+        .path();
+    let original_cache = std::fs::read(&cache_file).unwrap();
+    std::fs::write(&cache_file, "edited locally").unwrap();
+    let run_refresh = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Refresh Git connection").click();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if !h.state().library_sources.busy() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git refresh");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+    run_refresh(&mut h);
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Loaded in memory; cache cannot reopen offline")).is_some());
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_none());
+
+    // Restoring the cache and Refreshing clears the unverified state, even if the remote is unreachable.
+    std::fs::write(&cache_file, &original_cache).unwrap();
+    let moved_remote = root.path().join("upstream-offline");
+    std::fs::rename(&remote, &moved_remote).unwrap();
+    run_refresh(&mut h);
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+    std::fs::rename(&moved_remote, &remote).unwrap();
+
+    // Parts Catalog browses the exact same connected Git source.
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"schematic"})).unwrap();
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts").click();
+    h.run();
+    h.get_by_label("Git fixture resistor");
+
+    // Returning to Library workspace and disconnecting leaves the repository intact.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts").click();
+    h.run();
+    click(&mut h, "Disconnect Git connection");
+    assert!(h.state().library_sources.registered.is_empty());
+    assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
+    assert!(remote.join("native/library.json").is_file(), "disconnecting must leave the repository intact");
+}
+
+/// Saving a Git connection selects the new source in the initiating Library pane (even when a
+/// different pane is active in the main host), and if that initiating pane closed before Save
+/// completes, keeps the registration without changing another Library pane's selection.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn add_connection_selects_saved_source_in_initiating_library_pane_only() {
+    use crate::native_sources::connection::{Preview, PreviewOutcome, Provider, SaveOutcome, Staged};
+
+    let mut h = fixture(1800.);
+    let ctx = h.ctx.clone();
+    let main_view = h.state().views.active.id();
+    let detached_view = h.state_mut().place_library_view(&ctx, main_view, Placement::Window).unwrap();
+    let detached_host = h.state().views.owner(detached_view).unwrap();
+    // Main window shows Schematic while the detached window shows Parts Library.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":main_view.0,"workspace":"schematic"})).unwrap();
+    h.run();
+
+    let docs = pcbcraft_engine::library::sources::Documents::from([
+        (
+            "library.json".into(),
+            include_str!("../../../../examples/native-parts/library.json")
+                .replace("\"parts-demo\"", "\"git-pane\"")
+                .replace("\"Native Parts Demo\"", "\"Pane Git Parts\""),
+        ),
+        (
+            "symbols/resistor.json".into(),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-pane\""),
+        ),
+    ]);
+    let source = Arc::new(pcbcraft_engine::library::sources::NativeSource::load(&docs).unwrap());
+    let locator = format!(
+        "{}{}",
+        crate::native_sources::git::PREFIX,
+        json!({
+            "selection": {"origin": "https://example.invalid/pane.git", "reference": "refs/heads/main", "folder": ""},
+            "commit": "a".repeat(40),
+            "object": "a".repeat(40),
+            "digest": "b".repeat(64)
+        })
+    );
+    let snapshot: pcbcraft_storage::library::git::Snapshot =
+        serde_json::from_str(locator.strip_prefix(crate::native_sources::git::PREFIX).unwrap()).unwrap();
+
+    // Case 1: Add connection opened while detached Library host is bound, then main host binding
+    // is restored (as detached_editor does) before Save finishes.
+    let main_host = h.state().views.main;
+    h.state_mut().bind_editor_host(detached_host);
+    h.state_mut().open_connection_flow(Some(Provider::Git));
+    h.state_mut().bind_editor_host(main_host);
+    let generation = h.state().session.libraries().generation();
+    if let Dialog::AddConnection(flow) = &mut h.state_mut().dialog {
+        assert_eq!(flow.view(), Some(detached_view));
+        flow.on_preview_outcome(PreviewOutcome::Ready(Box::new(Preview {
+            library_name: "Pane Git Parts".into(),
+            library_id: "git-pane".into(),
+            origin: "https://example.invalid/pane.git".into(),
+            folder: String::new(),
+            reference: "refs/heads/main".into(),
+            revision: "a".repeat(40),
+            item_count: 1,
+            shared_origin_note: "",
+            error: None,
+            staged: Staged::Git(crate::native_sources::git::StagedConnection::for_test(
+                snapshot.clone(),
+                locator.clone(),
+                "Pane Git Parts".into(),
+                generation,
+            )),
+        })));
+        flow.begin_save_for_test();
+    } else {
+        panic!("expected AddConnection dialog");
+    }
+    h.state_mut().finish_connection_save(
+        &ctx,
+        SaveOutcome::Ready { source_id: "git-pane-1".into(), source: source.clone(), locator: locator.clone(), generation },
+    );
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.view(detached_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()), Some("git-pane-1"));
+    assert!(h.state().views.view(main_view).and_then(|v| v.library.as_ref()).is_none());
+
+    // Case 2: Caption-menu route (Action::AddConnection) also captures the initiating detached
+    // Library pane, and closing that pane before Save keeps the registration without changing
+    // another open Library pane.
+    let other_view = h.state_mut().place_library_view(&ctx, main_view, Placement::Beside).unwrap();
+    h.state_mut().select_library_source(Some(other_view), "git-pane-1".into());
+    h.state_mut().bind_editor_host(detached_host);
+    h.state_mut().library_source_action(&ctx, Action::AddConnection, None, None).unwrap();
+    h.state_mut().bind_editor_host(main_host);
+    let generation = h.state().session.libraries().generation();
+    if let Dialog::AddConnection(flow) = &mut h.state_mut().dialog {
+        assert_eq!(flow.view(), Some(detached_view));
+    } else {
+        panic!("expected AddConnection dialog from Action::AddConnection");
+    }
+    // Close the initiating detached window before Save finishes.
+    h.state_mut().close_editor_host(detached_host, &ctx);
+    assert!(h.state().views.owner(detached_view).is_none());
+    let mut flow = crate::native_sources::connection::Flow::for_provider(Provider::Git).with_view(detached_view);
+    flow.on_preview_outcome(PreviewOutcome::Ready(Box::new(Preview {
+        library_name: "Pane Git Parts".into(),
+        library_id: "git-pane".into(),
+        origin: "https://example.invalid/pane.git".into(),
+        folder: String::new(),
+        reference: "refs/heads/main".into(),
+        revision: "a".repeat(40),
+        item_count: 1,
+        shared_origin_note: "",
+        error: None,
+        staged: Staged::Git(crate::native_sources::git::StagedConnection::for_test(snapshot, locator.clone(), "Pane Git Parts".into(), generation)),
+    })));
+    flow.begin_save_for_test();
+    h.state_mut().dialog = Dialog::AddConnection(Box::new(flow));
+    h.state_mut().finish_connection_save(&ctx, SaveOutcome::Ready { source_id: "git-pane-2".into(), source, locator, generation });
+    assert!(h.state().library_sources.registered.iter().any(|r| r.source == "git-pane-2"));
+    assert_eq!(
+        h.state().views.view(other_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()),
+        Some("git-pane-1"),
+        "closing the initiating pane must not alter another Library pane's selection"
+    );
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,
@@ -1461,6 +1969,342 @@ fn parts_library_file_menu_matches_the_project_state() {
     }
 }
 
+/// Collapsing a split layout that hides a library pane cancels its pending adoption immediately
+/// and never publishes on restore, preserving snapshot, revision and Undo/Redo history.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn collapsing_split_pane_cancels_pending_library_apply_without_publishing_on_restore() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+
+    let mut h = adoption_fixture();
+    let ctx = h.ctx.clone();
+    let lib_view = h.state().views.active.id();
+    h.state_mut().split_editors(&ctx, true);
+    let other = h.state().views.hosts[&h.state().views.main].layout.views().into_iter().find(|id| *id != lib_view).unwrap();
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": other.0, "workspace": "schematic"})).unwrap();
+    h.state_mut().finish_view_actions(&ctx);
+    assert!(h.state().views.view(other).unwrap().library.is_none());
+    h.state_mut().activate_editor(&ctx, lib_view);
+    h.run();
+
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+
+    let session = &mut h.state_mut().session;
+    let before = session.snapshot().unwrap();
+    session.record_local_edit("before split collapse undo");
+    session.record_local_edit("before split collapse redo");
+    session.apply("edit.undo", &Value::Null).unwrap();
+    let _ = session.take_local_history_step();
+    let state = session.inspect();
+
+    click(&mut h, "Apply reviewed updates");
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    assert_eq!(h.state().session.inspect(), state);
+
+    // Focus the sibling pane and collapse the split so the library pane is hidden.
+    h.state_mut().activate_editor(&ctx, other);
+    h.state_mut().split_editors(&ctx, false);
+    h.run();
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+
+    // Restore the split layout: the canceled Apply must stay canceled and never publish.
+    h.state_mut().split_editors(&ctx, true);
+    h.run();
+    h.get_by_label("Apply reviewed updates");
+    assert!(h.query_by_label("Preparing library adoption…").is_none());
+    assert!(h.query_by_label("Library revisions adopted").is_none());
+
+    let session = &mut h.state_mut().session;
+    assert_eq!(session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    for (command, marker) in
+        [("edit.redo", "before split collapse redo"), ("edit.undo", "before split collapse redo"), ("edit.undo", "before split collapse undo")]
+    {
+        session.apply(command, &Value::Null).unwrap();
+        assert_eq!(session.take_local_history_step().unwrap().edit.downcast_ref::<&str>(), Some(&marker));
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    // A fresh Apply from the restored pane still commits cleanly.
+    h.state_mut().activate_editor(&ctx, lib_view);
+    h.run();
+    click(&mut h, "Apply reviewed updates");
+    wait_for_adoption_ui(&mut h, "Library revisions adopted");
+    assert_eq!(h.state().session.project().unwrap().components().next().unwrap().definition.revision(), 2);
+}
+
+/// Reloading available revisions runs asynchronously off the UI thread and canceling mid-flight
+/// preserves the already-loaded list, selection and filled preview without editing the project.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn reload_available_revisions_runs_asynchronously_and_can_be_canceled() {
+    use std::{
+        sync::{atomic::Ordering, mpsc},
+        time::Duration,
+    };
+
+    let mut h = adoption_fixture();
+    let editor_thread = std::thread::current().id();
+    let (entered, worker) = mpsc::sync_channel(1);
+    let (resume, released) = mpsc::sync_channel(1);
+    let (observed, canceled) = mpsc::sync_channel(1);
+    crate::adoption_work::on_next_start(Box::new(move |signal| {
+        entered.send(std::thread::current().id()).unwrap();
+        released.recv_timeout(Duration::from_secs(5)).unwrap();
+        observed.send(signal.load(Ordering::Relaxed)).unwrap();
+    }));
+
+    let before = h.state().session.snapshot().unwrap();
+    let state = h.state().session.inspect();
+    h.get_by_label("Reload available revisions").click();
+    h.step();
+    assert_ne!(worker.recv_timeout(Duration::from_secs(5)).unwrap(), editor_thread);
+    h.step();
+    h.get_by_label("Loading available revisions…");
+    h.get_by_label("Cancel preparation").click();
+    h.step();
+    resume.send(()).unwrap();
+    assert!(canceled.recv_timeout(Duration::from_secs(5)).unwrap());
+    h.run();
+
+    // Canceling reload preserves the loaded list and previously confirmed preview.
+    h.get_by_label("Available library revisions");
+    h.get_by_label("Review selected updates");
+    h.get_by_label("Apply reviewed updates");
+    assert_eq!(h.state().session.inspect(), state);
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // A subsequent reload finishes cleanly.
+    click(&mut h, "Reload available revisions");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// The real desktop harness in browser-preparation mode drives cooperative Discovery (plus
+/// mid-flight Cancel), Preview and Apply across multiple frames on a real open project.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn browser_editor_discovery_preview_and_apply_yield_across_frames_on_open_project() {
+    use pcbcraft_engine::{authoring::publishing::new_library, library::parts::Reference, part_instances::PLACE_PART};
+
+    let _browser = crate::adoption_work::force_browser_mode();
+    let mut h = fixture(1800.);
+
+    // Install a compact multi-package generic part whose cold validation and save check span
+    // multiple WORK_BUDGET slices.
+    let manifest = new_library("browser-coop", "Browser coop", "MIT OR Apache-2.0").unwrap();
+    let terminals: Vec<Value> = (1..=64).map(|i| json!({"id": i.to_string(), "name": format!("P{i}"), "electrical_type": "passive"})).collect();
+    let pins: Vec<Value> =
+        (1..=64).map(|i| json!({"terminal": i.to_string(), "at_nm": [((i as i64) % 16) * 2_540_000, ((i as i64) / 16) * 2_540_000]})).collect();
+    let points: Vec<Value> = (0..64).map(|i| json!([(i as i64) * 100_000, ((i % 7) as i64) * 100_000])).collect();
+    let drawing: Vec<Value> = (0..64).map(|_| json!({"type":"polyline","points_nm":points})).collect();
+    let symbol = json!({
+        "format": pcbcraft_engine::library::SYMBOL_FORMAT_V6,
+        "id": "wide-sym",
+        "revision": 1,
+        "name": "Wide symbol",
+        "reference_prefix": "U",
+        "default_value": "IC",
+        "terminals": terminals,
+        "units": [{"id": "a", "drawing": drawing, "pins": pins}]
+    });
+    let pads: Vec<Value> = (1..=64)
+        .map(|i| {
+            json!({
+                "number": i.to_string(),
+                "center": {"x_nm": (i as i64) * 1_000_000, "y_nm": 0},
+                "width_nm": 400_000,
+                "height_nm": 400_000,
+                "rotation": 0,
+                "shape": "circle",
+                "copper": "component_side"
+            })
+        })
+        .collect();
+    let footprint = json!({
+        "format": "pcbcraft-footprint/1",
+        "library": "browser-coop",
+        "id": "wide-fp",
+        "revision": 1,
+        "name": "Wide footprint",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Browser cooperative test", "locator": "synthetic"},
+        "pads": pads,
+        "graphics": [{"purpose": "courtyard", "center": {"x_nm": 32_000_000, "y_nm": 0}, "width_nm": 66_000_000, "height_nm": 2_000_000, "rotation": 0}]
+    });
+    let mapping: serde_json::Map<String, Value> = (1..=64).map(|i| (i.to_string(), json!([i.to_string()]))).collect();
+    let packages: serde_json::Map<String, Value> = (0..64)
+        .map(|pkg| {
+            (
+                format!("pkg-{pkg:03}"),
+                json!({
+                    "name": format!("Package {pkg}"),
+                    "footprint": {"library": "browser-coop", "id": "wide-fp", "revision": 1},
+                    "mapping": mapping
+                }),
+            )
+        })
+        .collect();
+    let part_r1 = json!({
+        "format": "pcbcraft-part/1",
+        "library": "browser-coop",
+        "id": "wide-part",
+        "revision": 1,
+        "name": "Wide generic part",
+        "license": "MIT OR Apache-2.0",
+        "source": {"kind": "original", "reference": "Browser cooperative test", "locator": "synthetic"},
+        "symbol": {"library": "browser-coop", "id": "wide-sym", "revision": 1},
+        "packages": packages
+    });
+    let mut part_r2 = part_r1.clone();
+    part_r2["revision"] = json!(2);
+    part_r2["name"] = json!("Wide generic part renamed");
+    let mut docs = sources::Documents::from([
+        ("library.json".into(), manifest),
+        ("symbols/wide-sym.json".into(), symbol.to_string()),
+        ("footprints/wide-fp.json".into(), footprint.to_string()),
+        ("parts/wide-part-r1.json".into(), part_r1.to_string()),
+    ]);
+    h.state_mut().session.install_library_source("browser-coop", Arc::new(sources::NativeSource::load(&docs).unwrap())).unwrap();
+    let r1_ref = Reference { library: "browser-coop".into(), id: "wide-part".into(), revision: 1 };
+    let digest = sources::part_digest(h.state().session.libraries().resolve_part(&r1_ref).unwrap());
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            PLACE_PART,
+            &json!({"library":"browser-coop","definition":"wide-part","definition_revision":1,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":revision}),
+        )
+        .unwrap();
+    docs.insert("parts/wide-part-r2.json".into(), part_r2.to_string());
+    h.state_mut().session.install_library_source("browser-coop", Arc::new(sources::NativeSource::load(&docs).unwrap())).unwrap();
+    h.run();
+
+    let before = h.state().session.snapshot().unwrap();
+    let instance = before.components().next().unwrap();
+    let label = format!("{} ({})", instance.reference(), instance.id());
+
+    // 1. Start Discovery in browser mode -> yields mid-flight -> Cancel returns cleanly to browser.
+    h.get_by_label("Review library updates").click();
+    h.step();
+    h.step();
+    h.get_by_label("Loading available revisions…");
+    h.get_by_label("Cancel preparation").click();
+    h.run();
+    h.get_by_label("Review library updates");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // 2. Fresh Discovery completes across multiple browser frames.
+    h.get_by_label("Review library updates").click();
+    h.step();
+    let mut discover_frames = 0usize;
+    while h.query_by_label("Available library revisions").is_none() {
+        discover_frames += 1;
+        assert!(discover_frames <= 64, "browser discovery did not complete");
+        h.step();
+    }
+    assert!(discover_frames > 1, "expected multi-frame browser discovery, got {discover_frames}");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // 3. Preview completes across multiple browser frames without mutating the project.
+    click(&mut h, &label);
+    h.get_by_label("Preview selected updates").click();
+    h.step();
+    let mut preview_frames = 0usize;
+    while h.query_by_label("Review selected updates").is_none() {
+        preview_frames += 1;
+        assert!(preview_frames <= 64, "browser preview did not complete");
+        h.step();
+    }
+    assert!(preview_frames > 1, "expected multi-frame browser preview, got {preview_frames}");
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // 4. Apply completes across multiple browser frames and publishes revision 2.
+    h.get_by_label("Apply reviewed updates").click();
+    h.step();
+    let mut apply_frames = 0usize;
+    while h.query_by_label("Library revisions adopted").is_none() {
+        apply_frames += 1;
+        assert!(apply_frames <= 64, "browser apply did not complete");
+        h.step();
+    }
+    assert!(apply_frames > 1, "expected multi-frame browser apply, got {apply_frames}");
+    let part = h.state().session.project().unwrap().components().next().unwrap().part.as_ref().unwrap();
+    assert_eq!(part.resolved.definition.revision, 2);
+}
+
+/// Large adoption candidate and change lists use bounded row virtualization instead of laying out
+/// every row on every frame.
+#[test]
+fn adoption_review_virtualizes_large_candidate_and_change_lists() {
+    use egui::accesskit::Role;
+    use pcbcraft_engine::persistence::{ENTRY_POINT, decode_documents, encode_documents};
+
+    let mut h = fixture(1800.);
+    place_reviewable_symbol(h.state_mut(), true);
+    let mut saved = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let mut project: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let sheet_path = project["sheets"][0]["file"].as_str().unwrap().to_owned();
+    let mut sheet: Value = serde_json::from_slice(&saved[&sheet_path]).unwrap();
+
+    let template_component = project["components"][0].clone();
+    let template_symbol = sheet["symbols"][0].clone();
+    let prefix = template_component["reference"].as_str().unwrap().trim_end_matches(|c: char| c.is_ascii_digit()).to_owned();
+    let mut next_id = project["numeric_id_high_water"].as_u64().unwrap_or(100).max(100);
+    let components = project["components"].as_array_mut().unwrap();
+    let symbols = sheet["symbols"].as_array_mut().unwrap();
+    for ordinal in 2..=4096u64 {
+        let comp_id = next_id;
+        let sym_id = next_id + 1;
+        next_id += 2;
+        let mut comp = template_component.clone();
+        comp["id"] = json!(comp_id);
+        comp["reference_number"] = json!(ordinal);
+        comp["reference"] = json!(format!("{prefix}{ordinal}"));
+        components.push(comp);
+        let mut sym = template_symbol.clone();
+        sym["id"] = json!(sym_id);
+        sym["component"] = json!(comp_id);
+        sym["x_nm"] = json!(((ordinal % 64) as i64) * 10_000_000);
+        sym["y_nm"] = json!(((ordinal / 64) as i64) * 10_000_000);
+        symbols.push(sym);
+    }
+    project["numeric_id_high_water"] = json!(next_id);
+    saved.insert(ENTRY_POINT.into(), serde_json::to_vec(&project).unwrap());
+    saved.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+    let large = decode_documents(&saved).unwrap();
+    assert_eq!(large.components().count(), 4096);
+    h.state_mut().session.open_snapshot(large);
+    h.run();
+
+    click(&mut h, "Review library updates");
+    wait_for_adoption_ui(&mut h, "Available library revisions");
+    let visible_checkboxes = h.query_all_by_role(Role::CheckBox).count();
+    assert!(visible_checkboxes > 0 && visible_checkboxes < 64, "expected virtualized candidate checkboxes (< 64), rendered {visible_checkboxes}");
+
+    // Select all 4,096 candidates and preview: the resulting 4,096-row change list must stay
+    // virtualized as well.
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_all_for_test();
+    h.run();
+    click(&mut h, "Preview selected updates");
+    wait_for_adoption_ui(&mut h, "Review selected updates");
+    let visible_labels = h.query_all_by_role(Role::Label).count();
+    assert!(visible_labels > 0 && visible_labels < 256, "expected virtualized change rows (< 256 labels), rendered {visible_labels}");
+}
+
 /// Library notices sit in the painted status bar at the bottom of the window, not in the
 /// unpainted band under the ribbon, and the next Parts Library action replaces an old one
 /// so it no longer looks current (#614).
@@ -1767,6 +2611,58 @@ fn library_source_path_creates_adds_and_relocates_without_a_picker() {
     assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
 }
 
+/// `app.library_source` refresh with a `source` and no `view` reloads that folder from disk
+/// when no pane shows the Library workspace. Every other action still needs a view.
+#[test]
+fn library_source_refresh_runs_without_a_library_pane() {
+    use pcbcraft_engine::authoring::publishing;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let wait = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.library_sources.busy() && Instant::now() < deadline {
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.library_sources.busy(), "library worker did not finish");
+    };
+    let name = |app: &PcbApp, source: &str| {
+        let loaded = app.session.libraries().inspect();
+        loaded.as_array().unwrap().iter().find(|s| s["source"] == source).and_then(|s| s["name"].as_str().map(str::to_owned))
+    };
+    let shelf = temp.path().join("shelf");
+    pcbcraft_storage::library::publishing::create(&shelf, &publishing::new_library("shelf", "Shelf", "MIT OR Apache-2.0").unwrap()).unwrap();
+    let run = |app: &mut PcbApp, params: Value| app.run_window_command(&ctx, "app.library_source", &params);
+    run(&mut app, json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    let source = app.library_sources.registered.iter().find(|r| r.path == shelf.to_str().unwrap()).unwrap().source.clone();
+    assert_eq!(name(&app, &source).as_deref(), Some("Shelf"));
+
+    // Leave the Library workspace, then change the library on disk as a script would.
+    app.run_window_command(&ctx, "view.set_workspace", &json!({"view":view,"workspace":"schematic"})).unwrap();
+    assert_eq!(app.workspace_key(), "schematic");
+    std::fs::write(shelf.join("library.json"), publishing::new_library("shelf", "Shelf on disk", "MIT OR Apache-2.0").unwrap()).unwrap();
+    run(&mut app, json!({"action":"refresh","source":source})).unwrap();
+    wait(&mut app);
+    assert_eq!(name(&app, &source).as_deref(), Some("Shelf on disk"));
+
+    for (params, reason) in [
+        (json!({"action":"refresh"}), "needs source"),
+        (json!({"action":"remove","source":source}), "view is required"),
+        (json!({"action":"refresh","source":source,"path":shelf.to_str().unwrap()}), "refresh takes only source"),
+        (json!({"action":"refresh","source":"no-such-source"}), "Unknown library source"),
+    ] {
+        let error = run(&mut app, params.clone()).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+    }
+    assert_eq!(name(&app, &source).as_deref(), Some("Shelf on disk"));
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
 fn basic_components_starts_with_complete_chip_parts() {
@@ -1782,4 +2678,411 @@ fn basic_components_starts_with_complete_chip_parts() {
     click(&mut h, "Built-in");
     click(&mut h, "Basic components");
     assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn library_header_matches_git_identity_before_reporting_offline_cached() {
+    use crate::native_sources::git::{CacheLease, PREFIX};
+    use pcbcraft_storage::library::git::{Selection, fetch};
+    use std::sync::atomic::AtomicBool;
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(&empty_config, "").unwrap();
+    let run_git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .current_dir(&remote)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    run_git(&["init", "--quiet", "--template="]);
+    for (rel, text) in [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "Initial"]);
+    run_git(&["branch", "-M", "stable"]);
+
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let cancel = AtomicBool::new(false);
+    let (_, snapshot) = fetch(&cache, selection, None, &cancel, |_| {}).unwrap();
+    let commit = snapshot.commit.clone();
+    std::fs::remove_dir_all(&remote).unwrap();
+
+    let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).unwrap());
+    let saved = json!([{"source": "git-shared", "path": locator, "name": "Native Parts Demo"}]).to_string();
+
+    let mut app = PcbApp { library_sources: crate::native_sources::Sources::restore(Some(saved)), ..Default::default() };
+    app.set_git_test_cache(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
+    // Load a live non-Git source under the same ID before startup completes.
+    let live_docs = pcbcraft_engine::library::sources::Documents::from([
+        ("library.json".into(), json!({"format":"pcbcraft-library/1","id":"live-temp","name":"Live Temp Library","license":"MIT"}).to_string()),
+        (
+            "symbols/resistor.json".into(),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("native-parts-demo", "live-temp"),
+        ),
+    ]);
+    app.session.execute(pcbcraft_engine::library::sources::LOAD, &json!({"source": "git-shared", "documents": live_docs})).unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": view, "workspace": "library"})).unwrap();
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("git-shared".into());
+    h.run();
+
+    // The live occupant is displayed without falsely attributing "Available offline (cached)"
+    // to the saved Git snapshot.
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_none());
+    assert!(h.query_by_label("Loaded in session").is_some());
+    assert!(h.query_by_label(&format!("Saved Git connection: Revision {commit} (refs/heads/stable) · Superseded by live source")).is_some());
+
+    // Removing the live occupant via the engine lets the saved Git snapshot restore offline, and
+    // only then does the header report it as "Available offline (cached)".
+    h.state_mut().session.execute(pcbcraft_engine::library::sources::REMOVE, &json!({"source": "git-shared"})).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if !h.state().library_sources.busy() && h.state().session.libraries().has_available_source("git-shared") {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for offline restore after live occupant removal");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+}
+
+/// Copy a library folder tree, for a test that changes it on disk.
+#[allow(clippy::unwrap_used)]
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// A live `app.library_source` refresh with `wait: true` replies only once the source has
+/// reloaded, with its counts, or with the load error, with or without a Library pane; `wait` is
+/// refused for other actions and for a source with no registered folder, which would open the
+/// picker.
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_library_refresh_replies_with_counts_or_the_load_error() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let shelf = temp.path().join("shelf");
+    copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &shelf);
+    app.run_window_command(&ctx, "app.library_source", &json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() && Instant::now() < deadline {
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let source = app.library_sources.registered.iter().find(|r| r.path == shelf.to_str().unwrap()).unwrap().source.clone();
+    let catalog_row = |app: &PcbApp| app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).cloned().unwrap();
+    let footprints = catalog_row(&app)["footprints"].as_u64().unwrap();
+    assert!(footprints > 0);
+
+    // Drive one waited refresh through the live path and return its reply.
+    let refresh = |app: &mut PcbApp, params: Value| {
+        let body = json!({"method":"engine.execute","params":{"command":"app.library_source","params":params,"inspect":false}});
+        let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+        let held = app.library_sources.busy();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(reply) = replies.try_recv() {
+                return (held, reply);
+            }
+            assert!(Instant::now() < deadline, "the waited refresh never replied");
+            app.poll_remote_library_waits(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+
+    // One footprint fewer on disk: the reply carries the reloaded counts, not the old ones. A
+    // script refreshes without a Library pane, so this one names no view.
+    let removed = std::fs::read_dir(shelf.join("footprints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&removed).unwrap();
+    let (held, reply) = refresh(&mut app, json!({"action":"refresh","source":source,"wait":true}));
+    assert!(held, "the reply was not held while the source reloaded: {reply}");
+    let loaded = &reply["result"]["library_source"];
+    assert_eq!(loaded["state"], "available", "{reply}");
+    assert_eq!(loaded["source"], source.as_str());
+    assert_eq!(loaded["footprints"], footprints - 1, "{reply}");
+    assert_eq!(loaded["footprints"], catalog_row(&app)["footprints"]);
+    assert_eq!(loaded["models"], catalog_row(&app)["models"]);
+    assert!(!app.library_sources.busy());
+
+    // A folder that no longer reads as a library: the error is the load failure.
+    std::fs::remove_file(shelf.join("library.json")).unwrap();
+    let (_, reply) = refresh(&mut app, json!({"view":view,"action":"refresh","source":source,"wait":true}));
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("did not reload"), "{reply}");
+    assert_eq!(reply["code"], "unavailable", "{reply}");
+
+    for (params, reason) in [
+        (json!({"view":view,"action":"remove","source":source,"wait":true}), "wait applies only to refresh"),
+        (json!({"view":view,"action":"refresh","source":"no-such-source","wait":true}), "registered on this desktop"),
+        (json!({"action":"refresh","source":"no-such-source","wait":true}), "Unknown library source"),
+    ] {
+        let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+    }
+    assert!(app.library_sources.registered.iter().any(|r| r.source == source), "a refused wait must not remove the source");
+}
+
+/// An app with a copy of the native parts example added as a registered library folder: the
+/// app, the folder's temporary parent and the source ID.
+#[allow(clippy::unwrap_used)]
+fn app_with_registered_shelf(ctx: &egui::Context) -> (PcbApp, tempfile::TempDir, String) {
+    use std::time::{Duration, Instant};
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let shelf = temp.path().join("shelf");
+    copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &shelf);
+    app.run_window_command(ctx, "app.library_source", &json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() && Instant::now() < deadline {
+        app.poll_library_sources(ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let source = app.library_sources.registered.iter().find(|r| r.path == shelf.to_str().unwrap()).unwrap().source.clone();
+    (app, temp, source)
+}
+
+/// A refresh without a Library pane needs a folder registered on this desktop with or without
+/// `wait`: a source in the catalog without one (loaded through the engine) is refused before any
+/// read starts, so it can never open a folder picker nobody can answer (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn view_less_refresh_needs_a_registered_folder_with_or_without_wait() {
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    let source = pcbcraft_storage::library::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts"))).unwrap();
+    app.session.install_library_source("loaded-only", Arc::new(source)).unwrap();
+    assert!(app.session.libraries().has_available_source("loaded-only"));
+    for params in [json!({"action":"refresh","source":"loaded-only"}), json!({"action":"refresh","source":"loaded-only","wait":true})] {
+        let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
+        assert!(error.contains("registered on this desktop") && error.contains("ask for a folder"), "{params}: {error}");
+        assert!(!app.library_sources.busy(), "{params}: no read or picker may start");
+        assert!(matches!(app.dialog, Dialog::None), "{params}");
+    }
+    assert!(app.session.libraries().has_available_source("loaded-only"), "the refused refresh leaves the source alone");
+}
+
+/// A waited refresh reports the outcome of the read it started, even when another read of the
+/// same source starts before the reply is built and shows `Loading…` (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_refresh_reports_its_own_read_after_another_read_starts() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let (mut app, _temp, source) = app_with_registered_shelf(&ctx);
+    let footprints = app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).unwrap()["footprints"].clone();
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+        "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+    let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+    let (ticket, _) = app.library_sources.running_read().unwrap();
+    // Finish this refresh's read without answering it yet, then start another read.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.finished_reads() < ticket {
+        assert!(Instant::now() < deadline, "the refresh never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(replies.try_recv().is_err(), "nothing answered the request yet");
+    let release = app.library_sources.hold_refresh_for_test(&source, app.session.libraries().generation());
+    assert_eq!(app.library_sources.statuses.get(&source).map(String::as_str), Some("Loading…"));
+    app.poll_remote_library_waits(&ctx);
+    let reply = replies.try_recv().unwrap();
+    assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
+    assert_eq!(reply["result"]["library_source"]["footprints"], footprints, "{reply}");
+    release();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() {
+        assert!(Instant::now() < deadline, "the second read never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+/// Refresh without a Library pane reloads only a local folder: it never fetches a registered Git
+/// connection, takes no Git target fields, and `wait` is refused for Git connections and for the
+/// `git` and `cancel_git` actions before anything starts (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn view_less_and_waited_refresh_never_start_git_work() {
+    let ctx = egui::Context::default();
+    let (mut app, _temp, shelf) = app_with_registered_shelf(&ctx);
+    let view = app.views.active.id().0;
+    let locator = format!(
+        "{}{}",
+        crate::native_sources::git::PREFIX,
+        json!({
+            "selection": {"origin": "https://example.invalid/shelf.git", "reference": "refs/heads/main", "folder": ""},
+            "commit": "a".repeat(40),
+            "object": "a".repeat(40),
+            "digest": "b".repeat(64)
+        })
+    );
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "git-shelf".into(),
+        path: locator,
+        name: "Git shelf".into(),
+        writable: false,
+    });
+    let git = json!({"origin":"https://example.invalid/other.git","reference":"refs/heads/main"});
+    for (params, reason) in [
+        (json!({"action":"refresh","source":"git-shelf"}), "`git-shelf` is a Git connection, so refresh it from a Library pane"),
+        (json!({"action":"refresh","source":"git-shelf","wait":true}), "`git-shelf` is a Git connection, so refresh it from a Library pane"),
+        (json!({"view":view,"action":"refresh","source":"git-shelf","wait":true}), "wait applies only to refreshing a local library folder"),
+        (json!({"view":view,"action":"git","origin":git["origin"],"reference":git["reference"],"wait":true}), "wait applies only to refresh"),
+        (json!({"view":view,"action":"cancel_git","wait":true}), "wait applies only to refresh"),
+        (json!({"action":"refresh","source":shelf,"origin":git["origin"]}), "origin, reference and folder to git"),
+        (json!({"action":"refresh","source":shelf,"reference":git["reference"]}), "origin, reference and folder to git"),
+        (json!({"action":"refresh","source":shelf,"folder":"parts"}), "origin, reference and folder to git"),
+    ] {
+        let error = app.run_window_command(&ctx, "app.library_source", &params).unwrap_err();
+        assert!(error.contains(reason), "{params}: {error}");
+        assert!(!app.library_sources.busy(), "{params}: no read or fetch may start");
+        assert!(matches!(app.dialog, Dialog::None), "{params}");
+    }
+    assert_eq!(app.library_sources.registered.iter().filter(|r| r.source == "git-shelf" || r.source == shelf).count(), 2);
+}
+
+/// A waited refresh's counts come from the read it started, as its state does: a second refresh
+/// of the same source that finishes, with one footprint fewer, before the held reply is built
+/// doesn't change the first reply. The catalog itself has the second read's count (review of
+/// #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn waited_refresh_counts_come_from_its_own_read() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let (mut app, temp, source) = app_with_registered_shelf(&ctx);
+    let footprints = |app: &PcbApp| {
+        app.session.libraries().inspect().as_array().unwrap().iter().find(|s| s["source"] == source).unwrap()["footprints"].as_u64().unwrap()
+    };
+    let before = footprints(&app);
+    let finish = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while app.library_sources.busy() {
+            assert!(Instant::now() < deadline, "the read never finished");
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+        "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+    let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+    finish(&mut app);
+    assert!(replies.try_recv().is_err(), "nothing answered the request yet");
+    // A second refresh, without wait, rereads the folder with one footprint removed.
+    let shelf = temp.path().join("shelf");
+    let removed = std::fs::read_dir(shelf.join("footprints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&removed).unwrap();
+    app.run_window_command(&ctx, "app.library_source", &json!({"action":"refresh","source":source})).unwrap();
+    finish(&mut app);
+    assert_eq!(footprints(&app), before - 1, "the second read reloaded the folder");
+    app.poll_remote_library_waits(&ctx);
+    let reply = replies.try_recv().unwrap();
+    assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
+    assert_eq!(reply["result"]["library_source"]["footprints"], before, "{reply}");
+
+    // An ordinary waited refresh reports the folder as it is now.
+    let body = json!({"method":"engine.execute","params":{"command":"app.library_source",
+        "params":{"action":"refresh","source":source,"wait":true},"inspect":false}});
+    let (replies, _cancel) = app.begin_test_live_request(&ctx, body);
+    finish(&mut app);
+    app.poll_remote_library_waits(&ctx);
+    let reply = replies.try_recv().unwrap();
+    assert_eq!(reply["result"]["library_source"]["state"], "available", "{reply}");
+    assert_eq!(reply["result"]["library_source"]["footprints"], before - 1, "{reply}");
+}
+
+/// With no project open, a refresh of a registered local folder can be followed in
+/// `inspect_editor.library_sources`: `reading` names the source while it reloads, then is
+/// null, and its status goes from `Loading…` to `Available` (review of #1819).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn folder_refresh_is_followed_in_inspect_editor_without_a_project() {
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    assert!(app.session.project().is_none());
+    let temp = tempfile::tempdir().unwrap();
+    let shelf = temp.path().join("shelf");
+    copy_tree(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts")), &shelf);
+    app.library_sources.registered.push(crate::native_sources::Registration {
+        source: "shelf".into(),
+        path: shelf.to_str().unwrap().into(),
+        name: "Shelf".into(),
+        writable: true,
+    });
+    let release = app.library_sources.hold_refresh_for_test("shelf", app.session.libraries().generation());
+    let status = |app: &PcbApp| crate::window_commands::inspect_editor(app)["library_sources"].clone();
+    assert_eq!(status(&app), json!({"reading":"shelf","sources":{"shelf":"Loading…"}}));
+    release();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() {
+        assert!(Instant::now() < deadline, "the held read never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    app.run_window_command(&ctx, "app.library_source", &json!({"action":"refresh","source":"shelf"})).unwrap();
+    assert_eq!(status(&app)["reading"], "shelf");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.library_sources.busy() {
+        assert!(Instant::now() < deadline, "the refresh never finished");
+        app.poll_library_sources(&ctx);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(status(&app), json!({"reading":null,"sources":{"shelf":"Available"}}));
+    assert!(app.session.project().is_none());
 }

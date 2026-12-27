@@ -150,7 +150,7 @@ fn reference_format_preserves_a_board_local_windowed_paste_override() {
     assert!(
         decode_documents(&ambiguous)
             .unwrap_err()
-            .contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94 or 95")
+            .contains("reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101")
     );
     combined_doc.as_object_mut().unwrap().remove("reference_intent");
     assert_eq!(combined_doc, stock_doc);

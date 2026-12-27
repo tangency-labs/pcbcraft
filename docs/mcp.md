@@ -147,7 +147,8 @@ grants access to this window until you disable the connection or close the app.
 
 The editor answers most requests within two seconds. Work it runs on a background
 worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
-prepared copper edits, `pcb.apply_footprint_revision` and `schematic.complete_packages`.
+prepared copper edits, `pcb.apply_footprint_revision`, `pcb.apply_footprint_revisions` and
+`schematic.complete_packages`.
 The copied configuration passes `--wait 630`, so the client outlasts that wait. If such a job
 has not started applying its result when the wait ends, the reply is `cancelled` with the wait
 in `details.wait_s`, and nothing changed. A job that was already applying its result when the
@@ -218,6 +219,24 @@ Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before
 reusing the path.
 
+The bridge follows the file and outlives the editor. While the file is gone, every
+tool answers `unavailable`; the bridge never starts, closes or raises a window.
+When a new launch publishes the same path, the bridge reads the new port and
+credential. Until `inspect_project` or `inspect_editor` succeeds, it refuses
+everything but reads with `stale_revision`, because the new session may hold a
+different project or revision. This refusal carries `details.session_changed`
+set to `true` and no `current_revision`: a revision of the earlier session means
+nothing in the new one. A preview that replaces a pending review
+(`pcb.preview_board_setup`, `pcb.preview_update`, `annotate.preview`, `library.preview_adoption`) waits for
+the inspection like an edit, so a request made for the earlier session cannot
+displace a proposal under review in the new one. A read of the
+`pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
+answer; an edit placed after it in the same batch runs without that check. An
+edit or save cut off by the restart ends in
+`no_reply` or `connection_failed` and is never sent again: inspect the project to
+see whether it ran. The previous launch's credential stops working when that
+editor closes.
+
 ### Editing through live MCP
 
 For a quick check, open `crates/app/tests/fixtures/split/two-resistors/project.json`. Use
@@ -235,6 +254,8 @@ the screen's `horizontal` (left-to-right) or `vertical` (top-to-bottom) axis,
 composes with its quarter-turn rotation, keeps attached wires on their terminals,
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
+Rotating or mirroring in place keeps an attached wire on a net label or power pin
+it passed, by keeping its old route to that point.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
 the selected symbol origins, net-label anchors and wire vertices, snapped so grid
@@ -360,13 +381,14 @@ editor and the agent share one undo history and the status bar names each edit
 [last-label warning](schematic/net-labels.md#removing-the-last-label) there.
 `project.new` waits until the open
 project's unsaved changes are saved or discarded in the editor. Headless-only
-commands, such as the [KiCad schematic import](schematic/kicad-import.md), are not in the
-live `list_commands` and fail with `unavailable` there. Commands normally
+commands, such as the [KiCad schematic import](schematic/kicad-import.md) and the
+[EasyEDA Pro board import](formats/easyeda-pro-reader.md), are not in the live
+`list_commands` and fail with `unavailable` there. Commands normally
 wait while an inline text edit, dialog or file operation is open. Addressed
 `app.library_pin_remap` apply/cancel may resolve its own remap dialog; a new live
 preview and other gated document/presentation commands still refuse that dialog.
 Inspection remains available; separate `ui.*` automation uses its own input lifecycle.
-`file.abandon` can release a stalled open, KiCad import or template copy without waiting for the file job.
+`file.abandon` can release a stalled open, KiCad or EasyEDA import or template copy without waiting for the file job.
 `inspect_editor` reports `text_editing`, `dialog_open` and `file_operation` so
 clients can identify the state holding input. Its `dialog` field is null when no
 dialog is open, otherwise `{"kind", "title", "window", "dismiss"}`: a stable
@@ -375,14 +397,16 @@ dialog's `title` when it is fixed, the `window` ID (as in `windows[].id`) that
 draws it, and `dismiss`, a named UI target that cancels or closes the dialog
 without applying it. `title` is omitted for dialogs whose heading depends on their
 state. Every dialog reports `dismiss` except `add_library`, an anchored action menu
-that Escape (`ui.key`) or a click outside closes, `kicad_import` while it loads and
-`project_template` while it makes the copy: UI input or the form's Cancel waits for the
-file job, so those reports give `abandon_operation`, the `file.operation.id` to pass to
-`file.abandon` instead, and `project_template` reports `dismiss` again once the form is
+that Escape (`ui.key`) or a click outside closes, `kicad_import` or `easyeda_import` while
+they load and `project_template` while it makes the copy: UI input or the form's Cancel waits
+for the file job, so those reports give `abandon_operation`, the `file.operation.id` to pass
+to `file.abandon` instead, and `project_template` reports `dismiss` again once the form is
 editable. The target exists only while
-the dialog is drawn; the completed and failed import reports name
+the dialog is drawn; the completed and failed KiCad import reports name
 `file:import:kicad:close` and also give `close_command`, `file.close_import_report`, which
-closes them without UI input when the editor window lacks the focus `ui.click` needs. Simple app-owned dialogs, such as Rename Project, About, the paste
+closes them without UI input when the editor window lacks the focus `ui.click` needs. EasyEDA
+import reports name `file:import:easyeda:close` and give `close_command`,
+`file.close_easyeda_import_report`. Simple app-owned dialogs, such as Rename Project, About, the paste
 options, Rules, Board Rules and Board setup, name their buttons
 `dialog:<kind>:<action>` (for example `dialog:rename_project:cancel` and
 `dialog:rename_project:ok`) beside the generic `button:<label>` names. Dialogs bound
@@ -484,12 +508,13 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
 | `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
-| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects; fails when the view has nothing selected |
+| `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects, or in 3D Render the parts the pane outlines (its board's PCB Layout or schematic selection); fails when the view has nothing selected |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |
 | `view.set_render_orientation` | Set the compass to `isometric`, `top`, `bottom`, `front`, `back`, `left` or `right`. Call `view.fit` afterwards to reframe the board. |
-| `view.set_render_card` | Collapse or expand the `browser`, `layers` or `visibility_filters` card in the addressed render pane. |
+| `view.set_render_card` | Collapse or expand the `browser`, `layers`, `visibility_filters` or `models` card in the addressed render pane. |
+| `view.set_render_opacity` | Set `percent` from 0 to 100 in a 3D `view` for one `layer` UUID or one geometry `filter`. Layer and filter percentages multiply. Inspect `render.inspection` for the requested net, category percentages and layer overrides. `render.net_emphasis` reports `off`, `pending`, `applied` or `unavailable` independently of preview readiness. |
 | `view.set_layer`, `view.set_render_visibility` | Show or hide a board layer by UUID, or set the render pane's substrate, geometry filters and layout copper color option. In 3D Render, `view.set_layer` takes `visible` and refuses drawing-layer activation. |
 | `app.board_image` | Enable GPU ray tracing (`render`) or return to the raster preview (`preview` or `cancel`). `inspect_editor` reports the pane's `ray_tracing` status and current `ray_tracing_progress` message. Wait for `ready` before capturing a ray-traced frame. |
 | `view.set_workspace` | Project view placement: schematic or PCB layout, here, beside or in a new window |
@@ -507,11 +532,12 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `pcb.tidy_footprint_references` | Move each addressed footprint's default reference that covers a pad, another reference or the board edge to the first clear side of the footprint (above, below, left, right as seen on the board), in one undo step. Clear, hidden and, unless `include_moved` is true, already-offset references stay put. See [Tidy reference text](pcb/tidy-reference-text.md) |
 | `pcb.set_footprint_reference_text` | Set sparse placement-local `appearance` fields for printed text, font, paired size/stroke, local rotation, alignment and visibility, with an optional `offset`. Null appearance resets inheritance. The component's reference and schematic use the separate shared reference edit |
 | `pcb.delete_footprints` | Delete the addressed board placements atomically; retain schematic components and pinned physical assignments for re-placement |
-| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties |
+| `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties. `view.select_footprints` addressed to a 3D Render pane selects in a PCB Layout pane of the board it shows, as clicking the parts there does; `inspect_editor` reports the footprints the pane highlights as `selected_footprints`, even before the preview has drawable geometry. A current report highlight takes precedence over the PCB Layout selection or schematic cross-probe without changing the PCB Layout edit selection |
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
-| `view.set_panel_position` | `panel`: `layers`, `properties` or `selection_filters`; `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
+| `view.set_panel_position` | `panel`: `browser`, `layers`, `properties`, `selection_filters`, `net_inspector`, `comments` or `pour_inspector` (PCB Layout only); `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. A floating Browser or inspector also takes `width` and `height` together. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
-| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments toggles and card collapse (`open`, `collapsed` or both; `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
+| `ui.handles`, `ui.click` | In the PCB Layout Browser, expand `browser:<view>:zones:<board UUID>` and select `browser:<view>:zone:<board UUID>:<zone UUID>`. Each authored zone has one target across all its layers. |
+| `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments/Properties/Selection filters toggles and card collapse (`open`, `collapsed` or both. PCB Layout also accepts `layers` and `pours` for the Layers and Pour Inspector cards. `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
 | `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
@@ -521,13 +547,15 @@ view and arrangement IDs they take, with each view's workspace, selection, zoom,
 | `file.open_example` | **Home → Example projects**: open a fresh copy of the bundled example named by its stable `example` ID, `sensor-node`, `dual-led` or `stm32-led-controller`. The copy is unsaved and has no location, like an Untitled project: `file.save` is refused until `file.save_as` gives it one, and the bundled example never changes. Opening the same example again starts from the original. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`; `file.last.operation` is `open_example` and its `path` is `example:<id>`. The Home cards are also the live targets `home:example:sensor-node` and `home:example:dual-led` |
 | `file.new_from_template` | **File → New from Template…**: start a new unsaved project from the project at the absolute `path`, called `name`. The copy has its own project ID and empty Revision and Date; everything else is as in the template, whose files are only read. Set other title block values with `parameter.set`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The form opened by the editor has the live targets `project_template:name`, `project_template:revision`, `project_template:date`, `project_template:company`, `project_template:drawn_by`, `project_template:create` and `project_template:cancel` |
 | `file.import_kicad` | Import an absolute `path` to a `.kicad_pro` with its companions, or to a root `.kicad_sch` and its child sheets, as a new unsaved project. An optional absolute `board` path selects the matching `.kicad_pcb`. Refuses to replace a project with unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the conversion report when the import succeeds |
-| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
-| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no import report is open; a loading import is stopped with `file.abandon` instead |
+| `file.import_easyeda` | Import an absolute `.epru` row database or `.epro2` project archive board as a new unsaved native project. Refuses to replace unsaved changes. Track the background result by `file.operation.id` as with `file.open`. The desktop shows the EasyEDA conversion report when the import succeeds |
+| `file.abandon` | **Stop waiting** in the Close Project wait: releases the editor from a running open, KiCad or EasyEDA import or New from Template job, such as one stalled on an unresponsive disk. Pass the observed `file.operation.id` as `operation`; a different running job is left alone. Other commands wait while a file job runs, but this one does not. The late result is discarded, the current project is unchanged and `file.last` reports `abandoned`. Saves are refused because they may still be writing; the editor's Close Project wait always offers **Close without waiting**, which warns that unsaved edits are lost and that a first save may leave nothing on disk. At most four abandoned jobs, counting opens, imports and New from Template reads and copies, may still be running before abandoning is refused |
+| `file.close_import_report` | The KiCad import report's **Close**, without UI input or window focus: closes the completed or failed report so other commands can run. The imported project, revision and history are unchanged. Refused when no KiCad import report is open; a loading import is stopped with `file.abandon` instead |
+| `file.close_easyeda_import_report` | The EasyEDA Pro import report's **Close**, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no completed or failed EasyEDA import report is open |
 
 Use `view.highlight_net` with a view ID, its `history_root_revision`, the
 current `expected_revision`, and a `target` from the addressed document.
 A schematic target is `{"kind":"wire","wire":"wire-5"}` or
-`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB
+`{"kind":"net","index":0}` using the sheet's inspected net order. A PCB or 3D Render
 target is `{"kind":"pad","footprint":"footprint-4","pad":"1"}` or
 `{"kind":"copper","id":"<track or via UUID>"}`. Use `{"kind":"clear"}`
 to clear the probe. `inspect_editor.views[].highlighted_net` reports the
@@ -677,6 +705,10 @@ smallest track, drill, annular ring and clearance with their location and
 objects. `format` (`csv` or `json`) adds the report as file text; see
 [Board statistics](pcb/board-statistics.md).
 
+`pcb.board_mass` estimates the mass of the bare board, its parts and the
+assembled board for Base or one assembly variant. Parts without a mass are
+listed and mark the total incomplete; see [Board mass](pcb/board-mass.md).
+
 `pcb.measure_routes` reports one addressed net's routed length: total and per
 copper layer, track, arc and via counts, and via barrel lengths per layer pair
 from the stackup. Given `from` and `to` pads of the net, it also reports the
@@ -684,8 +716,11 @@ routed path between them with its per-layer lengths, the vias it crosses and
 the stubs that leave it. A track ending inside a pad is measured from its own
 end, arcs by swept length, and barrels separately with a `with_vias_nm` total.
 Parallel routes and pads joined through a pour are `ambiguous`, unrouted pads
-`not_connected`. The read-only report is identical headless and live and kept
-with `inspect: false`; see [Route length](pcb/route-length.md).
+`not_connected`. Given a saved differential `pair`, it also reports the pair's
+skew and each bend both conductors take together, with its inner and outer
+length and the skew it adds; `target` then defaults to the positive net. The
+read-only report is identical headless and live and kept with
+`inspect: false`; see [Route length](pcb/route-length.md).
 
 `pcb.round_track_corners` replaces corners between selected straight segments
 with tangent arcs of `radius_nm` or `radius_widths`, concentric for both
@@ -702,7 +737,9 @@ pair member's mean side length with its intra-pair skew, the target (the longest
 deviation and whether it is within tolerance, each pair's skew against the
 group's optional `max_pair_skew_nm`, and the group's `pass`, `fail` or
 `incomplete` status. Members that cannot be measured keep a status and reasons.
-The read-only report is identical headless and live for the same board and
+A path member's row also lists each crossed net's routed length in `segments`
+and, in `tuning`, the length it still needs and the track `pcb.tune_track_length`
+meanders by default. The read-only report is identical headless and live for the same board and
 zone fill state, and kept with `inspect: false`. Zone contacts come from the
 current fill, so check that `pcb.inspect_zone_fill` reports `ready` first; see
 [Evaluating groups](formats/matching-groups.md#evaluating-groups).
@@ -731,6 +768,8 @@ kept with `inspect: false`; see [Impedance estimate](pcb/impedance.md).
 45° corners that adds `add_length_nm`, or brings the net or a pad-to-pad path
 to `target_length_nm`, or a matching-group `member` to its `group`'s target as
 `pcb.matching_group_report` computes it, in one undo step through `pcb.replace_track_path`.
+`track` names the segment; for a signal path member it may be left out to tune
+the path's default segment, the one the group report names.
 `side` is seen looking from the segment's start point to its end point on
 screen, and `from_nm`/`to_nm` keep the bumps within part of the segment. Bumps
 that would break clearance, the spacing to same-net copper the segment does not
@@ -770,6 +809,10 @@ or BOM export is, edits nothing and lists what the file renames or leaves out in
 using or changing the board's rules; see
 [Check a board against a fabrication profile](manufacturing/fabrication-profile-check.md).
 
+`rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
+document. `rules.preview_set_import` compares such a document with the open project, and
+`rules.import_set` applies it in one undo step; see [Rule sets](formats/rule-sets.md).
+
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
 fanning each in from `start_positive`/`start_negative` and optionally out to
@@ -788,7 +831,9 @@ with via barrels and each net's routed length; see
 [Differential pairs](pcb/route-planning.md#differential-pairs).
 
 `pcb.route_bundle` routes 2 to 32 nets side by side along one centerline, `gap_nm`
-apart, in one undo step. `starts` lists a pad, via or track end for each net and
+apart, in one undo step. `pair_gap_nm` gives the two nets of each saved differential pair
+a gap of their own, `wide_gap_nm` goes on both sides of the nets in `wide_starts`, and
+`keep_start_spacing` keeps the spacing of the starts until the tracks close up for their ends. `starts` lists a pad, via or track end for each net and
 `ends` optionally the matching far ends. Tracks keep the order of their starts; an
 order that would make two nets cross is refused and names them. See
 [Several nets side by side](pcb/route-planning.md#several-nets-side-by-side).
@@ -873,6 +918,12 @@ optional `footprints` list limits it to airwires touching those parts, and
 `limit` caps the rows of every ranked list. A dense board can leave crossings as a lower bound,
 flagged by `crossings_complete: false`. It is read-only, runs headless and live, and keeps its
 report with `inspect: false`. See [Placement report](pcb/board-ratsnest.md#placement-report).
+
+`pcb.placement_forces` lists, per placed footprint, the move that makes its airwires to
+other parts shortest: its `position`, `target`, `vector`, `length_nm` and the airwire length
+before and after. `footprints` and `limit` work as for the placement report. It is read-only,
+runs headless and live, and keeps its report with `inspect: false`. See
+[Force vectors](pcb/board-ratsnest.md#force-vectors).
 
 ## Desktop diagnostic logs
 
@@ -997,7 +1048,10 @@ Each completed call appends one JSON object with:
 - `details`: the granular sub-phase breakdown, including separate
   `deferred_queue_wait_ns` and `deferred_run_ns` values for deferred background
   jobs (`pcb.check_design`, prepared copper edits, footprint revisions, pair
-  edits, `schematic.complete_packages` and `ui.screenshot`).
+  edits, `schematic.complete_packages` and `ui.screenshot`), plus
+  `batch_begin_ns`, `batch_steps_ns`, `batch_commit_ns` and
+  `stdio_queue_wait_ns` (plus per-step `steps` entries) for
+  `engine.execute_batch`.
 - `clamped_ns`: nanoseconds by which the measured sub-phases exceeded
   `total_ns` and were scaled down to fit. Phases are disjoint, so this is 0
   unless two of them overlapped; `timing-summary` reports any such calls.
@@ -1012,6 +1066,24 @@ totals with:
 ```sh
 pcbcraft-cli timing-summary mcp-timing.jsonl
 ```
+
+## Ordered batches
+
+Headless MCP sessions offer `engine.execute_batch` to run 1 to 256 allowlisted
+commands in order inside one transaction (live editor sessions do not expose it
+in this release and refuse direct calls with `unavailable`). Every step runs
+through the shared plugin-host transaction adapter (`SessionHost`): edits adopt
+as one **Undo** / **Redo** step, a reads-only batch adds no history
+(`committed: false`), and the first refused step rolls back the entire batch and
+marks later steps `not_run`. Set `dry_run: true` to preview net changes by kind
+without publication. CLI stdio accepts JSON-RPC 2.0 `notifications/cancelled` for the request
+ID between commands and before publication, returning the stop index and steps.
+`annotate.preview` inside a batch is display-only (no approval token) and
+`annotate.apply` is excluded; any `model_not_embedded` publication warnings are
+carried in `warnings` just as in `execute`.
+Per-step results are bounded to 4 KiB and the total
+batch reply payload to 256 KiB. See
+[Ordered batches in Headless MCP](automation/headless-mcp.md#ordered-batches).
 
 ## MCP reference
 

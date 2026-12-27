@@ -170,6 +170,7 @@ impl Courtyard {
                 match hit.map(|hit| (hit.owner, hit.name)) {
                     Ok((owner, _)) if only_owner.is_some_and(|only| only != owner) => {}
                     Ok((owner, name)) if seen.insert((owner, name)) => found.push(Violation {
+                        origin: super::Origin::Standard,
                         kind: Kind::RuleArea,
                         message: if conservative {
                             format!("Courtyard bounds overlap {name}; unsupported courtyard geometry is compared conservatively.")
@@ -180,6 +181,7 @@ impl Courtyard {
                         items: vec![owner.into(), self.id.clone()],
                         clearance: None,
                         nets: Vec::new(),
+                        measure: None,
                     }),
                     Err(message) => BoardView::rule_area_error(message, found),
                     _ => {}
@@ -232,12 +234,14 @@ impl Courtyard {
             format!("{message} in height: {} and {}", heights.0.describe(), heights.1.describe())
         };
         Some(Violation {
+            origin: super::Origin::Standard,
             kind: Kind::CourtyardOverlap,
             message,
             at,
             items: vec![self.id.clone(), other.id.clone()],
             clearance: None,
             nets: Vec::new(),
+            measure: None,
         })
     }
 }

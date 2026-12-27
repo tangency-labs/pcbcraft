@@ -476,7 +476,7 @@ fn archive_holds_the_reported_files() {
 /// then preview and adopt it on the board through the shared commands. Returns the preview.
 fn adopt_resistor_profile(s: &mut Session, profile: &str) -> Value {
     let resistor = basic_components("resistor-0402").unwrap();
-    let content = json!({"revision":1,"name":"Assembler","provenance":{"kind":"authored"},
+    let content = json!({"revision":1,"name":"Assembler","bottom_side":"viewed_from_bottom","provenance":{"kind":"authored"},
         "corrections":[{"library":resistor.library,"definition":resistor.id,"rotation":90,"centroid":{"x_nm":MM,"y_nm":0}}]});
     apply(s, crate::SET_ASSEMBLY_PROFILE, json!({"profile":profile,"content":content}));
     let board = s.project().unwrap().board_target().unwrap().board;
@@ -509,6 +509,17 @@ fn placement_file_applies_a_named_adopted_profile() {
     let after = export(&mut f.s).unwrap();
     assert_eq!(after["files"], generic["files"], "without assembly_profile the files stay generic after adoption");
     let report = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":profile})).unwrap()["assembly"].clone();
+    assert_eq!(report["manifest"]["origin_record"]["bottom_side"], "viewed_from_bottom");
+    let check =
+        f.s.execute(
+            crate::CHECK_OUTPUT_ORIGINS,
+            &json!({"outputs":[
+                {"name":"generic.csv","origin":generic["manifest"]["origin_record"]},
+                {"name":"profile.csv","origin":report["manifest"]["origin_record"]}
+            ]}),
+        )
+        .unwrap();
+    assert_eq!(check["origin_check"]["status"], "aligned");
     for suffix in ["-BOM.csv", "-BOM_Grouped.csv"] {
         assert_eq!(file(&report, suffix), file(&generic, suffix), "the profile changes only the placement file");
     }
@@ -531,6 +542,260 @@ fn placement_file_applies_a_named_adopted_profile() {
     let unadopted = "00000000-0000-0000-0000-000000001110";
     let refused = f.s.execute(super::EXPORT_ASSEMBLY, &json!({"assembly_profile":unadopted})).unwrap_err();
     assert!(matches!(&refused, crate::CommandError::InvalidParams(message) if message.contains(unadopted)), "{refused:?}");
+}
+
+/// Build a board with `placed_count` placed 0402 resistors (R1..R{placed_count}) across top and
+/// bottom sides, each with distinct coordinates and rotations.
+fn placed_resistors_fixture(placed_count: usize) -> Session {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"JLC Board","create_board":true})).unwrap();
+    let resistor = basic_components("resistor-0402").unwrap();
+    let mut symbols = Vec::new();
+    for i in 0..placed_count {
+        apply(&mut s, PLACE_RESISTOR, json!({"x_nm":(i as i64) * 10 * MM,"y_nm":0}));
+        let symbol = last_symbol(&s);
+        value(&mut s, &symbol, &format!("{}k", i + 1));
+        let component = component_of(&s, &symbol);
+        apply(
+            &mut s,
+            ASSIGN_FOOTPRINT,
+            json!({"component":component,"library":resistor.library,"definition":resistor.id,
+                "definition_revision":resistor.revision,"mapping":{"1":"1","2":"2"}}),
+        );
+        symbols.push(symbol);
+    }
+    update(&mut s);
+    for (i, symbol) in symbols.iter().enumerate() {
+        let component = component_of(&s, symbol);
+        apply(&mut s, PLACE_ASSIGNED_FOOTPRINT, json!({"component":component,"x_nm":0,"y_nm":0}));
+        let footprint = format!("footprint-{}", s.project().unwrap().board.footprints().last().unwrap().id);
+        let side = if i % 2 == 1 { "back" } else { "front" };
+        let rotation = ((i * 45) % 360) as u16;
+        apply(
+            &mut s,
+            SET_FOOTPRINT_TRANSFORM,
+            json!({"footprint":footprint,"x_nm":((i as i64) + 1) * 5 * MM,"y_nm":-(((i as i64) + 1) * 2 * MM),"rotation":rotation,"side":side}),
+        );
+    }
+    s
+}
+
+/// Save an output recipe with the JLC placement columns: Designator, Mid X, Mid Y, Layer, Rotation.
+fn save_jlc_recipe(s: &mut Session, recipe_id: &str) -> Value {
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let columns = json!([
+        {"field":"reference","title":"Designator"},
+        {"field":"x_mm","title":"Mid X"},
+        {"field":"y_mm","title":"Mid Y"},
+        {"field":"side","title":"Layer"},
+        {"field":"rotation_deg","title":"Rotation"},
+    ]);
+    let content = json!({
+        "name":"JLC Assembly",
+        "board":board,
+        "units":"mm",
+        "file_stem":"jlc-board",
+        "gerber_layers":[],
+        "drill":true,
+        "placement_columns":columns,
+    });
+    apply(s, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":recipe_id,"content":content}));
+    columns
+}
+
+/// Issue #1272 acceptance: a saved recipe with columns Designator, Mid X, Mid Y, Layer, Rotation
+/// titled for JLC produces a dry-run preview whose first 5 rows (and header + first 5 placed part
+/// rows) equal the written placement CSV file byte for byte, without editing the project.
+#[test]
+fn jlc_recipe_placement_preview_equals_written_file_byte_for_byte() {
+    let mut s = placed_resistors_fixture(7);
+    let recipe_id = "00000000-0000-0000-0000-000000001272";
+    save_jlc_recipe(&mut s, recipe_id);
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let (revision, undo) = (s.revision(), s.undo.len());
+
+    let dry = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id,"dry_run":true})).unwrap()["assembly"].clone();
+    assert_eq!(dry["dry_run"], json!(true));
+    assert_eq!(dry["findings"], json!([]));
+    let dry_files = dry["files"].as_array().unwrap();
+    assert_eq!(dry_files.len(), 3);
+    assert!(dry_files.iter().all(|file| file.get("contents").is_none()), "dry run omits full file bodies: {dry_files:?}");
+    assert_eq!(dry_files[2]["name"], json!("jlc-board-Placement.csv"));
+
+    let preview = &dry["placement_preview"];
+    assert_eq!(preview["name"], json!("jlc-board-Placement.csv"));
+    assert_eq!(preview["shown_rows"], json!(5));
+    assert_eq!(preview["total_rows"], json!(7));
+    assert_eq!(preview["truncated"], json!(true));
+    let preview_text = preview["contents"].as_str().unwrap();
+
+    let full = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id})).unwrap()["assembly"].clone();
+    assert_eq!(full["placement_preview"], *preview);
+    let written = file(&full, "-Placement.csv");
+
+    // Exact byte-for-byte prefix match for header + first 5 part rows AND first 5 CSV lines.
+    assert!(written.as_bytes().starts_with(preview_text.as_bytes()), "preview:\n{preview_text:?}\nwritten:\n{written:?}");
+    let preview_lines: Vec<&str> = preview_text.split_inclusive("\r\n").collect();
+    let written_lines: Vec<&str> = written.split_inclusive("\r\n").collect();
+    assert_eq!(preview_lines.len(), 6, "header + 5 part rows");
+    assert_eq!(written_lines.len(), 8, "header + 7 part rows");
+    assert_eq!(preview_lines[..5], written_lines[..5], "first 5 CSV rows match byte for byte");
+    assert_eq!(preview_lines[..6], written_lines[..6], "header + first 5 placed parts match byte for byte");
+    assert_eq!(preview_lines[0], "Designator,Mid X,Mid Y,Layer,Rotation\r\n");
+    assert_eq!(preview_lines[1], "R1,5.0000,2.0000,top,0\r\n");
+    assert_eq!(preview_lines[2], "R2,10.0000,4.0000,bottom,45\r\n");
+
+    // The archive ZIP holds the exact same placement file bytes.
+    let archive = s.export_assembly_archive(&json!({"recipe":recipe_id})).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes().to_vec())).unwrap();
+    let mut zipped = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("jlc-board-Placement.csv").unwrap(), &mut zipped).unwrap();
+    assert_eq!(zipped.as_bytes(), written.as_bytes());
+    assert!(zipped.as_bytes().starts_with(preview_text.as_bytes()));
+
+    // Dry run and export edit nothing.
+    assert_eq!((s.revision(), s.undo.len()), (revision, undo));
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Edge counts (0, 3, 5 and 7 placed parts), inline placement_columns overrides, recipe origin
+/// and adopted assembly_profile, and CSV escaping / CWE-1236 formula guarding on custom headers.
+#[test]
+fn placement_columns_preview_edge_counts_overrides_and_escaping() {
+    for (count, expected_shown, expected_truncated) in [(0, 0, false), (3, 3, false), (5, 5, false), (7, 5, true)] {
+        let mut s = placed_resistors_fixture(count);
+        let dry = s.execute(super::EXPORT_ASSEMBLY, &json!({"dry_run":true})).unwrap()["assembly"].clone();
+        let full = s.execute(super::EXPORT_ASSEMBLY, &json!({})).unwrap()["assembly"].clone();
+        let preview = &dry["placement_preview"];
+        assert_eq!(preview["shown_rows"], json!(expected_shown), "count={count}");
+        assert_eq!(preview["total_rows"], json!(count), "count={count}");
+        assert_eq!(preview["truncated"], json!(expected_truncated), "count={count}");
+        let written = file(&full, "-Placement.csv");
+        assert!(written.as_bytes().starts_with(preview["contents"].as_str().unwrap().as_bytes()), "count={count}");
+        if !expected_truncated {
+            assert_eq!(preview["contents"].as_str().unwrap().as_bytes(), written.as_bytes(), "count={count}");
+        }
+    }
+
+    let mut s = placed_resistors_fixture(6);
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&before["project.json"]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/68");
+    for dry_run in [true, false] {
+        let params = json!({"placement_columns":[{"field":"reference","title":"Ref"}],"dry_run":dry_run});
+        s.execute(super::EXPORT_ASSEMBLY, &params).unwrap();
+        assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+
+    // Custom titles needing RFC 4180 quoting and CWE-1236 formula guard match byte for byte in preview and written file.
+    let recipe_id = "00000000-0000-0000-0000-000000001273";
+    save_jlc_recipe(&mut s, recipe_id);
+    let tricky = json!([
+        {"field":"reference","title":"Part, \"Ref\""},
+        {"field":"x_mm","title":"=MidX"},
+        {"field":"rotation_deg"},
+    ]);
+    let dry = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id,"placement_columns":tricky,"dry_run":true})).unwrap()["assembly"].clone();
+    let full = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id,"placement_columns":tricky})).unwrap()["assembly"].clone();
+    let preview_text = dry["placement_preview"]["contents"].as_str().unwrap();
+    let written = file(&full, "-Placement.csv");
+    assert!(preview_text.starts_with("\"Part, \"\"Ref\"\"\",'=MidX,Rotation (deg)\r\n"), "{preview_text:?}");
+    assert!(written.as_bytes().starts_with(preview_text.as_bytes()));
+
+    // A title that already looks guarded gains another quote, keeping the two headers distinct.
+    let guarded = json!({"placement_columns":[{"field":"reference","title":"=A"},{"field":"value","title":"'=A"}]});
+    let guarded = s.execute(super::EXPORT_ASSEMBLY, &guarded).unwrap();
+    assert!(file(&guarded["assembly"], "-Placement.csv").starts_with("'=A,''=A\r\n"));
+
+    // Recipe origin and adopted assembly profile apply; unadopted recipe profile is refused.
+    let profile_id = "00000000-0000-0000-0000-000000001274";
+    adopt_resistor_profile(&mut s, profile_id);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let recipe_with_origin_and_profile = json!({
+        "name":"Configured",
+        "board":board,
+        "units":"mm",
+        "file_stem":"configured",
+        "gerber_layers":[],
+        "drill":true,
+        "origin":{"kind":"point","x_nm":5 * MM,"y_nm":-2 * MM},
+        "assembly_profile":{"profile":profile_id,"revision":1},
+        "placement_columns":[{"field":"reference","title":"Designator"},{"field":"x_mm","title":"Mid X"},{"field":"y_mm","title":"Mid Y"},{"field":"rotation_deg","title":"Rotation"}],
+    });
+    apply(&mut s, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":recipe_id,"content":recipe_with_origin_and_profile}));
+    let dry = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id,"dry_run":true})).unwrap()["assembly"].clone();
+    let full = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id})).unwrap()["assembly"].clone();
+    assert_eq!(dry["origin"]["source"], json!({"kind":"recipe","recipe":recipe_id}));
+    let checked = s.execute(crate::CHECK_OUTPUT_ORIGINS, &json!({"recipe":recipe_id})).unwrap();
+    assert_eq!(checked["origin_check"]["outputs"][0]["origin"], full["manifest"]["origin_record"]);
+    let written_configured = file(&full, "-Placement.csv");
+    let rows = lines(&written_configured);
+    // R1 is at (5, -2) mm with origin (5, -2) mm -> (0, 0), plus adopted resistor profile (+1 mm X, +90 deg).
+    assert_eq!(rows[0], "Designator,Mid X,Mid Y,Rotation");
+    assert_eq!(rows[1], "R1,1.0000,0.0000,90");
+    assert!(written_configured.as_bytes().starts_with(dry["placement_preview"]["contents"].as_str().unwrap().as_bytes()));
+
+    // Recipe referencing an unadopted profile revision is refused cleanly.
+    let mut bad_recipe = recipe_with_origin_and_profile;
+    bad_recipe["assembly_profile"] = json!({"profile":"00000000-0000-0000-0000-000000009999","revision":1});
+    apply(&mut s, crate::board::output_recipe::SET_OUTPUT_RECIPE, json!({"recipe":recipe_id,"content":bad_recipe}));
+    assert!(matches!(s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":recipe_id})), Err(crate::CommandError::InvalidParams(_))));
+}
+
+/// Invalid placement column layouts and unknown recipes are refused without mutating state.
+#[test]
+fn invalid_placement_columns_and_recipes_are_refused() {
+    let mut s = placed_resistors_fixture(2);
+    let before = crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    let long_title = "A".repeat(super::MAX_PLACEMENT_TITLE + 1);
+    for invalid in [
+        json!([]),
+        json!(null),
+        json!([["reference", "Designator"]]),
+        json!([{"field":"unknown"}]),
+        json!([{"field":"reference","extra":1}]),
+        json!([{"field":"reference","title":null}]),
+        json!([{"field":"reference","title":""}]),
+        json!([{"field":"reference","title":"   "}]),
+        json!([{"field":"reference","title":" Designator"}]),
+        json!([{"field":"reference","title":"Designator "}]),
+        json!([{"field":"reference","title":"\u{feff}Designator"}]),
+        json!([{"field":"reference","title":"Bad\nTitle"}]),
+        json!([{"field":"reference","title":"Bad\tTitle"}]),
+        json!([{"field":"reference","title":long_title}]),
+        json!([{"field":"reference"},{"field":"reference","title":"Ref2"}]),
+        json!([{"field":"reference","title":"Mid X"},{"field":"x_mm","title":"mid x"}]),
+        json!([{"field":"reference","title":"Value"},{"field":"value"}]),
+        json!([{"field":"reference","title":"=A"},{"field":"value","title":"=a"}]),
+    ] {
+        let error = s.execute(super::EXPORT_ASSEMBLY, &json!({"placement_columns":invalid})).unwrap_err();
+        assert!(matches!(error, crate::CommandError::InvalidParams(_)), "expected InvalidParams for {invalid}, got {error:?}");
+        let direct = s.export_assembly(&json!({"placement_columns":invalid})).unwrap_err();
+        assert!(matches!(direct, crate::CommandError::InvalidParams(_)), "direct expected InvalidParams for {invalid}, got {direct:?}");
+    }
+    for bad_recipe in [json!("00000000-0000-0000-0000-000000000000"), json!("00000000-0000-0000-0000-00000000cafe"), json!(null)] {
+        let error = s.execute(super::EXPORT_ASSEMBLY, &json!({"recipe":bad_recipe})).unwrap_err();
+        assert!(matches!(error, crate::CommandError::InvalidParams(_)), "expected InvalidParams for recipe {bad_recipe}, got {error:?}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), before);
+}
+
+/// The published layout schema limits each field to one column, whatever the titles, alongside
+/// `uniqueItems`: one `minContains: 2` clause per field under `not`.
+#[test]
+fn published_placement_columns_schema_limits_each_field_to_one_column() {
+    let schema = super::placement_columns_schema();
+    assert_eq!(schema["uniqueItems"], true);
+    let repeated = schema["not"]["anyOf"].as_array().unwrap();
+    let expected: Vec<Value> = super::PlacementField::ALL
+        .into_iter()
+        .map(|field| json!({"contains":{"required":["field"],"properties":{"field":{"const":field.key()}}},"minContains":2}))
+        .collect();
+    assert_eq!(repeated, &expected);
+    let published = crate::board::output_recipe::schema();
+    assert_eq!(published["oneOf"][1]["properties"]["placement_columns"], schema);
 }
 
 /// Rewrite selected component references in native project documents and reopen them through the
@@ -627,6 +892,7 @@ fn duplicate_references_refuse_assembly_exports_until_repaired() {
         assert!(matches!(&err, crate::CommandError::Unavailable(message) if message.contains(expected)), "{err:?}");
     };
     check_refused(export(&mut s).unwrap_err(), "R5");
+    check_refused(s.execute(super::EXPORT_ASSEMBLY, &json!({"dry_run":true})).unwrap_err(), "R5");
     check_refused(s.export_assembly(&json!({})).unwrap_err(), "R5");
     check_refused(s.export_assembly_archive(&json!({})).unwrap_err(), "R5");
     check_refused(s.execute(crate::BOM, &json!({})).unwrap_err(), "R5");

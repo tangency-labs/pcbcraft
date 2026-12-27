@@ -17,11 +17,13 @@ locks remain the supported way to lock and unlock objects interactively.
 
 ## Build and open an example
 
-With Git and Rust 1.95 or later installed, clone a checkout you can edit:
+With Git and [rustup](https://rustup.rs/) installed, clone the repository and
+update to the latest stable Rust (1.101 or later).
 
 ```sh
 git clone https://github.com/tangency-labs/pcbcraft.git
 cd pcbcraft
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
@@ -564,6 +566,14 @@ separate from its geometry, saved engineering files and document undo.
 counterpart highlight into view without changing zoom. Switching back restores
 the schematic camera. These actions do not modify project data or undo history.
 
+For fixture planning, use the [test-point CSV and JSON command](automation/board-commands.md#test-point-csv-and-json-report)
+on a board with marked pads or vias and an accepted board update. The CSV lists
+the marked test points for the selected purpose with their per-row probe gaps.
+The JSON file adds the board revision, coordinate origin, units and the finding
+records for same-side probe clearance and spacing, plus density findings when
+enabled. Save the JSON file when you need this metadata or the findings. An
+editor export button is not yet available.
+
 The **Selection filters** card below Properties limits which supported object
 types can be selected. **All items** toggles them together and **Reset** enables
 them all. Filters are independent for each view, are retained in local saved
@@ -716,13 +726,33 @@ Properties, or use the **Effective net rules** page in Rules to search for a cur
 Check the classes to assign and choose **Assign classes**. The page shows effective
 hard limits, routing preferences, conflicts, rule IDs/revisions and assignment
 origins. Naming a net does not classify it. See the [editor workflow](pcb/net-class-editor.md)
-for supported targets and the shared MCP commands.
+for supported targets and the shared MCP commands. Before removing a used class
+through MCP, call `net_classes.remove` with its `class`, the inspected
+`expected_revision` and `dry_run: true` to list referencing records. To preserve
+those assignments, remove it with `rebind` naming a different existing class.
+The removal and all rebindings are one Undo step. Part groups use the same flow
+with `part_groups.remove` and `group`.
+
+For bulk changes through MCP, pass `targets: [{target, classes}, …]` to
+`nets.set_classes_bulk`, or `part_instances: [{part_instance, groups}, …]` to
+`part_instances.set_groups_bulk`, with a fresh `expected_revision`. Each entry is a
+complete set, including `[]` to clear it. The engine accepts up to 4096 targets,
+but MCP requests also have [transport byte limits](automation/board-commands.md#explicit-net-class-rules).
+A changed, accepted command adds one Undo step; an invalid target refuses all
+changes. Use `dry_run: true` first to inspect each before/after set. To add or
+remove classes without replacing the rest of each set, use `nets.set_properties`
+or the schematic Properties panel.
 
 **Board Setup → Design rules** embeds **Board defaults** and **Net classes** as
 pages using the same editors as **Analyze → Rules**. Navigation retains pending
 fields; each page's Save/Apply action saves that page and keeps other drafts.
 Cancel discards fields that have not been saved. The dialog stays in its originating
 window.
+
+To review name-based differential pair suggestions, open **Analyze → Rules →
+Differential pairs…**, then **Review pair suggestions… → Build review list**. No
+pairs are created by this review. See [Differential pairs](pcb/net-class-editor.md#differential-pairs)
+for suffix patterns and manual creation.
 
 **Board defaults…** in Rules opens the board form with the same bounded fields and
 dimension drawings as the class editor. Clear **Use built-in
@@ -893,6 +923,8 @@ contact. Nothing changes until you
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.
 Tracks and vias stay in place, so run the board design checks after adoption.
+To apply several reviewed revisions in one Undo step, pass them together to
+`pcb.apply_footprint_revisions`; if any is refused, none is applied.
 
 To find where an exact revision is used in the open project, select that item in
 Parts Library and click **Where used** in Preview. From MCP, pass its exact
@@ -980,6 +1012,11 @@ The entire opening must fit inside the copper. Corner radius is zero for
 rectangular and circular lands. Fabrication export writes slots to the drill files.
 **Hole tolerance** and **Press-fit** state what a hole must hold after plating; see
 [hole tolerance and press-fit](libraries/footprint-schema-v14.md#hole-tolerance-and-press-fit).
+
+In Symbol Editor, reopen **Library → Preview pin table…** and paste or load a
+revised table. Once it validates, **Changes against current symbol** shows what
+would change without editing the symbol. Review any added or removed terminal
+numbers before choosing **Generate symbol**, which replaces the symbol's units.
 
 For a symbol, **Library → Remap pins…** renumbers logical terminals. To swap two
 pins, enter each other's numbers and choose **Preview current nets** before
