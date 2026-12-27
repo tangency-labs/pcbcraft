@@ -1895,7 +1895,7 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
 /// 16 (F1): Switching between two selected islands whose details blocks have different heights
 /// (e.g. a visible layer vs a hidden layer adding the hidden-layer cue) via row click, arrow step,
 /// and DRC jump retains the tracked frame through the next settled panel layout so the taller
-/// post-switch card never covers the newly framed patch.
+/// post-switch card never covers the newly framed patch, in both normal and mirrored views.
 #[test]
 fn switching_to_taller_island_details_waits_for_post_switch_layout() {
     let (mut h, front, back, _) = mixed_multilayer_board();
@@ -1918,17 +1918,35 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
     }
     h.run();
 
+    // Run DRC once so the DrcJump trigger has a current check matching board, revision and fill.
+    run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+    h.state_mut().views.active.board.drc.open = false;
+    h.run();
+
     // Hide Bottom copper so selecting a Bottom island adds the extra hidden-layer cue line,
     // making its details block taller than a visible Top island's details block.
     h.state_mut().views.active.board.hidden_layers.insert(back.to_string());
     let entries = h.state().views.active.board.pour_inspector.island_entries().to_vec();
-    let top_entry = entries.iter().find(|e| e.target.key.layer == front).expect("top island").clone();
-    let back_entry = entries.iter().find(|e| e.target.key.layer == back).expect("bottom island").clone();
+    let top_entry = entries.first().expect("first island").clone();
+    let back_entry = entries.last().expect("last island").clone();
+    assert_eq!(top_entry.target.key.layer, front, "expected first island on visible Top layer");
+    assert_eq!(back_entry.target.key.layer, back, "expected last island on hidden Bottom layer");
+
+    let [left, top, right, bottom] = back_entry.bounds_nm;
+    let back_corners =
+        [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }];
+    let back_clearance = crate::canvas_camera::FrameClearance {
+        edge_pad: pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD,
+        marker: back_entry.location.map(|loc| (loc, pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)),
+    };
+    let top_label = top_entry.accessible_label(h.state().preferences.units);
+    let back_label = back_entry.accessible_label(h.state().preferences.units);
 
     let find_strip = |h: &mut Harness<'_, PcbApp>, min_h: f32, max_h: f32| -> egui::Rect {
-        let (mut lo, mut hi) = (400.0_f32, 950.0_f32);
+        let (mut lo, mut hi) = (400.0_f32, 1600.0_f32);
         let mut strip = egui::Rect::NOTHING;
-        for _ in 0..16 {
+        for _ in 0..22 {
             let mid = (lo + hi) * 0.5;
             h.set_size(egui::vec2(720.0, mid));
             h.run();
@@ -1946,34 +1964,100 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
         strip
     };
 
-    // Start with the shorter Top island selected, then calibrate a ~22-pt strip below the card
-    // (fits the Bottom island's marker/patch before the hidden-layer cue grows the card).
-    assert!(h.state_mut().focus_pour_island(top_entry.target.clone(), false));
-    h.run();
-    let pre_strip = find_strip(&mut h, 20.0, 24.0);
-    assert!(pre_strip.is_positive() && (20.0..=24.0).contains(&pre_strip.height()), "pre_strip={pre_strip:?}");
-    let pre_height = h.state().views.active.board.pour_inspector.rect.height();
+    #[derive(Clone, Copy, Debug)]
+    enum Trigger {
+        RowClick,
+        ArrowStep,
+        DrcJump,
+    }
 
-    // Click the actual Bottom island row in Pour Inspector.
-    let back_label = back_entry.accessible_label(h.state().preferences.units);
-    h.get_by_label(&back_label).click();
-    h.run();
+    for mirrored in [false, true] {
+        for trigger in [Trigger::RowClick, Trigger::ArrowStep, Trigger::DrcJump] {
+            h.state_mut().views.active.camera.set_mirrored(mirrored);
+            h.state_mut().views.active.cancel_pour_inspector_pending_frame();
+            h.state_mut().views.active.board.pour_inspector.set_open(true);
+            h.state_mut().views.active.board.pour_inspector.collapsed = false;
+            h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+            h.state_mut().views.active.board.drc.open = matches!(trigger, Trigger::DrcJump);
+            h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
+            h.set_size(egui::vec2(1280.0, 900.0));
+            h.run();
 
-    assert_eq!(h.state().views.active.board.pour_inspector.focused_island.as_ref(), Some(&back_entry.target));
-    assert!(
-        h.state().views.active.board.pour_inspector.rect.height() > pre_height + 2.0,
-        "hidden-layer cue must grow details height (before={pre_height}, after={})",
-        h.state().views.active.board.pour_inspector.rect.height()
-    );
-    if h.state().views.active.camera.has_pending_frame() {
-        assert!(h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-        h.set_size(egui::vec2(1600.0, 900.0));
-        h.run();
-        assert!(!h.state().views.active.camera.has_pending_frame());
-        assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-        assert_island_projected_outside_cards(h.state(), &back_entry);
-    } else {
-        assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
-        assert_island_projected_outside_cards(h.state(), &back_entry);
+            // Start with the shorter Top island selected, then calibrate a ~22-pt strip below the
+            // card (fits the Bottom island's marker/patch before the hidden-layer cue grows it).
+            assert!(h.state_mut().focus_pour_island(top_entry.target.clone(), false));
+            h.run();
+            let pre_strip = find_strip(&mut h, 20.0, 24.0);
+            assert!(
+                pre_strip.is_positive() && (20.0..=24.0).contains(&pre_strip.height()),
+                "trigger={trigger:?} mirrored={mirrored} pre_strip={pre_strip:?} (pi={:?}, drc={:?}, cards={:?})",
+                h.state().views.active.board.pour_inspector.rect,
+                h.state().views.active.board.drc.rect,
+                h.state().views.active.canvas_cards
+            );
+            let mut pre_probe = h.state().views.active.camera.clone();
+            assert!(
+                pre_probe.frame_model_bounds_fitting(back_corners, back_clearance),
+                "pre-switch ~22-pt strip (trigger={trigger:?} mirrored={mirrored}) must fit Bottom island + marker before hidden-layer cue"
+            );
+            if matches!(trigger, Trigger::ArrowStep) {
+                h.get_by_label(&top_label).focus();
+                h.run();
+            }
+            let pre_height = h.state().views.active.board.pour_inspector.rect.height();
+            let cam_before = h.state().views.active.camera.saved_state();
+
+            match trigger {
+                Trigger::RowClick => {
+                    h.get_by_label(&back_label).click();
+                }
+                Trigger::ArrowStep => {
+                    h.key_press(Key::ArrowUp);
+                }
+                Trigger::DrcJump => {
+                    let drc_rect = h.state().views.active.board.drc.rect;
+                    assert!(drc_rect.is_positive(), "DRC card must be visible for DrcJump (mirrored={mirrored})");
+                    h.get_all_by_label(&back_label)
+                        .find(|node| drc_rect.contains(node.rect().center()))
+                        .expect("DRC warning row for Bottom island")
+                        .click();
+                }
+            }
+            h.run();
+
+            assert_eq!(
+                h.state().views.active.board.pour_inspector.focused_island.as_ref(),
+                Some(&back_entry.target),
+                "trigger={trigger:?} mirrored={mirrored} must focus Bottom island"
+            );
+            assert!(
+                h.state().views.active.board.pour_inspector.rect.height() > pre_height + 2.0,
+                "hidden-layer cue must grow details height (trigger={trigger:?} mirrored={mirrored} before={pre_height} after={})",
+                h.state().views.active.board.pour_inspector.rect.height()
+            );
+            if h.state().views.active.camera.has_pending_frame() {
+                assert!(
+                    h.state().views.active.camera.pending_frame_token().is_some(),
+                    "trigger={trigger:?} mirrored={mirrored} must keep owned token"
+                );
+                assert!(
+                    h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
+                    "trigger={trigger:?} mirrored={mirrored} must show narrow cue"
+                );
+                assert_eq!(
+                    h.state().views.active.camera.saved_state(),
+                    cam_before,
+                    "trigger={trigger:?} mirrored={mirrored} must leave camera unchanged until widened"
+                );
+                h.set_size(egui::vec2(1600.0, 1000.0));
+                h.run();
+                assert!(!h.state().views.active.camera.has_pending_frame(), "widening must settle deferred frame");
+                assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening must clear cue");
+                assert_island_projected_outside_cards(h.state(), &back_entry);
+            } else {
+                assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint());
+                assert_island_projected_outside_cards(h.state(), &back_entry);
+            }
+        }
     }
 }
