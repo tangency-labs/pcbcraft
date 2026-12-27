@@ -1325,16 +1325,7 @@ fn bind_net(session: &mut Session, net: Uuid, classes: &[Uuid]) {
 
 /// Active class UUIDs bound to `net`.
 fn net_class_ids(session: &Session, net: Uuid) -> BTreeSet<Uuid> {
-    session
-        .project()
-        .unwrap()
-        .net_registry
-        .record(net)
-        .unwrap()
-        .class_bindings
-        .iter()
-        .map(|binding| binding.class)
-        .collect()
+    session.project().unwrap().net_registry.record(net).unwrap().class_bindings.iter().map(|binding| binding.class).collect()
 }
 
 /// Exporting a full board rule set and active class memberships to CSV and importing into another
@@ -1497,12 +1488,8 @@ fn csv_import_protects_looser_limits_and_limiting_class_memberships() {
     // are removed cleanly in one Undo step.
     let review = session.execute(PREVIEW_CSV, &json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
     assert!(review["acceptance"].is_string(), "{review}");
-    edit(
-        &mut session,
-        IMPORT_CSV,
-        json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]}),
-    )
-    .unwrap();
+    edit(&mut session, IMPORT_CSV, json!({"csv":clear_csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]}))
+        .unwrap();
     assert!(session.project().unwrap().net_classes().definitions.is_empty());
     assert!(net_class_ids(&session, net_id).is_empty());
 }
@@ -1547,11 +1534,7 @@ fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
         let review = session.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
         assert!(review["acceptance"].is_null(), "{review}");
         assert!(
-            review["unresolved"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|entry| entry["section"] == "class_memberships" && entry["field"] == expected_field),
+            review["unresolved"].as_array().unwrap().iter().any(|entry| entry["section"] == "class_memberships" && entry["field"] == expected_field),
             "{review}"
         );
     }
@@ -1566,9 +1549,19 @@ fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
         (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nunknown_row,,,,,,,,,,,\r\n"), "unknown record_type"),
         (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nboard_value,,,clearance_nm,150000,,,,,,,\r\n"), "missing required"),
         (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,not-a-uuid,,,{power},,,,,,,\r\n"), "invalid UUID"),
-        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nmeta,,,sections,net_classes,,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"), "not listed in meta sections"),
+        (
+            &format!(
+                "{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nmeta,,,sections,net_classes,,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"
+            ),
+            "not listed in meta sections",
+        ),
         (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\n\"unterminated"), "unterminated"),
-        (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"), "duplicate class_membership"),
+        (
+            &format!(
+                "{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\nclass_membership,{active_net},,,{power},,,,,,,\r\n"
+            ),
+            "duplicate class_membership",
+        ),
         (&format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},extra,,,,,,\r\n"), "unexpected value"),
     ];
     for &(input, expected) in bad_inputs {

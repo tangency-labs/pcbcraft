@@ -405,9 +405,7 @@ fn rules_csv_export_preview_and_import_round_trip_with_memberships() {
         "scope":source.project().unwrap().net_scope(),
         "net":source_net
     });
-    source
-        .apply("nets.set_classes", &json!({"target":target_obj,"classes":[power_id],"expected_revision":source.revision()}))
-        .unwrap();
+    source.apply("nets.set_classes", &json!({"target":target_obj,"classes":[power_id],"expected_revision":source.revision()})).unwrap();
     save(&source, &path("source.pc"));
 
     let mut target = project(None);

@@ -139,8 +139,7 @@ pub(super) fn plan_with_memberships(
     let classes: Vec<ClassRules> = file_classes.iter().filter_map(|class| references.class(class)).collect();
     let rules: Option<Vec<ScopedRule>> = set.scoped_rules.as_ref().map(|rules| rules.iter().map(|rule| references.rule(rule)).collect());
     let board: Option<BoardRules> = set.board.as_ref().map(|board| references.board(board));
-    let memberships: Option<BTreeMap<Uuid, BTreeSet<Uuid>>> =
-        class_memberships.map(|entries| references.memberships(entries));
+    let memberships: Option<BTreeMap<Uuid, BTreeSet<Uuid>>> = class_memberships.map(|entries| references.memberships(entries));
     let unresolved = references.unresolved;
 
     let mut rows = Vec::new();
@@ -157,9 +156,7 @@ pub(super) fn plan_with_memberships(
     let next_classes =
         merge_classes(&catalog.definitions, &classes, &mut rows, loosen, |class| remove_classes && !undecided.contains(class.name.as_str()));
     let next_rules = rules.as_deref().map(|rules| merge_rules(project.design_rules(), rules, &mut rows, loosen, options.remove_missing));
-    let next_memberships = memberships
-        .as_ref()
-        .and_then(|proposed| merge_memberships(project, proposed, &mut rows, loosen, options.remove_missing));
+    let next_memberships = memberships.as_ref().and_then(|proposed| merge_memberships(project, proposed, &mut rows, loosen, options.remove_missing));
 
     let mapping = Mapping {
         board: MappingEntry { name: None, file: set.source_board, project: target.board, by: MappedBy::Board },
@@ -362,9 +359,7 @@ impl References<'_> {
                 });
             }
             let class = self.reference(entry.class, Section::ClassMemberships, None, "class");
-            if active
-                && let Some(class) = class
-            {
+            if active && let Some(class) = class {
                 translated.entry(entry.net).or_default().insert(class);
             }
         }
@@ -442,11 +437,8 @@ fn class_enforces_limit(project: &Project, class_id: Uuid) -> bool {
         .design_rules()
         .iter()
         .any(|rule| !rule.kind.is_preference() && (rule.enabled.live || rule.enabled.full) && rule.scope.names_class(class_id));
-    let parallel = project
-        .board
-        .rules
-        .as_ref()
-        .is_some_and(|settings| settings.parallel_runs.iter().any(|run| run.classes.contains(&Some(class_id))));
+    let parallel =
+        project.board.rules.as_ref().is_some_and(|settings| settings.parallel_runs.iter().any(|run| run.classes.contains(&Some(class_id))));
     own || scoped || parallel
 }
 

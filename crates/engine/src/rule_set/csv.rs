@@ -10,7 +10,9 @@ use super::{BoardRules, ClassRules, MAX_BYTES, RuleSet, ScopedRule};
 use crate::{
     board::{
         assembly::guard as guard_csv_cell,
-        rules::{CORE_LIMIT_FIELDS, Field, HOLE_FIELDS, HoleSpacing, MASK_FIELDS, PREFERENCE_FIELDS, ParallelLayers, ParallelRun, SolderMask, Values},
+        rules::{
+            CORE_LIMIT_FIELDS, Field, HOLE_FIELDS, HoleSpacing, MASK_FIELDS, PREFERENCE_FIELDS, ParallelLayers, ParallelRun, SolderMask, Values,
+        },
         view::BoardView,
         zones::Connection,
     },
@@ -115,20 +117,8 @@ impl RuleCsvDocument {
 
         for parsed in data_rows {
             let line = parsed.line;
-            let [
-                record_type,
-                id,
-                name,
-                field,
-                value,
-                length_nm,
-                priority,
-                enabled_live,
-                enabled_full,
-                scope_boards,
-                scope_net_classes,
-                scope_nets,
-            ] = parsed.row.as_slice()
+            let [record_type, id, name, field, value, length_nm, priority, enabled_live, enabled_full, scope_boards, scope_net_classes, scope_nets] =
+                parsed.row.as_slice()
             else {
                 return Err(format!("Line {line}: expected {} columns, found {}.", CSV_HEADER.len(), parsed.row.len()));
             };
@@ -468,25 +458,20 @@ impl RuleCsvDocument {
         };
 
         for (line, class_id, property, number) in pending_class_rules {
-            let class = classes
-                .get_mut(&class_id)
-                .ok_or_else(|| format!("Line {line}: net_class_rule names undeclared net class {class_id}."))?;
+            let class = classes.get_mut(&class_id).ok_or_else(|| format!("Line {line}: net_class_rule names undeclared net class {class_id}."))?;
             if class.rules.insert(property, number).is_some() {
                 return Err(format!("Line {line}: duplicate net_class_rule property \"{}\" for class {class_id}.", property.as_str()));
             }
         }
         for (line, class_id, other_id, number) in pending_class_clearances {
-            let class = classes
-                .get_mut(&class_id)
-                .ok_or_else(|| format!("Line {line}: net_class_clearance names undeclared net class {class_id}."))?;
+            let class =
+                classes.get_mut(&class_id).ok_or_else(|| format!("Line {line}: net_class_clearance names undeclared net class {class_id}."))?;
             if class.clearance_to.insert(other_id, number).is_some() {
                 return Err(format!("Line {line}: duplicate net_class_clearance from {class_id} to {other_id}."));
             }
         }
         for (line, class_id, field, value) in pending_class_thermals {
-            let class = classes
-                .get_mut(&class_id)
-                .ok_or_else(|| format!("Line {line}: net_class_thermal names undeclared net class {class_id}."))?;
+            let class = classes.get_mut(&class_id).ok_or_else(|| format!("Line {line}: net_class_thermal names undeclared net class {class_id}."))?;
             match field.as_str() {
                 "connection" => {
                     if class.thermal.connection.is_some() {
@@ -515,20 +500,11 @@ impl RuleCsvDocument {
             }
         }
 
-        let net_classes = include_classes.then(|| {
-            class_order.into_iter().filter_map(|class_id| classes.remove(&class_id)).collect::<Vec<_>>()
-        });
+        let net_classes = include_classes.then(|| class_order.into_iter().filter_map(|class_id| classes.remove(&class_id)).collect::<Vec<_>>());
         let scoped_rules = include_scoped.then_some(scoped_rules);
         let class_memberships = include_memberships.then_some(memberships);
 
-        let mut rule_set = RuleSet {
-            format: String::new(),
-            name,
-            source_board,
-            board,
-            net_classes,
-            scoped_rules,
-        };
+        let mut rule_set = RuleSet { format: String::new(), name, source_board, board, net_classes, scoped_rules };
         rule_set.format = rule_set.required_format().into();
 
         let doc = Self { rule_set, class_memberships };
@@ -686,20 +662,7 @@ impl RuleCsvDocument {
                 let nets = join_ids(&rule.scope.nets);
                 push_row(
                     &mut out,
-                    &[
-                        "scoped_rule",
-                        &id,
-                        &rule.name,
-                        rule.kind.as_str(),
-                        &value,
-                        "",
-                        &priority,
-                        live,
-                        full,
-                        &boards,
-                        &classes,
-                        &nets,
-                    ],
+                    &["scoped_rule", &id, &rule.name, rule.kind.as_str(), &value, "", &priority, live, full, &boards, &classes, &nets],
                 )?;
             }
         }
@@ -755,11 +718,7 @@ fn push_row(out: &mut String, cells: &[&str; 12]) -> Result<(), String> {
 /// RFC 4180 escaping with reversible CWE-1236 formula guarding (matching assembly CSV exports).
 fn format_csv_cell(text: &str) -> Cow<'_, str> {
     let guarded = guard_csv_cell(text);
-    if guarded.contains([',', '"', '\r', '\n']) {
-        format!("\"{}\"", guarded.replace('"', "\"\"")).into()
-    } else {
-        guarded
-    }
+    if guarded.contains([',', '"', '\r', '\n']) { format!("\"{}\"", guarded.replace('"', "\"\"")).into() } else { guarded }
 }
 
 /// Reverse [`guard_csv_cell`] losslessly when a text cell carries a formula guard prefix.
@@ -944,9 +903,8 @@ fn parse_parallel_classes(line: usize, text: &str) -> Result<[Option<Uuid>; 2], 
     if second.contains(';') {
         return Err(format!("Line {line}: board_parallel_run accepts exactly two class slots in scope_net_classes."));
     }
-    let slot = |raw: &str| -> Result<Option<Uuid>, String> {
-        if raw == "*" { Ok(None) } else { parse_uuid(line, "scope_net_classes", raw).map(Some) }
-    };
+    let slot =
+        |raw: &str| -> Result<Option<Uuid>, String> { if raw == "*" { Ok(None) } else { parse_uuid(line, "scope_net_classes", raw).map(Some) } };
     Ok([slot(first)?, slot(second)?])
 }
 
@@ -979,27 +937,15 @@ fn parse_bool(line: usize, column: &str, text: &str) -> Result<bool, String> {
 
 /// Look up a board rule field by its exact schema name.
 fn parse_board_field(line: usize, name: &str) -> Result<Field, String> {
-    Field::ALL
-        .iter()
-        .copied()
-        .find(|field| field.as_str() == name)
-        .ok_or_else(|| format!("Line {line}: unknown board_value field \"{name}\"."))
+    Field::ALL.iter().copied().find(|field| field.as_str() == name).ok_or_else(|| format!("Line {line}: unknown board_value field \"{name}\"."))
 }
 
 /// Look up a net-class property by its exact schema name.
 fn parse_class_property(line: usize, name: &str) -> Result<Property, String> {
-    Property::ALL
-        .iter()
-        .copied()
-        .find(|property| property.as_str() == name)
-        .ok_or_else(|| format!("Line {line}: unknown rule property \"{name}\"."))
+    Property::ALL.iter().copied().find(|property| property.as_str() == name).ok_or_else(|| format!("Line {line}: unknown rule property \"{name}\"."))
 }
 
 /// Look up a scoped design rule kind by its exact schema name.
 fn parse_scoped_rule_kind(line: usize, name: &str) -> Result<Property, String> {
-    RULE_KINDS
-        .iter()
-        .copied()
-        .find(|property| property.as_str() == name)
-        .ok_or_else(|| format!("Line {line}: unknown design rule kind \"{name}\"."))
+    RULE_KINDS.iter().copied().find(|property| property.as_str() == name).ok_or_else(|| format!("Line {line}: unknown design rule kind \"{name}\"."))
 }

@@ -3027,12 +3027,8 @@ const RULE_SET: Param = Param {
     summary: "A complete pcbcraft-rule-set/1 document, /2 with drill or slot limits, or /3 with net scopes",
     kind: ParamKind::RuleSet,
 };
-const RULE_CSV: Param = Param {
-    required: true,
-    name: "csv",
-    summary: "A versioned pcbcraft-rules-csv/1 UTF-8 CSV document of at most 1 MiB",
-    kind: ParamKind::RuleCsv,
-};
+const RULE_CSV: Param =
+    Param { required: true, name: "csv", summary: "A versioned pcbcraft-rules-csv/1 UTF-8 CSV document of at most 1 MiB", kind: ParamKind::RuleCsv };
 const RULE_SET_REMOVE_MISSING: Param = Param {
     required: false,
     name: "remove_missing",
