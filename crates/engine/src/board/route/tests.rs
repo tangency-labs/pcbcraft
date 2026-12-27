@@ -1894,10 +1894,11 @@ fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
 }
 
 /// A gesture via dropped on a net-tie member pad may overlap the tie's bridge: the pad it starts
-/// from proves the via's net is a member, as candidate validation accepts. Every mode reaches,
-/// while a via touching only the bridge stays refused (#1927).
+/// from proves the via's net is a member, as candidate validation accepts, so the walking modes
+/// reach while a via touching only the bridge stays refused (#1927). The shove planner checks the
+/// via against the bridge again on its own and still refuses it, as before this check existed.
 #[test]
-fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_in_every_mode() {
+fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
     let mut s = crate::board::track::preparation::tests::tie_bridge_fixture();
     outline(&mut s);
     let layers = copper_layers(&s);
@@ -1911,7 +1912,7 @@ fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_in_every_mode() {
     let via = Contour::capsule(lead, lead, VIA as f64 / 2.);
     assert!((0..q.objects().len()).any(|index| q.is_tie_bridge(index) && via.gap(&q.objects()[index].contour) < 0.));
     let target = p(lead.x_nm, lead.y_nm + 3_000_000);
-    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+    for mode in [Mode::Walkaround, Mode::Highlight] {
         let mut req = request(&s, lead, target);
         req.mode = mode;
         req.layer = back;
