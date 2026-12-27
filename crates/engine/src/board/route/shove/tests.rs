@@ -2607,6 +2607,27 @@ fn plan_route_command_accepts_and_validates_prior_displacements() {
     assert_eq!(second["route_plan"]["outcome"]["kind"], "reached");
     assert_eq!(second["route_plan"]["replacements"], repls);
 
+    // Returning to Shove or ShoveVias on a clear continuation without `fixed` must preserve
+    // the carried displaced rail instead of dropping it.
+    for mode in ["shove", "shove_vias"] {
+        let third = s
+            .execute(
+                PLAN_ROUTE,
+                &json!({
+                    "from": p(80, 10),
+                    "to": p(95, 10),
+                    "layer": layers[0],
+                    "width_nm": 250_000,
+                    "mode": mode,
+                    "replacements": second["route_plan"]["replacements"],
+                    "expected_revision": s.revision()
+                }),
+            )
+            .unwrap();
+        assert_eq!(third["route_plan"]["outcome"]["kind"], "reached", "{mode}: {third:?}");
+        assert_eq!(third["route_plan"]["replacements"], repls, "{mode} must preserve prior non-via replacements");
+    }
+
     // Unknown track ID in replacements is rejected.
     let bad_track = s.execute(
         PLAN_ROUTE,
@@ -2650,4 +2671,126 @@ fn plan_route_command_accepts_and_validates_prior_displacements() {
         }),
     );
     assert!(matches!(locked, Err(CommandError::InvalidParams(_))));
+}
+
+/// Both `Shove` and `ShoveVias` seed their obstacle view with prior non-via track replacements:
+/// clear continuations preserve them, unrelated new shoves return the validated union by source ID,
+/// hitting a prior displaced rail reshoves and supersedes it, and simultaneous moved vias preserve
+/// both via followers and ordinary displaced rails.
+#[test]
+fn shove_and_shove_vias_preserve_union_and_reshove_prior_track_replacements() {
+    let mut s = board();
+    let layers = copper_layers(&s);
+    let rail_a = add(&mut s, vec![p(0, 0), p(100, 0)], 250_000)[0];
+    let rail_b = add(&mut s, vec![p(0, 30), p(100, 30)], 250_000)[0];
+    let via_at = p(60, -25);
+    let (via, followers) = via_with_followers(&mut s, via_at, &[(layers[0], p(60, -50), 250_000), (layers[1], p(60, -50), 250_000)]);
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let before_drc = view(&s).check_design(crate::board::drc::Rules::default()).violations.len();
+    let q = query(&s);
+
+    // Leg 1 (Shove): cross rail_a so it is displaced away from y=0.
+    let leg1 = Request { head: p(20, 10), target: p(50, 2), mode: Mode::Shove, ..request(&s) };
+    let plan1 = s.plan_route(&q, &leg1, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan1.outcome, Outcome::Reached, "{plan1:?}");
+    let repl_a = plan1.replacements.iter().find(|r| r.track == rail_a).expect("leg 1 must displace rail_a").clone();
+    let fixed1: Vec<FixedCopper> =
+        plan1.points.windows(2).map(|w| FixedCopper::Segment { start: w[0], end: w[1], layer: layers[0], width_nm: 250_000 }).collect();
+    let head1 = *plan1.points.last().unwrap();
+
+    // Leg 2 (Shove and ShoveVias): clear continuation away from rail_a and rail_b keeps rail_a.
+    for mode in [Mode::Shove, Mode::ShoveVias] {
+        let clear = Request {
+            head: head1,
+            target: p(50, 12),
+            origin: Some((p(20, 10), layers[0])),
+            fixed: fixed1.clone(),
+            replacements: plan1.replacements.clone(),
+            mode,
+            ..request(&s)
+        };
+        let plan = s.plan_route(&q, &clear, MAX_BUDGET, &|| false).unwrap();
+        assert_eq!(plan.outcome, Outcome::Reached, "{mode:?}: {plan:?}");
+        assert_eq!(plan.replacements, plan1.replacements, "{mode:?} must keep prior rail_a replacement");
+    }
+
+    // Leg 3 (Shove): displace unrelated rail_b while preserving prior rail_a in the union.
+    let hit_b = Request {
+        head: head1,
+        target: p(50, 32),
+        origin: Some((p(20, 10), layers[0])),
+        fixed: fixed1.clone(),
+        replacements: plan1.replacements.clone(),
+        mode: Mode::Shove,
+        ..request(&s)
+    };
+    let plan_b = s.plan_route(&q, &hit_b, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(plan_b.outcome, Outcome::Reached, "{plan_b:?}");
+    assert_eq!(plan_b.replacements.iter().find(|r| r.track == rail_a), Some(&repl_a), "untouched rail_a stays preserved");
+    assert!(plan_b.replacements.iter().any(|r| r.track == rail_b), "new leg must displace rail_b");
+    let ids: BTreeSet<Uuid> = plan_b.replacements.iter().map(|r| r.track).collect();
+    assert_eq!(ids.len(), plan_b.replacements.len());
+    commit(&mut s, &hit_b, &plan_b);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Leg 4 (Shove): cross rail_a's displaced position so rail_a is reshoved and superseded.
+    let displaced_y = repl_a.points.iter().map(|pt| pt.y_nm).min().unwrap();
+    let reshove_target = Point { x_nm: 6_500_000, y_nm: displaced_y - 200_000 };
+    let reshove_req = Request {
+        head: head1,
+        target: reshove_target,
+        origin: Some((p(20, 10), layers[0])),
+        fixed: fixed1.clone(),
+        replacements: plan1.replacements.clone(),
+        mode: Mode::Shove,
+        ..request(&s)
+    };
+    let reshoved = s.plan_route(&query(&s), &reshove_req, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(reshoved.outcome, Outcome::Reached, "{reshoved:?}");
+    let updated_a = reshoved.replacements.iter().find(|r| r.track == rail_a).expect("rail_a must stay present after reshove");
+    assert_ne!(updated_a, &repl_a, "crossing displaced rail_a must supersede its prior path");
+    assert_eq!(reshoved.replacements.iter().filter(|r| r.track == rail_a).count(), 1, "no duplicate rail_a entries");
+    commit(&mut s, &reshove_req, &reshoved);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+
+    // Simultaneous moved via + ordinary displaced rail: move via in ShoveVias while carrying rail_a,
+    // then continue in both Shove and ShoveVias and verify all displacements survive and commit.
+    let via_leg = Request { head: p(40, -22), target: p(80, -22), replacements: plan1.replacements.clone(), mode: Mode::ShoveVias, ..request(&s) };
+    let via_plan = s.plan_route(&query(&s), &via_leg, MAX_BUDGET, &|| false).unwrap();
+    assert_eq!(via_plan.outcome, Outcome::Reached, "{via_plan:?}");
+    assert_eq!(via_plan.via_moves.len(), 1, "{via_plan:?}");
+    assert_eq!(via_plan.via_moves[0].via, via);
+    assert_ne!(via_plan.via_moves[0].at, via_at);
+    assert_eq!(via_plan.replacements.iter().find(|r| r.track == rail_a), Some(&repl_a), "ShoveVias must retain prior rail_a");
+    for follower in &followers {
+        assert!(via_plan.replacements.iter().any(|r| r.track == follower.id), "moved via follower missing");
+    }
+    let fixed_via: Vec<FixedCopper> =
+        via_plan.points.windows(2).map(|w| FixedCopper::Segment { start: w[0], end: w[1], layer: layers[0], width_nm: 250_000 }).collect();
+    let via_head = *via_plan.points.last().unwrap();
+
+    for mode in [Mode::Shove, Mode::ShoveVias] {
+        let cont = Request {
+            head: via_head,
+            target: p(95, -22),
+            origin: Some((p(40, -22), layers[0])),
+            fixed: fixed_via.clone(),
+            replacements: via_plan.replacements.clone(),
+            via_moves: via_plan.via_moves.clone(),
+            mode,
+            ..request(&s)
+        };
+        let cont_plan = s.plan_route(&query(&s), &cont, MAX_BUDGET, &|| false).unwrap();
+        assert_eq!(cont_plan.outcome, Outcome::Reached, "{mode:?}: {cont_plan:?}");
+        assert_eq!(cont_plan.via_moves, via_plan.via_moves, "{mode:?} must keep prior via move");
+        assert_eq!(cont_plan.replacements, via_plan.replacements, "{mode:?} must keep both via followers and rail_a");
+        let ids: BTreeSet<Uuid> = cont_plan.replacements.iter().map(|r| r.track).collect();
+        assert_eq!(ids.len(), cont_plan.replacements.len());
+        commit(&mut s, &cont, &cont_plan);
+        assert_eq!(view(&s).check_design(crate::board::drc::Rules::default()).violations.len(), before_drc);
+        s.apply("edit.undo", &Value::Null).unwrap();
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
 }

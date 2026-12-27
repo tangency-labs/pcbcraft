@@ -69,18 +69,18 @@ const GRID_SNAP_PX: f32 = 8.;
 /// Minimum screen half-width used to pick a thin track or small via.
 const PICK_PX: f32 = 4.;
 
-/// Adopted displacements captured at one prefix shape `(points.len(), changes.len())`.
+/// Adopted displacements captured at one exact prefix geometry `(points, changes.len())`.
 #[derive(Clone, Debug)]
 struct DisplacementSnapshot {
-    points: usize,
+    points: Vec<Point>,
     changes: usize,
     replacements: Vec<Replacement>,
     via_moves: Vec<ViaMove>,
 }
 
 impl DisplacementSnapshot {
-    fn origin() -> Self {
-        Self { points: 1, changes: 0, replacements: Vec::new(), via_moves: Vec::new() }
+    fn origin(point: Point) -> Self {
+        Self { points: vec![point], changes: 0, replacements: Vec::new(), via_moves: Vec::new() }
     }
 }
 
@@ -219,6 +219,8 @@ struct Draft {
     via_moves: Vec<ViaMove>,
     /// Per-adoption displacement snapshots for exact Backspace rollback.
     displacement_history: Vec<DisplacementSnapshot>,
+    /// Leading vertices protected from `slid_prefix` after a mid-route mode switch.
+    locked_prefix: usize,
     /// Existing copper that stays emphasized until the draft ends.
     contact: Option<RouteContact>,
     /// Resolved net / copper island of this route for same-net snapping and per-net loop overrides.
@@ -397,16 +399,24 @@ impl Draft {
         edit
     }
 
-    /// Record the adopted displacements at the current prefix shape for exact Backspace rollback.
+    /// Record a repaired split-prefix boundary before adopting the continuation that built on it.
+    fn adopt_repaired_prefix(&mut self, prefix: DisplacementSnapshot) {
+        let shape = (prefix.points.len(), prefix.changes);
+        if self.points.starts_with(&prefix.points) && shape <= (self.points.len(), self.changes.len()) {
+            self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && prefix.points.starts_with(&entry.points));
+            self.displacement_history.push(prefix);
+        }
+    }
+
+    /// Record the adopted displacements at the current prefix geometry for exact Backspace rollback,
+    /// invalidating any earlier snapshot whose vertices were moved by `slid_prefix`.
     fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>) {
         let shape = (self.points.len(), self.changes.len());
         self.replacements = replacements.clone();
         self.via_moves = via_moves.clone();
         self.shove_prefix_dirty = None;
-        while self.displacement_history.last().is_some_and(|entry| (entry.points, entry.changes) >= shape) {
-            self.displacement_history.pop();
-        }
-        self.displacement_history.push(DisplacementSnapshot { points: shape.0, changes: shape.1, replacements, via_moves });
+        self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && self.points.starts_with(&entry.points));
+        self.displacement_history.push(DisplacementSnapshot { points: self.points.clone(), changes: shape.1, replacements, via_moves });
     }
 
     /// Clear all adopted displacements and reset history to the origin vertex.
@@ -414,21 +424,28 @@ impl Draft {
         self.replacements.clear();
         self.via_moves.clear();
         self.displacement_history.clear();
-        self.displacement_history.push(DisplacementSnapshot::origin());
+        if let Some(&origin) = self.points.first() {
+            self.displacement_history.push(DisplacementSnapshot::origin(origin));
+        }
         self.shove_prefix_dirty = None;
     }
 
-    /// Roll displacements back to the latest snapshot at or before the current prefix shape.
-    /// Landing on an exact adoption boundary restores its snapshot cleanly; splitting a
-    /// multi-segment adoption whose displacements changed rolls back to the prior snapshot
-    /// and retains the shove mode required to recompute the shortened prefix.
+    /// Roll displacements back to the latest snapshot matching a prefix of the retained path.
+    /// Landing on an exact adoption boundary (matching coordinates and via count) restores its
+    /// snapshot cleanly; splitting a multi-segment adoption or backing up onto a slid vertex
+    /// whose displacements changed rolls back to the prior matching snapshot and retains the
+    /// shove mode required to recompute the retained prefix.
     fn rollback_displacements(&mut self) {
         let shape = (self.points.len(), self.changes.len());
         if shape.0 <= 1 {
             self.reset_displacements();
             return;
         }
-        while self.displacement_history.last().is_some_and(|entry| (entry.points, entry.changes) > shape) {
+        while self
+            .displacement_history
+            .last()
+            .is_some_and(|entry| (entry.points.len(), entry.changes) > shape || !self.points.starts_with(&entry.points))
+        {
             self.displacement_history.pop();
         }
         if let Some(snapshot) = self.displacement_history.last() {
@@ -436,7 +453,7 @@ impl Draft {
             let vias_changed = self.via_moves != snapshot.via_moves;
             self.replacements = snapshot.replacements.clone();
             self.via_moves = snapshot.via_moves.clone();
-            if (snapshot.points, snapshot.changes) == shape {
+            if snapshot.points == self.points && snapshot.changes == shape.1 {
                 self.shove_prefix_dirty = None;
             } else if vias_changed || self.shove_prefix_dirty == Some(Mode::ShoveVias) {
                 self.shove_prefix_dirty = Some(Mode::ShoveVias);
@@ -458,6 +475,7 @@ impl Draft {
         } else {
             self.points.pop();
         }
+        self.locked_prefix = if self.points.len() <= 1 { 0 } else { self.locked_prefix.min(self.points.len()) };
         self.pending_contact = None;
         self.pending_preserve = false;
         self.preserved_segments.retain(|i| *i + 1 < self.points.len());
@@ -906,9 +924,13 @@ impl State {
         self.planning.cancel();
         self.preparation.cancel();
         if let Some(draft) = &mut self.draft {
-            draft.mode = mode;
             if draft.points.len() <= 1 {
+                draft.mode = mode;
+                draft.locked_prefix = 0;
                 draft.reset_displacements();
+            } else if draft.mode != mode {
+                draft.mode = mode;
+                draft.locked_prefix = draft.locked_prefix.max(draft.points.len());
             }
         }
         true

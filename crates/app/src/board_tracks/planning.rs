@@ -178,9 +178,12 @@ impl Planning {
             self.cancel();
             return;
         };
-        // A route continued past a contact keeps that vertex on the copper it joined.
+        // A route continued past a contact or a mid-route mode switch keeps those vertices fixed.
+        let locked = draft.locked_prefix.min(draft.points.len());
         let fixed_points = slid_prefix(&draft.points, &draft.changes, at, bend.posture, sizes.0)
-            .filter(|slid| draft.contacts.iter().all(|(index, _)| slid.get(*index) == draft.points.get(*index)))
+            .filter(|slid| {
+                slid[..locked] == draft.points[..locked] && draft.contacts.iter().all(|(index, _)| slid.get(*index) == draft.points.get(*index))
+            })
             .unwrap_or_else(|| draft.points.clone());
         let head = fixed_points.last().copied().unwrap_or(at);
         let request = Request {
@@ -782,7 +785,7 @@ impl Planning {
                                 && r.key.sizes == sizes
                         })
                         .map(|r| DisplacementSnapshot {
-                            points: r.key.prefix.len(),
+                            points: r.key.fixed_points,
                             changes: r.key.changes.len(),
                             replacements: r.plan.replacements,
                             via_moves: r.plan.via_moves,
@@ -946,7 +949,8 @@ mod tests {
             merge_same_net: false,
             via_moves: Vec::new(),
             replacements: Vec::new(),
-            displacement_history: vec![DisplacementSnapshot::origin()],
+            displacement_history: vec![DisplacementSnapshot::origin(Point { x_nm: 0, y_nm: 0 })],
+            locked_prefix: 0,
             contact: None,
             route_net: RouteNet::default(),
             start: layer.clone(),
@@ -2345,6 +2349,35 @@ mod tests {
         p.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, None);
         assert_eq!(p.wanted.as_ref().unwrap().key.request.head, contact);
         assert_eq!(p.wanted.as_ref().unwrap().key.fixed_points, draft.points);
+    }
+
+    /// Switching routing mode mid-route locks the pre-switch vertices against `slid_prefix`, while
+    /// preserving ordinary slide behavior on vertices placed after the mode switch.
+    #[test]
+    fn mid_route_mode_switch_locks_pre_switch_vertices_from_sliding_while_later_legs_still_slide() {
+        let (_, view, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        let sizes = (250_000, 600_000, 300_000);
+        let pre_switch = vec![pt(0, 0), pt(1_000_000, 0), pt(2_000_000, 1_000_000), pt(3_000_000, 1_000_000)];
+        draft.adopt_path(pre_switch.clone(), sizes.0, None);
+
+        let mut state = State { draft: Some(draft), mode: Mode::Shove, ..Default::default() };
+        assert!(state.select_mode(Mode::Walkaround));
+        let target = pt(5_000_000, 1_100_000);
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), target, Bend::default(), sizes, None);
+        let key = &state.planning.wanted.as_ref().unwrap().key;
+        assert_eq!(key.fixed_points, pre_switch, "pre-switch vertices must not slide on an offset continuation");
+        assert_eq!(key.request.head, pt(3_000_000, 1_000_000));
+
+        // Later legs placed after the mode switch still slide normally when only post-switch vertices move.
+        let mut extended = pre_switch.clone();
+        extended.push(pt(4_000_000, 2_000_000));
+        state.draft.as_mut().unwrap().adopt_path(extended.clone(), sizes.0, None);
+        let later_target = pt(6_000_000, 2_100_000);
+        state.planning.request(state.draft.as_ref().unwrap(), view.board.target.unwrap(), later_target, Bend::default(), sizes, None);
+        let later_key = &state.planning.wanted.as_ref().unwrap().key;
+        assert_eq!(&later_key.fixed_points[..pre_switch.len()], pre_switch.as_slice());
+        assert_eq!(later_key.fixed_points[4], pt(4_100_000, 2_100_000), "post-switch corner should still slide");
     }
 
     /// After a via the next section starts at the via on the new layer and, with nothing in the

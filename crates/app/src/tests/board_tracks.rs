@@ -10742,6 +10742,154 @@ fn shove_vias_to_shove_backspace_preserves_prior_via_move() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Switching from Shove to Walkaround after a three-segment prefix locks those pre-switch vertices
+/// against sub-width `slid_prefix` adjustment on an offset continuation, while post-switch legs
+/// still slide normally.
+#[test]
+fn mode_switch_locks_pre_switch_prefix_against_offset_continuation_slide() {
+    let mut h = routable();
+    assert!(h.state_mut().views.active.camera.set_snap_nm(100_000));
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let y0 = -8_000_000;
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(0, y0);
+    let v1 = p(1_000_000, y0);
+    let v2 = p(2_000_000, y0 + 1_000_000);
+    let v3 = p(3_000_000, y0 + 1_000_000);
+    let expected_prefix = vec![v0, v1, v2, v3];
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    for vertex in [v1, v2, v3] {
+        h.hover_at(at(&h, vertex));
+        h.run_steps(200);
+        click_route(&mut h, vertex);
+        h.run_steps(200);
+    }
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), expected_prefix.as_slice());
+
+    // Switch to Walkaround and place an offset target (0.10 mm < 0.25 mm width).
+    right_click_route(&mut h, v3);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    let offset_target = p(5_000_000, y0 + 1_100_000);
+    h.hover_at(at(&h, offset_target));
+    h.run_steps(200);
+    click_route(&mut h, offset_target);
+    h.run_steps(200);
+    let after_offset = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(
+        &after_offset[..expected_prefix.len()],
+        expected_prefix.as_slice(),
+        "offset continuation after mode switch must not slide pre-switch vertices: {after_offset:?}"
+    );
+    assert_eq!(after_offset.last().copied(), Some(offset_target));
+
+    // Place a post-switch diagonal corner and offset continuation: that post-switch corner still slides.
+    let post_corner = p(6_000_000, y0 + 2_100_000);
+    h.hover_at(at(&h, post_corner));
+    h.run_steps(200);
+    click_route(&mut h, post_corner);
+    h.run_steps(200);
+    let post_offset = p(8_000_000, y0 + 2_200_000);
+    h.hover_at(at(&h, post_offset));
+    h.run_steps(200);
+    click_route(&mut h, post_offset);
+    h.run_steps(200);
+    let after_post = h.state().views.active.board.tracks.fixed_route_points().unwrap().to_vec();
+    assert_eq!(&after_post[..expected_prefix.len()], expected_prefix.as_slice());
+    assert!(after_post.contains(&p(6_100_000, y0 + 2_200_000)), "post-switch corner should still slide for a sub-width offset: {after_post:?}");
+
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Pressing Backspace after a same-mode Shove slide cannot falsely match the pre-slide snapshot by
+/// vertex count alone: switching to Walkaround and pressing Finish must repair the slid prefix in
+/// Shove mode so the rail violated by the slid vertex is displaced atomically.
+#[test]
+fn same_mode_slide_then_backspace_and_walkaround_finish_repairs_slid_prefix() {
+    let mut h = routable();
+    assert!(h.state_mut().views.active.camera.set_snap_nm(100_000));
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let y0 = -8_000_000;
+    let layer = layer_named(&h, "Top");
+    let rev = h.state().session.revision();
+    // Rail at y0 + 1.50 mm: clear of (1.0, y0 + 1.0) at 0.50 mm center distance,
+    // but closer than 0.45 mm (width 0.25 + clearance 0.20) to slid vertex (1.1, y0 + 1.1).
+    let rail_pts = [p(-1_000_000, y0 + 1_500_000), p(7_000_000, y0 + 1_500_000)];
+    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+    h.run();
+    assert_eq!(h.state().message, None);
+    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    let v0 = p(0, y0);
+    let v1 = p(1_000_000, y0 + 1_000_000);
+    let v2 = p(5_000_000, y0 + 1_100_000);
+
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    click_route(&mut h, v0);
+    // Leg 1 to (1.0, y0 + 1.0): clear of the rail at y0 + 1.50 mm.
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "pre-slide leg must not displace the rail");
+
+    // Leg 2 to (5.0, y0 + 1.1): slides v1 to (1.1, y0 + 1.1) and shoves the rail.
+    h.hover_at(at(&h, v2));
+    h.run_steps(200);
+    click_route(&mut h, v2);
+    h.run_steps(200);
+    let slid_head = p(1_100_000, y0 + 1_100_000);
+    assert_eq!(
+        h.state().views.active.board.tracks.fixed_route_points().unwrap(),
+        &[v0, slid_head, v2],
+        "same-mode extension should slide the prior vertex"
+    );
+    assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id), "slid extension must displace the rail");
+
+    // Backspace pops only v2, leaving [v0, slid_head] — same vertex count as [v0, v1] but different geometry.
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, slid_head]);
+    assert!(
+        h.state().views.active.board.tracks.displacements().0.is_empty(),
+        "rollback past invalidated pre-slide snapshot must clear stale displacements and mark dirty"
+    );
+
+    // Switch to Walkaround and Finish: must run Shove head repair for [v0, slid_head] and displace the rail.
+    right_click_route(&mut h, slid_head);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "Finish must repair slid prefix and displace the rail");
+    assert!(tracks(&h).iter().any(|t| (t.start == v0 && t.end == slid_head) || (t.start == slid_head && t.end == v0)));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Check cross-probing and follow preferences across editors and a four-layer render without edits.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]

@@ -572,15 +572,15 @@ impl PcbApp {
                         if let Some(mut draft) = tracks.draft.take().filter(|draft| Some(draft.source) == source) {
                             let circle_entry = matches!(action, planning::Action::CircleEntry { .. });
                             let original = circle_entry.then(|| draft.clone());
-                            // Backspace from the new leg must return to the repaired head, not the
-                            // older snapshot preceding the split. Neither step publishes separately.
-                            if let Some(prefix) = repaired_prefix {
-                                draft.adopt_displacements(prefix.replacements, prefix.via_moves);
-                            }
                             let fixed_finish = points.len() == draft.points.len();
                             let preserved = draft.preserved_segments.len();
                             let (remove_loops, remove_vias) = draft.pending_cleanup(&points, action.cleanup_held(), deferred_finish);
                             let preserve = draft.adopt_path(points, sizes.0, narrowed);
+                            // Backspace from the new leg must return to the repaired head, not the
+                            // older snapshot preceding the split. Neither step publishes separately.
+                            if let Some(prefix) = repaired_prefix {
+                                draft.adopt_repaired_prefix(prefix);
+                            }
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
