@@ -63,7 +63,8 @@ highlight remain open #398 work.
 
 `view.reveal_counterpart` runs **Reveal highlighted counterpart** on the view
 it addresses, through the handler the ribbon button uses. It takes only the
-numeric view ID from `inspect_editor`, and the view need not be focused:
+numeric view ID from `inspect_editor`, and the view need not be focused. The
+ID of a cached document addresses the document its pane displays:
 
 ```json
 {"view": 1}
@@ -88,6 +89,8 @@ can stay the same after a successful reveal. Read the addressed view's
 - `displayed_view` changed: the pane shows another sheet. Address that ID from
   now on; its `sheet_id` names the sheet. Its pan to the counterpart lands
   with the sheet's next paint, so read its `center` from a later inspection.
+  A `view.center` or `view.fit` that reaches that view before the paint
+  drops the pan.
 - `displayed_view` is the same and that view's `center` changed: the view
   panned.
 - Neither changed: nothing moved.

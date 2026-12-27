@@ -1636,7 +1636,7 @@ mod live {
         WindowCommand {
             id: "view.reveal_counterpart",
             title: "Reveal Highlighted Counterpart",
-            summary: "Pan a schematic or PCB view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row, as Analyze › Reveal highlighted counterpart does. Keeps the zoom, focus, selections and history. A schematic view may show the first sheet with a match as another view ID, which the addressed view's `displayed_view` in `inspect_editor` then names. Nothing moves when the view highlights no counterpart; an inspected pin or pad without one reports its state in `message`.",
+            summary: "Pan a schematic or PCB view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row, as Analyze › Reveal highlighted counterpart does. Keeps the zoom, focus, selections and history. A schematic view may show the first sheet with a match as another view ID, which the addressed view's `displayed_view` in `inspect_editor` then names. A cached document's ID addresses the document its pane displays. Nothing moves when the view highlights no counterpart; an inspected pin or pad without one reports its state in `message`.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -2982,7 +2982,10 @@ mod live {
                 if !state.auxiliary() && self.session.project().is_none() {
                     return Err("No project is open.".into());
                 }
-                if id == "view.reveal_counterpart" && state.auxiliary() {
+                // A cached document's ID addresses its pane, so the displayed document decides.
+                if id == "view.reveal_counterpart"
+                    && self.views.displayed(view).and_then(|shown| self.views.view(shown)).is_none_or(|shown| shown.auxiliary())
+                {
                     return Err("Reveal needs a schematic or PCB Layout view. Inspect the editor for one.".into());
                 }
                 let render = state.render.is_some();
@@ -3101,6 +3104,8 @@ mod live {
                     if let Some(document) = self.bind_library_view(view) {
                         self.fit_library_document(document);
                     } else {
+                        // This fit wins over a reveal still waiting for the view's paint.
+                        self.views.drop_pending_reveal(view);
                         self.fit_view(view);
                     }
                 }
@@ -3113,9 +3118,11 @@ mod live {
                 }
                 ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
                 // Every editor repaints below, which also paints a newly shown sheet.
-                ("view.reveal_counterpart", Some((view, _)), _) => self.reveal_counterpart(view),
+                ("view.reveal_counterpart", Some((view, _)), _) => self.reveal_counterpart(self.views.displayed(view).unwrap_or(view)),
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
+                    // This centering wins over a reveal still waiting for the view's paint.
+                    self.views.drop_pending_reveal(view);
                     if let Some(view) = self.views.view_mut(view) {
                         view.camera.center_on(at);
                     }

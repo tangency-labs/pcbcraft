@@ -199,26 +199,21 @@ fn the_reveal_command_refuses_stale_views_and_ignores_a_closed_source() {
     assert_eq!(super::super::inspection_selection::document(&h), before);
 }
 
-/// A reveal that has to show another sheet displays it under another view ID in the same pane,
-/// and the addressed view stays behind as a cached tab with its own camera. The inspection names
-/// the displayed document on every view of the pane, at once and before the pan lands, so a
-/// client can tell a sheet switch from a pan of the addressed view and from no move at all.
-#[test]
-fn the_reveal_command_names_the_sheet_view_it_shows() {
+/// The view `inspect_editor` reports as displayed by the pane holding `view`.
+fn displayed(h: &Harness<'_, PcbApp>, view: ViewId) -> Value {
+    let inspection = crate::window_commands::inspect_editor(h.state());
+    let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view.0).unwrap();
+    entry["displayed_view"].clone()
+}
+
+/// Add a Power sheet holding one more resistor with a placed footprint. Returns the sheet, the
+/// schematic position of that resistor's pin 1 and the address of its land 1.
+fn power_sheet(h: &mut Harness<'_, PcbApp>) -> (pcbcraft_engine::SheetTarget, pcbcraft_engine::schematic::Point, Source) {
     use pcbcraft_engine::{PLACE_FOOTPRINT, sheets::CREATE_SHEET};
 
-    /// The view `inspect_editor` reports as displayed by the pane holding `view`.
-    fn displayed(h: &Harness<'_, PcbApp>, view: ViewId) -> Value {
-        let inspection = crate::window_commands::inspect_editor(h.state());
-        let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view.0).unwrap();
-        entry["displayed_view"].clone()
-    }
-
-    let (mut h, sch, pcb) = fixture();
-    let ctx = h.ctx.clone();
-    edit(&mut h, CREATE_SHEET, json!({"name":"Power"}));
+    edit(h, CREATE_SHEET, json!({"name":"Power"}));
     let power = h.state().session.snapshot().unwrap().sheets().nth(1).unwrap().target;
-    edit(&mut h, PLACE_SYMBOL, json!({"sheet":power.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
+    edit(h, PLACE_SYMBOL, json!({"sheet":power.id(),"definition":"resistor","x_nm":0,"y_nm":0}));
     let (symbol, pin_at) = {
         let snapshot = h.state().session.snapshot().unwrap();
         let scoped = snapshot.for_sheet(power).unwrap();
@@ -227,19 +222,29 @@ fn the_reveal_command_names_the_sheet_view_it_shows() {
         (symbol.id(), scoped.terminal_position(terminal).unwrap())
     };
     edit(
-        &mut h,
+        h,
         PLACE_FOOTPRINT,
         json!({"sheet":power.id(),"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":20_000_000,"y_nm":0}),
     );
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    let footprint = board.footprints().last().unwrap();
+    let land = Source::Pad(PadTarget {
+        board: board.target,
+        pad: pcbcraft_engine::board::Pad::parse(&footprint.id, "1").unwrap().on_board(board.target.board),
+    });
+    (power, pin_at, land)
+}
+
+/// A reveal that has to show another sheet displays it under another view ID in the same pane,
+/// and the addressed view stays behind as a cached tab with its own camera. The inspection names
+/// the displayed document on every view of the pane, at once and before the pan lands, so a
+/// client can tell a sheet switch from a pan of the addressed view and from no move at all.
+#[test]
+fn the_reveal_command_names_the_sheet_view_it_shows() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let (power, pin_at, land) = power_sheet(&mut h);
     let before = super::super::inspection_selection::document(&h);
-    let land = {
-        let board = h.state().session.project().unwrap().boards().next().unwrap();
-        let footprint = board.footprints().last().unwrap();
-        Source::Pad(PadTarget {
-            board: board.target,
-            pad: pcbcraft_engine::board::Pad::parse(&footprint.id, "1").unwrap().on_board(board.target.board),
-        })
-    };
     park(&mut h, sch);
     let parked = camera(&h, sch);
     assert_eq!((displayed(&h, sch), displayed(&h, pcb)), (json!(sch.0), json!(pcb.0)), "each pane displays its only document");
@@ -271,4 +276,71 @@ fn the_reveal_command_names_the_sheet_view_it_shows() {
     assert_eq!((displayed(&h, sch), camera(&h, shown), camera(&h, sch)), (json!(shown.0), revealed, parked));
     assert_eq!(h.state().views.active.id(), shown, "focus stays in the schematic pane, on the sheet it displays");
     assert_eq!(super::super::inspection_selection::document(&h), before);
+}
+
+/// A cached sheet's ID addresses the document its pane displays, as the ribbon button acts on
+/// its pane. The reveal starts from the displayed sheet and shows the cached sheet again when
+/// that one holds the counterpart, and the pane's focus follows the document it displays.
+#[test]
+fn the_reveal_command_addressed_to_a_cached_sheet_reveals_in_its_pane() {
+    let (mut h, sch, pcb) = fixture();
+    let (_, _, land) = power_sheet(&mut h);
+    let before = super::super::inspection_selection::document(&h);
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    command(&mut h, sch.0).unwrap();
+    let (_, shown) = h.state().views.pane(sch);
+    assert_ne!(shown, sch);
+    assert_eq!((displayed(&h, sch), h.state().views.active.id()), (json!(shown.0), shown), "the focused pane displays the Power sheet");
+
+    // R1's pin is on the root sheet, now a cached document of the pane.
+    let (_, pin_at) = terminal(&h, "R1", "1");
+    let land = pad(&h, "1");
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    park(&mut h, sch);
+    park(&mut h, shown);
+    let parked = camera(&h, shown);
+    command(&mut h, sch.0).unwrap();
+    assert_eq!((displayed(&h, sch), displayed(&h, shown)), (json!(sch.0), json!(sch.0)), "the pane shows the root sheet again");
+    assert!(near(camera(&h, sch).0, pin_at), "the root sheet centers R1's pin at {pin_at:?}, not at {:?}", camera(&h, sch).0);
+    assert_eq!(camera(&h, shown), parked, "the Power sheet keeps its camera as a cached document");
+    assert_eq!(h.state().views.active.id(), sch, "focus follows the document the pane displays");
+    let inspection = crate::window_commands::inspect_editor(h.state());
+    assert!(inspection["windows"].as_array().unwrap().iter().any(|window| window["focused_view"] == sch.0), "{}", inspection["windows"]);
+
+    // Addressed by the other cached ID, the displayed root sheet pans in place.
+    park(&mut h, sch);
+    command(&mut h, shown.0).unwrap();
+    assert_eq!(displayed(&h, shown), json!(sch.0));
+    assert!(near(camera(&h, sch).0, pin_at));
+    assert_eq!(camera(&h, shown), parked);
+    assert_eq!(h.state().views.pending_reveals(), 0);
+    assert_eq!(super::super::inspection_selection::document(&h), before);
+}
+
+/// A camera command that reaches a newly shown sheet before its first paint wins: `view.center`
+/// and `view.fit` drop the reveal still waiting for that paint, so it cannot move the view again.
+#[test]
+fn a_camera_command_wins_over_a_reveal_waiting_for_its_sheet() {
+    for (id, extra) in [("view.center", json!({"at":{"x_nm":50_000_000,"y_nm":50_000_000}})), ("view.fit", json!({}))] {
+        let (mut h, sch, pcb) = fixture();
+        let ctx = h.ctx.clone();
+        let (_, pin_at, land) = power_sheet(&mut h);
+        h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+        h.run();
+        h.state_mut().run_window_command(&ctx, "view.reveal_counterpart", &json!({"view":sch.0})).unwrap();
+        let (_, shown) = h.state().views.pane(sch);
+        assert_ne!(shown, sch);
+        assert_eq!(h.state().views.pending_reveals(), 1, "the pan waits for the sheet's next paint");
+        let mut params = extra;
+        params["view"] = json!(shown.0);
+        h.state_mut().run_window_command(&ctx, id, &params).unwrap();
+        assert_eq!(h.state().views.pending_reveals(), 0, "{id} drops the waiting reveal");
+        h.run();
+        if id == "view.center" {
+            let (center, _) = camera(&h, shown);
+            assert!(!near(center, pin_at), "the view stays where view.center put it, not on the pin at {center:?}");
+        }
+    }
 }
