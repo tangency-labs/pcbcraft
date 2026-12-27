@@ -361,10 +361,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 json!({"bounds":{"min":{"x_nm":-100_000_000,"y_nm":-100_000_000},"max":{"x_nm":100_000_000,"y_nm":100_000_000}},"layer":layer})
             }
             board::fabrication::drawing::EXPORT_FABRICATION_DRAWING => json!({"board":board}),
-            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING => {
-                // A read refused the same way on both hosts: the fixture board has no placed
-                // part and no outline. The successful runs are in the tests of each drawing.
-                let params = json!({"board":board});
+            board::assembly::drawing::EXPORT_ASSEMBLY_DRAWING | crate::EXPORT_TEST_POINT_PLOT => {
+                // Both reads refuse this fixture identically on both hosts: it has no placed
+                // part, outline or test marks. The exporters' own tests cover successful reads.
+                let params = if id == crate::EXPORT_TEST_POINT_PLOT { json!({"board":board,"purpose":"assembly"}) } else { json!({"board":board}) };
                 let expected = control.execute(id, &params).unwrap_err();
                 assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
@@ -429,6 +429,15 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             // A read: without stackup thicknesses both hosts report the same missing inputs;
             // the estimates are in board::impedance::command::tests.
             board::impedance::ESTIMATE_IMPEDANCE => json!({"board":board,"side":"front","width_nm":300_000,"cover":"none"}),
+            board::impedance::SOLVE_ROUTED_NET => {
+                let params = json!({"board":board,"target":net});
+                let expected = control.execute(id, &params).unwrap_err();
+                assert_ne!(expected.code(), ErrorCode::OutOfScope, "{id}: {expected}");
+                for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
+                    assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
+                }
+                continue;
+            }
             board::route::PLAN_ROUTE => json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":1_000_000,"y_nm":0},"layer":layer}),
             board::route_quality::ROUTE_QUALITY => json!({"limit":10}),
             // A read with a figure or a reason in every field, checked in board::statistics::tests.
@@ -590,6 +599,16 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 for error in [reader.execute(id, &params).unwrap_err(), reader.apply(id, &params).unwrap_err()] {
                     assert_eq!((error.code(), error.to_string()), (expected.code(), expected.to_string()), "{id}");
                 }
+                continue;
+            }
+            crate::easyeda_export::EXPORT_SCHEMATIC | board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                // A read: whether or not this fixture can be exported, both hosts answer alike.
+                // Successful exports are in each exporter's own tests.
+                let params = if id == board::easyeda_export::EXPORT_EASYEDA_PRO { json!({"board":board}) } else { json!({}) };
+                let answer = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
+                let expected = answer(control.execute(id, &params));
+                assert!(!matches!(&expected, Err((ErrorCode::OutOfScope, _))), "{id}: {expected:?}");
+                assert_eq!(answer(reader.execute(id, &params)), expected, "{id}");
                 continue;
             }
             board::reference_check::CHECK => {

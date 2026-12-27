@@ -145,6 +145,27 @@ fn a_dry_run_changes_nothing() {
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
 }
 
+/// With `at_most`, `add_length_nm` is a cap: a length the segment cannot hold fills it with
+/// full-height bumps and reports the capped request, a length it can hold is added exactly, and
+/// the flag is refused with a target.
+#[test]
+fn at_most_fills_the_segment_up_to_the_cap() {
+    let (mut s, target, _, _, middle, away) = tunable();
+    let request = |add: i64| json!({"track":middle,"add_length_nm":add,"at_most":true,"amplitude_max_nm":2_000_000,"side":away,"dry_run":true});
+    let filled = tune(&mut s, request(900_000_000)).unwrap();
+    let report = &filled["tune_track_length"];
+    let capped = report["requested_added_nm"].as_i64().unwrap();
+    assert!(capped > 0 && capped < 900_000_000, "{report}");
+    assert_eq!(report["amplitude_nm"], json!({"min": 2_000_000, "max": 2_000_000}), "every bump at full height");
+    assert!(report["error_nm"].as_i64().unwrap().abs() <= 1, "{report}");
+    // Half a millimetre less lowers the bumps by at most a quarter millimetre each, above the floor.
+    let exact = tune(&mut s, request(capped - 500_000)).unwrap();
+    assert_eq!(exact["tune_track_length"]["requested_added_nm"], capped - 500_000);
+    let refused =
+        tune(&mut s, json!({"track":middle,"target_length_nm":900_000_000,"target":target,"at_most":true,"amplitude_max_nm":2_000_000})).unwrap_err();
+    assert!(refused.contains("at_most goes with add_length_nm"), "{refused}");
+}
+
 /// Copper of another net beside the segment blocks the bumps: the tuning is refused, names the
 /// obstacle and leaves the board unchanged. A segment too short for one bump is refused too.
 #[test]

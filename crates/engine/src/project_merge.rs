@@ -198,8 +198,11 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     }
     let fits = |error| format!("The merged project does not fit together: {error}");
     let mut mixed = mixed_formats(&our_json, &their_json);
-    // A header whose format claims the dropped setup document must move to one that does not.
-    if setup_dropped && !mixed.iter().any(|path| path == ENTRY_POINT) {
+    // The project header also states what other documents hold, so it can need another format while
+    // both copies have the same one: it may claim the dropped setup document, or current and rise
+    // targets that were on board-owned nets and that the copies cleared between them.
+    let instances_changed = mixed.iter().any(|path| path == "instances.json" || path.ends_with("/instances.json"));
+    if (setup_dropped || instances_changed) && !mixed.iter().any(|path| path == ENTRY_POINT) {
         mixed.push(ENTRY_POINT.to_owned());
     }
     let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;

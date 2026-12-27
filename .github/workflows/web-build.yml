@@ -17,10 +17,10 @@ env:
 
 jobs:
   build:
-    runs-on: ${{ (github.ref == 'refs/heads/release' || inputs.stage-pages) && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && (github.ref == 'refs/heads/release' || inputs.stage-pages) && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
-      CARGO_BUILD_JOBS: ${{ (github.ref == 'refs/heads/release' || inputs.stage-pages) && '8' || vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && (github.ref == 'refs/heads/release' || inputs.stage-pages) && '8' || vars.CI_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

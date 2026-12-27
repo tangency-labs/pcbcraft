@@ -7,7 +7,7 @@
 - Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
 - 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
-- 18 original SMD and plated-header footprint definitions.
+- 22 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
   canonical units and compatibility findings, and complete pinned dependencies survive offline
@@ -58,7 +58,8 @@
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
   `pcb.inspect_model_states` reports the
   [model state](../design/3d-model-records.md#model-states) of each placed footprint
-  through MCP, reading the bytes and running the STEP reader off the editor thread.
+  through MCP and in the 3D view's Models panel, reading the bytes and running the
+  STEP reader off the editor thread.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -130,13 +131,16 @@ unknown; electrical rule checking does not yet consume them.
 The **Parts Library** workspace browses native libraries with search/Type, nested and
 flat orderable parts, native previews, revisions and dependencies. Desktop source
 actions include remembered folders, refresh/relocate, bundle installation into
-unused folders, removal and confirmed system-trash deletion of whole libraries, plus individual
-generic/orderable identities on Unix desktop with dependency and open-document
-guards. Browser folder/bundle
+unused folders, removal and confirmed system-trash deletion of whole libraries. Individual
+parts, symbols and footprints can be
+[deleted on Linux, macOS and Windows](../libraries/native-library-sources.md)
+with dependency and open-document guards. Browser folder/bundle
 reads remember names that need reopening after reload. See
 [native library sources](../libraries/native-library-sources.md) for platform limits. Share ›
-Export writes the selected library to one bundle file. Disabled planned controls
-do not yet provide comparison or connections.
+Export writes the selected library to one bundle file. **Add to comparison** on two generic or
+orderable part rows opens a [Comparison tab](../libraries/native-library-sources.md)
+beside the results. **Add connection** connects a
+[Git library](../libraries/library-workspace.md) on desktop.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
@@ -267,10 +271,12 @@ requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers, incomplete or inconsistent package maps, plated and non-plated annular
-rings below the IPC-2221A minimums and resolved paste apertures with an area
-ratio of 0.66 or less (IPC-7525), in transported library documents, a footprint
-draft or a part draft. Each finding names its rule, exact subject, authored pad
-occurrences, measured value, limit and basis, with the standard clause for
+rings below the IPC-2221A minimums, resolved paste apertures with an area ratio
+of 0.66 or less (IPC-7525), missing or non-enclosing courtyards, silkscreen over
+mounting lands and missing pin-1 markers, in transported library documents, a
+footprint draft or a part draft. Each finding names its rule, exact subject, authored pad
+occurrences, protruding fabrication rectangle or artwork indices when applicable,
+measured value, limit and basis, with the standard clause for
 measured rules. On desktop, **Check library** in the Parts Library checks the
 selected native folder on a worker. Automation uses headless MCP, including
 read-only sessions and `inspect: false`; the command is not offered through live
