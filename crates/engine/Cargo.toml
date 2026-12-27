@@ -14,6 +14,7 @@ workspace = true
 pcbcraft-altium-ascii = { path = "../altium-ascii" }
 base64 = "=0.22.1"
 pcbcraft-kicad = { workspace = true }
+pcbcraft-easyeda = { workspace = true }
 pcbcraft-units = { workspace = true }
 pcbcraft-text = { workspace = true }
 pcbcraft-geometry = { workspace = true }
