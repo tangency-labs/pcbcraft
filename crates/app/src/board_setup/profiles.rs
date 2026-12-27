@@ -424,9 +424,8 @@ impl PcbApp {
                 if let Some(board) = edit.board {
                     params["board"] = json!(board.board);
                 }
-                let stackup_name = edit.ipc_stackup_name.trim();
-                if !stackup_name.is_empty() {
-                    params["stackup"] = json!(stackup_name);
+                if !edit.ipc_stackup_name.is_empty() {
+                    params["stackup"] = json!(edit.ipc_stackup_name);
                 }
                 match self.session.execute(PREVIEW_STACKUP_IPC2581, &params) {
                     Ok(reply) => {

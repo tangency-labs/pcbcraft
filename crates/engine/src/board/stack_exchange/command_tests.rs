@@ -498,3 +498,26 @@ fn ambiguous_stackup_group_reference_is_refused_without_revoking_preview() {
 
     assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
 }
+
+/// A copper Layer/@side contradiction is refused before publication, preserving any prior preview.
+#[test]
+fn copper_side_conflict_preserves_prior_preview_authority() {
+    let mut session = fixture();
+    let xml = exported(&mut session);
+    let reviewed = preview(&mut session, &thicker(&xml));
+    let token = reviewed["board_setup_preview"]["plan_token"].clone();
+    let revision = session.revision();
+    let before = session.inspect();
+    let snapshot = session.snapshot().unwrap();
+
+    let swapped_outer = xml
+        .replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1)
+        .replacen("sequence=\"11\"", "sequence=\"1\"", 1)
+        .replacen("sequence=\"__TMP__\"", "sequence=\"11\"", 1);
+    let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml": swapped_outer, "expected_revision": revision})).unwrap_err();
+    assert_eq!(error, CommandError::InvalidParams("IPC-2581 copper layer side contradicts stack order".into()));
+    assert_eq!(json!(session.board_setup_preview().unwrap())["plan_token"], token);
+    assert_eq!(session.inspect(), before);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+    assert_eq!(adopt(&mut session, &reviewed).unwrap(), revision + 1);
+}

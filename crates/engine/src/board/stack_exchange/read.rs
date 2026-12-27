@@ -166,6 +166,17 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
             } else {
                 None
             };
+            let expected_side = match side {
+                Some(Side::Front) => "TOP",
+                Some(Side::Back) => "BOTTOM",
+                None => "INTERNAL",
+            };
+            if let Some(declared) = layer.attribute("side")
+                && matches!(declared, "TOP" | "BOTTOM" | "INTERNAL")
+                && declared != expected_side
+            {
+                return Err(invalid("IPC-2581 copper layer side contradicts stack order"));
+            }
             layers.push(Layer { id, name: name.into(), purpose: LayerPurpose::Copper, side });
             let role = match *function {
                 "SIGNAL" => Some(CopperRole::Signal),

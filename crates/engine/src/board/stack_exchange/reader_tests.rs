@@ -617,3 +617,51 @@ fn where_measured_basis_controls_finished_thickness_import() {
     let bad_metal_thickness = metal_xml.replacen("overallThickness=\"1.210021\"", "overallThickness=\"-1\"", 1);
     assert!(matches!(import(setup, &bad_metal_thickness, None), Err(CommandError::InvalidParams(message)) if message.contains("cannot be negative")));
 }
+
+/// Explicit copper Layer/@side declarations (TOP, BOTTOM, INTERNAL) must agree with the resolved
+/// stack order after sequence sorting or document-order fallback.
+#[test]
+fn copper_layer_side_conflicts_with_resolved_stack_order_are_refused() {
+    let session = fixture();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+
+    // Swapping sequence 1 and 11 puts BOTTOM at position 0 and TOP at the last position.
+    let swapped_outer = xml
+        .replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1)
+        .replacen("sequence=\"11\"", "sequence=\"1\"", 1)
+        .replacen("sequence=\"__TMP__\"", "sequence=\"11\"", 1);
+    assert!(
+        matches!(import(setup, &swapped_outer, None), Err(CommandError::InvalidParams(message)) if message.contains("copper layer side contradicts stack order"))
+    );
+
+    // Swapping sequence 1 and 3 puts an INTERNAL layer at TOP and a TOP layer at INTERNAL.
+    let swapped_internal = xml
+        .replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1)
+        .replacen("sequence=\"3\"", "sequence=\"1\"", 1)
+        .replacen("sequence=\"__TMP__\"", "sequence=\"3\"", 1);
+    assert!(
+        matches!(import(setup, &swapped_internal, None), Err(CommandError::InvalidParams(message)) if message.contains("copper layer side contradicts stack order"))
+    );
+
+    // Reversed entries with intact sequence attributes sort back into valid TOP..BOTTOM order.
+    let entries: Vec<_> = xml
+        .match_indices("<StackupLayer ")
+        .map(|(start, _)| {
+            let end = start + xml[start..].find("</StackupLayer>").unwrap() + "</StackupLayer>".len();
+            start..end
+        })
+        .collect();
+    let reversed: String = entries.iter().rev().map(|range| &xml[range.clone()]).collect();
+    let range = entries.first().unwrap().start..entries.last().unwrap().end;
+    let mut shuffled = xml.clone();
+    shuffled.replace_range(range, &reversed);
+    assert_eq!(&import(setup, &shuffled, None).unwrap().setup, setup);
+
+    // Reversed entries falling back to document order (missing or duplicate sequence) contradict TOP/BOTTOM.
+    for fallback in [shuffled.replacen("sequence=\"11\"", "", 1), shuffled.replacen("sequence=\"11\"", "sequence=\"10\"", 1)] {
+        assert!(
+            matches!(import(setup, &fallback, None), Err(CommandError::InvalidParams(message)) if message.contains("copper layer side contradicts stack order"))
+        );
+    }
+}

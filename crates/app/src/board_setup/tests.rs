@@ -1630,3 +1630,48 @@ fn silkscreen_text_readability_selector_applies_undoes_and_imports_from_profile(
     click(&mut h, "Apply board setup");
     assert_eq!(current(&h), TextReadability::BottomOrRight);
 }
+
+/// The Profiles dialog passes a nonempty IPC-2581 stackup selector verbatim so edge spaces select
+/// the exact stackup matching the shared engine instead of silently adopting a trimmed name.
+#[test]
+fn ipc2581_stackup_selector_preserves_edge_spaces_matching_engine() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let start = xml.find("<Stackup ").unwrap();
+    let end = xml.find("</Stackup>").unwrap() + "</Stackup>".len();
+    let stack_a = xml[start..end].replacen("name=\"stackup\"", "name=\"A\"", 1);
+    let stack_space_a = xml[start..end]
+        .replacen("name=\"stackup\"", "name=\" A\"", 1)
+        .replacen("thickness=\"0.035001\"", "thickness=\"0.045001\"", 1)
+        .replacen("overallThickness=\"1.210021\"", "overallThickness=\"1.220021\"", 1);
+    let mut two_stacks = xml.clone();
+    two_stacks.replace_range(start..end, &format!("{stack_a}{stack_space_a}"));
+
+    let board = h.state().session.project().unwrap().board_target().unwrap().board;
+    let rev = h.state().session.revision();
+    let expected = h
+        .state_mut()
+        .session
+        .execute(
+            pcbcraft_engine::board::stack_exchange::PREVIEW_STACKUP_IPC2581,
+            &json!({"board": board, "xml": two_stacks, "stackup": " A", "expected_revision": rev}),
+        )
+        .unwrap()["setup"]
+        .clone();
+    assert_eq!(expected["stackup"]["strata"][0]["thickness_nm"], json!(45_001));
+    let token = h.state().session.board_setup_preview().unwrap().plan_token;
+    h.state_mut().session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": token})).unwrap();
+
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    replace(&mut h, "IPC-2581 stackup name", " A");
+    let (ticket, send) = h.state_mut().board_profile_files.stand_in();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.profile_ticket = Some(ticket);
+    send.send(Ok(profile_io::Outcome::IpcImported(two_stacks))).unwrap();
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    let preview = edit.ipc_preview.as_ref().expect("preview for \" A\"");
+    assert_eq!(preview.staged_setup, expected);
+    assert_eq!(edit.candidate.setup.stackup().strata[0].thickness_nm(), Some(45_001));
+    click(&mut h, "Cancel");
+}

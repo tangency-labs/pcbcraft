@@ -109,9 +109,11 @@ matches a selected `StackupGroup` (whether ambiguous with a layer or referencing
 a group directly). A unique complete sequence orders
 the stack; missing or duplicate sequence keeps document order with a warning.
 Coatings and unsupported non-laminate entries are omitted with warnings, not
-stored as native strata. Other board sections are not adopted or schema-validated.
-The resulting uniform stack must still satisfy native alternating-layer and
-copper-count rules.
+stored as native strata. Explicit copper `Layer/@side` declarations (`TOP`,
+`BOTTOM`, `INTERNAL`) must agree with the resolved stack order; contradictory
+declarations are refused before publication. Other board sections are not adopted
+or schema-validated. The resulting uniform stack must still satisfy native
+alternating-layer and copper-count rules.
 
 An import scans any given copper specification at most once, including one
 with no weight. Repeated references across layers reuse that result rather than
