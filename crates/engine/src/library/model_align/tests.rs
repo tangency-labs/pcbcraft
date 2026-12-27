@@ -2236,3 +2236,111 @@ fn fitted_step_model_aligns_with_align_auto_and_align_face() {
         assert_eq!(face_pick_res.unwrap_err().code(), crate::error_codes::ErrorCode::Unavailable);
     }
 }
+
+/// Unavailable imported STEP bodies keep readable siblings for previews, mark the footprint
+/// `geometry_unavailable` in `placed_models_and_rows`, and surface the reason in inspection.
+#[test]
+fn unavailable_imported_step_bodies_are_reported_in_rows_and_inspection() {
+    use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
+    use crate::board::model_pose::ModelBindingStatus;
+    use crate::board::model_states::State;
+    use sha2::{Digest, Sha256};
+
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    let placed = session.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let symbol = placed["project"]["sheets"][0]["schematic"]["symbols"][0]["id"].as_str().unwrap().to_owned();
+    let rev = session.revision();
+    session
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "1", "2": "2"},
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+
+    let payload_a: Arc<[u8]> = Arc::from(b"stub-step-present".as_slice());
+    let sha_a = format!("{:x}", Sha256::digest(&payload_a));
+    let sha_missing = format!("{:x}", Sha256::digest(b"stub-step-missing"));
+    let path_a = format!("models/assets/{sha_a}.step");
+    let path_missing = format!("models/assets/{sha_missing}.step");
+
+    let mut candidate = session.project().unwrap().clone();
+    Arc::make_mut(&mut candidate.asset_payloads).insert(path_a.clone(), Arc::clone(&payload_a));
+    let fp_key = candidate.board.footprints()[0].key().unwrap();
+    let mut fp_def = (**candidate.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_def.assets = vec![
+        Asset { id: "body-a".into(), sha256: sha_a, media_type: MediaType::Step, storage: Storage::Packaged, path: path_a },
+        Asset { id: "body-missing".into(), sha256: sha_missing, media_type: MediaType::Step, storage: Storage::LibraryRelative, path: path_missing },
+    ];
+    fp_def.imported_body_models = vec![
+        BodyModel {
+            asset: Some("body-a".into()),
+            source_path: Some("parts/housing.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+        BodyModel {
+            asset: Some("body-missing".into()),
+            source_path: Some("parts/missing.step".into()),
+            offset: None,
+            rotation_mdeg: None,
+            scale_ppm: None,
+            opacity_ppm: None,
+            visible: Some(true),
+        },
+    ];
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def.clone()));
+    session.change(candidate).unwrap();
+
+    // Partial availability: readable sibling is placed, row is geometry_unavailable, inspection keeps body + reason.
+    let (rows, placed_models) = session.project().unwrap().placed_models_and_rows(Some(session.libraries()));
+    assert_eq!(placed_models.len(), 1);
+    assert_eq!(rows[0].state, State::GeometryUnavailable);
+    assert_eq!(rows[0].reason.as_deref(), Some("linked STEP body unavailable"));
+    let partial = session.inspect();
+    let partial_model = &partial["project"]["board"]["footprints"][0]["model"];
+    assert_eq!(partial_model["binding"], "imported");
+    assert_eq!(partial_model["reason"], "linked STEP body unavailable");
+    assert_eq!(partial_model["bodies"].as_array().unwrap().len(), 1);
+
+    // Alignment helpers still refuse incomplete imported footprints rather than treating them as native bindings.
+    let err = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id,
+                "model_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "target_points": [{"x_nm": 0, "y_nm": 0, "z_nm": 0}, {"x_nm": 1_000_000, "y_nm": 0, "z_nm": 0}],
+                "dry_run": true
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), crate::error_codes::ErrorCode::Unavailable);
+
+    // Total unavailability: no bodies placed, both row and inspection report geometry_unavailable.
+    let mut candidate = session.project().unwrap().clone();
+    fp_def.imported_body_models.remove(0);
+    Arc::make_mut(&mut candidate.board).definitions.insert(fp_key, Arc::new(fp_def));
+    session.change(candidate).unwrap();
+    let (rows, placed_models) = session.project().unwrap().placed_models_and_rows(Some(session.libraries()));
+    assert!(placed_models.is_empty());
+    assert_eq!(rows[0].state, State::GeometryUnavailable);
+    assert_eq!(rows[0].reason.as_deref(), Some("linked STEP body unavailable"));
+    let board_target = session.project().unwrap().resolve_board(None).unwrap();
+    let resolved = session.project().unwrap().board_view(board_target).unwrap().footprint_model(&fp_id, Some(session.libraries())).unwrap();
+    assert_eq!(resolved.status, ModelBindingStatus::GeometryUnavailable);
+    assert_eq!(resolved.reason.as_deref(), Some("linked STEP body unavailable"));
+    assert!(resolved.bodies.is_empty());
+}

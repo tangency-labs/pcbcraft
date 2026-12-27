@@ -3,7 +3,7 @@
 //! connection and command search run through it, and so does command search in the browser,
 //! which has no connection.
 
-use pcbcraft_engine::{APPLY_FOOTPRINT_REVISION, Session, error_codes::ErrorCode};
+use pcbcraft_engine::{Session, error_codes::ErrorCode, is_footprint_revision};
 use pcbcraft_mcp::{Failure, live::Editor};
 use serde_json::Value;
 
@@ -53,7 +53,7 @@ impl LiveEditor<'_> {
     /// the library item deletion and pin remap reviews let their own command act on their dialog.
     fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
         #[cfg(not(target_arch = "wasm32"))]
-        if command == crate::kicad_import_ui::CLOSE_REPORT {
+        if command == crate::kicad_import_ui::CLOSE_REPORT || command == crate::easyeda_import_ui::CLOSE_REPORT {
             return None;
         }
         if command == "file.abandon" {
@@ -82,13 +82,14 @@ impl LiveEditor<'_> {
             return Some((reason.into(), None));
         }
         // Footprint apply and 3D model alignment read library sources outside the `library.*` family.
-        if matches!(
-            command,
-            APPLY_FOOTPRINT_REVISION
-                | pcbcraft_engine::library::model_align::ALIGN_FACE
-                | pcbcraft_engine::library::model_align::ALIGN_TWO_POINTS
-                | pcbcraft_engine::library::model_align::ALIGN_AUTO
-        ) && (app.library_sources.mutating() || app.library_sources.installing())
+        if (is_footprint_revision(command)
+            || matches!(
+                command,
+                pcbcraft_engine::library::model_align::ALIGN_FACE
+                    | pcbcraft_engine::library::model_align::ALIGN_TWO_POINTS
+                    | pcbcraft_engine::library::model_align::ALIGN_AUTO
+            ))
+            && (app.library_sources.mutating() || app.library_sources.installing())
         {
             return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
         }

@@ -42,7 +42,8 @@ project format with a reader for the old one.
 | `part_groups.update` | `expected_revision`, `group`, `name`; retains ID and membership, increments the revision on an actual change |
 | `part_groups.remove` | `expected_revision`, `group`, optional `rebind` and `dry_run`; `dry_run: true` returns `references` and unchanged `revision` without requiring a rebind; real removal refuses a used group with its referencing part instances, or moves every membership to a different existing group in one undo step |
 | `part_groups.inspect` | No parameters; returns `part_groups` and the unchanged session `revision` |
-| `part_instances.set_groups` | `expected_revision`, `part_instance`, complete `groups` UUID set; replaces that part instance's memberships in one undo step, and an empty set removes them |
+| `part_instances.set_groups` | `expected_revision`, `part_instance`, complete `groups` UUID set, optional `dry_run`; an empty set clears that instance |
+| `part_instances.set_groups_bulk` | `expected_revision`, `part_instances: [{part_instance, groups}, …]`, optional `dry_run`; one transaction replaces all addressed sets |
 | `part_instances.inspect_groups` | Optional `part_instance` (omit it rather than passing null); returns `part_instance_memberships` for that part instance, or for every grouped part instance, and the unchanged `revision` |
 | `part_instances.find_group_candidates` | `field` and `pattern`; returns `candidates` whose named part field matches, each with `part_instance`, the matching `value` and its complete explicit `groups`, plus the unchanged `revision`; see [field candidates](#field-candidates) |
 
@@ -110,6 +111,32 @@ the next one. If the revision is stale, refresh the preview and review the selec
 again. The result is ordinary explicit membership: later field edits move no part
 instance into or out of a group, and nothing is re-evaluated when the project is
 edited or reopened.
+
+## Bulk membership
+
+`part_instances.set_groups_bulk` adds bulk membership to command API 4.
+`part_instances` contains 1–4096 complete-set entries. Every instance and group
+is validated before publication;
+duplicate instance addresses refuse the request. A valid-size bulk array reports
+one reason and zero-based index per refused row, including malformed rows.
+Single-instance errors are not indexed. Malformed envelopes, stale revisions and
+final candidate failures are request-level. Runtime checks require a canonical
+positive component ID no larger than 9,223,372,036,854,775,807, an existing part
+instance, and existing, non-nil group UUIDs that are unique after parsing.
+A changed, accepted command creates one revision and one Undo step; an
+all-unchanged command creates neither.
+Unaddressed sets are untouched and unchanged per-instance sets remain shared in history.
+In the live desktop app, bulk membership and bulk preview prepare off the editor
+thread and require final commit authorization before publishing an effectful change.
+
+`dry_run: true` on either form returns `revision` and `assignments`, each containing
+`part_instance`, `before` and `after` group UUID arrays, without publishing any change.
+The open snapshot, revision and history remain unchanged. MCP returns this
+preview with either inspection setting, subject to the [live reply limit](../automation/board-commands.md#explicit-net-class-rules).
+Complete-set edits use the same semantics as single-instance requests;
+a future relative edit can feed this
+preparation path without changing the saved membership shape. There is no part-group
+multi-select widget yet.
 
 ## Storage
 
@@ -241,7 +268,7 @@ than silently transferring or dropping project-owned intent.
 ## Not yet covered
 
 Membership is explicit only; a part-field filter only previews
-[candidates](#field-candidates). Pattern membership by sheet,
-bulk assignment and rule scopes that consume part groups are later work on the
+[candidates](#field-candidates). Pattern membership by sheet
+and rule scopes that consume part groups are later work on the
 same catalog and commands. The shared checks for UUID and UUID-set parameters still
 word their refusals with "class"; wording them per catalog is a later change.

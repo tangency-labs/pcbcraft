@@ -162,14 +162,21 @@ pub struct ModelPlacement {
     pub scale_ppm: Option<super::footprint_assets::Axes>,
 }
 
-/// Placements share a mesh only when the asset origin, verification inputs and source frame agree.
+impl ModelPlacement {
+    /// The placed footprint's ID, `footprint-N`, as board inspection reports it.
+    pub fn footprint(&self) -> String {
+        format!("footprint-{}", self.footprint)
+    }
+}
+
+/// Grouping must preserve the redistribution decision as well as the geometry and source frame.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>);
+pub struct ModelGroupKey(Reference, String, u64, bool, Option<SourceFrame>, Redistribution);
 
 impl ModelGroupKey {
     /// Include the coordinate correction applied when building the shared mesh.
     fn new(record: &ModelRecord, embedded: bool) -> Self {
-        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame)
+        Self(record.reference(), record.geometry.sha256.clone(), record.geometry.size_bytes, embedded, record.source_frame, record.redistribution)
     }
 }
 
@@ -274,6 +281,18 @@ impl Project {
         self.model_rows(Some(catalog), true).1.into_values().collect()
     }
 
+    /// Visible placements grouped once per record across assignments and defaults,
+    /// with every placed footprint's row as far
+    /// as the snapshot can classify it. A footprint with no placed model keeps the state and
+    /// reason that leave it without one: `no_body`, `unbound`, `record_missing`,
+    /// `geometry_unavailable` or `hash_mismatch`. An imported footprint missing a visible STEP
+    /// asset is `geometry_unavailable` even if other bodies are placed. Otherwise placed rows
+    /// stay `unbound` until their bytes are read.
+    pub fn placed_models_and_rows(&self, catalog: Option<&Catalog>) -> (Vec<Row>, Vec<PlacedModel>) {
+        let (rows, reads) = self.model_rows(catalog, true);
+        (rows, one_per_record(reads))
+    }
+
     /// Remember embedded model assets an open found with bytes that differ from the record.
     pub(crate) fn reject_model_assets(&mut self, paths: BTreeSet<String>) {
         Arc::make_mut(&mut self.rejected_model_assets).extend(paths);
@@ -330,7 +349,7 @@ impl Project {
                     rows.push(row);
                     continue;
                 }
-                SelectedFootprintModel::Imported(bodies) => {
+                SelectedFootprintModel::Imported { bodies, unavailable_reason } => {
                     for item in bodies {
                         row.mode = Some(if item.embedded { ModelMode::Embed } else { ModelMode::Link });
                         let group = reads.entry((DEFAULT, ModelGroupKey::new(&item.record, item.embedded))).or_insert_with(|| PlacedModel {
@@ -344,6 +363,10 @@ impl Project {
                             scale_ppm: item.body.scale_ppm,
                             ..placement
                         });
+                    }
+                    if let Some(reason) = unavailable_reason {
+                        row.state = State::GeometryUnavailable;
+                        row.reason = Some(reason);
                     }
                     rows.push(row);
                     continue;

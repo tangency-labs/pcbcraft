@@ -30,6 +30,65 @@ pub struct RotationMdeg {
     pub z: u32,
 }
 
+impl RotationMdeg {
+    /// The angles of the inverse rotation, in the same intrinsic X, then Y, then Z form, each
+    /// in `0..360_000`.
+    ///
+    /// Imported footprint bodies store the inverse of the native alignment rotation (see
+    /// `docs/design/3d-model-records.md`), so this converts between the two in either direction.
+    /// A rotation about at most one axis inverts exactly by negating that angle. A compound
+    /// rotation is decomposed again and rounded to the nearest millidegree; quarter turns stay
+    /// exact. At gimbal lock (Y at ±90°) the result puts the whole turn about X and leaves Z at 0.
+    pub fn inverse(self) -> Self {
+        let angles = [self.x, self.y, self.z].map(|v| v % 360_000);
+        if angles.iter().filter(|v| **v != 0).count() <= 1 {
+            let [x, y, z] = angles.map(|v| (360_000 - v) % 360_000);
+            return Self { x, y, z };
+        }
+        let [(sx, cx), (sy, cy), (sz, cz)] = angles.map(sin_cos_mdeg);
+        // Rows of M = Rx · Ry · Rz (M[row][column]); the inverse is its transpose, N[r][c] = M[c][r].
+        let m = [
+            [cy * cz, -cy * sz, sy],
+            [cx * sz + sx * sy * cz, cx * cz - sx * sy * sz, -sx * cy],
+            [sx * sz - cx * sy * cz, sx * cz + cx * sy * sz, cx * cy],
+        ];
+        let n = |r: usize, c: usize| m[c][r];
+        let cos_y = n(0, 0).hypot(n(0, 1));
+        let y = n(0, 2).atan2(cos_y);
+        let (x, z) = if cos_y > 1e-12 {
+            ((-n(1, 2)).atan2(n(2, 2)), (-n(0, 1)).atan2(n(0, 0)))
+        } else {
+            // With cos Y = 0 only X ± Z is determined; N[1][0] = sin X · sin Y and N[1][1] = cos X when Z = 0.
+            ((n(1, 0) * n(0, 2).signum()).atan2(n(1, 1)), 0.0)
+        };
+        let [x, y, z] = [x, y, z].map(|radians| (radians.to_degrees() * 1000.0).round() as i64).map(|v| v.rem_euclid(360_000) as u32);
+        Self { x, y, z }
+    }
+
+    /// Rotation matrix `R(x, y, z) = Rx(x) · Ry(y) · Rz(z)` (intrinsic X, then Y, then Z;
+    /// column vectors = images of unit X, Y, Z).
+    pub fn to_axes(&self) -> [[f64; 3]; 3] {
+        let (sx, cx) = sin_cos_mdeg(self.x % FULL_TURN_MDEG);
+        let (sy, cy) = sin_cos_mdeg(self.y % FULL_TURN_MDEG);
+        let (sz, cz) = sin_cos_mdeg(self.z % FULL_TURN_MDEG);
+        let rx = pcbcraft_geometry::Transform { axes: [[1.0, 0.0, 0.0], [0.0, cx, sx], [0.0, -sx, cx]], translation_nm: [0; 3] };
+        let ry = pcbcraft_geometry::Transform { axes: [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]], translation_nm: [0; 3] };
+        let rz = pcbcraft_geometry::Transform { axes: [[cz, sz, 0.0], [-sz, cz, 0.0], [0.0, 0.0, 1.0]], translation_nm: [0; 3] };
+        rx.compose(&ry.compose(&rz)).axes
+    }
+}
+
+/// Sine and cosine of an angle in millidegrees, exact for quarter turns.
+fn sin_cos_mdeg(angle: u32) -> (f64, f64) {
+    match angle {
+        0 => (0.0, 1.0),
+        90_000 => (1.0, 0.0),
+        180_000 => (0.0, -1.0),
+        270_000 => (-1.0, 0.0),
+        _ => (f64::from(angle) * 0.001).to_radians().sin_cos(),
+    }
+}
+
 /// The binding's placement of the model on the footprint, `A = T(offset) · R(rotation_mdeg)`.
 /// Only its canonical form is stored: at least one field, a nonzero offset and a nonzero rotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,31 +118,6 @@ impl ModelBinding {
             Self::Library { definition, .. } => Some(definition),
             Self::NoBody {} => None,
         }
-    }
-}
-
-impl RotationMdeg {
-    /// Exact `(sin, cos)` for whole-millidegree angle `mdeg`, keeping quarter turns exact.
-    fn sin_cos(mdeg: u32) -> (f64, f64) {
-        match mdeg % FULL_TURN_MDEG {
-            0 => (0.0, 1.0),
-            90_000 => (1.0, 0.0),
-            180_000 => (0.0, -1.0),
-            270_000 => (-1.0, 0.0),
-            value => (f64::from(value) / 1000.0).to_radians().sin_cos(),
-        }
-    }
-
-    /// Rotation matrix `R(x, y, z) = Rx(x) · Ry(y) · Rz(z)` (intrinsic X, then Y, then Z;
-    /// column vectors = images of unit X, Y, Z).
-    pub fn to_axes(&self) -> [[f64; 3]; 3] {
-        let (sx, cx) = Self::sin_cos(self.x);
-        let (sy, cy) = Self::sin_cos(self.y);
-        let (sz, cz) = Self::sin_cos(self.z);
-        let rx = pcbcraft_geometry::Transform { axes: [[1.0, 0.0, 0.0], [0.0, cx, sx], [0.0, -sx, cx]], translation_nm: [0; 3] };
-        let ry = pcbcraft_geometry::Transform { axes: [[cy, 0.0, -sy], [0.0, 1.0, 0.0], [sy, 0.0, cy]], translation_nm: [0; 3] };
-        let rz = pcbcraft_geometry::Transform { axes: [[cz, sz, 0.0], [-sz, cz, 0.0], [0.0, 0.0, 1.0]], translation_nm: [0; 3] };
-        rx.compose(&ry.compose(&rz)).axes
     }
 }
 

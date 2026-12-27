@@ -54,8 +54,9 @@ not read. Run `pcb.inspect_model_states` for the verified state, including
 `bound`.
 
 Visible imported (KiCad) STEP bodies are reported as `imported`, which is not a
-model state. Inspection lists each body whose bytes the project carries and
-leaves out a body whose bytes it does not carry (`unbound` when none remain).
+model state. Inspection lists each body whose bytes the project carries; when a
+visible imported STEP asset is unavailable, inspection records that `reason`
+(and reports `geometry_unavailable` when no carried body remains).
 `pcb.inspect_model_states` checks only package bindings and linked footprint
 defaults, so it lists such a footprint as `unbound`.
 
@@ -107,6 +108,11 @@ Press `0` for the isometric view and `2` to inspect the two parts underneath.
 [![Six resistors on the top face of a routed board](../book/images/board-3d-components.png)](../book/images/board-3d-components.png)
 [![R7 and R8 on the underside of the same board](../book/images/board-3d-components-bottom.png)](../book/images/board-3d-components-bottom.png)
 
+To check how quickly a large populated board appears and rotates, see the
+[3D board view diagnostics](../testing/performance-testing.md#3d-board-view-diagnostics).
+The offscreen probe times the first complete frame and camera orbit. A separate
+CPU report breaks down the work before upload.
+
 Unbound parts and packages marked as having no body leave the board visible.
 Use `pcb.inspect_model_states` to check missing records, unavailable files,
 hash mismatches or STEP reader failures. To bound memory, the viewer limits
@@ -114,6 +120,10 @@ each model to 500,000 triangles and all placed models to 1,000,000 triangles.
 If a placement exceeds the remaining budget, the viewer skips that whole
 occurrence. Models assigned to a package come first, so footprint defaults are
 left out before them. Headless snapshots still show the bare board.
+
+On desktop, use [**File → Export STEP…**](step-export.md) to take the board and
+its parts to a mechanical CAD program. Exported models keep their pose from this
+view and use their reference designators. Browser builds cannot export STEP.
 
 On desktop, **Recent projects** includes the primary board’s embedded STEP
 models in the thumbnail. Home skips linked models so that browsing recent files
@@ -217,6 +227,24 @@ openings). The substrate hides parts and pads behind it unless **Substrate** is
 hidden; cut-outs in the outline don't let a click through. Selection is view
 state only: it doesn't change the project or add an undo step. To select from
 3D, open a PCB Layout pane for the same board.
+
+## Model coverage
+
+In the desktop app, **Check models** in the 3D ribbon opens the **Models** panel under the Browser
+and reports the [3D model state](../design/3d-model-records.md#model-states) of
+each placed footprint on the shown board. The check runs
+`pcb.inspect_model_states` on a background worker, so reading library bytes and
+STEP files never blocks the editor. The panel counts footprints by state and
+lists each one without a usable body. When the check knows why, the reason
+appears on hover; `no_body` and `unbound` need none. An edit marks the result as
+changed since the check until **Check again**. The panel is hidden until opened,
+and Close gives its space back to the canvas and stops a check still running;
+reopening it shows the last result without checking again. The browser build does not offer the panel.
+
+Live MCP clients open it through the `toolbar:Models:Check models` target, check
+again with `render_models:check` and close it with `panel:Models:close`.
+`view.set_render_card` with `models` collapses it, and the render inspection
+reports `models_open`. Headless clients call `pcb.inspect_model_states` directly.
 
 ## Headless CLI and MCP snapshots
 

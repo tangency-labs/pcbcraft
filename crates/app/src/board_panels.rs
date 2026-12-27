@@ -57,6 +57,7 @@ impl PcbApp {
         let can_renumber = crate::board_renumber::source_available(&self.views.active);
         let state = &mut self.views.active.board;
         let browser_selection = state.probe_footprints();
+        let previous_hover = state.zones.browser_hover.take();
         let mut pick = None;
         let (browser, collapse, close) = if self.browser.open {
             self.views.active.panels[crate::workspace_panels::BROWSER].show_browser(
@@ -77,6 +78,7 @@ impl PcbApp {
                         self.views.active.filters,
                         &self.views.active.inspection,
                         &state.hidden_layers,
+                        Some(&mut state.zones),
                         can_close_project,
                         can_renumber,
                     );
@@ -85,6 +87,9 @@ impl PcbApp {
         } else {
             (Rect::NOTHING, false, false)
         };
+        if previous_hover != state.zones.browser_hover {
+            ui.ctx().request_repaint();
+        }
         if close {
             self.browser.open = false;
         }
@@ -161,6 +166,7 @@ impl PcbApp {
         let mut net_colors_visible = state.net_colors_visible();
         let mut net_names_visible = !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY);
         let mut dim_inactive = state.dim_inactive_layers();
+        let mut force_vectors = state.force_vectors_visible();
         let current_preset = state.view_preset.as_ref().and_then(|preset| preset.current(state, filters)).map(str::to_owned);
         let width = workspace::panels::card_width(area, false);
         let panel = &mut self.views.active.panels[crate::workspace_panels::LAYERS];
@@ -248,6 +254,14 @@ impl PcbApp {
                             }
                         },
                     );
+                    if target.has_accepted_connectivity() {
+                        pcbcraft_chrome::controls::named_checkbox(
+                            ui,
+                            &mut force_vectors,
+                            "Force vectors",
+                            format!("board_layers:{}:force_vectors", view_id.0),
+                        );
+                    }
                     ui.separator();
                     layer_groups(ui, target, state, view_id, &self.board_appearance, &mut color_pick)
                 },
@@ -264,6 +278,7 @@ impl PcbApp {
         state.set_net_names_visibility(net_names_visible);
         state.set_net_colors_visible(net_colors_visible);
         state.set_dim_inactive_layers(dim_inactive);
+        state.set_force_vectors_visible(force_vectors);
         if show_all || isolate {
             state.set_layer_visibility(target.layers().iter().map(|layer| layer.id.to_string()), isolate);
         }
@@ -328,6 +343,7 @@ impl PcbApp {
         let mut reference_pick = None;
         let mut net_rules = false;
         let mut via_net_pick = None;
+        let mut net_loop_change: Option<(uuid::Uuid, crate::board_appearance::NetLoopOverride)> = None;
         let mut outline_corners_pick: Option<crate::board_outline_corners::OpenRequest> = None;
         let mut decoupling_edit: Option<serde_json::Value> = None;
         let (properties, collapse, close) = if !state.properties_panel_hidden {
@@ -355,6 +371,18 @@ impl PcbApp {
                             && target.pad_properties(footprint, number).is_some()
                         {
                             copper_edit = crate::pad_properties::placed(ui, target, (footprint, number), unit, view_id, settings_enabled);
+                            if let Some(net) = selected_net {
+                                ui.separator();
+                                let mut mode = self.board_appearance.net_loop_override(target.target, net);
+                                let changed = ui
+                                    .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| {
+                                        net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:pad:net_loop_override", view_id.0))
+                                    })
+                                    .inner;
+                                if changed {
+                                    net_loop_change = Some((net, mode));
+                                }
+                            }
                             return;
                         }
                     }
@@ -440,18 +468,25 @@ impl PcbApp {
                             .max_height(pcbcraft_chrome::properties::form_body_height(area))
                             .show(ui, |ui| {
                                 ui.add_enabled_ui(settings_enabled && !state.editing_footprint(), |ui| {
-                                    if let Some(zone) =
-                                        target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()))
+                                    let zone = target.zones().iter().find(|zone| state.zones.selected.as_deref() == Some(&zone.id.to_string()));
+                                    let active_zone = zone.filter(|zone| target.zone_net_state(zone.net) == "active");
+                                    if let Some(zone) = zone
                                         && ui
-                                            .add_enabled_ui(target.zone_net_state(zone.net) == "active", |ui| {
-                                                pcbcraft_chrome::controls::button(ui, "Net color…")
-                                            })
+                                            .add_enabled_ui(active_zone.is_some(), |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
                                             .inner
                                             .clicked()
                                     {
                                         net_color_pick = Some((zone.net, zone.layers.first().copied()));
                                     }
-                                    crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision)
+                                    // Keep the zone's own fields visible before the optional net-wide override.
+                                    let edit = crate::board_zones::properties(ui, target, &mut state.zones, view_id, unit, revision);
+                                    if let Some(zone) = active_zone {
+                                        let mut mode = self.board_appearance.net_loop_override(target.target, zone.net);
+                                        if net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:zone:net_loop_override", view_id.0)) {
+                                            net_loop_change = Some((zone.net, mode));
+                                        }
+                                    }
+                                    edit
                                 })
                                 .inner
                             })
@@ -591,12 +626,23 @@ impl PcbApp {
                     }
                     if state.selection.is_empty()
                         && let Some(net) = selected_net
-                        && ui
+                    {
+                        if ui
                             .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| pcbcraft_chrome::controls::button(ui, "Net color…"))
                             .inner
                             .clicked()
-                    {
-                        net_color_pick = Some((net, None));
+                        {
+                            net_color_pick = Some((net, None));
+                        }
+                        let mut mode = self.board_appearance.net_loop_override(target.target, net);
+                        let changed = ui
+                            .add_enabled_ui(settings_enabled && !state.tracks.committing(), |ui| {
+                                net_loop_override_row(ui, &mut mode, &format!("board_properties:{}:net_loop_override", view_id.0))
+                            })
+                            .inner;
+                        if changed {
+                            net_loop_change = Some((net, mode));
+                        }
                     }
                     if !state.tracks.selected.is_empty() {
                         net_rules = ui
@@ -719,6 +765,13 @@ impl PcbApp {
             self.begin_board_net_color(view_id, net, layer);
             self.repaint_editors(ui.ctx());
         }
+        if let Some((net, mode)) = net_loop_change {
+            self.message = self.board_appearance.set_net_loop_override(target.target, net, mode).err();
+            if self.message.is_none() {
+                self.views.active.board.tracks.invalidate_preview_preparation();
+            }
+            self.repaint_editors(ui.ctx());
+        }
         if net_rules {
             self.begin_net_rules();
         }
@@ -733,6 +786,26 @@ impl PcbApp {
         cards[ROUTER] = self.router_settings_panel(ui, area, router_dock);
         Drawn { covered: [browser, layers, properties, cards[ROUTER], cards[NETS], cards[COMMENTS]], slots, cards }
     }
+}
+
+/// Per-net loop removal override selector shared by PCB Layout Properties and Net Rules.
+/// Overrides are saved in editor-local profile storage, not in the shared board file.
+pub(super) fn net_loop_override_row(ui: &mut Ui, mode: &mut crate::board_appearance::NetLoopOverride, automation_id: &str) -> bool {
+    use crate::board_appearance::NetLoopOverride;
+    ui.label("Loop removal").on_hover_text("Saved in this editor profile only; not stored in the board file.");
+    let changed = pcbcraft_chrome::menu::named_choice(
+        ui,
+        "Loop removal",
+        mode,
+        &[
+            (NetLoopOverride::Default, "default", "Follow global"),
+            (NetLoopOverride::RemoveLoops, "remove_loops", "Remove loops"),
+            (NetLoopOverride::AllowLoops, "allow_loops", "Allow loops"),
+        ],
+        automation_id,
+    );
+    ui.add(egui::Label::new(pcbcraft_chrome::shell::dim("Saved in this editor profile only; not stored in the board file.")).wrap());
+    changed
 }
 
 /// Show values supported by the model without inventing editable geometry or guessed dimensions.
