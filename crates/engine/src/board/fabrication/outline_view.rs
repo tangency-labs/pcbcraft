@@ -10,6 +10,7 @@ use crate::{
 };
 use serde::Serialize;
 use std::collections::BTreeMap;
+use uuid::Uuid;
 
 /// Overall dimensions are written to 0.01 mm, the usual precision of a fabrication drawing.
 const DIMENSION_DECIMALS: usize = 2;
@@ -34,6 +35,12 @@ pub struct OutlineView {
     pub width_mm: String,
     /// The overall height in millimeters, rounded to 0.01 mm.
     pub height_mm: String,
+    /// Source Board Outline layer UUID for each contour in `contours`.
+    #[serde(skip)]
+    pub(super) contour_layers: Vec<Uuid>,
+    /// Output-frame bounding box `[min, max]` for each contour in `contours`.
+    #[serde(skip)]
+    pub(super) contour_bounds: Vec<[Point; 2]>,
 }
 
 impl OutlineView {
@@ -47,8 +54,17 @@ impl OutlineView {
         };
         let mut arcs = BTreeMap::new();
         let mut contours = Vec::with_capacity(closed.len());
+        let mut contour_layers = Vec::with_capacity(closed.len());
+        let mut contour_bounds = Vec::with_capacity(closed.len());
         for (index, drawing) in closed.iter().enumerate() {
-            contours.push(drawing.points.iter().map(|p| frame.to_output(*p)).inspect(|p| include(*p)).collect());
+            let contour_first = frame.to_output(*drawing.points.first()?);
+            let (mut c_min, mut c_max) = (contour_first, contour_first);
+            let mut include_contour = |point: Point| {
+                c_min = Point { x_nm: c_min.x_nm.min(point.x_nm), y_nm: c_min.y_nm.min(point.y_nm) };
+                c_max = Point { x_nm: c_max.x_nm.max(point.x_nm), y_nm: c_max.y_nm.max(point.y_nm) };
+                include(point);
+            };
+            contours.push(drawing.points.iter().map(|p| frame.to_output(*p)).inspect(|p| include_contour(*p)).collect());
             if !drawing.arcs.is_empty() {
                 let edges = drawing
                     .arcs
@@ -57,13 +73,15 @@ impl OutlineView {
                         let start = drawing.points[arc.edge];
                         let end = drawing.points[(arc.edge + 1) % drawing.points.len()];
                         let [left, top, right, bottom] = arc_bounds(ArcEdge { center: arc.center, start, end, direction: arc.direction });
-                        include(frame.to_output(Point { x_nm: left, y_nm: top }));
-                        include(frame.to_output(Point { x_nm: right, y_nm: bottom }));
+                        include_contour(frame.to_output(Point { x_nm: left, y_nm: top }));
+                        include_contour(frame.to_output(Point { x_nm: right, y_nm: bottom }));
                         DrawingArc { center: frame.to_output(arc.center), ..*arc }
                     })
                     .collect();
                 arcs.insert(index, edges);
             }
+            contour_layers.push(drawing.layer);
+            contour_bounds.push([c_min, c_max]);
         }
         let (width_nm, height_nm) = (max.x_nm - min.x_nm, max.y_nm - min.y_nm);
         Some(Self {
@@ -75,6 +93,8 @@ impl OutlineView {
             height_nm,
             width_mm: mm(width_nm, DIMENSION_DECIMALS),
             height_mm: mm(height_nm, DIMENSION_DECIMALS),
+            contour_layers,
+            contour_bounds,
         })
     }
 }

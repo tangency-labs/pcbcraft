@@ -67,20 +67,23 @@ impl Ink {
     }
 }
 
-/// One shape with its use and owner.
+/// One shape with its use, owner and source board layer when authored on a specific layer UUID.
 #[derive(Clone, PartialEq)]
 pub(super) struct Item {
     /// The aperture function; `None` for a shape the Gerber layer leaves untagged.
     pub(super) function: Option<ApertureFunction>,
     pub(super) owner: Owner,
+    /// Specific board layer UUID for layer-keyed artwork, or `None` for shared surface/copper ink.
+    pub(super) layer: Option<Uuid>,
     pub(super) ink: Ink,
 }
 
-/// Shapes in drawing order, with the owner the next ones get.
+/// Shapes in drawing order, with the owner and optional source layer the next ones get.
 #[derive(Default)]
 pub(super) struct Record {
     items: Vec<Item>,
     pub(super) owner: Owner,
+    pub(super) layer: Option<Uuid>,
 }
 
 impl Record {
@@ -93,7 +96,7 @@ impl Record {
 
     /// Add one shape drawn for the current owner.
     pub(super) fn push(&mut self, function: Option<ApertureFunction>, ink: Ink) {
-        self.items.push(Item { function, owner: self.owner.clone(), ink });
+        self.items.push(Item { function, owner: self.owner.clone(), layer: self.layer, ink });
     }
 }
 

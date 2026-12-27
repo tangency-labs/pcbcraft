@@ -147,53 +147,12 @@ impl Part {
     ///
     /// `left_out` names the components the drawn build does not fit.
     fn new(view: BoardView<'_>, footprint: &FootprintView<'_>, fabrication: [Option<Uuid>; 2], left_out: &BTreeSet<String>) -> Self {
-        use super::super::definition::{AssemblyLabel, BodySource, FootprintDefinition, GraphicPurpose, ResolvedAssemblyLabel};
         let side = if footprint.bottom { Side::Back } else { Side::Front };
         let layer = fabrication[usize::from(footprint.bottom)];
-        let placement = view.placement(&footprint.id);
-        let definition = placement.and_then(|placed| view.project().board.definition_for(placed));
-        let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
-        let drawn = |purpose: GraphicPurpose| {
-            footprint
-                .graphics
-                .iter()
-                .filter(move |graphic| graphic.purpose == purpose && !graphic.reference)
-                .map(|graphic| (graphic.points.clone(), graphic.closed))
-        };
-        let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication)
-            .chain(footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)))
-            .collect();
-        let body = placement.zip(definition).and_then(|(placed, definition)| {
-            let pads = definition.pads.iter().map(|pad| placed.pad_overrides.get(&pad.number).unwrap_or(pad));
-            definition.body_with_fabrication_layer(layer.is_some(), pads)
-        });
-        match body {
-            Some((BodySource::Courtyard, _)) => outlines.extend(drawn(GraphicPurpose::Courtyard)),
-            Some((BodySource::Bounds, [min, max])) => {
-                let corners = [(min.x_nm, min.y_nm), (max.x_nm, min.y_nm), (max.x_nm, max.y_nm), (min.x_nm, max.y_nm)];
-                outlines.push((corners.map(|(x_nm, y_nm)| place(Point { x_nm, y_nm })).to_vec(), true));
-            }
-            Some((BodySource::Fabrication, _)) | None => {}
-        }
-        let legacy = ResolvedAssemblyLabel { position: Point { x_nm: 0, y_nm: 0 }, rotation: 0, size: AssemblyLabel::DEFAULT_SIZE };
-        let label = (!footprint.reference.is_empty()).then(|| {
-            let mut label = definition.map_or(legacy, |definition| definition.assembly_label());
-            if definition.is_some_and(|definition| definition.assembly_label.and_then(|label| label.position).is_none()) {
-                label.position = FootprintDefinition::body_centre_from(body);
-            }
-            // Counterclockwise on screen; board Y grows downward.
-            let rotation = if view.silkscreen().text_readability.flips_footprint_text(footprint.rotation, footprint.bottom, label.rotation) {
-                (label.rotation + 180) % 360
-            } else {
-                label.rotation
-            };
-            let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
-            let along = Point {
-                x_nm: label.position.x_nm + (1_000_000. * cos).round() as i64,
-                y_nm: label.position.y_nm - (1_000_000. * sin).round() as i64,
-            };
-            Label { text: footprint.reference.to_string(), at: place(label.position), toward: place(along), height_nm: label.size.height_nm }
-        });
+        let (mut outlines, label) = shared_assembly_part(view, footprint, layer.is_some());
+        outlines.extend(
+            footprint.user_graphics.iter().filter(|path| layer == Some(path.layer)).map(|path| (path.points.clone(), path.closed)),
+        );
         let fitted = !left_out.contains(&footprint.component);
         Self { side, outlines, label, fitted }
     }
@@ -206,22 +165,74 @@ impl Part {
         if self.fitted {
             return None;
         }
-        let shown: Vec<Point> = self.outlines.iter().flat_map(|(points, _)| points).copied().collect();
-        let points = match &self.label {
-            Some(label) if shown.is_empty() => vec![label.at],
-            _ => shown,
-        };
-        let (min, max) = points.iter().fold(None, |bounds: Option<(Point, Point)>, p| {
-            let (min, max) = bounds.unwrap_or((*p, *p));
-            let low = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
-            Some((low, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) }))
-        })?;
-        let grow = |low: i64, high: i64| if low == high { 1_000_000 } else { 0 };
-        let [x_margin, y_margin] = [grow(min.x_nm, max.x_nm), grow(min.y_nm, max.y_nm)];
-        let [left, top, right, bottom] = [min.x_nm - x_margin, min.y_nm - y_margin, max.x_nm + x_margin, max.y_nm + y_margin];
-        let corner = |x_nm, y_nm| Point { x_nm, y_nm };
-        Some([[corner(left, top), corner(right, bottom)], [corner(left, bottom), corner(right, top)]])
+        cross_lines(self.outlines.iter().flat_map(|(points, _)| points).copied(), self.label.as_ref().map(|label| label.at))
     }
+}
+
+/// The two diagonals crossing out an unfitted part around its shown points, or its label anchor.
+fn cross_lines(points: impl Iterator<Item = Point>, fallback: Option<Point>) -> Option<[[Point; 2]; 2]> {
+    let mut bounds = points.fold(None, |bounds: Option<(Point, Point)>, p| {
+        let (min, max) = bounds.unwrap_or((p, p));
+        let low = Point { x_nm: min.x_nm.min(p.x_nm), y_nm: min.y_nm.min(p.y_nm) };
+        Some((low, Point { x_nm: max.x_nm.max(p.x_nm), y_nm: max.y_nm.max(p.y_nm) }))
+    });
+    if bounds.is_none() {
+        bounds = fallback.map(|p| (p, p));
+    }
+    let (min, max) = bounds?;
+    let grow = |low: i64, high: i64| if low == high { 1_000_000 } else { 0 };
+    let [x_margin, y_margin] = [grow(min.x_nm, max.x_nm), grow(min.y_nm, max.y_nm)];
+    let [left, top, right, bottom] = [min.x_nm - x_margin, min.y_nm - y_margin, max.x_nm + x_margin, max.y_nm + y_margin];
+    let corner = |x_nm, y_nm| Point { x_nm, y_nm };
+    Some([[corner(left, top), corner(right, bottom)], [corner(left, bottom), corner(right, top)]])
+}
+
+/// Resolve shared assembly outlines (without layer-keyed `user_graphics`) and the assembly label
+/// for one footprint given whether its mounting-side Fabrication layer artwork is included.
+fn shared_assembly_part(view: BoardView<'_>, footprint: &FootprintView<'_>, has_fabrication_layer: bool) -> (Vec<(Vec<Point>, bool)>, Option<Label>) {
+    use super::super::definition::{AssemblyLabel, BodySource, FootprintDefinition, GraphicPurpose, ResolvedAssemblyLabel};
+    let placement = view.placement(&footprint.id);
+    let definition = placement.and_then(|placed| view.project().board.definition_for(placed));
+    let place = |local| placed_point(footprint.position, footprint.rotation, footprint.bottom, local);
+    let drawn = |purpose: GraphicPurpose| {
+        footprint
+            .graphics
+            .iter()
+            .filter(move |graphic| graphic.purpose == purpose && !graphic.reference)
+            .map(|graphic| (graphic.points.clone(), graphic.closed))
+    };
+    let mut outlines: Vec<_> = drawn(GraphicPurpose::Fabrication).collect();
+    let body = placement.zip(definition).and_then(|(placed, definition)| {
+        let pads = definition.pads.iter().map(|pad| placed.pad_overrides.get(&pad.number).unwrap_or(pad));
+        definition.body_with_fabrication_layer(has_fabrication_layer, pads)
+    });
+    match body {
+        Some((BodySource::Courtyard, _)) => outlines.extend(drawn(GraphicPurpose::Courtyard)),
+        Some((BodySource::Bounds, [min, max])) => {
+            let corners = [(min.x_nm, min.y_nm), (max.x_nm, min.y_nm), (max.x_nm, max.y_nm), (min.x_nm, max.y_nm)];
+            outlines.push((corners.map(|(x_nm, y_nm)| place(Point { x_nm, y_nm })).to_vec(), true));
+        }
+        Some((BodySource::Fabrication, _)) | None => {}
+    }
+    let legacy = ResolvedAssemblyLabel { position: Point { x_nm: 0, y_nm: 0 }, rotation: 0, size: AssemblyLabel::DEFAULT_SIZE };
+    let label = (!footprint.reference.is_empty()).then(|| {
+        let mut label = definition.map_or(legacy, |definition| definition.assembly_label());
+        if definition.is_some_and(|definition| definition.assembly_label.and_then(|label| label.position).is_none()) {
+            label.position = FootprintDefinition::body_centre_from(body);
+        }
+        let rotation = if view.silkscreen().text_readability.flips_footprint_text(footprint.rotation, footprint.bottom, label.rotation) {
+            (label.rotation + 180) % 360
+        } else {
+            label.rotation
+        };
+        let (sin, cos) = f64::from(rotation).to_radians().sin_cos();
+        let along = Point {
+            x_nm: label.position.x_nm + (1_000_000. * cos).round() as i64,
+            y_nm: label.position.y_nm - (1_000_000. * sin).round() as i64,
+        };
+        Label { text: footprint.reference.to_string(), at: place(label.position), toward: place(along), height_nm: label.size.height_nm }
+    });
+    (outlines, label)
 }
 
 /// Check the same nonempty labels as the drawing. A live duplicate is ambiguous even if
@@ -289,23 +300,78 @@ fn draw_parts(parts: &[Part], side: Side, page: &mut Page, scale: f64, cross_ink
     Ok(())
 }
 
+/// One placement prepared for print-set Fabrication layers: shared assembly outlines and labels
+/// stay separate from layer-keyed Fabrication `user_graphics`.
+struct PrintPart {
+    side: Side,
+    shared_with_layer: (Vec<(Vec<Point>, bool)>, Option<Label>),
+    shared_without_layer: (Vec<(Vec<Point>, bool)>, Option<Label>),
+    layer_artwork: Vec<(Uuid, Vec<Point>, bool)>,
+    fitted: bool,
+}
+
+impl PrintPart {
+    fn selected(&self, selected_layers: &[Uuid], default_layer: Option<Uuid>) -> (&[(Vec<Point>, bool)], Option<&Label>, Option<[[Point; 2]; 2]>) {
+        let has_default = default_layer.is_some_and(|id| selected_layers.contains(&id));
+        let (outlines, label) = if has_default { &self.shared_with_layer } else { &self.shared_without_layer };
+        let cross = (!self.fitted)
+            .then(|| {
+                let points = outlines
+                    .iter()
+                    .flat_map(|(pts, _)| pts)
+                    .chain(self.layer_artwork.iter().filter(|(id, _, _)| selected_layers.contains(id)).flat_map(|(_, pts, _)| pts))
+                    .copied();
+                cross_lines(points, label.as_ref().map(|label| label.at))
+            })
+            .flatten();
+        (outlines, label.as_ref(), cross)
+    }
+}
+
+/// Parameters for painting one Fabrication layer slot of a print-set page.
+pub(in crate::board) struct PrintLayer<'a> {
+    pub(in crate::board) side: Side,
+    pub(in crate::board) layer: Uuid,
+    pub(in crate::board) selected: &'a [Uuid],
+    pub(in crate::board) include_shared: bool,
+    pub(in crate::board) scale: f64,
+    pub(in crate::board) cross_ink: [u8; 3],
+}
+
 /// Measure and paint the same snapshot of the default build on print-set pages.
-pub(in crate::board) struct PrintParts(Vec<Part>);
+pub(in crate::board) struct PrintParts {
+    default_fabrication: [Option<Uuid>; 2],
+    parts: Vec<PrintPart>,
+}
 
 impl PrintParts {
-    pub(in crate::board) fn measure(&self, side: Side, scale: f64, page: &mut Page, mut include: impl FnMut(Point, f64)) -> Result<(), PdfError> {
-        for part in self.0.iter().filter(|part| part.side == side) {
-            for (points, _) in &part.outlines {
+    pub(in crate::board) fn measure(
+        &self,
+        side: Side,
+        selected_layers: &[Uuid],
+        scale: f64,
+        page: &mut Page,
+        mut include: impl FnMut(Point, f64),
+    ) -> Result<(), PdfError> {
+        let default_layer = self.default_fabrication[usize::from(side == Side::Back)];
+        for part in self.parts.iter().filter(|part| part.side == side) {
+            let (outlines, label, cross) = part.selected(selected_layers, default_layer);
+            for (points, _) in outlines {
                 for &point in points {
                     include(point, PART_WIDTH / 2.);
                 }
             }
-            if let Some(lines) = part.cross() {
+            for (_, points, _) in part.layer_artwork.iter().filter(|(id, _, _)| selected_layers.contains(id)) {
+                for &point in points {
+                    include(point, PART_WIDTH / 2.);
+                }
+            }
+            if let Some(lines) = cross {
                 for point in lines.into_iter().flatten() {
                     include(point, CROSS_WIDTH / 2.);
                 }
             }
-            if let Some(label) = &part.label {
+            if let Some(label) = label {
                 for point in label.corners(scale, page)? {
                     include(point, 0.);
                 }
@@ -316,13 +382,38 @@ impl PrintParts {
 
     pub(in crate::board) fn draw(
         &self,
-        side: Side,
+        target: PrintLayer<'_>,
         page: &mut Page,
-        scale: f64,
-        cross_ink: [u8; 3],
         map: impl Fn(Point) -> [f64; 2],
     ) -> Result<(), PdfError> {
-        draw_parts(&self.0, side, page, scale, cross_ink, map)
+        let default_layer = self.default_fabrication[usize::from(target.side == Side::Back)];
+        for part in self.parts.iter().filter(|part| part.side == target.side) {
+            let (outlines, label, cross) = part.selected(target.selected, default_layer);
+            if target.include_shared {
+                for (points, closed) in outlines {
+                    page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
+                }
+            }
+            for (_, points, closed) in part.layer_artwork.iter().filter(|(id, _, _)| *id == target.layer) {
+                page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
+            }
+            if target.include_shared {
+                if let Some(lines) = cross {
+                    page.set_ink(target.cross_ink);
+                    for line in lines {
+                        page.path(line.map(&map), CROSS_WIDTH, false, Fill::None);
+                    }
+                    page.set_ink([0; 3]);
+                }
+                if let Some(label) = label {
+                    let [at, toward] = [label.at, label.toward].map(&map);
+                    let angle = (toward[1] - at[1]).atan2(toward[0] - at[0]);
+                    let height = label.height(target.scale);
+                    page.text(at, height, angle, TextAlign::Middle, &label.text)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -342,7 +433,35 @@ impl BoardView<'_> {
 
     pub(in crate::board) fn print_parts(self) -> Result<PrintParts, CommandError> {
         self.check_assembly_labels()?;
-        Ok(PrintParts(self.assembly_parts(None)))
+        let layers = self.layers();
+        let default_fabrication = [Side::Front, Side::Back]
+            .map(|side| layers.iter().find(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id));
+        let fab_layers: [BTreeSet<Uuid>; 2] = [Side::Front, Side::Back].map(|side| {
+            layers.iter().filter(|layer| layer.purpose == LayerPurpose::Fabrication && layer.side == Some(side)).map(|layer| layer.id).collect()
+        });
+        let left_out: BTreeSet<_> =
+            self.project().components().filter(|part| part.metadata.attributes.do_not_populate).map(PartInstance::id).collect();
+        let parts = self
+            .footprints()
+            .map(|footprint| {
+                let side = if footprint.bottom { Side::Back } else { Side::Front };
+                let allowed = &fab_layers[usize::from(footprint.bottom)];
+                let layer_artwork = footprint
+                    .user_graphics
+                    .iter()
+                    .filter(|path| allowed.contains(&path.layer))
+                    .map(|path| (path.layer, path.points.clone(), path.closed))
+                    .collect();
+                PrintPart {
+                    side,
+                    shared_with_layer: shared_assembly_part(self, &footprint, true),
+                    shared_without_layer: shared_assembly_part(self, &footprint, false),
+                    layer_artwork,
+                    fitted: !left_out.contains(&footprint.component),
+                }
+            })
+            .collect();
+        Ok(PrintParts { default_fabrication, parts })
     }
 
     /// Every placement as the assembly drawing prints it, in placement order.

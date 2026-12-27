@@ -855,3 +855,287 @@ fn invalid_sets_and_oversized_ratios_are_refused() {
     let objects = objects(&bytes);
     assert!(objects[kids(&objects)[0] - 1].contains("/MediaBox [0 0 612.00000 792.00000]"), "Letter portrait");
 }
+
+/// Separate same-side silkscreen and mask UUIDs keep their own drawings and extents across pages
+/// and around intervening copper without repainting shared artwork or leaking another layer's overhang.
+#[test]
+fn same_side_silkscreen_and_mask_layers_stay_separate_across_pages_and_copper() {
+    let (mut s, layers) = board_with_parts(wide, [20_000_000, 40_000_000]);
+    let setup = view(&s)
+        .setup()
+        .unwrap()
+        .with_added_technical_layer("Extra silkscreen".into(), LayerPurpose::Silkscreen, Some(Side::Front))
+        .unwrap()
+        .with_added_technical_layer("Extra mask".into(), LayerPurpose::Mask, Some(Side::Front))
+        .unwrap();
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    let all = view(&s).layers();
+    let silk_a = layers.silk;
+    let silk_b = all.iter().find(|l| l.purpose == LayerPurpose::Silkscreen && l.side == Some(Side::Front) && l.id != silk_a).unwrap().id;
+    let masks: Vec<_> = all.iter().filter(|l| l.purpose == LayerPurpose::Mask && l.side == Some(Side::Front)).map(|l| l.id).collect();
+    assert_eq!(masks.len(), 2);
+    let (mask_a, mask_b) = (masks[0], masks[1]);
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    // Mark A inside the board (0.25 mm stroke); overhanging mark B at x = EDGE (0.40 mm stroke).
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":silk_a,"points":[p(30_000_000,10_000_000),p(40_000_000,10_000_000)],"closed":false,"stroke_nm":250_000}));
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":silk_b,"points":[p(EDGE,10_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":400_000}));
+    // Same isolation check for two front mask layers: mark_b overhangs while mark_a stays inside.
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":mask_a,"points":[p(30_000_000,15_000_000),p(40_000_000,15_000_000)],"closed":false,"stroke_nm":300_000}));
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":mask_b,"points":[p(EDGE,15_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":450_000}));
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut content = json!({"name":"Split silk","pages":[
+        {"id":"00000000-0000-4000-8000-0000000000c1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[silk_a],"side":"top","scale":"1:1","title_block":{"title":"Silk A"}},
+        {"id":"00000000-0000-4000-8000-0000000000c2","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[silk_b],"side":"top","scale":"fit","title_block":{"title":"Silk B"}},
+        {"id":"00000000-0000-4000-8000-0000000000c3","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[silk_a,layers.front,silk_b],"side":"top","scale":"fit","title_block":{"title":"Silk sandwich"}},
+        {"id":"00000000-0000-4000-8000-0000000000c4","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[mask_a],"side":"top","scale":"1:1","title_block":{"title":"Mask A"}},
+        {"id":"00000000-0000-4000-8000-0000000000c5","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[mask_b],"side":"top","scale":"fit","title_block":{"title":"Mask B"}}
+    ]});
+    set(&mut s, ID, &content).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    // Overhang on silk_b and mask_b neither shrinks nor rejects silk_a and mask_a at 1:1.
+    close(reply["pages"][0]["paper_per_board"].as_f64().unwrap(), 1.0, "silk A stays 1:1");
+    assert!(reply["pages"][1]["paper_per_board"].as_f64().unwrap() < 1.0, "silk B shrinks for overhang");
+    close(reply["pages"][3]["paper_per_board"].as_f64().unwrap(), 1.0, "mask A stays 1:1");
+    assert!(reply["pages"][4]["paper_per_board"].as_f64().unwrap() < 1.0, "mask B shrinks for overhang");
+
+    let parts = objects(&bytes);
+    let pages = kids(&parts);
+    let has_stroke = |paths: &[Painted], width_mm: f64, scale: f64| {
+        paths.iter().any(|path| (path.width - width_mm * POINTS_PER_MM * scale).abs() < 1e-3 && path.points.len() == 2)
+    };
+    let page_a = painted(&parts, pages[0]);
+    assert!(has_stroke(&page_a, 0.25, 1.0), "silk A includes mark A");
+    assert!(!has_stroke(&page_a, 0.40, 1.0), "silk A excludes mark B");
+
+    let scale_b = reply["pages"][1]["paper_per_board"].as_f64().unwrap();
+    let page_b = painted(&parts, pages[1]);
+    assert!(has_stroke(&page_b, 0.40, scale_b), "silk B includes mark B");
+    assert!(!has_stroke(&page_b, 0.25, scale_b), "silk B excludes mark A");
+
+    // On [silk_a, front_copper, silk_b], mark A is painted only before copper, mark B only after,
+    // and shared footprint silkscreen is not repainted after copper.
+    let scale_sandwich = reply["pages"][2]["paper_per_board"].as_f64().unwrap();
+    let sandwich = painted(&parts, pages[2]);
+    let red = ink([200, 30, 30]);
+    let first_copper = sandwich.iter().position(|path| path.ink == red).unwrap();
+    let last_copper = sandwich.iter().rposition(|path| path.ink == red).unwrap();
+    let before = &sandwich[..first_copper];
+    let after_before_outline = &sandwich[last_copper + 1..sandwich.len() - 2];
+    assert!(has_stroke(before, 0.25, scale_sandwich), "mark A before copper");
+    assert!(!has_stroke(before, 0.40, scale_sandwich), "mark B not before copper");
+    assert_eq!(after_before_outline.len(), 1, "only mark B paints after copper, no repainted silk A or shared silk: {after_before_outline:?}");
+    assert!(has_stroke(after_before_outline, 0.40, scale_sandwich), "mark B after copper");
+
+    let page_mask_a = painted(&parts, pages[3]);
+    assert!(has_stroke(&page_mask_a, 0.30, 1.0), "mask A includes mark A");
+    assert!(!has_stroke(&page_mask_a, 0.45, 1.0), "mask A excludes mark B");
+    let scale_mask_b = reply["pages"][4]["paper_per_board"].as_f64().unwrap();
+    let page_mask_b = painted(&parts, pages[4]);
+    assert!(has_stroke(&page_mask_b, 0.45, scale_mask_b), "mask B includes mark B");
+    assert!(!has_stroke(&page_mask_b, 0.30, scale_mask_b), "mask B excludes mark A");
+
+    // Asking 1:1 for silk_b fails on page 2 while page 1 stayed valid.
+    content["pages"][1]["scale"] = json!("1:1");
+    set(&mut s, ID, &content).unwrap();
+    let err = export(&mut s, ID).unwrap_err().to_string();
+    assert!(err.contains("page 2 at 1:1"), "{err}");
+}
+
+/// Selected Fabrication layers draw their own stroked board drawings and layer-specific footprint
+/// artwork by UUID alongside shared assembly outlines and readable references, without substituting
+/// another same-side Fabrication layer's graphics or extents.
+#[test]
+fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
+    use crate::{
+        board::user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose},
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let (mut s, layers) = board_with_parts(wide, [20_000_000, 40_000_000]);
+    let setup = view(&s)
+        .setup()
+        .unwrap()
+        .with_added_technical_layer("Extra fabrication".into(), LayerPurpose::Fabrication, Some(Side::Front))
+        .unwrap();
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    // Add distinctive footprint layer_artwork on the mounting Fabrication layer (resolves to the first front Fabrication UUID).
+    let mut snapshot = s.snapshot().unwrap();
+    let board_data = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    for definition in board_data.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Mounting },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: Point { x_nm: -4_000_000, y_nm: -3_000_000 }, max: Point { x_nm: 4_000_000, y_nm: 3_000_000 } },
+                stroke_nm: 100_000,
+                fill: Fill::None,
+            },
+        });
+    }
+    s.open_snapshot(snapshot);
+
+    let fabs: Vec<_> = view(&s).layers().into_iter().filter(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front)).map(|l| l.id).collect();
+    assert_eq!(fabs.len(), 2);
+    let (fab_primary, fab_secondary) = (fabs[0], fabs[1]);
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    // Distinctive 0.35 mm stroke inside board on primary; overhanging 0.50 mm stroke on secondary.
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":fab_primary,"points":[p(50_000_000,10_000_000),p(70_000_000,10_000_000)],"closed":false,"stroke_nm":350_000}));
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":fab_secondary,"points":[p(EDGE,5_000_000),p(EDGE,25_000_000)],"closed":false,"stroke_nm":500_000}));
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut content = json!({"name":"Fab layers","pages":[
+        {"id":"00000000-0000-4000-8000-0000000000d1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[fab_primary],"side":"top","scale":"1:1","title_block":{"title":"Primary fab"}},
+        {"id":"00000000-0000-4000-8000-0000000000d2","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[fab_secondary],"side":"top","scale":"fit","title_block":{"title":"Secondary fab"}},
+        {"id":"00000000-0000-4000-8000-0000000000d3","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":[fab_primary,layers.front,fab_secondary],"side":"top","scale":"fit","title_block":{"title":"Both fabs"}}
+    ]});
+    set(&mut s, ID, &content).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    close(reply["pages"][0]["paper_per_board"].as_f64().unwrap(), 1.0, "primary fab stays 1:1");
+    assert!(reply["pages"][1]["paper_per_board"].as_f64().unwrap() < 1.0, "secondary fab shrinks for its own overhanging stroke");
+
+    let parts = objects(&bytes);
+    let pages = kids(&parts);
+    let has_stroke = |paths: &[Painted], width_mm: f64, scale: f64| {
+        paths.iter().any(|path| (path.width - width_mm * POINTS_PER_MM * scale).abs() < 1e-3 && path.points.len() == 2)
+    };
+    let has_art_rect = |paths: &[Painted], scale: f64| {
+        paths.iter().any(|path| {
+            (path.width - 0.5).abs() < 1e-3
+                && (extent(&path.points)[0] - 8. * POINTS_PER_MM * scale).abs() < 0.05
+                && (extent(&path.points)[1] - 6. * POINTS_PER_MM * scale).abs() < 0.05
+        })
+    };
+
+    // Page 1: primary fab has its 0.35 mm stroke, its 8x6 mm footprint layer_artwork, and R1; no secondary stroke.
+    let p1 = painted(&parts, pages[0]);
+    assert!(has_stroke(&p1, 0.35, 1.0), "primary fab board stroke present: {p1:?}");
+    assert!(!has_stroke(&p1, 0.50, 1.0), "secondary fab board stroke absent on primary page");
+    assert!(has_art_rect(&p1, 1.0), "primary fab footprint layer_artwork present");
+    assert!(text_runs(&parts, pages[0]).iter().any(|(text, _)| text == "R1"));
+
+    // Page 2: secondary fab has its 0.50 mm stroke and shared R1, but neither primary's 0.35 mm stroke nor primary's 8x6 mm layer_artwork.
+    let s2 = reply["pages"][1]["paper_per_board"].as_f64().unwrap();
+    let p2 = painted(&parts, pages[1]);
+    assert!(has_stroke(&p2, 0.50, s2), "secondary fab board stroke present: {p2:?}");
+    assert!(!has_stroke(&p2, 0.35, s2), "primary fab board stroke absent on secondary page");
+    assert!(!has_art_rect(&p2, s2), "primary fab footprint layer_artwork absent on secondary page");
+    assert!(text_runs(&parts, pages[1]).iter().any(|(text, _)| text == "R1"));
+
+    // Page 3: [fab_primary, front_copper, fab_secondary] draws primary before copper, secondary after copper, and R1 once.
+    let s3 = reply["pages"][2]["paper_per_board"].as_f64().unwrap();
+    let p3 = painted(&parts, pages[2]);
+    let red = ink([200, 30, 30]);
+    let first_copper = p3.iter().position(|path| path.ink == red).unwrap();
+    let last_copper = p3.iter().rposition(|path| path.ink == red).unwrap();
+    assert!(has_stroke(&p3[..first_copper], 0.35, s3), "primary stroke before copper");
+    assert!(!has_stroke(&p3[..first_copper], 0.50, s3), "secondary stroke not before copper");
+    let after = &p3[last_copper + 1..p3.len() - 2];
+    assert_eq!(after.len(), 1, "only secondary stroke paints after copper: {after:?}");
+    assert!(has_stroke(after, 0.50, s3), "secondary stroke after copper");
+    assert_eq!(text_runs(&parts, pages[2]).iter().filter(|(text, _)| text == "R1").count(), 1);
+
+    // Asking 1:1 for secondary fab is refused because its 0.50 mm stroke overhangs x = EDGE.
+    content["pages"][1]["scale"] = json!("1:1");
+    set(&mut s, ID, &content).unwrap();
+    let err = export(&mut s, ID).unwrap_err().to_string();
+    assert!(err.contains("page 2 at 1:1"), "{err}");
+}
+
+/// Explicit Outline layers measure and paint only their own contours at their exact positions in
+/// layer order, while pages omitting Outline still draw the full board profile last.
+#[test]
+fn explicit_outline_layers_draw_and_measure_only_chosen_contours() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Outlines","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let setup = view(&s)
+        .setup()
+        .unwrap()
+        .with_added_technical_layer("Inner outline".into(), LayerPurpose::Outline, None)
+        .unwrap()
+        .with_added_technical_layer("Empty outline".into(), LayerPurpose::Outline, None)
+        .unwrap();
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    let all = view(&s).layers();
+    let outline_a = all.iter().find(|l| l.name == "Board Outline").unwrap().id;
+    let outline_b = all.iter().find(|l| l.name == "Inner outline").unwrap().id;
+    let outline_empty = all.iter().find(|l| l.name == "Empty outline").unwrap().id;
+    let [front, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    // Outer contour on A is 280 x 40 mm (too wide for A4 landscape at 1:1); inner loop on B is 20 x 20 mm (fits 1:1).
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":outline_a,"closed":true,"points":[p(0,0),p(280_000_000,0),p(280_000_000,40_000_000),p(0,40_000_000)]}));
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":outline_b,"closed":true,"points":[p(10_000_000,10_000_000),p(30_000_000,10_000_000),p(30_000_000,30_000_000),p(10_000_000,30_000_000)]}));
+    add_resistor(&mut s, 0, Point { x_nm: 20_000_000, y_nm: 20_000_000 }, "front");
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let content = json!({"name":"Outline split","pages":[
+        {"id":"00000000-0000-4000-8000-0000000000e1","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[outline_b],"side":"top","scale":"1:1","title_block":{"title":"Inner only"}},
+        {"id":"00000000-0000-4000-8000-0000000000e2","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[outline_a],"side":"top","scale":"fit","title_block":{"title":"Outer only"}},
+        {"id":"00000000-0000-4000-8000-0000000000e3","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[outline_a,front,outline_b],"side":"top","scale":"fit","title_block":{"title":"Sandwich"}},
+        {"id":"00000000-0000-4000-8000-0000000000e4","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[front],"side":"top","scale":"fit","title_block":{"title":"Omitted outline"}}
+    ]});
+    set(&mut s, ID, &content).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    let parts = objects(&bytes);
+    let pages = kids(&parts);
+    let black = ink([0; 3]);
+    let red = ink([200, 30, 30]);
+    let outline_w = 0.18 * POINTS_PER_MM;
+
+    // Page 1: [outline_b] fits at 1:1 (unaffected by 280 mm outline_a) and paints only the 20 x 20 mm contour.
+    close(reply["pages"][0]["paper_per_board"].as_f64().unwrap(), 1.0, "inner outline at 1:1");
+    let p1 = painted(&parts, pages[0]);
+    let p1_outlines: Vec<_> = p1[..p1.len() - 1].iter().filter(|p| p.ink == black && (p.width - outline_w).abs() < 1e-3).collect();
+    assert_eq!(p1_outlines.len(), 1, "only contour B drawn: {p1_outlines:?}");
+    let [w1, h1] = extent(&p1_outlines[0].points);
+    close(w1, 20. * POINTS_PER_MM, "contour B width");
+    close(h1, 20. * POINTS_PER_MM, "contour B height");
+
+    // Page 2: [outline_a] fits 280 x 40 mm and paints only contour A.
+    let s2 = reply["pages"][1]["paper_per_board"].as_f64().unwrap();
+    assert!(s2 < 1.0, "280 mm contour A scales below 1:1");
+    let p2 = painted(&parts, pages[1]);
+    let p2_outlines: Vec<_> = p2[..p2.len() - 1].iter().filter(|p| p.ink == black && (p.width - outline_w).abs() < 1e-3).collect();
+    assert_eq!(p2_outlines.len(), 1, "only contour A drawn: {p2_outlines:?}");
+    close(extent(&p2_outlines[0].points)[0], 280. * POINTS_PER_MM * s2, "contour A width");
+
+    // Page 3: [outline_a, front, outline_b] paints contour A before copper and contour B after copper, once each.
+    let s3 = reply["pages"][2]["paper_per_board"].as_f64().unwrap();
+    let p3 = painted(&parts, pages[2]);
+    let first_copper = p3.iter().position(|p| p.ink == red).unwrap();
+    let last_copper = p3.iter().rposition(|p| p.ink == red).unwrap();
+    let before: Vec<_> = p3[..first_copper].iter().filter(|p| p.ink == black && (p.width - outline_w).abs() < 1e-3).collect();
+    let after: Vec<_> = p3[last_copper + 1..p3.len() - 1].iter().filter(|p| p.ink == black && (p.width - outline_w).abs() < 1e-3).collect();
+    assert_eq!(before.len(), 1, "contour A once before copper: {before:?}");
+    assert_eq!(after.len(), 1, "contour B once after copper: {after:?}");
+    close(extent(&before[0].points)[0], 280. * POINTS_PER_MM * s3, "contour A before copper");
+    close(extent(&after[0].points)[0], 20. * POINTS_PER_MM * s3, "contour B after copper");
+
+    // Page 4: [front] omits Outline, so implicit fallback paints both contours last after copper.
+    let p4 = painted(&parts, pages[3]);
+    let last_copper = p4.iter().rposition(|p| p.ink == red).unwrap();
+    let after: Vec<_> = p4[last_copper + 1..p4.len() - 1].iter().filter(|p| p.ink == black && (p.width - outline_w).abs() < 1e-3).collect();
+    assert_eq!(after.len(), 2, "implicit fallback draws both contours last: {after:?}");
+
+    // Selecting an Outline layer with no closed contour is refused without partial output.
+    let mut empty_set = content;
+    empty_set["pages"] = json!([
+        {"id":"00000000-0000-4000-8000-0000000000e5","board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[outline_empty],"side":"top","scale":"fit","title_block":{"title":"Empty"}}
+    ]);
+    set(&mut s, ID, &empty_set).unwrap();
+    let err = export(&mut s, ID).unwrap_err().to_string();
+    assert!(err.contains("page 1") && err.contains("no closed Board Outline"), "{err}");
+}

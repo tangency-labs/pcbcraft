@@ -13,6 +13,9 @@ use crate::{
     CommandError, Session,
     board::{
         arc::Direction,
+        assembly::drawing::PrintLayer,
+        drawing::Drawing,
+        origin::Frame,
         output_recipe::{Content as Recipe, Units},
         print_set::{Mode, Orientation, PageSide, PrintSet, PrintedPage, PrintedSet, Scale},
         setup::{Layer, LayerPurpose, Side},
@@ -25,7 +28,10 @@ use crate::{
         pdf::{Bookmark, Document, Page},
     },
 };
-use std::f64::consts::{PI, TAU};
+use std::{
+    collections::BTreeMap,
+    f64::consts::{PI, TAU},
+};
 use uuid::Uuid;
 
 const MARGIN: f64 = 36.;
@@ -147,21 +153,79 @@ impl Artwork {
         }
     }
 
-    fn draw(self, page: &mut Page, view: &View) {
+    fn draw(&self, page: &mut Page, view: &View) {
         let map = |point| view.map(point);
         match self {
-            Self::Stroke(mut points, width) => {
-                if let [only] = points[..] {
-                    points.push(only);
-                }
-                if !points.is_empty() {
-                    page.path(points.into_iter().map(map), view.width(width), false, Fill::None);
-                }
-            }
-            Self::Grown(points, width) => page.path(points.into_iter().map(map), view.width(width), true, Fill::Solid),
-            Self::Area(rings) => page.area(rings.into_iter().map(|points| points.into_iter().map(map).collect())),
+            Self::Stroke(points, width) => match points.as_slice() {
+                [] => {}
+                [only] => page.path([*only, *only].into_iter().map(map), view.width(*width), false, Fill::None),
+                points => page.path(points.iter().copied().map(map), view.width(*width), false, Fill::None),
+            },
+            Self::Grown(points, width) => page.path(points.iter().copied().map(map), view.width(*width), true, Fill::Solid),
+            Self::Area(rings) => page.area(rings.iter().map(|points| points.iter().copied().map(map).collect())),
         }
     }
+}
+
+/// Convert one stroked board drawing into output-frame vector artwork, preserving circular arcs.
+fn drawing_artwork(drawing: &Drawing, frame: Frame) -> Vec<Artwork> {
+    let width = drawing.stroke_nm.unwrap_or(super::OUTLINE_NM).max(1);
+    let Some(&first) = drawing.points.first() else { return Vec::new() };
+    let to_out = |point: Point| at(frame.to_output(point));
+    if drawing.arcs.is_empty() {
+        let mut points: Vec<_> = drawing.points.iter().copied().map(to_out).collect();
+        if drawing.closed {
+            points.push(to_out(first));
+        }
+        return vec![Artwork::Stroke(points, width)];
+    }
+    let count = if drawing.closed { drawing.points.len() } else { drawing.points.len().saturating_sub(1) };
+    let mut out = Vec::with_capacity(count);
+    for edge in 0..count {
+        let start = to_out(drawing.points[edge]);
+        let end = to_out(drawing.points[(edge + 1) % drawing.points.len()]);
+        if let Some(arc) = drawing.arcs.iter().find(|arc| arc.edge == edge) {
+            let mut points = vec![start];
+            points.extend(arc_points(start, end, to_out(arc.center), arc.direction == Direction::Clockwise));
+            out.push(Artwork::Stroke(points, width));
+        } else {
+            out.push(Artwork::Stroke(vec![start, end], width));
+        }
+    }
+    out
+}
+
+/// Extend an optional output-frame bounding box with `[low, high]`.
+fn include_box(bounds: &mut Option<([f64; 2], [f64; 2])>, low: [f64; 2], high: [f64; 2]) {
+    *bounds = Some(match *bounds {
+        Some((a, b)) => ([a[0].min(low[0]), a[1].min(low[1])], [b[0].max(high[0]), b[1].max(high[1])]),
+        None => (low, high),
+    });
+}
+
+/// Include one artwork's stroke/fill extents into an optional bounding box.
+fn include_artwork(bounds: &mut Option<([f64; 2], [f64; 2])>, art: &Artwork) {
+    let (mut low, mut high) = bounds.unwrap_or(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]));
+    art.include(&mut low, &mut high);
+    if low[0].is_finite() && high[0].is_finite() {
+        *bounds = Some((low, high));
+    }
+}
+
+/// Precomputed bounds for one plotted surface, keeping shared process artwork distinct from
+/// layer-keyed drawings so selecting one layer UUID never measures another layer's ink.
+struct PlotBounds {
+    surface: Surface,
+    shared: Option<([f64; 2], [f64; 2])>,
+    by_layer: BTreeMap<Uuid, ([f64; 2], [f64; 2])>,
+}
+
+/// One flattened Board Outline contour with its source Outline layer UUID and exact bounds.
+struct OutlineContour {
+    layer: Uuid,
+    points: Vec<[f64; 2]>,
+    low: [f64; 2],
+    high: [f64; 2],
 }
 
 /// One aperture flashed at `center`.
@@ -359,25 +423,69 @@ impl BoardView<'_> {
         let copper_faces = self.setup().map_or([None, None], aperture_copper_faces);
         let pdf = |error: PdfError| CommandError::Unavailable(error.to_string());
 
-        let min = at(outline.min);
-        let max = at(outline.max);
-        // Measure once per plot, not once per page or assembly fit iteration.
-        let plot_bounds: Vec<_> = plots
+        let frame = fabrication.origin.frame();
+        // Flatten each outline contour once with its source Outline layer UUID and exact bounds.
+        let outline_contours: Vec<OutlineContour> = outline
+            .contours
             .iter()
-            .map(|plot| {
-                let (mut low, mut high) = (min, max);
-                for item in &plot.items {
-                    artwork(&item.ink).include(&mut low, &mut high);
+            .enumerate()
+            .map(|(contour_index, contour)| {
+                let arcs = outline.arcs.get(&contour_index);
+                let mut points = Vec::new();
+                for (edge, &start) in contour.iter().enumerate() {
+                    points.push(at(start));
+                    if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
+                        let end = contour[(edge + 1) % contour.len()];
+                        let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
+                        curve.pop();
+                        points.extend(curve);
+                    }
                 }
-                (plot.surface, low, high)
+                let [c_min, c_max] = outline.contour_bounds[contour_index];
+                OutlineContour { layer: outline.contour_layers[contour_index], points, low: at(c_min), high: at(c_max) }
             })
             .collect();
+        // Measure once per plot, keeping shared process artwork distinct from layer-keyed items.
+        let plot_bounds: Vec<PlotBounds> = plots
+            .iter()
+            .map(|plot| {
+                let mut shared = None;
+                let mut by_layer: BTreeMap<Uuid, Option<([f64; 2], [f64; 2])>> = BTreeMap::new();
+                for item in &plot.items {
+                    let art = artwork(&item.ink);
+                    match item.layer {
+                        Some(layer_id) => include_artwork(by_layer.entry(layer_id).or_default(), &art),
+                        None => include_artwork(&mut shared, &art),
+                    }
+                }
+                let by_layer = by_layer.into_iter().filter_map(|(id, bounds)| bounds.map(|b| (id, b))).collect();
+                PlotBounds { surface: plot.surface, shared, by_layer }
+            })
+            .collect();
+        // Collect board drawings authored on any selected Fabrication layer UUID.
+        let mut fab_drawings: BTreeMap<Uuid, Vec<Artwork>> = BTreeMap::new();
+        let mut fab_bounds: BTreeMap<Uuid, ([f64; 2], [f64; 2])> = BTreeMap::new();
+        let selected_fab_ids: std::collections::BTreeSet<Uuid> =
+            pages.iter().flatten().filter(|(_, draw)| matches!(draw, Drawn::Assembly(_))).map(|(layer, _)| layer.id).collect();
+        if !selected_fab_ids.is_empty() {
+            for drawing in self.drawings().into_iter().filter(|drawing| selected_fab_ids.contains(&drawing.layer)) {
+                let items = drawing_artwork(&drawing, frame);
+                let mut entry_bounds = fab_bounds.get(&drawing.layer).copied();
+                for art in &items {
+                    include_artwork(&mut entry_bounds, art);
+                }
+                if let Some(bounds) = entry_bounds {
+                    fab_bounds.insert(drawing.layer, bounds);
+                }
+                fab_drawings.entry(drawing.layer).or_default().extend(items);
+            }
+        }
         let project = &self.project().name;
         let one_line = |text: &str| -> String { text.replace(['\r', '\n'], " ") };
         let total = content.pages.len();
 
-        let parts = pages.iter().flatten().any(|(_, layer)| matches!(layer, Drawn::Assembly(_))).then(|| self.print_parts()).transpose()?;
-        let output = |point| at(fabrication.origin.frame().to_output(point));
+        let parts = (!selected_fab_ids.is_empty()).then(|| self.print_parts()).transpose()?;
+        let output = |point| at(frame.to_output(point));
         let mut document = Document::new();
         let mut printed = Vec::with_capacity(total);
         for (index, (spec, resolved)) in content.pages.iter().zip(&pages).enumerate() {
@@ -387,32 +495,67 @@ impl BoardView<'_> {
             let area_max = [paper[0] - MARGIN, paper[1] - MARGIN];
             let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
             let weight = f64::from(spec.presentation.line_weight_nm) * POINTS_PER_NM;
-            let (mut min, mut max) = (min, max);
-            for &(surface, low, high) in &plot_bounds {
-                if resolved.iter().any(|(_, layer)| *layer == Drawn::Plot(surface)) {
-                    for axis in 0..2 {
-                        min[axis] = min[axis].min(low[axis]);
-                        max[axis] = max[axis].max(high[axis]);
+            let explicit_outline = resolved.iter().any(|(_, layer)| *layer == Drawn::Outline);
+            let mut extent: Option<([f64; 2], [f64; 2])> = None;
+            if explicit_outline {
+                for (layer, _) in resolved.iter().filter(|(_, drawn)| *drawn == Drawn::Outline) {
+                    for contour in outline_contours.iter().filter(|contour| contour.layer == layer.id) {
+                        include_box(&mut extent, contour.low, contour.high);
                     }
                 }
+                if extent.is_none() {
+                    return Err(CommandError::Unavailable(format!(
+                        "Print set page {number} selects an Outline layer with no closed Board Outline."
+                    )));
+                }
+            } else {
+                include_box(&mut extent, at(outline.min), at(outline.max));
             }
+            for (layer, drawn) in resolved {
+                match drawn {
+                    Drawn::Plot(surface) => {
+                        if let Some(bounds) = plot_bounds.iter().find(|entry| entry.surface == *surface) {
+                            if let Some((low, high)) = bounds.shared {
+                                include_box(&mut extent, low, high);
+                            }
+                            if let Some(&(low, high)) = bounds.by_layer.get(&layer.id) {
+                                include_box(&mut extent, low, high);
+                            }
+                        }
+                    }
+                    Drawn::Assembly(_) => {
+                        if let Some(&(low, high)) = fab_bounds.get(&layer.id) {
+                            include_box(&mut extent, low, high);
+                        }
+                    }
+                    Drawn::Outline => {}
+                }
+            }
+            let (min, max) = extent.expect("page has either explicit or implicit closed outline bounds");
             let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
+            let selected_fab = |side: Side| -> Vec<Uuid> {
+                resolved.iter().filter(|(_, drawn)| *drawn == Drawn::Assembly(side)).map(|(layer, _)| layer.id).collect()
+            };
+            let front_fab = selected_fab(Side::Front);
+            let back_fab = selected_fab(Side::Back);
             // Body pens and the minimum label height are fixed in paper points. Measure at
             // the candidate scale, in the same output frame as the board outline.
             let mut measure = Page::new(paper);
             let mut bounds = |scale: f64| {
                 let (mut low, mut high) = (min, max);
-                for (_, layer) in resolved {
-                    if let (Some(parts), Drawn::Assembly(side)) = (&parts, layer) {
-                        parts
-                            .measure(*side, scale, &mut measure, |point, radius| {
-                                let xy = output(point);
-                                for axis in 0..2 {
-                                    low[axis] = low[axis].min(xy[axis] - radius / scale);
-                                    high[axis] = high[axis].max(xy[axis] + radius / scale);
-                                }
-                            })
-                            .map_err(pdf)?;
+                if let Some(parts) = &parts {
+                    for (side, fab_layers) in [(Side::Front, &front_fab), (Side::Back, &back_fab)] {
+                        if !fab_layers.is_empty() {
+                            parts
+                                .measure(side, fab_layers, scale, &mut measure, |point, radius| {
+                                    let xy = output(point);
+                                    for axis in 0..2 {
+                                        low[axis] = low[axis].min(xy[axis] - radius / scale);
+                                        high[axis] = high[axis].max(xy[axis] + radius / scale);
+                                    }
+                                })
+                                .map_err(pdf)?;
+                        }
                     }
                 }
                 let span = [(high[0] - low[0]).max(1.), (high[1] - low[1]).max(1.)];
@@ -476,46 +619,59 @@ impl BoardView<'_> {
             let ratio = scale / POINTS_PER_NM;
             let mut page = Page::new(paper);
             page.clip_rect(area_min.map(|n| n - weight / 2.), area_max.map(|n| n + weight / 2.));
-            let draw_outline = |page: &mut Page| {
+            let draw_contours = |page: &mut Page, filter: Option<Uuid>| {
                 page.set_ink(BLACK);
-                for (contour_index, contour) in outline.contours.iter().enumerate() {
-                    let arcs = outline.arcs.get(&contour_index);
-                    let mut points = Vec::new();
-                    for (edge, &start) in contour.iter().enumerate() {
-                        points.push(at(start));
-                        if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
-                            let end = contour[(edge + 1) % contour.len()];
-                            let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
-                            curve.pop();
-                            points.extend(curve);
-                        }
-                    }
-                    page.path(points.into_iter().map(|point| view.map(point)), weight, true, Fill::None);
+                for contour in outline_contours.iter().filter(|contour| filter.is_none_or(|id| contour.layer == id)) {
+                    page.path(contour.points.iter().map(|&point| view.map(point)), weight, true, Fill::None);
                 }
             };
+            let mut shared_plot_painted: Vec<Surface> = Vec::new();
+            let mut shared_assembly_painted = [false; 2];
             for (layer, drawn) in resolved {
-                if *drawn == Drawn::Outline {
-                    draw_outline(&mut page);
-                }
-                if let (Some(parts), Drawn::Assembly(side)) = (&parts, drawn) {
-                    page.set_ink(BLACK);
-                    let cross_ink = match spec.presentation.mode {
-                        Mode::Monochrome => BLACK,
-                        Mode::Colour => crate::board::assembly::drawing::CROSS_INK,
-                    };
-                    parts.draw(*side, &mut page, scale, cross_ink, |point| view.map(output(point))).map_err(pdf)?;
-                }
-                if let Drawn::Plot(surface) = drawn {
-                    page.set_ink(if spec.presentation.mode == Mode::Colour { colour(layer, copper_faces) } else { BLACK });
-                    for plot in plots.iter().filter(|plot| plot.surface == *surface) {
-                        for item in &plot.items {
-                            artwork(&item.ink).draw(&mut page, &view);
+                match drawn {
+                    Drawn::Outline => draw_contours(&mut page, Some(layer.id)),
+                    Drawn::Assembly(side) => {
+                        page.set_ink(BLACK);
+                        if let Some(parts) = &parts {
+                            let slot = usize::from(*side == Side::Back);
+                            let include_shared = !shared_assembly_painted[slot];
+                            shared_assembly_painted[slot] = true;
+                            let selected = if *side == Side::Back { &back_fab } else { &front_fab };
+                            let cross_ink = match spec.presentation.mode {
+                                Mode::Monochrome => BLACK,
+                                Mode::Colour => crate::board::assembly::drawing::CROSS_INK,
+                            };
+                            parts
+                                .draw(
+                                    PrintLayer { side: *side, layer: layer.id, selected, include_shared, scale, cross_ink },
+                                    &mut page,
+                                    |point| view.map(output(point)),
+                                )
+                                .map_err(pdf)?;
+                        }
+                        if let Some(drawings) = fab_drawings.get(&layer.id) {
+                            page.set_ink(BLACK);
+                            for art in drawings {
+                                art.draw(&mut page, &view);
+                            }
+                        }
+                    }
+                    Drawn::Plot(surface) => {
+                        let include_shared = !shared_plot_painted.contains(surface);
+                        if include_shared {
+                            shared_plot_painted.push(*surface);
+                        }
+                        page.set_ink(if spec.presentation.mode == Mode::Colour { colour(layer, copper_faces) } else { BLACK });
+                        for plot in plots.iter().filter(|plot| plot.surface == *surface) {
+                            for item in plot.items.iter().filter(|item| item.layer == Some(layer.id) || (include_shared && item.layer.is_none())) {
+                                artwork(&item.ink).draw(&mut page, &view);
+                            }
                         }
                     }
                 }
             }
-            if !resolved.iter().any(|(_, layer)| *layer == Drawn::Outline) {
-                draw_outline(&mut page);
+            if !explicit_outline {
+                draw_contours(&mut page, None);
             }
             page.restore();
 
