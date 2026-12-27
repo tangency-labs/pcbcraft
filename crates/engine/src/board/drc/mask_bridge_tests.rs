@@ -26,6 +26,15 @@ use std::{collections::BTreeSet, sync::Arc};
 
 const MM: i64 = 1_000_000;
 
+/// A merged mask opening on two nets for the report schema inventory.
+pub(super) fn report_board() -> Session {
+    let mut s = resistors_board(2, 2, 4 * MM, false);
+    let a = pad_info(&s, 0, 0).2;
+    let b = pad_info(&s, 1, 0).2;
+    add_mask_strip(&mut s, Side::Front, a, b, 400_000);
+    s
+}
+
 /// Find a board layer UUID by purpose and optional side.
 fn layer_id(s: &Session, purpose: LayerPurpose, side: Option<Side>) -> Uuid {
     view(s).layers().into_iter().find(|layer| layer.purpose == purpose && layer.side == side).unwrap().id

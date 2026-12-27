@@ -447,7 +447,7 @@ fn automatic_chain(
 /// membership; one whose net awaits a board update maps to nothing, and
 /// board-local nets have no record. When two records reach one membership, the
 /// first active one in registry order is kept.
-fn persistent_nets(project: &Project, counterparts: &NetCounterparts) -> BTreeMap<usize, Uuid> {
+pub(crate) fn persistent_nets(project: &Project, counterparts: &NetCounterparts) -> BTreeMap<usize, Uuid> {
     let connectivity = project.borrowed_electrical_connectivity();
     let intent = project.board_intent_memberships();
     let mut nets = BTreeMap::new();
@@ -495,7 +495,8 @@ impl Session {
     /// footprint is `NotFound`; a chain that cannot be chosen is reported with a
     /// status rather than refused. A segment whose net awaits a board update, or
     /// whose end pad has no copper, is `unsupported` while the other segments are
-    /// still measured.
+    /// still measured. Each segment lists at most 1000 path objects, with
+    /// `object_total` counting all of them.
     pub(crate) fn measure_signal_path_query(&self, params: &Value) -> Result<Value, CommandError> {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -504,6 +505,9 @@ impl Session {
         let through = params.get("through").and_then(Value::as_array).map(Vec::as_slice);
         let copper = graph::BoardCopper::prepare(view);
         let mut report = signal_path(project, view, copper.as_ref(), &view.net_counterparts(), &from, &to, through)?;
+        for segment in report["segments"].as_array_mut().into_iter().flatten() {
+            super::cap_path_objects(segment);
+        }
         report["board"] = json!(board);
         Ok(json!({"revision": self.revision(), "signal_path": report}))
     }
@@ -660,7 +664,8 @@ impl<'a> PlacedFootprints<'a> {
 /// is returned only once a chain is found and a segment needs measuring. Equal pads are
 /// `InvalidParams`, an unplaced pad or `through` footprint is `NotFound` and a pad on no net is
 /// `InvalidParams`. A chain that cannot be chosen, and segment copper that cannot be measured,
-/// are statuses with reasons, not errors.
+/// are statuses with reasons, not errors. Each measured segment lists every object it crosses;
+/// the command reply caps the lists ([`super::cap_path_objects`]).
 pub(crate) fn signal_path(
     project: &Project,
     view: BoardView<'_>,
