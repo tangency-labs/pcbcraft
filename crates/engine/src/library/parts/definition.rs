@@ -319,6 +319,17 @@ impl PartDefinition {
 
     /// Validate closed records and local invariants; empty package/category choices remain valid.
     pub fn validate(&self) -> Result<(), String> {
+        self.validate_fields()?;
+        for (id, package) in &self.packages {
+            crate::library::check_id(id)?;
+            package.validate()?;
+            self.validate_mapping_presence(package)?;
+        }
+        Ok(())
+    }
+
+    /// Check the part itself before visiting individual package maps.
+    fn validate_fields(&self) -> Result<(), String> {
         self.validate_header()?;
         self.validate_format().map_err(PartFormatError::into_reason)?;
         if let Some(symbol) = &self.symbol {
@@ -339,16 +350,16 @@ impl PartDefinition {
         } else if !self.fixed_parameters.is_empty() {
             return Err("Fixed parameters require an explicit category binding.".into());
         }
-        self.validate_fixed_parameters()?;
-        for (id, package) in &self.packages {
-            crate::library::check_id(id)?;
-            package.validate()?;
-            if self.symbol.is_none() && (!package.mapping.is_empty() || !package.unconnected_pads.is_empty()) {
-                return Err("A part without a symbol has no terminal map; leave mappings and unconnected pads empty.".into());
-            }
-            if self.symbol.is_some() && package.mapping.is_empty() {
-                return Err("A package with a symbol requires a terminal mapping.".into());
-            }
+        self.validate_fixed_parameters()
+    }
+
+    /// A package map is required exactly when the part has a symbol.
+    fn validate_mapping_presence(&self, package: &Package) -> Result<(), String> {
+        if self.symbol.is_none() && (!package.mapping.is_empty() || !package.unconnected_pads.is_empty()) {
+            return Err("A part without a symbol has no terminal map; leave mappings and unconnected pads empty.".into());
+        }
+        if self.symbol.is_some() && package.mapping.is_empty() {
+            return Err("A package with a symbol requires a terminal mapping.".into());
         }
         Ok(())
     }
@@ -368,6 +379,27 @@ impl PartDefinition {
     /// Resolve fixed requirements against one exact category; never treat untyped values as quantities.
     pub fn validate_category(&self, category: Option<&Category>) -> Result<(), String> {
         self.validate()?;
+        self.validate_category_fields(category)
+    }
+
+    /// Keep the same first error as `validate_category` without scanning every map in one step.
+    pub(crate) async fn validate_category_cooperative(
+        &self,
+        category: Option<&Category>,
+        meter: &crate::library::sources::WorkMeter,
+    ) -> Result<(), String> {
+        self.validate_fields()?;
+        for (id, package) in &self.packages {
+            meter.charge(1).await;
+            crate::library::check_id(id)?;
+            package.validate_local_cooperative(meter).await?;
+            self.validate_mapping_presence(package)?;
+        }
+        self.validate_category_fields(category)
+    }
+
+    /// Match the locally validated binding and fixed parameters to the supplied category.
+    fn validate_category_fields(&self, category: Option<&Category>) -> Result<(), String> {
         match (&self.category, category) {
             (Some(binding), Some(category)) => {
                 binding.validate_category(category)?;

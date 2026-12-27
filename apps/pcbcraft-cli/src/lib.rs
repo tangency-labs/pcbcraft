@@ -20,14 +20,14 @@ use pcbcraft_app::sheet_snapshot::{DEFAULT_SIZE as SHEET_SIZE, render_sheet};
 use pcbcraft_app::step_export::{self, Options as StepOptions};
 use pcbcraft_engine::{
     Project, SessionScope,
-    board::view::BoardTarget,
+    board::{diff::design::SavedDesign, view::BoardTarget},
     command_api::{self, COMMAND_API_VERSION},
     error_codes::ErrorCode,
     netlist::{
         Netlist,
         compare::{Detail, Input, MAX_INPUTS, MAX_TEXT_BYTES, MIN_INPUTS, TwinPin, compare_inputs, compare_twins},
     },
-    persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, prepare_opened},
+    persistence::{ENTRY_POINT, Encoding, OLDEST_READABLE_PROJECT_FORMAT, adopt_paper, migrate_bundled_libraries},
     schematic::Point,
 };
 use pcbcraft_mcp::{
@@ -62,8 +62,8 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         An editable headless session can write a new project copy with file.save_as,
                         save back to its --project with file.save, list and restore the
                         project's Git versions with file.versions and file.restore_version,
-                        and compare its board with another saved copy of the project with
-                        file.compare_board.
+                        and compare a saved copy against the board or its accepted design with
+                        file.compare_board or file.compare_design.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -95,6 +95,16 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         Also import footprints, routed copper, and the outline from the matching .kicad_pcb file.
        pcbcraft-cli import-kicad --models FOLDER [--models FOLDER]... [--board BOARD] SOURCE DESTINATION
                         Link 3D models from these folders first, then from KiCad's configured ones.
+       pcbcraft-cli import-easyeda SOURCE DESTINATION
+                        Import an EasyEDA Pro .epru row database or .epro2 archive board as a new project
+                        at an unused DESTINATION and list what was left out or converted. If writing
+                        fails, open DESTINATION to verify or recover what remains, or choose a new path.
+       pcbcraft-cli export-easyeda PROJECT OUTPUT.epru
+                        Write the board as an EasyEDA Pro .epru row database to a new file and list what
+                        it leaves out. The project is read without a lock and never changed.
+       pcbcraft-cli export-easyeda-schematic PROJECT DESTINATION
+                        Write every schematic sheet as a new EasyEDA Pro .epro2 archive or .epru row
+                        database and list what was left out. Existing files are never overwritten.
        pcbcraft-cli snapshot PROJECT VIEW OUTPUT.png [--size WIDTHxHEIGHT]
                         Write a PNG of the board in a named 3D view: top, bottom, front, back,
                         left, right, iso or isometric. The project is read without a lock and never changed.
@@ -187,6 +197,10 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
         [command, flag, board, source, destination] if command == "import-kicad" && flag == "--board" => {
             import_kicad(Path::new(source), Some(Path::new(board)), Path::new(destination), Vec::new())
         }
+        [command, source, destination] if command == "import-easyeda" => import_easyeda(Path::new(source), Path::new(destination)),
+        [command, project, destination] if command == "export-easyeda-schematic" => {
+            export_easyeda_schematic(Path::new(project), Path::new(destination))
+        }
         [command, project, view, output, options @ ..] if command == "snapshot" => match snapshot_options(view, options) {
             Some((view, size)) => write_snapshot(Path::new(project), view, size, Path::new(output)),
             None => Err(format!("unrecognized snapshot view or options\n{}", usage())),
@@ -205,6 +219,7 @@ pub fn run(args: Vec<OsString>) -> ExitCode {
                 Err(error) => Err(error),
             }
         }
+        [command, project, output] if command == "export-easyeda" => checks::export_easyeda(Path::new(project), Path::new(output)),
         [command, project, recipe, output] if command == "export" => checks::export(Path::new(project), recipe, Path::new(output)),
         [command, base, ours, theirs, output, options @ ..] if command == "merge" => {
             let Some(prefer) = merge::preference(options) else {
@@ -876,11 +891,51 @@ fn import_kicad(source: &Path, board: Option<&Path>, destination: &Path, directo
     let models = pcbcraft_storage::kicad::ModelOptions { embed: false, directories };
     let imported = pcbcraft_storage::kicad::import_with_models(source, board, None, Some(&models))?;
     pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination))?;
-    println!("Imported project written to {}", destination.display());
-    for (note, count) in imported.report.notes() {
-        println!("  left out or changed: {note} ({count}×)");
+    report_import("Imported project", destination, imported.report.notes())
+}
+
+/// Print a "written" confirmation and the notes through fallible writes. A closed pipe is an
+/// error, not a panic, and its message says the file or project was already written.
+fn report_import<'a>(what: &str, destination: &Path, notes: impl Iterator<Item = (&'a str, usize)>) -> Result<(), String> {
+    use std::io::Write;
+    let mut text = format!("{what} written to {}\n", destination.display());
+    for (note, count) in notes {
+        text.push_str(&format!("  left out or changed: {note} ({count}×)\n"));
     }
-    Ok(())
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes())
+        .and_then(|()| out.flush())
+        .map_err(|error| format!("{what} was already written to {}, but the report could not be printed: {error}", destination.display()))
+}
+
+/// Import an EasyEDA Pro `.epru` or `.epro2` board through the shared conformance path and write
+/// the result as a new project; what was left out or converted is printed.
+///
+/// The destination must be unused. If publication fails part way, the destination may already
+/// exist or contain a recoverable or partial project; the error directs the caller to inspect
+/// it and choose a new path instead of retrying the same spot.
+fn import_easyeda(source: &Path, destination: &Path) -> Result<(), String> {
+    let imported = pcbcraft_storage::easyeda::import_project(source)?;
+    pcbcraft_storage::conversion::create(imported.project, destination, pcbcraft_storage::conversion::encoding_for(destination)).map_err(
+        |error| {
+            format!(
+                "Could not write the imported project to {}: {error} Open that destination to verify or recover a project left there, or choose a new unused destination.",
+                destination.display()
+            )
+        },
+    )?;
+    report_import("Imported project", destination, imported.report.notes())
+}
+
+/// Export a saved project's schematic sheets to a new EasyEDA Pro file; the project is read
+/// without a lock and never changed. What was left out is printed.
+fn export_easyeda_schematic(project: &Path, destination: &Path) -> Result<(), String> {
+    // The folder root lets the export refuse a destination inside the project's own folder.
+    let resolved = resolve_folder_input(project)?;
+    let (project, folder) =
+        pcbcraft_storage::preview_with_folder_root(&resolved).map_err(|error| format!("could not open {}: {error}", project.display()))?;
+    let report = pcbcraft_storage::easyeda::export_schematic_outside(&project, destination, folder.as_ref())?;
+    report_import("EasyEDA Pro schematic", destination, report.notes())
 }
 
 enum RecoveryAction<'a> {
@@ -962,7 +1017,8 @@ fn headless_options(mut options: &[OsString]) -> Option<(SessionScope, Option<&P
 struct Opened {
     folder: StepFolder,
     project: Arc<Project>,
-    saved: Option<(Arc<Project>, Baseline)>,
+    saved: Option<SaveState>,
+    original: Option<SavedDesign>,
 }
 
 /// Validate a bounded native project before serving it. Read-only startup must not recover an
@@ -974,7 +1030,7 @@ struct Opened {
 /// warrant a warning, but a failed stderr write must not prevent MCP startup.
 fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
     let opened = match scope {
-        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, folder: Ok(None) }),
+        SessionScope::ReadOnly => pcbcraft_storage::preview(path).map(|project| Opened { project, saved: None, original: None, folder: Ok(None) }),
         SessionScope::Edit => open_for_edit(path),
     }
     .map_err(|error| format!("could not open {}: {error}", path.display()))?;
@@ -995,7 +1051,11 @@ fn load_project(path: &Path, scope: SessionScope) -> Result<Opened, String> {
 /// serve the snapshot with the desktop's in-memory opening upgrades applied, such as paper for
 /// a sheet without any. The upgraded snapshot is what `file.save` compares against, so an
 /// upgrade alone writes nothing: a document keeps its bytes until the session edits it, and
-/// then it is written with the upgrade. The baseline's disk check still uses the bytes read.
+/// then it is written with the upgrade. When bundled library migration ran on open, `disk`
+/// keeps the pre-migration library addresses with paper adoption applied, so the first edited
+/// or format-upgraded save writes rekeyed library assets and references together without
+/// persisting auto-selected paper on untouched sheets. The baseline's disk check still uses
+/// the bytes read.
 fn open_for_edit(path: &Path) -> Result<Opened, String> {
     let path = std::path::absolute(path).map_err(|error| error.to_string())?;
     finish_edit_open(&path, pcbcraft_storage::in_place::open_for_export(&path))
@@ -1011,14 +1071,29 @@ fn finish_edit_open(path: &Path, bound: Result<(Arc<Project>, Baseline, Option<p
             (read, baseline, Err(error))
         }
     };
-    let project = prepare_opened(read)?;
-    Ok(Opened { project: Arc::clone(&project), saved: Some((project, baseline)), folder })
+    let migrated = migrate_bundled_libraries(read.clone())?;
+    let project = adopt_paper(migrated.clone());
+    let original = SavedDesign::before_upgrade(&read, &project);
+    let disk = if Arc::ptr_eq(&migrated, &read) { project.clone() } else { adopt_paper(read) };
+    let saved = SaveState { opened: project.clone(), disk, baseline };
+    Ok(Opened { project, saved: Some(saved), original, folder })
 }
 
 /// One `compare` input as read: a netlist file, or the position of a saved project.
 enum Loaded {
     Netlist(Box<Netlist>),
     Project(usize),
+}
+
+/// A project input with a folder resolved to its canonical path. A folder may be named without a
+/// file name, such as `.` or `..`, which the preview reader cannot place; a file is returned as
+/// given. Errors name the path as the caller wrote it.
+pub(crate) fn resolve_folder_input(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() {
+        std::fs::canonicalize(path).map_err(|error| format!("could not open {}: {error}", path.display()))
+    } else {
+        Ok(path.to_path_buf())
+    }
 }
 
 /// Read one comparison input. A folder, a `.pc` package or a file named `project.json` is a
@@ -1120,14 +1195,13 @@ fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
 
 /// A headless session whose `file.save_as` writes new project copies through [`save_copy`] and
 /// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
-/// and `file.restore_version` read the repository of the opened project, and `file.compare_board`
-/// reads other copies through [`read_copy`]. Read-only sessions keep all of these only so that they
-/// refuse the commands as out of scope.
+/// and `file.restore_version` read the repository of the opened project. `file.compare_board` reads prepared copies;
+/// `file.compare_design` reads saved addresses. Read-only sessions refuse these commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
-    let (project, mut saved) = match opened {
-        Some(Opened { project, saved, .. }) => (Some(project), saved),
-        None => (None, None),
+    let (project, mut saved, original) = match opened {
+        Some(Opened { project, saved, original, .. }) => (Some(project), saved, original),
+        None => (None, None, None),
     };
     let source = source.and_then(|source| std::path::absolute(source).ok());
     Headless::with_scope(scope, project)
@@ -1136,7 +1210,10 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
             save_copy(project, &destination, encoding, source_folder.as_deref().map(Protected::SourceFolder))
         }))
         .with_versions(project_versions(source))
-        .with_read_copy(ReadCopy::new(read_copy))
+        .with_read_copy(ReadCopy::new(read_copy).with_saved_design(original, |path| {
+            pcbcraft_storage::preview_saved(path)
+                .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
+        }))
 }
 
 /// Read the Git versions of the project opened from `source` for `file.versions` and
@@ -1185,20 +1262,29 @@ enum Protected<'a> {
 /// `--project`) has no saved location. Every refusal is `unavailable` and leaves the files and
 /// `saved` as they were: a different project than the one opened (after `project.new`, say), a
 /// project changed on disk since it was opened or last saved, a writer lock held by another
-/// saver (not waited for), or an I/O failure. The exception is a folder save that fails after
-/// publishing its recovery journal: `saved` then keeps its snapshot with the storage retry
-/// baseline, so the next `file.save` accepts this session's own recovered write (#1046).
-fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Project>) -> Result<SavedProject, Failure> {
-    let Some((previous, baseline)) = saved.as_mut() else {
+/// saver (not waited for), or an I/O failure. A command that replaces the project retires this
+/// location in the MCP `file.save` dispatch before this writer runs, even when a deterministic
+/// import keeps the same project ID; undoing back to an edit of the opened project restores the
+/// dispatch, and this writer still checks the opened project ID and disk baseline. The exception
+/// is a folder save that fails after publishing its recovery journal: `saved` then keeps its
+/// snapshot with the storage retry baseline, so the next `file.save` accepts this session's own
+/// recovered write (#1046).
+fn save_in_place(saved: &mut Option<SaveState>, project: Arc<Project>) -> Result<SavedProject, Failure> {
+    let Some(SaveState { opened, disk, baseline }) = saved.as_mut() else {
         return Err(Failure::new(ErrorCode::Unavailable, "This session has no saved location; use file.save_as to write a new project."));
     };
-    if !previous.same_document(&project) {
+    if !opened.same_document(&project) {
         return Err(Failure::new(
             ErrorCode::Unavailable,
             "The open project is not the one this session opened; use file.save_as to write it as a new project.",
         ));
     }
-    let (written, next) = match baseline.save(project, Some(&*previous), &mut |_| Ok(())) {
+    // Preserve no-op saves, but compare edited or format-upgraded documents with their actual disk inputs.
+    // Otherwise an unchanged upgraded board can retain old references to rekeyed assets.
+    let unchanged = Arc::ptr_eq(opened, &project);
+    let upgraded = baseline.needs_upgrade();
+    let previous = if unchanged && !upgraded { &*opened } else { &*disk };
+    let (written, next) = match baseline.save(project, Some(previous), &mut |_| Ok(())) {
         Ok(written) => written,
         Err(error) => {
             let path = baseline.path().display().to_string();
@@ -1210,8 +1296,20 @@ fn save_in_place(saved: &mut Option<(Arc<Project>, Baseline)>, project: Arc<Proj
         }
     };
     let result = SavedProject { snapshot: Arc::clone(&written), path: next.path().to_owned(), encoding: next.encoding() };
-    *saved = Some((written, next));
+    if !unchanged || upgraded {
+        *disk = written.clone();
+    }
+    *opened = written;
+    *baseline = next;
     Ok(result)
+}
+
+/// The saved bytes may predate in-memory library upgrades until the first edit; `disk` retains
+/// pre-migration library addresses while matching opening-time paper adoption for sheet retention.
+struct SaveState {
+    opened: Arc<Project>,
+    disk: Arc<Project>,
+    baseline: Baseline,
 }
 
 /// The canonical folder an opened native project lives in: the folder itself, or the parent of
@@ -1828,6 +1926,94 @@ mod tests {
         pcbcraft_mcp::call_tool(session, "execute", &serde_json::json!({"command": "file.compare_board", "params": params}), None)
     }
 
+    /// Opening upgrades the session's starter pins, but the selected file still has only the old keys.
+    #[test]
+    fn compare_design_reads_saved_addresses_before_editor_migration() {
+        use pcbcraft_engine::{ASSIGN_FOOTPRINT, INITIALIZE_UPDATE_BASELINE, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources};
+        let mut base = Session::default();
+        base.apply("project.new", &json!({"create_board":true})).unwrap();
+        let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        base.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        let id = base.project().unwrap().components().next().unwrap().id();
+        let unassigned = base.snapshot().unwrap();
+        base.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":id,"library":"starter","definition":"led-0402","definition_revision":4,
+                "mapping":{"1":"2","2":"1"},"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+        let without_baseline = base.snapshot().unwrap();
+        base.apply(INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":base.revision()})).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = std::fs::canonicalize(dir.path()).unwrap().join("legacy.pc");
+        let bytes = pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut session = headless(SessionScope::Edit, Some(&path), Some(load_project(&path, SessionScope::Edit).unwrap()));
+        let compare = |session: &mut Headless, path: &Path| {
+            let request = json!({"command":"file.compare_design","params":{"path":path}});
+            let result = pcbcraft_mcp::call_tool(session, "execute", &request, None);
+            assert_ne!(result["isError"], true, "{result}");
+            let report: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+            report["comparison"].clone()
+        };
+        let migrated = path.with_file_name("migrated.pc");
+        let written = save_as(&mut session, &migrated, "archive");
+        assert_ne!(written["isError"], true, "{written}");
+        let opened = load_project(&migrated, SessionScope::Edit).unwrap();
+        assert!(opened.original.is_none());
+        let mut current = headless(SessionScope::Edit, Some(&migrated), Some(opened));
+        for same in [compare(&mut session, &path), compare(&mut session, &migrated), compare(&mut current, &path)] {
+            for category in ["components", "uncertain", "library"] {
+                assert_eq!(same[category]["total"], 0, "{same}");
+            }
+        }
+        let other = path.with_file_name("other.pc");
+        let symbol = base.project().unwrap().symbols()[0].id();
+        let value = base.project().unwrap().components().next().unwrap().value().to_owned();
+        base.apply(pcbcraft_engine::SET_SYMBOL_FIELDS, &json!({"symbol":symbol,"reference":"D99","value":value,"expected_revision":base.revision()}))
+            .unwrap();
+        std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(base.snapshot().unwrap()).unwrap()).unwrap();
+        let renamed = compare(&mut session, &other);
+        assert_eq!(renamed["uncertain"]["total"], 0);
+        assert_eq!(renamed["components"]["rows"][0]["fields"], json!(["reference"]));
+        std::fs::write(&other, pcbcraft_engine::persistence::encode_packed(unassigned).unwrap()).unwrap();
+        let missing = compare(&mut session, &other);
+        let pin = &missing["library"]["rows"][0];
+        assert_eq!(pin["library"], "starter");
+        assert_eq!(pin["exact_pin"], "missing");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+        let request = json!({"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{
+            "symbol":symbol,"reference":"D99","value":value,"expected_revision":session.revision()}});
+        let edit = pcbcraft_mcp::call_tool(&mut session, "execute", &request, None);
+        assert_ne!(edit["isError"], true, "{edit}");
+        let written = save(&mut session);
+        assert_ne!(written["isError"], true, "{written}");
+        let renamed = compare(&mut session, &path);
+        assert_eq!(renamed["uncertain"]["total"], 0, "{renamed}");
+        assert_eq!(renamed["library"]["total"], 0, "{renamed}");
+        assert_eq!(renamed["components"]["total"], 1, "{renamed}");
+        assert_eq!(renamed["components"]["rows"][0]["fields"], json!(["reference"]));
+
+        let no_baseline = path.with_file_name("no-baseline.pc");
+        std::fs::write(&no_baseline, pcbcraft_engine::persistence::encode_packed(without_baseline).unwrap()).unwrap();
+        let opened = load_project(&no_baseline, SessionScope::Edit).unwrap();
+        assert!(opened.original.is_none());
+        let mut session = headless(SessionScope::Edit, Some(&no_baseline), Some(opened));
+        let request = json!({"command":pcbcraft_engine::SET_SYMBOL_FIELDS,"params":{
+            "symbol":symbol,"reference":"D99","value":value,"expected_revision":session.revision()}});
+        assert_ne!(pcbcraft_mcp::call_tool(&mut session, "execute", &request, None)["isError"], true);
+        assert_ne!(save(&mut session)["isError"], true);
+        pcbcraft_storage::preview_saved(&no_baseline).unwrap();
+    }
+
     /// The board is compared with an earlier copy on disk, including edits that are not saved yet.
     /// Neither copy is written, and a copy of itself has no changes.
     #[test]
@@ -2124,12 +2310,92 @@ mod tests {
         let path = root.join("project");
         pcbcraft_storage::conversion::create(Arc::clone(&unprepared), &path, Encoding::Json).unwrap();
         let (read, _) = pcbcraft_storage::in_place::open(&path).unwrap();
-        assert!(!Arc::ptr_eq(&prepare_opened(Arc::clone(&read)).unwrap(), &read), "the project should need an opening upgrade");
+        let prepared = pcbcraft_engine::persistence::prepare_opened(Arc::clone(&read)).unwrap();
+        assert!(!Arc::ptr_eq(&prepared, &read), "the project should need an opening upgrade");
         let before = files(&path);
         let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
         let written = save(&mut session);
         assert_ne!(written["isError"], true, "{written}");
         assert_eq!(files(&path), before);
+    }
+
+    /// Editing one sheet of a current-format project that needs bundled library migration writes
+    /// the migrated library assets and references consistently, while untouched sheets keep their
+    /// original paper settings and exact bytes across saves.
+    #[test]
+    fn headless_save_after_library_migration_preserves_untouched_sheet_paper() {
+        use pcbcraft_engine::{
+            ASSIGN_FOOTPRINT, MOVE_SYMBOL, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL, Session, library::sources, sheets::CREATE_SHEET,
+        };
+        let mut base = Session::default();
+        base.apply("project.new", &json!({"create_board": true})).unwrap();
+        let symbol = base.libraries().symbol("starter", "led", 2).unwrap();
+        let digest = sources::symbol_digest(&symbol).unwrap();
+        base.apply(
+            PLACE_SYMBOL,
+            &json!({"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        let component_id = base.project().unwrap().components().next().unwrap().id();
+        base.apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":component_id,"library":"starter","definition":"led-0402","definition_revision":4,
+                "mapping":{"1":"2","2":"1"},"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        base.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component_id,"x_nm":0,"y_nm":0,"expected_revision":base.revision()})).unwrap();
+        base.apply(CREATE_SHEET, &json!({"name":"Untouched","expected_revision":base.revision()})).unwrap();
+        let sheets: Vec<_> = base.project().unwrap().sheets().map(|info| info.target).collect();
+        assert_eq!(sheets.len(), 2);
+        base.apply(
+            PLACE_SYMBOL,
+            &json!({"sheet":sheets[1].id(),"library":"starter","definition":"led","definition_revision":2,"definition_digest":digest,
+                "x_nm":0,"y_nm":0,"expected_revision":base.revision()}),
+        )
+        .unwrap();
+        let sheet1_symbol = base.project().unwrap().for_sheet(sheets[0]).unwrap().symbols()[0].id();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let path = root.join("project");
+        pcbcraft_storage::conversion::create(base.snapshot().unwrap(), &path, Encoding::Json).unwrap();
+        let sheet1_path = path.join("sheets").join(format!("{}.json", sheets[0].id()));
+        let sheet2_path = path.join("sheets").join(format!("{}.json", sheets[1].id()));
+        for sheet_path in [&sheet1_path, &sheet2_path] {
+            let text = std::fs::read_to_string(sheet_path).unwrap();
+            let stripped: String = text.lines().filter(|line| !line.trim_start().starts_with("\"page\":")).map(|line| format!("{line}\n")).collect();
+            assert_ne!(stripped, text, "expected sheet to start with a page field");
+            std::fs::write(sheet_path, stripped).unwrap();
+        }
+
+        let (read, baseline) = pcbcraft_storage::in_place::open(&path).unwrap();
+        assert!(!baseline.needs_upgrade(), "fixture must already use current formats");
+        let migrated = migrate_bundled_libraries(Arc::clone(&read)).unwrap();
+        assert!(!Arc::ptr_eq(&migrated, &read), "fixture must need bundled library migration");
+        let prepared = adopt_paper(Arc::clone(&migrated));
+        assert!(!Arc::ptr_eq(&prepared, &migrated), "fixture must need opening-time paper adoption");
+        assert!(read.for_sheet(sheets[0]).unwrap().page().is_none());
+        assert!(read.for_sheet(sheets[1]).unwrap().page().is_none());
+
+        let sheet2_before = std::fs::read(&sheet2_path).unwrap();
+        let mut session = headless(SessionScope::Edit, Some(path.as_path()), Some(load_project(&path, SessionScope::Edit).unwrap()));
+
+        for x_nm in [2_540_000_i64, 5_080_000_i64] {
+            let move_cmd = json!({"command":MOVE_SYMBOL,"params":{
+                "sheet":sheets[0].id(),"symbol":sheet1_symbol,"x_nm":x_nm,"y_nm":0,"expected_revision":session.revision()}});
+            let moved = pcbcraft_mcp::call_tool(&mut session, "execute", &move_cmd, None);
+            assert_ne!(moved["isError"], true, "{moved}");
+            let written = save(&mut session);
+            assert_ne!(written["isError"], true, "{written}");
+
+            assert_eq!(std::fs::read(&sheet2_path).unwrap(), sheet2_before, "untouched sheet bytes and paper must remain unchanged");
+            let saved_raw = pcbcraft_storage::preview_saved(&path).unwrap();
+            let after_migration = migrate_bundled_libraries(Arc::clone(&saved_raw)).unwrap();
+            assert!(Arc::ptr_eq(&after_migration, &saved_raw), "saved project should persist bundled library migration");
+            assert!(saved_raw.for_sheet(sheets[0]).unwrap().page().is_some(), "edited sheet should persist its adopted paper");
+            assert!(saved_raw.for_sheet(sheets[1]).unwrap().page().is_none(), "untouched sheet must keep its original paperless setting");
+        }
     }
 
     /// An editable session opened with `--project` writes its edits back with `file.save`; the
@@ -2379,5 +2645,106 @@ mod tests {
         assert_eq!(inspected["project"]["duplicate_references"][0]["reference"], "R5");
         let saved = save(&mut session);
         assert_ne!(saved["isError"], true, "{saved}");
+    }
+
+    /// A minimal EasyEDA board fixture used by the CLI import and replacement tests.
+    fn easyeda_fixture() -> &'static str {
+        concat!(
+            r#"{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"0123456789abcdef"}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":2,"id":"[\"LAYER_PHYS\",1]"}||{"material":null,"thickness":1.4,"zIndex":1000}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":3,"id":"[\"LAYER_PHYS\",361]"}||{"material":"FR4","thickness":59,"permittivity":4.5,"lossTangent":0.02,"zIndex":1001}|"#,
+            "\n",
+            r#"{"type":"LAYER_PHYS","ticket":4,"id":"[\"LAYER_PHYS\",2]"}||{"material":null,"thickness":1.4,"zIndex":9000}|"#,
+            "\n",
+            r#"{"type":"LINE","ticket":5,"id":"line-main"}||{"layerId":1,"netName":"SIG","startX":10,"startY":10,"endX":30,"endY":10,"width":10}|"#,
+            "\n",
+            r#"{"type":"BOARD","ticket":6,"id":"BOARD"}||{"path":["R",0,50,100,50,0,0]}|"#,
+            "\n",
+        )
+    }
+
+    /// A minimal EasyEDA board imports through the CLI entry point and writes a native project.
+    #[test]
+    fn import_easyeda_writes_a_native_project() {
+        let fixture = easyeda_fixture();
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("EasyEDA.epru");
+        std::fs::write(&source, fixture).unwrap();
+        let destination = dir.path().join("Imported.pc");
+        import_easyeda(&source, &destination).unwrap();
+        let project = pcbcraft_storage::open(&destination).unwrap();
+        assert_eq!(project.name, "EasyEDA");
+        let board = project.boards().next().unwrap();
+        assert_eq!(board.tracks().len(), 1);
+        assert!(board.outline_bounds().is_some());
+        // The imported board exports again to a new EasyEDA file, and an existing file is not overwritten.
+        let exported = dir.path().join("Exported.epru");
+        checks::export_easyeda(&destination, &exported).unwrap();
+        let text = std::fs::read_to_string(&exported).unwrap();
+        assert!(text.contains(r#""docType":"PCB""#) && text.contains("\"LINE\""), "{text}");
+        assert!(checks::export_easyeda(&destination, &exported).is_err());
+        let error = import_easyeda(&source, &destination).unwrap_err();
+        assert!(error.contains("never replaced") && error.contains("new unused destination"), "{error}");
+    }
+
+    /// Re-importing the same EasyEDA text regenerates the opened project's ID, but it is a
+    /// replacement: file.save must retire the opened location without overwriting its files.
+    #[test]
+    fn headless_save_refuses_a_reimported_easyeda_project_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let fixture = easyeda_fixture();
+        let source = root.join("EasyEDA.epru");
+        std::fs::write(&source, fixture).unwrap();
+        for name in ["project", "project.pc"] {
+            let destination = root.join(name);
+            import_easyeda(&source, &destination).unwrap();
+            let opened = load_project(&destination, SessionScope::Edit).unwrap();
+            let original_id = opened.project.id();
+            let before = project_bytes(&destination);
+            let mut session = headless(SessionScope::Edit, Some(destination.as_path()), Some(opened));
+            rename(&mut session, "Edited");
+            let reimport = serde_json::json!({
+                "command": pcbcraft_engine::easyeda_import::IMPORT,
+                "params": {"name": "EasyEDA", "text": fixture},
+                "inspect": false,
+            });
+            let replaced = pcbcraft_mcp::call_tool(&mut session, "execute", &reimport, None);
+            assert_ne!(replaced["isError"], true, "{replaced}");
+            assert_eq!(session.project().unwrap().id(), original_id, "{name}");
+
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{name}: {refused}");
+            let message = refused["structuredContent"]["error"]["message"].as_str().unwrap();
+            assert!(message.contains("replaced") && message.contains("file.save_as"), "{name}: {refused}");
+            assert_eq!(project_bytes(&destination), before, "{name}");
+
+            // Undoing the replacement restores the edited original project and its save grant.
+            let undo =
+                pcbcraft_mcp::call_tool(&mut session, "execute", &serde_json::json!({"command": "edit.undo", "params": {}, "inspect": false}), None);
+            assert_ne!(undo["isError"], true, "{name}: {undo}");
+            let restored = save(&mut session);
+            assert_ne!(restored["isError"], true, "{name}: {restored}");
+            assert_eq!(pcbcraft_storage::open(&destination).unwrap().name, "Edited", "{name}");
+            let edited = project_bytes(&destination);
+
+            // Redoing the replacement retires the grant again without touching the saved copy.
+            let redo =
+                pcbcraft_mcp::call_tool(&mut session, "execute", &serde_json::json!({"command": "edit.redo", "params": {}, "inspect": false}), None);
+            assert_ne!(redo["isError"], true, "{name}: {redo}");
+            let refused = save(&mut session);
+            assert_eq!(error_code(&refused), "unavailable", "{name}: {refused}");
+            assert_eq!(project_bytes(&destination), edited, "{name}");
+
+            let copy = root.join(format!("{name}-copy"));
+            let format = if name.ends_with(".pc") { "archive" } else { "folder" };
+            let written = save_as(&mut session, &copy, format);
+            assert_ne!(written["isError"], true, "{name}: {written}");
+            let written: serde_json::Value = serde_json::from_str(written["content"][0]["text"].as_str().unwrap()).unwrap();
+            let copy_path = std::path::Path::new(written["path"].as_str().unwrap());
+            assert_eq!(pcbcraft_storage::open(copy_path).unwrap().name, "EasyEDA", "{name}");
+        }
     }
 }
