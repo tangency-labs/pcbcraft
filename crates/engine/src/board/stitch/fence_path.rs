@@ -5,19 +5,28 @@
 //! trimmed corner. Every corner — line-line, line-arc, arc-line and arc-arc — is solved
 //! analytically (radius-preserving circular fillet on the outside, exact curve intersection
 //! on the inside) with zero polygonal approximation.
+use super::verify::check_cancel;
 use crate::{
     CommandError,
     board::{
         arc::{ArcTrack, Direction, geometry::ArcGeometry},
         track::Track,
+        work::yield_unit,
     },
     schematic::{MAX_CENTER_NM, Point},
 };
-use std::f64::consts::{PI, TAU};
+use std::{
+    f64::consts::{PI, TAU},
+    sync::atomic::AtomicBool,
+};
 use uuid::Uuid;
 
 /// Maximum number of legs in one addressed fence chain.
 pub const MAX_FENCE_LEGS: usize = 1024;
+/// Maximum non-adjacent pair-boundary contact checks executed per cooperative work unit.
+const PAIR_CONTACT_PAIRS_PER_UNIT: usize = 32;
+/// Maximum site-to-boundary winding turns evaluated per cooperative work unit.
+const PAIR_WINDING_CHECKS_PER_UNIT: usize = 64;
 
 const JOIN_EPSILON_NM: f64 = 1e-5;
 const MATCH_EPSILON_NM: f64 = 1e-2;
@@ -260,7 +269,8 @@ fn touches(a: Leg, b: Leg) -> bool {
 /// Determine the outward side of each parallel pair member. Both paths must be oriented
 /// the same way, with their neighboring endpoints on consistent sides. The selected
 /// member geometry itself is still checked against board rules at all proposed sites.
-pub(super) fn outer_sides(a: &[Leg], b: &[Leg]) -> Result<(f64, f64), CommandError> {
+pub(super) async fn outer_sides(a: &[Leg], b: &[Leg], canceled: &AtomicBool) -> Result<(f64, f64), CommandError> {
+    check_cancel(canceled)?;
     let side = |at: bool| -> Result<f64, CommandError> {
         let (a, b) = if at { (a.last(), b.last()) } else { (a.first(), b.first()) };
         let (Some(a), Some(b)) = (a, b) else {
@@ -286,9 +296,19 @@ pub(super) fn outer_sides(a: &[Leg], b: &[Leg]) -> Result<(f64, f64), CommandErr
     // The two chains and the links between corresponding ends must bound a strip.
     // Reject crossings and tangencies anywhere, not just at fence pitch stations.
     let boundary = pair_boundary(a, b);
+    let mut checked = 0usize;
     for (i, &leg) in boundary.iter().enumerate() {
         for (j, &other) in boundary.iter().enumerate().skip(i + 2) {
-            if !(i == 0 && j == boundary.len() - 1) && touches(leg, other) {
+            if i == 0 && j == boundary.len() - 1 {
+                continue;
+            }
+            if checked == PAIR_CONTACT_PAIRS_PER_UNIT {
+                checked = 0;
+                yield_unit().await;
+                check_cancel(canceled)?;
+            }
+            checked += 1;
+            if touches(leg, other) {
                 return Err(invalid("pair paths cross or have ambiguous correspondence"));
             }
         }
@@ -341,11 +361,19 @@ fn boundary_turn(leg: Leg, site: XY) -> Result<f64, CommandError> {
 
 /// A locally outward offset can land inside a different bend of the same pair.
 /// Check winding at the actual rounded sites before any copper trials.
-pub(super) fn validate_pair_sites(a: &[Leg], b: &[Leg], sites: &[Point]) -> Result<(), CommandError> {
+pub(super) async fn validate_pair_sites(a: &[Leg], b: &[Leg], sites: &[Point], canceled: &AtomicBool) -> Result<(), CommandError> {
+    check_cancel(canceled)?;
     let boundary = pair_boundary(a, b);
+    let mut checked = 0usize;
     for &site in sites {
         let mut turn = 0.0;
         for &leg in &boundary {
+            if checked == PAIR_WINDING_CHECKS_PER_UNIT {
+                checked = 0;
+                yield_unit().await;
+                check_cancel(canceled)?;
+            }
+            checked += 1;
             turn += boundary_turn(leg, XY::from_point(site))?;
         }
         if turn.abs() > PI {
@@ -357,14 +385,21 @@ pub(super) fn validate_pair_sites(a: &[Leg], b: &[Leg], sites: &[Point]) -> Resu
 
 /// Align `negative` to `positive` when the negative member was authored in reverse order,
 /// returning the aligned negative chain and `(positive_sign, negative_sign)`.
-pub(super) fn align_pair_legs(positive: &[Leg], negative: &[Leg]) -> Result<(Vec<Leg>, (f64, f64)), CommandError> {
-    match outer_sides(positive, negative) {
+pub(super) async fn align_pair_legs(positive: &[Leg], negative: &[Leg], canceled: &AtomicBool) -> Result<(Vec<Leg>, (f64, f64)), CommandError> {
+    check_cancel(canceled)?;
+    match outer_sides(positive, negative, canceled).await {
         Ok(signs) => Ok((negative.to_vec(), signs)),
         Err(forward_error) => {
+            check_cancel(canceled)?;
+            yield_unit().await;
+            check_cancel(canceled)?;
             let reversed = reverse_chain(negative);
-            match outer_sides(positive, &reversed) {
+            match outer_sides(positive, &reversed, canceled).await {
                 Ok(signs) => Ok((reversed, signs)),
-                Err(_) => Err(forward_error),
+                Err(_) => {
+                    check_cancel(canceled)?;
+                    Err(forward_error)
+                }
             }
         }
     }

@@ -925,30 +925,23 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
     assert!(filled.routed_members.contains_key(&floating_sig_p));
     assert_ne!(filled.routed_members.get(&floating_sig_p), routed_only.routed_members.get(&floating_sig_p));
 
+    let poll_plan = |resolved: ResolvedMode<'_>, fill: Option<&Fill>| {
+        let canceled = AtomicBool::new(false);
+        let mut work = std::pin::pin!(plan_sites(board_view, resolved, fx.gnd_net, FenceSides::Both, 500_000, 1_000_000, fill, &canceled));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        loop {
+            if let std::task::Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut cx) {
+                break result;
+            }
+        }
+    };
+
     // 1. Track mode: ignoring fill (None) would accept fencing floating_gnd with GND, whereas
     //    supplying controlled_fill refuses it even while the live fill cache is cold.
     let gnd_legs = resolve_chain(board_view.tracks(), board_view.arc_tracks(), &[floating_gnd]).unwrap();
-    let without_fill_sites = plan_sites(
-        board_view,
-        ResolvedMode::Track { tracks: &[floating_gnd], legs: gnd_legs.clone() },
-        fx.gnd_net,
-        FenceSides::Both,
-        500_000,
-        1_000_000,
-        None,
-    )
-    .unwrap();
+    let without_fill_sites = poll_plan(ResolvedMode::Track { tracks: &[floating_gnd], legs: gnd_legs.clone() }, None).unwrap();
     assert!(!without_fill_sites.is_empty(), "without fill, unassigned track bypasses same-net refusal");
-    let with_fill_err = plan_sites(
-        board_view,
-        ResolvedMode::Track { tracks: &[floating_gnd], legs: gnd_legs },
-        fx.gnd_net,
-        FenceSides::Both,
-        500_000,
-        1_000_000,
-        Some(&controlled_fill),
-    )
-    .unwrap_err();
+    let with_fill_err = poll_plan(ResolvedMode::Track { tracks: &[floating_gnd], legs: gnd_legs }, Some(&controlled_fill)).unwrap_err();
     assert!(
         matches!(&with_fill_err, CommandError::InvalidParams(msg) if msg.contains("different from the fenced track")),
         "expected same-net refusal from supplied baseline fill, got {with_fill_err:?}"
@@ -958,8 +951,7 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
     //    controlled_fill resolves it to SIG_P and samples fence sites while the live cache is cold.
     let pos_legs = resolve_chain(board_view.tracks(), board_view.arc_tracks(), &[floating_sig_p]).unwrap();
     let neg_legs = resolve_chain(board_view.tracks(), board_view.arc_tracks(), &[sig_n_leg]).unwrap();
-    let without_fill_pair_err = plan_sites(
-        board_view,
+    let without_fill_pair_err = poll_plan(
         ResolvedMode::Pair {
             positive: fx.sig_p_net,
             negative: fx.sig_n_net,
@@ -968,10 +960,6 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
             positive_legs: pos_legs.clone(),
             negative_legs: neg_legs.clone(),
         },
-        fx.gnd_net,
-        FenceSides::Both,
-        500_000,
-        1_000_000,
         None,
     )
     .unwrap_err();
@@ -979,8 +967,7 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
         matches!(&without_fill_pair_err, CommandError::InvalidParams(msg) if msg.contains("positive_tracks does not resolve")),
         "expected unresolved positive_tracks error without fill, got {without_fill_pair_err:?}"
     );
-    let with_fill_pair_sites = plan_sites(
-        board_view,
+    let with_fill_pair_sites = poll_plan(
         ResolvedMode::Pair {
             positive: fx.sig_p_net,
             negative: fx.sig_n_net,
@@ -989,10 +976,6 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
             positive_legs: pos_legs,
             negative_legs: neg_legs,
         },
-        fx.gnd_net,
-        FenceSides::Both,
-        500_000,
-        1_000_000,
         Some(&controlled_fill),
     )
     .unwrap();
@@ -1131,4 +1114,82 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
     assert_eq!(saved.board.vias.len(), 4);
     assert!(saved.board.vias.iter().all(|via| via.net_assignment.is_some_and(|assignment| assignment.net == net)));
     assert_eq!(findings(&s), baseline);
+}
+
+/// Stepping a differential-pair fence planner with `budget = 1` suspends during pair geometry
+/// validation before DRC begins and honors cancellation immediately.
+#[test]
+fn pair_fence_planner_steps_and_cancels_during_geometry_validation() {
+    let mut fx = fence_fixture(2);
+    fx.session
+        .apply(
+            CREATE_PAIR,
+            &json!({"name": "DIFF_COOP", "positive": fx.sig_p_net, "negative": fx.sig_n_net, "expected_revision": fx.session.revision()}),
+        )
+        .unwrap();
+    let pair_id = fx.session.project().unwrap().differential_pairs().iter().find(|p| p.name == "DIFF_COOP").unwrap().id;
+
+    add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
+    add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
+    add_net_via(&mut fx.session, pt(-5_000_000, 400_000), &fx.sig_n_target);
+    // Route the negative member on the second copper layer so its double crossover in board
+    // projection is a valid board edit (no copper short) that pair geometry validation must catch.
+    add_track(&mut fx.session, fx.copper[1], pt(-5_000_000, 400_000), pt(0, 400_000));
+
+    // 17 legs per member => 36-edge boundary. Matching start/end sides pass the endpoint check and
+    // scan >= 384 non-adjacent contact pairs (> 12 batches) before reaching the crossover near the
+    // end, proving step(1) yields inside pair geometry validation before DRC ever starts.
+    let mut pos_tracks = Vec::with_capacity(17);
+    let mut neg_tracks = Vec::with_capacity(17);
+    for i in 0..17i64 {
+        let x0 = i * 500_000;
+        let x1 = (i + 1) * 500_000;
+        pos_tracks.push(add_track(&mut fx.session, fx.copper[0], pt(x0, 0), pt(x1, 0)));
+    }
+    for i in 0..14i64 {
+        let x0 = i * 500_000;
+        let x1 = (i + 1) * 500_000;
+        neg_tracks.push(add_track(&mut fx.session, fx.copper[1], pt(x0, 400_000), pt(x1, 400_000)));
+    }
+    neg_tracks.push(add_track(&mut fx.session, fx.copper[1], pt(7_000_000, 400_000), pt(7_500_000, -400_000)));
+    neg_tracks.push(add_track(&mut fx.session, fx.copper[1], pt(7_500_000, -400_000), pt(8_000_000, 400_000)));
+    neg_tracks.push(add_track(&mut fx.session, fx.copper[1], pt(8_000_000, 400_000), pt(8_500_000, 400_000)));
+
+    let snapshot = fx.session.snapshot().unwrap();
+    let target = snapshot.board_target().unwrap();
+    let params = Arc::new(json!({
+        "board": target.board,
+        "expected_revision": fx.session.revision(),
+        "target": fx.gnd_target,
+        "pair": pair_id,
+        "positive_tracks": pos_tracks,
+        "negative_tracks": neg_tracks,
+        "offset_nm": 500_000,
+        "pitch_nm": 1_000_000,
+        "via_diameter_nm": 400_000,
+        "via_drill_nm": 200_000,
+        "group": Uuid::from_u128(0x00fe_0c01),
+    }));
+
+    // With budget = 1, the crossing pair still yields across contact batches before failing.
+    let mut stepping = Planner::fence_route_with_browser_isolation(snapshot.clone(), target, params.clone(), Arc::new(AtomicBool::new(false)), false);
+    assert!(stepping.step(1).is_none(), "pair geometry validation must suspend within budget = 1");
+    assert_eq!(stepping.completed(), 1);
+    let final_err = loop {
+        if let Some(done) = stepping.step(1) {
+            break done.unwrap_err();
+        }
+    };
+    assert!(matches!(final_err, CommandError::InvalidParams(_)), "expected crossing refusal, got {final_err:?}");
+    assert!(stepping.completed() >= 10, "expected multiple cooperative geometry batches, got {}", stepping.completed());
+
+    // Canceling after the first suspended geometry batch aborts immediately with cancellation.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let mut canceling = Planner::fence_route_with_browser_isolation(snapshot, target, params, cancel_flag.clone(), false);
+    assert!(canceling.step(1).is_none());
+    cancel_flag.store(true, std::sync::atomic::Ordering::Release);
+    assert!(matches!(
+        canceling.step(1),
+        Some(Err(CommandError::Unavailable(msg))) if msg.contains("canceled")
+    ));
 }

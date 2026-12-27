@@ -16,6 +16,7 @@ use crate::{
         track::Via,
         via_nets::persistent_net_ids,
         view::{BoardTarget, BoardView},
+        work::yield_unit,
     },
     nets::PairState,
     schematic::Point,
@@ -95,7 +96,7 @@ enum ResolvedMode<'a> {
 /// Resolve routed copper net identities against `baseline_fill` (handles straight tracks,
 /// circular arcs, and tracks connected through copper zone pours identically on cold/warm caches)
 /// and sample the candidate fence sites.
-fn plan_sites(
+async fn plan_sites(
     view: BoardView<'_>,
     resolved: ResolvedMode<'_>,
     shield_net: Uuid,
@@ -103,39 +104,63 @@ fn plan_sites(
     offset_nm: i64,
     pitch_nm: i64,
     baseline_fill: Option<&Fill>,
+    canceled: &AtomicBool,
 ) -> Result<Vec<Point>, CommandError> {
-    let working_arc = view.project();
-    let presentation = view.copper_presentation_with_fill(false, baseline_fill).map_err(CommandError::Unavailable)?;
-    let net_ids = persistent_net_ids(working_arc, presentation.accepted_intent.as_ref());
-    let shield_member = match &presentation.accepted_intent {
-        Some(intent) => intent.ids.get(&shield_net).copied(),
-        None => working_arc.accepted_net_memberships().ids.get(&shield_net).copied(),
-    };
-    let segment_net_id = |id: Uuid| -> Option<Uuid> {
-        let name = presentation.names.get(&id)?;
-        presentation.routed_members.get(&id).and_then(|member| net_ids.get(member)).filter(|(_, n)| n == name).map(|(nid, _)| *nid)
-    };
+    check_cancel(canceled)?;
+    {
+        let working_arc = view.project();
+        let presentation = view.copper_presentation_with_fill(false, baseline_fill).map_err(CommandError::Unavailable)?;
+        let net_ids = persistent_net_ids(working_arc, presentation.accepted_intent.as_ref());
+        let shield_member = match &presentation.accepted_intent {
+            Some(intent) => intent.ids.get(&shield_net).copied(),
+            None => working_arc.accepted_net_memberships().ids.get(&shield_net).copied(),
+        };
+        let segment_net_id = |id: Uuid| -> Option<Uuid> {
+            let name = presentation.names.get(&id)?;
+            presentation.routed_members.get(&id).and_then(|member| net_ids.get(member)).filter(|(_, n)| n == name).map(|(nid, _)| *nid)
+        };
+        match &resolved {
+            ResolvedMode::Track { tracks, .. } => {
+                let mut common_member: Option<Option<usize>> = None;
+                for &id in *tracks {
+                    if let Some(gap) = presentation.net_gaps.get(&id) {
+                        return Err(CommandError::InvalidParams(format!("cannot fence track {id}: net status is {gap:?}")));
+                    }
+                    let member = presentation.routed_members.get(&id).copied();
+                    if let Some(expected) = common_member {
+                        if member != expected {
+                            return Err(CommandError::InvalidParams("all fenced tracks must belong to one net".into()));
+                        }
+                    } else {
+                        common_member = Some(member);
+                    }
+                    if segment_net_id(id) == Some(shield_net) || (shield_member.is_some() && member == shield_member) {
+                        return Err(CommandError::InvalidParams("fence vias must use a shielding net different from the fenced track".into()));
+                    }
+                }
+            }
+            ResolvedMode::Pair { positive, negative, positive_tracks, negative_tracks, .. } => {
+                for &id in *positive_tracks {
+                    if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(*positive) {
+                        return Err(CommandError::InvalidParams(format!(
+                            "track or arc {id} in positive_tracks does not resolve to the differential pair's positive net"
+                        )));
+                    }
+                }
+                for &id in *negative_tracks {
+                    if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(*negative) {
+                        return Err(CommandError::InvalidParams(format!(
+                            "track or arc {id} in negative_tracks does not resolve to the differential pair's negative net"
+                        )));
+                    }
+                }
+            }
+        }
+    }
 
     let offset = offset_nm as f64;
     match resolved {
-        ResolvedMode::Track { tracks, legs } => {
-            let mut common_member: Option<Option<usize>> = None;
-            for &id in tracks {
-                if let Some(gap) = presentation.net_gaps.get(&id) {
-                    return Err(CommandError::InvalidParams(format!("cannot fence track {id}: net status is {gap:?}")));
-                }
-                let member = presentation.routed_members.get(&id).copied();
-                if let Some(expected) = common_member {
-                    if member != expected {
-                        return Err(CommandError::InvalidParams("all fenced tracks must belong to one net".into()));
-                    }
-                } else {
-                    common_member = Some(member);
-                }
-                if segment_net_id(id) == Some(shield_net) || (shield_member.is_some() && member == shield_member) {
-                    return Err(CommandError::InvalidParams("fence vias must use a shielding net different from the fenced track".into()));
-                }
-            }
+        ResolvedMode::Track { legs, .. } => {
             let row_specs: Vec<(&[Leg], f64)> = match sides {
                 FenceSides::Both => vec![(&legs, -offset), (&legs, offset)],
                 FenceSides::Left => vec![(&legs, -offset)],
@@ -143,45 +168,35 @@ fn plan_sites(
             };
             sample_rows(&row_specs, pitch_nm)
         }
-        ResolvedMode::Pair { positive, negative, positive_tracks, negative_tracks, positive_legs, negative_legs } => {
-            for &id in positive_tracks {
-                if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(positive) {
-                    return Err(CommandError::InvalidParams(format!(
-                        "track or arc {id} in positive_tracks does not resolve to the differential pair's positive net"
-                    )));
-                }
-            }
-            for &id in negative_tracks {
-                if presentation.net_gaps.contains_key(&id) || segment_net_id(id) != Some(negative) {
-                    return Err(CommandError::InvalidParams(format!(
-                        "track or arc {id} in negative_tracks does not resolve to the differential pair's negative net"
-                    )));
-                }
-            }
-            let (aligned_negative, (pos_sign, neg_sign)) = align_pair_legs(&positive_legs, &negative_legs)?;
-            let mut row_specs: Vec<(&[Leg], f64)> = Vec::with_capacity(2);
-            match sides {
-                FenceSides::Both => {
-                    row_specs.push((&positive_legs, pos_sign * offset));
-                    row_specs.push((&aligned_negative, neg_sign * offset));
-                }
-                FenceSides::Left => {
-                    if pos_sign < 0.0 {
+        ResolvedMode::Pair { positive_legs, negative_legs, .. } => {
+            let (aligned_negative, (pos_sign, neg_sign)) = align_pair_legs(&positive_legs, &negative_legs, canceled).await?;
+            check_cancel(canceled)?;
+            let sites = {
+                let mut row_specs: Vec<(&[Leg], f64)> = Vec::with_capacity(2);
+                match sides {
+                    FenceSides::Both => {
                         row_specs.push((&positive_legs, pos_sign * offset));
-                    } else {
                         row_specs.push((&aligned_negative, neg_sign * offset));
                     }
-                }
-                FenceSides::Right => {
-                    if pos_sign > 0.0 {
-                        row_specs.push((&positive_legs, pos_sign * offset));
-                    } else {
-                        row_specs.push((&aligned_negative, neg_sign * offset));
+                    FenceSides::Left => {
+                        if pos_sign < 0.0 {
+                            row_specs.push((&positive_legs, pos_sign * offset));
+                        } else {
+                            row_specs.push((&aligned_negative, neg_sign * offset));
+                        }
+                    }
+                    FenceSides::Right => {
+                        if pos_sign > 0.0 {
+                            row_specs.push((&positive_legs, pos_sign * offset));
+                        } else {
+                            row_specs.push((&aligned_negative, neg_sign * offset));
+                        }
                     }
                 }
-            }
-            let sites = sample_rows(&row_specs, pitch_nm)?;
-            validate_pair_sites(&positive_legs, &aligned_negative, &sites)?;
+                sample_rows(&row_specs, pitch_nm)?
+            };
+            yield_unit().await;
+            validate_pair_sites(&positive_legs, &aligned_negative, &sites, canceled).await?;
             Ok(sites)
         }
     }
@@ -335,7 +350,7 @@ pub(super) async fn prepare(
         }
     };
 
-    let sites = plan_sites(view, resolved, shield_address.net, sides, offset_nm, pitch_nm, baseline_fill.as_deref())?;
+    let sites = plan_sites(view, resolved, shield_address.net, sides, offset_nm, pitch_nm, baseline_fill.as_deref(), &canceled).await?;
 
     let occupied: BTreeSet<_> = working_arc.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();

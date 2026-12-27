@@ -1,5 +1,26 @@
 use super::*;
+use std::{
+    future::Future,
+    sync::atomic::Ordering,
+    task::{Context, Poll, Waker},
+};
 use uuid::Uuid;
+
+fn poll_to_completion<F: Future>(future: F) -> (F::Output, usize) {
+    let mut future = std::pin::pin!(future);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut pending = 0usize;
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(output) => return (output, pending),
+            Poll::Pending => pending += 1,
+        }
+    }
+}
+
+fn run<F: Future>(future: F) -> F::Output {
+    poll_to_completion(future).0
+}
 
 fn point(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
@@ -120,15 +141,16 @@ fn sharp_inner_arc_joins_solve_analytically_and_reject_impossible_corners() -> R
 
 #[test]
 fn pair_rows_face_out_and_disconnected_or_capped_paths_refuse() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
     let a = [line((0, 0), (3_000_000, 0))];
     let b = [line((0, 300_000), (3_000_000, 300_000))];
     let reversed = [line((3_000_000, 300_000), (0, 300_000))];
-    assert_eq!(outer_sides(&a, &b)?, (-1.0, 1.0));
-    assert!(outer_sides(&a, &reversed).is_err());
-    let (aligned, signs) = align_pair_legs(&a, &reversed)?;
+    assert_eq!(run(outer_sides(&a, &b, &canceled))?, (-1.0, 1.0));
+    assert!(run(outer_sides(&a, &reversed, &canceled)).is_err());
+    let (aligned, signs) = run(align_pair_legs(&a, &reversed, &canceled))?;
     assert_eq!(signs, (-1.0, 1.0));
     assert_eq!(aligned[0].ends(), (point(0, 300_000), point(3_000_000, 300_000)));
-    validate_pair_sites(&a, &aligned, &row(&aligned, signs.1 * 500_000.0, 1_000_000, 32)?)?;
+    run(validate_pair_sites(&a, &aligned, &row(&aligned, signs.1 * 500_000.0, 1_000_000, 32)?, &canceled))?;
     assert!(row(&[a[0], b[0]], 500_000.0, 1_000_000, 32).is_err());
     assert!(matches!(row(&a, 500_000.0, 1, 3), Err(CommandError::CapExceeded(_))));
     Ok(())
@@ -151,23 +173,25 @@ fn resolve_chain_auto_orients_mixed_track_directions_and_rejects_gaps() -> Resul
 
 #[test]
 fn outward_row_cannot_reenter_a_folded_pair() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
     let chain = |points: [(i64, i64); 6]| {
         let points = points.map(|(x, y)| (x * 1_000_000, y * 1_000_000));
         points.windows(2).map(|w| line(w[0], w[1])).collect::<Vec<_>>()
     };
     let positive = chain([(0, 0), (0, 18), (-20, 18), (-20, 42), (10, 42), (10, 0)]);
     let negative = chain([(2, 0), (2, 20), (-18, 20), (-18, 40), (8, 40), (8, 0)]);
-    let (aligned, (_, sign)) = align_pair_legs(&positive, &negative)?;
+    let (aligned, (_, sign)) = run(align_pair_legs(&positive, &negative, &canceled))?;
     let sites = row(&aligned, sign * 7_000_000.0, 1_000_000, 256)?;
     let inside = point(9_000_000, 5_000_000);
     assert!(sites.contains(&inside));
-    assert!(validate_pair_sites(&positive, &aligned, &[inside]).is_err());
-    assert!(validate_pair_sites(&positive, &aligned, &sites).is_err());
-    validate_pair_sites(&positive, &aligned, &[point(7_000_000, 5_000_000)])
+    assert!(run(validate_pair_sites(&positive, &aligned, &[inside], &canceled)).is_err());
+    assert!(run(validate_pair_sites(&positive, &aligned, &sites, &canceled)).is_err());
+    run(validate_pair_sites(&positive, &aligned, &[point(7_000_000, 5_000_000)], &canceled))
 }
 
 #[test]
 fn curved_corridor_includes_both_arcs_and_closing_links() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
     let arc = |radius: i64| {
         let geometry = ArcGeometry::from_stroke(point(0, 0), point(-radius, 0), point(radius, 0), Direction::Clockwise, 150_000)
             .map_err(CommandError::InvalidParams)?;
@@ -176,22 +200,24 @@ fn curved_corridor_includes_both_arcs_and_closing_links() -> Result<(), CommandE
     let a = arc(4_000_000)?;
     let b = arc(2_000_000)?;
     for site in [point(0, -3_000_000), point(0, -4_000_000), point(0, -2_000_000), point(3_000_000, 0), point(-3_000_000, 0)] {
-        assert!(validate_pair_sites(&a, &b, &[site]).is_err());
+        assert!(run(validate_pair_sites(&a, &b, &[site], &canceled)).is_err());
     }
-    validate_pair_sites(&a, &b, &[point(0, -1_000_000), point(0, -5_000_000), point(0, 3_000_000)])
+    run(validate_pair_sites(&a, &b, &[point(0, -1_000_000), point(0, -5_000_000), point(0, 3_000_000)], &canceled))
 }
 
 #[test]
 fn pair_rejects_double_crossover_despite_matching_endpoints() {
+    let canceled = AtomicBool::new(false);
     let positive = [line((0, 0), (12_000_000, 0))];
     let points = [(0, 2), (2, 2), (4, -2), (8, -2), (10, 2), (12, 2)].map(|(x, y)| (x * 1_000_000, y * 1_000_000));
     let negative: Vec<_> = points.windows(2).map(|w| line(w[0], w[1])).collect();
-    assert!(align_pair_legs(&positive, &negative).is_err());
-    assert!(align_pair_legs(&positive, &reverse_chain(&negative)).is_err());
+    assert!(run(align_pair_legs(&positive, &negative, &canceled)).is_err());
+    assert!(run(align_pair_legs(&positive, &reverse_chain(&negative), &canceled)).is_err());
 }
 
 #[test]
 fn pair_rejects_interior_arc_crossover() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
     // The upper semicircle dips across the straight member twice between parallel feeds.
     let arc = ArcTrack {
         id: Uuid::from_u128(1),
@@ -204,6 +230,77 @@ fn pair_rejects_interior_arc_crossover() -> Result<(), CommandError> {
     };
     let positive = [line((0, 0), (12_000_000, 0))];
     let negative = [line((0, 2_000_000), (2_000_000, 2_000_000)), Leg::arc(&arc, false)?, line((10_000_000, 2_000_000), (12_000_000, 2_000_000))];
-    assert!(align_pair_legs(&positive, &negative).is_err());
+    assert!(run(align_pair_legs(&positive, &negative, &canceled)).is_err());
+    Ok(())
+}
+
+#[test]
+fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), CommandError> {
+    let semicircle = |radius: f64, segments: usize| -> Result<Vec<Leg>, CommandError> {
+        let mut pts = Vec::with_capacity(segments + 1);
+        for i in 0..=segments {
+            let angle = PI * (i as f64) / (segments as f64);
+            pts.push(point((radius * angle.cos()).round() as i64, (radius * angle.sin()).round() as i64));
+        }
+        pts.windows(2)
+            .map(|w| {
+                let geometry = ArcGeometry::from_stroke(point(0, 0), w[0], w[1], Direction::Clockwise, 150_000)
+                    .map_err(CommandError::InvalidParams)?;
+                Ok(Leg::Arc { geometry, reverse: false })
+            })
+            .collect()
+    };
+    // 24 arcs per member => 50-edge boundary => 1175 non-adjacent contact checks (> 36 batches).
+    let inner = semicircle(8_000_000.0, 24)?;
+    let outer = semicircle(10_000_000.0, 24)?;
+    let never_canceled = AtomicBool::new(false);
+
+    let (signs, contact_polls) = poll_to_completion(outer_sides(&inner, &outer, &never_canceled));
+    let signs = signs?;
+    let expected_contact_pairs = (50 * 47) / 2;
+    assert_eq!(contact_polls, (expected_contact_pairs - 1) / PAIR_CONTACT_PAIRS_PER_UNIT);
+    assert!(contact_polls >= 30);
+
+    // Mid-flight cancellation during contact validation aborts on the very next poll.
+    let cancel_contact = AtomicBool::new(false);
+    let mut contact_work = std::pin::pin!(outer_sides(&inner, &outer, &cancel_contact));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(matches!(contact_work.as_mut().poll(&mut cx), Poll::Pending));
+    cancel_contact.store(true, Ordering::Release);
+    assert!(matches!(
+        contact_work.as_mut().poll(&mut cx),
+        Poll::Ready(Err(CommandError::Unavailable(msg))) if msg.contains("canceled")
+    ));
+
+    // Mid-flight cancellation during reversed-chain fallback in `align_pair_legs` must surface
+    // cancellation rather than masking it with the forward orientation error.
+    let reversed_outer = reverse_chain(&outer);
+    let cancel_align = AtomicBool::new(false);
+    let mut align_work = std::pin::pin!(align_pair_legs(&inner, &reversed_outer, &cancel_align));
+    assert!(matches!(align_work.as_mut().poll(&mut cx), Poll::Pending));
+    assert!(matches!(align_work.as_mut().poll(&mut cx), Poll::Pending));
+    cancel_align.store(true, Ordering::Release);
+    assert!(matches!(
+        align_work.as_mut().poll(&mut cx),
+        Poll::Ready(Err(CommandError::Unavailable(msg))) if msg.contains("canceled")
+    ));
+
+    // Winding validation over sampled outward sites also yields in bounded batches and cancels cleanly.
+    let sites = row(&outer, signs.1 * 500_000.0, 1_500_000, 64)?;
+    assert!(sites.len() >= 15);
+    let (winding_result, winding_polls) = poll_to_completion(validate_pair_sites(&inner, &outer, &sites, &never_canceled));
+    winding_result?;
+    let expected_winding_checks = sites.len() * 50;
+    assert_eq!(winding_polls, (expected_winding_checks - 1) / PAIR_WINDING_CHECKS_PER_UNIT);
+    assert!(winding_polls >= 10);
+
+    let cancel_winding = AtomicBool::new(false);
+    let mut winding_work = std::pin::pin!(validate_pair_sites(&inner, &outer, &sites, &cancel_winding));
+    assert!(matches!(winding_work.as_mut().poll(&mut cx), Poll::Pending));
+    cancel_winding.store(true, Ordering::Release);
+    assert!(matches!(
+        winding_work.as_mut().poll(&mut cx),
+        Poll::Ready(Err(CommandError::Unavailable(msg))) if msg.contains("canceled")
+    ));
     Ok(())
 }
