@@ -379,6 +379,12 @@ impl Session {
             }
             SPLIT_ZONE | SUBTRACT_FROM_ZONE => {
                 let zone = project.reshaped_zone(one()?)?;
+                if zone.outline_tie.is_some() {
+                    return Err(invalid(format!(
+                        "Zone {} is tied to the Board Outline. Break the outline tie in Properties before editing its outline or holes.",
+                        zone.id
+                    )));
+                }
                 let shape = Shape { points: zone.points.clone(), holes: zone.holes.clone() };
                 let pieces = if command == SPLIT_ZONE {
                     let mut line = points("line")?;
@@ -395,6 +401,12 @@ impl Session {
             MERGE_ZONES => {
                 let ids = ids(params, "zones", MAX_ZONES)?;
                 let zones = ids.iter().map(|id| project.reshaped_zone(*id)).collect::<Result<Vec<_>, _>>()?;
+                if let Some(zone) = zones.iter().find(|zone| zone.outline_tie.is_some()) {
+                    return Err(invalid(format!(
+                        "Zone {} is tied to the Board Outline. Break the outline tie in Properties before merging it.",
+                        zone.id
+                    )));
+                }
                 let keep = params.get("keep").map(|_| serde_json::from_value::<Uuid>(params["keep"].clone())).transpose();
                 let keep = keep.map_err(|error| invalid(error.to_string()))?;
                 let [first, rest @ ..] = zones.as_slice() else { return Err(invalid("Choose zones to merge.")) };

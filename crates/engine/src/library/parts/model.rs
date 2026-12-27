@@ -15,7 +15,7 @@ pub const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_ORIGIN_OFFSET_NM: i64 = 100_000_000;
 
 /// Whether operations may copy the model's bytes into a new file, such as Embed or an export.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Redistribution {
     Allowed,

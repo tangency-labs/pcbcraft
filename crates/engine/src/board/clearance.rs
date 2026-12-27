@@ -29,10 +29,24 @@ pub use overlay::{ObstacleId, Overlay, OverlayDecision, OverlayResults};
 
 /// At most one prepared geometry per session, shared across its views without retaining history
 /// snapshots. A contended/poisoned cache is a miss; no geometry is built while holding its lock.
+#[derive(Clone)]
 pub(crate) struct Cached {
     snapshot: Weak<Project>,
     target: BoardTarget,
     geometry: Arc<BoardGeometry>,
+}
+
+impl Cached {
+    /// Pair prepared geometry with its snapshot if the board meets every clearance-query
+    /// precondition, or return `None`. This scans footprints and may project the whole board's
+    /// holes, so background jobs call it on their worker.
+    pub(super) fn verify(snapshot: &Arc<Project>, target: BoardTarget, geometry: &Arc<BoardGeometry>) -> Option<Self> {
+        let view = snapshot.board_view(target)?;
+        view.require_no_teardrops().ok()?;
+        view.require_pad_group_drc_support().ok()?;
+        view.require_post_machining_support().ok()?;
+        Some(Self { snapshot: Arc::downgrade(snapshot), target, geometry: Arc::clone(geometry) })
+    }
 }
 
 impl std::fmt::Debug for Cached {
@@ -278,6 +292,21 @@ impl Session {
     /// Capture only underlying objects. The teardrop command must project its own retained intents.
     pub(super) fn teardrop_base_query(&self, target: BoardTarget) -> Result<ClearanceQuery, CommandError> {
         self.clearance_query_impl(target, &serde_json::json!({}), true)
+    }
+
+    /// Reuse the session's cached [`BoardGeometry`] for `snapshot` and `target` without blocking.
+    pub(super) fn cached_board_geometry(&self, snapshot: &Arc<Project>, target: BoardTarget) -> Option<Arc<BoardGeometry>> {
+        self.clearance_cache.try_lock().ok().and_then(|cache| {
+            cache.as_ref().filter(|c| c.target == target && Weak::ptr_eq(&c.snapshot, &Arc::downgrade(snapshot))).map(|c| c.geometry.clone())
+        })
+    }
+
+    /// Store geometry already checked by [`Cached::verify`], so subsequent reads on the same
+    /// snapshot avoid rebuilding. This never reads the board or waits for the cache.
+    pub(super) fn cache_board_geometry(&self, verified: Cached) {
+        if let Ok(mut cache) = self.clearance_cache.try_lock() {
+            *cache = Some(verified);
+        }
     }
 
     /// Share immutable geometry and policy; only the teardrop command supplies its own polygons.

@@ -98,7 +98,9 @@ impl Identity {
             | Kind::UnconnectedUnavailable
             | Kind::SilkscreenUnavailable
             | Kind::MaskSliverUnavailable
-            | Kind::DecouplingUnavailable => Some(row.message.clone()),
+            | Kind::DecouplingUnavailable
+            | Kind::MatchingGroupUnchecked => Some(row.message.clone()),
+            Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew => row.message.split_once(": ").map(|(group, _)| group.to_owned()),
             Kind::AnnularRing => row.message.split_once(" annular ring").map(|(subject, _)| subject.to_owned()),
             _ => None,
         };
@@ -334,6 +336,9 @@ pub(super) fn label(kind: Kind) -> &'static str {
         Kind::ParallelRunUnavailable => "Parallel run check unavailable",
         Kind::DecouplingDistance => "Decoupling distance",
         Kind::DecouplingUnavailable => "Decoupling tie not checked",
+        Kind::MatchingGroupLength => "Matching group length",
+        Kind::MatchingGroupPairSkew => "Matching group pair skew",
+        Kind::MatchingGroupUnchecked => "Matching group not checked",
         Kind::RuleArea => "Rule area",
         Kind::JumperNets => "Jumper joins nets",
     }
