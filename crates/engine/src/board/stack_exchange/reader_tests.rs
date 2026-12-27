@@ -800,8 +800,8 @@ fn declared_minimum_thickness_clears_on_foreign_changed_or_unspecified_imports()
     // Skipped surface coating with matching finished thickness and tolerance must clear declared_minimum_thickness_nm.
     let with_mask_xml = own_xml
         .replacen(
-            "<Layer name=\"F.Cu\"",
-            "<Layer name=\"TopMask\" layerFunction=\"SOLDERMASK\" side=\"TOP\" polarity=\"POSITIVE\"/><Layer name=\"F.Cu\"",
+            "<Stackup ",
+            "<Layer name=\"TopMask\" layerFunction=\"SOLDERMASK\" side=\"TOP\" polarity=\"POSITIVE\"/><Stackup ",
             1,
         )
         .replacen(
