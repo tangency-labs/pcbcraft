@@ -78,6 +78,8 @@ impl Violation {
             ParallelRun => ("length_nm", "parallel_runs"),
             ParallelRunUnavailable => ("parallel_class_resolution", "parallel_runs"),
             DecouplingDistance => ("max_distance_nm", if self.origin == Origin::Project { "project" } else { "tie" }),
+            MatchingGroupLength => ("tolerance", "matching_groups"),
+            MatchingGroupPairSkew => ("max_pair_skew_nm", "matching_groups"),
             ThermalSpokes => implicit("min_thermal_spokes"),
             ZoneNetUnavailable => implicit("zone_net_resolution"),
             ZoneDisconnected => implicit("zone_pad_connectivity"),
@@ -98,6 +100,7 @@ impl Violation {
             SolderMaskBridge => implicit("mask_net_separation"),
             MaskSliverUnavailable => implicit("sliver_availability"),
             DecouplingUnavailable => implicit("decoupling_availability"),
+            MatchingGroupUnchecked => implicit("matching_group_measurement"),
             RuleArea => implicit("rule_area_restriction"),
             JumperNets => implicit("jumper_net_consistency"),
         })
