@@ -341,7 +341,7 @@ is `incomplete` when any reason is listed:
 | `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
 | `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
 | `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
-| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
+| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape, such as a group of copper whose outline is too large for it, or the copper needs more work than the check allows. Copper is united in groups whose bounding boxes meet: groups whose boxes do not meet are evaluated separately, so the size of the whole layer does not count against the kernel's limit, but copper that does not touch can still share a group when its boxes overlap, such as long parallel diagonal tracks. The copper read-back, from grouping the marks by their boxes to the contact tests between pads, holes and copper, has a fixed work limit, so a very large package stops with this reason instead of running indefinitely. The board profile and the cut of all non-plated holes are built once for the whole package outside that limit; the kernel bounds them, and a cut too large for it stops the check with this reason. |
 | `unsupported_panel` | The Gerber or drill headers place more than one copy of the board. The copies' pads share footprint references and pad numbers, so the check cannot tell them apart. |
 
 A missing or unreadable file, a panel of several copies, or unsupported geometry
@@ -391,3 +391,48 @@ another package opens; a check still running when another package opens is disca
 rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
 holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
 is true while that pane's check runs.
+
+## Check output origins
+
+Fabrication, assembly and saved-recipe ZIPs carry a shared `origin_record` in
+`manifest.json` (also in the `manifest` returned by `pcb.export_fabrication` and
+`pcb.export_assembly`). The optional `-Netlist.d356` member has its own
+`test_netlist_origin` instead: same datum, but `ten_thousandth_inch` units
+(IPC-D-356A CUST 0, 2,540 nm per count). Without this record the netlist is
+unverified, not assumed metric. The two BOM tables have no coordinates. The placement CSV
+uses the assembly record. `pcb.export_assembly_drawing` returns `origin` and prints
+the datum on the PDF; `pcb.export_ipc2581` returns `ipc2581.origin` alongside the XML.
+
+Pass these records to `pcb.check_output_origins` on the open project. For example:
+
+```json
+{"outputs":[
+  {"name":"top.gbr","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0},"units":"mm","axes":"x_right_y_up","bottom_side":"viewed_from_top"}},
+  {"name":"pick.csv","origin":{"kind":"placement_origin","at":{"x_nm":1000000,"y_nm":0},"units":"in","axes":"x_right_y_up","bottom_side":"viewed_from_bottom"}}
+]}
+```
+
+Supply 1–64 independent `outputs`, a base64 manufacturing ZIP `package` (optional
+`package_name`, 8 MiB decoded, up to 80 coordinate members), a saved `recipe` UUID
+resolved on the addressed board, or a combination. For a historical run use the ZIP,
+not a recipe that may since have changed. The command reads metadata, not geometry
+or source identity. It does not edit the project or generate new files.
+
+`kind` is `board_origin`, `placement_origin`, `drill_origin` or `absolute`. As for
+`.SameCoordinates`, the resolved point matters, not the selection name. `at` is
+**always** in integer board nanometres, X right, Y down. No rounding or rescaling
+of that point is necessary: `units` (`mm`, `in` or `ten_thousandth_inch`) describes file distances, not
+`at`. Normalize distances to nm (1 mm = 1,000,000 nm; 1 in = 25,400,000 nm).
+`x_right_y_up` is the top view; `x_right_y_down` reverses local Y. `viewed_from_top`
+leaves bottom positions unchanged; `viewed_from_bottom` reverses local X and
+rotation about the printed datum. On a PDF this is relative to the datum point
+(cross or off-page direction marker), not the paper edge. These changes of basis leave the physical datum fixed.
+
+`origin_check.outputs` lists the inputs. `status` is `aligned`, `warning`, or
+`unverified` (missing record, point, kind, units, axes or bottom convention; see
+`unverified` for the names). Known differences still appear in `findings`.
+One `mixed_origins` warning per displaced group names the reference files first
+(`reference_count`), then the displaced files, with parallel `origins`. The largest
+aligned group is the reference, ties broken by increasing board X then Y. `offset`
+is the signed displacement of the same feature in the second group after normalization
+(X right, Y up, `units: "nm"`): X −1,000,000 nm and Y 0 in this example.

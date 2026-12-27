@@ -762,14 +762,14 @@ fn panel_recipe_format_and_standard_column_reset() {
     set(&mut session, ID, &content).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/86");
+    assert_eq!(entry["format"], "pcbcraft-project/87");
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
     let downgraded = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/68"));
     let missing = replace_entry(&saved, |entry| {
         entry["output_recipes"][0]["content"].as_object_mut().unwrap().remove("panel");
     });
     for invalid in [downgraded, missing] {
-        assert!(decode_documents(&invalid).unwrap_err().contains("panel recipes require pcbcraft-project/86"));
+        assert!(decode_documents(&invalid).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
     }
     content["placement_columns"] = json!(PlacementColumn::defaults());
     set(&mut session, ID, &content).unwrap();

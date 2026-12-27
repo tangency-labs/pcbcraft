@@ -21,7 +21,7 @@ jobs:
       contents: read
       pages: write
       id-token: write
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 10
     concurrency:
       group: pages
