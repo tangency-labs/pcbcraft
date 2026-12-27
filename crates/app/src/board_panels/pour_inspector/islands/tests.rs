@@ -2115,14 +2115,11 @@ fn floating_split_warning_legend_stays_clear_of_focused_small_patch_normal_and_m
     h.set_size(egui::vec2(1280.0, 820.0));
     h.run();
 
-    let (front, main_zone, net_target) = {
+    let (front, main_zone) = {
         let p = h.state().session.project().unwrap();
         let v = p.board_view(p.board_target().unwrap()).unwrap();
         let front = v.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
-        let line = v.ratsnest().unwrap().lines[0].clone();
-        let net_target =
-            v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap();
-        (front, v.zones()[0].id, net_target)
+        (front, v.zones()[0].id)
     };
 
     // Split main zone into Connected (left pad) and Split (right pad), and add a small 0.25 mm x
@@ -2142,6 +2139,12 @@ fn floating_split_warning_legend_stays_clear_of_focused_small_patch_normal_and_m
             }),
         )
         .unwrap();
+    let net_target = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let line = v.ratsnest().unwrap().lines[0].clone();
+        v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap()
+    };
     let rev = h.state().session.revision();
     let small_square = [[4_000_000, 0], [4_250_000, 0], [4_250_000, 250_000], [4_000_000, 250_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
     h.state_mut()
