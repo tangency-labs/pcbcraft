@@ -627,7 +627,7 @@ fn live_adoption_shares_max_size_target_note_across_max_selection() {
         session
             .apply(
                 clipboard::PASTE,
-                &json!({"text": copied, "sheet": sheet.sheet.to_string(), "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+                &json!({"text": copied, "sheet": sheet.id(), "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
             )
             .unwrap();
     }
@@ -656,12 +656,12 @@ fn live_adoption_shares_max_size_target_note_across_max_selection() {
     assert_eq!(applied["publisher_notes"], expected_notes);
     assert_eq!(applied["changes"].as_array().unwrap().len(), 4096);
     assert!(applied["changes"].as_array().unwrap().iter().all(|row| row["history"] == 0 && row.get("change").is_none()));
-    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision == 2));
+    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision() == 2));
 
     call_editor(&mut editor, &json!({"method": "engine.execute", "params": {"command": "edit.undo", "params": {}, "inspect": false}})).unwrap();
-    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision == 1));
+    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision() == 1));
     call_editor(&mut editor, &json!({"method": "engine.execute", "params": {"command": "edit.redo", "params": {}, "inspect": false}})).unwrap();
-    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision == 2));
+    assert!(editor.session.snapshot().unwrap().components().all(|c| c.definition.revision() == 2));
 }
 
 fn check_adoption_dispatch(editor: &mut OpenEditor, request: &Value, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
