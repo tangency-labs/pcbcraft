@@ -262,6 +262,7 @@ fn vector_pins_follow_the_declared_range_order() {
     assert!(bsdl.pins.iter().enumerate().all(|(index, pin)| pin.number == (index + 1).to_string()));
 }
 
+/// Names at the limit are valid, including the index appended to each expanded vector pin.
 #[test]
 fn pin_name_limit_includes_the_vector_index() {
     let scalar = "S".repeat(MAX_PIN_NAME_CHARS);
