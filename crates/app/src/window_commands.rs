@@ -124,11 +124,16 @@ impl PcbApp {
     /// Set the search text of `host`'s Parts Catalog as typing in its **Search parts** field
     /// does, in the expanded chooser or the compact dock. The window's focused view must be a
     /// schematic and its catalog must be showing, as the field is only there to type in; the
-    /// text must be one line. A refusal changes nothing. Library, category, presentation,
-    /// keyboard focus, placement, the project and its history are never touched.
+    /// text must be one line. A Parts Library, Manufacturing or 3D pane taken over the schematic
+    /// hides the catalog, so it is refused as any other view is. A refusal changes nothing.
+    /// Library, category, presentation, keyboard focus, placement, the project and its history
+    /// are never touched.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_catalog_query(&mut self, host: crate::editor_layout::HostId, query: &str) -> Result<(), String> {
         self.catalog_window(host)?;
+        if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.auxiliary()) {
+            return Err("The Parts Catalog is available in a schematic view.".into());
+        }
         if query.chars().any(char::is_control) {
             return Err("`query` must be one line of text, as the Search parts field holds".into());
         }
@@ -2077,7 +2082,15 @@ mod live {
             id: "window.set_catalog_query",
             title: "Catalog Search Text",
             summary: "Set the Parts Catalog's search text as typing in Search parts does, in the expanded chooser or the compact dock; an empty text clears it. The catalog must be showing in a schematic view. Keeps its library, category, presentation and keyboard focus, places nothing and leaves the project and its history unchanged. inspect_editor reports each window's catalog_query.",
-            params: &[WINDOW, Param { name: "query", summary: "One line of search text; empty clears it", required: true, kind: Kind::Query }],
+            params: &[
+                WINDOW,
+                Param {
+                    name: "query",
+                    summary: "One line of search text of at most 512 UTF-8 bytes; empty clears it",
+                    required: true,
+                    kind: Kind::Query,
+                },
+            ],
         },
         WindowCommand {
             id: "window.set_ribbon_tab",

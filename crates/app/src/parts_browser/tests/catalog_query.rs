@@ -78,6 +78,11 @@ fn the_catalog_query_command_is_in_the_window_catalog() {
     let command = catalog.iter().find(|command| command["id"] == "window.set_catalog_query").expect("window.set_catalog_query is listed");
     assert_eq!(command["params"]["required"], json!(["window", "query"]));
     assert_eq!(command["params"]["properties"].as_object().unwrap().len(), 2);
+    let query = &command["params"]["properties"]["query"];
+    assert!(
+        query["description"].as_str().unwrap().contains("at most 512 UTF-8 bytes"),
+        "the limit is in bytes, which `maxLength` cannot say: {query}"
+    );
 }
 
 /// In the expanded chooser and in the compact dock, the command leaves the catalog as typing
@@ -162,12 +167,14 @@ fn a_refused_query_changes_nothing() {
     live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "cap"})).unwrap();
     let (kept, before) = (browsing(&h), document(&h));
     let long = "r".repeat(513);
+    let accented = "é".repeat(257);
     for (params, reason) in [
         (json!({"window": 999, "query": "res"}), "There is no open window 999"),
         (json!({"window": 0}), "query"),
         (json!({"query": "res"}), "window"),
         (json!({"window": 0, "query": 7}), "`query` must be library search text of at most 512 bytes"),
         (json!({"window": 0, "query": long}), "`query` must be library search text of at most 512 bytes"),
+        (json!({"window": 0, "query": accented}), "`query` must be library search text of at most 512 bytes"),
         (json!({"window": 0, "query": "res\nistor"}), "`query` must be one line"),
         (json!({"window": 0, "query": "res", "collection": "power"}), "collection"),
     ] {
@@ -188,4 +195,54 @@ fn a_refused_query_changes_nothing() {
     let refused = live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap_err();
     assert!(refused.contains("The Parts Catalog is available in a schematic view"), "{refused}");
     assert_eq!((browsing(&h), document(&h)), (closed, before));
+}
+
+/// The limit counts UTF-8 bytes, not characters: 256 two-byte letters fit and one more does not.
+#[test]
+fn the_text_limit_counts_bytes() {
+    let mut h = catalog(true);
+    let fits = "é".repeat(256);
+    live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": fits})).unwrap();
+    assert_eq!(inspected(&h), fits.as_str());
+}
+
+/// A text that matches no part leaves no part behind it, typed or sent: nothing is selected
+/// and the compact dock holds no manufacturer part or package of the row the earlier text
+/// selected. The next matching text selects among its own results again. The rows come from a
+/// loaded part library, as the starter symbols carry no part.
+#[test]
+fn a_text_with_no_match_drops_the_earlier_part() {
+    for sent in [false, true] {
+        let mut h = catalog(true);
+        h.state_mut().session.execute(library::sources::LOAD, &json!({"source":"native-parts","documents":native_documents()})).unwrap();
+        h.run();
+        type_query(&mut h, "Generic resistor");
+        assert!(h.state().parts.selected.is_some() && h.state().parts.part.is_some(), "sent {sent}: a matching text selects a part");
+        if sent {
+            live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "no such part"})).unwrap();
+        } else {
+            clear_query(&mut h);
+            type_query(&mut h, "no such part");
+        }
+        assert!(h.state().parts.selected.is_none(), "sent {sent}: nothing matches");
+        assert!(h.state().parts.part.is_none(), "sent {sent}: the earlier part is dropped");
+        live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "Generic resistor"})).unwrap();
+        assert!(h.state().parts.selected.is_some() && h.state().parts.part.is_some(), "sent {sent}: a matching text selects again");
+    }
+}
+
+/// A Parts Library pane taken over a schematic view hides that window's catalog though the
+/// catalog stays open behind it, so the search text is refused there and nothing changes.
+#[test]
+fn a_service_pane_over_the_schematic_refuses_the_query() {
+    let mut h = catalog(true);
+    live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "cap"})).unwrap();
+    live(&mut h, "app.set_workspace", json!({"workspace": "library"})).unwrap();
+    assert!(h.state().parts.open, "the catalog stays open behind the pane");
+    assert!(h.query_by_label("Search parts").is_none(), "the pane hides the search field");
+    let (kept, before) = (browsing(&h), document(&h));
+    let refused = live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap_err();
+    assert!(refused.contains("The Parts Catalog is available in a schematic view"), "{refused}");
+    assert_eq!((browsing(&h), document(&h)), (kept, before));
+    assert_eq!(inspected(&h), "cap");
 }

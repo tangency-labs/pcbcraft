@@ -635,10 +635,12 @@ impl PartsBrowser {
         }
     }
 
-    /// A new search text drops the selected row, so the next paint selects among the new
-    /// results (an exact manufacturer part number first) and scrolls to that row.
+    /// A new search text drops the selected row and its part, so the next paint selects among
+    /// the new results (an exact manufacturer part number first) and scrolls to that row, and a
+    /// text that matches nothing leaves no part of the earlier row behind.
     fn query_changed(&mut self) {
         self.selected = None;
+        self.part = None;
         self.reveal_selection = true;
     }
 

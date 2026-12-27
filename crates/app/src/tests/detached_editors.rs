@@ -2434,8 +2434,9 @@ fn detached_catalog_switches_forms_without_moving_state_to_the_main_host() {
 
 /// A detached window's catalog keeps its own search text. `window.set_catalog_query` addressed
 /// to that window leaves the text typing there leaves, `inspect_editor` reports each window's
-/// own text, and the main window's catalog and the shared document stay as they were. A window
-/// whose catalog is not showing and a window that has closed are refused.
+/// own text, and the main window's catalog and the shared document stay as they were. With
+/// both catalogs open on different texts, a text sent to one leaves the other's field and
+/// report alone. A window whose catalog is not showing and a window that has closed are refused.
 #[test]
 fn detached_catalog_query_command_edits_only_the_addressed_window() {
     let (mut h, peer) = multi_window();
@@ -2458,11 +2459,25 @@ fn detached_catalog_query_command_edits_only_the_addressed_window() {
 
     let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":0,"query":"led"})).unwrap_err();
     assert!(refused.contains("Open the Parts Catalog"), "{refused}");
+
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_mode", &json!({"window":0,"mode":"compact"})).unwrap();
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("res"), json!("")), "opening the main catalog copies no text");
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":0,"query":"led"})).unwrap();
+    h.run();
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("res"), json!("led")));
+    h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"cap"})).unwrap();
+    h.run();
+    assert_eq!(h.get_by_label("Search parts").value().as_deref(), Some("led"), "the main field keeps its text");
+    assert!(peer.borrow().nodes.values().any(|node| node.value() == Some("cap")), "the detached field shows the new text");
+    assert!(!peer.borrow().nodes.values().any(|node| node.value() == Some("led")), "the detached window shows none of the main text");
+    assert_eq!((query(&h, 1), query(&h, 0)), (json!("cap"), json!("led")));
+
     h.state_mut().run_window_command(&ctx, "window.close", &json!({"window":1})).unwrap();
     h.run();
     let refused = h.state_mut().run_window_command(&ctx, "window.set_catalog_query", &json!({"window":1,"query":"led"})).unwrap_err();
     assert!(refused.contains("There is no open window 1"), "{refused}");
-    assert_eq!(query(&h, 0), "");
+    assert_eq!(query(&h, 0), "led");
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
