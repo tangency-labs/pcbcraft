@@ -1944,14 +1944,7 @@ fn retrace_match_settles_mandatory_attachment_before_growth_conflicts() {
         let mut project = s.project().unwrap().clone();
         let board = Arc::make_mut(&mut project.board);
         for (id, width_nm, y_nm) in [(a, 200_000, 0), (b_id, 200_000, 385_000), (c, 600_000, 935_000)] {
-            board.tracks.push(Track {
-                id,
-                layer: l,
-                width_nm,
-                start: Point { x_nm: 0, y_nm },
-                end: Point { x_nm: 5_000_000, y_nm },
-                locked: false,
-            });
+            board.tracks.push(Track { id, layer: l, width_nm, start: Point { x_nm: 0, y_nm }, end: Point { x_nm: 5_000_000, y_nm }, locked: false });
         }
         board.tracks.sort_by_key(|track| track.id);
         s.open_snapshot(Arc::new(project));
