@@ -91,6 +91,19 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots:
     })
 }
 
+/// Extrude planar material between two heights in millimetres, keeping its curves analytic.
+pub(crate) fn extrude(regions: &crate::planar::Regions, bottom: f64, top: f64) -> Result<KernelBody> {
+    use solidcore_ops::prism;
+    use solidcore_record::Plane;
+
+    let profiles = regions.clone().into_profiles();
+    guard("extrude planar material", || {
+        prism::extrude_planar_regions(&Plane::XY, &profiles, bottom, top)
+            .map(|b| KernelBody(b, Default::default()))
+            .map_err(|e| ops_error("extrude planar material", e))
+    })
+}
+
 /// Subtract each secondary tool from the drilled substrate. The tool crosses the stock face
 /// and overlaps the round pilot, so the subtraction does not depend on coincident cap surfaces.
 pub(crate) fn cut_recesses(body: KernelBody, recesses: &[Recess], thickness_nm: i64) -> Result<KernelBody> {

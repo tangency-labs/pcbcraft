@@ -796,12 +796,16 @@ impl Session {
         };
         let (plan, data) = plan_outline_corners(project, view, drawing_id, style, size_nm, corners.as_deref())?;
         let changed = plan.before != plan.after;
-        if !dry_run && changed {
+        if changed {
             let mut next = project.clone();
             let board = std::sync::Arc::make_mut(&mut next.board);
             board.outline = None;
             board.drawings = Some(data);
-            self.change(next)?;
+            if dry_run {
+                crate::board::plane_zone::sync_tied_zones(project, &mut next)?;
+            } else {
+                self.change(next)?;
+            }
         }
         Ok(json!({
             "revision": self.revision,
