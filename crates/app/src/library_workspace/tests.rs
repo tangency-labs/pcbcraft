@@ -3092,15 +3092,19 @@ fn waited_refresh_failure_keeps_the_last_loaded_library_until_a_retry_succeeds()
     let followed = crate::window_commands::inspect_editor(&app)["library_sources"]["sources"][source.as_str()].clone();
     assert!(followed.as_str().is_some_and(|status| status.ends_with(NOTE)), "{followed}");
 
-    // The folder returns: the retry reports the reloaded library and nothing of the failure stays.
+    // The folder returns with one footprint fewer: the retry reports the folder as it is now, not
+    // the library that was kept, and nothing of the failure stays.
+    let removed = std::fs::read_dir(temp.path().join("shelf/footprints")).unwrap().next().unwrap().unwrap().path();
+    std::fs::remove_file(&removed).unwrap();
     std::fs::rename(&aside, &manifest).unwrap();
     let reply = refresh(&mut app);
     let reloaded = &reply["result"]["library_source"];
+    let footprints = loaded["footprints"].as_u64().unwrap() - 1;
     assert_eq!(reloaded["state"], "available", "{reply}");
-    assert_eq!(reloaded["footprints"], loaded["footprints"], "{reply}");
+    assert_eq!(reloaded["footprints"], footprints, "{reply}");
+    assert_eq!(row(&app)["footprints"], footprints);
     assert_eq!(app.library_sources.statuses[&source], "Available");
     assert!(!app.library_sources.kept_last_loaded(&source));
-    assert_eq!(row(&app), loaded);
 }
 
 /// With no project open, a refresh of a registered local folder can be followed in

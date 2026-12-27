@@ -127,6 +127,20 @@ pub(super) struct ReadOutcome {
     pub(super) catalog: Option<Value>,
 }
 
+/// A source status cut to the 512 characters `inspect_editor.library_sources` shows. A status
+/// that ends with [`KEPT_LAST_LOADED`] keeps that note whole and loses the end of its error
+/// instead, so a long error can't hide that the items are the library as last loaded.
+#[cfg(not(target_arch = "wasm32"))]
+fn inspected_status(text: &str) -> String {
+    const LIMIT: usize = 512;
+    match text.strip_suffix(KEPT_LAST_LOADED) {
+        Some(error) if text.chars().count() > LIMIT => {
+            error.chars().take(LIMIT.saturating_sub(KEPT_LAST_LOADED.chars().count())).chain(KEPT_LAST_LOADED.chars()).collect()
+        }
+        _ => text.chars().take(LIMIT).collect(),
+    }
+}
+
 /// How many finished reads' outcomes [`Sources`] keeps for waited refreshes to collect.
 const READ_OUTCOMES: usize = 16;
 
@@ -458,7 +472,7 @@ impl Sources {
             .registered
             .iter()
             .filter(|r| !r.path.is_empty() && !r.path.starts_with(git::PREFIX))
-            .filter_map(|r| self.statuses.get(&r.source).map(|text| (&r.source, text.chars().take(512).collect::<String>())))
+            .filter_map(|r| self.statuses.get(&r.source).map(|text| (&r.source, inspected_status(text))))
             .collect();
         json!({"reading": reading, "sources": sources})
     }

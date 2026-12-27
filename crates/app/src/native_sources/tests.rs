@@ -452,6 +452,26 @@ fn a_failed_read_stays_recorded_until_the_source_is_available_again() {
     assert!(!manager.kept_last_loaded("folder"));
 }
 
+/// `inspect_editor.library_sources` shows at most 512 characters of a status. A status saying the
+/// library is shown as last loaded keeps that note whole and loses the end of its error instead.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inspected_folder_status_keeps_the_last_loaded_note_within_its_bound() {
+    let mut manager = Sources::default();
+    manager.registered.push(Registration { source: "folder".into(), path: "/libraries/folder".into(), name: "Workshop".into(), writable: true });
+    let status = |manager: &Sources| manager.folder_status()["sources"]["folder"].as_str().unwrap().to_owned();
+    let error = "é".repeat(600);
+    manager.statuses.insert("folder".into(), format!("{error}{KEPT_LAST_LOADED}"));
+    let shown = status(&manager);
+    assert_eq!(shown.chars().count(), 512);
+    assert!(shown.starts_with("ééé") && shown.ends_with(KEPT_LAST_LOADED), "{shown}");
+    // A short status, and a long one without the note, are cut as before.
+    manager.statuses.insert("folder".into(), format!("Folder is offline{KEPT_LAST_LOADED}"));
+    assert_eq!(status(&manager), format!("Folder is offline{KEPT_LAST_LOADED}"));
+    manager.statuses.insert("folder".into(), error);
+    assert_eq!(status(&manager), "é".repeat(512));
+}
+
 /// A folder whose content stops loading as a library is handled like one that cannot be read:
 /// the library last loaded stays in use until a Refresh loads the folder again.
 #[cfg(not(target_arch = "wasm32"))]
