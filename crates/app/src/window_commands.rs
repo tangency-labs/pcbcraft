@@ -126,7 +126,8 @@ impl PcbApp {
     /// schematic and its catalog must be showing, as the field is only there to type in; the
     /// text must be one line. A Parts Library, Manufacturing or 3D pane taken over the schematic
     /// hides the catalog, so it is refused as any other view is, and so is the main window while
-    /// Home takes the place of its workspace. A refusal changes nothing.
+    /// Home takes the place of its workspace. A compact dock collapsed to its header shows no
+    /// field either and is refused until it is expanded. A refusal changes nothing.
     /// Library, category, presentation, keyboard focus, placement, the project and its history
     /// are never touched.
     #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +144,11 @@ impl PcbApp {
         }
         if !self.host_panels(host).parts {
             return Err("Open the Parts Catalog with window.set_catalog_mode or window.set_panel before setting its search text.".into());
+        }
+        if self.host_catalog_header_only(host) {
+            return Err(
+                "The compact Parts Catalog is collapsed to its header. Expand it with window.set_catalog_mode before setting its search text.".into(),
+            );
         }
         self.bind_editor_host(host);
         self.parts.set_query(query);

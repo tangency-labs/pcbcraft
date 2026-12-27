@@ -267,3 +267,24 @@ fn home_over_the_workspace_refuses_the_query() {
     live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap();
     assert_eq!(h.get_by_label("Search parts").value().as_deref(), Some("res"));
 }
+
+/// A compact dock collapsed to its header hides the search field though the catalog stays open,
+/// so the search text is refused and nothing changes. `window.set_catalog_mode` shows the whole
+/// dock again, and then the field takes the text.
+#[test]
+fn a_dock_collapsed_to_its_header_refuses_the_query() {
+    let mut h = catalog(true);
+    live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "cap"})).unwrap();
+    click(&mut h, "Collapse catalog panel");
+    assert!(h.state().parts.open, "the collapsed dock is still open");
+    assert!(h.query_by_label("Search parts").is_none(), "the header shows no search field");
+    let (kept, before) = (browsing(&h), document(&h));
+    let refused = live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap_err();
+    assert!(refused.contains("collapsed to its header"), "{refused}");
+    assert_eq!((browsing(&h), document(&h)), (kept, before));
+    assert_eq!(inspected(&h), "cap");
+
+    live(&mut h, "window.set_catalog_mode", json!({"window": 0, "mode": "compact"})).unwrap();
+    live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap();
+    assert_eq!(h.get_by_label("Search parts").value().as_deref(), Some("res"));
+}

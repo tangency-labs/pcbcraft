@@ -644,6 +644,12 @@ impl PartsBrowser {
         self.reveal_selection = true;
     }
 
+    /// Whether the compact dock shows only its header, which hides **Search parts**.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn header_only(&self) -> bool {
+        self.mode == Mode::Compact && self.panel.is_collapsed()
+    }
+
     /// The search text both presentations show, kept while the catalog is closed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn query(&self) -> &str {
