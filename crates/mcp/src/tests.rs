@@ -9,6 +9,8 @@ mod census;
 mod command_api;
 mod compact_list;
 #[cfg(not(target_arch = "wasm32"))]
+mod execute_batch;
+#[cfg(not(target_arch = "wasm32"))]
 mod impedance;
 #[cfg(not(target_arch = "wasm32"))]
 mod library_updates;
@@ -607,6 +609,7 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
     assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
+    assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -1485,7 +1488,8 @@ fn initialize_offers_a_version_the_client_can_speak() {
 #[test]
 fn tools_list_names_every_tool() {
     let reply = rpc(&mut server(), "tools/list", json!({}));
-    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), tool_definitions().len());
+    let expected = tool_definitions().len() + usize::from(cfg!(not(target_arch = "wasm32")));
+    assert_eq!(reply["result"]["tools"].as_array().unwrap().len(), expected);
 }
 
 /// Headless MCP discovers hierarchy commands and observes synchronized parent pins and
@@ -2553,6 +2557,17 @@ fn library_check_is_read_only_and_matches_engine_report() {
         let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":params,"inspect":inspect}));
         assert_ne!(result["isError"], true, "{result}");
         assert_eq!(body(&result), serde_json::to_value(&expected).unwrap(), "inspect {inspect}");
+    }
+    let item = pcbcraft_engine::authoring::Item::new(pcbcraft_engine::authoring::Kind::Footprint).unwrap();
+    let params = json!({"documents":{},"item":item});
+    for inspect in [false, true] {
+        let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":params,"inspect":inspect}));
+        assert_ne!(result["isError"], true, "{result}");
+        let report = body(&result);
+        assert_eq!(report["totals"]["footprint.courtyard.missing"], 1);
+        assert_eq!(report["findings"][0]["subject"]["kind"], "footprint");
+        assert_eq!(report["findings"][0]["subject"]["source"]["kind"], "draft");
+        assert_eq!(report["blocks_publish"], false);
     }
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
@@ -4051,7 +4066,12 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
     let dir = TempDir::new("restart-reviews-test");
     let file = dir.0.join("editor.json");
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
-    let previews = [pcbcraft_engine::PREVIEW_BOARD_SETUP, pcbcraft_engine::PREVIEW_UPDATE, pcbcraft_engine::annotation::PREVIEW];
+    let previews = [
+        pcbcraft_engine::PREVIEW_BOARD_SETUP,
+        pcbcraft_engine::PREVIEW_UPDATE,
+        pcbcraft_engine::annotation::PREVIEW,
+        pcbcraft_engine::library::sources::PREVIEW_ADOPTION,
+    ];
 
     let first = SyntheticEditor::start();
     publish(first.port, &"a".repeat(64));
