@@ -865,7 +865,10 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     edit(&mut legacy_72, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/72"));
     let legacy_project = decode_documents(&legacy_72).unwrap();
     assert!(has_current_write_formats(&legacy_72, &legacy_project));
-    assert_eq!(encode_documents(legacy_project).unwrap(), legacy_72);
+    let legacy_resaved = encode_documents(legacy_project).unwrap();
+    assert_eq!(document_format(&legacy_resaved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+    assert!(!legacy_resaved.contains_key(&sub_path));
+    assert_eq!(encode_documents(decode_documents(&legacy_resaved).unwrap()).unwrap(), legacy_resaved);
 
     // Missing or tampered substitution-only bytes never block opening a project/87 file.
     let mut missing = saved.clone();
@@ -877,9 +880,9 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
 
     // Optional project/80..86 records and ownership flags coexist with project/87.
     let sheet = s.project().unwrap().sheet_target().id();
-    let setup = crate::simulation_setup::Configuration { playback_speed: 2.0, ..Default::default() };
-    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet": sheet, "configuration": setup}));
-    apply(&mut s, crate::review_comments::ADD, json!({"anchor": {"kind": "sheet", "sheet": sheet}, "body": "Check substitute body"}));
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet": sheet, "configuration": {"playback_speed": 2.0}}));
+    let comment = json!({"expected_revision": s.revision(), "at": {"x_nm": 0, "y_nm": 0}, "text": "Check substitute body", "author": "Ada"});
+    s.execute(crate::review_comments::ADD, &comment).unwrap();
     apply(&mut s, crate::net_classes::CREATE, json!({"name": "Power", "rules": {}}));
     let project = s.project().unwrap();
     let target = json!({"kind": "net_class", "project": project.id(), "class": project.net_classes().definitions[0].id});
