@@ -1391,7 +1391,7 @@ fn csv_round_trip_exports_and_imports_rules_and_class_memberships() {
     // Dry-run preview mutates nothing and returns a valid acceptance digest.
     let review = dst.execute(PREVIEW_CSV, &json!({"csv":csv_for_dst})).unwrap();
     assert_eq!(dst.revision(), before_rev);
-    assert_eq!(dst.snapshot().unwrap(), before_snapshot);
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
     assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
     assert!(review["acceptance"].is_string(), "{review}");
     assert!(review["rows"].as_array().unwrap().iter().any(|row| row["section"] == "class_memberships" && row["change"] == "added"));
@@ -1417,7 +1417,7 @@ fn csv_round_trip_exports_and_imports_rules_and_class_memberships() {
 
     // One Undo step restores the exact pre-import snapshot (rules, classes, and memberships).
     dst.execute("edit.undo", &Value::Null).unwrap();
-    assert_eq!(dst.snapshot().unwrap(), before_snapshot);
+    assert!(Arc::ptr_eq(&dst.snapshot().unwrap(), &before_snapshot));
 }
 
 /// CSV import protects tighter existing limits and limiting class memberships unless
@@ -1580,5 +1580,5 @@ fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
     assert!(RuleCsvDocument::decode(&vec![b'a'; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
 
     assert_eq!(session.revision(), before_rev);
-    assert_eq!(session.snapshot().unwrap(), before);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
 }

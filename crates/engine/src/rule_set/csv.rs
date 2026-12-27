@@ -115,10 +115,6 @@ impl RuleCsvDocument {
 
         for parsed in data_rows {
             let line = parsed.line;
-            if parsed.row.len() != CSV_HEADER.len() {
-                return Err(format!("Line {line}: expected {} columns, found {}.", CSV_HEADER.len(), parsed.row.len()));
-            }
-            let r = &parsed.row;
             let [
                 record_type,
                 id,
@@ -132,9 +128,9 @@ impl RuleCsvDocument {
                 scope_boards,
                 scope_net_classes,
                 scope_nets,
-            ] = r.as_slice()
+            ] = parsed.row.as_slice()
             else {
-                unreachable!();
+                return Err(format!("Line {line}: expected {} columns, found {}.", CSV_HEADER.len(), parsed.row.len()));
             };
 
             match record_type.as_str() {
@@ -897,7 +893,7 @@ fn parse_csv(text: &str) -> Result<Vec<ParsedRow>, String> {
                         line += 1;
                         break;
                     }
-                    _ => unreachable!(),
+                    _ => return Err(format!("Line {line}: unexpected character after unquoted CSV field.")),
                 }
             }
         }
