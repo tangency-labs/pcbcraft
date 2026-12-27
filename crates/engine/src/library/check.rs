@@ -1201,7 +1201,7 @@ fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
                 area += perimeter * r + std::f64::consts::PI * r * r;
                 perimeter += 2. * std::f64::consts::PI * r;
             }
-            (area > 0. && perimeter > 0.).then(|| 1000. * area / (perimeter * foil))
+            if area > 0. && perimeter > 0. { Some(1000. * area / (perimeter * foil)) } else { None }
         }
         PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => {
             let material = geometry.shape.analytic_material([geometry.width_nm, geometry.height_nm]).ok()?;
@@ -1215,7 +1215,7 @@ fn land_area_ratio_per_mille(geometry: &LandGeometry) -> Option<f64> {
                         .flat_map(|boundary| std::iter::once(&boundary.outer).chain(boundary.holes.iter()))
                         .map(|edges| loop_perimeter_nm(edges))
                         .sum();
-                    (area > 0. && perimeter > 0.).then(|| 1000. * area / (perimeter * foil))
+                    if area > 0. && perimeter > 0. { Some(1000. * area / (perimeter * foil)) } else { None }
                 })
                 .reduce(f64::min)
         }

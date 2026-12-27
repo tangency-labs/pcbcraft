@@ -4027,7 +4027,7 @@ fn resumable_pair_index_matches_direct_build_and_yields_in_bounded_units() {
         out
     };
     let direct = PairIndex::new(contours.iter());
-    let mut build = Box::pin(PairIndex::new_async(&contours, 64));
+    let mut build = std::pin::pin!(PairIndex::new_async(&contours, 64));
     let mut context = Context::from_waker(Waker::noop());
     let mut polls = 0usize;
     let built = loop {
