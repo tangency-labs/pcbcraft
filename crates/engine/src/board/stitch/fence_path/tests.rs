@@ -244,8 +244,8 @@ fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), Com
         }
         pts.windows(2)
             .map(|w| {
-                let geometry = ArcGeometry::from_stroke(point(0, 0), w[0], w[1], Direction::Clockwise, 150_000)
-                    .map_err(CommandError::InvalidParams)?;
+                let geometry =
+                    ArcGeometry::from_stroke(point(0, 0), w[0], w[1], Direction::Clockwise, 150_000).map_err(CommandError::InvalidParams)?;
                 Ok(Leg::Arc { geometry, reverse: false })
             })
             .collect()
