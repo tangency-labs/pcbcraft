@@ -283,6 +283,18 @@ fn resolve_models(
     models
 }
 
+/// Decide whether a round non-plated hole needs the dropped-mask-opening note.
+///
+/// The source opening is the written pad size grown by the signed resolved mask margin on each
+/// side. It needs a note only when it is wider than the drill on some axis. When the copper path
+/// has already reported the dropped margin, the note is kept only if the written pad alone is wider
+/// than the drill as well, so the same margin is not named twice.
+fn round_hole_mask_note_needed(pad_size_nm: [i64; 2], drill_nm: i64, mask_margin_nm: i64, margin_reported: bool) -> bool {
+    let opening_wider = pad_size_nm.iter().any(|&size| size.saturating_add(mask_margin_nm.saturating_mul(2)) > drill_nm);
+    let pad_wider = pad_size_nm.iter().any(|&size| size > drill_nm);
+    opening_wider && (!margin_reported || pad_wider)
+}
+
 /// Convert geometry once in any [`Pairing`]. Only paired imports consult schematic terminals;
 /// with [`Pairing::PartsUnknown`] every footprint is checked as if board-only, except that a
 /// pad's net and a footprint's ownership aren't compared with any part, and the checks that need
@@ -570,6 +582,9 @@ fn convert(
                     if non_plated_slot && clearances.has_mask_margin() && pad.layers.iter().any(|layer| layer.ends_with(".Mask")) {
                         return Err(pad_error("a solder-mask margin on a non-plated slot cannot be preserved"));
                     }
+                    let masked = pad.layers.iter().any(|layer| layer.ends_with(".Mask"));
+                    // Copper pads report a dropped mask margin below; the round-hole note must not repeat it.
+                    let mask_margin_reported = (pad.kind == PadKind::NonPlated || pad.padstack.is_some()) && masked && clearances.has_mask_margin();
                     if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
                         if clearances.affects(&pad.layers) {
                             let reference: String = footprint.reference.chars().take(64).collect();
@@ -618,8 +633,14 @@ fn convert(
                             }
                             // A round hole keeps no mask opening of its own, so one wider than the
                             // drill would be printed over without notice.
-                            let masked = pad.layers.iter().any(|layer| layer.ends_with(".Mask"));
-                            if masked && pad.size_nm.iter().any(|&size| size > drill.size_nm[0]) {
+                            let mask_margin_nm = process::Clearances::resolve(
+                                source.version,
+                                source.process_clearances,
+                                footprint.process_clearances,
+                                pad.process_clearances,
+                            )
+                            .mask_margin_nm();
+                            if masked && round_hole_mask_note_needed(pad.size_nm, drill.size_nm[0], mask_margin_nm, mask_margin_reported) {
                                 imported.report.note(&format!(
                                     "footprint {:?}, pad record {}: mask opening wider than its round non-plated hole was left out",
                                     footprint.reference, pad.record
@@ -5091,6 +5112,36 @@ mod tests {
         assert!(!note(MECHANICAL_BOARD));
         assert!(note(&MECHANICAL_BOARD.replace("(size 2 2) (drill 2)", "(size 3 3) (drill 2)")));
         assert!(!note(&MECHANICAL_BOARD.replace("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", "(size 3 3) (drill 2) (layers \"*.Cu\")")));
+    }
+
+    /// Count the wider-mask and dropped-clearance notes after replacing the mounting hole's pad
+    /// size, drill and layers.
+    fn round_hole_mask_notes(hole: &str) -> (usize, usize) {
+        let source = MECHANICAL_BOARD.replace("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", hole);
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), &source).unwrap();
+        let count = |text: &str| imported.report.notes().filter(|(note, _)| note.contains(text)).count();
+        (count("mask opening wider than its round non-plated hole"), count("mask or paste clearance on a non-plated hole left out"))
+    }
+
+    /// Without copper, a positive pad mask margin still widens the dropped opening past the drill.
+    #[test]
+    fn a_copperless_round_hole_with_a_positive_mask_margin_is_reported() {
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Mask\") (solder_mask_margin 0.1)"), (1, 0));
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Mask\")"), (0, 0));
+    }
+
+    /// A negative mask margin that shrinks a wider pad back to the drill leaves nothing to report.
+    #[test]
+    fn a_negative_mask_margin_that_shrinks_the_opening_to_the_drill_is_not_reported() {
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Mask\") (solder_mask_margin -0.5)"), (0, 0));
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin -0.5)"), (0, 1));
+    }
+
+    /// With copper, the clearance note already names a dropped margin, so it is not repeated.
+    #[test]
+    fn a_copper_round_hole_reports_its_dropped_mask_margin_once() {
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (0, 1));
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (1, 1));
     }
 
     /// Preserve two independent user layers, private text, solid fills and an ordinary footprint arc.

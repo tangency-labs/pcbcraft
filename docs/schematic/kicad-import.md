@@ -114,7 +114,9 @@ match the copper. Pads on process layers only keep their written shape and size.
 If a clearance closes an opening, the imported pad keeps the opening
 omitted. The report names any non-plated hole or layered copper pad stack whose
 clearance was left out. Round non-plated holes keep no mask opening of their
-own, so the report also names one whose mask opening is wider than the drill.
+own, so the report also names one whose mask opening, after its resolved mask
+margin, is wider than the drill. A margin the clearance note already names is
+not reported twice.
 Unsupported aperture geometry stops import with the
 footprint, pad and process layer in the error.
 
