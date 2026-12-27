@@ -1,9 +1,9 @@
 //! Closest material distance for regions bounded by lines and circular arcs.
 
 mod offset;
-use super::{Region2, Regions, Vec2, guard, invalid, nm};
+use super::{Region2, Regions, Vec2, fractional_point_mm, guard, invalid, nm};
 use crate::{ErrorCode, GeometryError, Result};
-use pcbcraft_units::{MAX_LENGTH_NM, NM_PER_MM};
+use pcbcraft_units::NM_PER_MM;
 use solidcore_record::Seg2;
 use std::f64::consts::TAU;
 
@@ -407,13 +407,6 @@ fn strictly_contains(regions: &Regions, point: Vec2) -> bool {
         solidcore_convert::loop2(&region.outer).holds(point) == Some(true)
             && region.holes.iter().all(|hole| solidcore_convert::loop2(hole).holds(point) == Some(false))
     })
-}
-
-fn fractional_point_mm(point_nm: [f64; 2]) -> Result<Vec2> {
-    if !point_nm.iter().all(|value| value.abs() <= MAX_LENGTH_NM as f64) {
-        return Err(invalid("coordinate exceeds the supported range"));
-    }
-    Ok(Vec2::new(point_nm[0] / NM_PER_MM as f64, point_nm[1] / NM_PER_MM as f64))
 }
 
 fn norm(a: Vec2) -> f64 {

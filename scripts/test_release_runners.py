@@ -1,4 +1,4 @@
-"""Release qualification uses Blacksmith without moving normal CI or its desktop oracle."""
+"""Check upstream and fork runner choices across release and CI workflows."""
 import ast
 import re
 import unittest
@@ -6,12 +6,15 @@ import unittest
 from test_pages_gate import jobs, WORKFLOW, WEB_BUILD
 
 
-def runner(block, ref, variables, stage_pages=False):
+def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None):
     """Evaluate the workflow's literal or bounded branch/variable runner expression."""
     value = re.search(r"^    runs-on: (.+)$", block, re.MULTILINE)[1]
     if not value.startswith("${{"):
         return value
     expression = value[3:-2].strip().replace("github.ref", repr(ref)).replace("inputs.stage-pages", repr(stage_pages))
+    expression = expression.replace("github.repository", repr(repository))
+    for key, label in (matrix or {}).items():
+        expression = expression.replace("matrix." + key, repr(label))
     expression = re.sub(r"vars\.([A-Z_]+)", lambda match: repr(variables.get(match[1], "")), expression)
     expression = expression.replace("&&", " and ").replace("||", " or ")
     tree = ast.parse(expression, mode="eval")
@@ -30,7 +33,7 @@ class ReleaseRunnerTests(unittest.TestCase):
                 if "runs-on:" not in block:
                     continue
                 with self.subTest(workflow=workflow.name, job=name):
-                    if "runs-on: ${{ matrix.runner }}" in block:
+                    if "matrix.runner" in block:
                         labels = re.findall(r"^            runner: (\S+)$", block, re.MULTILINE)
                         self.assertEqual(len(labels), 3)
                         self.assertTrue(all(label.startswith("blacksmith-") for label in labels))
@@ -41,6 +44,31 @@ class ReleaseRunnerTests(unittest.TestCase):
                         self.assertEqual(selected, "windows-latest")
                     else:
                         self.assertTrue(selected.startswith("blacksmith-"), selected)
+
+    def test_package_and_test_matrices_select_each_platform(self):
+        for filename, job, linux in (("desktop-preview.yml", "package", "ubuntu-22.04"),
+                                     ("release.yml", "tests", "ubuntu-24.04")):
+            block = jobs(WORKFLOW.with_name(filename))[job]
+            rows = re.findall(r"platform: (\S+)\n +runner: (\S+)\n +hosted: (\S+)", block)
+            expected = {"linux": linux, "windows": "windows-2025", "macos": "macos-15"}
+            self.assertEqual({platform.split("-")[0] for platform, _, _ in rows}, set(expected))
+            for platform, label, hosted in rows:
+                matrix = {"runner": label, "hosted": hosted}
+                for ref in ("refs/heads/release", "refs/heads/topic"):
+                    self.assertEqual(runner(block, ref, {}, matrix=matrix), label)
+                    self.assertEqual(runner(block, ref, {}, repository="fork/pcbcraft", matrix=matrix),
+                                     expected[platform.split("-")[0]])
+
+    def test_fork_release_and_pages_default_to_standard_runners(self):
+        for workflow in (WORKFLOW, WEB_BUILD, WORKFLOW.with_name("release.yml"), WORKFLOW.with_name("pages-release.yml")):
+            for name, block in jobs(workflow).items():
+                if "runs-on:" not in block or "matrix.runner" in block:
+                    continue
+                expected = {"windows-tests": "windows-latest", "windows-smoke": "windows-latest",
+                            "macos-tests": "macos-latest"}.get(name, "ubuntu-latest")
+                for ref, stage in (("refs/heads/release", False), ("refs/tags/v1.0.0", True)):
+                    with self.subTest(workflow=workflow.name, job=name, ref=ref):
+                        self.assertEqual(runner(block, ref, {}, stage, "fork/pcbcraft"), expected)
 
     def test_published_browser_build_uses_blacksmith(self):
         block = jobs(WEB_BUILD)["build"]

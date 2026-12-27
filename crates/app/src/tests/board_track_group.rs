@@ -41,6 +41,35 @@ fn pick_left(h: &mut Harness<'_, PcbApp>) {
     assert_eq!(group(h).progress(), (2, false));
 }
 
+/// The no-route hint proves dispatch while armed. Once pads are picked, even that
+/// dispatch must be suppressed so cleanup cannot publish over the unfinished draft.
+#[test]
+fn last_route_shortcut_yields_to_pair_and_group_drafts() {
+    for pair in [false, true] {
+        let mut h = if pair {
+            let mut h = pair_board(true);
+            h.key_press(Key::Num6);
+            h.run();
+            h
+        } else {
+            armed()
+        };
+        h.state_mut().preferences.routing.post_placement_loop_removal = true;
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run();
+        assert!(h.state().loop_notice.as_deref().is_some_and(|n| n.contains("No recent route")));
+        h.state_mut().loop_notice = None;
+        let left = footprint_at(&h, 0);
+        let pad = pad_center(&h, &left, "2");
+        click_board(&mut h, pad);
+        assert!(h.state().views.active.board.tracks.has_pending_edit());
+        h.key_press_modifiers(Modifiers::ALT, Key::L);
+        h.run();
+        assert!(h.state().loop_notice.is_none());
+        assert!(h.state().views.active.board.tracks.has_pending_edit());
+    }
+}
+
 /// Hover a board point until the tool shows a validated preview for it.
 fn previewed(h: &mut Harness<'_, PcbApp>, point: Point) -> usize {
     let pos = at(h, point);
