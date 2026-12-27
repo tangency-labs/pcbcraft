@@ -1904,7 +1904,8 @@ fn paste_coverage_skips_invalid_and_disconnected_pad_copper() {
 
     // F2: a disconnected pad-owned mounting copper island is rejected as unconnected rather than
     // summed into copper area, so it neither lowers coverage nor triggers the 2x heuristic.
-    doc["pads"] = json!([pad_one, pad_two]);
+    let pad_three = land("3", 6_000_000, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    doc["pads"] = json!([pad_one, pad_two, pad_three]);
     let disconnected = LayerArtwork::Shape {
         layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
         shape: Graphic {
