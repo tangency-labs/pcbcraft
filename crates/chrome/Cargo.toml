@@ -11,15 +11,20 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cavalier_contours = "=0.9.0"
 pcbcraft-units = { workspace = true }
+pcbcraft-text = { workspace = true }
 solidcraft-ui-kit = { workspace = true }
 solidcraft-ui-text = { workspace = true }
 solidcraft-ui-registry = { workspace = true }
 solidcraft-theme = { workspace = true }
 solidcraft-look = { workspace = true }
 egui = { workspace = true }
+epaint_default_fonts = { version = "=0.37.0", features = ["monochrome_emoji_fonts"] }
 egui_extras = { version = "=0.37.0", default-features = false, features = ["svg"] }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sys-locale = { version = "0.3.2", features = ["js"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ttf-parser = "0.25.1"

@@ -8,12 +8,29 @@ use std::sync::{
 
 pub(super) type Slot = Arc<OnceLock<Result<Arc<Fill>, String>>>;
 
+/// Derived copper-pour state frozen at one instant so a captured run cannot observe
+/// subsequent live repours, completions or removals on the shared session cache.
+#[derive(Clone, Debug)]
+pub(crate) enum CapturedZoneFill {
+    Disabled,
+    Enabled(Option<Result<Arc<Fill>, String>>),
+}
+
 /// Identity of captured fill work, without retaining material or an obsolete slot.
 #[derive(Clone, Debug)]
 pub(crate) struct SlotStamp {
     pub(crate) generation: u64,
     slot: Weak<OnceLock<Result<Arc<Fill>, String>>>,
 }
+
+impl PartialEq for SlotStamp {
+    /// Compare the captured allocation as well as its generation, which can wrap.
+    fn eq(&self, other: &Self) -> bool {
+        self.generation == other.generation && self.slot.ptr_eq(&other.slot)
+    }
+}
+
+impl Eq for SlotStamp {}
 
 /// All per-check fill authority and work originate from one cache observation. A missing
 /// worker means pours were suppressed or no authored zones need fill, never a failed lookup.
@@ -22,6 +39,15 @@ pub(in crate::board) struct CheckerFill {
     pub(in crate::board) stamp: Option<SlotStamp>,
     pub(in crate::board) ready: Option<Arc<Fill>>,
     pub(in crate::board) worker: Option<FillJob>,
+}
+
+/// Read-only state of one addressed board's current fill, without calculating or claiming it.
+/// Pending describes the observation only; a worker may still complete the same slot.
+pub(crate) enum Observation {
+    Suppressed,
+    Pending,
+    Failed { stamp: SlotStamp, message: String },
+    Ready { stamp: SlotStamp, fill: Arc<Fill> },
 }
 
 /// Weak allocation identities prevent ABA while allowing old project history to be released.
@@ -40,6 +66,11 @@ pub(crate) struct Cache {
     memo: Arc<Memo>,
 }
 impl Cache {
+    /// A speculative board inherits the pour setting but never shares a slot or memo.
+    pub(in crate::board) fn detached(&self) -> Self {
+        Self { suppressed: self.suppressed, ..Self::default() }
+    }
+
     /// Preview reads may inspect a different temporary board; they must not replace the live
     /// job's slot or discard a completed result for the actual session snapshot.
     fn matches(&self, project: &Project) -> bool {
@@ -50,6 +81,16 @@ impl Cache {
             && self.nets.as_ptr() == Arc::as_ptr(&project.net_registry)
             && self.classes.as_ptr() == Arc::as_ptr(&project.net_classes)
     }
+    /// A reference-only setup edit replaces the board allocation without touching any pour
+    /// input. Re-point this slot's board identity at the new allocation so a completed pour
+    /// stays served instead of blanking until a refill; every other edit keeps the old
+    /// pointer and misses as before.
+    pub(crate) fn rekey_reference_only(&mut self, old: &Arc<super::super::Board>, new: &Arc<super::super::Board>) {
+        if !self.suppressed && self.board.as_ptr() == Arc::as_ptr(old) {
+            self.board = Arc::downgrade(new);
+        }
+    }
+
     /// Borrow the matching slot's completed result; never start work or wait for it.
     fn current_result(&self, project: &Project) -> Option<&Result<Arc<Fill>, String>> {
         if self.suppressed || !self.matches(project) { None } else { self.slot.get() }
@@ -118,6 +159,33 @@ impl BoardView<'_> {
         cache.current_result(self.project()).cloned()
     }
 
+    /// Snapshot derived pour state under one lock acquisition for immutable consumers.
+    pub(crate) fn capture_zone_fill(self) -> CapturedZoneFill {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.suppressed {
+            CapturedZoneFill::Disabled
+        } else {
+            CapturedZoneFill::Enabled(cache.matches(self.project()).then(|| cache.slot.get().cloned()).flatten())
+        }
+    }
+
+    /// Observe explicit pour/unfill authority and current fill together, without starting work
+    /// or waiting for a worker. Ready material is stamped only for this exact source slot.
+    pub(crate) fn observe_zone_fill(self) -> (Arc<()>, Observation) {
+        let cache = self.project().board_fill.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let observation = if cache.suppressed {
+            Observation::Suppressed
+        } else {
+            match cache.current_result(self.project()) {
+                None => Observation::Pending,
+                Some(Err(message)) => Observation::Failed { stamp: cache.stamp(), message: message.clone() },
+                Some(Ok(fill)) if fill.board == self.target => Observation::Ready { stamp: cache.stamp(), fill: fill.clone() },
+                Some(Ok(_)) => Observation::Failed { stamp: cache.stamp(), message: "Completed fill belongs to a different board.".into() },
+            }
+        };
+        (cache.authority.clone(), observation)
+    }
+
     /// Capture a successful fill and its slot generation together. The generation changes on
     /// repour independently of authored revision, and is scoped to this project's fill cache.
     pub fn completed_zone_fill(self) -> Option<(u64, Arc<Fill>)> {
@@ -127,8 +195,12 @@ impl BoardView<'_> {
     }
 
     /// Drain the same calculation synchronously for explicit headless checking/refill. UI
-    /// owners schedule FillJob instead of calling this from layout or paint.
-    pub(crate) fn fill_for_check(self) -> Result<Arc<Fill>, String> {
+    /// owners schedule FillJob instead of calling this from layout or paint. A completed fill is
+    /// reused, and the result stays readable through [`Self::filled_zones`].
+    ///
+    /// # Errors
+    /// Returns why the fill failed, that pours were removed, or that the fill changed meanwhile.
+    pub fn fill_for_check(self) -> Result<Arc<Fill>, String> {
         self.fill_reporting(&mut |_| {})
     }
 
@@ -201,7 +273,6 @@ impl Session {
         let target = self.open_project()?.resolve_board(params.get("board").and_then(serde_json::Value::as_str))?;
         self.prepare_zone_fill(target, true)
     }
-    /// Inspect current source-derived fill state without waiting, calculating or editing.
     pub fn zone_fill_status(&self, target: BoardTarget) -> Result<serde_json::Value, CommandError> {
         self.zone_fill_report(target).map(|(report, _)| report)
     }
@@ -212,16 +283,24 @@ impl Session {
     pub(super) fn zone_fill_report(&self, target: BoardTarget) -> Result<(serde_json::Value, Option<Arc<Fill>>), CommandError> {
         let project = self.open_project()?;
         let view = project.board_view(target).ok_or_else(|| CommandError::InvalidParams("Unknown board.".into()))?;
-        let (fill, ready) = if !view.zone_fill_enabled() {
-            (serde_json::json!({"state":"unfilled"}), None)
-        } else {
-            match view.filled_zones() {
-                None => (serde_json::json!({"state":"pending"}), None),
-                Some(Err(message)) => (serde_json::json!({"state":"unavailable","message":message}), None),
-                Some(Ok(fill)) => {
-                    let report = serde_json::json!({"state":"ready","zones":fill.zones.iter().map(|z|serde_json::json!({"id":z.id,"net":z.net,"layer":z.layer,"islands":z.islands.len(),"dropped":z.dropped,"removed":z.removed})).collect::<Vec<_>>(),"problems":fill.problems});
-                    (report, Some(fill))
-                }
+        let (_, observation) = view.observe_zone_fill();
+        let (fill, ready) = match observation {
+            Observation::Suppressed => (serde_json::json!({"state":"unfilled"}), None),
+            Observation::Pending => (serde_json::json!({"state":"pending"}), None),
+            Observation::Failed { message, .. } => (serde_json::json!({"state":"unavailable","message":message}), None),
+            Observation::Ready { fill, .. } => {
+                let metrics = super::inspect::summarize_fill(view, &fill).map_err(CommandError::Unavailable)?;
+                let zones = fill
+                    .zones
+                    .iter()
+                    .zip(&metrics)
+                    .map(|(z, m)| {
+                        let authored = view.zones().iter().find(|authored| authored.id == z.id);
+                        zone_report(z, m, authored.map(|zone| project.effective_zone_options(zone).unwrap_or_else(|_| zone.options.clone())).as_ref())
+                    })
+                    .collect::<Vec<_>>();
+                let report = serde_json::json!({"state":"ready","zones":zones,"problems":fill.problems});
+                (report, Some(fill))
             }
         };
         Ok((serde_json::json!({"revision":self.revision(),"zone_fill":{"board":target,"result":fill}}), ready))
@@ -295,6 +374,24 @@ impl Session {
     }
 }
 impl FillJob {
+    /// Fill the board another job captured, unless a calculated fill is already shown. The result
+    /// stays in a private slot, since planning an edit must not publish a fill, a failed worker or
+    /// removed pours for the whole board. A failure recorded on the board does not stop this job.
+    pub(in crate::board) fn for_source(source: &super::super::work::Source) -> Option<Self> {
+        let view = source.snapshot.board_view(source.target)?;
+        if matches!(view.filled_zones(), Some(Ok(_))) {
+            return None;
+        }
+        Some(Self {
+            worker_hash: None,
+            source: super::super::work::Source { fill_slot_stamp: None, ..source.clone() },
+            slot: Slot::default(),
+            output: None,
+            complete: false,
+            canceled: Arc::new(AtomicBool::new(false)),
+            progress: super::super::work::Progress { stage: "Filling copper zones", completed: 0, total: view.zones().len() },
+        })
+    }
     /// A completed source slot needs no browser worker or repeated serialization.
     pub fn is_ready(&self) -> bool {
         self.slot.get().is_some()
@@ -352,4 +449,34 @@ impl FillJob {
     pub fn take_result(&mut self) -> Result<Option<Arc<Fill>>, String> {
         self.output.take().transpose()
     }
+}
+
+/// One zone's row of a ready fill report: retained island count, exact copper coverage percent,
+/// stitching via count, priority and removals, plus a `warnings` list of `{reason, message}` for
+/// valid but probably unintended settings. `options` are the authored zone's settings with
+/// net-class thermal intent applied, as the fill used them. The `warnings` list is omitted when
+/// empty, so zones without advice report the base fields plus `priority`, `coverage_percent` and
+/// `stitching_vias`.
+fn zone_report(fill: &ZoneFill, metrics: &super::inspect::ZoneMetrics, options: Option<&super::super::zones::Options>) -> serde_json::Value {
+    let mut row = serde_json::json!({
+        "id":fill.id,
+        "net":fill.net,
+        "layer":fill.layer,
+        "priority":metrics.priority,
+        "islands":metrics.islands,
+        "dropped":metrics.dropped,
+        "coverage_percent":metrics.coverage_percent,
+        "stitching_vias":metrics.stitching_vias,
+        "removed":fill.removed,
+    });
+    let warnings: Vec<_> = options
+        .map(|options| options.warnings())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|warning| serde_json::json!({"reason":warning,"message":warning.message()}))
+        .collect();
+    if !warnings.is_empty() {
+        row["warnings"] = serde_json::json!(warnings);
+    }
+    row
 }

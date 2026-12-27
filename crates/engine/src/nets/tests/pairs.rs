@@ -21,6 +21,25 @@ fn paired(board: bool) -> (Session, Pair, String) {
     (session, pair, label)
 }
 
+/// Placing the left resistor pin on the positive label changes membership, not pair identity.
+#[cfg(feature = "plugin-host")]
+#[test]
+fn preview_counts_reconciled_pair_as_changed() {
+    let (mut session, pair, _) = paired(false);
+    let before = session.snapshot().unwrap();
+    let mut params = json!({"dry_run":true,"steps":[
+        {"command":crate::PLACE_SYMBOL,"args":{"definition":"resistor","x_nm":5_080_000,"y_nm":0}}
+    ]});
+    let preview = crate::plugin_host::execute_batch(&mut session, &params).unwrap();
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(preview.to_json()["changes"]["pair"], json!({"created":0,"changed":1,"deleted":0}));
+    params["dry_run"] = json!(false);
+    assert!(crate::plugin_host::execute_batch(&mut session, &params).unwrap().committed);
+    let updated = &session.project().unwrap().net_registry.pairs[0];
+    assert_eq!(updated.id, pair.id);
+    assert!(matches!(&updated.state, PairState::NeedsReview { .. }));
+}
+
 /// Locate registry data without inventing a second ownership path.
 fn stored_registry(value: &mut Value) -> &mut Value {
     if value.get("schematic_instances").is_some() { &mut value["schematic_instances"]["net_registry"] } else { &mut value["net_registry"] }
@@ -68,6 +87,7 @@ fn pair_save_reopen_and_net_rename_preserve_identity_and_bytes() {
             }
         };
         assert_eq!(incremental, after);
+        crate::design_rules::tests::rules_ride_along(&mut session);
     }
 }
 
@@ -142,6 +162,8 @@ fn designator_lock_migrates_pair_projects_without_changing_pair_intent() {
         entry["format"] = json!("pcbcraft-project/45");
         assert!(crate::persistence::decode_documents(&replaced(&locked, ENTRY_POINT, &entry)).is_err());
         session.open_snapshot(reopened);
+        // Rules ride along a locked pair project and leave it unchanged when removed.
+        crate::design_rules::tests::rules_ride_along(&mut session);
         apply(&mut session, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1","value":"R","designator_locked":false}));
         assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     }
@@ -681,6 +703,7 @@ fn pair_envelope_keeps_existing_intent_and_invalid_candidates_are_atomic() {
 
 /// Pair headers coexist with current assembly profiles and both membership encodings. Removing
 /// the pairs restores the exact older bytes, and contradictory membership encodings are refused.
+/// Design rules ride along the assembly-profile project that remains.
 #[test]
 fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
     use crate::part_groups::{CREATE, SET_GROUPS};
@@ -741,6 +764,12 @@ fn pair_envelopes_keep_profiles_and_both_membership_encodings() {
                 assert_eq!(serde_json::from_slice::<Value>(&lower[&path]).unwrap()["format"], crate::persistence::CURRENT_INSTANCES_FORMAT);
             }
             assert_eq!(encode_documents(decode_documents(&lower).unwrap()).unwrap(), lower);
+            if board {
+                // Rules ride along the assembly-profile project and leave it unchanged when removed.
+                let mut profiled = Session::default();
+                profiled.open_snapshot(decode_documents(&lower).unwrap());
+                crate::design_rules::tests::rules_ride_along(&mut profiled);
+            }
         }
     }
 }

@@ -35,6 +35,41 @@ fn embedded_and_external_documents_are_the_same_native_items() {
     assert!(sources.as_array().unwrap().iter().any(|s| s["library"] == "basic-components" && s["name"] == "Basic components"));
 }
 
+/// A supply terminal names a net even when the library declares it as a power output.
+#[test]
+fn repeated_power_symbols_do_not_count_as_competing_drivers() {
+    let (_, mut docs) = bundled_documents().find(|(id, _)| *id == "power").unwrap();
+    let mut supply: Value = serde_json::from_str(&docs["symbols/5v.json"]).unwrap();
+    supply["terminals"][0]["electrical_type"] = json!("power_out");
+    docs.clear();
+    docs.insert("library.json".into(), json!({"format":"pcbcraft-library/1","id":"rails","name":"Rails","license":"MIT OR Apache-2.0"}).to_string());
+    docs.insert("symbols/5v.json".into(), supply.to_string());
+    supply.as_object_mut().unwrap().remove("behavior");
+    supply["id"] = json!("source");
+    supply["reference_prefix"] = json!("U");
+    docs.insert("symbols/source.json".into(), supply.to_string());
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(sources::LOAD, &json!({"source":"custom","documents":docs})).unwrap();
+    place(&mut session, "rails", "5v", 0, 0, "+5V");
+    place(&mut session, "rails", "5v", 20 * GRID_NM, 0, "+5V");
+
+    let project = session.project().unwrap();
+    let graph = project.electrical_connectivity();
+    assert_eq!(graph.nets.len(), 1);
+    assert_eq!(graph.net_name(0), "+5V");
+    assert_eq!(crate::erc::multiply_driven::check(project, session.revision()).total_findings, 0);
+
+    place(&mut session, "rails", "source", 0, 0, "A");
+    place(&mut session, "rails", "source", 20 * GRID_NM, 0, "B");
+    let report = crate::erc::multiply_driven::check(session.project().unwrap(), session.revision());
+    assert_eq!(report.total_errors, 1);
+    let finding = &report.findings[0];
+    assert_eq!(finding.conflicting_pairs, ["power_out:power_out"]);
+    assert_eq!(finding.total_drivers, 2);
+    assert!(finding.drivers.iter().all(|pin| pin.reference.starts_with('U')));
+}
+
 /// Arbitrary library and item identities carry power semantics through normal component fields,
 /// common pose edits, history, offline pinning, renaming and independent sheet scope.
 #[test]
@@ -388,4 +423,29 @@ fn corrected_native_glyphs_keep_clear_numbering_coils_and_straight_leads() {
             assert_eq!(pin.appearance.as_ref().unwrap().orientation, direction);
         }
     }
+}
+
+#[test]
+fn basic_chip_parts_place_with_their_symbol_pads_and_step_geometry() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let mut x = 0;
+    for kind in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            let id = format!("smd-{kind}-{size}");
+            let reference = parts::Reference { library: "basic-components".into(), id: id.clone(), revision: 1 };
+            let resolved = s.libraries().resolve_part(&reference).unwrap();
+            assert_eq!(resolved.schematic_symbol().unwrap().id, kind);
+            assert_eq!(resolved.footprints[size].id, format!("{kind}-{size}"));
+            let record = resolved.models.values().next().unwrap();
+            assert_eq!(record.id, format!("chip-{kind}-{size}"));
+            assert!(s.libraries().model_asset(record).is_ok());
+            let digest = sources::part_digest(resolved);
+            s.apply(crate::part_instances::PLACE_PART,&json!({"library":"basic-components","definition":id,"definition_revision":1,"package":size,"definition_digest":digest,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            let component = s.project().unwrap().components().last().unwrap().id();
+            s.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component":component,"x_nm":x,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+            x += 10_000_000;
+        }
+    }
+    assert_eq!(s.project().unwrap().placed_models().len(), 8);
 }

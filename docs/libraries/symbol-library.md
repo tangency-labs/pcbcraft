@@ -8,13 +8,14 @@ links the two later, by assigning a footprint and a pin-to-pad mapping (issue
 
 ## Bundled libraries
 
-PCBcraft ships **Basic components** (`libraries/basic-components`, ID `basic-components`)
-and **Power** (`libraries/power`). Both use the native source loader, catalog and
+PCBcraft ships **Basic components** (`libraries/basic-components`, ID `basic-components`),
+**Power** (`libraries/power`), and [**Simulation**](../../libraries/simulation/README.md).
+They use the native source loader, catalog and
 ordinary symbol instances. Build-time embedding supplies their native documents
 to desktop and browser; folder and portable-bundle loading use the same parser.
 The definitions are original work under MIT OR Apache-2.0.
 
-The default set contains 30 basic symbols and 11 power symbols:
+The default set contains 30 basic symbols, 11 power symbols, and two simulation symbols:
 
 | Group | Symbols |
 | --- | --- |
@@ -24,6 +25,7 @@ The default set contains 30 basic symbols and 11 power symbols:
 | Connectors | 1×2, 1×3, 1×4, 1×6, 1×8 and 2×3 headers |
 | Amplifiers | Generic operational amplifier with explicit positive/negative supply pins |
 | Power | GND, GNDA, earth (PE), chassis, +3V3, +5V, +12V, VCC, VCC bar, VDD and VSS |
+| Simulation | Independent voltage source, independent current source, diode, NPN transistor, and PNP transistor |
 
 Single-row connectors have left-side attachment points, top-to-bottom pin
 numbering and 2.54 mm row spacing, except the six-pin header, which uses
@@ -158,7 +160,7 @@ The native parser and placement commands support:
   with exclusive pad ownership. Multiple pads may map to one terminal, and other
   pads can be explicitly unconnected;
   the starter NPN uses three SOT-23 pads.
-- **1 to 32 units in formats 4–8**, including shared supply-terminal appearances.
+- **1 to 32 units in formats 4–13**, including shared supply-terminal appearances.
   Each unit is placed once per part, and units on different sheets retain one
   reference, Value and physical package. Formats 1–3 retain one unit and therefore hold at most 441 terminals. See the
   [multi-unit contract](symbol-schema.md#multiple-schematic-units).
@@ -166,7 +168,8 @@ The native parser and placement commands support:
   symbol origin on each axis. Formats 6 and 7 store exact nanometer coordinates
   within 100 mm of the origin. Format 7 allows distinct terminals to share a
   contact in the same unit. Format 8 extends the range of pins, pin leads and
-  drawings to 500 mm. A placement must keep its pins within the sheet bounds.
+  drawings to 500 mm. The Symbol Editor moves a draft to format 6 or 8 when an
+  edit needs it. A placement must keep its pins within the sheet bounds.
 
 ## Native sources
 
@@ -200,7 +203,10 @@ identity, instance behavior and removal of the old power-marker representation.
 ## Published schemas and explicit categories (`pcbcraft-symbol/3`)
 
 [The symbol schema contract](symbol-schema.md) publishes machine-readable schemas
-for versions 1–5. New exports and published revisions use version 5. Version 3 adds an explicit default category and optional primary
+for versions 1–12. New exports and published revisions normally use version 5,
+or version 12 when [swap groups](symbol-schema.md#pin-and-gate-swap-groups) are declared.
+Edited symbols in versions 6–11 retain their format on export and publication
+when no swap groups are declared. Version 3 adds an explicit default category and optional primary
 quantity-field binding, retained by native loading, authoring export and pinned
 symbol save/reopen. Versions 1–2 reject that field and preserve their existing
 encodings. Category lookup uses exact native identities; names/drawings never

@@ -15,6 +15,24 @@ development activity and unmeasured AC/thermal conditions. They are not a contro
 before/after optimization experiment. Follow the [guide](performance-testing.md)
 to collect matched evidence for a change.
 
+### Add-only routing proposal diagnostics (#258)
+
+`board_perf run tools/performance/fixtures/reference-v1.json ENVIRONMENT_JSON 20 REPORT`
+adds five CPU metrics **after** the common replay on the saved project (not a newly
+regenerated recipe). Setup adds a closed outline by command. Each iteration starts
+from that snapshot and checks a fixed R2.1–R3.1 route with five tracks and two
+through vias. `proposal.overlay` probes all seven additions on the completed overlay,
+`proposal.drc` compares baseline and candidate, and `proposal.apply` includes live
+revalidation and publication. Untimed checks require unchanged preview authority,
+no new findings, one revision, the exact additions alongside the original tracks,
+and byte-equivalent documents after one Undo. On a separate classified snapshot,
+`proposal.assigned_overlay` and `proposal.assigned_drc` must flag an assigned via
+0.3 mm from R8.2 under a 0.5 mm class rule.
+
+Report these new boundaries separately from common metrics on older revisions;
+the full reports have different metric sets and are not directly comparable.
+These samples measure neither routing search nor visible interaction latency.
+
 ## Acceptance and remaining measurements
 
 | Requirement | Implemented and exercised | Limit or follow-on owner |
@@ -29,6 +47,8 @@ to collect matched evidence for a change.
 | Memory/allocations | Raw Linux process RSS/VmHWM samples and separate Valgrind whole-process allocation totals | Isolated index/query allocations need instrumentation in #244; profiler timings are not baselines |
 | Comparisons | CPU and rendered comparators reject changed fixture, trace, environment, sample boundaries, renderer, viewport or window-state sequence | Keep native/browser and software/hardware series separate |
 | Jobs/queues | #243 adds shared bounded native/browser checker and copper jobs, separate `checks`/`routes` CPU diagnostics, replacement/cancellation counters and publication timings; regression tests cover stale source/view/request authority | Physical cancellation-to-visible latency and isolated allocation attribution remain unmeasured; later index metrics belong with #244 |
+| Schematic wire commits | `wire_commit_perf` times a successful, unobstructed `schematic.connect_pins` on a command-generated 4,032-symbol / 4,000-wire sheet, warm, after a previous edit and as the first edit, with nested engine phases under the opt-in `command-phase-timing` feature | Measures engine service time only; MCP transport, the journal observer and rendering remain **unmeasured**. #646 owns the measurement and any optimization it identifies |
+| 3D board view | `board_perf render3d` times the desktop 3D view's substrate, first scene from cold and cached STEP tessellation, warm rebuild, component reuse, ray-trace scene, headless snapshot, drill measurement and mid-plane section on the command-generated 1,500-part, eight-layer `populated-3d-v1` board, with scene-hash and body-count oracles | `board_perf render3d_probe` measures the first completed offscreen frame from cached tessellation and orbit FPS on that board. Excludes compositor presentation and process memory |
 | Later feature evidence | Reusable fixtures, raw distributions, query oracle, trace driver, resource collector and documented commands | ERC progress/cancel #47; the #246 engine solver has a separate `walkaround` CPU diagnostic, while its preview/commit traces and shove #247 remain; BGA and curves as above |
 
 GPU readback proves that pixels were produced after a checked app pass. Its transfer,
@@ -251,6 +271,13 @@ Optimized calculation median falls from 428.011 to 105.841 ms on that one board;
 the initial development build took about 5.9 seconds. This isolates headless fill
 calculation and does not qualify physical presentation, large-board throughput,
 retained-topology memory growth or a vendor comparison.
+
+The [#873 measurements](../../tools/performance/baselines/issue873/README.md)
+compare a zone crossed by a 32 × 32 and a 33 × 33 track grid, built by the
+`zone_fill_grid_fixture` example, with 12 `ci`-profile calculation samples per
+build. The fill past 1,024 result loops fell from a 53.7 s median to 565 ms, with
+matching islands and areas. The via and segment limits named in the issue
+remain unmeasured.
 
 The [#248 measurements](../../tools/performance/baselines/issue248/README.md) record
 matched native replay of four track-only shove cases and three candidate samples

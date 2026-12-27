@@ -6,6 +6,10 @@ use crate::board::{
 };
 use std::io::Read as _;
 
+mod circular;
+mod hole_tolerance;
+mod outline_arcs;
+
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
     aperture_fixture_with_pads(&std::array::from_fn::<_, 2, _>(|_| (shape.clone(), width, height, pad_rotation)), rotation, bottom)
@@ -104,7 +108,7 @@ fn aperture_fixture_with_radii_and_pitch(
 
 /// Build a physical package with an explicit corner radius per pad and optional non-plated
 /// holes through normal editor transactions.
-fn footprint_fixture(
+pub(super) fn footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -118,7 +122,7 @@ fn footprint_fixture(
 
 /// Shared footprint-fixture builder supporting explicit pad radii, non-plated holes and
 /// optional authored graphics or pad labels before pinning and placing the library item.
-fn build_footprint_fixture(
+pub(super) fn build_footprint_fixture(
     pads: &[(PadShape, i64, i64, u16, i64)],
     (rotation, bottom): (u16, bool),
     (offset, pitch): (Point, Point),
@@ -379,7 +383,7 @@ fn gerber_x3_pins_and_closed_outlines_use_the_placed_package_geometry() {
                 (GraphicPurpose::Fabrication, Geometry::Polyline { points: vec![p(0, 0), p(8, 8), p(0, 8), p(7, 0)], closed: true }),
                 (GraphicPurpose::Silkscreen, rectangle),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -538,6 +542,358 @@ fn gerber_x3_omits_dnp_and_uses_generic_placement_rows() {
     assert_eq!(view(&s).gerber_part_layers().unwrap(), all_fitted);
 }
 
+/// Author the read-back fixture through shared commands: a rotated bottom part with its own
+/// lands and circular courtyard, a fitted top 0402, and a placed 0402 marked do not populate.
+/// The authored origin is offset from every placement, exercising both axes of the Y-up frame.
+pub(super) fn round_trip_fixture() -> Result<Session, Box<dyn std::error::Error>> {
+    use crate::{
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::fields::{Attributes, Metadata},
+    };
+
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = decorated_aperture_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        (90, true),
+        (p(123, 457), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        None,
+        None,
+        |editor| {
+            let graphic = Graphic { geometry: Geometry::Circle { center: p(-10, 20), radius_nm: 900_019 }, stroke_nm: 150_000, fill: Fill::None };
+            let artwork = Artwork::new(GraphicPurpose::Courtyard, graphic);
+            assert!(editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).is_ok());
+        },
+    );
+    add_assembly_resistor(&mut s, 10_000_000, p(7_000_003, 9_000_007), 270);
+    let omitted = add_assembly_resistor(&mut s, 20_000_000, p(12_000_000, 16_000_000), 0);
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(crate::SET_SYMBOL_FIELDS, &json!({"symbol":omitted,"reference":"R3","value":"R","metadata":metadata,"expected_revision":s.revision()}))?;
+    let board = s.project().and_then(|project| project.board_target()).ok_or("missing fixture board")?.board;
+    s.apply(
+        crate::SET_PLACEMENT_ORIGIN,
+        &json!({"board":board,"expected_revision":s.revision(),"origin":{"kind":"point","x_nm":8_000_002,"y_nm":10_000_001}}),
+    )?;
+    Ok(s)
+}
+
+/// Check the fitted-placement oracle before using it to compare decoded assembly layers.
+/// Expected positions are calculated from the authored origin in the Gerber Y-up frame,
+/// at the one-nanometre resolution of Ucamco Gerber rev. 2026.05 §4.2.2.
+#[test]
+fn gerber_x3_round_trip_fixture_has_expected_fitted_placements() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeSet;
+
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let s = round_trip_fixture()?;
+    let origin = p(8_000_002, 10_000_001);
+    let project = s.project().ok_or("missing fixture project")?;
+    let board_view = view(&s);
+    assert_eq!(board_view.placement_origin()?.at, origin);
+    let placements: Vec<_> = board_view.footprints().collect();
+    assert_eq!(placements.len(), 3, "the omitted part must still be physically placed");
+    let mut fitted = BTreeMap::new();
+    for placement in placements {
+        let part = project.components().find(|part| part.reference() == placement.reference).ok_or("missing fixture part instance")?;
+        if part.metadata.attributes.do_not_populate {
+            assert_eq!(placement.reference, "R3");
+            continue;
+        }
+        let at = p(placement.position.x_nm - origin.x_nm, origin.y_nm - placement.position.y_nm);
+        let pins = placement.pads.into_iter().map(|pad| pad.number).collect::<BTreeSet<_>>();
+        assert!(fitted.insert(placement.reference.into_owned(), (placement.bottom, at, pins)).is_none());
+    }
+    let pins = || BTreeSet::from([String::from("1"), String::from("2")]);
+    assert_eq!(
+        fitted,
+        BTreeMap::from([
+            (String::from("R1"), (true, p(22_999_999, 31_000_004), pins())),
+            (String::from("R2"), (false, p(-999_999, 999_994), pins()))
+        ])
+    );
+    Ok(())
+}
+
+/// One part decoded from a test-read Gerber X3 assembly layer.
+#[derive(Debug)]
+struct ReadPart {
+    bottom: bool,
+    /// The main flash, in output coordinates.
+    at: Point,
+    /// Decoded main-flash attributes other than `.C`, keyed by attribute name.
+    attributes: BTreeMap<String, String>,
+    /// Pin flashes keyed by the `.P` pin field.
+    pins: BTreeMap<String, Point>,
+    /// The pin flashed with the key-pin diamond.
+    key_pin: Option<String>,
+    /// Closed outline contours with their aperture function; a full arc contributes its end point.
+    outlines: Vec<(&'static str, Vec<Point>)>,
+}
+
+/// Read one X3 assembly layer of the writer's subset into `parts`, keyed by reference:
+/// the main flash with its attributes, its pins and its closed outlines (Ucamco Gerber rev.
+/// 2026.05 §§5.6.10, 5.6.14–16). Pins and outlines must follow their part on the same side,
+/// and each reference may occur once across all layers read. A main flash must be followed
+/// by an explicit object-attribute clear. This is a test oracle, not a general Gerber reader.
+fn try_read_part_layer(text: &str, parts: &mut BTreeMap<String, ReadPart>) -> Result<(), &'static str> {
+    if text.contains('\r') || !text.ends_with('\n') {
+        return Err("invalid line endings");
+    }
+    let mut lines = text.lines();
+    let software = format!("%TF.GenerationSoftware,PCBcraft,PCBcraft,{}*%", env!("CARGO_PKG_VERSION"));
+    for expected in ["G04 PCBcraft fabrication output*", software.as_str()] {
+        if lines.next() != Some(expected) {
+            return Err("invalid header");
+        }
+    }
+    let function = lines
+        .next()
+        .and_then(|line| line.strip_prefix("%TF.FileFunction,Component,L"))
+        .and_then(|line| line.strip_suffix("*%"))
+        .ok_or("invalid file function")?;
+    let bottom = match function.split_once(',') {
+        Some(("1", "Top")) => false,
+        Some((layer, "Bot")) if layer.parse::<usize>().is_ok_and(|n| (2..=64).contains(&n)) && !layer.starts_with('0') => true,
+        _ => return Err("invalid file function"),
+    };
+    for expected in ["%TF.FilePolarity,Positive*%", "%FSLAX46Y46*%", "%MOMM*%", "%LPD*%", "G01*"] {
+        if lines.next() != Some(expected) {
+            return Err("unsupported file mode");
+        }
+    }
+    // Each definition carries exactly one assembly function; record whether it is the key-pin diamond.
+    let mut apertures: BTreeMap<usize, (&'static str, bool)> = BTreeMap::new();
+    let mut selected = None;
+    let mut object: BTreeMap<String, String> = BTreeMap::new();
+    let mut outline: Option<(&'static str, String, Vec<Point>)> = None;
+    // Full-circle outlines are G75, G03, one arc and G01; 1 and 2 mark the first two.
+    let mut arc_mode = 0;
+    let mut side_references = Vec::new();
+    while let Some(line) = lines.next() {
+        if let Some(value) = line.strip_prefix("%TA.AperFunction,").and_then(|value| value.strip_suffix("*%")) {
+            if selected.is_some() {
+                return Err("late aperture definition");
+            }
+            let function = match value {
+                "ComponentMain" => "ComponentMain",
+                "ComponentPin" => "ComponentPin",
+                "ComponentOutline,Body" => "ComponentOutline,Body",
+                "ComponentOutline,Courtyard" => "ComponentOutline,Courtyard",
+                _ => return Err("unsupported aperture function"),
+            };
+            let definition = lines.next().and_then(|line| line.strip_prefix("%ADD")).and_then(|line| line.strip_suffix("*%"));
+            let (code_kind, dimensions) = definition.and_then(|line| line.split_once(',')).ok_or("invalid aperture")?;
+            let kind = code_kind.chars().last().ok_or("invalid aperture")?;
+            let code = code_kind.strip_suffix(kind).and_then(read_aperture_code).ok_or("invalid aperture code")?;
+            let diamond = match (function, kind, dimensions) {
+                ("ComponentMain", 'C', "0.300000") => false,
+                ("ComponentPin", 'P', "0.360000X4X0.0") => true,
+                ("ComponentPin" | "ComponentOutline,Body" | "ComponentOutline,Courtyard", 'C', "0.100000") => false,
+                _ => return Err("unexpected aperture for its function"),
+            };
+            if apertures.insert(code, (function, diamond)).is_some() {
+                return Err("duplicate aperture");
+            }
+            if lines.next() != Some("%TD.AperFunction*%") {
+                return Err("aperture function not cleared");
+            }
+            continue;
+        }
+        if line == "M02*" {
+            if outline.is_some() || !object.is_empty() {
+                return Err("unterminated object");
+            }
+            if lines.next().is_some() {
+                return Err("records after end");
+            }
+            return if side_references.is_empty() { Err("empty layer") } else { Ok(()) };
+        }
+        if let Some(code) = line.strip_prefix('D').and_then(|code| code.strip_suffix('*')) {
+            if outline.is_some() || !object.is_empty() {
+                return Err("selection inside an object");
+            }
+            let code = read_aperture_code(code).ok_or("invalid selection")?;
+            selected = Some(*apertures.get(&code).ok_or("undefined aperture")?);
+        } else if let Some(attribute) = line.strip_prefix("%TO").and_then(|value| value.strip_suffix("*%")) {
+            let (name, value) = attribute.split_once(',').ok_or("invalid object attribute")?;
+            if outline.is_some() || (!name.starts_with(".C") && name != ".P") {
+                return Err("unexpected object attribute");
+            }
+            let value = if name == ".P" { value.to_owned() } else { read_field(value)? };
+            if value.is_empty() || object.insert(name.to_owned(), value).is_some() {
+                return Err("invalid object attribute");
+            }
+        } else if line == "%TD*%" {
+            if let Some((function, reference, points)) = outline.take() {
+                if points.len() < 2 || points.first() != points.last() || arc_mode != 0 {
+                    return Err("outline contour not closed");
+                }
+                parts.get_mut(&reference).ok_or("outline without part")?.outlines.push((function, points));
+            }
+            object.clear();
+        } else if matches!(line, "G75*" | "G03*") {
+            let Some((_, _, points)) = &outline else { return Err("mode change outside an outline") };
+            arc_mode = match (line, arc_mode) {
+                ("G75*", 0) if points.len() == 1 => 1,
+                ("G03*", 1) => 2,
+                _ => return Err("invalid arc mode sequence"),
+            };
+        } else if let Some(coordinates) = line.strip_prefix('X') {
+            let (function, diamond) = selected.ok_or("undefined aperture")?;
+            let (x, rest) = coordinates.split_once('Y').ok_or("invalid coordinate")?;
+            let delimiter = rest.find(['I', 'D']).ok_or("invalid coordinate")?;
+            let (y, operation) = rest.split_at(delimiter);
+            let point = Point { x_nm: read_coordinate(x)?, y_nm: read_coordinate(y)? };
+            match (function, operation) {
+                ("ComponentMain", "D03*") => {
+                    if lines.next() != Some("%TD*%") {
+                        return Err("main flash attributes not cleared");
+                    }
+                    let reference = object.remove(".C").ok_or("main flash without reference")?;
+                    if object.contains_key(".P") {
+                        return Err("pin attribute on main flash");
+                    }
+                    let attributes = std::mem::take(&mut object);
+                    let part = ReadPart { bottom, at: point, attributes, pins: BTreeMap::new(), key_pin: None, outlines: Vec::new() };
+                    if parts.insert(reference.clone(), part).is_some() {
+                        return Err("duplicate reference");
+                    }
+                    side_references.push(reference);
+                }
+                ("ComponentPin", "D03*") => {
+                    let field = object.get(".P").filter(|_| object.len() == 1).ok_or("pin flash without only .P")?;
+                    let (reference, pin) = field.rsplit_once(',').ok_or("invalid pin field")?;
+                    let (reference, pin) = (read_field(reference)?, pin.to_owned());
+                    if !side_references.contains(&reference) {
+                        return Err("pin before its part or on another side");
+                    }
+                    let part = parts.get_mut(&reference).ok_or("pin without part")?;
+                    if diamond && part.key_pin.replace(pin.clone()).is_some() {
+                        return Err("second key pin");
+                    }
+                    if pin.is_empty() || part.pins.insert(pin, point).is_some() {
+                        return Err("duplicate pin");
+                    }
+                }
+                (_, "D02*") if function.starts_with("ComponentOutline") => {
+                    let reference = object.get(".C").filter(|_| object.len() == 1).ok_or("outline without only .C")?.clone();
+                    if outline.is_some() || !side_references.contains(&reference) {
+                        return Err("invalid outline start");
+                    }
+                    outline = Some((function, reference, vec![point]));
+                }
+                (_, "D01*") if function.starts_with("ComponentOutline") && arc_mode == 0 => {
+                    outline.as_mut().ok_or("draw outside an outline")?.2.push(point);
+                }
+                (_, arc) if function.starts_with("ComponentOutline") && arc_mode == 2 => {
+                    let offsets = arc.strip_prefix('I').and_then(|arc| arc.strip_suffix("D01*")).ok_or("invalid arc")?;
+                    let (i, j) = offsets.split_once('J').ok_or("invalid arc")?;
+                    let (start, points) = outline.as_mut().map(|(_, _, points)| (points[0], points)).ok_or("arc outside an outline")?;
+                    let center = Point { x_nm: start.x_nm + read_coordinate(i)?, y_nm: start.y_nm + read_coordinate(j)? };
+                    if point != start || center == start {
+                        return Err("arc is not a full circle");
+                    }
+                    points.push(point);
+                    if lines.next() != Some("G01*") {
+                        return Err("linear mode not restored");
+                    }
+                    arc_mode = 0;
+                }
+                _ => return Err("unsupported operation for aperture"),
+            }
+        } else {
+            return Err("unsupported record");
+        }
+    }
+    Err("missing end record")
+}
+
+/// Ucamco Gerber rev. 2026.05 §§5.6.10, 5.6.14–16: reading the X3 layers back gives exactly
+/// the board's fitted placement list. Each main flash and pin is at the board position in the
+/// placement frame to 1 nm, on the placed side, with the key pin marked and no invented rotation.
+/// The do-not-populate part is still placed on the board but absent from both layers.
+#[test]
+fn gerber_x3_read_back_matches_the_board_placement_list() -> Result<(), Box<dyn std::error::Error>> {
+    let s = round_trip_fixture()?;
+    let project = s.project().ok_or("missing fixture project")?;
+    let board_view = view(&s);
+    let layers = board_view.gerber_part_layers()?;
+    assert_eq!(layers.files.len(), 2);
+    let mut read = BTreeMap::new();
+    for file in &layers.files {
+        try_read_part_layer(&file.contents, &mut read)?;
+    }
+
+    let frame = board_view.placement_origin()?.frame();
+    let mut expected = BTreeMap::new();
+    for placement in board_view.footprints() {
+        let part = project.components().find(|part| part.reference() == placement.reference).ok_or("missing fixture part instance")?;
+        if part.metadata.attributes.do_not_populate {
+            continue;
+        }
+        let row = board_view.placement_row(&placement.id, None)?;
+        assert_eq!(row.at, frame.to_output(placement.position));
+        let pins: BTreeMap<_, _> = placement.pads.iter().map(|pad| (pad.number.clone(), frame.to_output(pad.center))).collect();
+        expected.insert(placement.reference.into_owned(), (placement.bottom, row.at, pins, placement.value.into_owned()));
+    }
+    assert_eq!(expected.keys().map(String::as_str).collect::<Vec<_>>(), ["R1", "R2"]);
+    let decoded: BTreeMap<_, _> = read
+        .iter()
+        .map(|(reference, part)| {
+            let value = part.attributes.get(".CVal").cloned().unwrap_or_default();
+            (reference.clone(), (part.bottom, part.at, part.pins.clone(), value))
+        })
+        .collect();
+    assert_eq!(decoded, expected);
+
+    let bottom_name =
+        project.board.footprints().first().and_then(|placement| project.board.definition_for(placement)).ok_or("missing definition")?.name.clone();
+    let expected_attributes = |footprint: &str, mount: Option<&str>| {
+        let mut attributes = BTreeMap::from([(".CVal".to_owned(), "R".to_owned()), (".CFtp".to_owned(), footprint.to_owned())]);
+        attributes.extend(mount.map(|mount| (".CMnt".to_owned(), mount.to_owned())));
+        attributes
+    };
+    assert_eq!(read["R1"].attributes, expected_attributes(&bottom_name, None));
+    assert_eq!(read["R2"].attributes, expected_attributes("Resistor 0402 (1005 metric)", Some("SMD")));
+    for part in read.values() {
+        assert_eq!(part.key_pin.as_deref(), Some("1"));
+        assert!(!part.attributes.contains_key(".CRot"), "rotation needs an IPC-7351 zero the library does not record");
+    }
+    assert!(!read["R2"].outlines.is_empty(), "the built-in 0402 has assembly outlines");
+    // Bottom +90° maps the local center (-10, 20) to (+20, +10) in the Gerber frame.
+    let right = Point { x_nm: 23_900_038, y_nm: 31_000_014 };
+    assert_eq!(read["R1"].outlines, [("ComponentOutline,Courtyard", vec![right, right])]);
+    Ok(())
+}
+
+/// Remove only the first main flash's clear; the following pin must not inherit its fields.
+#[test]
+fn gerber_x3_read_back_rejects_missing_main_attribute_clear() -> Result<(), Box<dyn std::error::Error>> {
+    let s = round_trip_fixture()?;
+    let layers = view(&s).gerber_part_layers()?;
+    let bottom = layers.files.iter().find(|file| file.name.ends_with("-Assembly_Bottom.gbr")).ok_or("missing bottom assembly layer")?;
+    let boundary = "X22999999Y31000004D03*\n%TD*%\n";
+    assert!(bottom.contents.contains(boundary));
+    let missing_clear = bottom.contents.replacen(boundary, "X22999999Y31000004D03*\n", 1);
+    assert_eq!(try_read_part_layer(&missing_clear, &mut BTreeMap::new()), Err("main flash attributes not cleared"));
+    Ok(())
+}
+
+/// Replace the full circle's I delimiter with D; identical offset digits cannot make it valid.
+#[test]
+fn gerber_x3_read_back_rejects_malformed_arc_opener() -> Result<(), Box<dyn std::error::Error>> {
+    let s = round_trip_fixture()?;
+    let layers = view(&s).gerber_part_layers()?;
+    let bottom = layers.files.iter().find(|file| file.name.ends_with("-Assembly_Bottom.gbr")).ok_or("missing bottom assembly layer")?;
+    let arc = "G03*\nX23900038Y31000014I-900019J0D01*\n";
+    assert!(bottom.contents.contains(arc));
+    let malformed = bottom.contents.replacen(arc, "G03*\nX23900038Y31000014D-900019J0D01*\n", 1);
+    assert_eq!(try_read_part_layer(&malformed, &mut BTreeMap::new()), Err("invalid arc"));
+    Ok(())
+}
+
 /// Test-only read-back of the emitted Gerber subset, independent of the writer's aperture key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ReadAperture {
@@ -547,11 +903,22 @@ struct ReadAperture {
     function: Option<&'static str>,
 }
 
+/// One decoded Gerber arc in the file's Y-up frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadArc {
+    start: Point,
+    end: Point,
+    center: Point,
+    clockwise: bool,
+    width: i64,
+}
+
 #[derive(Debug, Default)]
 struct ReadGerber {
     apertures: BTreeMap<usize, ReadAperture>,
     flashes: Vec<(Point, ReadAperture)>,
     strokes: Vec<(Point, Point, ReadAperture)>,
+    arcs: Vec<ReadArc>,
     regions: Vec<Vec<Point>>,
     region_functions: Vec<&'static str>,
     rounded: BTreeMap<usize, ReadRounded>,
@@ -568,6 +935,7 @@ struct ReadGerber {
 enum Drawn {
     Flash(Point, usize),
     Stroke(Point, Point, usize),
+    Arc,
     Region,
     Pour(usize),
 }
@@ -732,8 +1100,9 @@ fn board_zero_frame_id() -> String {
 
 /// Read the fixture subset: file identity, modes, standard and rounded apertures,
 /// the writer's per-definition/region TA/TD pairs and object attribute lifetimes,
-/// operation order and contour closure.
-/// This is not a general Gerber parser or a CAM validity check.
+/// operation order and structural contour closure.
+/// Reconstruct circular centers from the preceding current point and signed I/J;
+/// this is not a general Gerber parser or a CAM validity check.
 fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str) -> Result<ReadGerber, &'static str> {
     if text.contains('\r') || !text.ends_with('\n') {
         return Err("invalid line endings");
@@ -945,7 +1314,7 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
             }
             multi_quadrant = true;
         } else if matches!(line, "G01*" | "G02*" | "G03*") {
-            if line != "G01*" && (!multi_quadrant || region.as_ref().is_none_or(|(function, _)| *function != "Conductor")) {
+            if line != "G01*" && (!multi_quadrant || region.as_ref().is_some_and(|(function, _)| *function != "Conductor")) {
                 return Err("unsupported circular mode");
             }
             mode = if line == "G01*" {
@@ -1002,8 +1371,15 @@ fn try_read_gerber(text: &str, expected_function: &str, expected_polarity: &str)
                         if aperture.kind != 'C' {
                             return Err("unsupported stroke aperture");
                         }
-                        read.strokes.push((position.ok_or("draw without position")?, point, aperture));
-                        read.drawn.push(Drawn::Stroke(position.ok_or("draw without position")?, point, selected.ok_or("undefined aperture")?));
+                        let start = position.ok_or("draw without position")?;
+                        if let Some((i, j)) = offset {
+                            let center = Point { x_nm: start.x_nm + i, y_nm: start.y_nm + j };
+                            read.arcs.push(ReadArc { start, end: point, center, clockwise: mode == "G02*", width: aperture.width });
+                            read.drawn.push(Drawn::Arc);
+                        } else {
+                            read.strokes.push((start, point, aperture));
+                            read.drawn.push(Drawn::Stroke(start, point, selected.ok_or("undefined aperture")?));
+                        }
                         read.objects.push((aperture.function, object.clone()));
                     }
                     "02*" => (),
@@ -1177,7 +1553,7 @@ fn aperture_identity_and_selection_retain_shape_and_orientation() {
         gerber.body.push_str("X0Y0D03*\n");
     }
     gerber.stroke(&[point, Point { x_nm: 1_000_000, y_nm: 0 }], 400_000, Some(ApertureFunction::Material));
-    let text = gerber.finish("Soldermask,Top", "Negative", &board_zero_frame_id());
+    let text = gerber.finish("Soldermask,Top", "Negative", &board_zero_frame_id(), "");
     let read = try_read_gerber(&text, "Soldermask,Top", "Negative").unwrap();
     assert_eq!(read.apertures.len(), 7);
     assert_eq!(read.flashes.len(), 7);
@@ -1352,6 +1728,7 @@ fn rounded_pad_macros_read_back_radius_and_orientation() {
                         "files": fabrication.files,
                         "origin": fabrication.origin,
                         "drill_chart": fabrication.drill_chart,
+                        "drill_census": fabrication.drill_census,
                         "outline": fabrication.outline,
                         "manifest": embedded_manifest(&capture),
                     })
@@ -1418,6 +1795,61 @@ fn rounded_pad_macros_handle_point_and_line_cores() {
             assert_eq!(aperture.strips, [(2, start, end)]);
         }
     }
+}
+
+/// A chamfered rectangle with rounded corners is analytic pad material: the writer gives each
+/// land one SMD pad region whose rounded corners are multi-quadrant arcs (§4.10.2 allows G02
+/// and G03 in a region). Manufacturing reads that package back, draws both pads' area within
+/// the arc flattening and credits each pad's copper to its pin; the connectivity check of the
+/// package matches the board, and an export with assembly layers is accepted.
+#[test]
+fn rounded_chamfered_pad_regions_read_back_through_manufacturing() {
+    let (size_nm, rounding_ppm, chamfer_ppm, chamfered) = ([1_200_000, 800_000], 200_000, 250_000, [true, false, false, false]);
+    let shape = PadShape::ChamferedRectangle { rounding_ppm, chamfer_ppm, chamfered, offset_nm: 0 };
+    // Two such pads on a resistor, placed inside the test outline so no copper is clipped away.
+    let (origin, inside) = (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 10_000_000, y_nm: 10_000_000 });
+    let pads = std::array::from_fn::<_, 2, _>(|_| (shape.clone(), size_nm[0], size_nm[1], 0));
+    let mut s = aperture_fixture_at(&pads, 0, false, origin, inside, None, None);
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":s.revision()})).unwrap();
+    let outputs = s.export_fabrication(&json!({})).unwrap();
+    let copper = &outputs.iter().find(|file| file.name.ends_with(TOP_COPPER.0)).unwrap().contents;
+    let pad_region = copper.split("%TA.AperFunction,SMDPad,CuDef*%\nG36*\n").nth(1).and_then(|rest| rest.split("G37*").next()).unwrap();
+    assert!(pad_region.contains("G02*") || pad_region.contains("G03*"), "the fixture writes arcs in a pad region:\n{copper}");
+
+    let package = review::Package::read(&zip(&outputs).unwrap()).unwrap();
+    let top = package.layers.iter().find(|layer| layer.role == review::LayerRole::TopCopper).unwrap();
+    let area: f64 = top
+        .marks
+        .iter()
+        .map(|mark| match mark {
+            review::Mark::Polygon(v) => {
+                v.iter()
+                    .zip(v.iter().cycle().skip(1))
+                    .map(|(a, b)| (a.x_nm as f64) * (b.y_nm as f64) - (a.y_nm as f64) * (b.x_nm as f64))
+                    .sum::<f64>()
+                    .abs()
+                    / 2.
+            }
+            other => panic!("pad regions read back as polygons: {other:?}"),
+        })
+        .sum();
+    let land = pcbcraft_geometry::planar::Regions::chamfered_rectangle(size_nm, rounding_ppm, chamfer_ppm, chamfered).unwrap();
+    let exact = 2. * land.area().unwrap().value_nm2;
+    // Chords within 1 µm of each rounded corner remove at most the land's perimeter times 1 µm.
+    let flattening = 2. * 2. * (size_nm[0] + size_nm[1]) as f64 * 1e3;
+    assert!((area - exact).abs() < flattening, "{area} against {exact}");
+    let pins: Vec<_> = top.pads.iter().map(|pad| (pad.reference.as_str(), pad.pin.as_str(), pad.marks.len())).collect();
+    assert!(matches!(pins[..], [("R1", "1", 1..), ("R1", "2", 1..)]), "{pins:?}");
+
+    let report = view(&s).check_fabrication_connectivity(&zip(&outputs).unwrap());
+    assert_eq!(report.verdict, review::connectivity::Verdict::Match, "{report:#?}");
+    assert!(report.missing_pads.is_empty() && report.incomplete.is_empty(), "{report:#?}");
+    assert_eq!(report.checked.pads, 2);
+
+    let mut configuration = full_recipe(&s, "kit");
+    configuration["assembly_layers"] = json!(true);
+    let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
+    assert!(files.iter().any(|file| file.name == "kit-Assembly_Top.gbr"));
 }
 
 /// Assert exact refusal reasons for wrong X2 metadata, unsupported modes, noncanonical
@@ -2309,7 +2741,7 @@ fn gerber_object_field_escaping_is_reversible_and_keeps_reserved_names_distinct(
         gerber.object(Object { net: Some(name), component: Some((reference, Some(pin))) }, |gerber| {
             gerber.stroke(&[Point { x_nm: 0, y_nm: 0 }], 100_000, Some(ApertureFunction::ThroughHolePad));
         });
-        let text = gerber.finish("Copper,L1,Top", "Positive", &board_zero_frame_id());
+        let text = gerber.finish("Copper,L1,Top", "Positive", &board_zero_frame_id(), "");
         let object = try_read_gerber(&text, "Copper,L1,Top", "Positive").unwrap().objects.remove(0).1;
         assert_eq!(object.net.as_deref(), Some(exported));
         assert_eq!(object.pin, Some((reference.to_owned(), pin.to_owned())));
@@ -2384,14 +2816,16 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             json!({"name": output.name, "size_bytes": bytes.len(), "sha256": format!("{:x}", Sha256::digest(bytes))})
         })
         .collect();
+    assert!(direct.drill_census.as_ref().is_some_and(|census| census.matched));
     assert_eq!(
         result["fabrication"],
         json!({
             "files": direct.files,
             "origin": direct.origin,
             "drill_chart": direct.drill_chart,
+            "drill_census": direct.drill_census,
             "outline": direct.outline,
-            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": direct.origin.record().unwrap(), "files": records},
         })
     );
     assert_eq!(s.revision(), revision);
@@ -2677,7 +3111,7 @@ fn a_routed_board_produces_gerber_and_drill_files() {
     let drill = file(&outputs, "-PTH.drl");
     assert!(drill.starts_with("M48\n") && drill.ends_with("M30\n"));
     assert!(drill.contains("T1C0.300\n"), "{drill}");
-    assert!(drill.contains("X7.000Y-20.000\n"), "{drill}");
+    assert!(drill.contains("X7.000000Y-20.000000\n"), "{drill}");
 }
 
 /// Exercise one bottom-side, quarter-turned footprint with plated lands and a board via.
@@ -2705,13 +3139,63 @@ fn drill_fixture(holes: &[crate::board::definition::CircularNpth]) -> Session {
     s
 }
 
+/// Decode one Excellon `X…Y…` coordinate pair to integer nanometres without floating point.
+fn xnc_nm(pair: &str) -> Point {
+    let number = |text: &str| -> i64 {
+        let (sign, text) = text.strip_prefix('-').map_or((1, text), |rest| (-1, rest));
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        assert!(fraction.len() <= 6, "{pair}: finer than a nanometre");
+        let fraction = format!("{fraction:0<6}");
+        sign * (whole.parse::<i64>().unwrap() * 1_000_000 + fraction.parse::<i64>().unwrap())
+    };
+    let (x, y) = pair.strip_prefix('X').and_then(|rest| rest.split_once('Y')).unwrap();
+    Point { x_nm: number(x), y_nm: number(y) }
+}
+
+/// Issue #919: drill coordinates are written in whole nanometres, so an off-grid hole and an
+/// origin off the micrometre grid move the written hit exactly with the origin, and a plated hit
+/// lands exactly on its Gerber copper flash. With 0.001 mm coordinates the −500 nm origin moved
+/// the hit by a full micrometre while the Gerber moved by half of one.
+#[test]
+fn drill_hits_follow_any_origin_exactly() {
+    use crate::board::definition::CircularNpth;
+    let hole = CircularNpth { center: Point { x_nm: 3_000_437, y_nm: 5_000_250 }, diameter_nm: 800_000, machining: Vec::new(), finished_hole: None };
+    let mut s = drill_fixture(&[hole]);
+    let via = Point { x_nm: 14_000_437, y_nm: 18_000_500 };
+    s.apply(crate::ADD_VIA, &json!({"at":via,"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":s.revision()})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let mut npth_hits = Vec::new();
+    for origin in [Point { x_nm: 0, y_nm: 0 }, Point { x_nm: -500, y_nm: 0 }, Point { x_nm: 1_000_333, y_nm: -2_000_777 }] {
+        let anchor = if origin == (Point { x_nm: 0, y_nm: 0 }) {
+            json!({"kind":"board_zero"})
+        } else {
+            json!({"kind":"point","x_nm":origin.x_nm,"y_nm":origin.y_nm})
+        };
+        s.apply(crate::SET_PLACEMENT_ORIGIN, &json!({"board":board,"origin":anchor,"expected_revision":s.revision()})).unwrap();
+        let outputs = s.export_fabrication(&json!({})).unwrap();
+        let hits = |suffix: &str| -> Vec<Point> { file(&outputs, suffix).lines().filter(|line| line.starts_with('X')).map(xnc_nm).collect() };
+        let [npth] = hits("-NPTH.drl")[..] else { panic!("one non-plated hit") };
+        npth_hits.push((origin, npth));
+        // The via hit is written exactly where the Gerber flashes the via's copper.
+        let written = Point { x_nm: via.x_nm - origin.x_nm, y_nm: origin.y_nm - via.y_nm };
+        assert!(hits("-PTH.drl").contains(&written), "{origin:?}");
+        assert!(file(&outputs, "-Top.gbr").contains(&format!("X{}Y{}D03*", written.x_nm, written.y_nm)), "{origin:?}");
+    }
+    // Board zero writes (x, −y); every other origin shifts that by exactly the origin.
+    let (_, zero) = npth_hits[0];
+    assert_ne!(zero.x_nm % 1_000, 0, "the hole stays off the micrometre grid in the file");
+    for (origin, hit) in &npth_hits[1..] {
+        assert_eq!(*hit, Point { x_nm: zero.x_nm - origin.x_nm, y_nm: zero.y_nm + origin.y_nm }, "{origin:?}");
+    }
+}
+
 /// Separate round hits, preserve the plated output bytes, and include the new file in the manifest.
 #[test]
 fn mechanical_holes_use_their_own_drill_file() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
     ];
     let mut with = drill_fixture(&holes);
     let without = drill_fixture(&[]);
@@ -2725,7 +3209,7 @@ fn mechanical_holes_use_their_own_drill_file() {
     assert_eq!(
         file(&legacy, "-PTH.drl"),
         format!(
-            "M48\n; PCBcraft plated drill file\n; TYPE=PLATED\n{software}; #@! TF.FileFunction,Plated,1,4,PTH\nFMAT,2\nMETRIC\nT1C0.300\nT2C1.000\n%\nG90\nG05\nT1\nX11.000Y-22.000\nT2\nX29.000Y23.000\nX29.000Y21.000\nM30\n"
+            "M48\n; PCBcraft plated drill file\n; TYPE=PLATED\n{software}; #@! TF.FileFunction,Plated,1,4,PTH\nFMAT,2\nMETRIC\nT1C0.300\nT2C1.000\n%\nG90\nG05\nT1\nX11.000000Y-22.000000\nT2\nX29.000000Y23.000000\nX29.000000Y21.000000\nM30\n"
         )
     );
     assert!(!legacy.iter().any(|out| out.name.ends_with("-NPTH.drl")));
@@ -2735,7 +3219,7 @@ fn mechanical_holes_use_their_own_drill_file() {
     assert_eq!(
         npth.contents,
         format!(
-            "M48\n; PCBcraft non-plated drill file\n; TYPE=NON_PLATED\n{software}; #@! TF.FileFunction,NonPlated,1,4,NPTH\nFMAT,2\nMETRIC\nT1C3.200\n%\nG90\nG05\nT1\nX34.000Y20.000\nX35.000Y27.000\nM30\n"
+            "M48\n; PCBcraft non-plated drill file\n; TYPE=NON_PLATED\n{software}; #@! TF.FileFunction,NonPlated,1,4,NPTH\nFMAT,2\nMETRIC\nT1C3.200\n%\nG90\nG05\nT1\nX34.000000Y20.000000\nX35.000000Y27.000000\nM30\n"
         )
     );
     let capture = with.export_fabrication_archive(&params).unwrap();
@@ -2856,7 +3340,8 @@ fn read_xnc(text: &str) -> Result<ReadXnc, String> {
 #[test]
 fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let s = drill_fixture(&holes);
     let copper = view(&s).setup().unwrap().copper_stack().count();
     assert_eq!(copper, 4, "the plated fixture spans inner copper");
@@ -2902,7 +3387,8 @@ fn plated_drill_file_parses_as_xnc_with_plated_pth_attributes() {
 #[test]
 fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     use crate::board::definition::CircularNpth;
-    let holes = [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() }];
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
     let mut s = drill_fixture(&holes);
     let extract_ids = |outputs: &[Output]| -> Vec<(String, String)> {
         outputs
@@ -2941,7 +3427,7 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     let first_id = &first_ids[0].1;
     assert!(first_ids.iter().all(|(_, id)| id == first_id), "all files in one export share one frame id: {first_ids:?}");
     assert_eq!(extract_ids(&repeat), first_ids, "same frame gives the same id");
-    assert!(file(&first, "-PTH.drl").contains("X11.000Y-22.000\n"));
+    assert!(file(&first, "-PTH.drl").contains("X11.000000Y-22.000000\n"));
 
     let board = s.project().unwrap().board_target().unwrap().board;
     s.apply(
@@ -2954,7 +3440,7 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
     let moved_id = &moved_ids[0].1;
     assert!(moved_ids.iter().all(|(_, id)| id == moved_id), "all files in moved export share one frame id: {moved_ids:?}");
     assert_ne!(first_id, moved_id, "moving the placement origin must change the SameCoordinates id");
-    assert!(file(&moved, "-PTH.drl").contains("X10.000Y-22.000\n"));
+    assert!(file(&moved, "-PTH.drl").contains("X10.000000Y-22.000000\n"));
 }
 
 /// A half-unit diameter rounds up to a nonzero tool; a smaller diameter cannot produce any archive.
@@ -2962,11 +3448,11 @@ fn fabrication_same_coordinates_tracks_resolved_export_frame() {
 fn non_plated_drill_rejects_a_diameter_that_rounds_to_zero() {
     use crate::board::definition::CircularNpth;
     let at = Point { x_nm: 3_000_000, y_nm: 5_000_000 };
-    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new() }]);
+    let minimum = drill_fixture(&[CircularNpth { center: at, diameter_nm: 500, machining: Vec::new(), finished_hole: None }]);
     let params = json!({});
     let outputs = minimum.export_fabrication(&params).unwrap();
     assert!(file(&outputs, "-NPTH.drl").contains("T1C0.001\n"));
-    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new() }]);
+    let too_small = drill_fixture(&[CircularNpth { center: at, diameter_nm: 499, machining: Vec::new(), finished_hole: None }]);
     assert!(matches!(too_small.export_fabrication_archive(&params), Err(CommandError::Unavailable(message))
         if message.contains("499 nm") && message.contains("rounds to zero")));
 }
@@ -3001,9 +3487,9 @@ fn plated_drill_rejects_a_diameter_that_rounds_to_zero() {
 fn drill_chart_counts_equal_the_drill_file_census() {
     use crate::board::definition::CircularNpth;
     let holes = [
-        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new() },
-        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new() },
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: 6_000_000, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new(), finished_hole: None },
     ];
     let plated = [(DrillPlating::Plated, 1, 300_000, "0.300", 1), (DrillPlating::Plated, 2, 1_000_000, "1.000", 2)];
     let non_plated = [(DrillPlating::NonPlated, 1, 2_000_000, "2.000", 1), (DrillPlating::NonPlated, 2, 3_200_000, "3.200", 2)];
@@ -3026,7 +3512,15 @@ fn drill_chart_counts_equal_the_drill_file_census() {
         assert_eq!(chart, census, "chart rows equal each drill file's tools and hit counts");
         let expected_rows: Vec<_> = expected
             .iter()
-            .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow { plating, tool, diameter_nm, size_mm: size.into(), count })
+            .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
+                plating,
+                layers: None,
+                tool,
+                diameter_nm,
+                size_mm: size.into(),
+                finished_hole: None,
+                count,
+            })
             .collect();
         assert_eq!(rows, &expected_rows);
         let revision = s.revision();
@@ -3038,6 +3532,47 @@ fn drill_chart_counts_equal_the_drill_file_census() {
     assert_eq!(
         reported["fabrication"]["drill_chart"]["rows"][2],
         json!({"plating":"non_plated","tool":1,"diameter_nm":2_000_000,"size_mm":"2.000","count":1})
+    );
+}
+
+/// Hole diameters that differ by less than the 0.001 mm tool resolution, such as a 3.2 mm hole
+/// beside one authored in inches or imported with a few nanometres of conversion error, are
+/// drilled with one tool. Each drill file declares every written size once, and the drill chart
+/// reports one row for it with the size written and every hole it drills.
+#[test]
+fn diameters_that_round_to_one_tool_size_share_one_tool() {
+    use crate::board::definition::CircularNpth;
+    let hole = |x_nm, diameter_nm| CircularNpth { center: Point { x_nm, y_nm: 5_000_000 }, diameter_nm, machining: Vec::new(), finished_hole: None };
+    // 3_199_500 rounds up to 3.200 like 3_200_499; 3_200_500 is the next tool, 3.201.
+    let holes = [hole(-6_000_000, 3_200_000), hole(-2_000_000, 3_199_500), hole(2_000_000, 3_200_499), hole(6_000_000, 3_200_500)];
+    let fabrication = view(&drill_fixture(&holes)).fabrication().unwrap();
+    let npth = fabrication.files.iter().find(|output| output.name.ends_with("-NPTH.drl")).unwrap();
+    let read = read_xnc(&npth.contents).unwrap();
+    let declared: Vec<_> = read.tools.iter().map(|(tool, size)| (*tool, size.as_str(), read.hits.get(tool).copied().unwrap_or_default())).collect();
+    assert_eq!(declared, [(1, "3.200", 3), (2, "3.201", 1)], "{}", npth.contents);
+    let rows: Vec<_> = fabrication.drill_chart.rows.iter().filter(|row| row.plating == DrillPlating::NonPlated).cloned().collect();
+    assert_eq!(
+        rows,
+        [
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                layers: None,
+                tool: 1,
+                diameter_nm: 3_200_000,
+                size_mm: "3.200".into(),
+                count: 3,
+                finished_hole: None
+            },
+            DrillChartRow {
+                plating: DrillPlating::NonPlated,
+                layers: None,
+                tool: 2,
+                diameter_nm: 3_201_000,
+                size_mm: "3.201".into(),
+                count: 1,
+                finished_hole: None
+            },
+        ]
     );
 }
 
@@ -3117,7 +3652,10 @@ fn embedded_manifest_matches_every_generated_member() {
     assert!(!read_gerber(&outputs, TOP_COPPER).rounded_flashes.is_empty(), "the archive fixture exercises macros");
     assert_eq!(outputs, session.export_fabrication(&json!({})).unwrap());
     let capture = session.export_fabrication_archive(&json!({})).unwrap();
-    assert_eq!(capture.bytes(), zip(&outputs).unwrap());
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let mut expected_manifest = Manifest::from_outputs(&outputs, false);
+    expected_manifest.origin_record = Some(expected_origin);
+    assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(capture, session.export_fabrication_archive(&json!({})).unwrap());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(capture.bytes())).unwrap();
     let names: Vec<_> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
@@ -3139,7 +3677,10 @@ fn embedded_manifest_matches_every_generated_member() {
         } else {
             assert_eq!(entry.name().unwrap(), "manifest.json");
             assert_eq!(bytes.last(), Some(&b'\n'));
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"generator_version": env!("CARGO_PKG_VERSION"), "files": records}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": expected_origin, "files": records})
+            );
         }
     }
 }
@@ -3276,7 +3817,14 @@ fn fabrication_apply_and_execute_share_validation() {
             s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
         }
         let before = s.inspect();
-        for params in [json!({}), json!({"board":true}), json!({"board":uuid::Uuid::from_u128(1)})] {
+        for params in [
+            json!({}),
+            json!({"board":true}),
+            json!({"board":uuid::Uuid::from_u128(1)}),
+            json!({"recipe":true}),
+            json!({"recipe":uuid::Uuid::nil()}),
+            json!({"recipe":uuid::Uuid::from_u128(99)}),
+        ] {
             let applied = s.apply(EXPORT_FABRICATION, &params).unwrap_err().to_string();
             assert_eq!(s.execute(EXPORT_FABRICATION, &params).unwrap_err().to_string(), applied);
             assert_eq!(s.inspect(), before);
@@ -3284,13 +3832,28 @@ fn fabrication_apply_and_execute_share_validation() {
     }
     outline(&mut s);
     let before = s.inspect();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let both = json!({
+        "board": board,
+        "recipe": uuid::Uuid::from_u128(99),
+        "configuration": {"board":board,"name":"Prototype","file_stem":"proto","units":"mm","gerber_layers":[],"drill":true}
+    });
+    let applied = s.apply(EXPORT_FABRICATION, &both).unwrap_err().to_string();
+    assert!(applied.contains("not both"), "{applied}");
+    assert_eq!(s.execute(EXPORT_FABRICATION, &both).unwrap_err().to_string(), applied);
+    assert_eq!(s.export_fabrication_archive(&both).unwrap_err().to_string(), applied);
+    assert_eq!(s.inspect(), before);
     assert_eq!(s.apply(EXPORT_FABRICATION, &json!({})).unwrap(), s.revision());
     let exported = s.execute(EXPORT_FABRICATION, &json!({})).unwrap();
     assert!(!exported["fabrication"]["files"].as_array().unwrap().is_empty());
+    assert_eq!(exported["fabrication"]["drill_census"]["matched"], true);
     assert_eq!(s.inspect(), before);
 }
 
-mod zone_pours;
+mod connectivity;
+mod span_drills;
+mod test_netlist;
+pub(super) mod zone_pours;
 
 /// The GUI ZIP, MCP reply and review pane agree about which files a recipe generated.
 #[test]
@@ -3315,6 +3878,7 @@ fn configured_fabrication_captures_only_selected_files_from_the_requested_origin
     assert_eq!(fabrication["origin"]["source"], json!({"kind":"output_setup"}));
     assert_eq!(fabrication["origin"]["at"], json!({"x_nm":1_000_000,"y_nm":-2_000_000}));
     assert_eq!(fabrication["drill_chart"], json!({"rows":[]}));
+    assert!(fabrication["drill_census"].is_null());
     assert!(fabrication["outline"].is_null());
     assert_eq!(
         fabrication["files"].as_array().unwrap().iter().map(|file| file["name"].as_str().unwrap()).collect::<Vec<_>>(),
@@ -3335,6 +3899,8 @@ fn configured_fabrication_captures_only_selected_files_from_the_requested_origin
     let report = session.execute(EXPORT_FABRICATION, &drill_only).unwrap();
     assert_eq!(report["fabrication"]["files"][0]["name"], "proto-PTH.drl");
     assert_eq!(report["fabrication"]["files"].as_array().unwrap().len(), 1);
+    assert_eq!(report["fabrication"]["drill_census"]["matched"], true);
+    assert_eq!(report["fabrication"]["drill_census"]["mismatches"], json!([]));
 
     let mut bad = params.clone();
     bad["configuration"]["gerber_layers"] = json!([Uuid::from_u128(42)]);
@@ -3376,7 +3942,7 @@ fn configured_fabrication_appends_registered_x3_assembly_layers() {
                 (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
                 (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
             ] {
-                let artwork = Artwork { purpose, graphic: Graphic { geometry, stroke_nm: 150_000, fill: Fill::None } };
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -3597,10 +4163,10 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
             for index in 0..250_i64 {
                 // Centers stay inside the 100 mm artwork bound of a footprint.
                 let center = p((index % 17 - 8) * 9_000_000, (index / 17 - 7) * 9_000_000);
-                let artwork = Artwork {
-                    purpose: GraphicPurpose::Courtyard,
-                    graphic: Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
-                };
+                let artwork = Artwork::new(
+                    GraphicPurpose::Courtyard,
+                    Graphic { geometry: Geometry::Circle { center, radius_nm: 11_000_000 }, stroke_nm: 150_000, fill: Fill::None },
+                );
                 editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
             }
         },
@@ -3629,6 +4195,18 @@ fn configured_assembly_layers_refuse_a_package_beyond_the_review_budget() {
     assert!(s.export_fabrication(&json!({"configuration": on})).is_err());
     assert_eq!(s.revision(), revision);
     assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+
+    // A saved recipe with assembly_layers applies the same review gate on every entry point.
+    const RECIPE: Uuid = Uuid::from_u128(0x5257);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": on})).unwrap();
+    let (saved_revision, saved_snapshot) = (s.revision(), s.snapshot().unwrap());
+    let recipe_error = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap_err().to_string();
+    assert!(recipe_error.contains("exceeds the review limit"), "{recipe_error}");
+    assert!(s.export_fabrication(&json!({"recipe": RECIPE})).unwrap_err().to_string().contains("exceeds the review limit"));
+    assert!(s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap_err().to_string().contains("exceeds the review limit"));
+    assert!(s.capture_fabrication_run(RECIPE, saved_revision, None).unwrap().generate().unwrap_err().contains("exceeds the review limit"));
+    assert_eq!(s.revision(), saved_revision);
+    assert!(std::sync::Arc::ptr_eq(&saved_snapshot, &s.snapshot().unwrap()));
 }
 
 /// A configured export with assembly layers builds its package once: the ZIP the Manufacturing
@@ -3656,8 +4234,1078 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
     let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
     assert_eq!(archive_builds() - before, 4);
-    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    let expected_origin = view(&s).placement_origin().unwrap().record().unwrap();
+    let mut expected_plain = Manifest::from_outputs(&files, true);
+    expected_plain.origin_record = Some(expected_origin);
+    assert_eq!(plain.bytes(), Archive::with_manifest(&files, &expected_plain).unwrap().bytes());
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
-    // The default export is the legacy archive, byte for byte.
-    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+    // The default export carries the same manifest and deterministic bytes.
+    let default_files = s.export_fabrication(&json!({})).unwrap();
+    let mut expected_default = Manifest::from_outputs(&default_files, false);
+    expected_default.origin_record = Some(expected_origin);
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), Archive::with_manifest(&default_files, &expected_default).unwrap().bytes());
+}
+
+/// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
+/// Gerber X3 assembly layers alongside the bare-board Gerbers, builds and reviews its ZIP once,
+/// and works both with bare-board Gerber layers and with drill-plus-assembly selections.
+#[test]
+fn saved_recipe_with_assembly_layers_stamps_provenance_and_builds_archive_once() {
+    const RECIPE: Uuid = Uuid::from_u128(0x5258);
+    fn same_coordinates(text: &str) -> &str {
+        text.lines().find(|line| line.starts_with("%TF.SameCoordinates,")).unwrap()
+    }
+    let mut s = routed_fixture();
+    outline(&mut s);
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": on})).unwrap();
+
+    let before = archive_builds();
+    let capture = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
+    assert_eq!(archive_builds() - before, 1, "the reviewed recipe archive is returned without recompressing");
+    let package = review::Package::read(capture.bytes()).unwrap();
+    assert!(package.selected_outputs);
+    assert_eq!(embedded_manifest(&capture)["selected_outputs"], true);
+    assert!(package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+
+    let files = s.export_fabrication(&json!({"recipe": RECIPE})).unwrap();
+    let report = s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap()["fabrication"].clone();
+    assert_eq!(archive_builds() - before, 3);
+    let assembly = files.iter().find(|file| file.name == "kit-Assembly_Top.gbr").unwrap();
+    let copper = files.iter().find(|file| file.name.ends_with(".gbr") && !file.name.contains("Assembly")).unwrap();
+    assert_eq!(same_coordinates(&assembly.contents), same_coordinates(&copper.contents));
+    let project_id =
+        format!("%TF.ProjectId,{},{},{}*%", s.project().unwrap().name, view(&s).target.project, report["run"]["source_revision"].as_str().unwrap());
+    assert!(assembly.contents.contains("%TF.CreationDate,"));
+    assert!(assembly.contents.contains(&project_id));
+
+    // Drill + assembly layers (no bare-board Gerbers) still stamps provenance on X3 assembly Gerbers.
+    let mut drill_assembly = on;
+    drill_assembly["gerber_layers"] = json!([]);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": drill_assembly}))
+        .unwrap();
+    let before_drill = archive_builds();
+    let drill_archive = s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap();
+    assert_eq!(archive_builds() - before_drill, 1);
+    let drill_package = review::Package::read(drill_archive.bytes()).unwrap();
+    assert!(drill_package.selected_outputs);
+    assert!(drill_package.layers.iter().any(|layer| layer.role == review::LayerRole::TopAssembly));
+    let drill_files = s.export_fabrication(&json!({"recipe": RECIPE})).unwrap();
+    let drill_report = s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap()["fabrication"].clone();
+    let drill_assembly_file = drill_files.iter().find(|file| file.name == "kit-Assembly_Top.gbr").unwrap();
+    let drill_project_id = format!(
+        "%TF.ProjectId,{},{},{}*%",
+        s.project().unwrap().name,
+        view(&s).target.project,
+        drill_report["run"]["source_revision"].as_str().unwrap()
+    );
+    assert!(drill_assembly_file.contents.contains("%TF.CreationDate,"));
+    assert!(drill_assembly_file.contents.contains(&drill_project_id));
+}
+
+/// A saved output recipe with assembly layers refuses a populated placement without a footprint
+/// definition across every entry point without mutating the session or revision.
+#[test]
+fn saved_recipe_with_assembly_layers_refuses_missing_definition() {
+    const RECIPE: Uuid = Uuid::from_u128(0x5259);
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    outline(&mut s);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbol = s.project().unwrap().symbols.last().unwrap().id();
+    let reference = s.project().unwrap().components().next().unwrap().reference().to_owned();
+    s.apply(
+        crate::PLACE_FOOTPRINT,
+        &json!({"symbol":symbol,"x_nm":5_000_000,"y_nm":5_000_000,"definition":crate::board::FOOTPRINT_DEFINITION,
+            "pin_1_pad":1,"expected_revision":s.revision()}),
+    )
+    .unwrap();
+    let mut on = full_recipe(&s, "kit");
+    on["assembly_layers"] = json!(true);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": RECIPE, "expected_revision": s.revision(), "content": on})).unwrap();
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    for error in [
+        s.export_fabrication_archive(&json!({"recipe": RECIPE})).unwrap_err().to_string(),
+        s.export_fabrication(&json!({"recipe": RECIPE})).unwrap_err().to_string(),
+        s.execute(EXPORT_FABRICATION, &json!({"recipe": RECIPE})).unwrap_err().to_string(),
+        s.capture_fabrication_run(RECIPE, revision, None).unwrap().generate().unwrap_err(),
+    ] {
+        assert!(error.contains(&reference) && error.contains("footprint definition"), "{error}");
+    }
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+}
+
+/// Ucamco Gerber 2026.05 §§3.4.3–4 and 5.6.8: delimiters in one ProjectId field
+/// cannot split the field or terminate the attribute.
+#[test]
+fn gerber_snapshot_attributes_escape_fields() {
+    let guid = "698c64ee-a831-4c7d-b68b-02ffa2e94ed0".parse().unwrap();
+    let header = file_attributes::snapshot_header("Capture, 50%*\\ café", guid, "2024-02-29T12:00:00Z", "release, A").unwrap();
+    assert_eq!(
+        header,
+        concat!(
+            "%TF.CreationDate,2024-02-29T12:00:00Z*%\n",
+            "%TF.ProjectId,Capture\\u002C 50\\u0025\\u002A\\u005C café,698c64ee-a831-4c7d-b68b-02ffa2e94ed0,release\\u002C A*%\n"
+        )
+    );
+}
+
+/// A capture uses a valid full date and a nonempty revision, never a fallback.
+#[test]
+fn gerber_snapshot_attributes_refuse_invalid_capture_metadata() {
+    let guid = "698c64ee-a831-4c7d-b68b-02ffa2e94ed0".parse().unwrap();
+    let export = |date, revision| file_attributes::snapshot_header("Capture", guid, date, revision);
+    assert!(export("2024-02-29T23:59:59Z", "r1").is_ok());
+    for invalid in [
+        "2023-02-29T23:59:59Z",
+        "2024-02-30T23:59:59Z",
+        "2024-02-29T24:00:00Z",
+        "2024-02-29T12:60:00Z",
+        "2024-02-29T12:00:60Z",
+        "2024-02-29T12:00:00+",
+        "2024-02-29T12:00:00Z*%",
+    ] {
+        assert!(export(invalid, "r1").unwrap_err().contains("capture time"));
+    }
+    assert!(export("2024-02-29T23:59:59Z", " ").unwrap_err().contains("project revision"));
+
+    // Ucamco 2026.05 §5.6.8: RFC 4122 permits v1 and v4 in this attribute, not nil or v5.
+    let header = |id: &str| file_attributes::snapshot_header("Capture", id.parse().unwrap(), "2024-02-29T23:59:59Z", "r1");
+    for valid in ["698c64ee-a831-1c7d-b68b-02ffa2e94ed0", "698c64ee-a831-4c7d-b68b-02ffa2e94ed0"] {
+        assert!(header(valid).is_ok());
+    }
+    for invalid in ["00000000-0000-0000-0000-000000000000", "698c64ee-a831-5c7d-b68b-02ffa2e94ed0", "698c64ee-a831-4c7d-e68b-02ffa2e94ed0"] {
+        assert!(header(invalid).unwrap_err().contains("Gerber project ID"));
+    }
+}
+
+/// A recipe's drill setting governs both drill files: enabled, a placed non-plated hole adds the
+/// NPTH file after the plated one, byte-identical to the default export; disabled, the
+/// recipe writes neither drill file. The drill chart follows the delivered files, and the
+/// report and ZIP each list hashes of their own bytes.
+#[test]
+fn recipe_drill_setting_covers_the_non_plated_drill_file() {
+    use crate::board::definition::CircularNpth;
+    const RECIPE: Uuid = Uuid::from_u128(0x5256);
+    let holes =
+        [CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None }];
+    let mut session = drill_fixture(&holes);
+    let board = view(&session);
+    let copper = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Copper).unwrap().id;
+    let target = board.target.board;
+    let default = session.export_fabrication(&json!({})).unwrap();
+    let default_report = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    let set = |session: &mut Session, drill: bool| {
+        let content = json!({"board":target,"name":"Holes","units":"mm","file_stem":"holes","gerber_layers":[copper],"drill":drill});
+        session
+            .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":RECIPE,"expected_revision":session.revision(),"content":content}))
+            .unwrap();
+    };
+    let drill_names = |files: &Value| -> Vec<String> {
+        files.as_array().unwrap().iter().filter_map(|file| file["name"].as_str()).filter(|name| name.ends_with(".drl")).map(str::to_owned).collect()
+    };
+
+    set(&mut session, true);
+    let report = session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE})).unwrap()["fabrication"].clone();
+    assert_eq!(drill_names(&report["files"]), ["holes-PTH.drl", "holes-NPTH.drl"]);
+    assert_eq!(drill_names(&report["manifest"]["files"]), ["holes-PTH.drl", "holes-NPTH.drl"]);
+    assert_eq!(report["drill_chart"], default_report["fabrication"]["drill_chart"]);
+    assert_eq!(report["drill_census"]["matched"], true);
+    assert_eq!(report["drill_census"], report["run"]["drill_census"]);
+    assert!(!report["drill_chart"]["rows"].as_array().is_none_or(Vec::is_empty));
+    assert!(report["outline"].is_null());
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.iter().filter(|file| file["name"].as_str().unwrap().ends_with(".gbr")).count(), 1);
+    let npth = files.iter().find(|file| file["name"] == "holes-NPTH.drl").unwrap()["contents"].as_str().unwrap();
+    assert_eq!(npth, file(&default, "-NPTH.drl"), "the recipe reuses the default non-plated drill writer and origin");
+    let archive = session.export_fabrication_archive(&json!({"recipe":RECIPE})).unwrap();
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap();
+    assert_eq!(zip.len(), files.len() + 1);
+    let member =
+        |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"origin_record":expected_origin,"files":files});
+    let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
+    for (index, file) in files.iter().enumerate() {
+        let name = file["name"].as_str().unwrap();
+        let contents = file["contents"].as_str().unwrap();
+        let mut entry = zip.by_index(index).unwrap();
+        assert_eq!(entry.name().unwrap(), name);
+        let mut archived = String::new();
+        entry.read_to_string(&mut archived).unwrap();
+        reported_members.push(member(name, contents));
+        archived_members.push(member(name, &archived));
+        if name.ends_with(".gbr") {
+            // These exports capture separately. Allow only the CreationDate value to differ.
+            let date = report["run"]["captured_at_utc"].as_str().unwrap();
+            let header = format!("%TF.CreationDate,{date}*%\n");
+            let (before, after) = contents.split_once(header.as_str()).unwrap();
+            let tail = archived.strip_prefix(before).unwrap().strip_prefix("%TF.CreationDate,").unwrap();
+            let (archived_date, rest) = tail.split_once("*%\n").unwrap();
+            assert_eq!(archived_date.len(), date.len());
+            assert!(
+                archived_date
+                    .bytes()
+                    .zip(date.bytes())
+                    .all(|(actual, expected)| { if expected.is_ascii_digit() { actual.is_ascii_digit() } else { actual == expected } })
+            );
+            assert_eq!(rest, after);
+        } else {
+            assert_eq!(archived, contents);
+        }
+    }
+    assert_eq!(report["manifest"], manifest(reported_members));
+    assert_eq!(embedded_manifest(&archive), manifest(archived_members));
+
+    set(&mut session, false);
+    let report = session.execute(EXPORT_FABRICATION, &json!({"recipe":RECIPE})).unwrap()["fabrication"].clone();
+    assert!(drill_names(&report["files"]).is_empty());
+    assert!(drill_names(&report["manifest"]["files"]).is_empty());
+    assert_eq!(report["drill_chart"], json!({"rows": []}));
+    assert_eq!(report.get("drill_census"), Some(&Value::Null));
+    assert!(report["outline"].is_null());
+    assert!(!report["files"].as_array().unwrap().is_empty(), "the selected copper layer is still written");
+}
+
+/// Recipe selection must keep the current drill pair together, in the recipe's output frame.
+#[test]
+fn captured_recipe_selects_both_drill_kinds_in_its_output_frame() {
+    let mut session = drill_fixture(&[crate::board::definition::CircularNpth {
+        center: Point { x_nm: 3_000_000, y_nm: 5_000_000 },
+        diameter_nm: 3_200_000,
+        machining: Vec::new(),
+        finished_hole: None,
+    }]);
+    let board = view(&session);
+    let board_id = board.target.board;
+    let outline = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+    let recipe = Uuid::from_u128(0x123);
+    let mut content = json!({"board":board_id,"name":"Drill test","units":"mm","file_stem":"captured",
+        "gerber_layers":[outline],"drill":true,"origin":{"kind":"board_zero"}});
+    let run = |session: &mut Session, content: &serde_json::Value| {
+        session
+            .apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe":recipe,"expected_revision":session.revision(),"content":content}))
+            .unwrap();
+        session.capture_fabrication_run(recipe, session.revision(), None).unwrap().generate().unwrap()
+    };
+    let with_drill = run(&mut session, &content);
+    assert_eq!(with_drill.record().origin.source, OriginSource::Recipe { recipe });
+    assert_eq!(
+        with_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(),
+        ["captured-Outline.gbr", "captured-PTH.drl", "captured-NPTH.drl"]
+    );
+    let frame_id = same_coordinates_id(with_drill.record().origin);
+    for file in with_drill.files() {
+        assert!(file.contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    }
+    content["drill"] = json!(false);
+    let without_drill = run(&mut session, &content);
+    assert_eq!(without_drill.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(without_drill.files()[0].contents.contains(&format!("TF.SameCoordinates,{frame_id}")));
+    assert_eq!(
+        without_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1,
+        with_drill.files()[0].contents.split_once("%FSLAX46Y46*%").unwrap().1
+    );
+
+    let generated = session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe})).unwrap();
+    assert_eq!(generated.record().recipe, recipe);
+    assert_eq!(generated.files().iter().map(|file| file.name.as_str()).collect::<Vec<_>>(), ["captured-Outline.gbr"]);
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id})),
+        Err(CommandError::InvalidParams(message)) if message.contains("non-nil UUID")
+    ));
+    assert!(matches!(
+        session.export_fabrication_recipe(&json!({"board": board_id, "recipe": recipe, "configuration": content})),
+        Err(CommandError::InvalidParams(message)) if message.contains("not both")
+    ));
+}
+
+/// A named build changes only X3 population and the manifest, never physical outputs.
+#[test]
+fn fabrication_variant_changes_only_x3_and_manifest() {
+    use crate::{
+        CommandError,
+        authoring::{Action, Primitive},
+        board::definition::Artwork,
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = decorated_aperture_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 800_000, 800_000, 0)),
+        (0, true),
+        (p(0, 0), p(2_000_000, 0)),
+        p(31_000_001, -21_000_003),
+        Some(0),
+        None,
+        |editor| {
+            for (purpose, geometry) in [
+                (GraphicPurpose::Silkscreen, Geometry::Rectangle { min: p(-700_000, -500_000), max: p(700_000, 500_000) }),
+                (GraphicPurpose::Fabrication, Geometry::Rectangle { min: p(-600_000, -400_000), max: p(600_000, 400_000) }),
+                (GraphicPurpose::Courtyard, Geometry::Circle { center: p(0, 0), radius_nm: 1_000_000 }),
+            ] {
+                let artwork = Artwork::new(purpose, Graphic { geometry, stroke_nm: 150_000, fill: Fill::None });
+                editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Artwork { artwork } }).unwrap();
+            }
+        },
+    );
+    let _r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(7_000_000, 9_000_000), 0);
+    let r2_component = s.project().unwrap().components().last().unwrap().id();
+    let _r3_symbol = add_assembly_resistor(&mut s, 20_000_000, p(15_000_000, 14_000_000), 90);
+    let r3_component = s.project().unwrap().components().last().unwrap().id();
+    // Add routed copper, a via, and board-level top silkscreen so every bare-board layer has content.
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    route_with_vias(&mut s, front, &[p(2_000_000, 2_000_000), p(5_000_000, 2_000_000), p(5_000_000, 5_000_000)], &[(1, back)]).unwrap();
+    let top_silk_layer =
+        view(&s).layers().iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    s.apply(
+        crate::ADD_DRAWING,
+        &json!({
+            "layer": top_silk_layer,
+            "points": [p(1_000_000, 1_000_000), p(4_000_000, 1_000_000)],
+            "closed": false,
+            "stroke_nm": 150_000,
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    // Capture the exact Base outputs before any variant exists in the project.
+    let base_before_variants = s.export_fabrication(&json!({})).unwrap();
+    let mut cfg = full_recipe(&s, "kit");
+    cfg["assembly_layers"] = json!(true);
+    let base_cfg_before_variants = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+
+    // Variant A leaves R1 and R3 without explicit choices (follows Base) and explicitly fits R2.
+    let variant_a = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0001);
+    let variant_b = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0002);
+    let unknown_variant = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_9999);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": variant_a, "name": "Variant A", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_a, "population": {&r2_component: true}, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": variant_b, "name": "Variant B", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": variant_b, "population": {&r2_component: false}, "expected_revision": s.revision()}))
+        .unwrap();
+
+    s.apply(
+        crate::SET_VARIANT_OVERRIDES,
+        &json!({
+            "variant": variant_b,
+            "overrides": {&r3_component: {"value": "4k7", "manufacturer": "Acme", "manufacturer_part_number": "X1"}},
+            "expected_revision": s.revision()
+        }),
+    )
+    .unwrap();
+
+    let (revision, snapshot) = (s.revision(), s.snapshot().unwrap());
+    let base = s.export_fabrication(&json!({})).unwrap();
+    let base_null = s.export_fabrication(&json!({"variant": null})).unwrap();
+    let files_a = s.export_fabrication(&json!({"variant": variant_a})).unwrap();
+    let files_b = s.export_fabrication(&json!({"variant": variant_b})).unwrap();
+
+    assert_eq!(base, base_before_variants, "adding variants leaves Base fabrication unchanged");
+    assert_eq!(base_null, base, "variant: null exports Base unchanged");
+    assert_eq!(files_a, base, "Variant A (all parts fitted) matches Base byte-for-byte");
+
+    fn by_name<'a>(files: &'a [Output], suffix: &str) -> &'a Output {
+        files.iter().find(|file| file.name.ends_with(suffix)).unwrap()
+    }
+    assert_eq!(files_b, base, "even silk and paste are identical for an unfitted part");
+
+    // Configured output_recipe + X3 assembly layers honors variant.fitted(part).
+    let cfg_base = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+    let cfg_null = s.export_fabrication(&json!({"configuration": cfg, "variant": null})).unwrap();
+    let cfg_a = s.export_fabrication(&json!({"configuration": cfg, "variant": variant_a})).unwrap();
+    let cfg_b = s.export_fabrication(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert_eq!(cfg_base, base_cfg_before_variants);
+    assert_eq!(cfg_null, cfg_base);
+    assert_eq!(cfg_a, cfg_base);
+    let asm_top_base = &by_name(&cfg_base, "-Assembly_Top.gbr").contents;
+    let asm_top_b = &by_name(&cfg_b, "-Assembly_Top.gbr").contents;
+    assert!(asm_top_base.contains("%TO.C,R2*%\n") && asm_top_base.contains("%TO.C,R3*%\n"));
+    assert!(!asm_top_b.contains("R2"), "Variant B omits R2 from X3 top assembly");
+    let assembly = s.export_assembly(&json!({"variant": variant_b})).unwrap();
+    let placement = &by_name(&assembly, "-Placement.csv").contents;
+    let value = placement.lines().find_map(|line| line.strip_prefix("R3,")).unwrap().split(',').next().unwrap();
+    assert_eq!(value, "4k7");
+    let bom = &by_name(&assembly, "-BOM.csv").contents;
+    assert!(bom.lines().any(|line| line.starts_with("R3,") && line.contains(",Acme,X1")));
+    assert!(asm_top_base.contains("%TO.C,R3*%\n%TO.CVal,"));
+    assert!(asm_top_b.contains(&format!("%TO.C,R3*%\n%TO.CMfr,Acme*%\n%TO.CMPN,X1*%\n%TO.CVal,{value}*%\n")));
+    assert_eq!(by_name(&cfg_b, "-Assembly_Bottom.gbr"), by_name(&cfg_base, "-Assembly_Bottom.gbr"));
+    let unchanged = |files: &[Output]| files.iter().filter(|file| !file.name.ends_with("-Assembly_Top.gbr")).cloned().collect::<Vec<_>>();
+    assert_eq!(unchanged(&cfg_b), unchanged(&cfg_base));
+    let archive_b = s.export_fabrication_archive(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert!(review::Package::read(archive_b.bytes()).is_ok());
+    let report = s.fabrication_report(&json!({"configuration": cfg, "variant": variant_b})).unwrap();
+    assert_eq!(report["manifest"]["variant"], json!(variant_b));
+    assert_eq!(embedded_manifest(&archive_b), report["manifest"]);
+    let default_zip = s.export_fabrication_archive(&json!({})).unwrap();
+    assert!(embedded_manifest(&default_zip).get("variant").is_none());
+    assert_eq!(default_zip.bytes(), s.export_fabrication_archive(&json!({"variant": null})).unwrap().bytes());
+    assert_eq!(embedded_manifest(&s.export_fabrication_archive(&json!({"variant": variant_a})).unwrap())["variant"], json!(variant_a));
+
+    // Unknown variant is refused as InvalidParams.
+    assert!(matches!(s.export_fabrication(&json!({"variant": unknown_variant})), Err(CommandError::InvalidParams(_))));
+    assert!(matches!(s.export_fabrication_archive(&json!({"configuration": cfg, "variant": unknown_variant})), Err(CommandError::InvalidParams(_))));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+
+    let recipe = Uuid::from_u128(123);
+    s.apply(crate::board::output_recipe::SET_OUTPUT_RECIPE, &json!({"recipe": recipe, "content": cfg, "expected_revision": s.revision()})).unwrap();
+    let params = json!({"recipe": recipe, "variant": variant_b});
+    let report = s.fabrication_report(&params).unwrap();
+    // RunRecord flattens its manifest alongside the capture provenance.
+    for (field, value) in report["manifest"].as_object().unwrap() {
+        assert_eq!(&report["run"][field], value);
+    }
+    assert_eq!(report["manifest"]["variant"], json!(variant_b));
+    assert_eq!(embedded_manifest(&s.export_fabrication_archive(&params).unwrap())["variant"], json!(variant_b));
+    let saved = s.export_fabrication(&params).unwrap();
+    let top = &by_name(&saved, "-Assembly_Top.gbr").contents;
+    assert!(!top.contains("%TO.C,R2*%") && top.contains("%TO.C,R3*%"));
+
+    // Stale variant (choice referencing a deleted component) is refused as Unavailable.
+    let stale_variant = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_0003);
+    s.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 30_000_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let deleted_component = s.project().unwrap().components().last().unwrap().id();
+    let deleted_symbol = s.project().unwrap().symbols.last().unwrap().id();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": stale_variant, "name": "Stale", "expected_revision": s.revision()})).unwrap();
+    s.apply(
+        crate::SET_VARIANT_POPULATION,
+        &json!({"variant": stale_variant, "population": {&deleted_component: false}, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    s.apply(crate::DELETE_SYMBOL, &json!({"symbol": deleted_symbol, "expected_revision": s.revision()})).unwrap();
+    let err = s.export_fabrication(&json!({"variant": stale_variant})).unwrap_err();
+    assert!(matches!(err, CommandError::Unavailable(_)), "expected Unavailable for stale variant, got {err:?}");
+    assert!(err.to_string().contains(&deleted_component), "{err}");
+    assert!(matches!(s.export_fabrication(&json!({"configuration": cfg, "variant": stale_variant})), Err(CommandError::Unavailable(_))));
+}
+
+/// Gerber X3 assembly layers honor `variant.fitted(part)` rather than Base `do_not_populate`
+/// alone: a variant that fits a Base-DNP part includes it in X3 assembly, while an empty
+/// variant inherits Base DNP in X3.
+#[test]
+fn fabrication_variant_assembly_layers_override_base_dnp() {
+    use crate::schematic::fields::{Attributes, Metadata};
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": s.revision()})).unwrap();
+    outline(&mut s);
+    let _r1_symbol = add_assembly_resistor(&mut s, 0, p(5_000_000, 5_000_000), 0);
+    let r2_symbol = add_assembly_resistor(&mut s, 10_000_000, p(12_000_000, 5_000_000), 0);
+    let r2_component = s.project().unwrap().components().last().unwrap().id();
+    let metadata = Metadata { attributes: Attributes { do_not_populate: true, ..Attributes::default() }, ..Metadata::default() };
+    s.apply(
+        crate::SET_SYMBOL_FIELDS,
+        &json!({"symbol": r2_symbol, "reference": "R2", "value": "R", "metadata": metadata, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let mut cfg = full_recipe(&s, "kit");
+    cfg["assembly_layers"] = json!(true);
+    let base = s.export_fabrication(&json!({"configuration": cfg})).unwrap();
+    fn by_name<'a>(files: &'a [Output], suffix: &str) -> &'a Output {
+        files.iter().find(|file| file.name.ends_with(suffix)).unwrap()
+    }
+    assert!(by_name(&base, "-Assembly_Top.gbr").contents.contains("%TO.C,R1*%\n"));
+    assert!(!by_name(&base, "-Assembly_Top.gbr").contents.contains("R2"), "Base omits DNP part from X3 assembly");
+
+    let fit_r2 = Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_0001);
+    let inherit_dnp = Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_0002);
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": fit_r2, "name": "Fit R2", "expected_revision": s.revision()})).unwrap();
+    s.apply(crate::SET_VARIANT_POPULATION, &json!({"variant": fit_r2, "population": {&r2_component: true}, "expected_revision": s.revision()}))
+        .unwrap();
+    s.apply(crate::CREATE_VARIANT, &json!({"variant": inherit_dnp, "name": "Inherit DNP", "expected_revision": s.revision()})).unwrap();
+
+    let fitted = s.export_fabrication(&json!({"configuration": cfg, "variant": fit_r2})).unwrap();
+    assert!(by_name(&fitted, "-Assembly_Top.gbr").contents.contains("%TO.C,R2*%\n"), "variant fitting a Base-DNP part includes it in X3 assembly");
+    assert_eq!(by_name(&fitted, "-Silkscreen_Top.gbr"), by_name(&base, "-Silkscreen_Top.gbr"));
+    assert_eq!(by_name(&fitted, "-Paste_Top.gbr"), by_name(&base, "-Paste_Top.gbr"));
+
+    let inherited = s.export_fabrication(&json!({"configuration": cfg, "variant": inherit_dnp})).unwrap();
+    assert!(!by_name(&inherited, "-Assembly_Top.gbr").contents.contains("R2"));
+    assert_eq!(inherited, base);
+}
+
+/// The export record's drill census matches the board snapshot across plated and non-plated
+/// diameters, plated-only boards and hole-free boards, without mutating project state.
+#[test]
+fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
+    use crate::board::definition::CircularNpth;
+    let holes = [
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: 0, y_nm: -5_000_000 }, diameter_nm: 2_000_000, machining: Vec::new(), finished_hole: None },
+    ];
+    let mut mixed = drill_fixture(&holes);
+    let revision = mixed.revision();
+    let history = (mixed.undo.len(), mixed.redo.len());
+    let direct = view(&mixed).fabrication().unwrap();
+    let expected_entries = vec![
+        DrillCensusEntry {
+            plating: DrillPlating::Plated,
+            layers: None,
+            tool: 1,
+            diameter_nm: 300_000,
+            diameter_mm: "0.300".into(),
+            board_count: 1,
+            file_count: Some(1),
+        },
+        DrillCensusEntry {
+            plating: DrillPlating::Plated,
+            layers: None,
+            tool: 2,
+            diameter_nm: 1_000_000,
+            diameter_mm: "1.000".into(),
+            board_count: 2,
+            file_count: Some(2),
+        },
+        DrillCensusEntry {
+            plating: DrillPlating::NonPlated,
+            layers: None,
+            tool: 1,
+            diameter_nm: 2_000_000,
+            diameter_mm: "2.000".into(),
+            board_count: 1,
+            file_count: Some(1),
+        },
+        DrillCensusEntry {
+            plating: DrillPlating::NonPlated,
+            layers: None,
+            tool: 2,
+            diameter_nm: 3_200_000,
+            diameter_mm: "3.200".into(),
+            board_count: 2,
+            file_count: Some(2),
+        },
+    ];
+    let direct_census = direct.drill_census.as_ref().unwrap();
+    assert_eq!(
+        direct_census,
+        &DrillCensus {
+            matched: true,
+            board_plated_total: 3,
+            file_plated_total: Some(3),
+            board_non_plated_total: 3,
+            file_non_plated_total: Some(3),
+            entries: expected_entries,
+            mismatches: Vec::new(),
+            parse_errors: Vec::new(),
+        }
+    );
+    let report = mixed.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    assert_eq!(report["fabrication"]["drill_census"], serde_json::to_value(direct_census).unwrap());
+    assert!(report["fabrication"]["drill_census"].get("parse_errors").is_none());
+    assert_eq!(mixed.revision(), revision);
+    assert_eq!((mixed.undo.len(), mixed.redo.len()), history);
+
+    // Drill-free Gerber X3 assembly layers omit drill_census rather than inventing a match.
+    let part_layers = view(&mixed).gerber_part_layers().unwrap();
+    assert!(part_layers.drill_census.is_none());
+
+    // Plated-only board (no -NPTH.drl emitted).
+    let plated_only = drill_fixture(&[]);
+    let plated_census = view(&plated_only).fabrication().unwrap().drill_census.unwrap();
+    assert!(plated_census.matched);
+    assert_eq!((plated_census.board_plated_total, plated_census.file_plated_total), (3, Some(3)));
+    assert_eq!((plated_census.board_non_plated_total, plated_census.file_non_plated_total), (0, Some(0)));
+    assert!(plated_census.mismatches.is_empty());
+
+    // Hole-free board (SMD pads only, no vias, no NPTH).
+    let smd_only = aperture_fixture(PadShape::Rectangle, 800_000, 600_000, 0, 0, false);
+    let empty_census = view(&smd_only).fabrication().unwrap().drill_census.unwrap();
+    assert!(empty_census.matched);
+    assert_eq!((empty_census.board_plated_total, empty_census.file_plated_total), (0, Some(0)));
+    assert_eq!((empty_census.board_non_plated_total, empty_census.file_non_plated_total), (0, Some(0)));
+    assert!(empty_census.entries.is_empty());
+    assert!(empty_census.mismatches.is_empty());
+}
+
+/// Dropping one hole (plated or non-plated), dropping the NPTH file, or duplicating a hole
+/// through a test hook causes the export record to flag a census mismatch with exact counts.
+#[test]
+fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
+    use crate::board::definition::CircularNpth;
+    let holes = [
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+    ];
+    let s = drill_fixture(&holes);
+
+    // Drop one 1.000 mm plated pad hit from -PTH.drl.
+    let dropped_pth = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            let removed = pth.replacen("X29.000000Y21.000000\n", "", 1);
+            assert_ne!(removed, *pth, "fixture must contain the targeted plated hit");
+            *pth = removed;
+        })
+        .unwrap();
+    assert_eq!(dropped_pth.drill_chart, view(&s).fabrication().unwrap().drill_chart);
+    let dropped_pth = dropped_pth.drill_census.unwrap();
+    assert!(!dropped_pth.matched);
+    assert_eq!((dropped_pth.board_plated_total, dropped_pth.file_plated_total), (3, Some(2)));
+    assert_eq!((dropped_pth.board_non_plated_total, dropped_pth.file_non_plated_total), (2, Some(2)));
+    assert_eq!(
+        dropped_pth.mismatches,
+        vec![DrillCensusEntry {
+            plating: DrillPlating::Plated,
+            layers: None,
+            tool: 2,
+            diameter_nm: 1_000_000,
+            diameter_mm: "1.000".into(),
+            board_count: 2,
+            file_count: Some(1)
+        }]
+    );
+    assert!(dropped_pth.parse_errors.is_empty());
+
+    // Drop one 3.200 mm non-plated hit from -NPTH.drl.
+    let dropped_npth = view(&s)
+        .fabrication_with_drill_hook(|_, npth| {
+            let text = npth.as_mut().unwrap();
+            let removed = text.replacen("X35.000000Y27.000000\n", "", 1);
+            assert_ne!(removed, *text, "fixture must contain the targeted non-plated hit");
+            *text = removed;
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!dropped_npth.matched);
+    assert_eq!((dropped_npth.board_plated_total, dropped_npth.file_plated_total), (3, Some(3)));
+    assert_eq!((dropped_npth.board_non_plated_total, dropped_npth.file_non_plated_total), (2, Some(1)));
+    assert_eq!(
+        dropped_npth.mismatches,
+        vec![DrillCensusEntry {
+            plating: DrillPlating::NonPlated,
+            layers: None,
+            tool: 1,
+            diameter_nm: 3_200_000,
+            diameter_mm: "3.200".into(),
+            board_count: 2,
+            file_count: Some(1),
+        }]
+    );
+    assert!(dropped_npth.parse_errors.is_empty());
+
+    // Omit -NPTH.drl completely while the board has non-plated holes.
+    let missing_npth = view(&s).fabrication_with_drill_hook(|_, npth| *npth = None).unwrap().drill_census.unwrap();
+    assert!(!missing_npth.matched);
+    assert_eq!((missing_npth.board_non_plated_total, missing_npth.file_non_plated_total), (2, Some(0)));
+    assert_eq!(
+        missing_npth.mismatches,
+        vec![DrillCensusEntry {
+            plating: DrillPlating::NonPlated,
+            layers: None,
+            tool: 1,
+            diameter_nm: 3_200_000,
+            diameter_mm: "3.200".into(),
+            board_count: 2,
+            file_count: Some(0),
+        }]
+    );
+
+    // Duplicate a hit in -NPTH.drl so the file count exceeds the board count.
+    let extra_npth = view(&s)
+        .fabrication_with_drill_hook(|_, npth| {
+            let text = npth.as_mut().unwrap();
+            *text = text.replacen("M30\n", "X35.000000Y27.000000\nM30\n", 1);
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!extra_npth.matched);
+    assert_eq!((extra_npth.board_non_plated_total, extra_npth.file_non_plated_total), (2, Some(3)));
+    assert_eq!(
+        extra_npth.mismatches,
+        vec![DrillCensusEntry {
+            plating: DrillPlating::NonPlated,
+            layers: None,
+            tool: 1,
+            diameter_nm: 3_200_000,
+            diameter_mm: "3.200".into(),
+            board_count: 2,
+            file_count: Some(3),
+        }]
+    );
+}
+
+/// Changing only the spelling of one hit must not let exponent notation count as valid XNC.
+#[test]
+fn drill_census_rejects_exponent_coordinates_without_changing_hit_count() {
+    let s = drill_fixture(&[]);
+    let with_hit = |hit: &str| {
+        view(&s)
+            .fabrication_with_drill_hook(|pth, _| {
+                let edited = pth.replacen("X29.000000Y21.000000\n", &format!("{hit}\n"), 1);
+                assert_ne!(edited, *pth, "fixture must contain the targeted plated hit");
+                *pth = edited;
+            })
+            .unwrap()
+            .drill_census
+            .unwrap()
+    };
+    let valid = with_hit("X+29Y+21.");
+    assert!(valid.matched);
+    assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, Some(3)));
+    for hit in ["X2.9E1Y21.000", "X29.000Y2.1E1"] {
+        let census = with_hit(hit);
+        assert!(!census.matched, "{hit}");
+        assert_eq!(census.parse_errors, vec![format!("plated drill file: coordinate: {hit}")]);
+        // The unreadable plated file has no count, so its holes are not reported as missing.
+        assert_eq!((census.board_plated_total, census.file_plated_total), (3, None), "{hit}");
+        assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (0, Some(0)), "{hit}");
+        assert!(census.mismatches.is_empty(), "{hit}: {:?}", census.mismatches);
+        let rows: Vec<_> = census.entries.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect();
+        assert_eq!(rows, [(DrillPlating::Plated, 1, 1, None), (DrillPlating::Plated, 2, 2, None)], "{hit}");
+    }
+
+    // A real shortfall in a readable file is still reported as missing holes.
+    let dropped = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            let removed = pth.replacen("X29.000000Y21.000000\n", "", 1);
+            assert_ne!(removed, *pth, "fixture must contain the targeted plated hit");
+            *pth = removed;
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!dropped.matched);
+    assert!(dropped.parse_errors.is_empty());
+    assert_eq!((dropped.board_plated_total, dropped.file_plated_total), (3, Some(2)));
+    let rows: Vec<_> = dropped.mismatches.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect();
+    assert_eq!(rows, [(DrillPlating::Plated, 2, 2, Some(1))]);
+}
+
+/// An unreadable drill file reports its counts as unavailable instead of as missing holes, while
+/// the other drill file is still compared and its real shortfall still reported.
+#[test]
+fn drill_census_keeps_an_unreadable_file_apart_from_missing_holes() {
+    use crate::board::definition::CircularNpth;
+    let holes = [
+        CircularNpth { center: Point { x_nm: 3_000_000, y_nm: 5_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+        CircularNpth { center: Point { x_nm: -4_000_000, y_nm: 6_000_000 }, diameter_nm: 3_200_000, machining: Vec::new(), finished_hole: None },
+    ];
+    let mut session = drill_fixture(&holes);
+    let drop_plated = |pth: &mut String| {
+        let removed = pth.replacen("X29.000000Y21.000000\n", "", 1);
+        assert_ne!(removed, *pth, "fixture must contain the targeted plated hit");
+        *pth = removed;
+    };
+    let drop_non_plated = |npth: &mut Option<String>| {
+        let text = npth.as_mut().unwrap();
+        let removed = text.replacen("X35.000000Y27.000000\n", "", 1);
+        assert_ne!(removed, *text, "fixture must contain the targeted non-plated hit");
+        *text = removed;
+    };
+    let spoil = |text: &mut String, hit: &str, spoiled: &str| {
+        let edited = text.replacen(hit, spoiled, 1);
+        assert_ne!(edited, *text, "fixture must contain {hit}");
+        *text = edited;
+    };
+    let rows = |entries: &[DrillCensusEntry]| entries.iter().map(|row| (row.plating, row.tool, row.board_count, row.file_count)).collect::<Vec<_>>();
+
+    // -NPTH.drl cannot be read; -PTH.drl is missing one hit.
+    let census = view(&session)
+        .fabrication_with_drill_hook(|pth, npth| {
+            drop_plated(pth);
+            spoil(npth.as_mut().unwrap(), "X35.000000Y27.000000\n", "X3.5E1Y27.000\n");
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!census.matched);
+    assert_eq!(census.parse_errors, vec!["non-plated drill file: coordinate: X3.5E1Y27.000"]);
+    assert_eq!((census.board_plated_total, census.file_plated_total), (3, Some(2)));
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (2, None));
+    assert_eq!(rows(&census.mismatches), [(DrillPlating::Plated, 2, 2, Some(1))]);
+    assert_eq!(
+        rows(&census.entries),
+        [(DrillPlating::Plated, 1, 1, Some(1)), (DrillPlating::Plated, 2, 2, Some(1)), (DrillPlating::NonPlated, 1, 2, None)]
+    );
+    let json = serde_json::to_value(&census).unwrap();
+    assert_eq!(json["file_non_plated_total"], Value::Null);
+    assert_eq!(json["entries"][2]["file_count"], Value::Null);
+    assert_eq!(json["mismatches"][0]["file_count"], 1);
+
+    // -PTH.drl cannot be read; -NPTH.drl is missing one hit.
+    let census = view(&session)
+        .fabrication_with_drill_hook(|pth, npth| {
+            spoil(pth, "X29.000000Y21.000000\n", "X2.9E1Y21.000\n");
+            drop_non_plated(npth);
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!census.matched);
+    assert_eq!(census.parse_errors, vec!["plated drill file: coordinate: X2.9E1Y21.000"]);
+    assert_eq!((census.board_plated_total, census.file_plated_total), (3, None));
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (2, Some(1)));
+    assert_eq!(rows(&census.mismatches), [(DrillPlating::NonPlated, 1, 2, Some(1))]);
+    assert_eq!(
+        rows(&census.entries),
+        [(DrillPlating::Plated, 1, 1, None), (DrillPlating::Plated, 2, 2, None), (DrillPlating::NonPlated, 1, 2, Some(1))]
+    );
+
+    // Both files unreadable: no count is available, so no tool is reported as missing.
+    let census = view(&session)
+        .fabrication_with_drill_hook(|pth, npth| {
+            spoil(pth, "X29.000000Y21.000000\n", "X2.9E1Y21.000\n");
+            spoil(npth.as_mut().unwrap(), "X35.000000Y27.000000\n", "X3.5E1Y27.000\n");
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!census.matched);
+    assert_eq!(census.parse_errors.len(), 2);
+    assert_eq!((census.file_plated_total, census.file_non_plated_total), (None, None));
+    assert!(census.mismatches.is_empty());
+    assert!(census.entries.iter().all(|row| row.file_count.is_none()));
+
+    // The export report carries the same distinction, and the project is untouched.
+    let revision = session.revision();
+    let report = session.execute(EXPORT_FABRICATION, &json!({})).unwrap();
+    assert_eq!(report["fabrication"]["drill_census"]["matched"], true);
+    assert_eq!(report["fabrication"]["drill_census"]["file_plated_total"], 3);
+    assert_eq!(report["fabrication"]["drill_census"]["file_non_plated_total"], 2);
+    assert_eq!(session.revision(), revision);
+}
+
+/// The census reads every tool number the writer can emit: an export with more than 99 tools
+/// in one drill file (`T100` and up) is counted and matches, rather than failing read-back.
+#[test]
+fn drill_census_counts_exports_with_more_than_99_tools() {
+    use crate::board::definition::CircularNpth;
+    // 101 non-plated holes, each with its own 0.010 mm diameter step, so the writer emits T1..T101.
+    let holes: Vec<CircularNpth> = (0..101_i64)
+        .map(|index| CircularNpth {
+            center: Point { x_nm: 6_000_000 + (index % 11) * 3_000_000, y_nm: 6_000_000 + (index / 11) * 3_000_000 },
+            diameter_nm: 500_000 + index * 10_000,
+            machining: Vec::new(),
+            finished_hole: None,
+        })
+        .collect();
+    let s = drill_fixture(&holes);
+    let fabrication = view(&s).fabrication().unwrap();
+    let npth = file(&fabrication.files, "-NPTH.drl");
+    assert!(npth.contains("\nT100C1.490\n") && npth.contains("\nT101C1.500\n"), "{npth}");
+    let census = fabrication.drill_census.unwrap();
+    assert!(census.parse_errors.is_empty(), "{:?}", census.parse_errors);
+    assert!(census.matched);
+    assert!(census.mismatches.is_empty());
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (101, Some(101)));
+    let non_plated: Vec<_> = census.entries.iter().filter(|row| row.plating == DrillPlating::NonPlated).collect();
+    assert_eq!(non_plated.iter().map(|row| row.tool).collect::<Vec<_>>(), (1..=101).collect::<Vec<_>>());
+    assert!(non_plated.iter().all(|row| (row.board_count, row.file_count) == (1, Some(1))));
+    assert_eq!((non_plated[99].diameter_mm.as_str(), non_plated[100].diameter_mm.as_str()), ("1.490", "1.500"));
+}
+
+/// Renumbering a tool changes neither the hit count nor the diameter: any tool number from 1 up
+/// is read, and tool 0 is a parse error.
+#[test]
+fn drill_census_reads_any_positive_tool_number_without_changing_hit_count() {
+    let s = drill_fixture(&[]);
+    let with_tool = |number: usize| {
+        view(&s)
+            .fabrication_with_drill_hook(|pth, _| {
+                assert!(pth.contains("\nT1C0.300\n"), "fixture must declare the targeted tool");
+                assert!(pth.contains("\nT1\n"), "fixture must select the targeted tool");
+                *pth = pth.replace("\nT1C0.300\n", &format!("\nT{number}C0.300\n")).replace("\nT1\n", &format!("\nT{number}\n"));
+            })
+            .unwrap()
+            .drill_census
+            .unwrap()
+    };
+    for number in [99, 100, 1000] {
+        let valid = with_tool(number);
+        assert!(valid.parse_errors.is_empty(), "T{number}: {:?}", valid.parse_errors);
+        assert!(!valid.matched, "the chart still calls for T1, not T{number}");
+        assert_eq!(valid.mismatches.iter().map(|row| row.tool).collect::<Vec<_>>(), [1, number]);
+        assert_eq!((valid.board_plated_total, valid.file_plated_total), (3, Some(3)));
+    }
+    let invalid = with_tool(0);
+    assert!(!invalid.matched);
+    assert_eq!(invalid.parse_errors, vec!["plated drill file: invalid tool declaration: T0C0.300"]);
+    assert_eq!((invalid.board_plated_total, invalid.file_plated_total), (3, None));
+    assert!(invalid.mismatches.is_empty());
+}
+
+/// Malformed drill files and missing, duplicate or mismatched FileFunction plating attributes
+/// fail the census check with explicit parse_errors rather than silently matching.
+#[test]
+fn drill_census_flags_parse_and_file_function_errors() {
+    let s = drill_fixture(&[]);
+    let truncated = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            *pth = pth.replacen("M30\n", "", 1);
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!truncated.matched);
+    assert_eq!(truncated.parse_errors, vec!["plated drill file: the last command must be M30"]);
+    assert_eq!(truncated.file_plated_total, None);
+    assert!(truncated.mismatches.is_empty());
+
+    let wrong_function = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            *pth = pth.replacen("FileFunction,Plated,1,4,PTH", "FileFunction,NonPlated,1,4,NPTH", 1);
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!wrong_function.matched);
+    assert_eq!(wrong_function.parse_errors, vec!["plated drill file: expected FileFunction Plated,...,PTH, got NonPlated,1,4,NPTH"]);
+
+    let missing_function = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            let removed = pth.replacen("; #@! TF.FileFunction,Plated,1,4,PTH\n", "", 1);
+            assert_ne!(removed, *pth, "fixture must contain the header FileFunction line");
+            *pth = removed;
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!missing_function.matched);
+    assert_eq!(missing_function.parse_errors, vec!["plated drill file: missing header TF.FileFunction for Plated"]);
+
+    let duplicate_function = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            *pth = pth.replacen(
+                "; #@! TF.FileFunction,Plated,1,4,PTH\n",
+                "; #@! TF.FileFunction,Plated,1,4,PTH\n; #@! TF.FileFunction,Plated,1,4,PTH\n",
+                1,
+            );
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!duplicate_function.matched);
+    assert_eq!(duplicate_function.parse_errors, vec!["plated drill file: duplicate TF.FileFunction: ; #@! TF.FileFunction,Plated,1,4,PTH"]);
+}
+
+/// Routed plated and non-plated slots are counted by finished slot width in the drill census,
+/// and missing or malformed routed slot cycles fail verification.
+#[test]
+fn drill_census_counts_plated_and_non_plated_routed_slots() {
+    use crate::authoring::{Action, Primitive};
+    use crate::board::slot::{MechanicalSlot, PlatedSlot};
+
+    let s = build_footprint_fixture(
+        &std::array::from_fn::<_, 2, _>(|_| (PadShape::Circle, 2_000_000, 2_000_000, 0, 0)),
+        (0, false),
+        (Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 4_000_000, y_nm: 0 }),
+        (Point { x_nm: 10_000_000, y_nm: 10_000_000 }, Some(0)),
+        None,
+        &[],
+        |editor| {
+            let Primitive::Pad { pad: mut slot_pad } = editor.snapshot().objects[&1].clone() else { panic!("pad") };
+            slot_pad.number = "3".into();
+            slot_pad.center = Point { x_nm: 0, y_nm: -4_000_000 };
+            slot_pad.shape = PadShape::Oval;
+            slot_pad.width_nm = 2_200_000;
+            slot_pad.height_nm = 1_000_000;
+            slot_pad.drill_nm = None;
+            slot_pad.plated_slot = Some(PlatedSlot::new(600_000, 1_800_000, 0).unwrap());
+            editor.execute(editor.revision(), Action::Insert { primitive: Primitive::Pad { pad: slot_pad } }).unwrap();
+            editor
+                .execute(
+                    editor.revision(),
+                    Action::SetMechanicalSlots {
+                        mechanical_slots: vec![MechanicalSlot {
+                            center: Point { x_nm: 0, y_nm: 5_000_000 },
+                            width_nm: 1_200_000,
+                            length_nm: 3_000_000,
+                            rotation_mdeg: 0,
+                            mounting_mask: false,
+                            opposite_mask: false,
+                        }],
+                    },
+                )
+                .unwrap();
+        },
+    );
+
+    let direct = view(&s).fabrication().unwrap();
+    let census = direct.drill_census.as_ref().unwrap();
+    assert!(census.matched, "{census:?}");
+    assert_eq!((census.board_plated_total, census.file_plated_total), (3, Some(3)));
+    assert_eq!((census.board_non_plated_total, census.file_non_plated_total), (1, Some(1)));
+    assert_eq!(
+        census.entries,
+        vec![
+            DrillCensusEntry {
+                plating: DrillPlating::Plated,
+                layers: None,
+                tool: 1,
+                diameter_nm: 600_000,
+                diameter_mm: "0.600".into(),
+                board_count: 1,
+                file_count: Some(1)
+            },
+            DrillCensusEntry {
+                plating: DrillPlating::Plated,
+                layers: None,
+                tool: 2,
+                diameter_nm: 1_000_000,
+                diameter_mm: "1.000".into(),
+                board_count: 2,
+                file_count: Some(2)
+            },
+            DrillCensusEntry {
+                plating: DrillPlating::NonPlated,
+                layers: None,
+                tool: 1,
+                diameter_nm: 1_200_000,
+                diameter_mm: "1.200".into(),
+                board_count: 1,
+                file_count: Some(1)
+            },
+        ]
+    );
+    assert!(census.mismatches.is_empty());
+    assert!(census.parse_errors.is_empty());
+
+    // Dropping the non-plated routed slot cycle causes a census mismatch.
+    let dropped_slot = view(&s)
+        .fabrication_with_drill_hook(|_, npth| {
+            let text = npth.as_mut().unwrap();
+            let start = text.find("G00").expect("fixture must emit a routed NPTH slot");
+            let end = text[start..].find("G05\n").expect("slot must return to drill mode") + start + 4;
+            text.replace_range(start..end, "");
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!dropped_slot.matched);
+    assert_eq!((dropped_slot.board_non_plated_total, dropped_slot.file_non_plated_total), (1, Some(0)));
+    assert_eq!(
+        dropped_slot.mismatches,
+        vec![DrillCensusEntry {
+            plating: DrillPlating::NonPlated,
+            layers: None,
+            tool: 1,
+            diameter_nm: 1_200_000,
+            diameter_mm: "1.200".into(),
+            board_count: 1,
+            file_count: Some(0),
+        }]
+    );
+
+    // Dropping the trailing G05 from a plated routed slot cycle reports a parse error.
+    let unclosed_slot = view(&s)
+        .fabrication_with_drill_hook(|pth, _| {
+            let edited = pth.replacen("M16\nG05\n", "M16\n", 1);
+            assert_ne!(edited, *pth, "fixture must emit a plated slot cycle");
+            *pth = edited;
+        })
+        .unwrap()
+        .drill_census
+        .unwrap();
+    assert!(!unclosed_slot.matched);
+    assert!(unclosed_slot.parse_errors.iter().any(|error| error.contains("expected M16 and G05")));
 }

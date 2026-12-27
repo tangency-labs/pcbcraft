@@ -11,20 +11,41 @@ fn stub() -> Session {
     s
 }
 
-/// The registry has one rule today, with a stable id and title, and a run reports the rules in
-/// registry order with exact per-rule and overall totals.
+/// The registry lists rules in a fixed order with stable
+/// ids and titles, and a run reports the rules in registry order with exact per-rule and overall
+/// totals.
 #[test]
 fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
-    assert_eq!(ids, ["no_connect"]);
+    assert_eq!(
+        ids,
+        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "capacitor_polarity"]
+    );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
+    assert_eq!(rules()[1].title, "Bus names and entries");
+    assert_eq!(rules()[2].title, "Unmatched hierarchical labels");
+    assert_eq!(rules()[5].title, "Pin-type and interface conflicts");
     let s = stub();
     let report = run(s.project().unwrap(), s.revision());
     assert_eq!(report.rules.iter().map(|run| run.rule).collect::<Vec<_>>(), ids);
     assert_eq!(report.rules[0].title, rules()[0].title);
     assert_eq!(report.rules[0].total_findings, 2);
     assert!(!report.rules[0].truncated);
-    assert_eq!(report.total_findings, 2);
+    assert_eq!(report.rules[1].title, rules()[1].title);
+    assert_eq!(report.rules[1].total_findings, 0);
+    assert!(!report.rules[1].truncated);
+    assert_eq!(report.rules[2].title, rules()[2].title);
+    assert_eq!(report.rules[2].total_findings, 0);
+    assert!(!report.rules[2].truncated);
+    assert_eq!(report.rules[3].title, "Undriven input nets");
+    assert_eq!(report.rules[3].total_findings, 0);
+    assert!(!report.rules[3].truncated);
+    assert_eq!(report.rules[4].title, "Conflicting drivers");
+    assert_eq!(report.rules[4].total_findings, 0);
+    assert_eq!(report.rules[5].title, rules()[5].title);
+    assert_eq!(report.rules[5].total_findings, 0);
+    assert!(!report.rules[5].truncated);
+    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
 }
@@ -41,6 +62,23 @@ fn runs_on_one_revision_are_byte_identical() {
     assert_eq!(ran, again);
     let reply: Value = serde_json::from_slice(&ran).unwrap();
     assert_eq!(serde_json::to_vec(&reply["erc_report"]).unwrap(), serde_json::to_vec(&serde_json::from_slice::<Value>(&first).unwrap()).unwrap());
+}
+
+/// Oversized details outside the conflict rule must also fit the complete frame.
+#[test]
+fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
+    let s = stub();
+    let mut report = run(s.project().unwrap(), s.revision());
+    if let RuleResult::NoConnectCheck(check) = &mut report.rules[0].result {
+        check.findings[0].key = "\n".repeat(budget::MAX_FRAME_BYTES / 2);
+    }
+    budget::fit(&mut report, budget::MAX_FRAME_BYTES);
+    let check = report.no_connect().unwrap();
+    assert!(check.truncated && report.rules[0].truncated);
+    assert!(check.findings.is_empty() && check.wire_findings.is_empty());
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 2));
+    let frame = json!({"result": budget::current(&report)});
+    assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
 
 /// Findings in the ERC report keep the keys the focused check has always produced:
@@ -283,4 +321,131 @@ fn a_run_over_three_sheets_changes_no_revision_bytes_or_history() {
     }
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(s.project().unwrap().check_no_connects(s.revision()).total_findings, 8, "Undo reverted the last placement, not the run");
+}
+
+/// `schematic.run_erc` reaches `unmatched_hierarchical_label` through the shared ERC entry point
+/// for a label on an unparented sheet and clears it once the sheet is placed on a parent.
+#[test]
+fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(crate::sheets::CREATE_SHEET, &json!({"name": "Sub", "expected_revision": s.revision()})).unwrap();
+    let sub = s.project().unwrap().sheets().find(|sheet| sheet.name == "Sub").unwrap().target;
+    s.apply(
+        crate::hierarchy::ADD_LABEL,
+        &json!({"sheet": sub.id(), "name": "CLK", "direction": "input", "x_nm": 5_080_000, "y_nm": 2_540_000, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+
+    let revision = s.revision();
+    let ran = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(s.revision(), revision);
+    assert_eq!(s.execute(REPORT, &json!({})).unwrap(), ran);
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][2];
+    assert_eq!(rule["rule"], "hierarchy_pairing");
+    assert_eq!(rule["title"], "Unmatched hierarchical labels");
+    assert_eq!(rule["total_findings"], 1);
+    let finding = &rule["result"]["hierarchy_pairing"]["findings"][0];
+    assert_eq!(finding["rule"], hierarchy_pairing::UNMATCHED_HIERARCHICAL_LABEL);
+    assert_eq!(finding["severity"], "error");
+    assert_eq!(finding["name"], "CLK");
+    assert_eq!(finding["child"]["sheet"]["path"], "Sub");
+    assert!(finding.get("parent").is_none());
+
+    s.apply(
+        crate::hierarchy::PLACE_SHEET,
+        &json!({"sheet": main.id(), "child": sub.id(), "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()}),
+    )
+    .unwrap();
+    let after = s.execute(RUN, &json!({})).unwrap();
+    assert_eq!(after["erc_report"]["total_findings"], 0);
+    assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
+}
+
+/// Shared ERC stays deterministic and keeps exact totals under detail capping at the full
+/// 64-sheet, 4,096-symbol schematic capacity with a single 4,096-pin global net.
+#[test]
+fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
+    use crate::{CONNECT_PINS, clipboard, net_labels, selection::Selection, sheets::CREATE_SHEET};
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"ERC schematic limits"})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    for i in 0..64i64 {
+        let params = json!({
+            "sheet": root.id(),
+            "definition": "resistor",
+            "x_nm": (i % 32) * 12_700_000,
+            "y_nm": (i / 32) * 12_700_000,
+            "expected_revision": s.revision(),
+        });
+        s.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let root_symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    for pair in root_symbols.windows(2) {
+        let params = json!({
+            "sheet": root.id(),
+            "from": {"symbol": pair[0], "terminal": "1"},
+            "to": {"symbol": pair[1], "terminal": "1"},
+            "expected_revision": s.revision(),
+        });
+        s.apply(CONNECT_PINS, &params).unwrap();
+    }
+    let copied = {
+        let project = s.project().unwrap();
+        let items = Selection {
+            symbols: project.symbols().iter().map(|symbol| symbol.id()).collect(),
+            wires: project.wires().iter().map(|wire| wire.id()).collect(),
+            ..Selection::default()
+        };
+        s.execute(clipboard::COPY, &json!({"items": items, "expected_revision": s.revision()})).unwrap()["clipboard"].as_str().unwrap().to_owned()
+    };
+    for sheet_num in 2..=64 {
+        s.apply(CREATE_SHEET, &json!({"name": format!("Sheet {sheet_num}"), "expected_revision": s.revision()})).unwrap();
+    }
+    let sheets: Vec<_> = s.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    assert_eq!(sheets.len(), 64);
+    for &sheet in &sheets[1..] {
+        let params = json!({"text": copied, "sheet": sheet.sheet.to_string(), "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()});
+        s.apply(clipboard::PASTE, &params).unwrap();
+    }
+    for &sheet in &sheets {
+        let pin1 = {
+            let project = s.project().unwrap();
+            let view = project.for_sheet(sheet).unwrap();
+            view.terminal_position(view.symbols()[0].terminals()[0]).unwrap()
+        };
+        let params = json!({
+            "sheet": sheet.id(),
+            "name": "PERF_SHARED",
+            "style": "global",
+            "x_nm": pin1.x_nm,
+            "y_nm": pin1.y_nm,
+            "expected_revision": s.revision(),
+        });
+        s.apply(net_labels::ADD, &params).unwrap();
+    }
+
+    let project = s.snapshot().unwrap();
+    let revision = s.revision();
+    assert_eq!(project.sheets().len(), 64);
+    assert_eq!(project.all_symbols().count(), 4096);
+    assert_eq!(project.components().count(), 4096);
+    assert_eq!(project.borrowed_electrical_connectivity().nets.iter().map(Vec::len).max(), Some(4096));
+
+    let first = run(&project, revision);
+    let second = run(&project, revision);
+    assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
+    assert_eq!(first.total_findings, 4096);
+    assert_eq!(first.total_errors(), 0);
+    assert_eq!(first.rules.len(), rules().len());
+    assert_eq!(first.rules[0].rule, "no_connect");
+    assert_eq!(first.rules[0].total_findings, 4096);
+    assert!(first.rules[0].truncated);
+    let check = first.no_connect().unwrap();
+    assert_eq!(check.findings.len(), 256);
+    assert!(check.wire_findings.is_empty());
 }

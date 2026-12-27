@@ -25,8 +25,8 @@ fn orientation_marked(definition: &FootprintDefinition) -> bool {
 }
 
 /// A test package copied from a bundled footprint under a new library identity, with an
-/// optional orientation statement. Use the current format 21 when adding a statement (formats 7
-/// through 10 also support it); without one the bundled package's historical format is kept.
+/// optional orientation statement. Use the current format 22 when adding a statement (formats 7
+/// through 10, 14, 15 and 21 also support it); without one the bundled package's historical format is kept.
 fn package(base: &str, id: &str, orientation: Option<Value>) -> Value {
     let mut definition = serde_json::to_value(basic_components(base).unwrap().as_ref()).unwrap();
     definition["library"] = json!(LIBRARY);
@@ -417,9 +417,11 @@ fn quarter_turn_symmetry() {
     definition.graphics.clear();
     definition.artwork.clear();
     assert!(!orientation_marked(&definition));
-    let graphic = |geometry| super::super::definition::Artwork {
-        purpose: GraphicPurpose::Silkscreen,
-        graphic: crate::library_graphics::Graphic { geometry, stroke_nm: 100_000, fill: crate::library_graphics::Fill::None },
+    let graphic = |geometry| {
+        super::super::definition::Artwork::new(
+            GraphicPurpose::Silkscreen,
+            crate::library_graphics::Graphic { geometry, stroke_nm: 100_000, fill: crate::library_graphics::Fill::None },
+        )
     };
     let point = |x: i64, y: i64| crate::schematic::Point { x_nm: x, y_nm: y };
     let ring = graphic(Geometry::Circle { center: point(0, 0), radius_nm: 3 * MM });
@@ -458,6 +460,8 @@ fn quarter_turn_symmetry() {
     // Four bars that turn onto each other mark the part only when one is drawn differently.
     let bar = |x: i64, y: i64, stroke_nm: i64| super::super::definition::Artwork {
         purpose: GraphicPurpose::Silkscreen,
+        height_min_nm: None,
+        height_max_nm: None,
         graphic: crate::library_graphics::Graphic {
             geometry: Geometry::Line { from: point(3 * MM * x - MM * y, 3 * MM * y - MM * x), to: point(3 * MM * x + MM * y, 3 * MM * y + MM * x) },
             stroke_nm,
@@ -544,7 +548,7 @@ fn orientation_reader() {
 }
 
 /// Formats 6 and 7 retain their original bytes when read or pinned. An editor export
-/// writes format 21 even when neither optional assembly record is present.
+/// writes format 22 even when no optional assembly or courtyard record is present.
 #[test]
 fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     let mut plain = package("resistor-0402", "plain-current", None);
@@ -579,7 +583,7 @@ fn plain_current_and_historical_mixed_hole_formats_round_trip() {
     assert_eq!(exported["non_plated_holes"], historical["non_plated_holes"]);
 }
 
-/// An oriented format 21 package keeps its circular non-plated hole and label settings
+/// An oriented format 22 package keeps its circular non-plated hole and label settings
 /// through read, write and project pinning. Older formats reject unsupported fields.
 #[test]
 fn oriented_footprint_with_npth_round_trip() {
@@ -588,7 +592,7 @@ fn oriented_footprint_with_npth_round_trip() {
     mounted["assembly_label"] = json!({"rotation": 90});
     let mut old_oriented = mounted.clone();
     old_oriented["format"] = json!(ORIENTATION_FORMAT);
-    refused(read_saved(old_oriented.to_string().as_bytes()), "assembly label settings require footprint format 21");
+    refused(read_saved(old_oriented.to_string().as_bytes()), "assembly label settings require footprint format 21 or 22");
     let parsed = read_saved(mounted.to_string().as_bytes()).unwrap();
     assert_eq!(parsed.non_plated_holes.len(), 1);
     assert_eq!(parsed.orientation.as_ref().unwrap().pin_1.as_deref(), Some("1"));
@@ -635,7 +639,7 @@ fn oriented_footprint_preserves_plated_slots() {
     assert!(board.footprints().next().unwrap().pads.iter().all(|pad| pad.plated_slot.is_some()));
 }
 
-/// A project pins the format 7 copy and saves it again byte for byte; the editor declines to
+/// A project pins the current format and saves it again byte for byte; the editor declines to
 /// open it rather than drop the statement.
 #[test]
 fn pinned_copy_round_trip() {

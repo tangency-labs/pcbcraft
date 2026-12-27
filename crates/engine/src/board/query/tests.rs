@@ -70,10 +70,57 @@ fn board_query_refuses_invalid_arcs_without_returning_partial_matches() {
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
 }
 
+/// Invalid compound pad geometry must fail closed across both net and non-net queries,
+/// whether or not routed copper is present, without altering session state.
+#[test]
+fn board_query_refuses_invalid_compound_pads_without_returning_partial_matches() {
+    let mut session = fixture();
+    let target = view(&session).target;
+    let layer = copper_layers(&session)[0];
+    assert!(!session.query_board_objects(target, "true").unwrap().objects.is_empty());
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    {
+        use super::super::{
+            compound_pad::{Anchor, CompoundPad},
+            definition::PadShape,
+        };
+        let board = Arc::make_mut(&mut project.board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        definition.pads[0].shape = PadShape::Compound {
+            geometry: Arc::new(CompoundPad { anchor: Anchor::Rectangle, primitives: Vec::new() }),
+            offset_nm: 0,
+            paste_anchor_height_nm: None,
+        };
+    }
+    session.open_snapshot(Arc::new(project.clone()));
+    let snapshot = session.snapshot().unwrap();
+    let revision = session.revision();
+    let layer_name = view(&session).layers().into_iter().find(|entry| entry.id == layer).unwrap().name;
+    let layer_query = format!("layer = {}", json!(layer_name));
+    let queries =
+        ["true", "false", "kind = \"track\"", "kind = \"arc\"", "kind = \"via\"", layer_query.as_str(), "net = \"ACCEPTED\"", "net != \"ACCEPTED\""];
+    for query in queries {
+        assert_eq!(session.query_board_objects(target, query).unwrap_err(), Error::UnsupportedGeometry, "{query}");
+    }
+    assert_eq!(session.query_board_objects(target, "net_class = \"X\"").unwrap_err(), Error::UnsupportedPredicate { offset: 0 });
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
+
+    // Clearing all routed copper must still fail closed on the invalid compound pad.
+    let board = Arc::make_mut(&mut project.board);
+    board.tracks.clear();
+    board.arcs.clear();
+    board.vias.clear();
+    session.open_snapshot(Arc::new(project));
+    for query in ["true", "kind = \"track\"", "net = \"ACCEPTED\""] {
+        assert_eq!(session.query_board_objects(target, query).unwrap_err(), Error::UnsupportedGeometry, "{query}");
+    }
+}
+
 /// Create an authored label and return the endpoint token used by shared wiring commands.
 fn label(session: &mut Session, name: &str, x_nm: i64) -> String {
-    let sheet = session.project().unwrap().sheet_target().id();
-    edit(session, crate::net_labels::ADD, json!({"sheet":sheet,"name":name,"style":"global","x_nm":x_nm,"y_nm":0}));
+    edit(session, crate::net_labels::ADD, json!({"name":name,"style":"global","x_nm":x_nm,"y_nm":0}));
     session.project().unwrap().net_labels().iter().find(|label| label.name == name).unwrap().object_id()
 }
 
@@ -268,18 +315,6 @@ fn query_by_net_and_layer_includes_native_arcs_and_matches_hand_filter() {
         }
     }
 
-    // Reads include valid arcs. Width edits, even track-only queries, must not partially
-    // validate this board as linear copper or mutate history on refusal.
-    let before = session.snapshot().unwrap();
-    let revision = session.revision();
-    let history = (session.undo.len(), session.redo.len());
-    let params = json!({"board":target.board,"query":"kind = \"track\"","property":"width_nm","value":250_000,"expected_revision":revision});
-    let expected_err = crate::CommandError::Unavailable(super::super::arc::UNSUPPORTED.into());
-    assert_eq!(session.execute_set_property(&params, false).err(), Some(expected_err.clone()));
-    assert_eq!(session.prepare_copper_edit(crate::SET_PROPERTY, &params).err(), Some(expected_err));
-    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
-
     let all_arcs: BTreeSet<_> = session.query_board_objects(target, "kind = \"arc\"").unwrap().objects.into_iter().collect();
     assert_eq!(
         all_arcs,
@@ -355,6 +390,146 @@ fn unnamed_baseline_free_groups_do_not_pollute_unconnected_selector() {
     assert_net(&session, "Unconnected", &expected);
 }
 
+/// Unnamed legacy baseline nets (without stored display names) must not synthesize
+/// reference-and-terminal selectors such as `"R1.1"` or collide with authored nets of that name.
+#[test]
+fn unnamed_legacy_baseline_nets_do_not_synthesize_terminal_selectors() {
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let (named, unnamed, named_pad, unnamed_pad) = {
+        let board = view(&session);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        let unnamed = baseline.nets.iter().position(|net| net.names.is_empty()).unwrap();
+        let pad_center = |net: usize| board.footprints().flat_map(|f| f.pads).find(|p| p.net_membership == Some(net)).unwrap().center;
+        (named, unnamed, pad_center(named), pad_center(unnamed))
+    };
+    let stub = |center: Point| [center, Point { x_nm: center.x_nm, y_nm: center.y_nm + 1_000_000 }];
+    route(&mut session, layer, &stub(named_pad)).unwrap();
+    route(&mut session, layer, &stub(unnamed_pad)).unwrap();
+    let named_track = view(&session).tracks().iter().find(|track| track.start == named_pad).unwrap().id;
+    let unnamed_track = view(&session).tracks().iter().find(|track| track.start == unnamed_pad).unwrap().id;
+
+    let mut legacy = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut legacy.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.format = super::super::update::QUANTITY_FORMAT.into();
+        for net in &mut baseline.nets {
+            net.display_name = None;
+            net.origin = None;
+        }
+        baseline.validate().unwrap();
+    }
+    session.open_snapshot(Arc::new(legacy));
+
+    let fallback = {
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let fallback = baseline.net_name(unnamed).unwrap();
+        assert!(fallback.contains('.') && fallback != "Unresolved net", "expected terminal fallback, got {fallback}");
+        assert_eq!(baseline.resolved_net_name(unnamed), None);
+        assert_eq!(baseline.resolved_net_name(named).as_deref(), Some("ACCEPTED"));
+        fallback
+    };
+
+    let target = view(&session).target;
+    let census = session.snapshot_census(target).unwrap().census;
+    assert!(!census.by_net.contains_key(&fallback));
+    assert_eq!(census.unresolved.tracks, 1);
+    assert_eq!(census.by_net["ACCEPTED"].tracks, 1);
+    assert_eq!(
+        session.query_board_objects(target, &format!("net = {}", json!(fallback))).unwrap_err(),
+        Error::UnknownValue { field: TextField::Net, value: fallback.clone(), offset: 0 }
+    );
+    assert_net(&session, "ACCEPTED", &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
+    let complement: BTreeSet<_> = session.query_board_objects(target, "net != \"ACCEPTED\"").unwrap().objects.into_iter().collect();
+    assert_eq!(complement, BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: unnamed_track }]));
+
+    // An authored net literally carrying the terminal-fallback text still resolves unambiguously.
+    let mut authored = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut authored.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        baseline.nets[named].names = vec![fallback.clone()];
+        baseline.validate().unwrap();
+    }
+    session.open_snapshot(Arc::new(authored));
+    assert_net(&session, &fallback, &BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: named_track }]));
+}
+
+/// Every declared board-local net name enters the accepted-board net catalog, even when no pad or
+/// copper references it, and any collision with an accepted name or alias refuses the query.
+#[test]
+fn board_local_nets_enter_accepted_catalog_and_refuse_name_collisions() {
+    use super::super::local_nets::{LocalNets, Row as LocalRow};
+
+    let mut session = routed_fixture();
+    let layer = copper_layers(&session)[0];
+    let accepted_pad = {
+        let board = view(&session);
+        let baseline = session.project().unwrap().board.baseline.as_ref().unwrap();
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        board.footprints().flat_map(|f| f.pads).find(|p| p.net_membership == Some(named)).unwrap().center
+    };
+    route(&mut session, layer, &[accepted_pad, Point { x_nm: accepted_pad.x_nm, y_nm: accepted_pad.y_nm + 1_000_000 }]).unwrap();
+    let local_start = Point { x_nm: -40_000_000, y_nm: -40_000_000 };
+    route(&mut session, layer, &[local_start, Point { x_nm: -38_000_000, y_nm: -40_000_000 }]).unwrap();
+    let accepted_track = view(&session).tracks().iter().find(|track| track.start == accepted_pad || track.end == accepted_pad).unwrap().id;
+    let local_track = view(&session).tracks().iter().find(|track| track.start == local_start || track.end == local_start).unwrap().id;
+
+    let mut project = session.snapshot().unwrap().as_ref().clone();
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let baseline = Arc::make_mut(board.baseline.as_mut().unwrap());
+        let named = baseline.nets.iter().position(|net| net.names.iter().any(|name| name == "ACCEPTED")).unwrap();
+        baseline.nets[named].names.push("ACCEPTED_ALIAS".into());
+        baseline.nets[named].names.sort();
+        baseline.validate().unwrap();
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: "LOCAL_UNREFERENCED".into() },
+            LocalRow::Copper { object: local_track, net: 1 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    }
+    session.open_snapshot(Arc::new(project.clone()));
+
+    let target = view(&session).target;
+    let expected_accepted = BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: accepted_track }]);
+    let expected_local = BTreeSet::from([ObjectMatch { kind: ObjectKind::Track, id: local_track }]);
+    assert_net(&session, "ACCEPTED", &expected_accepted);
+    assert_net(&session, "ACCEPTED_ALIAS", &expected_accepted);
+    assert_net(&session, "LOCAL_ASSIGNED", &expected_local);
+    assert!(session.query_board_objects(target, "net = \"LOCAL_UNREFERENCED\"").unwrap().objects.is_empty());
+
+    // Even unreferenced board-local nets colliding with accepted names or aliases make them ambiguous.
+    {
+        let board = Arc::make_mut(&mut project.board);
+        let rows = vec![
+            LocalRow::Net { id: 1, name: "LOCAL_ASSIGNED".into() },
+            LocalRow::Net { id: 2, name: "LOCAL_UNREFERENCED".into() },
+            LocalRow::Net { id: 3, name: "ACCEPTED".into() },
+            LocalRow::Net { id: 4, name: "ACCEPTED_ALIAS".into() },
+            LocalRow::Copper { object: local_track, net: 1 },
+        ];
+        board.local_nets = Arc::new(LocalNets::from_rows(rows, board).unwrap());
+    }
+    session.open_snapshot(Arc::new(project));
+
+    for (query, value) in [
+        ("net = \"ACCEPTED\"", "ACCEPTED"),
+        ("net != \"ACCEPTED\"", "ACCEPTED"),
+        ("net = \"ACCEPTED_ALIAS\"", "ACCEPTED_ALIAS"),
+        ("net != \"ACCEPTED_ALIAS\"", "ACCEPTED_ALIAS"),
+    ] {
+        assert_eq!(
+            session.query_board_objects(target, query).unwrap_err(),
+            Error::AmbiguousValue { field: TextField::Net, value: value.into(), offset: 0 }
+        );
+    }
+    assert_net(&session, "LOCAL_ASSIGNED", &expected_local);
+}
+
 /// Baseline-free label-only nets resolve via the indexed overview lookup at 1,000-label scale.
 #[test]
 fn baseline_free_label_only_nets_resolve_at_scale() {
@@ -369,7 +544,7 @@ fn baseline_free_label_only_nets_resolve_at_scale() {
             json!({"sheet": root.id(), "name": format!("Child{idx}"), "x_nm": 50_800_000 * (idx + 1), "y_nm": 25_400_000}),
         );
     }
-    label(&mut session, "SIG_0999", -50_000_000);
+    edit(&mut session, crate::net_labels::ADD, json!({"sheet":root.id(),"name":"SIG_0999","style":"global","x_nm":-50_000_000,"y_nm":0}));
     let expected = assigned_copper(&mut session, "SIG_0999", -30_000_000);
     let mut project = session.snapshot().unwrap().as_ref().clone();
     let sheets = Arc::make_mut(&mut project.sheets);
@@ -387,6 +562,7 @@ fn baseline_free_label_only_nets_resolve_at_scale() {
                 at: Point { x_nm: (local_idx as i64) * 2_540_000, y_nm: -25_400_000 },
                 rotation: 0,
                 text: None,
+                shape: None,
             });
             next_id += 1;
         }
@@ -561,6 +737,8 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     let unfilled = view(&session).ratsnest().unwrap().lines.len();
     assert!(view(&session).filled_zones().is_none());
     let before = rows(&session);
+    let census = session.snapshot_census(board).unwrap();
+    assert_eq!(census.census.by_net[&net].zones, 1);
     assert!(on_net(&session).contains(&via(joined)));
     assert!(!on_net(&session).contains(&via(retired)));
 
@@ -573,49 +751,6 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert_eq!(session.revision(), revision);
     assert!(on_net(&session).contains(&via(joined)));
     assert_eq!(rows(&session), before);
-}
-
-/// Unplaceable analytic pad material must fail closed in both `query_board_objects` and
-/// `pcb.set_property` with a `net` query (even on `changed == 0` no-ops) instead of falling back
-/// to the pad's bounding rectangle.
-#[test]
-fn net_query_and_property_edit_fail_closed_on_unplaceable_analytic_pad_material() {
-    use crate::board::definition::PadShape;
-
-    let mut session = fixture();
-    let target = view(&session).target;
-    let current_width = view(&session).tracks()[0].width_nm;
-
-    let mut broken = session.snapshot().unwrap();
-    let board = Arc::make_mut(&mut Arc::make_mut(&mut broken).board);
-    let key = board.footprints()[0].key().unwrap();
-    let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
-    definition.pads[0].shape = PadShape::Trapezoid { delta_nm: [0, 0], offset_nm: i64::MAX };
-    session.open_snapshot(broken);
-
-    let copper_err = view(&session).copper().unwrap_err();
-    assert!(copper_err.contains("could not be placed in the board coordinate range"), "{copper_err}");
-
-    let before = session.snapshot().unwrap();
-    let revision = session.revision();
-    let history = (session.undo.len(), session.redo.len());
-
-    assert_eq!(session.query_board_objects(target, "net = \"ACCEPTED\"").unwrap_err(), Error::UnsupportedGeometry);
-    assert_eq!(session.query_board_objects(target, "kind = \"track\" and net = \"ACCEPTED\"").unwrap_err(), Error::UnsupportedGeometry);
-
-    for width_nm in [current_width, current_width + 50_000] {
-        let params = json!({
-            "board": target.board,
-            "query": "kind = \"track\" and net = \"ACCEPTED\"",
-            "property": "width_nm",
-            "value": width_nm,
-            "expected_revision": revision,
-        });
-        let mut job = session.prepare_copper_edit(crate::SET_PROPERTY, &params).unwrap();
-        while !job.step(1) {}
-        assert!(matches!(job.take_result().err(), Some(crate::CommandError::Unavailable(ref message)) if message == &copper_err));
-        assert_eq!(session.execute_set_property(&params, false).err(), Some(crate::CommandError::Unavailable(copper_err.clone())));
-        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
-    }
+    assert!(census.is_current(&session));
+    assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
 }

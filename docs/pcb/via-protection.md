@@ -47,8 +47,8 @@ The board default has no editor control yet; set it with the command below.
 returns them to the board default; for the board, it removes the default. A
 request that changes nothing leaves the revision and history unchanged. Unknown
 values, duplicate or unknown vias, both or neither target, and a stale revision
-are refused without a change. Like other board edits, it is refused on boards
-with stored circular tracks or teardrops. The Properties control and live and
+are refused without a change. It is also refused on boards with stored
+teardrops. The Properties control and live and
 headless MCP use the same command.
 
 `project.boards[].vias[]` reports `protection`, the via's own value or `null`,
@@ -61,32 +61,35 @@ default or `null`.
 The mask Gerber files open a via at its pad diameter only on a face that its
 effective protection leaves uncovered: both faces for `open`, the bottom for
 `tented_top` and the top for `tented_bottom`. Copper, paste and drill files do
-not change.
+not change. Silkscreen clearance in Design Rule Check and the optional
+[minimum solder mask sliver](board-rules.md#solder-mask-sliver) measure these same via
+openings, so legend over an open via face is reported and a tented or plugged face is not.
 
 When the drill files are selected and at least one via has an effective
 protection, the package also contains `<stem>-Via-Protection.csv`:
 
 ```text
 x_mm,y_mm,drill_mm,diameter_mm,protection,ipc_4761_type
-0.000,-20.000,0.300,0.600,filled,VI
+0.000000,-20.000000,0.300,0.600,filled,VI
 ```
 
-Each row is one via, in the plated drill file's frame and precision, sorted by
-protection and position. `ipc_4761_type` uses the spelling of the Gerber
+Each row is one via, in the plated drill file's frame and precision (exact
+nanometre positions, 0.001 mm drill and diameter), sorted by protection and position. `ipc_4761_type` uses the spelling of the Gerber
 `ViaDrill` aperture function. **Manufacture** review accepts the schedule only
 when every row matches a hit of the plated drill file and its type matches its
 protection. Boards without a stated protection write no schedule, so their
-packages are unchanged. If two listed vias round to the same 0.001 mm position,
+packages are unchanged. If two listed vias share the same position,
 generation is refused with both via IDs instead of writing rows a fabricator
 could not tell apart; move one of the vias.
 
 ## Storage
 
 A via's `protection` field and the board's `via_protection` field require
-[board format 68](../formats/native-project-storage.md#current-board-records).
-Both are omitted when absent, so boards without protection keep their format
-and bytes. Changing one via's protection changes only that via's row and the
-format line.
+[board format 68](../formats/native-project-storage.md#current-board-records),
+or format 72 when the stackup also records a solder mask entry, or format 85
+when a board drawing has circular-arc edges. Both are
+omitted when absent, so boards without protection keep their format and bytes.
+Changing one via's protection changes only that via's row and the format line.
 
 The board clipboard formats do not carry protection yet: copied, duplicated and
 pasted vias follow the destination's board default. **Cut** refuses a selection

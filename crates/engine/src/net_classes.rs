@@ -1,25 +1,35 @@
 //! Project-owned dimensional classes. Explicit sets resolve without assigning nets or editing copper.
 
 mod commands;
+#[cfg(test)]
+mod pair_tests;
 mod resolve;
 #[cfg(test)]
 mod tests;
 
 use crate::{Project, board::track};
-pub(crate) use commands::{parse_set, rules_schema, set_schema};
-pub(crate) use resolve::pair_clearance;
-pub use resolve::{Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source};
+pub(crate) use commands::{clearances_schema, parse_clearances, parse_set, parse_thermal, rules_schema, set_schema, thermal_schema};
+pub use resolve::{
+    ClassPairContribution, Conflict, Contribution, ContributionStatus, PairResolution, Resolution, Source, ThermalContribution, ThermalResolution,
+    ThermalSetting,
+};
+pub(crate) use resolve::{pair_clearance, relationships};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
 /// Bound authored catalog and request work independently of schematic or board size.
 pub const MAX_CLASSES: usize = 256;
+/// Catalog record carrying at least one class-to-class clearance. Written only when some class
+/// has a `clearance_to` entry, so other catalogs keep their existing bytes.
+pub const PAIR_FORMAT: &str = "pcbcraft-net-classes/6";
 /// Create a class with a fresh stable identity.
 pub const CREATE: &str = "net_classes.create";
 /// Replace a class's name and sparse dimensional rules, retaining its identity.
+/// If supplied, `clearance_to` replaces its entries (`{}` clears them); omission keeps them.
 pub const UPDATE: &str = "net_classes.update";
-/// Remove an unbound class, or explicitly rebind its saved intent atomically.
+/// Remove a class, optionally rebinding its current and retained net assignments atomically.
+/// Refuse removal if another class's `clearance_to` names it, even with `rebind`.
 pub const REMOVE: &str = "net_classes.remove";
 /// Inspect the catalog without preparing schematic connectivity.
 pub const INSPECT: &str = "net_classes.inspect";
@@ -38,6 +48,10 @@ pub enum Property {
     MaxViaDiameterNm,
     MinViaDrillNm,
     MaxViaDrillNm,
+    MinPlatedDrillNm,
+    MaxPlatedDrillNm,
+    MinPlatedSlotWidthNm,
+    MaxPlatedSlotWidthNm,
     PreferredTrackWidthNm,
     PreferredViaDiameterNm,
     PreferredViaDrillNm,
@@ -45,7 +59,7 @@ pub enum Property {
 
 impl Property {
     /// Stable vocabulary order, independent of file order and class display names.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 15] = [
         Self::ClearanceNm,
         Self::MinTrackWidthNm,
         Self::EdgeClearanceNm,
@@ -54,6 +68,10 @@ impl Property {
         Self::MaxViaDiameterNm,
         Self::MinViaDrillNm,
         Self::MaxViaDrillNm,
+        Self::MinPlatedDrillNm,
+        Self::MaxPlatedDrillNm,
+        Self::MinPlatedSlotWidthNm,
+        Self::MaxPlatedSlotWidthNm,
         Self::PreferredTrackWidthNm,
         Self::PreferredViaDiameterNm,
         Self::PreferredViaDrillNm,
@@ -70,6 +88,10 @@ impl Property {
             Self::MaxViaDiameterNm => "max_via_diameter_nm",
             Self::MinViaDrillNm => "min_via_drill_nm",
             Self::MaxViaDrillNm => "max_via_drill_nm",
+            Self::MinPlatedDrillNm => "min_plated_drill_nm",
+            Self::MaxPlatedDrillNm => "max_plated_drill_nm",
+            Self::MinPlatedSlotWidthNm => "min_plated_slot_width_nm",
+            Self::MaxPlatedSlotWidthNm => "max_plated_slot_width_nm",
             Self::PreferredTrackWidthNm => "preferred_track_width_nm",
             Self::PreferredViaDiameterNm => "preferred_via_diameter_nm",
             Self::PreferredViaDrillNm => "preferred_via_drill_nm",
@@ -88,6 +110,10 @@ impl Property {
             | Self::MaxViaDiameterNm
             | Self::MinViaDrillNm
             | Self::MaxViaDrillNm
+            | Self::MinPlatedDrillNm
+            | Self::MaxPlatedDrillNm
+            | Self::MinPlatedSlotWidthNm
+            | Self::MaxPlatedSlotWidthNm
             | Self::PreferredTrackWidthNm
             | Self::PreferredViaDiameterNm
             | Self::PreferredViaDrillNm => true,
@@ -101,7 +127,7 @@ impl Property {
 
     /// Hard maximums intersect by taking the smallest applicable value; other limits take the largest.
     pub fn is_maximum(self) -> bool {
-        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm)
+        matches!(self, Self::MaxViaDiameterNm | Self::MaxViaDrillNm | Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm)
     }
 
     /// Supported geometry range, before relationships between dimensions are evaluated.
@@ -113,6 +139,8 @@ impl Property {
                 (track::MIN_VIA_DRILL_NM + 1, track::MAX_VIA_DIAMETER_NM)
             }
             Self::MinViaDrillNm | Self::MaxViaDrillNm | Self::PreferredViaDrillNm => (track::MIN_VIA_DRILL_NM, track::MAX_VIA_DIAMETER_NM - 1),
+            Self::MinPlatedDrillNm | Self::MinPlatedSlotWidthNm => (0, crate::board::rules::MAX_HOLE_DRILL_NM),
+            Self::MaxPlatedDrillNm | Self::MaxPlatedSlotWidthNm => (1, crate::board::rules::MAX_HOLE_DRILL_NM),
             _ => (0, crate::schematic::MAX_CENTER_NM),
         }
     }
@@ -128,15 +156,91 @@ impl Property {
             Self::MaxViaDiameterNm => values.max_via_diameter_nm,
             Self::MinViaDrillNm => values.min_via_drill_nm,
             Self::MaxViaDrillNm => values.max_via_drill_nm,
+            Self::MinPlatedDrillNm => values.min_plated_drill_nm,
+            Self::MaxPlatedDrillNm => values.max_plated_drill_nm,
+            Self::MinPlatedSlotWidthNm => values.min_plated_slot_width_nm,
+            Self::MaxPlatedSlotWidthNm => values.max_plated_slot_width_nm,
             Self::PreferredTrackWidthNm => values.preferred_track_width_nm,
             Self::PreferredViaDiameterNm => values.preferred_via_diameter_nm,
             Self::PreferredViaDrillNm => values.preferred_via_drill_nm,
+        }
+    }
+
+    /// Map this net-class property to its corresponding board-default field.
+    pub fn board_field(self) -> crate::board::rules::Field {
+        use crate::board::rules::Field;
+        match self {
+            Self::ClearanceNm => Field::ClearanceNm,
+            Self::MinTrackWidthNm => Field::MinTrackWidthNm,
+            Self::EdgeClearanceNm => Field::EdgeClearanceNm,
+            Self::MinAnnularRingNm => Field::MinAnnularRingNm,
+            Self::MinViaDiameterNm => Field::MinViaDiameterNm,
+            Self::MaxViaDiameterNm => Field::MaxViaDiameterNm,
+            Self::MinViaDrillNm => Field::MinViaDrillNm,
+            Self::MaxViaDrillNm => Field::MaxViaDrillNm,
+            Self::MinPlatedDrillNm => Field::MinPlatedDrillNm,
+            Self::MaxPlatedDrillNm => Field::MaxPlatedDrillNm,
+            Self::MinPlatedSlotWidthNm => Field::MinPlatedSlotWidthNm,
+            Self::MaxPlatedSlotWidthNm => Field::MaxPlatedSlotWidthNm,
+            Self::PreferredTrackWidthNm => Field::PreferredTrackWidthNm,
+            Self::PreferredViaDiameterNm => Field::PreferredViaDiameterNm,
+            Self::PreferredViaDrillNm => Field::PreferredViaDrillNm,
         }
     }
 }
 
 /// Sparse authored intent. Omission means no opinion; zero is an explicit supported value.
 pub type Rules = BTreeMap<Property, i64>;
+
+/// Even an explicit zero minimum needs a reader that recognizes the property.
+pub(crate) fn has_hole_limits(rules: &Rules) -> bool {
+    rules.keys().any(|property| {
+        matches!(property, Property::MinPlatedDrillNm | Property::MaxPlatedDrillNm | Property::MinPlatedSlotWidthNm | Property::MaxPlatedSlotWidthNm)
+    })
+}
+
+/// Catalog format written when no class carries thermal settings or class-to-class clearances.
+pub const FORMAT: &str = "pcbcraft-net-classes/1";
+/// Catalog format for thermal settings without class-to-class clearances. It is
+/// [`FORMAT`] plus the optional `thermal` object on a definition, so builds that know only
+/// format 1 refuse the settings by version instead of dropping them.
+pub const THERMAL_FORMAT: &str = "pcbcraft-net-classes/2";
+/// Plated drill and slot overrides, optionally alongside thermal settings.
+pub const HOLE_FORMAT: &str = "pcbcraft-net-classes/7";
+
+/// Sparse class thermal intent for pads that join a zone of a net in the class. It mirrors the
+/// zone's own `connection`, `thermal_gap_nm` and `spoke_width_nm` settings, which it replaces for
+/// those pads; pad and footprint overrides still win. Omission means no class opinion. Spoke
+/// angle is pad-relative and stays a pad or footprint setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Thermal {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub connection: Option<crate::board::zones::Connection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub thermal_gap_nm: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::persistence::present")]
+    pub spoke_width_nm: Option<i64>,
+}
+
+impl Thermal {
+    /// Whether the class has no thermal opinion; such a definition omits the `thermal` field.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Refuse thermal lengths outside the range a zone accepts for the same settings, so a class
+/// value can always stand in for the zone's own. An empty set is valid and means no opinion.
+pub fn validate_thermal(thermal: &Thermal) -> Result<(), String> {
+    let range = track::MIN_WIDTH_NM..=track::MAX_WIDTH_NM;
+    for (name, value) in [("thermal_gap_nm", thermal.thermal_gap_nm), ("spoke_width_nm", thermal.spoke_width_nm)] {
+        if value.is_some_and(|value| !range.contains(&value)) {
+            return Err(format!("{name} must be integer nanometres from {} to {}.", range.start(), range.end()));
+        }
+    }
+    Ok(())
+}
 
 /// One independently revisioned rule set, addressed by UUID rather than display name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,30 +254,58 @@ pub struct Definition {
     /// Electrical values authored on this class, independent of dimensional routing rules.
     #[serde(default, skip_serializing_if = "crate::nets::intent::IntentV1::is_empty", deserialize_with = "crate::nets::intent::stored")]
     pub(crate) authored_intent: crate::nets::intent::IntentV1,
+    /// Sparse minimum copper spacing from this class to other classes. It only tightens: a pair
+    /// of objects keeps at least the larger of their own clearances.
+    #[serde(default, skip_serializing_if = "Clearances::is_empty", deserialize_with = "unique_clearances")]
+    pub clearance_to: Clearances,
+    /// Zone connection intent for pads of this class's nets; stored from [`THERMAL_FORMAT`] onward.
+    #[serde(default, skip_serializing_if = "Thermal::is_empty")]
+    pub thermal: Thermal,
 }
 
-/// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
-fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = Rules;
-        /// Describe the sparse dimensional object in malformed-input diagnostics.
+/// Class-to-class minimum clearances in integer nanometres, keyed by the other class's UUID.
+pub type Clearances = BTreeMap<Uuid, i64>;
+
+/// Read a sparse map, refusing a repeated key rather than selecting the last value.
+fn unique_map<'de, K, D>(deserializer: D, expecting: &'static str, duplicate: &'static str) -> Result<BTreeMap<K, i64>, D::Error>
+where
+    K: Ord + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor<K> {
+        expecting: &'static str,
+        duplicate: &'static str,
+        key: std::marker::PhantomData<K>,
+    }
+    impl<'de, K: Ord + Deserialize<'de>> serde::de::Visitor<'de> for Visitor<K> {
+        type Value = BTreeMap<K, i64>;
+        /// Describe the sparse object in malformed-input diagnostics.
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("distinct supported dimensional properties")
+            formatter.write_str(self.expecting)
         }
-        /// Bound input and refuse duplicate properties rather than selecting the last value.
-        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Rules, M::Error> {
-            let mut result = Rules::new();
-            while let Some(property) = map.next_key::<Property>()? {
-                if result.contains_key(&property) {
-                    return Err(serde::de::Error::custom("Duplicate class property."));
+        /// Refuse duplicate keys rather than selecting the last value.
+        fn visit_map<M: serde::de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+            let mut result = BTreeMap::new();
+            while let Some(key) = map.next_key::<K>()? {
+                if result.contains_key(&key) {
+                    return Err(serde::de::Error::custom(self.duplicate));
                 }
-                result.insert(property, map.next_value()?);
+                result.insert(key, map.next_value()?);
             }
             Ok(result)
         }
     }
-    deserializer.deserialize_map(Visitor)
+    deserializer.deserialize_map(Visitor { expecting, duplicate, key: std::marker::PhantomData })
+}
+
+/// Reject repeated dimensional keys before JSON decoding can silently replace authored intent.
+pub(crate) fn unique_rules<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rules, D::Error> {
+    unique_map(deserializer, "distinct supported dimensional properties", "Duplicate class property.")
+}
+
+/// Reject a repeated other-class key in a class-to-class clearance map.
+pub(crate) fn unique_clearances<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Clearances, D::Error> {
+    unique_map(deserializer, "distinct other-class UUIDs", "Duplicate class-to-class clearance.")
 }
 
 /// Versioned project catalog; a project with no classes omits this record entirely.
@@ -186,7 +318,7 @@ pub struct Catalog {
 
 impl Default for Catalog {
     fn default() -> Self {
-        Self { format: "pcbcraft-net-classes/1".into(), definitions: Vec::new() }
+        Self { format: FORMAT.into(), definitions: Vec::new() }
     }
 }
 
@@ -200,6 +332,15 @@ pub(crate) fn validate_rules(rules: &Rules) -> Result<(), String> {
     }
     if !resolve::relationships(rules).is_empty() {
         return Err("Class dimensions contain contradictory bounds or preferences.".into());
+    }
+    Ok(())
+}
+
+/// Refuse class-to-class clearances outside the supported clearance range.
+pub(crate) fn validate_clearance_lengths(clearances: &Clearances) -> Result<(), String> {
+    let (min, max) = Property::ClearanceNm.range();
+    if clearances.values().any(|value| !(min..=max).contains(value)) {
+        return Err(format!("Class-to-class clearance must be integer nanometres from {min} to {max}."));
     }
     Ok(())
 }
@@ -229,15 +370,66 @@ pub fn validate_draft(name: &str, rules: &Rules) -> Result<(), String> {
 }
 
 impl Catalog {
-    /// Authored values are optional class fields of the one current catalog vocabulary.
+    /// Report whether any class carries authored electrical intent.
     pub(crate) fn has_authored_intent(&self) -> bool {
         self.definitions.iter().any(|class| !class.authored_intent.is_empty())
     }
 
+    /// Whether any class carries thermal settings.
+    pub fn has_thermal(&self) -> bool {
+        self.definitions.iter().any(|class| !class.thermal.is_empty())
+    }
+
+    pub(crate) fn has_hole_limits(&self) -> bool {
+        self.definitions.iter().any(|class| has_hole_limits(&class.rules))
+    }
+
+    /// Select the oldest format supporting all saved properties, including mixed catalogs.
+    pub fn content_format(&self) -> &'static str {
+        if self.has_hole_limits() {
+            HOLE_FORMAT
+        } else if self.definitions.iter().any(|class| !class.clearance_to.is_empty()) {
+            PAIR_FORMAT
+        } else if self.has_thermal() {
+            THERMAL_FORMAT
+        } else {
+            FORMAT
+        }
+    }
+
+    /// The stored catalog format must match its content.
+    pub fn required_format(&self) -> &'static str {
+        self.content_format()
+    }
+
     /// Validate the complete bounded catalog before adoption. Duplicate IDs never overwrite records.
+    /// Class-to-class entries must name another existing class with a supported clearance.
     pub fn validate(&self) -> Result<(), String> {
-        crate::named_catalog::validate(&self.format, "pcbcraft-net-classes/1", "net-class", "class", &self.definitions)?;
-        self.definitions.iter().try_for_each(|class| validate_rules(&class.rules))
+        if self.format != HOLE_FORMAT && self.has_hole_limits() {
+            return Err(format!("Class drill and slot limits require {HOLE_FORMAT}."));
+        }
+        if self.format == FORMAT && self.has_thermal() {
+            return Err(format!("Class thermal settings require {}.", self.content_format()));
+        }
+        if self.format == THERMAL_FORMAT && !self.has_thermal() {
+            return Err(format!("Unsupported net-class format: {THERMAL_FORMAT} requires class thermal settings."));
+        }
+        crate::named_catalog::validate(&self.format, self.required_format(), "net-class", "class", &self.definitions)?;
+        let ids: BTreeSet<Uuid> = self.definitions.iter().map(|class| class.id).collect();
+        for class in &self.definitions {
+            validate_rules(&class.rules)?;
+            validate_thermal(&class.thermal)?;
+            if class.clearance_to.keys().any(|other| *other == class.id || !ids.contains(other)) {
+                return Err("Class-to-class clearances must name a different existing class.".into());
+            }
+            validate_clearance_lengths(&class.clearance_to)?;
+        }
+        Ok(())
+    }
+
+    /// Classes whose class-to-class entries name `id`, in UUID order.
+    pub fn clearance_referrers(&self, id: Uuid) -> Vec<Uuid> {
+        self.definitions.iter().filter(|class| class.clearance_to.contains_key(&id)).map(|class| class.id).collect()
     }
 
     /// Resolve an exact class identity. Names and vector positions are never lookup authority.

@@ -1,0 +1,170 @@
+name: Clear follow-up label
+
+on:
+  # Metadata only. Never check out or execute PR code in this privileged job.
+  workflow_run:
+    workflows: [CI]
+    types: [requested]
+
+permissions: {}
+
+jobs:
+  clear-label:
+    if: github.event.workflow_run.event == 'pull_request'
+    concurrency:
+      group: clear-followup-label-${{ github.event.workflow_run.head_repository.id }}-${{ github.event.workflow_run.head_branch }}
+      queue: max
+    permissions:
+      pull-requests: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Remove review follow-up label
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from urllib.parse import quote
+
+          LABEL = "review: needs follow-up"
+          TRANSIENT_STATUSES = {"429", "500", "502", "503", "504"}
+          QUERY = """
+            query($owner: String!, $name: String!, $number: Int!) {
+              repository(owner: $owner, name: $name) {
+                pullRequest(number: $number) {
+                  state isDraft headRefOid
+                  lastReopen: timelineItems(last: 1, itemTypes: [REOPENED_EVENT]) {
+                    nodes { ... on ReopenedEvent { createdAt } }
+                  }
+                  labels(first: 100) { nodes { name } }
+                  timelineItems(last: 100, itemTypes: [LABELED_EVENT, READY_FOR_REVIEW_EVENT]) {
+                    nodes { __typename ... on LabeledEvent { label { name } } ... on ReadyForReviewEvent { __typename } }
+                  }
+                }
+              }
+            }
+          """
+
+          def label_to_clear(pr):
+              """Return the matched label name only when ReadyForReviewEvent follows the last add."""
+              if pr.get("state") != "OPEN" or pr.get("isDraft") is not False:
+                  return None
+              labels = (pr.get("labels") or {}).get("nodes") or []
+              matched = next((n["name"] for n in labels if n and (n.get("name") or "").lower() == LABEL.lower()), None)
+              if matched is None:
+                  return None
+              clear = False
+              for node in (pr.get("timelineItems") or {}).get("nodes") or []:
+                  if not node:
+                      continue
+                  if node.get("__typename") == "LabeledEvent":
+                      if ((node.get("label") or {}).get("name") or "").lower() == LABEL.lower():
+                          clear = False
+                  elif node.get("__typename") == "ReadyForReviewEvent":
+                      clear = True
+              return matched if clear else None
+
+          def current_label(repository, number, run):
+              """Read live eligibility immediately before a single deletion attempt."""
+              owner, name = repository.split("/", 1)
+              raw = subprocess.check_output(
+                  ["gh", "api", "graphql", "-f", f"query={QUERY}",
+                   "-f", f"owner={owner}", "-f", f"name={name}", "-F", f"number={number}"],
+                  text=True,
+              )
+              payload = json.loads(raw)
+              pr_data = ((payload.get("data") or {}).get("repository") or {}).get("pullRequest")
+              if payload.get("errors") or not pr_data:
+                  raise SystemExit(f"Failed to read PR #{number} metadata from GraphQL.")
+              # Reopening clears REST closed_at. Only accept an uninterrupted open
+              # interval since this request. Same-second events are ambiguous.
+              if pr_data["headRefOid"] != run["head_sha"]:
+                  return None
+              if any(event["createdAt"] >= run["created_at"] for event in pr_data["lastReopen"]["nodes"]):
+                  return None
+              return label_to_clear(pr_data)
+
+          def remove_label(repository, number, run):
+              """Discard stale decisions after backoff, including when the first delete succeeded."""
+              for attempt in range(2):
+                  label_name = current_label(repository, number, run)
+                  if label_name is None:
+                      print(f"No eligible follow-up label on PR #{number}.")
+                      return False
+                  endpoint = f"repos/{repository}/issues/{number}/labels/{quote(label_name, safe='')}"
+                  result = subprocess.run(["gh", "api", "--method", "DELETE", endpoint], capture_output=True, text=True)
+                  if result.returncode == 0:
+                      print(f"Removed label {label_name!r} from PR #{number}.")
+                      return True
+                  statuses = re.findall(r"(?:^gh: |\()HTTP (\d{3})(?:\)|$)", result.stderr, flags=re.MULTILINE)
+                  status = statuses[-1] if statuses else ""
+                  if status == "404":
+                      print(f"Label {label_name!r} was already absent on PR #{number} (HTTP 404).")
+                      return False
+                  if attempt == 0 and status in TRANSIENT_STATUSES:
+                      time.sleep(2)
+                      continue
+                  raise SystemExit(result.stderr.strip() or f"Failed to remove label from PR #{number} (exit {result.returncode}).")
+
+          def originating_pr(repository, event):
+              """Resolve one PR open at request time, then check it still has the same revision."""
+              run = event.get("workflow_run") or {}
+              source = run.get("head_repository") or {}
+              owner = (source.get("owner") or {}).get("login")
+              branch = run.get("head_branch")
+              base = event.get("repository") or {}
+              if (event.get("action") != "requested" or base.get("full_name") != repository
+                      or run.get("event") != "pull_request" or run.get("path") != ".github/workflows/ci.yml"
+                      or not owner or not source.get("id") or not branch or not run.get("head_sha")):
+                  return None
+
+              # Fork runs often omit pull_requests. Never infer the PR from its branch alone.
+              # Include closed PRs so closing the origin cannot redirect its run to another base.
+              # GitHub supplies these REST timestamps as UTC ISO 8601 strings with second precision.
+              associated = {pr["number"] for pr in run.get("pull_requests") or []}
+              requested = run.get("created_at")
+              if not requested:
+                  return None
+              raw = subprocess.check_output(
+                  ["gh", "api", "-X", "GET", f"repos/{repository}/pulls",
+                   "-f", "state=all", "-f", f"head={owner}:{branch}", "-F", "per_page=100"],
+                  text=True,
+              )
+              candidates = json.loads(raw)
+              if len(candidates) >= 100:
+                  return None
+              matches = [
+                  pr for pr in candidates
+                  if pr["base"]["repo"]["id"] == base["id"]
+                  and (pr["head"].get("repo") or {}).get("id") == source["id"]
+                  and pr["head"]["ref"] == branch
+                  and (pr["number"] in associated if associated else
+                       pr["created_at"] <= requested and (not pr["closed_at"] or pr["closed_at"] >= requested))
+              ]
+              if len(matches) != 1:
+                  return None
+              pr = matches[0]
+              if pr["state"] != "open" or pr["head"]["sha"] != run["head_sha"]:
+                  return None
+              return pr["number"]
+
+          def main():
+              repository = os.environ.get("GITHUB_REPOSITORY", "")
+              if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository) or ".." in repository:
+                  raise SystemExit(f"Invalid GITHUB_REPOSITORY: {repository!r}")
+              with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as source:
+                  event = json.load(source)
+              number = originating_pr(repository, event)
+              if number is None:
+                  print("No unique originating PR for this CI request.")
+                  return
+              remove_label(repository, number, event["workflow_run"])
+
+          if __name__ == "__main__":
+              main()
+          PY

@@ -8,19 +8,31 @@
 //! Adapted from SolidCraft's `crates/mcp` (see `ATTRIBUTION.md`).
 
 mod backend;
-mod failure;
+mod compact;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod design_check;
+mod failure;
+mod guide;
 pub mod live;
 mod server;
+pub mod timing;
 mod tools;
 
-pub use backend::{Backend, Headless, SAVE, SAVE_AS, Save, SaveAs, SavedProject, WINDOW_NAMESPACES, is_window_command};
+pub use backend::{
+    Backend, COMPARE_BOARD, Catalog, Headless, ProjectVersions, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS,
+    WINDOW_NAMESPACES, is_window_command,
+};
+pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
-pub use tools::{call_tool, tool_definitions};
+pub use timing::{TIMING_ENV, TimingSink};
+pub use tools::{EXECUTE_BATCH, MAX_BATCH_STEPS, MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
 
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod net_registry_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod timing_tests;

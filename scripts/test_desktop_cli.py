@@ -1,0 +1,51 @@
+"""Run the optional Mac CLI packaging path against simulated Apple tools."""
+
+from contextlib import redirect_stderr
+import io
+import os
+from pathlib import Path
+import runpy
+import shutil
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+
+@unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires native Bash")
+class MacCliTests(unittest.TestCase):
+    def test_only_accepted_zip_joins_verified_dmg(self):
+        package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["optional_macos_cli"]
+        for outcome in ("adhoc", "sign", "verify", "reject", "smoke", "accept"):
+            with self.subTest(outcome=outcome), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                resources, artifacts = work / "resources", work / "artifacts"
+                resources.mkdir()
+                artifacts.mkdir()
+                dmg = artifacts / "verified.dmg"
+                dmg.write_bytes(b"verified")
+                cli = work / "pcbcraft-cli"
+                cli.touch()
+                tools = work / "apple-tools.sh"
+                tools.write_text("""
+codesign() { [[ " $* " != *" --$OUTCOME "* ]]; }
+ditto() { printf 'submitted' > "${!#}"; }
+xcrun() { echo "simulated notarization"; }
+plutil() {
+  cat >/dev/null
+  if [[ "$2" == status && "$OUTCOME" != reject ]]; then echo Accepted; fi
+}
+spctl() { exit 1; }
+""", encoding="utf-8")
+                env = dict(BASH_ENV=str(tools), OUTCOME=outcome, APPLE_ID="test", APPLE_PASSWORD="test",
+                           APPLE_TEAM_ID="test", MACOS_SIGN_IDENTITY="-" if outcome == "adhoc" else "test")
+                failure = ValueError("smoke failed") if outcome == "smoke" else None
+                with patch.dict(os.environ, env), patch.dict(package.__globals__, smoke_cli=Mock(side_effect=failure)), \
+                        redirect_stderr(io.StringIO()) as warnings:
+                    package(work, artifacts, resources, cli, work / "standalone", "1")
+                self.assertEqual(dmg.read_bytes(), b"verified")
+                archive = artifacts / "standalone.zip"
+                if outcome == "accept":
+                    self.assertEqual(archive.read_bytes(), b"submitted")
+                else:
+                    self.assertFalse(archive.exists())
+                self.assertEqual(bool(warnings.getvalue()), outcome not in ("adhoc", "accept"))

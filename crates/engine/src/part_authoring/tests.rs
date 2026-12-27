@@ -20,6 +20,7 @@ fn fixture() -> (Catalog, Record, String) {
     part.packages.insert(
         "header".into(),
         Package {
+            model: None,
             name: "Header".into(),
             footprint: Reference { library: footprint.library.clone(), id: footprint.id.clone(), revision: footprint.revision },
             mapping: BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
@@ -29,6 +30,77 @@ fn fixture() -> (Catalog, Record, String) {
     let manifest = publishing::new_library("workshop", "Workshop", "MIT OR Apache-2.0").unwrap();
     (catalog, record, manifest)
 }
+/// Verify custom capacitor polarity requires `pcbcraft-part/8`, validates terminal IDs against
+/// the symbol, previews cleanly, and reverts in one undo step.
+#[test]
+fn a_format_capacitor_polarity_is_explicit_validated_and_undoable() {
+    use crate::library::parts::{CapacitorPolarity, POLARIZED_PART_FORMAT};
+    let (catalog, original, manifest) = fixture();
+    let mut session = Session::new(original.clone(), false).unwrap();
+    let Record::Part(mut part) = original.clone() else { panic!() };
+    assert_eq!(PartDefinition::read(&part.encode().unwrap()).unwrap().capacitor_polarity, None);
+    let mapped = |negative: &str| Some(CapacitorPolarity::Terminals { positive: "2".into(), negative: negative.into() });
+    part.capacitor_polarity = mapped("1");
+    assert!(part.validate().is_err(), "old format cannot carry new roles");
+    part.use_authored_format();
+    assert_eq!(part.format, POLARIZED_PART_FORMAT);
+    for negative in ["2", "absent"] {
+        let mut bad = part.clone();
+        bad.capacitor_polarity = mapped(negative);
+        assert!(Record::Part(bad).validate(&catalog).is_err());
+    }
+    session.replace(1, Record::Part(part)).unwrap();
+    let preview = session.prepare(&catalog, &manifest, 0, false, false).unwrap();
+    assert_eq!(preview.inspect()["record"]["capacitor_polarity"]["positive"], "2");
+    assert_eq!(PartDefinition::read(preview.documents().values().next().unwrap()).unwrap().capacitor_polarity, mapped("1"));
+    session.history(2, false).unwrap();
+    assert_eq!(session.record(), &original);
+}
+
+/// Verify custom capacitor polarity rejects non-two-terminal symbols and the bundled polarized
+/// capacitor while preserving terminal-existence checks on two-terminal symbols.
+#[test]
+fn capacitor_polarity_rejects_non_two_terminal_and_bundled_symbols() {
+    use crate::library::parts::CapacitorPolarity;
+    let (mut catalog, _, manifest) = fixture();
+    let part_with = |symbol: Reference, polarity: CapacitorPolarity| {
+        let Record::Part(mut part) = Record::new_part(symbol).unwrap() else { panic!() };
+        part.library = "workshop".into();
+        part.id = "custom-cap".into();
+        part.name = "Custom capacitor".into();
+        part.capacitor_polarity = Some(polarity);
+        part.use_authored_format();
+        part
+    };
+    let three_pin = Reference { library: "basic-components".into(), id: "header-3".into(), revision: 2 };
+    for polarity in [CapacitorPolarity::Terminals { positive: "1".into(), negative: "3".into() }, CapacitorPolarity::Unknown {}] {
+        let bad = part_with(three_pin.clone(), polarity);
+        assert!(Record::Part(bad).validate(&catalog).unwrap_err().contains("two-terminal symbol"));
+    }
+    let one_pin = Reference { library: "basic-components".into(), id: "test-point".into(), revision: 1 };
+    let bad_one = part_with(one_pin, CapacitorPolarity::Unknown {});
+    assert!(Record::Part(bad_one).validate(&catalog).unwrap_err().contains("two-terminal symbol"));
+
+    let bundled = Reference { library: "basic-components".into(), id: "capacitor-polarized".into(), revision: 1 };
+    for polarity in [CapacitorPolarity::Terminals { positive: "1".into(), negative: "2".into() }, CapacitorPolarity::Unknown {}] {
+        let bad = part_with(bundled.clone(), polarity);
+        assert!(Record::Part(bad).validate(&catalog).unwrap_err().contains("already defines its terminal roles"));
+    }
+
+    let two_pin = Reference { library: "basic-components".into(), id: "connector".into(), revision: 4 };
+    let missing = part_with(two_pin.clone(), CapacitorPolarity::Terminals { positive: "1".into(), negative: "9".into() });
+    assert!(Record::Part(missing).validate(&catalog).unwrap_err().contains("must name terminals on the exact symbol"));
+    for polarity in [CapacitorPolarity::Terminals { positive: "2".into(), negative: "1".into() }, CapacitorPolarity::Unknown {}] {
+        let good = part_with(two_pin.clone(), polarity);
+        Record::Part(good).validate(&catalog).unwrap();
+    }
+
+    let bad_three = part_with(three_pin, CapacitorPolarity::Terminals { positive: "1".into(), negative: "3".into() });
+    let docs = Documents::from([("library.json".into(), manifest), ("parts/custom-cap.json".into(), bad_three.encode().unwrap())]);
+    catalog.install("workshop", Arc::new(NativeSource::load(&docs).unwrap())).unwrap();
+    assert!(catalog.resolve_part(&bad_three.reference()).unwrap_err().contains("two-terminal symbol"));
+}
+
 /// Draft edits may be incomplete, but stale/identity changes and invalid publication are atomic.
 #[test]
 fn incomplete_mapping_stale_identity_and_publication_validation() {
@@ -425,4 +497,58 @@ fn removing_ratings_and_metadata_keeps_the_current_format() {
     assert_eq!(plain.format, CURRENT_PART_FORMAT);
     assert!(plain.terminal_ratings.is_empty());
     assert!(plain.description.is_none() && plain.keywords.is_empty() && plain.links.is_empty());
+}
+
+/// A package binds a loaded model, keeps its alignment through publication and reopening as
+/// format 7, and returns to format 6 once the binding is cleared. A missing record blocks publication.
+#[test]
+fn model_binding_is_authored_published_and_reopened() {
+    use crate::library::parts::{Alignment, BOUND_PART_FORMAT, ModelBinding, PointNm, RotationMdeg};
+    let (mut catalog, record, manifest) = fixture();
+    let bodies = publishing::new_library("bodies", "Bodies", "CC0-1.0").unwrap();
+    let model = json!({"format":"pcbcraft-model/1","library":"bodies","id":"header-body","revision":1,"name":"Header body","license":"CC0-1.0",
+        "source":{"kind":"original","reference":"pcbcraft","locator":"tests"},"redistribution":"allowed",
+        "geometry":{"kind":"step","sha256":"a".repeat(64),"size_bytes":2048}});
+    let documents = Documents::from([("library.json".into(), bodies), ("models/header-body.json".into(), model.to_string())]);
+    catalog.install("bodies", Arc::new(NativeSource::load(&documents).unwrap())).unwrap();
+    let field = ReferenceField::Model { package: "header".into() };
+    let body = Reference { library: "bodies".into(), id: "header-body".into(), revision: 1 };
+    assert!(record.select_reference(&field, Some(Reference { id: "missing".into(), ..body.clone() }), &catalog).is_err());
+    assert!(record.select_reference(&ReferenceField::Model { package: "gone".into() }, None, &catalog).is_err());
+
+    let mut session = Session::new(record.clone(), false).unwrap();
+    session.replace(1, session.record().select_reference(&field, Some(body.clone()), &catalog).unwrap()).unwrap();
+    assert_eq!(session.record().reference_field(&field).unwrap(), Some(body.clone()));
+    let mut aligned = session.record().clone();
+    let Record::Part(part) = &mut aligned else { panic!() };
+    let Some(ModelBinding::Library { alignment, .. }) = &mut part.packages.get_mut("header").unwrap().model else { panic!() };
+    *alignment = Alignment::new(PointNm { x_nm: 0, y_nm: 0, z_nm: -50_000 }, RotationMdeg { x: 0, y: 0, z: 90_000 }).unwrap();
+    session.replace(2, aligned).unwrap();
+    let Record::Part(draft) = session.record().clone() else { panic!() };
+    assert_eq!(draft.format, BOUND_PART_FORMAT);
+    // Choosing the same model again keeps the authored alignment.
+    assert_eq!(session.record().select_reference(&field, Some(body.clone()), &catalog).unwrap(), *session.record());
+
+    let prepared = session.prepare(&catalog, &manifest, 0, false, false).unwrap();
+    let reopened = PartDefinition::read(prepared.documents().values().next().unwrap()).unwrap();
+    assert_eq!((reopened.format.as_str(), &reopened.packages["header"].model), (BOUND_PART_FORMAT, &draft.packages["header"].model));
+    let mut published = Session::new(Record::Part(reopened), true).unwrap();
+    assert!(!published.dirty());
+    let cleared = published.record().select_reference(&field, None, &catalog).unwrap();
+    published.replace(1, cleared).unwrap();
+    let Record::Part(cleared) = published.record() else { panic!() };
+    assert_eq!((cleared.format.as_str(), &cleared.packages["header"].model), (CURRENT_PART_FORMAT, &None));
+
+    // No body needs no record, and clearing it leaves the package unbound.
+    let mut no_body = record.clone();
+    let Record::Part(part) = &mut no_body else { panic!() };
+    part.packages.get_mut("header").unwrap().model = Some(ModelBinding::NoBody {});
+    let no_body = Session::new(no_body, false).unwrap().record().clone();
+    no_body.validate(&Catalog::bundled()).unwrap();
+    let Record::Part(part) = no_body.select_reference(&field, None, &catalog).unwrap() else { panic!() };
+    assert_eq!((part.packages["header"].model.as_ref(), part.authored_format()), (None, CURRENT_PART_FORMAT));
+
+    // A bound record that is not loaded blocks publication and names the package.
+    let unavailable = Record::Part(draft);
+    assert!(unavailable.validate(&Catalog::bundled()).unwrap_err().contains("Package header 3D model"));
 }

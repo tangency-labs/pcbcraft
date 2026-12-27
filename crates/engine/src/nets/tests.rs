@@ -11,9 +11,11 @@ mod appearance;
 mod codec;
 mod numbering;
 mod pair_commands;
+mod pair_proposal;
 mod pairs;
 mod properties;
 mod reconciliation;
+mod removal_late;
 mod selection;
 
 /// All circuit authoring uses the same revision-checked command path as GUI and MCP.
@@ -34,6 +36,21 @@ fn circuit(count: usize, board: bool) -> (Session, Vec<Value>) {
         pins.push(json!({"symbol":session.project().unwrap().symbols().last().unwrap().id(),"terminal":"1"}));
     }
     (session, pins)
+}
+
+/// Expected ownership comes from the fixture's registered physical board or project UUID,
+/// independently of the production electrical-owner accessor used by the collector.
+fn fixture_scope(project: &crate::Project, board: bool) -> Scope {
+    let expected = if board {
+        let physical = project.board_target().expect("fixture must register a physical board");
+        assert_ne!(physical.board, project.id());
+        Scope { kind: ScopeKind::Board, id: physical.board }
+    } else {
+        assert!(project.board_target().is_none());
+        Scope { kind: ScopeKind::Schematic, id: project.id() }
+    };
+    assert_eq!(project.net_scope(), expected);
+    expected
 }
 
 /// Connect two exact terminal appearances, returning the new authored wire ID.
@@ -264,6 +281,8 @@ fn ambiguous_split_has_explicit_persisted_revision_checked_resolution() {
 
 /// A full registry survives folder/archive round trips; one extra record or a named edit
 /// requiring a new identity is refused without publishing a partial project transaction.
+/// Block preview and insertion both need the same new registry slot, so both must fail
+/// at capacity without changing the project, revision, undo/redo history or update preview.
 #[test]
 fn exhausted_registry_preserves_the_project_revision_history_and_update_preview() {
     assert_eq!(MAX_RECORDS, 4096);
@@ -303,6 +322,29 @@ fn exhausted_registry_preserves_the_project_revision_history_and_update_preview(
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
     assert_eq!(session.board_update_report(), report);
+
+    // Block preview must reconcile the same final candidate as an ordinary insertion.
+    let mut block = Session::default();
+    block.apply("project.new", &json!({})).unwrap();
+    apply(&mut block, crate::net_labels::ADD, json!({"name":"NEW_NET","style":"local","x_nm":0,"y_nm":0}));
+    let request = json!({"name":"Registry cap fixture","expected_revision":block.revision()});
+    let text = block.execute(crate::clipboard::blocks::CAPTURE, &request).unwrap()["block"].clone();
+    for dry_run in [true, false] {
+        let params = json!({"text":text,"x_nm":0,"y_nm":25_400_000,"dry_run":dry_run,"expected_revision":revision});
+        let refused = session.execute(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+
+        let refused = session.apply(crate::clipboard::blocks::INSERT, &params);
+        assert!(matches!(refused, Err(crate::CommandError::Unavailable(reason)) if reason == "Net identity registry is full."));
+        assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!(session.revision(), revision);
+        assert_eq!((session.undo.len(), session.redo.len()), (undo, redo));
+        assert_eq!(session.board_update_report(), report);
+    }
 }
 
 /// Named singleton records arise on authoring, survive renames, and become retired context when

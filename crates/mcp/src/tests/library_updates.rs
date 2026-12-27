@@ -15,7 +15,8 @@ use pcbcraft_engine::{
     library::{
         parts::Reference,
         sources::{
-            APPLY_ADOPTION, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD, PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, WHERE_USED,
+            APPLY_ADOPTION, APPLY_LOCAL_FOOTPRINT, APPLY_LOCAL_SYMBOL, AVAILABLE_REVISIONS, Documents, Key, Kind as NativeKind, LOAD,
+            PREVIEW_ADOPTION, PREVIEW_FOOTPRINT_REVISION, PREVIEW_LOCAL_FOOTPRINT, PREVIEW_LOCAL_SYMBOL, WHERE_USED,
             lifecycle::{self, Assertion, Policy, Provenance},
             symbol_digest,
         },
@@ -423,4 +424,133 @@ impl Editor for OpenEditor {
     fn run_window_command(&mut self, _: &str, _: &Value) -> Result<(), Failure> {
         Err(Failure::new(ErrorCode::Unavailable, "not a window command"))
     }
+}
+
+/// Local footprint preview and apply are discoverable in MCP and return their full change record even with inspect:false.
+#[test]
+fn local_footprint_preview_and_apply_return_change_record_with_inspect_false() {
+    let mut server = server();
+    for command in [PREVIEW_LOCAL_FOOTPRINT, APPLY_LOCAL_FOOTPRINT] {
+        let description = body(&call(&mut server, "describe_command", json!({"command":command})));
+        assert_eq!(description["id"], command);
+    }
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    let project = body(&call(&mut server, "inspect_project", json!({})));
+    let component = project["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let rev = project["revision"].as_u64().unwrap();
+    let assign = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": ASSIGN_FOOTPRINT,
+            "params": {
+                "component": component,
+                "library": "basic-components",
+                "definition": "resistor-0603",
+                "definition_revision": 4,
+                "mapping": {"1": "1", "2": "2"},
+                "expected_revision": rev,
+            }
+        }),
+    );
+    assert_ne!(assign["isError"], true, "{assign}");
+    let place = call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PLACE_ASSIGNED_FOOTPRINT,
+            "params": {"component": component, "x_nm": 0, "y_nm": 0, "expected_revision": rev + 1}
+        }),
+    );
+    assert_ne!(place["isError"], true, "{place}");
+    let mut draft = Item::new(Kind::Footprint).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let Primitive::Pad { pad } = primitive
+            && pad.number == "1"
+        {
+            pad.width_nm += 300_000;
+        }
+    }
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PREVIEW_LOCAL_FOOTPRINT,
+            "params": {"part_instance": component, "item": draft, "expected_revision": rev + 2},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["part_instance"], component);
+    assert!(preview["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+    assert!(preview["delta"].is_object());
+
+    let applied = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": APPLY_LOCAL_FOOTPRINT,
+            "params": {"part_instance": component, "item": draft, "expected_revision": rev + 2},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 3);
+    assert!(applied["local_footprint"]["library"].as_str().unwrap().starts_with("project-"));
+    assert!(applied["delta"].is_object());
+}
+
+/// Project-only symbol preview and apply are discoverable in MCP and return their full change record even with inspect:false.
+#[test]
+fn local_symbol_preview_and_apply_return_change_record_with_inspect_false() {
+    let mut server = server();
+    for command in [PREVIEW_LOCAL_SYMBOL, APPLY_LOCAL_SYMBOL] {
+        let description = body(&call(&mut server, "describe_command", json!({"command":command})));
+        assert_eq!(description["id"], command);
+    }
+    body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":false}})));
+    body(&call(&mut server, "execute", json!({"command":pcbcraft_engine::PLACE_RESISTOR,"params":{"x_nm":0,"y_nm":0,"expected_revision":1}})));
+    let project = body(&call(&mut server, "inspect_project", json!({})));
+    let component = project["project"]["components"][0]["id"].as_str().unwrap().to_owned();
+    let rev = project["revision"].as_u64().unwrap();
+    let resistor = pcbcraft_engine::library::basic_components().symbol("resistor").unwrap();
+    let mut draft = Item::from_symbol(resistor).unwrap();
+    for primitive in draft.objects.values_mut() {
+        if let Primitive::Pin { number, name, .. } = primitive
+            && number == "1"
+        {
+            *name = Some("IN".into());
+        }
+    }
+    let preview = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": PREVIEW_LOCAL_SYMBOL,
+            "params": {"instances": [component], "item": draft, "expected_revision": rev},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(preview["applied"], false);
+    assert_eq!(preview["instances"][0]["part_instance"], component);
+    assert!(preview["instances"][0]["local_part"].is_null());
+    assert_eq!(preview["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
+    assert!(preview["local_symbol"]["library"].as_str().unwrap().starts_with("project-"));
+    assert_eq!(preview["delta"]["changed_pin_count"], 1);
+
+    let applied = body(&call(
+        &mut server,
+        "execute",
+        json!({
+            "command": APPLY_LOCAL_SYMBOL,
+            "params": {"instances": [component], "item": draft, "expected_revision": rev},
+            "inspect": false,
+        }),
+    ));
+    assert_eq!(applied["applied"], true);
+    assert_eq!(applied["revision"], rev + 1);
+    assert!(applied["local_symbol"]["library"].as_str().unwrap().starts_with("project-"));
+    assert_eq!(applied["origin_symbol"], json!({"library":"basic-components","kind":"symbol","id":"resistor","revision":3}));
+    assert_eq!(applied["delta"]["changed_pin_count"], 1);
 }

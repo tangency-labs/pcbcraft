@@ -1,5 +1,6 @@
 //! A pending file operation belongs to the view that requested it.
 use super::Opened;
+use crate::board_outputs::AutoReview;
 use pcbcraft_engine::board::fabrication::review::{MAX_ZIP_BYTES, Package};
 use std::sync::{
     Arc, Weak,
@@ -12,8 +13,13 @@ type Completion = Result<Option<Arc<Opened>>, String>;
 struct Job {
     owner: crate::ViewId,
     binding: Weak<()>,
+    save: Option<AutoReview>,
     result: Receiver<Completion>,
 }
+
+/// A started worker not yet bound to a pane. Dropping it discards the worker's result.
+#[derive(Debug)]
+pub(super) struct Started(Receiver<Completion>);
 
 /// Keep the picker slot until the worker finishes, even if its pane is closed.
 #[derive(Debug, Default)]
@@ -39,6 +45,21 @@ impl Files {
         path: Option<std::path::PathBuf>,
         directory: Option<std::path::PathBuf>,
     ) -> Result<(), String> {
+        let started = self.start(ctx, path, directory, None)?;
+        self.adopt(started, owner, binding, None);
+        Ok(())
+    }
+
+    /// Start the worker without binding it to a pane, so a caller can refuse before changing the
+    /// workspace when the worker cannot start. Refuses while another job holds the slot; the slot
+    /// stays free until [`Self::adopt`].
+    pub(super) fn start(
+        &self,
+        ctx: &egui::Context,
+        path: Option<std::path::PathBuf>,
+        directory: Option<std::path::PathBuf>,
+        expected: Option<Arc<Vec<u8>>>,
+    ) -> Result<Started, String> {
         if self.busy() {
             return Err("Finish opening the current fabrication package first.".into());
         }
@@ -48,25 +69,42 @@ impl Files {
         std::thread::Builder::new()
             .name("fabrication-review".into())
             .spawn(move || {
-                let _ = send.send(native(path, directory.as_deref()));
+                let _ = send.send(native(path, directory.as_deref(), expected.as_deref().map(Vec::as_slice)));
                 ctx.request_repaint();
             })
             .map_err(|error| format!("Could not start opening the fabrication package: {error}"))?;
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (path, directory);
+            let _ = (path, directory, expected);
             let file = pick_zip(MAX_ZIP_BYTES as u32);
             wasm_bindgen_futures::spawn_local(async move {
                 let _ = send.send(browser(file).await);
                 ctx.request_repaint();
             });
         }
-        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), result });
+        Ok(Started(result))
+    }
+
+    /// Bind a worker to its pane. Only automatic reads have a link to a saved destination.
+    pub(super) fn adopt(&mut self, started: Started, owner: crate::ViewId, binding: &Arc<()>, save: Option<AutoReview>) {
+        self.0 = Some(Job { owner, binding: Arc::downgrade(binding), save, result: started.0 });
+    }
+
+    /// Leave a real worker result queued for the same tick as a project open.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn wait_for_ready_read(&mut self) -> Result<(), &'static str> {
+        let job = self.0.as_mut().ok_or("no pending read")?;
+        let completion = job.result.recv_timeout(std::time::Duration::from_secs(10)).map_err(|_| "reader did not finish")?;
+        assert!(matches!(completion, Ok(Some(_))));
+        let (send, result) = mpsc::sync_channel(1);
+        send.send(completion).map_err(|_| "could not queue read")?;
+        job.result = result;
         Ok(())
     }
 
-    /// Deliver at most one result. A switched, closed or replaced pane cannot adopt it.
-    pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, Completion)> {
+    /// Release the slot and deliver at most one result to a live pane. Keep the automatic
+    /// source for the caller to validate, even when the save no longer owns global status.
+    pub(super) fn poll(&mut self) -> Option<(crate::ViewId, Arc<()>, Option<AutoReview>, Completion)> {
         let job = self.0.as_ref()?;
         let completion = match job.result.try_recv() {
             Ok(result) => result,
@@ -74,13 +112,14 @@ impl Files {
             Err(TryRecvError::Disconnected) => Err("Opening the fabrication package stopped before it completed.".into()),
         };
         let job = self.0.take()?;
-        Some((job.owner, job.binding.upgrade()?, completion))
+        Some((job.owner, job.binding.upgrade()?, job.save, completion))
     }
 }
 
 /// Native paths, supplied by the picker or a live command, go through the same bounded reader.
 #[cfg(not(target_arch = "wasm32"))]
-fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>) -> Completion {
+/// Automatic review ignores a replacement instead of loading another run's package.
+fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>, expected: Option<&[u8]>) -> Completion {
     use std::io::Read;
     let Some(path) = path.or_else(|| {
         let mut dialog = rfd::FileDialog::new().set_title("Open fabrication ZIP").add_filter("Fabrication ZIP", &["zip"]);
@@ -98,6 +137,9 @@ fn native(path: Option<std::path::PathBuf>, directory: Option<&std::path::Path>)
     let name = path.file_name().map_or_else(|| "Fabrication ZIP".into(), |name| name.to_string_lossy().into_owned());
     let mut bytes = Vec::new();
     file.take(MAX_ZIP_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| error.to_string())?;
+    if expected.is_some_and(|capture| capture != bytes) {
+        return Ok(None);
+    }
     load(name, &bytes)
 }
 
@@ -123,7 +165,7 @@ fn open_zip_file(path: &std::path::Path) -> Result<std::fs::File, String> {
 /// The reader validates the archive and builds the plot from its actual member bytes.
 fn load(name: String, bytes: &[u8]) -> Completion {
     let package = Package::read(bytes).map_err(|error| format!("{name}: {error}"))?;
-    Ok(Some(Arc::new(Opened { name, package })))
+    Ok(Some(Arc::new(Opened::new(name, package))))
 }
 
 #[cfg(target_arch = "wasm32")]

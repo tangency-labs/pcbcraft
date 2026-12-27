@@ -7,6 +7,7 @@ use egui_kittest::{
 use pcbcraft_engine::library::{parts::PartLink, sources};
 use std::sync::Arc;
 mod browser;
+mod comparison;
 mod project;
 
 /// Real native records exercise browsing independently of starter identities.
@@ -24,6 +25,276 @@ fn fixture(width: f32) -> Harness<'static, PcbApp> {
     h.key_press(egui::Key::ArrowLeft);
     h.run();
     h
+}
+
+/// A kind row in the Browser tree opens from its named fold arrow to list its items by name,
+/// in name order and only for that kind; inspection reports the open kind row. Each item row
+/// publishes a named live target, and clicking it selects that item for Items and Preview,
+/// clears the search so the list shows it, and shows Preview in a narrow pane (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn browser_tree_lists_item_names_under_kind_rows() {
+    let mut h = fixture(1800.);
+    let initial_kind = h.state().views.active.library.as_ref().unwrap().kind;
+    h.state_mut().views.active.library.as_mut().unwrap().opened.insert("example-parts".into());
+    h.state_mut().automation.observing = true;
+    h.run();
+    let ctx = h.ctx.clone();
+    let kind_targets =
+        h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol"})).unwrap();
+    let names: Vec<_> = kind_targets["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect();
+    assert_eq!(names, ["library_tree:example-parts:symbol", "library_tree:example-parts:symbol:fold"], "{kind_targets}");
+    let arrow = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":"library_tree:example-parts:symbol:fold"})).unwrap();
+    let arrow = egui::pos2(arrow["x"].as_f64().unwrap() as f32, arrow["y"].as_f64().unwrap() as f32);
+    h.hover_at(arrow);
+    h.run();
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: arrow, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+        h.run();
+    }
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert_eq!(state.kind, initial_kind, "the arrow folds without selecting the kind");
+    assert_eq!(state.inspect()["tree_open_kinds"], json!([{"source":"example-parts","kind":"symbol"}]));
+    let names: Vec<String> = h
+        .get_all_by_role(egui::accesskit::Role::Button)
+        .filter_map(|node| node.accesskit_node().label())
+        .filter(|label| label.ends_with(" in Native Parts Demo") && !label.starts_with("Symbols") && !label.starts_with("Footprints"))
+        .filter(|label| !label.starts_with("Generic parts") && !label.starts_with("Orderable parts"))
+        .collect();
+    assert_eq!(
+        names,
+        ["4-pin header", "Four-terminal IC example", "Illustrative dual amplifier", "Resistor"].map(|name| format!("{name} in Native Parts Demo")),
+        "only symbols, ordered by name"
+    );
+
+    let handles =
+        h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":"library_tree:example-parts:symbol:item:"})).unwrap();
+    let target = "library_tree:example-parts:symbol:item:connector-4";
+    assert!(handles["handles"].as_array().unwrap().iter().any(|item| item["name"] == target && item["enabled"] == true), "{handles}");
+
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.compact = 0;
+    state.query = "no such item".into();
+    click(&mut h, "4-pin header in Native Parts Demo");
+    let state = h.state().views.active.library.as_ref().unwrap();
+    let selected = state.selected.as_ref().unwrap();
+    assert_eq!((selected.kind, selected.id.as_str(), state.kind, state.compact), (Kind::Symbol, "connector-4", 1, 2));
+    assert_eq!(state.query, "", "the search no longer hides the selected item");
+    assert_eq!(state.preview_key.as_ref(), Some(selected), "Preview follows the tree selection");
+    h.run();
+    let highlighted = |h: &Harness<'_, PcbApp>, label: &str| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    assert!(highlighted(&h, "4-pin header in Native Parts Demo"));
+    assert!(!highlighted(&h, "Symbols in Native Parts Demo"), "the open kind row hands its highlight to the item");
+}
+
+/// Collapse all branches also closes open kind rows; expand all opens sources only (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_collapse_all_closes_kind_rows() {
+    let h = fixture(1800.);
+    let app = h.state();
+    let mut state = State::default();
+    state.opened_kinds.insert(("example-parts".into(), 1));
+    app.library_tree_action(&mut state, chrome::TreeAction::ExpandAll);
+    assert!(state.opened.contains("example-parts"));
+    assert_eq!(state.opened_kinds.len(), 1, "expand all leaves kind rows as they were");
+    app.library_tree_action(&mut state, chrome::TreeAction::CollapseAll);
+    assert!(state.opened.is_empty() && state.opened_kinds.is_empty());
+}
+
+/// An in-memory native library `id` holding one original symbol per name. Equal names get
+/// distinct identities and file names, as publishing settles them.
+#[allow(clippy::unwrap_used)]
+fn symbol_library(id: &str, name: &str, names: &[String]) -> Arc<sources::NativeSource> {
+    use pcbcraft_engine::authoring::{Item, Kind as EditorKind, publishing};
+    let manifest = publishing::new_library(id, name, "MIT OR Apache-2.0").unwrap();
+    let mut documents = sources::Documents::from([("library.json".to_owned(), manifest.clone())]);
+    for (index, symbol) in names.iter().enumerate() {
+        let mut item = Item::new(EditorKind::Symbol).unwrap();
+        item.name = symbol.clone();
+        let mut prepared = publishing::prepare(Arc::new(item), &manifest, 0, None, false).unwrap();
+        if names[..index].contains(symbol) {
+            prepared = prepared.in_library(&sources::NativeSource::load(&documents).unwrap()).unwrap();
+        }
+        documents.extend(prepared.documents().clone());
+    }
+    Arc::new(sources::NativeSource::load(&documents).unwrap())
+}
+
+/// A Parts Library pane tall enough to draw every Browser row, with `source` installed and its
+/// Symbols kind row open, observing named targets.
+#[allow(clippy::unwrap_used)]
+fn tree_fixture(id: &str, source: Arc<sources::NativeSource>, height: f32) -> Harness<'static, PcbApp> {
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.session.install_library_source(id, source).unwrap();
+    app.place_library_workspace(&egui::Context::default(), Placement::Here).unwrap();
+    let state = app.views.active.library.as_mut().unwrap();
+    state.closed.insert("Built-in".into());
+    state.opened.insert(id.into());
+    state.opened_kinds.insert((id.into(), 1));
+    app.automation.observing = true;
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., height)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h
+}
+
+/// Names of the named live targets that start with `prefix`.
+#[allow(clippy::unwrap_used)]
+fn tree_targets(h: &mut Harness<'_, PcbApp>, prefix: &str) -> Vec<String> {
+    let ctx = h.ctx.clone();
+    let handles = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":prefix})).unwrap();
+    handles["handles"].as_array().unwrap().iter().map(|item| item["name"].as_str().unwrap().to_owned()).collect()
+}
+
+/// A kind row lists at most 500 item rows, however large the library, and names how many more
+/// the list has. A selected item beyond them leaves the highlight on its kind row (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_lists_at_most_500_items_per_kind() {
+    let names: Vec<String> = (0..505).map(|index| format!("Symbol {index:03}")).collect();
+    let mut h = tree_fixture("big", symbol_library("big", "Big", &names), 20_000.);
+    let rows = tree_targets(&mut h, "library_tree:big:symbol:item:");
+    assert_eq!(rows.len(), 500, "item rows stop at the limit");
+    assert!(h.query_by_label("5 more in Items").is_some());
+    assert!(h.query_by_label("Symbol 499 in Big").is_some() && h.query_by_label("Symbol 500 in Big").is_none(), "the first 500 by name");
+
+    let last = h.state().session.libraries().source_items("big").iter().find(|item| item.name == "Symbol 504").unwrap().key.clone();
+    let state = h.state_mut().views.active.library.as_mut().unwrap();
+    state.source = Some("big".into());
+    state.kind = 1;
+    state.selected = Some(last);
+    h.run();
+    assert_eq!(h.get_by_label("Symbols in Big").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the kind row keeps the highlight");
+}
+
+/// Two items with the same name both get a row and their own live target, and each target
+/// selects its own identity (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_keeps_items_with_the_same_name_apart() {
+    let mut h = tree_fixture("twins", symbol_library("twins", "Twins", &["Twin".to_owned(), "Twin".to_owned()]), 950.);
+    let ids: BTreeSet<String> = h.state().session.libraries().source_items("twins").iter().map(|item| item.key.id.clone()).collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(h.get_all_by_label("Twin in Twins").count(), 2);
+    let rows = tree_targets(&mut h, "library_tree:twins:symbol:item:");
+    assert_eq!(rows.iter().map(|name| name.rsplit(':').next().unwrap().to_owned()).collect::<BTreeSet<_>>(), ids);
+    for row in rows {
+        let ctx = h.ctx.clone();
+        let at = h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":row})).unwrap();
+        let pos = egui::pos2(at["x"].as_f64().unwrap() as f32, at["y"].as_f64().unwrap() as f32);
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+            h.run();
+        }
+        let selected = h.state().views.active.library.as_ref().unwrap().selected.as_ref().unwrap().id.clone();
+        assert!(row.ends_with(&format!(":{selected}")), "{row} selects {selected}");
+    }
+}
+
+/// Run `command` through the production live dispatcher with the endpoint's authority.
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn live(h: &mut Harness<'_, PcbApp>, command: &str, params: Value) -> Value {
+    let ctx = h.ctx.clone();
+    let answer = pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":command,"params":params}}),
+    );
+    let live = h.state().live_control.as_ref().unwrap();
+    let owner = live.automation_owner(false, live.current());
+    h.state_mut().automation.authorize(owner);
+    answer.unwrap_or_else(|error| panic!("{command}: {error}"))
+}
+
+/// Send `ui.click` on a named target and drive the raw-input hook until the input has retired.
+#[allow(clippy::panic)]
+fn click_named(h: &mut Harness<'_, PcbApp>, handle: &str) {
+    live(h, "ui.click", json!({"window":0,"target":{"handle":handle}}));
+    let ctx = h.ctx.clone();
+    for _ in 0..32 {
+        let mut input = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut input);
+        *h.input_mut() = input;
+        h.step();
+        let status = live(h, "ui.inspect", Value::Null);
+        if status["operation"]["state"] != "pending" {
+            assert_eq!(status["operation"]["state"], "completed", "ui.click {handle}: {status}");
+            h.run();
+            return;
+        }
+    }
+    panic!("ui.click {handle} did not retire");
+}
+
+/// An item whose native ID is `fold` keeps a live target apart from its kind row's fold arrow:
+/// each name resolves once, and named input selects the item and folds the kind independently
+/// (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_item_named_fold_stays_apart_from_the_kind_arrow() {
+    // Publishing assigns `item-…` IDs, so load the example header symbol under the ID `fold`.
+    let symbol = include_str!("../../../../examples/native-parts/symbols/connector-4.json");
+    assert_eq!(symbol.matches(r#""id": "connector-4""#).count(), 1);
+    let documents = sources::Documents::from([
+        ("library.json".to_owned(), pcbcraft_engine::authoring::publishing::new_library("fold-demo", "Fold demo", "MIT OR Apache-2.0").unwrap()),
+        ("symbols/fold.json".to_owned(), symbol.replace(r#""id": "connector-4""#, r#""id": "fold""#)),
+    ]);
+    let mut h = tree_fixture("fold-demo", Arc::new(sources::NativeSource::load(&documents).unwrap()), 950.);
+    let ids: Vec<String> = h.state().session.libraries().source_items("fold-demo").iter().map(|item| item.key.id.clone()).collect();
+    assert_eq!(ids, ["fold"], "the fixture names its symbol ID fold");
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.run();
+    let (item, arrow) = ("library_tree:fold-demo:symbol:item:fold", "library_tree:fold-demo:symbol:fold");
+    let names = tree_targets(&mut h, "library_tree:fold-demo:symbol");
+    assert_eq!(names, ["library_tree:fold-demo:symbol", arrow, item], "each target is published once");
+    for handle in [item, arrow] {
+        h.state_mut().automation_command(&ctx, "ui.at", &json!({"window":0,"handle":handle})).unwrap_or_else(|error| panic!("{handle}: {error}"));
+    }
+
+    click_named(&mut h, item);
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert_eq!(state.selected.as_ref().map(|key| (key.kind, key.id.as_str())), Some((Kind::Symbol, "fold")), "the item row selects the item");
+    assert!(state.opened_kinds.contains(&("fold-demo".to_owned(), 1)), "selecting the item leaves the kind open");
+
+    click_named(&mut h, arrow);
+    let state = h.state().views.active.library.as_ref().unwrap();
+    assert!(!state.opened_kinds.contains(&("fold-demo".to_owned(), 1)), "the arrow folds the kind");
+    assert_eq!(state.selected.as_ref().map(|key| key.id.as_str()), Some("fold"), "folding keeps the selected item");
+    assert!(tree_targets(&mut h, "library_tree:fold-demo:symbol:item:").is_empty(), "a folded kind publishes no item rows");
+}
+
+/// The tree reuses its sorted rows across frames until the catalog changes, then shows the
+/// changed library without a stale row (#619).
+#[test]
+#[allow(clippy::unwrap_used)]
+fn tree_rows_are_cached_until_the_catalog_changes() {
+    let names = |count: usize| (0..count).map(|index| format!("Part {index}")).collect::<Vec<_>>();
+    let mut h = tree_fixture("cached", symbol_library("cached", "Cached", &names(3)), 950.);
+    let rows = |h: &Harness<'_, PcbApp>| h.state().views.active.library.as_ref().unwrap().tree_cache.rows[&("cached".to_owned(), 1)].clone();
+    let first = rows(&h);
+    h.run();
+    assert!(Arc::ptr_eq(&first, &rows(&h)), "an unchanged catalog reuses the rows");
+    assert_eq!(first.len(), 3);
+
+    h.state_mut().session.install_library_source("cached", symbol_library("cached", "Cached", &names(4))).unwrap();
+    h.run();
+    assert_eq!(rows(&h).len(), 4, "a catalog change recomputes the rows");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().tree_cache.counts["cached"][1], 4);
+    assert!(h.query_by_label("Part 3 in Cached").is_some());
+}
+
+/// Tree counts follow the item list: each identity once, however many revisions it has (#619).
+#[test]
+fn tree_counts_each_identity_once() {
+    let catalog = sources::Catalog::bundled();
+    let items = catalog.source_items("bundled-basic-components");
+    let symbols: BTreeSet<_> = items.iter().filter(|item| item.key.kind == Kind::Symbol).map(|item| item.key.id.as_str()).collect();
+    let revisions = items.iter().filter(|item| item.key.kind == Kind::Symbol).count();
+    assert!(revisions > symbols.len(), "the bundled library has several revisions of one symbol");
+    assert_eq!(latest_counts(items)[1], symbols.len());
 }
 
 /// Click the real desktop ribbon action, inspect a non-empty shared check report, then close it.
@@ -76,19 +347,27 @@ fn check_library_ribbon_displays_duplicate_pad_without_edits() {
     assert_eq!(fs::read_to_string(root.path().join(path)).unwrap(), native);
 }
 
-/// Install a source with a renamed second revision (or only the first) and place its first
+/// Install a source with a renamed and redrawn second revision (or only the first) and place its first
 /// revision; returns the placed instance's checkbox label and its original name.
 #[allow(clippy::unwrap_used)]
 fn place_reviewable_symbol(app: &mut PcbApp, renamed: bool) -> (String, String) {
-    use pcbcraft_engine::authoring::{
-        Item as Draft, Kind as DraftKind,
-        publishing::{new_library, prepare},
+    use pcbcraft_engine::{
+        authoring::{
+            Action, Item as Draft, Kind as DraftKind, Primitive, Session as Editor,
+            publishing::{new_library, prepare},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::Point,
     };
     let manifest = new_library("review-demo", "Review demo", "MIT OR Apache-2.0").unwrap();
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let mut documents = first.documents().clone();
     if renamed {
-        let mut next = first.item().as_ref().clone();
+        let mut editor = Editor::new(first.item().as_ref().clone(), false).unwrap();
+        let body = Geometry::Circle { center: Point { x_nm: 0, y_nm: 0 }, radius_nm: 1_000_000 };
+        let primitive = Primitive::Graphic { graphic: Graphic { geometry: body, stroke_nm: 120_000, fill: Fill::None } };
+        editor.execute(0, Action::Insert { primitive }).unwrap();
+        let mut next = editor.snapshot().as_ref().clone();
         next.name = "GUI renamed symbol".into();
         let later = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
         documents.extend(later.documents().clone());
@@ -132,6 +411,19 @@ fn adoption_fixture() -> Harness<'static, PcbApp> {
     h
 }
 
+/// Browse into a pane that shows an Updates review replaces the review with the selected
+/// item at once, without **Back to Parts Library** first (#619).
+#[test]
+fn showing_an_item_replaces_an_open_updates_review() {
+    let (mut h, _, _) = adoption_review(false);
+    let key =
+        h.state().session.libraries().source_items("review-demo").iter().find(|item| item.key.kind == sources::Kind::Symbol).unwrap().key.clone();
+    h.state_mut().views.active.library.as_mut().unwrap().show_item(Some("review-demo".into()), Some(key.clone()));
+    h.run();
+    assert!(h.query_by_label("Available library revisions").is_none());
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().selected_key(), Some(&key));
+}
+
 /// The list state: one supported instance, nothing selected, and Preview unavailable.
 #[test]
 fn adoption_review_lists_instances_with_preview_disabled_until_selection() {
@@ -154,8 +446,31 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     click(&mut h, "Preview selected updates");
     h.get_by_label("Review selected updates");
     h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// A changed 3D model names its package, since a part can have several.
+#[test]
+fn adoption_review_names_the_package_of_a_changed_model() {
+    let report = json!({"changes":[{"reference":"U1","from":{"revision":1},"to":{"library":"demo","id":"part","revision":2},
+        "fields":[{"field":"model","package":"qfn48","before":"none","after":"demo/qfn48 r1"}],"drawing_changed":false}]});
+    // The app's fonts, which have the arrow, apply from the frame after they are set.
+    let mut h = Harness::new_ui_state(
+        move |ui, ready| {
+            if *ready {
+                super::adoption::show_changes(ui, &report);
+            } else {
+                pcbcraft_chrome::fonts::install(ui.ctx());
+                *ready = true;
+            }
+        },
+        false,
+    );
+    h.run();
+    h.get_by_label("U1: demo/part r1 → r2");
+    h.get_by_label("3D model, package qfn48: none → demo/qfn48 r1");
 }
 
 /// A source with no newer revision gives an explicit empty state and no reviewable rows.
@@ -519,6 +834,10 @@ fn mcp_mixed_views_detach_and_source_protection() {
     app.run_window_command(&ctx, "app.set_workspace", &json!({"view":other.0,"workspace":"symbol_editor"})).unwrap();
     assert!(app.views.view(other).unwrap().definition.is_some());
     assert!(app.views.view(root).unwrap().library.is_some());
+    let chips = app.view_chips();
+    assert_eq!(chips.len(), 2);
+    assert!(chips.iter().any(|chip| chip.id == root.0 && chip.title == "Parts Library"));
+    assert!(chips.iter().any(|chip| chip.id == other.0 && chip.active));
     app.run_window_command(&ctx, "view.detach", &json!({"view":root.0})).unwrap();
     assert_ne!(app.views.owner(root).unwrap(), app.views.main);
     app.run_window_command(&ctx, "view.dock", &json!({"view":root.0})).unwrap();
@@ -777,20 +1096,24 @@ fn preview_reserves_space_and_preserves_live_drag() {
 }
 
 /// Library content cannot paint over the shared pane tab, even though its background
-/// fills the pane. Closing uses the same host action as schematic/PCB panes.
+/// fills the pane. With the library open in both halves of a split, no rectangle filled with the
+/// workspace backdrop and narrower than the window (a docked card's frame, not the full-window
+/// fill) may cover the centre of either pane's tab header. Closing one pane uses the same host
+/// action as schematic/PCB panes and leaves the view unsplit.
 #[test]
 fn split_library_keeps_shared_headers_visible_and_usable() {
     let mut h = fixture(1800.);
     let id = h.state().views.active.id();
     h.state_mut().views.open_beside(id).unwrap();
     h.run();
+    crate::tests::hover_focused_header(&mut h);
     let headers: Vec<_> = h.query_all_by_label("Close view Parts Library").map(|n| n.rect()).collect();
     assert_eq!(headers.len(), 2);
     for header in headers {
         for s in &h.output().shapes {
             if let egui::Shape::Rect(r) = &s.shape {
                 assert!(
-                    !(r.fill == pcbcraft_chrome::Tokens::get().canvas
+                    !(r.fill == pcbcraft_chrome::Tokens::get().backdrop
                         && r.rect.width() < 1000.
                         && r.rect.intersect(s.clip_rect).contains(header.center())),
                     "workspace fill covers tab"
@@ -803,8 +1126,8 @@ fn split_library_keeps_shared_headers_visible_and_usable() {
     assert!(!h.state().views.is_split());
 }
 
-/// Source acquisition is an anchored Craft menu with full-width rows; dismissing
-/// or clicking future connections never opens a file picker or project modal.
+/// Source acquisition is an anchored Craft menu with full-width rows for native folders and
+/// bundles only; Git connections live under **Add connection +** with no disabled placeholders.
 #[test]
 fn add_library_uses_standard_menu_rows_and_dismissal() {
     let mut h = fixture(1800.);
@@ -816,8 +1139,9 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(folder.width() > 200. && (folder.width() - bundle.width()).abs() < 1., "folder={folder:?}, bundle={bundle:?}");
     assert!(folder.top() >= trigger.bottom() - 1.);
     assert!((folder.left() - bundle.left()).abs() < 1.);
-    assert!(h.get_by_label("Connect Git…").accesskit_node().is_disabled());
-    assert!(h.get_by_label("Connect remote catalog…").accesskit_node().is_disabled());
+    assert!(h.query_by_label("Connect Git…").is_none(), "Git moved out of Add library");
+    assert!(h.query_by_label("Git").is_none(), "Git moved out of Add library");
+    assert!(h.query_by_label("Connect remote catalog…").is_none(), "no disabled placeholder rows");
     h.key_press(egui::Key::Escape);
     h.run();
     assert!(h.query_by_label("Choose folder…").is_none());
@@ -830,6 +1154,8 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     h.get_all_by_label("Add library").last().unwrap().click();
     h.run();
     h.get_by_label("Choose folder…");
+    assert!(h.query_by_label("Connect Git…").is_none());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
     let report = h.state().dialog_report().expect("the menu is reported while open");
     assert_eq!((report.kind, report.dismiss.clone()), ("add_library", None));
     let refusal = crate::dialog_report::Blocker::Dialog(report).message("view.fit");
@@ -840,6 +1166,399 @@ fn add_library_uses_standard_menu_rows_and_dismissal() {
     assert!(h.state().dialog_report().is_none());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(h.state().session.inspect(), project);
+}
+
+/// **Add connection +** sits beside **Add library**, lists **Git** as the only available provider
+/// with no disabled placeholders, previews a fixture Git repository before saving, and exposes the
+/// saved connection in both the Library workspace and the Parts Catalog (#93).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn add_connection_connects_git_library_for_workspace_and_parts_catalog() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    fn git(root: &std::path::Path, empty_config: &std::path::Path, args: &[&str], input: &str) -> String {
+        let mut command = Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", empty_config)
+            .env("GIT_CONFIG_GLOBAL", empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "git {args:?} failed");
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(&empty_config, "").unwrap();
+    git(&remote, &empty_config, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Fixture Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-demo\"")
+        .replace("\"Generic resistor\"", "\"Git fixture resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &empty_config, &["add", "native"], "");
+    let tree = git(&remote, &empty_config, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &empty_config,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &empty_config, &["update-ref", "refs/heads/stable", &commit], "");
+
+    let mut h = fixture(1800.);
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache.clone()).unwrap()));
+    h.run();
+
+    git(&remote, &empty_config, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    // The ribbon shortcut remains beside Add library.
+    let add_lib = h.get_by_label("Add library").rect();
+    let add_conn = h.get_by_label("Add connection").rect();
+    assert!(add_conn.left() >= add_lib.right() - 1., "add_lib={add_lib:?}, add_conn={add_conn:?}");
+
+    // Add library no longer offers Git or disabled remote placeholders.
+    click(&mut h, "Add library");
+    assert!(h.query_by_label("Connect Git…").is_none());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run();
+
+    // Add connection + opens a provider choice with Git as the only provider.
+    let before_buttons: BTreeSet<String> =
+        h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
+    // The live-handle test exercises the Browser +; this path tests its ribbon shortcut.
+    click(&mut h, "Add connection");
+    let git_row = h.get_by_label("Git");
+    assert!(!git_row.accesskit_node().is_disabled());
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    let after_buttons: BTreeSet<String> = h.get_all_by_role(egui::accesskit::Role::Button).filter_map(|node| node.accesskit_node().label()).collect();
+    let added: Vec<String> = after_buttons.difference(&before_buttons).cloned().collect();
+    assert_eq!(added, vec!["Git".to_owned()], "Git must be the only provider in Add connection +");
+
+    // Choosing Git opens the shared connection setup flow at the Git form.
+    click(&mut h, "Git");
+    assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
+    let origin_text = remote.to_str().unwrap().to_owned();
+
+    // Invalid input stays in the form with entries preserved.
+    h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").focus();
+    h.run();
+    h.event(egui::Event::Text("https://user@example.invalid/repo".into()));
+    h.run();
+    click(&mut h, "Test & preview");
+    let start = std::time::Instant::now();
+    while h.query_by_label("Test & preview").is_none_or(|node| node.accesskit_node().is_disabled()) {
+        assert!(start.elapsed().as_secs() < 10);
+        h.step();
+    }
+    assert!(matches!(h.state().dialog, Dialog::AddConnection(_)));
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
+        Some("https://user@example.invalid/repo"),
+        "validation error must keep the entered repository"
+    );
+
+    let set_field = |h: &mut Harness<'_, PcbApp>, label: &str, value: &str| {
+        h.get_by_role_and_label(egui::Role::TextInput, label).focus();
+        h.run();
+        h.event(egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND });
+        h.run();
+        h.event(egui::Event::Text(value.to_owned()));
+        h.run();
+    };
+
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Test & preview").click();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if !h.state().library_sources.busy() && h.query_by_label("Connect").is_some() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
+    // Test & preview resolves the fixture repo and shows pre-save details before saving.
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    assert!(h.query_by_label("Library subfolder (optional)").is_none());
+    test_and_wait(&mut h);
+    assert!(h.state().library_sources.registered.is_empty(), "preview must not save before confirmation");
+    assert!(h.query_by_label("Fixture Git Parts (git-demo)").is_some());
+    assert!(h.query_by_label(&origin_text).is_some());
+    assert!(h.query_by_label(&commit).is_some());
+    assert!(
+        h.get_all_by_role(egui::accesskit::Role::Label)
+            .filter_map(|node| node.accesskit_node().value().or_else(|| node.accesskit_node().label()))
+            .any(|text| text.contains("Shared project files record this repository origin"))
+    );
+
+    // Back from preview returns to the form with entries preserved; Back from the form returns
+    // to the shared provider choice with Git as the only provider.
+    click(&mut h, "Back");
+    assert_eq!(
+        h.get_by_role_and_label(egui::Role::TextInput, "Repository URL or absolute path (no credentials)").accesskit_node().value().as_deref(),
+        Some(origin_text.as_str()),
+        "Back from preview must keep the entered repository"
+    );
+    click(&mut h, "Back");
+    h.get_by_label("Git");
+    assert!(h.query_by_label("Connect remote catalog…").is_none());
+    click(&mut h, "Git");
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    click(&mut h, "Advanced");
+    set_field(&mut h, "Branch (refs/heads/…) or tag (refs/tags/…)", "refs/heads/stable");
+    set_field(&mut h, "Library subfolder (optional)", "native");
+    test_and_wait(&mut h);
+
+    // Cancelling leaves existing registrations and catalog unchanged.
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert!(h.state().library_sources.registered.is_empty());
+    assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
+
+    // Connecting again and clicking Connect verifies the cache on a background worker and registers
+    // the source in Library workspace and Parts Catalog.
+    click(&mut h, "Add connection");
+    click(&mut h, "Git");
+    set_field(&mut h, "Repository URL or absolute path (no credentials)", &origin_text);
+    test_and_wait(&mut h);
+    h.get_by_label("Connect").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if !h.state().library_sources.busy() && matches!(h.state().dialog, Dialog::None) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+
+    // Library workspace shows the connected source, current revision, offline availability,
+    // and Refresh / Disconnect actions.
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts");
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+    assert!(!h.get_by_label("Refresh Git connection").accesskit_node().is_disabled());
+    assert!(!h.get_by_label("Disconnect Git connection").accesskit_node().is_disabled());
+
+    // Local edits to the cache file fail Refresh verification: the in-memory catalog entry stays
+    // loaded, and the header reports that its cache cannot reopen offline until re-verified.
+    let cache_file = std::fs::read_dir(&cache)
+        .unwrap()
+        .flatten()
+        .find(|entry| entry.file_name().to_str().is_some_and(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit())))
+        .unwrap()
+        .path();
+    let original_cache = std::fs::read(&cache_file).unwrap();
+    std::fs::write(&cache_file, "edited locally").unwrap();
+    let run_refresh = |h: &mut Harness<'_, PcbApp>| {
+        h.get_by_label("Refresh Git connection").click();
+        let start = std::time::Instant::now();
+        loop {
+            h.step();
+            if !h.state().library_sources.busy() {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git refresh");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+    run_refresh(&mut h);
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Loaded in memory; cache cannot reopen offline")).is_some());
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_none());
+
+    // Restoring the cache and Refreshing clears the unverified state, even if the remote is unreachable.
+    std::fs::write(&cache_file, &original_cache).unwrap();
+    let moved_remote = root.path().join("upstream-offline");
+    std::fs::rename(&remote, &moved_remote).unwrap();
+    run_refresh(&mut h);
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
+    std::fs::rename(&moved_remote, &remote).unwrap();
+
+    // Parts Catalog browses the exact same connected Git source.
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"schematic"})).unwrap();
+    h.run();
+    h.key_press(egui::Key::A);
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts").click();
+    h.run();
+    h.get_by_label("Git fixture resistor");
+
+    // Returning to Library workspace and disconnecting leaves the repository intact.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    h.get_by_role_and_label(egui::Role::Button, "Fixture Git Parts").click();
+    h.run();
+    click(&mut h, "Disconnect Git connection");
+    assert!(h.state().library_sources.registered.is_empty());
+    assert!(h.state().session.libraries().search("Git fixture resistor", Some(Kind::Part)).is_empty());
+    assert!(remote.join("native/library.json").is_file(), "disconnecting must leave the repository intact");
+}
+
+/// Saving a Git connection selects the new source in the initiating Library pane (even when a
+/// different pane is active in the main host), and if that initiating pane closed before Save
+/// completes, keeps the registration without changing another Library pane's selection.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn add_connection_selects_saved_source_in_initiating_library_pane_only() {
+    use crate::native_sources::connection::{Preview, PreviewOutcome, Provider, SaveOutcome, Staged};
+
+    let mut h = fixture(1800.);
+    let ctx = h.ctx.clone();
+    let main_view = h.state().views.active.id();
+    let detached_view = h.state_mut().place_library_view(&ctx, main_view, Placement::Window).unwrap();
+    let detached_host = h.state().views.owner(detached_view).unwrap();
+    // Main window shows Schematic while the detached window shows Parts Library.
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":main_view.0,"workspace":"schematic"})).unwrap();
+    h.run();
+
+    let docs = pcbcraft_engine::library::sources::Documents::from([
+        (
+            "library.json".into(),
+            include_str!("../../../../examples/native-parts/library.json")
+                .replace("\"parts-demo\"", "\"git-pane\"")
+                .replace("\"Native Parts Demo\"", "\"Pane Git Parts\""),
+        ),
+        (
+            "symbols/resistor.json".into(),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-pane\""),
+        ),
+    ]);
+    let source = Arc::new(pcbcraft_engine::library::sources::NativeSource::load(&docs).unwrap());
+    let locator = format!(
+        "{}{}",
+        crate::native_sources::git::PREFIX,
+        json!({
+            "selection": {"origin": "https://example.invalid/pane.git", "reference": "refs/heads/main", "folder": ""},
+            "commit": "a".repeat(40),
+            "object": "a".repeat(40),
+            "digest": "b".repeat(64)
+        })
+    );
+    let snapshot: pcbcraft_storage::library::git::Snapshot =
+        serde_json::from_str(locator.strip_prefix(crate::native_sources::git::PREFIX).unwrap()).unwrap();
+
+    // Case 1: Add connection opened while detached Library host is bound, then main host binding
+    // is restored (as detached_editor does) before Save finishes.
+    let main_host = h.state().views.main;
+    h.state_mut().bind_editor_host(detached_host);
+    h.state_mut().open_connection_flow(Some(Provider::Git));
+    h.state_mut().bind_editor_host(main_host);
+    let generation = h.state().session.libraries().generation();
+    if let Dialog::AddConnection(flow) = &mut h.state_mut().dialog {
+        assert_eq!(flow.view(), Some(detached_view));
+        flow.on_preview_outcome(PreviewOutcome::Ready(Box::new(Preview {
+            library_name: "Pane Git Parts".into(),
+            library_id: "git-pane".into(),
+            origin: "https://example.invalid/pane.git".into(),
+            folder: String::new(),
+            reference: "refs/heads/main".into(),
+            revision: "a".repeat(40),
+            item_count: 1,
+            shared_origin_note: "",
+            error: None,
+            staged: Staged::Git(crate::native_sources::git::StagedConnection::for_test(
+                snapshot.clone(),
+                locator.clone(),
+                "Pane Git Parts".into(),
+                generation,
+            )),
+        })));
+        flow.begin_save_for_test();
+    } else {
+        panic!("expected AddConnection dialog");
+    }
+    h.state_mut().finish_connection_save(
+        &ctx,
+        SaveOutcome::Ready { source_id: "git-pane-1".into(), source: source.clone(), locator: locator.clone(), generation },
+    );
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().views.view(detached_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()), Some("git-pane-1"));
+    assert!(h.state().views.view(main_view).and_then(|v| v.library.as_ref()).is_none());
+
+    // Case 2: Caption-menu route (Action::AddConnection) also captures the initiating detached
+    // Library pane, and closing that pane before Save keeps the registration without changing
+    // another open Library pane.
+    let other_view = h.state_mut().place_library_view(&ctx, main_view, Placement::Beside).unwrap();
+    h.state_mut().select_library_source(Some(other_view), "git-pane-1".into());
+    h.state_mut().bind_editor_host(detached_host);
+    h.state_mut().library_source_action(&ctx, Action::AddConnection, None, None).unwrap();
+    h.state_mut().bind_editor_host(main_host);
+    let generation = h.state().session.libraries().generation();
+    if let Dialog::AddConnection(flow) = &mut h.state_mut().dialog {
+        assert_eq!(flow.view(), Some(detached_view));
+    } else {
+        panic!("expected AddConnection dialog from Action::AddConnection");
+    }
+    // Close the initiating detached window before Save finishes.
+    h.state_mut().close_editor_host(detached_host, &ctx);
+    assert!(h.state().views.owner(detached_view).is_none());
+    let mut flow = crate::native_sources::connection::Flow::for_provider(Provider::Git).with_view(detached_view);
+    flow.on_preview_outcome(PreviewOutcome::Ready(Box::new(Preview {
+        library_name: "Pane Git Parts".into(),
+        library_id: "git-pane".into(),
+        origin: "https://example.invalid/pane.git".into(),
+        folder: String::new(),
+        reference: "refs/heads/main".into(),
+        revision: "a".repeat(40),
+        item_count: 1,
+        shared_origin_note: "",
+        error: None,
+        staged: Staged::Git(crate::native_sources::git::StagedConnection::for_test(snapshot, locator.clone(), "Pane Git Parts".into(), generation)),
+    })));
+    flow.begin_save_for_test();
+    h.state_mut().dialog = Dialog::AddConnection(Box::new(flow));
+    h.state_mut().finish_connection_save(&ctx, SaveOutcome::Ready { source_id: "git-pane-2".into(), source, locator, generation });
+    assert!(h.state().library_sources.registered.iter().any(|r| r.source == "git-pane-2"));
+    assert_eq!(
+        h.state().views.view(other_view).and_then(|v| v.library.as_ref()).and_then(|s| s.source.as_deref()),
+        Some("git-pane-1"),
+        "closing the initiating pane must not alter another Library pane's selection"
+    );
 }
 
 /// Read-only cameras own wheel and drag only over their canvas, remain independent,
@@ -1258,6 +1977,43 @@ fn delete_symbol_tooltip_names_the_refusal() {
     assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
 }
 
+/// **Delete footprint** is enabled for a selected footprint and names why it is not for a
+/// part draft with a package using it or no selection. Its tooltips start with the tool's
+/// name and never repeat a Delete part or Delete symbol tooltip (#707).
+#[cfg(any(unix, windows))]
+#[test]
+#[allow(clippy::unwrap_used, clippy::panic)]
+fn delete_footprint_tooltip_names_the_refusal() {
+    let (_temp, mut app, key) = crate::native_sources::items::tests::footprint_fixture();
+    assert_eq!(app.delete_item_refusal(DeleteTool::Footprint, true, true), None);
+    assert!(app.delete_item_refusal(DeleteTool::Symbol, true, true).unwrap().contains("Select a symbol"));
+    for (idle, editable) in [(false, true), (true, false)] {
+        let footprint = app.delete_item_refusal(DeleteTool::Footprint, idle, editable).unwrap();
+        assert!(footprint.starts_with("Delete footprint"), "{footprint}");
+        for other in [DeleteTool::Part, DeleteTool::Symbol] {
+            assert_ne!(Some(footprint), app.delete_item_refusal(other, idle, editable));
+        }
+    }
+    let mut record = pcbcraft_engine::part_authoring::Record::new_part(None).unwrap();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    let footprint = pcbcraft_engine::library::parts::Reference { library: key.library.clone(), id: key.id.clone(), revision: 1 };
+    part.packages.insert(
+        "default".into(),
+        pcbcraft_engine::library::parts::Package {
+            name: "Default".into(),
+            footprint,
+            mapping: Default::default(),
+            unconnected_pads: Vec::new(),
+            model: None,
+        },
+    );
+    let draft = app.library_editors.open_part(record, false, None).unwrap();
+    assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("part drafts"));
+    app.library_editors.close_part(draft, true).unwrap();
+    app.views.active.library.as_mut().unwrap().selected = None;
+    assert!(app.delete_item_refusal(DeleteTool::Footprint, true, true).unwrap().contains("Select a footprint"));
+}
+
 /// The New and Item ribbon tools still open what they did before the tools were addressed by
 /// group and index (#707). Library and Export open native file dialogs and are left out.
 #[cfg(any(unix, windows))]
@@ -1286,7 +2042,7 @@ fn ribbon_new_and_item_tools_open_their_documents() {
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Footprint)));
     let (message, _, _, parts) = opened("New generic part");
     assert_eq!((message, parts), (None, 1));
-    let (message, kind, published, _) = opened("Edit published item");
+    let (message, kind, published, _) = opened("Edit library item");
     assert_eq!((message, kind), (None, Some(pcbcraft_engine::authoring::Kind::Symbol)));
     assert!(published.is_some(), "Edit keeps the published identity");
     let (message, kind, published, _) = opened("Edit a copy under a new identity");
@@ -1310,4 +2066,241 @@ fn direct_library_navigation_replaces_an_old_library_notice() {
     assert!(h.state().views.active.library.is_some());
     assert_eq!(h.state().library_editors.notice(), None);
     assert!(h.query_by_label("Old library notice").is_none());
+}
+
+/// A live client names the folder for new, add and relocate, so no picker opens. The form's
+/// ID rules and the folder picker's rule still apply: a new or empty folder becomes the library itself
+/// and an occupied one is refused with nothing written. Calls without `path` keep the picker flow.
+#[test]
+fn library_source_path_creates_adds_and_relocates_without_a_picker() {
+    use pcbcraft_engine::authoring::publishing;
+    use std::time::{Duration, Instant};
+    let ctx = egui::Context::default();
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.place_library_workspace(&ctx, Placement::Here).unwrap();
+    let view = app.views.active.id().0;
+    let temp = tempfile::tempdir().unwrap();
+    let wait = |app: &mut PcbApp| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while (app.library_editors.publisher.busy() || app.library_sources.busy()) && Instant::now() < deadline {
+            app.poll_library_publication(&ctx);
+            app.poll_library_sources(&ctx);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(!app.library_editors.publisher.busy() && !app.library_sources.busy(), "library worker did not finish");
+    };
+    let source_at = |app: &PcbApp, path: &std::path::Path| {
+        app.library_sources.registered.iter().find(|r| r.path == path.to_str().unwrap()).map(|r| r.source.clone())
+    };
+    let run = |app: &mut PcbApp, params: Value| app.run_window_command(&ctx, "app.library_source", &params);
+
+    // New: an existing empty folder becomes the library root, with no subfolder. The name
+    // defaults to the folder name and the ID follows it, as the form does.
+    let made = temp.path().join("Agent Parts");
+    std::fs::create_dir(&made).unwrap();
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"license":"CC0-1.0"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    let made_source = source_at(&app, &made).expect("new library is registered");
+    let loaded = app.session.libraries().inspect();
+    let entry = loaded.as_array().unwrap().iter().find(|s| s["source"] == made_source.as_str()).unwrap();
+    assert_eq!((entry["library"].as_str(), entry["name"].as_str()), (Some("agent-parts"), Some("Agent Parts")));
+    let manifest = std::fs::read(made.join("library.json")).unwrap();
+
+    // New: a path that does not exist yet is created and becomes the library root.
+    let fresh = temp.path().join("fresh");
+    run(&mut app, json!({"view":view,"action":"new","path":fresh.to_str().unwrap(),"name":"Fresh parts","library_id":"fresh"})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &fresh).is_some());
+    assert!(fresh.join("library.json").is_file());
+
+    // The form's rules: a bad or taken ID writes nothing; an occupied folder is refused unchanged.
+    let other = temp.path().join("other");
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"Bad ID"})).is_err());
+    assert!(run(&mut app, json!({"view":view,"action":"new","path":other.to_str().unwrap(),"library_id":"agent-parts"})).is_err());
+    assert!(!other.exists());
+    run(&mut app, json!({"view":view,"action":"new","path":made.to_str().unwrap(),"library_id":"again"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    assert_eq!(std::fs::read(made.join("library.json")).unwrap(), manifest);
+    assert_eq!(app.library_sources.registered.len(), 2);
+    let occupied = temp.path().join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    std::fs::write(occupied.join("notes.txt"), "keep").unwrap();
+    app.library_editors.notice = None;
+    run(&mut app, json!({"view":view,"action":"new","path":occupied.to_str().unwrap(),"library_id":"occupied"})).unwrap();
+    wait(&mut app);
+    assert!(app.library_editors.notice.is_some());
+    let left: Vec<_> = std::fs::read_dir(&occupied).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(left, ["notes.txt"]);
+    assert_eq!(std::fs::read_to_string(occupied.join("notes.txt")).unwrap(), "keep");
+    assert!(source_at(&app, &occupied).is_none());
+    assert_eq!(app.library_sources.registered.len(), 2);
+
+    // Add registers an existing library folder named by path.
+    let shelf = temp.path().join("shelf");
+    pcbcraft_storage::library::publishing::create(&shelf, &publishing::new_library("shelf", "Shelf", "MIT OR Apache-2.0").unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":shelf.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(source_at(&app, &shelf).is_some());
+
+    // Add with a path naming an empty folder keeps the load error: no Create library here
+    // form opens for a live client, and nothing is written or registered.
+    let empty = temp.path().join("empty");
+    std::fs::create_dir(&empty).unwrap();
+    run(&mut app, json!({"view":view,"action":"add","path":empty.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert!(matches!(app.dialog, Dialog::None));
+    assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+    assert!(source_at(&app, &empty).is_none());
+
+    // Relocate points the same registration at a moved copy.
+    let moved = temp.path().join("moved");
+    pcbcraft_storage::library::publishing::create(&moved, &String::from_utf8(manifest).unwrap()).unwrap();
+    run(&mut app, json!({"view":view,"action":"relocate","source":made_source,"path":moved.to_str().unwrap()})).unwrap();
+    wait(&mut app);
+    assert_eq!(source_at(&app, &moved), Some(made_source.clone()));
+    assert!(source_at(&app, &made).is_none());
+
+    // Path rules: absolute only, only for new/add/relocate; metadata only for new with a path.
+    let count = app.library_sources.registered.len();
+    for params in [
+        json!({"view":view,"action":"add","path":"relative/folder"}),
+        json!({"view":view,"action":"refresh","source":made_source,"path":moved.to_str().unwrap()}),
+        json!({"view":view,"action":"new","name":"No path"}),
+        json!({"view":view,"action":"add","path":shelf.to_str().unwrap(),"license":"MIT"}),
+    ] {
+        assert!(run(&mut app, params.clone()).is_err(), "{params}");
+    }
+    assert_eq!(app.library_sources.registered.len(), count);
+
+    // Without path the picker flow is unchanged.
+    run(&mut app, json!({"view":view,"action":"new"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::NewLibrary(_)));
+    app.dialog = Dialog::None;
+    run(&mut app, json!({"view":view,"action":"add"})).unwrap();
+    assert!(matches!(app.dialog, Dialog::AddLibrary(None)));
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn basic_components_starts_with_complete_chip_parts() {
+    let mut h = fixture(1800.);
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+    for family in ["resistor", "capacitor"] {
+        for size in ["0402", "0603", "0805", "1206"] {
+            h.get_by_label(&format!("Generic part basic-components/smd-{family}-{size} r1"));
+        }
+    }
+    click(&mut h, "Native Parts Demo");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, 0);
+    click(&mut h, "Built-in");
+    click(&mut h, "Basic components");
+    assert_eq!(h.state().views.active.library.as_ref().unwrap().kind, kind_index(Kind::Part));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn library_header_matches_git_identity_before_reporting_offline_cached() {
+    use crate::native_sources::git::{CacheLease, PREFIX};
+    use pcbcraft_storage::library::git::{Selection, fetch};
+    use std::sync::atomic::AtomicBool;
+
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(&empty_config, "").unwrap();
+    let run_git = |args: &[&str]| {
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let output = command
+            .current_dir(&remote)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .env("GIT_AUTHOR_NAME", "Fixture")
+            .env("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Fixture")
+            .env("GIT_COMMITTER_EMAIL", "fixture@example.invalid")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+    run_git(&["init", "--quiet", "--template="]);
+    for (rel, text) in [
+        ("library.json", include_str!("../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../examples/native-parts/parts/resistor.json")),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    run_git(&["add", "."]);
+    run_git(&["commit", "-q", "-m", "Initial"]);
+    run_git(&["branch", "-M", "stable"]);
+
+    let selection = Selection { origin: remote.to_str().unwrap().into(), reference: "refs/heads/stable".into(), folder: "native".into() };
+    let cancel = AtomicBool::new(false);
+    let (_, snapshot) = fetch(&cache, selection, None, &cancel, |_| {}).unwrap();
+    let commit = snapshot.commit.clone();
+    std::fs::remove_dir_all(&remote).unwrap();
+
+    let locator = format!("{PREFIX}{}", serde_json::to_string(&snapshot).unwrap());
+    let saved = json!([{"source": "git-shared", "path": locator, "name": "Native Parts Demo"}]).to_string();
+
+    let mut app = PcbApp { library_sources: crate::native_sources::Sources::restore(Some(saved)), ..Default::default() };
+    app.set_git_test_cache(cache.clone());
+    app.set_git_cache_lease(Some(CacheLease::open(cache).unwrap()));
+    // Load a live non-Git source under the same ID before startup completes.
+    let live_docs = pcbcraft_engine::library::sources::Documents::from([
+        ("library.json".into(), json!({"format":"pcbcraft-library/1","id":"live-temp","name":"Live Temp Library","license":"MIT"}).to_string()),
+        (
+            "symbols/resistor.json".into(),
+            include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("native-parts-demo", "live-temp"),
+        ),
+    ]);
+    app.session.execute(pcbcraft_engine::library::sources::LOAD, &json!({"source": "git-shared", "documents": live_docs})).unwrap();
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": view, "workspace": "library"})).unwrap();
+    h.state_mut().views.active.library.as_mut().unwrap().source = Some("git-shared".into());
+    h.run();
+
+    // The live occupant is displayed without falsely attributing "Available offline (cached)"
+    // to the saved Git snapshot.
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_none());
+    assert!(h.query_by_label("Loaded in session").is_some());
+    assert!(h.query_by_label(&format!("Saved Git connection: Revision {commit} (refs/heads/stable) · Superseded by live source")).is_some());
+
+    // Removing the live occupant via the engine lets the saved Git snapshot restore offline, and
+    // only then does the header report it as "Available offline (cached)".
+    h.state_mut().session.execute(pcbcraft_engine::library::sources::REMOVE, &json!({"source": "git-shared"})).unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if !h.state().library_sources.busy() && h.state().session.libraries().has_available_source("git-shared") {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for offline restore after live occupant removal");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(h.query_by_label(&format!("Revision {commit} (refs/heads/stable) · Available offline (cached)")).is_some());
 }

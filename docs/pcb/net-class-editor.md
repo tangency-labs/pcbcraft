@@ -4,7 +4,8 @@
 views. Classes belong to the project, so schematic-only authoring does not need
 a physical board, footprint, stackup or material catalog. The form uses the
 [existing catalog](../formats/net-classes.md), [assignments](../formats/net-class-assignments.md) and
-[dimensional resolver](../formats/net-class-consumers.md); it adds no saved vocabulary.
+[dimensional resolver](../formats/net-class-consumers.md). Its only saved vocabulary
+beyond them is the optional [class thermal settings](../formats/net-classes.md#class-thermal-settings).
 
 On **Class definitions**, choose an existing definition or **New class**, enter its
 name, and check the dimensions the class should contribute. Hard limits and routing
@@ -15,6 +16,19 @@ class authors that value. Inputs accept the shared length syntax, including expl
 `mil` and `in` suffixes. Untouched fields retain their exact nanometres even when
 the selected display unit rounds the text. **Save class** creates or updates one
 stable class identity in one undoable transaction.
+
+Routing, zone refill, clearance queries and DRC honor
+[class-to-class copper spacing](../formats/net-classes.md#class-to-class-clearance)
+set with `clearance_to`. A 6 mm minimum between A and B works in both directions
+without raising A-to-A or B-to-B spacing. Stricter applicable limits still win.
+After changing or undoing a rule, refill the zones to update their copper.
+
+**Zone connections** sets how pads of the class's nets join zones of their net:
+**Pad connection** (Thermal, Solid or None), **Thermal relief gap** and **Thermal
+spoke width**. As with dimensions, check a row to give the class an opinion; an
+unchecked row reads **Not specified** and leaves each zone's own setting in force.
+Pad and footprint overrides still win over the class. Saving invalidates the
+current pour; zones and their outlines are not changed.
 
 Select a schematic wire or net label, or PCB tracks/vias, and use **Net rules…**
 in Properties to open **Effective net rules**. Alternatively, search the chooser for a
@@ -38,6 +52,10 @@ UUIDs and definition revisions. Equal hard limits are labelled **Matches built-i
 individual source names in the tooltip and Details. They define one bound,
 rather than adding their values. An explicit
 class preference replaces the baseline even when their values match.
+When an assigned class has thermal settings, a **Zone connections** table shows
+the agreed value and the classes it comes from, **Zone setting** where no class
+has an opinion, and **Classes disagree** under a conflict notice where assigned
+classes differ, in which case each zone's own setting applies.
 **Saved assignment origins** shows the net identities retained through topology
 reconciliation. These are the same
 sources available through `nets.inspect_classes`, `net_classes.resolve` and the
@@ -66,8 +84,8 @@ Bare pins, free unnamed wire/copper groups and selections spanning distinct nets
 cannot provide one assignment target. Conflicting physical copper and accepted
 memberships spanning a pending logical split also refuse selection-based
 assignment. A current net can still be chosen explicitly. Repeated-instance and
-board-transfer qualification belongs to #307; advanced electrical, relationship
-and pour/thermal intent belongs to #304–#306.
+board-transfer qualification belongs to #307; advanced electrical and relationship
+intent belongs to #305–#306, and required/prohibited pour policy to #304.
 
 The Geometry column marks the measured span beside each dimension: copper-to-copper
 and copper-to-edge gaps, track width, radial annular ring, via outside diameter and
@@ -117,4 +135,84 @@ explains when fewer than two active unpaired nets are available.
 leaves both nets intact. Cancel discards the draft, and Undo restores the exact
 previous relationship. The [MCP commands](../automation/board-commands.md#differential-pairs) use the same
 validation and history. This records intent only: no pair classes, suffix
-inference, split/merge repair or differential routing are applied.
+inference, split/merge repair or differential routing are applied. MCP can route
+a saved pair's tracks with [`pcb.route_pair`](route-planning.md#differential-pairs).
+
+Choose **Review pair suggestions… → Build review list** to inspect current
+names without creating pairs or persistent net IDs. The defaults match `_P`/`_N`,
+`+`/`-` and `_DP`/`_DN` exactly, including case. **Use custom suffixes** replaces
+those defaults with one literal positive/negative suffix pair (1–32 Unicode
+code points, trimmed, control-free, non-overlapping). Local labels and ports
+match within the same sheet occurrence; global names can match across sheets,
+and identical spellings on the same hierarchical nets count as one match. Each
+result shows the exact labels to select in the pair form, even when a different
+spelling matched the suffix. The list shows proposed polarity and explains
+skipped nets, such as a missing partner, ambiguous name, or an existing pair.
+The review builds incrementally in the background, stays cancellable via **Back
+to pairs**, and is discarded when the project revision changes. To keep a
+suggestion, return to the pair form and create it explicitly; there is no bulk
+Apply action.
+
+## Matching groups
+
+Open **Analyze → Matching Groups** in the PCB editor, or **Analyze → Rules →
+Matching groups…** in either editor when the project has a board. The window
+edits the board's [length-matching groups](../formats/matching-groups.md), for
+example a MIPI CSI interface whose clock pair and data-lane pairs must match
+within a tolerance.
+
+The left column lists the groups with their report status: **Pass**, **Fail** or
+**Incomplete**, with the selected group's **Report** below the list. Select a
+group to edit it, or use **New group**. **Remove group** removes the group, not
+its nets or pairs.
+
+The group's setup fills the right column, in the order a group is built, so two
+nets can be picked and applied without scrolling, and the setup and the report
+are both in view when the window opens at 1280 × 800. Each column scrolls on
+its own, and the window opens scrolled to the top. A narrow window stacks the
+list, the setup and the report in one scrolling column. Enter the group's name, then
+add members with **Add net** or **Add pair**; **Filter choices** narrows both
+lists by name or UUID. Both lists leave out the draft's members before they are
+limited to 50 entries. The net list shows active nets that belong to no
+differential pair, so a pair's nets are matched through the pair. The selected
+members are listed below the choosers; select one and use **Remove member** to
+drop it. Members are named by their net or pair name, including nets added
+since the last Apply. Signal-path members are listed and can be removed, but are added
+through the [`matching_groups` commands](../formats/matching-groups.md#commands).
+
+Below the members, **Tolerance** uses the display length unit; a value can also
+name its unit, such as `0.5 mm` or `20 mil`. An unchanged value keeps its stored
+nanometres. **Compare to** defaults to **Longest member** (`absolute`). Choose
+**Reference member** (`relative_to_reference`) to show **Reference** and pick
+that member; going back to **Longest member** clears the reference and hides
+the chooser again. A group saved with a reference under the longest-member
+basis shows **Reference** so it can be cleared. **Limit pair skew** and **Max
+skew** appear only while the group lists a pair; a limit stored on a group
+without pairs is kept.
+
+The **Report** table under the group list shows each member's kind, routed length,
+deviation from the target, a status of **Pass**, **Fail**, **Not measured**,
+**Not judged** or, for members added since the last Apply, **Not applied**,
+and, while the group lists a pair, each pair's own skew. The values and the
+**(reference)** mark are those of the saved group, so a changed tolerance,
+limit or reference shows only after Apply; a note above the table says so while
+the draft differs. Hover over a row, or select it, to read what failed and the
+measurement reasons. All values come from
+[`pcb.matching_group_report`](../formats/matching-groups.md#evaluating-groups).
+Columns widen to fit their values; a narrow window scrolls the table sideways
+rather than shortening them. The window does not highlight copper on the
+canvas.
+
+**Apply** and **Remove group** each run one revision-checked
+`matching_groups.create`, `matching_groups.update` or `matching_groups.remove`
+command as one Undo step, prepared on the same background worker live MCP uses.
+The window then reloads with a fresh report and keeps the group selected. An
+engine refusal, such as a reference basis without a reference, is shown in the
+window and keeps the draft. **Discard changes** restores the stored group, and
+group selection waits until the draft is applied or discarded. When the board
+changes elsewhere, an unchanged window reloads; a changed draft can no longer
+apply, and **Discard changes** stays available to drop it and reload. If the
+board changes while **Apply** is being prepared, the preparation is cancelled and
+**Discard changes** becomes available once the cancelled job has finished.
+**Matching Groups** on the Analyze ribbon is disabled while a file job is
+running.

@@ -132,7 +132,11 @@ impl Project {
             let id = match active.get(&index) {
                 Some(&id) => id,
                 None => {
+                    // Seeded by its own pad, so other promoted nets do not change this ID (#1110).
+                    let seed = serde_json::to_vec(&anchor).map_err(|error| CommandError::Unavailable(format!("imported net identity: {error}")))?;
+                    let scope = crate::id_entropy::SeededScope::new(&[b"kicad-board-net", self.id.as_bytes(), &seed]);
                     let id = allocate(registry.records.len(), &mut ids)?;
+                    drop(scope);
                     Arc::make_mut(&mut registry.records).push(graph.networks[index].record(id, Some(&anchor)).map_err(CommandError::InvalidParams)?);
                     active.insert(index, id);
                     id

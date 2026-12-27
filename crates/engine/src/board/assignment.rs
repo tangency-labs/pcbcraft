@@ -340,13 +340,16 @@ impl Session {
             mapping: super::parse_mapping(&params["mapping"]).ok_or_else(|| CommandError::InvalidParams("invalid terminal-to-pad mapping".into()))?,
         };
         let key = assignment.key();
-        let definition = project
-            .assignment_definition(&key)
-            .cloned()
-            .or_else(|| definition::basic_components(&assignment.definition).filter(|d| d.key() == key))
-            .or_else(|| self.libraries.footprint(&key.0, &key.1, key.2))
+        let definition =
+            project.assignment_definition(&key).cloned().or_else(|| definition::basic_components(&assignment.definition).filter(|d| d.key() == key));
+        if let Some(definition) = definition {
+            return self.assign_native_footprint(assignment, definition);
+        }
+        let definition = self
+            .libraries
+            .footprint(&key.0, &key.1, key.2)
             .ok_or_else(|| CommandError::InvalidParams("unavailable footprint identity/revision".into()))?;
-        self.assign_native_footprint(assignment, definition)
+        self.assign_footprint_from(assignment, definition, true)
     }
 
     /// Validate a typed native assignment without imposing the public command-array cap.
@@ -355,6 +358,15 @@ impl Session {
         &mut self,
         assignment: Assignment,
         definition: Arc<definition::FootprintDefinition>,
+    ) -> Result<(), CommandError> {
+        self.assign_footprint_from(assignment, definition, false)
+    }
+
+    fn assign_footprint_from(
+        &mut self,
+        assignment: Assignment,
+        definition: Arc<definition::FootprintDefinition>,
+        catalog: bool,
     ) -> Result<(), CommandError> {
         let project = self.open_project()?;
         let component = assignment.component;
@@ -402,13 +414,17 @@ impl Session {
             }
             crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
         }
-        self.change(next)?;
-        Ok(())
+        if catalog { self.change_from_catalog(next) } else { self.change(next) }
     }
 
     /// Create one placement from a pinned assignment in one undo step. Source availability is
     /// irrelevant; duplicate placement, stale revisions and out-of-range positions leave it intact.
     /// Pending desired choices must be accepted before they can create physical geometry.
+    /// Optional `rotation` (counterclockwise degrees, default 0) and `side` (`front`, the
+    /// default, or `back`) set the final pose, so a part need not be rotated afterward. The
+    /// placement is refused, leaving the project unchanged, when its pads would join two nets
+    /// through existing copper or other pads: the same rule `pcb.set_footprint_transform`
+    /// applies to a move, so placement cannot create a short that the next move is refused for.
     pub(crate) fn place_assigned_footprint(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let project = self.open_project()?;
@@ -425,16 +441,177 @@ impl Session {
             return Err(CommandError::Unavailable("Apply the reviewed package update before placing this component.".into()));
         }
         let position = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        let footprint = assignment.footprint(self.next_object_id()?, position);
+        let mut footprint = assignment.footprint(self.next_object_id()?, position);
+        footprint.rotation = match params.get("rotation").map(Value::as_u64) {
+            None => 0,
+            Some(Some(degrees)) if degrees < 360 => degrees as u16,
+            Some(_) => return Err(CommandError::InvalidParams("rotation must be a whole-degree orientation from 0 through 359".into())),
+        };
+        footprint.bottom = match params.get("side").map(Value::as_str) {
+            None | Some(Some("front")) => false,
+            Some(Some("back")) => true,
+            Some(_) => return Err(CommandError::InvalidParams("side must be front or back".into())),
+        };
+        let placed = std::collections::BTreeSet::from([format!("footprint-{}", footprint.id)]);
         let mut next = project.clone();
         Arc::make_mut(&mut next.board).append(footprint).map_err(|e| CommandError::InvalidParams(e.into()))?;
+        refuse_placement_short(&next, &placed)?;
         self.change(next)?;
         Ok(())
+    }
+
+    /// Commit a group placement built by [`Session::preview_footprint_placement`] in one undo
+    /// step. Unlike the disposable preview, the commit refuses a candidate whose new pads would
+    /// join two nets, with the same rule as a footprint move; the project is then unchanged.
+    pub(crate) fn place_assigned_footprints(&mut self, params: &Value) -> Result<(), CommandError> {
+        let candidate = self.preview_footprint_placement(params)?;
+        let existing = self.open_project()?.board.footprints.len();
+        // Placement IDs are allocated above every existing one, so the new footprints follow.
+        let placed = candidate.board.footprints.iter().skip(existing).map(|footprint| format!("footprint-{}", footprint.id)).collect();
+        refuse_placement_short(&candidate, &placed)?;
+        self.change((*candidate).clone())?;
+        Ok(())
+    }
+}
+
+/// Refuse a placement candidate when the islands touching the `placed` footprints (by
+/// footprint ID) join two nets, naming the first two. Islands without new pads are ignored, so
+/// shorts elsewhere on the board do not block placement. Fails closed if the copper geometry
+/// cannot be evaluated. Shared by every command that creates a footprint placement.
+pub(crate) fn refuse_placement_short(candidate: &Project, placed: &std::collections::BTreeSet<String>) -> Result<(), CommandError> {
+    match super::track::short_for_copper_edit(candidate, &std::collections::BTreeSet::new(), placed).map_err(CommandError::InvalidParams)? {
+        Some(join) => Err(join.refuse(|a, b| format!("this placement would connect nets {a} and {b}"), &super::track::RouteIndex::new())),
+        None => Ok(()),
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+/// The free space between neighbouring footprints' bounds in a group placement.
+const GROUP_GAP_NM: i64 = 2_000_000;
+
+/// A footprint's local extent around its origin, which it always contains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Bounds {
+    min_x: i64,
+    max_x: i64,
+    min_y: i64,
+    max_y: i64,
+}
+
+impl Bounds {
+    /// Grow the bounds to contain `point`.
+    fn include(self, point: Point) -> Self {
+        Self {
+            min_x: self.min_x.min(point.x_nm),
+            max_x: self.max_x.max(point.x_nm),
+            min_y: self.min_y.min(point.y_nm),
+            max_y: self.max_y.max(point.y_nm),
+        }
+    }
+
+    /// Grow the bounds to contain a square of half-side `half_nm` around `point`: the ink of a
+    /// stroke centred on that point. A non-positive `half_nm` includes just the point.
+    fn include_stroked(self, point: Point, half_nm: i64) -> Self {
+        let half = half_nm.max(0);
+        self.include(Point { x_nm: point.x_nm.saturating_sub(half), y_nm: point.y_nm.saturating_sub(half) })
+            .include(Point { x_nm: point.x_nm.saturating_add(half), y_nm: point.y_nm.saturating_add(half) })
+    }
+}
+
+/// The stroke width a placed footprint graphic is drawn with. A graphic without its own width
+/// (the rectangles of a footprint definition) is drawn at the default silkscreen width when it
+/// is silkscreen, as fabrication output plots it, and otherwise has no stroke.
+fn placed_stroke_nm(graphic: &super::view::GraphicView) -> i64 {
+    graphic.stroke_nm.unwrap_or(if graphic.purpose == definition::GraphicPurpose::Silkscreen { super::fabrication::DEFAULT_SILK_NM } else { 0 })
+}
+
+/// The local bounds of a footprint placed at the origin, from its pads' physical copper extent
+/// (`lands`, the outward-rounded bounds of every copper land, and the pad centres) and its graphics,
+/// given as centreline `points` with a `stroke_nm` width. Each graphic point is grown by half its
+/// stroke width, rounded up, so the bounds cover the drawn ink rather than the centreline. A
+/// non-positive width adds no ink. Curves are covered as far as their sampled points reach.
+fn footprint_bounds<'a>(lands: impl IntoIterator<Item = Point>, graphics: impl IntoIterator<Item = (&'a [Point], i64)>) -> Bounds {
+    let bounds = lands.into_iter().fold(Bounds::default(), Bounds::include);
+    graphics.into_iter().fold(bounds, |bounds, (points, stroke_nm)| {
+        let half = stroke_nm.max(0).saturating_add(1) / 2;
+        points.iter().fold(bounds, |bounds, &point| bounds.include_stroked(point, half))
+    })
+}
+
+/// Origin offsets from the anchor, before group rotation, for footprints with local `bounds`
+/// placed in order into a near-square grid (`ceil(sqrt(n))` columns). Each column is as wide
+/// and each row as tall as its own largest footprint, with [`GROUP_GAP_NM`] between bounds, so
+/// one large part widens only its own column and row. The first footprint sits on the anchor.
+/// Identical symmetric footprints get a uniform pitch: twice their extent plus the gap.
+fn grid_offsets(bounds: &[Bounds]) -> Vec<(i64, i64)> {
+    let mut columns = 1usize;
+    while columns * columns < bounds.len() {
+        columns += 1;
+    }
+    let rows = bounds.len().div_ceil(columns);
+    // Per column: extent left of and right of the origin; per row: above and below it.
+    let (mut left, mut right) = (vec![0i64; columns], vec![0i64; columns]);
+    let (mut above, mut below) = (vec![0i64; rows], vec![0i64; rows]);
+    for (index, b) in bounds.iter().enumerate() {
+        let (column, row) = (index % columns, index / columns);
+        left[column] = left[column].max(b.min_x.saturating_neg());
+        right[column] = right[column].max(b.max_x);
+        above[row] = above[row].max(b.min_y.saturating_neg());
+        below[row] = below[row].max(b.max_y);
+    }
+    let starts = |before: &[i64], after: &[i64]| {
+        let mut at = vec![0i64; before.len()];
+        for i in 1..at.len() {
+            at[i] = at[i - 1].saturating_add(after[i - 1]).saturating_add(GROUP_GAP_NM).saturating_add(before[i]);
+        }
+        at
+    };
+    let (x, y) = (starts(&left, &right), starts(&above, &below));
+    (0..bounds.len()).map(|index| (x[index % columns], y[index / columns])).collect()
+}
+
+/// Explain a group placement whose footprint origin `origin` fell outside the board coordinate
+/// range: the group's size and anchor, and the side or sides it crossed. An origin inside the
+/// range means another placement check failed, which keeps the general message.
+fn group_overflow_message(offsets: &[(i64, i64)], rotation: u16, anchor: Point, origin: (i64, i64)) -> String {
+    let limit = crate::MAX_CENTER_NM;
+    let mm = |nm: i64| format!("{:.1}", nm as f64 / 1e6);
+    let mut sides = Vec::new();
+    if origin.0 > limit {
+        sides.push("+X (right)");
+    }
+    if origin.0 < -limit {
+        sides.push("-X (left)");
+    }
+    if origin.1 > limit {
+        sides.push("+Y (down)");
+    }
+    if origin.1 < -limit {
+        sides.push("-Y (up)");
+    }
+    if sides.is_empty() {
+        return "footprint group exceeds the board coordinate range".into();
+    }
+    let rotated: Vec<_> = offsets.iter().map(|&(x, y)| super::rotate(x, y, rotation)).collect();
+    let span = |axis: fn(&(i64, i64)) -> i64| {
+        rotated.iter().map(axis).max().unwrap_or_default().saturating_sub(rotated.iter().map(axis).min().unwrap_or_default())
+    };
+    format!(
+        "footprint group exceeds the board coordinate range: {} footprints from anchor ({}, {}) mm span {} x {} mm between footprint origins, \
+         reaching ({}, {}) mm past the {} limit of ±{} mm. Choose an anchor farther from that side, another rotation, or place fewer components at once.",
+        offsets.len(),
+        mm(anchor.x_nm),
+        mm(anchor.y_nm),
+        mm(span(|p| p.0)),
+        mm(span(|p| p.1)),
+        mm(origin.0),
+        mm(origin.1),
+        sides.join(" and "),
+        mm(limit),
+    )
+}
 
 /// Parse a bounded ordered set of canonical component addresses without using reference text.
 pub(crate) fn component_ids(value: &Value) -> Option<Vec<u64>> {
@@ -453,11 +630,63 @@ pub(crate) fn component_ids(value: &Value) -> Option<Vec<u64>> {
     (ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len()).then_some(ids)
 }
 
+/// A group placement laid out before its anchor and rotation are applied.
+struct GroupLayout {
+    /// The project with the group's footprints appended at the board origin.
+    next: Project,
+    /// The index of the group's first footprint in the board's footprint list.
+    start: usize,
+    /// Each footprint's origin offset from the anchor, before rotation, in group order.
+    offsets: Vec<(i64, i64)>,
+}
+
 impl Session {
-    /// Build the same validated candidate used by group placement without changing the live
+    /// Build the group placement candidate without the commit-time short check or changes to the live
     /// snapshot, allocation watermark, approval capability or history. Only accepted, eligible,
     /// unplaced assignments are included. The preview is disposable and grants no commit authority.
     pub fn preview_footprint_placement(&self, params: &Value) -> Result<Arc<Project>, CommandError> {
+        let GroupLayout { mut next, start, offsets } = self.group_layout(params)?;
+        let rotation = params["rotation"].as_u64().unwrap_or(0) as u16;
+        let anchor = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
+        let mut overflow = None;
+        for (footprint, (x, y)) in Arc::make_mut(&mut next.board).footprints.iter_mut().skip(start).zip(&offsets) {
+            let (x, y) = super::rotate(*x, *y, rotation);
+            footprint.x_nm = anchor.x_nm.saturating_add(x);
+            footprint.y_nm = anchor.y_nm.saturating_add(y);
+            footprint.rotation = rotation;
+            if !footprint.valid() {
+                overflow = Some((footprint.x_nm, footprint.y_nm));
+                break;
+            }
+        }
+        if let Some(origin) = overflow {
+            return Err(CommandError::InvalidParams(group_overflow_message(&offsets, rotation, anchor, origin)));
+        }
+        if next.numeric_id_high_water.is_some() {
+            next.numeric_id_high_water = Some(next.allocation_high_water());
+        }
+        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
+        Ok(Arc::new(next))
+    }
+
+    /// The anchor that centres the footprint origins of the group `params` names (unturned) on
+    /// the board origin. A host that previews a group before a cursor places it can start there
+    /// when the origin itself would put the group past the board coordinate range; the group
+    /// keeps its layout and a placement at any anchor is checked as usual. `x_nm`, `y_nm` and
+    /// `rotation` in `params` are ignored; other refusals are those of
+    /// [`Self::preview_footprint_placement`].
+    pub fn centred_group_anchor(&self, params: &Value) -> Result<Point, CommandError> {
+        let offsets = self.group_layout(params)?.offsets;
+        let centre = |values: &mut dyn Iterator<Item = i64>| {
+            let (min, max) = values.fold((0, 0), |(min, max), value| (value.min(min), value.max(max)));
+            -(min / 2 + max / 2)
+        };
+        Ok(Point { x_nm: centre(&mut offsets.iter().map(|o| o.0)), y_nm: centre(&mut offsets.iter().map(|o| o.1)) })
+    }
+
+    /// Check a group placement request and lay it out (see [`GroupLayout`]). Refuses unknown,
+    /// excluded, unassigned or unaccepted components.
+    fn group_layout(&self, params: &Value) -> Result<GroupLayout, CommandError> {
         let command = crate::command(PLACE_ASSIGNED_FOOTPRINTS).ok_or_else(|| CommandError::Unknown(PLACE_ASSIGNED_FOOTPRINTS.into()))?;
         crate::check_params(command, params)?;
         self.check_revision(params)?;
@@ -484,42 +713,21 @@ impl Session {
                 .append(assignment.footprint(id, Point { x_nm: 0, y_nm: 0 }))
                 .map_err(|error| CommandError::InvalidParams(error.into()))?;
         }
-        // Conservative centered cells cover every resolved pad and technical graphic, including
+        // Each footprint's local bounds cover every resolved pad's copper, every technical
+        // graphic's stroke and the projected user layer artwork with its stroke, including
         // off-center origins. This is an initial arrangement, not an electrical clearance check.
-        let mut extent = [0i64; 2];
+        let mut bounds = Vec::with_capacity(components.len());
         if let Some(board) = next.board_view(target) {
             for footprint in board.footprints().skip(start) {
-                let points = footprint
-                    .pads
-                    .iter()
-                    .flat_map(|pad| pad.copper_lands().flat_map(|land| land.corners).chain(std::iter::once(pad.center)))
-                    .chain(footprint.graphics.iter().flat_map(|graphic| graphic.points.iter().copied()));
-                for point in points {
-                    extent[0] = extent[0].max(point.x_nm.abs());
-                    extent[1] = extent[1].max(point.y_nm.abs());
-                }
+                let lands =
+                    footprint.pads.iter().flat_map(|pad| pad.copper_lands().flat_map(|land| land.bounds_points()).chain(std::iter::once(pad.center)));
+                let graphics = footprint.graphics.iter().map(|graphic| (graphic.points.as_slice(), placed_stroke_nm(graphic)));
+                let artwork = footprint.user_graphics.iter().map(|graphic| (graphic.points.as_slice(), graphic.stroke_nm));
+                bounds.push(footprint_bounds(lands, graphics.chain(artwork)));
             }
         }
-        let cell = [extent[0] * 2 + 2_000_000, extent[1] * 2 + 2_000_000];
-        let mut columns = 1usize;
-        while columns * columns < components.len() {
-            columns += 1;
-        }
-        let rotation = params["rotation"].as_u64().unwrap_or(0) as u16;
-        let anchor = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
-        for (index, footprint) in Arc::make_mut(&mut next.board).footprints.iter_mut().skip(start).enumerate() {
-            let (x, y) = super::rotate((index % columns) as i64 * cell[0], (index / columns) as i64 * cell[1], rotation);
-            footprint.x_nm = anchor.x_nm + x;
-            footprint.y_nm = anchor.y_nm + y;
-            footprint.rotation = rotation;
-            if !footprint.valid() {
-                return Err(CommandError::InvalidParams("footprint group exceeds the board coordinate range".into()));
-            }
-        }
-        if next.numeric_id_high_water.is_some() {
-            next.numeric_id_high_water = Some(next.allocation_high_water());
-        }
-        crate::persistence::encode_documents(Arc::new(next.clone())).map_err(CommandError::InvalidParams)?;
-        Ok(Arc::new(next))
+        bounds.resize(components.len(), Bounds::default());
+        let offsets = grid_offsets(&bounds);
+        Ok(GroupLayout { next, start, offsets })
     }
 }

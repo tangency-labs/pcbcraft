@@ -80,7 +80,7 @@ fn placed_padstack(default: LandGeometry, opposite: LandGeometry) -> crate::Sess
     pad.rotation = default.rotation;
     pad.corner_radius_nm = default.corner_radius_nm;
     pad.drill_nm = Some(DRILL_NM);
-    pad.opposite_copper = Some(opposite);
+    pad.opposite_copper = Some(Box::new(opposite));
     definition.validate().unwrap();
     let file = write_saved(&definition).unwrap();
     assert_eq!(read_saved(&file).unwrap().as_ref(), &definition);
@@ -134,7 +134,9 @@ fn via_contact_prefilter_includes_wider_and_offset_padstack_lands() {
         id: uuid::Uuid::nil(),
         net_assignment: None,
         protection: None,
+        span: None,
         locked: false,
+        stitch_group: None,
         at: Point { x_nm: pad.center.x_nm, y_nm: pad.center.y_nm + 1_350_000 },
         diameter_nm: 600_000,
         drill_nm: 300_000,
@@ -359,6 +361,17 @@ fn placed_pad_stack_overrides_survive_offline_and_reset() {
     assert_eq!(pad.drill_nm, Some(DRILL_NM));
     assert_eq!(pad.copper_land_on(order[1]).unwrap().center.x_nm, center.x_nm + 80_000);
     assert!(pad.copper_land_on(order[2]).is_none());
+    // A track meets a through-hole pad at its hole, and a surface pad in the middle of its copper.
+    assert_eq!((pad.contact_on(order[1]), pad.contact_on(order[2])), (Some(pad.center), Some(pad.center)));
+    let surface = crate::board::view::PadView { through_hole: false, ..pad.clone() };
+    assert_eq!(surface.contact_on(order[1]), pad.copper_land_on(order[1]).map(|land| land.center));
+    // The notch of a U-shaped pad leaves its centre bare, so the track ends on one of its bars.
+    let outline = [(-500, -500), (-300, -500), (-300, 300), (300, 300), (300, -500), (500, -500), (500, 500), (-500, 500)];
+    let points = outline.map(|(x, y)| Point { x_nm: pad.center.x_nm + x * 1_000, y_nm: pad.center.y_nm + y * 1_000 }).into();
+    let notched = crate::board::view::PadView { shape: PadShape::Polygon { points, stroke_nm: 0 }, analytic: None, ..surface };
+    let land = notched.copper_land_on(order[0]).unwrap();
+    assert!(!land.contains_point(land.center));
+    assert!(land.contains_point(notched.contact_on(order[0]).unwrap()));
     assert_eq!(pad.aperture_override(crate::board::setup::Side::Front, false).flatten().unwrap().size_nm, (2_000_000, 2_000_000));
     assert_eq!(pad.aperture_override(crate::board::setup::Side::Back, false), Some(None));
     assert_eq!(board.pad_properties(&footprint, "1").unwrap().default, &default);
@@ -521,7 +534,7 @@ fn windowed_resistor() -> crate::board::definition::FootprintDefinition {
     definition
 }
 
-/// Separate openings need format 15 or 21, survive a native round trip byte for byte, and stay out
+/// Separate openings need format 15, 21 or 22, survive a native round trip byte for byte, and stay out
 /// of files without them. A single opening keeps its format 9 encoding. A format 14 file that
 /// carries a list is refused on read and write, and format 15 is refused without a list.
 #[test]

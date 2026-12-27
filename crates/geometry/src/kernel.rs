@@ -7,18 +7,39 @@ use solidcore_record::step::product::{ItemKind, MAX_ASSEMBLY_DEPTH, MAX_VISITS, 
 use solidcore_step::write::product::{ExportBody, ExportError, ExportProduct, Header};
 
 use crate::guard::guard;
-use crate::substrate::{BoardMesh, BoardPoint, Recess, RecessProfile, Region, RoundDrill, SlotDrill};
+use crate::substrate::{BoardMesh, BoardPoint, DepthDrill, Recess, RecessProfile, Region, RoundDrill, SlotDrill};
 use crate::{ErrorCode, GeometryError, NM_PER_MM, RefusedItem, Result, point_nm};
 
 /// Written into the STEP header as the originating system.
 const ORIGINATING_SYSTEM: &str = "PCBcraft";
 
-/// A solidcore body.
-pub(crate) struct KernelBody(solidcore_ops::Body);
+/// Opaque STEP colors keyed by persistent kernel face identity.
+type FaceColors = BTreeMap<solidcore::topology::FaceId, [u8; 4]>;
+
+/// Transformed copies share the original face colors.
+pub(crate) struct KernelBody(solidcore_ops::Body, std::sync::Arc<FaceColors>);
+
+/// Resolve direct STEP surface styles by item, preferring rendering over fill.
+/// Unsupported colors fall back to the body or the viewer's default material.
+fn surface_colors(structure: &ProductStructure) -> BTreeMap<u64, [u8; 4]> {
+    use solidcore_record::step::product::Colour;
+    structure
+        .styles
+        .iter()
+        .filter_map(|style| {
+            let rgb = style.surface.iter().flat_map(|s| [s.rendering.as_ref(), s.fill.as_ref()]).flatten().find_map(|c| match c {
+                Colour::Rgb { rgb, .. } | Colour::PreDefined { rgb: Some(rgb), .. } if rgb.iter().all(|v| v.is_finite()) => Some(*rgb),
+                _ => None,
+            })?;
+            let [r, g, b] = rgb.map(|v| (255.0 * v.clamp(0., 1.)).round() as u8);
+            Some((style.item, [r, g, b, 255]))
+        })
+        .collect()
+}
 
 /// An axis-aligned block from its least corner and positive sizes, in millimetres.
 pub(crate) fn cuboid(origin: [f64; 3], size: [f64; 3]) -> Result<KernelBody> {
-    guard("cuboid", || solidcore_ops::make_box(origin, size).map(KernelBody).map_err(|e| ops_error("cuboid", e)))
+    guard("cuboid", || solidcore_ops::make_box(origin, size).map(|b| KernelBody(b, Default::default())).map_err(|e| ops_error("cuboid", e)))
 }
 
 /// Extrude the resolved material regions after subtracting the union of round drill profiles
@@ -65,7 +86,7 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots:
             return Err(GeometryError::new(ErrorCode::InvalidParams, "through drills remove all board material"));
         }
         prism::extrude_planar_regions(&Plane::XY, &remaining, 0.0, thickness_nm as f64 / NM_PER_MM as f64)
-            .map(KernelBody)
+            .map(|b| KernelBody(b, Default::default()))
             .map_err(|e| ops_error("extrude board substrate", e))
     })
 }
@@ -110,13 +131,43 @@ pub(crate) fn cut_recesses(body: KernelBody, recesses: &[Recess], thickness_nm: 
                 .map_err(|error| ops_error("subtract board recess", error))?
                 .ok_or_else(|| GeometryError::new(ErrorCode::InvalidParams, "secondary drill removes all board material"))?;
         }
-        Ok(KernelBody(body))
+        Ok(KernelBody(body, Default::default()))
+    })
+}
+
+/// Subtract a cylinder for each hole between two depths. A hole that opens on a face crosses it
+/// slightly, so the subtraction does not depend on a coincident cap; a hole inside the stock
+/// leaves a closed void.
+pub(crate) fn cut_depth_drills(body: KernelBody, holes: &[DepthDrill], thickness_nm: i64) -> Result<KernelBody> {
+    use solidcore_ops::{BooleanOp, boolean::boolean, make_cylinder};
+
+    let mm = |nm: i64| nm as f64 / NM_PER_MM as f64;
+    guard("cut depth drills", || {
+        let mut body = body.0;
+        for hole in holes {
+            let [x, y] = hole.drill.center.0.map(mm);
+            let radius = mm(hole.drill.diameter_nm) / 2.0;
+            let overrun = radius * 0.01;
+            // Kernel Z runs up from the bottom face, depths down from the top face.
+            let low = mm(thickness_nm - hole.bottom_nm) - if hole.bottom_nm == thickness_nm { overrun } else { 0.0 };
+            let high = mm(thickness_nm - hole.top_nm) + if hole.top_nm == 0 { overrun } else { 0.0 };
+            let tool = make_cylinder([x, y, low], radius, high - low).map_err(|error| ops_error("make depth drill", error))?;
+            body = boolean(body, tool, BooleanOp::Subtract)
+                .map_err(|error| ops_error("subtract depth drill", error))?
+                .ok_or_else(|| GeometryError::new(ErrorCode::InvalidParams, "a depth drill removes all board material"))?;
+        }
+        Ok(KernelBody(body, Default::default()))
     })
 }
 
 /// Tessellate in the kernel's units and refuse a partial or lenient mesh (a missing mesh face
 /// is not a board cut-out). Round positions once at the public boundary.
 pub(crate) fn substrate_mesh(body: &KernelBody, chord_nm: i64) -> Result<BoardMesh> {
+    colored_mesh(body, chord_nm).map(|m| m.mesh)
+}
+
+/// Match each triangle to the face order of this export, which can differ from import order.
+pub(crate) fn colored_mesh(body: &KernelBody, chord_nm: i64) -> Result<crate::substrate::ColoredMesh> {
     guard("tessellate board substrate", || {
         let (lo, hi) = body.0.bounds().map_err(|e| ops_error("board mesh bounds", e))?;
         let size = lo.into_iter().zip(hi).map(|(lo, hi)| hi - lo).fold(0.0, f64::max);
@@ -129,7 +180,7 @@ pub(crate) fn substrate_mesh(body: &KernelBody, chord_nm: i64) -> Result<BoardMe
                 format!("mesh chord tolerance {chord_nm} nm is below the {floor_nm} nm the kernel supports for this board"),
             ));
         }
-        let (record, _) = body.0.to_record().map_err(|e| ops_error("board mesh record", e))?;
+        let (record, order) = body.0.to_record().map_err(|e| ops_error("board mesh record", e))?;
         let tolerance = solidcore_tess::MeshTolerance::chord(chord);
         let (plan, stats) = solidcore_tess::plan(&record, &tolerance, size)
             .map_err(|e| GeometryError::new(ErrorCode::OperationFailed, format!("plan board mesh: {e}")))?;
@@ -138,7 +189,12 @@ pub(crate) fn substrate_mesh(body: &KernelBody, chord_nm: i64) -> Result<BoardMe
             return Err(GeometryError::new(ErrorCode::OperationFailed, "kernel could not tessellate every substrate face"));
         }
         let positions_nm = mesh.positions.into_iter().map(|p| point_nm([p.x, p.y, p.z])).collect::<Result<_>>()?;
-        Ok(BoardMesh { positions_nm, triangles: mesh.triangles })
+        let colors = if body.1.is_empty() {
+            Vec::new()
+        } else {
+            mesh.tri_face.iter().map(|&i| order.faces.get(i as usize).and_then(|id| body.1.get(id)).copied()).collect()
+        };
+        Ok(crate::substrate::ColoredMesh { mesh: BoardMesh { positions_nm, triangles: mesh.triangles }, colors })
     })
 }
 
@@ -153,7 +209,7 @@ pub(crate) fn transformed(body: &KernelBody, matrix: &[[f64; 4]; 4]) -> Result<K
     guard("transform", || {
         let copy = body.0.copy().map_err(|e| ops_error("transform", e))?;
         copy.transform(matrix).map_err(|e| ops_error("transform", e))?;
-        Ok(KernelBody(copy))
+        Ok(KernelBody(copy, body.1.clone()))
     })
 }
 
@@ -236,13 +292,22 @@ const BASE_EXPANSION_WORK: u64 = 10 * MAX_PLACEMENTS;
 /// bounding work amplification linearly in input size, including the pinned walk's link scans.
 const WORK_PER_ENTITY: u64 = 1_000;
 
+mod trims;
+
 /// The named bodies of a STEP text, where its product structure places them, and the solid items
 /// refused. An unwinding panic while one solid is handed to the kernel refuses that solid only.
 /// A STEP item the reader lists more than once (a closed shell two surface models share) is one body.
-pub(crate) fn read(text: &str) -> Result<Read> {
+pub(crate) fn read(text: &str, preview: bool) -> Result<Read> {
     guard("STEP read", || {
         let exchange = solidcore_step::p21::parse(text).map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, String::from(e)))?;
-        let solids = solidcore_step::topology::read_solids(&exchange);
+        let structure = solidcore_record::step::product::read(&exchange)
+            .map_err(|e| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}")))?;
+        let colors = surface_colors(&structure);
+        let solids = if preview {
+            solidcore_step::topology::read_solids_with(&exchange, &trims::Preview::default())
+        } else {
+            solidcore_step::topology::read_solids(&exchange)
+        };
         let mut refused: Vec<RefusedItem> =
             solids.failures.into_iter().map(|f| RefusedItem { entity: f.item, code: reader_refusal(&f.message), message: f.message }).collect();
         // The reader lists a surface model's closed shells in the model's reference order and then
@@ -256,13 +321,19 @@ pub(crate) fn read(text: &str) -> Result<Read> {
             if !tried.insert(solid.item) {
                 continue;
             }
-            let made = guard("STEP solid", || {
-                solidcore_ops::Body::from_record(&solid.brep, false).map(|(body, _)| body).map_err(|e| ops_error("STEP solid", e))
-            });
+            let made = guard("STEP solid", || solidcore_ops::Body::from_record(&solid.brep, false).map_err(|e| ops_error("STEP solid", e)));
             match made {
-                Ok(body) => {
+                Ok((body, order)) => {
+                    // Record indices can change on export. Preserve the kernel face identity.
+                    let default = colors.get(&solid.item);
+                    let faces = order
+                        .faces
+                        .into_iter()
+                        .zip(&solid.face_origin)
+                        .filter_map(|(face, origin)| colors.get(origin).or(default).map(|color| (face, *color)))
+                        .collect();
                     body_of_item.insert(solid.item, bodies.len());
-                    bodies.push((solid.name, KernelBody(body)));
+                    bodies.push((solid.name, KernelBody(body, std::sync::Arc::new(faces))));
                 }
                 Err(e) => {
                     let code = match e.code() {
@@ -275,7 +346,7 @@ pub(crate) fn read(text: &str) -> Result<Read> {
         }
         refused.sort_by_key(|r| r.entity);
         refused.dedup_by_key(|r| r.entity);
-        let placements = placements(&exchange, &body_of_item, bodies.len())?;
+        let placements = placements(&exchange, structure, &body_of_item, bodies.len())?;
         Ok(Read { bodies, placements, refused })
     })
 }
@@ -287,9 +358,14 @@ pub(crate) fn read(text: &str) -> Result<Read> {
 /// Which bodies a body item gives is worked out once for each item: `topology::items` reads a
 /// surface model's whole shell list on every call, so calling it for each use would cost the
 /// list's length again each time the item is placed.
-fn placements(exchange: &solidcore_step::p21::Exchange, body_of_item: &BTreeMap<u64, usize>, count: usize) -> Result<Vec<(usize, [[f64; 4]; 4])>> {
+fn placements(
+    exchange: &solidcore_step::p21::Exchange,
+    structure: ProductStructure,
+    body_of_item: &BTreeMap<u64, usize>,
+    count: usize,
+) -> Result<Vec<(usize, [[f64; 4]; 4])>> {
     let unreadable = |e: String| GeometryError::new(ErrorCode::ModelUnreadable, format!("assembly structure: {e}"));
-    let structure = solidcore_record::step::product::read(exchange).map_err(unreadable)?;
+
     let mut bodies: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for representation in &structure.representations {
         for item in representation.items.iter().filter(|i| matches!(i.kind, ItemKind::Body(_))) {
@@ -603,6 +679,30 @@ fn export_error(e: ExportError) -> GeometryError {
 mod tests {
     use super::*;
     use solidcore_record::step::product::Link;
+
+    /// A styled face retains its override across the placement and mesh conversion.
+    #[test]
+    fn face_color_overrides_body_after_step_placement() {
+        use solidcore_step::write::product::{Colour, bodies};
+        let color = |rgb| Colour { rgb, opacity: 1., name: String::new() };
+        let block = cuboid([0.; 3], [1., 2., 3.]).unwrap();
+        let (record, _) = block.0.to_record().unwrap();
+        let part = ExportBody {
+            name: "block".into(),
+            record: &record,
+            color: Some(color([0., 0., 1.])),
+            faces: vec![(0, color([1., 0., 0.]))],
+            layer: String::new(),
+        };
+        let step = bodies(vec![part], &Header::default()).unwrap();
+        let read = crate::read_step(step.as_bytes()).unwrap();
+        let placed = read.placed_bodies().unwrap();
+        let colored = crate::substrate::tessellate_colored(&placed[0], 10000).unwrap();
+        assert_eq!(colored.colors.len(), colored.mesh.triangles.len());
+        assert_eq!(colored.colors.iter().filter(|c| **c == Some([255, 0, 0, 255])).count(), 2);
+        assert_eq!(colored.colors.iter().filter(|c| **c == Some([0, 0, 255, 255])).count(), 10);
+        assert!(colored_mesh(&block, 10000).unwrap().colors.is_empty());
+    }
 
     /// Fifty thousand uses of a target with fifty thousand duplicate plain links enumerate
     /// those links once, not uses times links, while retaining a body placement for every use.

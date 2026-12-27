@@ -5,464 +5,6 @@ use crate::{
 };
 use serde_json::json;
 
-/// A 101-segment board, built through the same commands as a routed editor board.
-fn property_fixture() -> Session {
-    let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
-    session.apply(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
-    let points: Vec<_> = (0..=101).map(|i| Point { x_nm: i * 1_000_000, y_nm: 0 }).collect();
-    let layer = copper_layers(&session)[0];
-    route(&mut session, layer, &points).unwrap();
-    session.open_snapshot(session.snapshot().unwrap());
-    session
-}
-
-/// Resizing 100 of 101 addressed segments publishes one undo entry and restores the native
-/// archive hash on Undo. Geometry, UUIDs and the one unselected segment stay untouched.
-#[test]
-fn set_property_changes_exactly_one_hundred_tracks_and_undo_restores_saved_hash() {
-    use crate::persistence::encode_packed;
-    use sha2::{Digest, Sha256};
-
-    let mut session = property_fixture();
-    let before = view(&session).tracks().to_vec();
-    let archive = encode_packed(session.snapshot().unwrap()).unwrap();
-    let hash = Sha256::digest(&archive);
-    let board = view(&session).target.board;
-    let ids: Vec<_> = before.iter().take(100).map(|track| track.id).collect();
-    assert_eq!(ids.len(), 100);
-    assert_eq!(before.len(), 101);
-    let revision = session.revision();
-    let value = DEFAULT_WIDTH_NM + 50_000;
-    let params = json!({"board":board,"ids":ids,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
-    assert_eq!(session.apply(SET_PROPERTY, &params).unwrap(), revision + 1);
-    let after = view(&session).tracks();
-    assert_eq!(before.len(), after.len());
-    for (index, (old, new)) in before.iter().zip(after).enumerate() {
-        let mut expected = old.clone();
-        if index < 100 {
-            expected.width_nm = value;
-        }
-        assert_eq!(&expected, new);
-    }
-    assert_eq!(session.undo.len(), 1);
-    session.apply("edit.undo", &Value::Null).unwrap();
-    let restored = encode_packed(session.snapshot().unwrap()).unwrap();
-    assert_eq!(Sha256::digest(&restored), hash);
-    assert_eq!(restored, archive);
-    assert!(!session.available("edit.undo"));
-}
-
-/// Catalog/type failures, incorrect target IDs and the shared lock check all reject
-/// the whole batch. The deferred copper job uses the same preparation as `apply`.
-#[test]
-fn set_property_refuses_bad_targets_values_and_locked_tracks_atomically() {
-    use crate::error_codes::ErrorCode;
-
-    let mut session = property_fixture();
-    let tracks = view(&session).tracks();
-    let [first, second] = [tracks[0].id, tracks[1].id];
-    session.apply(ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"expected_revision":session.revision()})).unwrap();
-    let via = view(&session).vias()[0].id;
-    session.open_snapshot(session.snapshot().unwrap());
-    session
-        .apply(
-            SET_COPPER_LOCKED,
-            &json!({"board":view(&session).target.board,"tracks":[second],"locked":true,"expected_revision":session.revision()}),
-        )
-        .unwrap();
-    let before = session.snapshot().unwrap();
-    let revision = session.revision();
-    let params = json!({"ids":[first,second],"property":WIDTH_PROPERTY,"value":DEFAULT_WIDTH_NM+50_000,"expected_revision":revision});
-    let mut job = session.prepare_copper_edit(SET_PROPERTY, &params).unwrap();
-    while !job.step(8) {}
-    let refusal = job.take_result().err().unwrap();
-    assert!(refusal.to_string().contains("locked"));
-    assert_eq!(refusal, session.apply(SET_PROPERTY, &params).unwrap_err());
-
-    for (key, value, code, reason) in [
-        ("ids", json!([first, first]), ErrorCode::InvalidParams, "unique non-nil track UUIDs"),
-        ("ids", json!([first, first.simple().to_string()]), ErrorCode::InvalidParams, "existing board items"),
-        ("ids", json!([first, Uuid::from_u128(1)]), ErrorCode::InvalidParams, "existing board items"),
-        ("ids", json!([first, via]), ErrorCode::InvalidParams, "existing board items"),
-        ("ids", json!([]), ErrorCode::InvalidParams, "unique non-nil track UUIDs"),
-        ("board", json!(Uuid::from_u128(1)), ErrorCode::NotFound, "unknown board ID"),
-        ("property", json!("length_nm"), ErrorCode::InvalidParams, "supported property"),
-        ("value", json!("300000"), ErrorCode::InvalidParams, "must be a track width"),
-        ("value", json!(MIN_WIDTH_NM - 1), ErrorCode::InvalidParams, "must be a track width"),
-        ("value", json!(MAX_WIDTH_NM + 1), ErrorCode::InvalidParams, "must be a track width"),
-        ("expected_revision", json!(revision - 1), ErrorCode::StaleRevision, "revision"),
-    ] {
-        let mut invalid = params.clone();
-        invalid[key] = value;
-        let refusal = session.apply(SET_PROPERTY, &invalid).unwrap_err();
-        assert_eq!(refusal.code(), code, "{invalid}: {refusal}");
-        assert!(refusal.to_string().contains(reason), "{invalid}: {refusal}");
-        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-        assert_eq!(session.revision(), revision);
-        assert_eq!(session.undo.len(), 1);
-        assert!(session.redo.is_empty());
-    }
-}
-
-/// Catalog limits cover selection size, width and the optional caller cap.
-#[test]
-fn set_property_catalog_accepts_track_limits_and_refuses_the_next_id() -> Result<(), Box<dyn std::error::Error>> {
-    let command = crate::command(SET_PROPERTY).ok_or("missing property command")?;
-    let ids: Vec<_> = (1..=MAX_TRACKS as u128).map(Uuid::from_u128).collect();
-    let mut params = json!({"ids":ids,"property":WIDTH_PROPERTY,"value":MIN_WIDTH_NM,"expected_revision":0});
-    crate::check_params(command, &params)?;
-    params["value"] = json!(MAX_WIDTH_NM);
-    crate::check_params(command, &params)?;
-    for (cap, valid) in [(json!(0), true), (json!(MAX_TRACKS), true), (json!(-1), false), (json!(MAX_TRACKS + 1), false), (json!(1.5), false)] {
-        params["max_objects"] = cap;
-        let result = crate::check_params(command, &params);
-        if valid {
-            result?;
-        } else {
-            let refusal = result.unwrap_err();
-            assert_eq!(refusal.code(), crate::error_codes::ErrorCode::InvalidParams);
-            assert!(refusal.to_string().contains("`max_objects` must be a nonnegative integer within the board track limit"), "{refusal}");
-        }
-    }
-    params["max_objects"] = json!(MAX_TRACKS);
-    params["ids"].as_array_mut().ok_or("missing IDs array")?.push(json!(Uuid::from_u128(MAX_TRACKS as u128 + 1)));
-    let refusal = crate::check_params(command, &params).unwrap_err();
-    assert!(refusal.to_string().contains(&format!("at most {MAX_TRACKS} IDs")), "{refusal}");
-    Ok(())
-}
-
-/// A cap counts already-correct tracks; refusal and a repeated edit leave revision and history alone.
-#[test]
-fn set_property_counts_noops_and_caps_the_full_selection() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{error_codes::ErrorCode, persistence::encode_packed};
-
-    let mut session = property_fixture();
-    let ids: Vec<_> = view(&session).tracks().iter().take(51).map(|track| track.id).collect();
-    let first = ids.first().ok_or("fixture has no tracks")?;
-    let value = DEFAULT_WIDTH_NM + 50_000;
-    session.apply(SET_TRACK_WIDTH, &json!({"tracks":[first],"width_nm":value,"expected_revision":session.revision()}))?;
-    let snapshot = session.snapshot().ok_or("missing edited project")?;
-    let before = encode_packed(snapshot.clone())?;
-    let revision = session.revision();
-    let mut params = json!({"ids":ids,"property":WIDTH_PROPERTY,"value":value,"max_objects":50,"expected_revision":revision});
-    let refusal = session.execute_set_property(&params, false).unwrap_err();
-    assert_eq!(refusal.code(), ErrorCode::CapExceeded);
-    assert_eq!(refusal.details(), json!({"matched":51,"changed":0,"already_ok":0,"refused":51,"max_objects":50}));
-    assert_eq!(session.revision(), revision);
-    assert_eq!(session.undo.len(), 1);
-    let refused_snapshot = session.snapshot().ok_or("refusal closed project")?;
-    assert!(std::sync::Arc::ptr_eq(&snapshot, &refused_snapshot));
-    assert_eq!(encode_packed(refused_snapshot)?, before);
-
-    params["max_objects"] = json!(51);
-    let result = session.execute_set_property(&params, false)?;
-    assert_eq!(result, json!({"revision":revision+1,"property_edit":{"matched":51,"changed":50,"already_ok":1,"refused":0}}));
-    let changed_snapshot = session.snapshot().ok_or("missing changed project")?;
-    params["expected_revision"] = json!(revision + 1);
-    let mut job = session.prepare_copper_edit(SET_PROPERTY, &params)?;
-    while !job.step(32) {}
-    let prepared = job.take_result()?.ok_or("missing prepared edit")?;
-    assert!(!prepared.is_effectful());
-    let (current, report) = session.commit_copper_edit_with_report(prepared)?;
-    let no_op = session.prepared_edit_reply(SET_PROPERTY, current, report, false);
-    assert_eq!(no_op, json!({"revision":revision+1,"property_edit":{"matched":51,"changed":0,"already_ok":51,"refused":0}}));
-    assert_eq!(session.execute_set_property(&params, false)?, no_op);
-    assert_eq!(session.undo.len(), 2);
-    assert!(std::sync::Arc::ptr_eq(&changed_snapshot, &session.snapshot().ok_or("no-op closed project")?));
-    Ok(())
-}
-
-/// The query and explicit UUID paths resolve the same strict subset on the same snapshot,
-/// then report identical counts and publish identical native data and Undo behavior.
-#[test]
-fn set_property_by_query_matches_read_then_set_by_ids() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::persistence::encode_packed;
-
-    let mut source = property_fixture();
-    let back = *copper_layers(&source).get(1).ok_or("missing back copper layer")?;
-    route(&mut source, back, &[Point { x_nm: 0, y_nm: 2_000_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }])?;
-    let snapshot = source.snapshot().ok_or("missing source board")?;
-    let target = view(&source).target;
-    let name = view(&source).layers().into_iter().find(|layer| layer.id == back).ok_or("missing back copper layer")?.name;
-    let query = format!("kind = \"track\" and layer = {}", json!(name));
-    let resolved = source.query_board_objects(target, &query)?;
-    assert!(resolved.is_current(&source));
-    let ids: Vec<_> = resolved.objects.iter().map(|object| object.id).collect();
-    assert_eq!(ids.len(), 1);
-
-    let mut by_ids = Session::default();
-    let mut by_query = Session::default();
-    by_ids.open_snapshot(snapshot.clone());
-    by_query.open_snapshot(snapshot.clone());
-    let params = json!({"board":target.board,"property":WIDTH_PROPERTY,"value":DEFAULT_WIDTH_NM+50_000,
-        "expected_revision":by_query.revision(),"max_objects":1});
-    let mut selected_ids = params.clone();
-    selected_ids["ids"] = json!(ids);
-    let mut selected_query = params;
-    selected_query["query"] = json!(query);
-    let explicit = by_ids.execute_set_property(&selected_ids, false)?;
-    let mut deferred = by_query.prepare_copper_edit(SET_PROPERTY, &selected_query)?;
-    while !deferred.step(128) {}
-    let prepared = deferred.take_result()?.ok_or("missing prepared edit")?;
-    let (revision, report) = by_query.commit_copper_edit_with_report(prepared)?;
-    let actual = by_query.prepared_edit_reply(SET_PROPERTY, revision, report, false);
-    assert_eq!(actual, explicit);
-    assert_eq!(actual["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
-    assert_eq!(
-        encode_packed(by_query.snapshot().ok_or("query edit closed project")?)?,
-        encode_packed(by_ids.snapshot().ok_or("UUID edit closed project")?)?,
-    );
-    assert_eq!(by_query.undo.len(), 1);
-    by_query.apply("edit.undo", &Value::Null)?;
-    assert_eq!(encode_packed(by_query.snapshot().ok_or("Undo closed project")?)?, encode_packed(snapshot)?);
-    Ok(())
-}
-
-/// Invalid, mixed-kind, capped and stale selectors leave the exact snapshot untouched;
-/// a valid query matching no rows returns zero counts and requires no Undo.
-#[test]
-fn set_property_by_query_refuses_atomically_and_reports_empty_matches() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::error_codes::ErrorCode;
-
-    let mut session = property_fixture();
-    let rev = session.revision();
-    session.apply(ADD_VIA, &json!({"at":{"x_nm":0,"y_nm":5_000_000},"expected_revision":rev}))?;
-    let before = session.snapshot().ok_or("missing source board")?;
-    let rev = session.revision();
-    let params = json!({"expected_revision":rev,"property":WIDTH_PROPERTY,"value":DEFAULT_WIDTH_NM+50_000});
-    let first = view(&session).tracks().first().ok_or("fixture has no tracks")?.id;
-    for (key, value, message) in [
-        ("missing", Value::Null, "exactly one"),
-        ("query", json!("kind ="), "byte"),
-        ("query", json!("kind = \"track\" or kind = \"via\""), "other object kinds"),
-        ("ids", json!([first]), "exactly one"),
-    ] {
-        let mut rejected = params.clone();
-        if key != "missing" {
-            rejected[key] = value;
-        }
-        if key == "ids" {
-            rejected["query"] = json!("kind = \"track\"");
-        }
-        let error = session.execute_set_property(&rejected, false).unwrap_err();
-        assert_eq!(error.code(), ErrorCode::InvalidParams);
-        assert!(error.to_string().contains(message), "{error}");
-    }
-    let mut selected = params;
-    selected["query"] = json!("kind = \"track\"");
-    selected["max_objects"] = json!(100);
-    let refusal = session.execute_set_property(&selected, false).unwrap_err();
-    assert_eq!(refusal.code(), ErrorCode::CapExceeded);
-    assert_eq!(refusal.details()["matched"], 101);
-    selected["expected_revision"] = json!(rev - 1);
-    assert_eq!(session.execute_set_property(&selected, false).unwrap_err().code(), ErrorCode::StaleRevision);
-    selected["expected_revision"] = json!(rev);
-    selected["query"] = json!("kind = \"arc\"");
-    let result = session.execute_set_property(&selected, false)?;
-    assert_eq!(result, json!({"revision":rev,"property_edit":{"matched":0,"changed":0,"already_ok":0,"refused":0}}));
-    assert_eq!(session.undo.len(), 1);
-    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("no-op closed project")?));
-    Ok(())
-}
-
-/// Discovery schema `maxLength` is a coarse Unicode-character upper bound while parameter
-/// validation and the parser enforce 16,384 UTF-8 bytes before tokenization. Both Unicode
-/// boundary inputs match across catalog checks, `execute`, `apply`, and deferred preparation,
-/// leaving snapshot, revision, Undo and Redo untouched on refusal.
-#[test]
-fn set_property_query_enforces_utf8_byte_limit_on_unicode_boundaries() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::{error_codes::ErrorCode, persistence::encode_packed, query::MAX_QUERY_BYTES};
-
-    let command = crate::command(SET_PROPERTY).ok_or("missing property command")?;
-    let query_schema = &command.to_json()["params"]["properties"]["query"];
-    assert_eq!(query_schema["maxLength"], json!(MAX_QUERY_BYTES));
-    let description = query_schema["description"].as_str().ok_or("missing query description")?;
-    assert!(description.contains("Unicode characters") && description.contains("16384 UTF-8 bytes"), "{description}");
-
-    let mut session = property_fixture();
-    let target = view(&session).target;
-    let base_query = "kind = \"track\"";
-    let nbsp_count = (MAX_QUERY_BYTES - base_query.len()) / '\u{00A0}'.len_utf8();
-    let exact_bytes = format!("{base_query}{}", "\u{00A0}".repeat(nbsp_count));
-    assert_eq!(exact_bytes.len(), MAX_QUERY_BYTES);
-    assert_eq!(exact_bytes.chars().count(), base_query.len() + nbsp_count);
-    assert!(exact_bytes.chars().count() < MAX_QUERY_BYTES);
-
-    let mut over_bytes = exact_bytes.clone();
-    over_bytes.push(' ');
-    assert_eq!(over_bytes.len(), MAX_QUERY_BYTES + 1);
-    assert!(over_bytes.chars().count() < MAX_QUERY_BYTES);
-
-    // Seed Undo and Redo stacks so refusal proves both directions stay intact.
-    session.apply("project.rename", &json!({"name":"First"}))?;
-    session.apply("project.rename", &json!({"name":"Second"}))?;
-    session.apply("edit.undo", &Value::Null)?;
-    let before = session.snapshot().ok_or("missing fixture project")?;
-    let before_bytes = encode_packed(before.clone())?;
-    let revision = session.revision();
-    let undo_len = session.undo.len();
-    let redo_len = session.redo.len();
-    assert_eq!((undo_len, redo_len), (1, 1));
-
-    let value = DEFAULT_WIDTH_NM + 50_000;
-    let over_params = json!({"board":target.board,"query":over_bytes,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
-    let check_err = crate::check_params(command, &over_params).err().ok_or("expected check_params refusal")?;
-    assert_eq!(check_err.code(), ErrorCode::InvalidParams);
-    assert!(check_err.to_string().contains("16384 UTF-8 bytes"), "{check_err}");
-    let exec_err = session.execute_set_property(&over_params, false).err().ok_or("expected execute refusal")?;
-    assert_eq!(exec_err, check_err);
-    let apply_err = session.apply(SET_PROPERTY, &over_params).err().ok_or("expected apply refusal")?;
-    assert_eq!(apply_err, check_err);
-    let prep_err = session.prepare_copper_edit(SET_PROPERTY, &over_params).err().ok_or("expected prepare refusal")?;
-    assert_eq!(prep_err, check_err);
-    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("refusal closed project")?));
-    assert_eq!(session.revision(), revision);
-    assert_eq!((session.undo.len(), session.redo.len()), (undo_len, redo_len));
-    assert_eq!(encode_packed(session.snapshot().ok_or("refusal closed project")?)?, before_bytes);
-
-    let exact_params = json!({"board":target.board,"query":exact_bytes,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
-    crate::check_params(command, &exact_params)?;
-    let mut job = session.prepare_copper_edit(SET_PROPERTY, &exact_params)?;
-    while !job.step(128) {}
-    let prepared = job.take_result()?.ok_or("missing prepared edit")?;
-    let (new_rev, report) = session.commit_copper_edit_with_report(prepared)?;
-    let reply = session.prepared_edit_reply(SET_PROPERTY, new_rev, report, false);
-    assert_eq!(reply, json!({"revision":revision+1,"property_edit":{"matched":101,"changed":101,"already_ok":0,"refused":0}}));
-    assert!(view(&session).tracks().iter().all(|track| track.width_nm == value));
-    Ok(())
-}
-
-/// Query resolution (wide flat-AND predicates and net membership) yields across bounded `step(1)`
-/// batches, runs full candidate preparation on the worker rather than during editor commit, and
-/// cancels deterministically before publication without touching snapshot, revision or history.
-#[test]
-fn set_property_query_yields_in_bounded_steps_prevalidates_on_worker_and_cancels_cleanly() -> Result<(), Box<dyn std::error::Error>> {
-    use crate::persistence::encode_packed;
-
-    // Wide flat-AND query over 101 tracks yields per visited predicate node under budget 1.
-    let mut session = property_fixture();
-    let target = view(&session).target;
-    let front_name =
-        view(&session).layers().into_iter().find(|layer| layer.id == copper_layers(&session)[0]).ok_or("missing front copper layer")?.name;
-    let wide_query = format!("{}kind = \"track\" and layer = {}", "true && ".repeat(64), json!(front_name));
-    session.apply("project.rename", &json!({"name":"Undo base"}))?;
-    session.apply("project.rename", &json!({"name":"Redo branch"}))?;
-    session.apply("edit.undo", &Value::Null)?;
-    let before = session.snapshot().ok_or("missing snapshot")?;
-    let before_bytes = encode_packed(before.clone())?;
-    let revision = session.revision();
-    let value = DEFAULT_WIDTH_NM + 75_000;
-    let wide_params = json!({"board":target.board,"query":wide_query,"property":WIDTH_PROPERTY,"value":value,"expected_revision":revision});
-
-    // Cancellation mid-query leaves snapshot, revision, Undo, Redo and saved bytes intact.
-    let mut cancelled = session.prepare_copper_edit(SET_PROPERTY, &wide_params)?;
-    assert!(!cancelled.step(0));
-    assert_eq!(cancelled.progress().stage, "Planning property edit");
-    assert!(!cancelled.step(1));
-    assert!(!cancelled.step(32));
-    assert_eq!(cancelled.progress().stage, "Planning property edit");
-    drop(cancelled);
-    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("cancel closed project")?));
-    assert_eq!(session.revision(), revision);
-    assert_eq!((session.undo.len(), session.redo.len()), (1, 1));
-    assert_eq!(encode_packed(session.snapshot().ok_or("cancel closed project")?)?, before_bytes);
-
-    // Budget-1 execution yields across multiple planning steps and prevalidates on the worker.
-    let mut expected_session = Session::default();
-    expected_session.open_snapshot(before.clone());
-    let mut expected_params = wide_params.clone();
-    expected_params["expected_revision"] = json!(expected_session.revision());
-    let expected_reply = expected_session.execute_set_property(&expected_params, false)?;
-
-    let before_prep = crate::pin_functions::FULL_PREPARATIONS.get();
-    let mut job = session.prepare_copper_edit(SET_PROPERTY, &wide_params)?;
-    let mut planning_steps = 0usize;
-    let mut total_steps = 0usize;
-    while !job.step(1) {
-        total_steps += 1;
-        if job.progress().stage == "Planning property edit" {
-            planning_steps += 1;
-        }
-        assert!(total_steps < 100_000, "unexpectedly long preparation loop");
-    }
-    assert!(planning_steps > 101 * 64, "expected per-node predicate yielding, got {planning_steps}");
-    let after_worker = crate::pin_functions::FULL_PREPARATIONS.get();
-    assert_eq!(after_worker, before_prep + 1, "worker must run full candidate preparation once");
-    let prepared = job.take_result()?.ok_or("missing prepared edit")?;
-    let (new_rev, report) = session.commit_copper_edit_with_report(prepared)?;
-    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), after_worker, "commit must publish without re-running full preparation");
-    let actual_reply = session.prepared_edit_reply(SET_PROPERTY, new_rev, report, false);
-    assert_eq!(actual_reply["property_edit"], expected_reply["property_edit"]);
-    assert_eq!(actual_reply["property_edit"], json!({"matched":101,"changed":101,"already_ok":0,"refused":0}));
-    assert_eq!(
-        encode_packed(session.snapshot().ok_or("edit closed project")?)?,
-        encode_packed(expected_session.snapshot().ok_or("expected closed project")?)?,
-    );
-
-    // Net-filter query resolves copper memberships in bounded steps, cancels cleanly, and matches UUID edit.
-    let mut routed = routed_fixture();
-    let front = copper_layers(&routed)[0];
-    let (airwire, net_name) = {
-        let baseline = routed.project().ok_or("missing routed project")?.board.baseline.as_ref().ok_or("missing baseline")?;
-        view(&routed)
-            .ratsnest()?
-            .lines
-            .into_iter()
-            .find_map(|line| baseline.resolved_net_name(line.net).map(|name| (line, name)))
-            .ok_or("missing named airwire")?
-    };
-    route(&mut routed, front, &detour(airwire.from.position, airwire.to.position))?;
-    route(&mut routed, front, &[Point { x_nm: -20_000_000, y_nm: -20_000_000 }, Point { x_nm: -15_000_000, y_nm: -20_000_000 }])?;
-    let routed_snapshot = routed.snapshot().ok_or("missing routed snapshot")?;
-    let routed_target = view(&routed).target;
-    let net_query = format!("kind = \"track\" and net = {}", json!(net_name));
-    let resolved_ids: Vec<_> = routed.query_board_objects(routed_target, &net_query)?.objects.into_iter().map(|o| o.id).collect();
-    assert_eq!(resolved_ids.len(), 3);
-
-    let mut by_ids = Session::default();
-    let mut by_net_query = Session::default();
-    by_ids.open_snapshot(routed_snapshot.clone());
-    by_net_query.open_snapshot(routed_snapshot.clone());
-    let net_base_rev = by_net_query.revision();
-    let net_params = json!({"board":routed_target.board,"query":net_query,"property":WIDTH_PROPERTY,"value":value,"expected_revision":net_base_rev});
-    let id_params =
-        json!({"board":routed_target.board,"ids":resolved_ids,"property":WIDTH_PROPERTY,"value":value,"expected_revision":by_ids.revision()});
-
-    // Drop mid-net-resolution without modifying state.
-    let mut cancel_net = by_net_query.prepare_copper_edit(SET_PROPERTY, &net_params)?;
-    assert!(!cancel_net.step(1));
-    assert!(!cancel_net.step(2));
-    drop(cancel_net);
-    assert!(std::sync::Arc::ptr_eq(&routed_snapshot, &by_net_query.snapshot().ok_or("cancel closed routed project")?));
-    assert_eq!(by_net_query.revision(), net_base_rev);
-
-    let before_net_prep = crate::pin_functions::FULL_PREPARATIONS.get();
-    let mut net_job = by_net_query.prepare_copper_edit(SET_PROPERTY, &net_params)?;
-    let mut net_steps = 0usize;
-    while !net_job.step(1) {
-        if net_job.progress().stage == "Planning property edit" {
-            net_steps += 1;
-        }
-        assert!(net_steps < 10_000);
-    }
-    assert!(net_steps > 5, "expected bounded net-membership and predicate steps, got {net_steps}");
-    let after_net_worker = crate::pin_functions::FULL_PREPARATIONS.get();
-    assert_eq!(after_net_worker, before_net_prep + 1);
-    let net_prepared = net_job.take_result()?.ok_or("missing net prepared edit")?;
-    let (net_rev, net_report) = by_net_query.commit_copper_edit_with_report(net_prepared)?;
-    assert_eq!(crate::pin_functions::FULL_PREPARATIONS.get(), after_net_worker);
-    let net_reply = by_net_query.prepared_edit_reply(SET_PROPERTY, net_rev, net_report, false);
-    let id_reply = by_ids.execute_set_property(&id_params, false)?;
-    assert_eq!(net_reply, id_reply);
-    assert_eq!(net_reply["property_edit"], json!({"matched":3,"changed":3,"already_ok":0,"refused":0}));
-    assert_eq!(
-        encode_packed(by_net_query.snapshot().ok_or("net edit closed project")?)?,
-        encode_packed(by_ids.snapshot().ok_or("id edit closed project")?)?,
-    );
-    Ok(())
-}
-
 /// Curved pads exclude their bounding corners and include copper within the track end's radius.
 #[test]
 fn pad_contours_test_contact_with_round_track_ends() {
@@ -478,7 +20,7 @@ fn pad_contours_test_contact_with_round_track_ends() {
             role_membership: None,
             plated_slot: None,
             group: 0,
-            asymmetric_drill: None,
+            round_drill: None,
             center: Point { x_nm: 0, y_nm: 0 },
             shape: shape.clone(),
             analytic: None,
@@ -492,6 +34,90 @@ fn pad_contours_test_contact_with_round_track_ends() {
         assert!(!contour.overlaps_segment(near_edge, near_edge, 19_000.), "{shape:?}");
         assert!(contour.overlaps_segment(near_edge, near_edge, 20_000.), "{shape:?}");
     }
+}
+
+/// At the comparison target size, coincident X ranges should not produce a quadratic
+/// candidate set when rows are separated in Y. Adjacent segments touch exactly at their radii.
+#[test]
+fn indexed_compare_visits_only_sparse_neighbors() {
+    // Exercise the contact kernel directly, without timing the fixture's construction.
+    let count = 65_536;
+    let tracks: Vec<_> = (0..count)
+        .map(|i| {
+            let x = (i % 2) as i64 * 110_000;
+            let y = (i / 2) as i64 * 100_000;
+            Track {
+                id: Uuid::from_u128(i as u128 + 1),
+                layer: Uuid::from_u128(1),
+                locked: false,
+                width_nm: 10_000,
+                start: Point { x_nm: x, y_nm: y },
+                end: Point { x_nm: x + 100_000, y_nm: y },
+            }
+        })
+        .collect();
+    for size in [1_024, 8_192, count] {
+        let start = std::time::Instant::now();
+        let (members, candidates) = comparison_islands(&[], &tracks[..size], &[], &DirectPadTies::default());
+        eprintln!("{size} straight segments: {candidates} candidate pairs in {:?}", start.elapsed());
+        assert_eq!(candidates, size / 2);
+        assert_eq!(members.len(), size / 2);
+        assert!(members.iter().enumerate().all(|(i, nodes)| nodes == &[2 * i, 2 * i + 1]));
+    }
+}
+
+/// A board authored through route commands at the native limit has one candidate per
+/// adjacent segment pair, not one visit per possible pair of segments on the board.
+#[test]
+fn indexed_compare_is_sparse_at_native_track_limit() {
+    let mut session = routed_fixture();
+    let front = copper_layers(&session)[0];
+    let mut count = 0;
+    let mut rows = 0;
+    while count < MAX_TRACKS {
+        let segments = (MAX_TRACKS - count).min(MAX_PATH_POINTS - 1);
+        let points: Vec<_> = (0..=segments).map(|x| Point { x_nm: x as i64 * 1_000_000, y_nm: -30_000_000 - rows as i64 * 1_000_000 }).collect();
+        route(&mut session, front, &points).unwrap();
+        count += segments;
+        rows += 1;
+    }
+    let board = view(&session);
+    assert_eq!(board.tracks().len(), MAX_TRACKS);
+    let (members, candidates) = comparison_islands(&[], board.tracks(), board.vias(), &DirectPadTies::default());
+    assert_eq!(candidates, MAX_TRACKS - rows);
+    assert_eq!(members.len(), rows);
+}
+
+/// Use the existing exhaustive connectivity result as an oracle for mixed copper, including
+/// direct same-layer pad contact, a different-layer pad, and a through via.
+#[test]
+fn indexed_compare_matches_mixed_copper_contact_oracle() {
+    let mut session = routed_fixture();
+    let [front, back] = copper_layers(&session).try_into().unwrap();
+    let a = Point { x_nm: 10_000_000, y_nm: -30_000_000 };
+    let b = Point { x_nm: 15_000_000, ..a };
+    let c = Point { x_nm: 20_000_000, ..a };
+    route(&mut session, front, &[a, b]).unwrap();
+    route(&mut session, back, &[b, c]).unwrap();
+    session.apply(ADD_VIA, &json!({"at":b,"expected_revision":session.revision()})).unwrap();
+    let board = view(&session);
+    let mut lands = lands(board);
+    lands[0].layers = vec![front];
+    let original = lands[0].clone();
+    for (id, layers) in [("same-layer", vec![front]), ("other-layer", vec![back])] {
+        let mut copy = original.clone();
+        copy.key.0 = id.into();
+        copy.layers = layers;
+        lands.push(copy);
+    }
+    let tracks = board.tracks();
+    let vias = board.vias();
+    let (_, expected) = build_islands(CopperItems { lands: &lands, tracks, vias, arcs: &[] }, Some(&DirectPadTies::default())).unwrap();
+    let (actual, _) = comparison_islands(&lands, tracks, vias, &DirectPadTies::default());
+    assert_eq!(actual, expected);
+    assert!(actual.iter().any(|nodes| nodes.contains(&0) && nodes.contains(&(lands.len() - 2))));
+    assert!(actual.contains(&vec![lands.len() - 1]));
+    assert!(actual.contains(&vec![lands.len(), lands.len() + 1, lands.len() + 2]));
 }
 
 /// Three placed 0402 resistors whose first terminals share the accepted net ACCEPTED and whose
@@ -930,6 +556,124 @@ fn a_via_overlapping_a_land_edge_touches_it() {
     assert!(!touches(p(1_000_000, 300_000)), "clear of the land");
 }
 
+/// A refused route names where it joins two nets (#908): the segment that touches the other
+/// net's copper, that obstacle, the layer and the point, so a client can fix that segment.
+#[test]
+fn a_refused_route_locates_the_segment_and_obstacle_that_join_two_nets() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (a, b, nets) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.pads[0].center, f.pads[1].center, [f.pads[0].net.clone().unwrap(), f.pads[1].net.clone().unwrap()])
+    };
+    // Net B reaches a via 4 mm below pad `b` through a front stub.
+    let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
+    route(&mut s, front, &[b, q]).unwrap();
+    place_via(&mut s, q).unwrap();
+    let via = view(&s).vias()[0].id;
+    // Net A leaves pad `a` on front, drops to back at vertex 1, and its fourth segment (index 3)
+    // runs through the via on back copper, clear of the front stub.
+    let side = (b.x_nm - a.x_nm).signum();
+    let (y, beyond) = (a.y_nm + 2_000_000, b.x_nm + 2_000_000 * side);
+    let points = [
+        a,
+        Point { x_nm: a.x_nm, y_nm: y },
+        Point { x_nm: beyond, y_nm: y },
+        Point { x_nm: beyond, y_nm: q.y_nm },
+        Point { x_nm: b.x_nm - 2_000_000 * side, y_nm: q.y_nm },
+    ];
+    let error = route_with_vias(&mut s, front, &points, &[(1, back)]).unwrap_err();
+    assert!(error.to_string().starts_with("this track would connect nets"), "the message is unchanged: {error}");
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "track", "{details}");
+    assert_eq!(details["edited"]["segment"], 3, "{details}");
+    assert_eq!(details["obstacle"], json!({"id": via.to_string(), "kind": "via"}), "{details}");
+    assert_eq!(details["layer"], json!(back), "{details}");
+    assert_eq!(details["at"], json!(q), "{details}");
+    let mut named: Vec<String> = serde_json::from_value(details["nets"].clone()).unwrap();
+    named.sort();
+    let mut expected = nets.to_vec();
+    expected.sort();
+    assert_eq!(named, expected, "the two pads' nets: {details}");
+    assert_eq!(
+        error.to_string(),
+        format!("this track would connect nets {} and {}", details["nets"][0].as_str().unwrap(), details["nets"][1].as_str().unwrap()),
+        "message and details agree"
+    );
+}
+
+/// A route whose final layer-change via alone reaches another net's copper names that via by
+/// its route vertex.
+#[test]
+fn a_route_ending_on_a_via_names_its_vertex() {
+    let mut s = routed_fixture();
+    let [front, back] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (a, b) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.pads[0].center, f.pads[1].center)
+    };
+    // Net B runs a front stub 4 mm below pad `b`, drops through a via and returns on back copper
+    // to below pad `a`.
+    let q = Point { x_nm: b.x_nm, y_nm: b.y_nm + 4_000_000 };
+    let p = Point { x_nm: a.x_nm, y_nm: q.y_nm };
+    route(&mut s, front, &[b, q]).unwrap();
+    place_via(&mut s, q).unwrap();
+    route(&mut s, back, &[q, p]).unwrap();
+    let back_track = view(&s).tracks().iter().find(|t| t.layer == back).unwrap().id;
+    // Net A runs on front copper only to `p` and changes to back there, so only its via touches.
+    let error = route_with_vias(&mut s, front, &[a, p], &[(1, back)]).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"]["kind"], "via", "{details}");
+    assert_eq!(details["edited"]["vertex"], 1, "{details}");
+    assert_eq!(details["obstacle"], json!({"id": back_track.to_string(), "kind": "track"}), "{details}");
+    assert_eq!(details["layer"], json!(back), "{details}");
+}
+
+/// A route that ends on another net's pad blames that pad, not its own previous segment.
+#[test]
+fn a_route_ending_on_another_nets_pad_names_that_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let (owner, (first, a), (number, b)) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.id.clone(), (f.pads[0].number.clone(), f.pads[0].center), (f.pads[1].number.clone(), f.pads[1].center))
+    };
+    let error = route(&mut s, front, &detour(a, b)).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"]["segment"], 2, "the last segment reaches the pad: {details}");
+    assert_eq!(details["obstacle"], json!({"id": format!("{owner}:{number}"), "kind": "pad"}), "{details}");
+    assert_eq!(details["layer"], json!(front), "{details}");
+
+    // One straight segment meets its starting pad first, whichever pad that is.
+    for (from, to, far) in [(a, b, &number), (b, a, &first)] {
+        let details = route(&mut s, front, &[from, to]).unwrap_err().details();
+        assert_eq!(details["edited"]["segment"], 0, "{details}");
+        assert_eq!(details["obstacle"]["id"], format!("{owner}:{far}"), "the far pad is the obstacle: {details}");
+    }
+}
+
+/// A route that starts on the end of a long net-A track meets that track before another net's
+/// pad, even where the track's middle lies beyond the pad along the route.
+#[test]
+fn a_route_meets_the_track_it_starts_on_before_a_pad() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let (owner, a, (number, b)) = {
+        let f = view(&s).footprints().find(|f| f.pads.iter().all(|p| p.net.is_some()) && f.pads[0].net != f.pads[1].net).unwrap();
+        (f.id.clone(), f.pads[0].center, (f.pads[1].number.clone(), f.pads[1].center))
+    };
+    let side = (b.x_nm - a.x_nm).signum();
+    let p = |x: i64, y: i64| Point { x_nm: x, y_nm: y };
+    // Net A runs down from pad `a`, back 6 mm and diagonally up to `d`, 2 mm beyond pad `b`.
+    let d = p(b.x_nm + 2_000_000 * side, b.y_nm);
+    let corner = p(a.x_nm - 6_000_000 * side, a.y_nm + 3_000_000);
+    route(&mut s, front, &[a, p(a.x_nm, a.y_nm + 3_000_000), corner, d]).unwrap();
+    let error = route(&mut s, front, &[d, p(a.x_nm - 3_000_000 * side, d.y_nm)]).unwrap_err();
+    let details = error.details();
+    assert_eq!(details["obstacle"], json!({"id": format!("{owner}:{number}"), "kind": "pad"}), "pad `b` is met first: {details}");
+}
+
 /// A track that crosses a pad with both ends outside its land joins that pad's copper island, and
 /// leaves other pads out of it. A crossing like that over pads on two different nets is refused.
 #[test]
@@ -1200,4 +944,47 @@ fn reshaping_moves_segment_ends_in_one_checked_edit() {
         s.apply(RESHAPE_TRACKS, &json!({"tracks":[{"track":middle.id,"start":a,"end":b}],"expected_revision":revision})).unwrap_err().to_string();
     assert!(error.contains("would connect nets"), "{error}");
     assert_eq!(s.revision(), revision);
+}
+
+/// A pad edit whose footprint's other pad already sits in a shorted island still names the
+/// edited pad's new contact, rather than giving up on the older short it did not cause.
+#[test]
+fn a_pad_edit_beside_an_existing_short_names_its_own_contact() {
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    // Pads sit on y = 2 mm: footprint-11 at x = -0.525 (Net-0002) and 0.525 (ACCEPTED) mm,
+    // footprint-8 at x = 7.475 (Net-0002) and 8.525 (ACCEPTED) mm.
+    let pad = |footprint: &str, number: &str| {
+        view(&s).footprints().find(|f| f.id == footprint).unwrap().pads.into_iter().find(|p| p.number == number).unwrap()
+    };
+    let (p8_1, p8_2, p11_1, p11_2) = (pad("footprint-8", "1"), pad("footprint-8", "2"), pad("footprint-11", "1"), pad("footprint-11", "2"));
+    assert!(p8_1.net != p8_2.net && p11_1.net == p8_1.net && p11_2.net == p8_2.net, "fixture nets");
+    let mm = |x: f64, y: f64| Point { x_nm: (x * 1e6) as i64, y_nm: (y * 1e6) as i64 };
+    let path = |points: &[Point], first: u128| -> Vec<Track> {
+        points
+            .windows(2)
+            .enumerate()
+            .map(|(i, w)| Track { id: Uuid::from_u128(first + i as u128), locked: false, layer: front, width_nm: 200_000, start: w[0], end: w[1] })
+            .collect()
+    };
+    let mut next = s.project().unwrap().clone();
+    let tracks = &mut std::sync::Arc::make_mut(&mut next.board).tracks;
+    // An older board's short: footprint-8 pad 1 runs below the row to footprint-11 pad 2.
+    tracks.extend(path(&[p8_1.center, mm(7.475, 6.), mm(0.525, 6.), p11_2.center], 0x900));
+    // Footprint-11 pad 1 runs above the row and stops 1.4 mm above footprint-8 pad 2.
+    let stub = [p11_1.center, mm(-0.525, -3.), mm(8.525, -3.), mm(8.525, 0.2)];
+    tracks.extend(path(&stub, 0x910));
+    s.change(next).unwrap();
+
+    let mut properties = view(&s).pad_properties("footprint-8", "2").unwrap().effective.clone();
+    properties.height_nm = 4_000_000;
+    let error = s
+        .apply(
+            crate::board::padstack::SET_PAD_PROPERTIES,
+            &json!({"footprint":"footprint-8","pad":"2","properties":properties,"expected_revision":s.revision()}),
+        )
+        .unwrap_err();
+    let details = error.details();
+    assert_eq!(details["edited"], json!({"id": "footprint-8:2", "kind": "pad"}), "{details}");
+    assert_eq!(details["obstacle"], json!({"id": Uuid::from_u128(0x912).to_string(), "kind": "track"}), "{details}");
 }
