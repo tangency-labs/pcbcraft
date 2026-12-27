@@ -12,7 +12,9 @@ use std::{
 use pcbcraft_engine::{
     Session, SessionScope,
     persistence::prepare_opened,
-    rule_set::{DIFF, EXPORT, EXPORT_CSV, EXPORT_TEMPLATE, IMPORT, IMPORT_CSV, MAX_BYTES, PREVIEW, PREVIEW_CSV, RuleCsvDocument, RuleSet, RuleTemplate},
+    rule_set::{
+        DIFF, EXPORT, EXPORT_CSV, EXPORT_TEMPLATE, IMPORT, IMPORT_CSV, MAX_BYTES, PREVIEW, PREVIEW_CSV, RuleCsvDocument, RuleSet, RuleTemplate,
+    },
 };
 use serde_json::{Value, json};
 
