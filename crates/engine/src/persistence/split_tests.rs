@@ -978,7 +978,7 @@ fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
     let check_editable = |project: Arc<Project>| {
         let mut editable = Session::default();
         editable.open_snapshot(project);
-        let symbol = editable.project().unwrap().symbols().next().unwrap().id();
+        let symbol = editable.project().unwrap().symbols()[0].id();
         apply(&mut editable, SET_SYMBOL_FIELDS, json!({"symbol": symbol, "reference": "R9"}));
         assert_eq!(editable.project().unwrap().asset_payload(&base_path), Some(shared[&base_path].as_slice()));
     };
