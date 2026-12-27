@@ -2227,7 +2227,7 @@ impl PcbApp {
                     let beside_right = right_edge - if compact { 0. } else { 8. };
                     if beside_right - area.left() >= 300.0 {
                         drc_area.max.x = beside_right;
-                    } else {
+                    } else if area.bottom() - below_top >= pcbcraft_chrome::workspace::panel_min_height(compact) {
                         drc_area.min.y = below_top;
                     }
                 }

@@ -505,15 +505,18 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     }
     h.run();
     run_drc_to_completion(&mut h);
+    h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
     h.get_by_label("Collapse Properties").click();
     h.run();
-    h.set_size(egui::vec2(960.0, 460.0));
+    h.set_size(egui::vec2(720.0, 360.0));
     h.run();
     assert!(h.state_mut().focus_pour_island(top_entries[1].target.clone(), true));
     h.run();
     assert!(
         h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
-        "narrow viewport covered by panels must defer frame and show cue"
+        "narrow viewport covered by panels must defer frame and show cue (pending={}, cards={:?})",
+        h.state().views.active.camera.has_pending_frame(),
+        h.state().views.active.canvas_cards
     );
     assert!(h.state().views.active.camera.has_pending_frame());
     h.set_size(egui::vec2(1600.0, 900.0));
