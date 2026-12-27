@@ -1088,7 +1088,6 @@ fn merge_bridges_three_marked_stubs_through_unmarked_junction() {
 #[test]
 fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
     use crate::net_labels::{Label as NetLabel, MAX_LABELS, Style};
-    use crate::schematic::wiring::MAX_WIRES;
 
     // 1. Net labels cap overflow: 150 parent + 150 child > MAX_LABELS (256).
     let mut s = Session::default();
@@ -1177,12 +1176,14 @@ fn merge_refuses_sheet_cap_overflows_with_cap_exceeded() {
     let wrev = sw.revision();
     let wpreview = sw.execute(PREVIEW_MERGE, &json!({"sheet":child_w.id()})).unwrap();
     assert_eq!(wpreview["merge_preview"]["can_merge"], json!(false));
-    assert!(
-        wpreview["merge_preview"]["refusal"].as_str().is_some_and(|msg| msg.contains(&format!("{MAX_WIRES} wires"))),
-        "unexpected wire preview refusal: {wpreview}"
-    );
+    let refusal = wpreview["merge_preview"]["refusal"].as_str().expect("preview must report the wire capacity refusal");
+    assert_eq!(refusal, "limit wires (4096) exceeded: count 4100");
+    assert_eq!(sw.revision(), wrev);
+    assert!(Arc::ptr_eq(&wbefore, &sw.snapshot().unwrap()));
+
     let werr = sw.apply(MERGE, &json!({"sheet":child_w.id(),"expected_revision":wrev})).unwrap_err();
     assert_eq!(werr.code(), ErrorCode::CapExceeded);
+    assert_eq!(werr.to_string(), refusal);
     assert_eq!(sw.revision(), wrev);
     assert!(Arc::ptr_eq(&wbefore, &sw.snapshot().unwrap()));
 }
