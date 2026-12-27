@@ -791,7 +791,9 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     assert!(!h.state().views.active.board.pour_inspector.open);
     let narrow_entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
     let narrow_label = narrow_entry.accessible_label(h.state().preferences.units);
-    h.get_by_label(&narrow_label).click();
+    h.get_by_label(&narrow_label).focus();
+    h.run();
+    h.key_press(egui::Key::Enter);
     h.run();
     assert!(h.state().views.active.board.pour_inspector.open);
     assert!(h.state().views.active.camera.has_pending_frame(), "narrow pane opening Pour Inspector must keep deferred frame pending");
@@ -1219,10 +1221,15 @@ fn skipped_and_mixed_ambiguous_zones_surface_incomplete_diagnostics_without_fals
 
     // Case A: All-skipped board (only the ambiguous zone exists).
     h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
-    h.state_mut().views.active.board.target = Some(target_board);
-    h.state_mut().views.active.workspace = crate::editor_view::Workspace::Board;
-    h.state_mut().views.active.board.pour_inspector.set_open(true);
-    h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
+    {
+        let app = h.state_mut();
+        let active = app.views.active.id();
+        app.views.switch_workspace(active, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(active);
+        app.views.active.board.target = Some(target_board);
+        app.views.active.board.pour_inspector.set_open(true);
+        app.views.active.board.pour_inspector.islands_expanded = true;
+    }
     h.run();
     run_drc_to_completion(&mut h);
     let drc_status_before = h.state().views.active.board.drc.status(Some(target_board), &h.state().session);
