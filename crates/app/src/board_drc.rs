@@ -595,7 +595,9 @@ impl Drc {
                     });
                 }
                 // Each page keeps its own scroll position, so a new page starts at its first row.
-                egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(320.).show(ui, |ui| {
+                // Reserve room for the compact supplemental Pour island warnings toggle below so
+                // the default collapsed-off card stays within its original vertical footprint.
+                egui::ScrollArea::vertical().id_salt(("board_drc_list", report.offset)).max_height(276.).show(ui, |ui| {
                     for (position, violation) in report.violations.iter().enumerate() {
                         let index = report.offset + position;
                         let text = format!("{} · {}", label(violation.kind), violation.message);
