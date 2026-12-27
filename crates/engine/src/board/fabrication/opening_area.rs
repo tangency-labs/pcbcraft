@@ -288,7 +288,17 @@ pub(crate) fn definition_paste(
         return Ok(None);
     };
     let base = Area::of(&copper_placed)?;
-    let copper = if outlines.is_empty() { base } else { Area::of_regions(&copper_placed.copper_union(outlines.iter().map(Vec::as_slice))?)? };
+    let copper = if outlines.is_empty() {
+        base
+    } else {
+        let Ok(united) = copper_placed.copper_union(outlines.iter().map(Vec::as_slice)) else {
+            return Ok(None);
+        };
+        if united.region_count() != 1 {
+            return Ok(None);
+        }
+        Area::of_regions(&united)?
+    };
 
     if let Some(stack) = &pad.pad_stack {
         let authored_windows = stack.paste_openings(true);

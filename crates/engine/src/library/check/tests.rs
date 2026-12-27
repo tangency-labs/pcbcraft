@@ -1864,6 +1864,62 @@ fn paste_coverage_unites_only_mounting_copper_owned_by_the_pad() {
 }
 
 #[test]
+fn paste_coverage_skips_invalid_and_disconnected_pad_copper() {
+    use user_artwork::{Artwork as LayerArtwork, CopperOwner, LayerRef, LocalSide};
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let pad_one = land("1", 0, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let pad_dup = land("1", 3_000_000, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let pad_two = land("2", 3_000_000, (1_000_000, 1_000_000), PadShape::Rectangle, None);
+    let run = |fixture: &mut Fixture, doc: &Value, paste: Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs,"paste":paste})).unwrap()
+    };
+    let polyline = |points: Vec<Point>| LayerArtwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic { geometry: Geometry::Polyline { points, closed: true }, stroke_nm: 0, fill: Fill::Solid },
+    };
+
+    // F1: invalid closed pad-owned polylines (self-crossing bowtie and 3-point repeated-endpoint
+    // loop) are ignored during capture and never abort structural rules with InvalidParams.
+    doc["pads"] = json!([pad_one, pad_dup]);
+    let bowtie = polyline(vec![
+        Point { x_nm: -500_000, y_nm: -500_000 },
+        Point { x_nm: 500_000, y_nm: 500_000 },
+        Point { x_nm: 500_000, y_nm: -500_000 },
+        Point { x_nm: -500_000, y_nm: 500_000 },
+    ]);
+    let repeated_loop = polyline(vec![
+        Point { x_nm: -500_000, y_nm: -500_000 },
+        Point { x_nm: 500_000, y_nm: 500_000 },
+        Point { x_nm: -500_000, y_nm: -500_000 },
+    ]);
+    doc["layer_artwork"] = json!([bowtie, repeated_loop]);
+    let invalid_report = run(&mut fixture, &doc, json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}}));
+    assert_eq!(invalid_report["totals"]["pad.number.repeated"], 1);
+    assert_eq!(invalid_report["totals"]["paste.pad.coverage"], 2);
+
+    // F2: a disconnected pad-owned mounting copper island is rejected as unconnected rather than
+    // summed into copper area, so it neither lowers coverage nor triggers the 2x heuristic.
+    doc["pads"] = json!([pad_one, pad_two]);
+    let disconnected = LayerArtwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: "1".into() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: -3_000_000, y_nm: -500_000 }, max: Point { x_nm: -2_000_000, y_nm: 500_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    };
+    doc["layer_artwork"] = json!([disconnected]);
+    let explicit = run(&mut fixture, &doc, json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}}));
+    assert_eq!(explicit["totals"]["paste.pad.coverage"], 0);
+    let heuristic = run(&mut fixture, &doc, json!({"coverage_min_ppm":500_001}));
+    assert_eq!(heuristic["totals"]["paste.pad.coverage"], 0);
+}
+
+#[test]
 fn paste_coverage_preserves_oversized_measurements_and_other_findings() {
     use crate::board::padstack::PadStack;
 

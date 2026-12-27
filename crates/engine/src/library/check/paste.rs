@@ -30,6 +30,9 @@ pub(super) fn capture_copper(artwork: &[user_artwork::Artwork], work: &mut Budge
             if points.first() == points.last() {
                 points.pop();
             }
+            if points.len() < 3 || user_artwork::fill_triangles(&points).is_err() {
+                continue;
+            }
             copper.entry(number.clone()).or_default().push(points);
         }
     }
