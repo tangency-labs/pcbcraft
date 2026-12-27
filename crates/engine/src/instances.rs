@@ -1,8 +1,10 @@
 //! Stable sheet and component identities, independent of storage home.
 
 mod naming;
+mod overrides;
 mod repeat;
 pub use naming::{ChannelLabel, ChannelNaming, DesignatorScheme};
+pub use overrides::{InstanceOverrides, InstanceProperties};
 pub use repeat::{ChannelRenames, ComponentInstance, DesignatorRename, NetRename};
 
 use crate::{CommandError, Project, SheetTarget, sheets::SchematicSheet};

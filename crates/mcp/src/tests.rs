@@ -2558,6 +2558,17 @@ fn library_check_is_read_only_and_matches_engine_report() {
         assert_ne!(result["isError"], true, "{result}");
         assert_eq!(body(&result), serde_json::to_value(&expected).unwrap(), "inspect {inspect}");
     }
+    let item = pcbcraft_engine::authoring::Item::new(pcbcraft_engine::authoring::Kind::Footprint).unwrap();
+    let params = json!({"documents":{},"item":item});
+    for inspect in [false, true] {
+        let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":params,"inspect":inspect}));
+        assert_ne!(result["isError"], true, "{result}");
+        let report = body(&result);
+        assert_eq!(report["totals"]["footprint.courtyard.missing"], 1);
+        assert_eq!(report["findings"][0]["subject"]["kind"], "footprint");
+        assert_eq!(report["findings"][0]["subject"]["source"]["kind"], "draft");
+        assert_eq!(report["blocks_publish"], false);
+    }
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
@@ -4055,7 +4066,12 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
     let dir = TempDir::new("restart-reviews-test");
     let file = dir.0.join("editor.json");
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
-    let previews = [pcbcraft_engine::PREVIEW_BOARD_SETUP, pcbcraft_engine::PREVIEW_UPDATE, pcbcraft_engine::annotation::PREVIEW];
+    let previews = [
+        pcbcraft_engine::PREVIEW_BOARD_SETUP,
+        pcbcraft_engine::PREVIEW_UPDATE,
+        pcbcraft_engine::annotation::PREVIEW,
+        pcbcraft_engine::library::sources::PREVIEW_ADOPTION,
+    ];
 
     let first = SyntheticEditor::start();
     publish(first.port, &"a".repeat(64));
