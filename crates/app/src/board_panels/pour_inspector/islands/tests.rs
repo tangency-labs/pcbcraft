@@ -1894,8 +1894,8 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
 }
 
 /// 16 (F1): Switching between two selected islands whose details blocks have different heights
-/// (e.g. a visible layer vs a hidden layer adding the hidden-layer cue) via row click, arrow step,
-/// and DRC jump retains the tracked frame through the next settled panel layout so the taller
+/// (e.g. a visible layer vs a hidden layer adding the hidden-layer cue) via row click, Previous,
+/// arrow step or DRC jump retains the tracked frame through the next settled panel layout so the taller
 /// post-switch card never covers the newly framed patch, in both normal and mirrored views.
 #[test]
 fn switching_to_taller_island_details_waits_for_post_switch_layout() {
@@ -1979,12 +1979,13 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
     #[derive(Clone, Copy, Debug)]
     enum Trigger {
         RowClick,
+        Previous,
         ArrowStep,
         DrcJump,
     }
 
     for mirrored in [false, true] {
-        for trigger in [Trigger::RowClick, Trigger::ArrowStep, Trigger::DrcJump] {
+        for trigger in [Trigger::RowClick, Trigger::Previous, Trigger::ArrowStep, Trigger::DrcJump] {
             let drc_open = matches!(trigger, Trigger::DrcJump);
             h.state_mut().views.active.camera.set_mirrored(mirrored);
             h.state_mut().views.active.cancel_pour_inspector_pending_frame();
@@ -2023,6 +2024,9 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
             match trigger {
                 Trigger::RowClick => {
                     h.get_by_label(&back_label).click();
+                }
+                Trigger::Previous => {
+                    h.get_by_label("Previous copper island").click();
                 }
                 Trigger::ArrowStep => {
                     h.key_press(Key::ArrowUp);

@@ -1255,6 +1255,9 @@ impl crate::PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.views.active.board.compare.leave_earlier();
 
+        // The Inspector has already drawn this pass. A DRC jump may also be expanding a
+        // header-only dock slot: the next pass clears its measured height (want_full_height),
+        // and only the pass after that can lay out the details in the expanded slot.
         let wait_layouts = if open_inspector && self.views.active.panels[crate::workspace_panels::POURS].wanted_height().is_some() { 2 } else { 1 };
         if open_inspector {
             self.views.active.board.pour_inspector.open = true;
