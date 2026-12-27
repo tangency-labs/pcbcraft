@@ -684,6 +684,47 @@ async fn grow_together(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, row
     Ok(())
 }
 
+/// Plan again from the prospective result, not just one rejected row at a time: a shrink can
+/// need a growing contact that itself needs another shrink for clearance, even in a cycle.
+/// Pin accepted widths in the overlay and retry all remaining targets together. Each retry
+/// removes at least one eligible row, so there are at most MAX_SELECTION rounds.
+async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
+    let mut eligible = vec![false; rows.len()];
+    for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
+        let Some(target) = target else { continue };
+        if let Some(stop) = &target.pad_stop {
+            row.stop = Some(stop.clone());
+        } else {
+            eligible[i] = row.preferred != row.track.width_nm;
+        }
+    }
+    while eligible.contains(&true) {
+        let previous: Vec<_> = rows.iter_mut().zip(&eligible).map(|(row, &pending)| if pending { row.stop.take() } else { None }).collect();
+        exact_round(overlay, around, rows, &eligible).await?;
+        let mut progressed = false;
+        for (i, (row, prior)) in rows.iter_mut().zip(previous).enumerate() {
+            yield_unit().await;
+            if !eligible[i] {
+                continue;
+            }
+            if row.width_nm == row.preferred {
+                eligible[i] = false;
+                progressed = true;
+                row.stop = None;
+            } else if let Some(stop) = prior
+                && row.probe(overlay, around).stop_still_holds(row.preferred, &row.contacts, &stop)?
+            {
+                // Keep a mandatory blocker in preference to a second, incidental one.
+                row.stop = Some(stop);
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Try the exact targets together. Unavoidable contact losses, intrinsic shrink clearance
 /// failures and independently impossible solo growths are settled to a fixed point before
 /// judging mutual shrink-vs-shrink losses or joint growth conflicts, so restoring a held
@@ -702,7 +743,7 @@ async fn grow_together(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, row
 /// `Permanent`, at most 3 steps per row, so at most `3 * MAX_SELECTION + 1` passes), and each
 /// non-returning final viability pass permanently applies at least one remaining eligible row
 /// (at most `MAX_SELECTION + 1` passes).
-async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], targets: &[Option<Target>]) -> Result<(), CommandError> {
+async fn exact_round(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut [Row], eligible: &[bool]) -> Result<(), CommandError> {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum State {
         Active,
@@ -715,19 +756,7 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
     let is_active = |state: State| matches!(state, State::Active | State::Reopened);
     let is_deferred_growth =
         |state: State, row: &Row| matches!(state, State::ProvisionalHold | State::JointDeferred) && row.preferred > row.track.width_nm;
-    let mut states = vec![State::Permanent; rows.len()];
-    let mut eligible = vec![false; rows.len()];
-    for (i, (row, target)) in rows.iter_mut().zip(targets).enumerate() {
-        yield_unit().await;
-        if let Some(target) = target {
-            if let Some(stop) = &target.pad_stop {
-                row.stop = Some(stop.clone());
-            } else if row.preferred != row.track.width_nm {
-                states[i] = State::Active;
-                eligible[i] = true;
-            }
-        }
-    }
+    let mut states: Vec<_> = eligible.iter().map(|&pending| if pending { State::Active } else { State::Permanent }).collect();
     loop {
         let has_shrink = rows.iter().enumerate().any(|(i, row)| is_active(states[i]) && row.preferred < row.track.width_nm);
         let has_mutual = states.contains(&State::MutualHeld);
@@ -737,6 +766,9 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
             // dependent rejections.
             for (i, row) in rows.iter_mut().enumerate() {
                 yield_unit().await;
+                if !eligible[i] {
+                    continue;
+                }
                 let can_grow = is_active(states[i]) || matches!(states[i], State::ProvisionalHold | State::JointDeferred);
                 let width = if can_grow && row.preferred > row.track.width_nm { row.preferred } else { row.track.width_nm };
                 row.install(overlay, width)?;
@@ -763,6 +795,9 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
         // active shrinks at preferred, active growths and held/permanent rows at original width.
         for (i, row) in rows.iter_mut().enumerate() {
             yield_unit().await;
+            if !eligible[i] {
+                continue;
+            }
             let width = if is_active(states[i]) && row.preferred < row.track.width_nm { row.preferred } else { row.track.width_nm };
             row.install(overlay, width)?;
         }
@@ -1315,6 +1350,17 @@ async fn retrace(
     Ok(Unfit::None)
 }
 
+/// Exact retrace and explicit steps are discrete decisions, not shared growth allowances.
+#[derive(Clone, Copy)]
+enum ExactTrial<'a> {
+    /// Rule out independently impossible growth before local clearance rivals compete.
+    Optimistic(&'a [Option<Target>]),
+    /// Check preferred widths against the shrinks that actually survived planning.
+    Preferred,
+    /// Check additional steps against the already safe retraced widths.
+    Steps,
+}
+
 /// Finds the widths at which widened tracks would run beside another net for longer than a
 /// parallel run limit allows. The rule adds up lengths over the whole board, so a trial of one
 /// contour cannot answer it.
@@ -1362,17 +1408,77 @@ impl<'a> ParallelGuard<'a> {
         let widths: Vec<_> = rows.iter().enumerate().map(|(j, row)| (row.track.id, if j == index { width_nm } else { row.width_nm })).collect();
         let after = self.runs(&widths).await?;
         let Some(finding) = worse_runs(&self.before, &after).first().and_then(|run| after.get(run)) else { return Ok(None) };
-        let own = &self.query.objects()[rows[index].source].intended_nets;
-        let other = finding
-            .items
+        Ok(Some(self.run_stop(&rows[index], &finding.items)))
+    }
+
+    /// Name a track on the other net of this specific run.
+    fn run_stop(&self, row: &Row, items: &[String]) -> Stop {
+        let own = &self.query.objects()[row.source].intended_nets;
+        let other = items
             .iter()
             .find(|item| self.query.objects().iter().any(|obj| obj.kind == ObjectKind::Track && obj.name == **item && &obj.intended_nets != own));
-        Ok(Some(Stop::new("parallel_run", other.map(String::as_str))))
+        Stop::new("parallel_run", other.map(String::as_str))
+    }
+
+    /// Keep shrinks in place and try each implicated growth with the others restored. If any
+    /// fails alone, remove only those failures and let the planner retry the survivors together.
+    /// Otherwise the conflict is joint: decline the competing proposals symmetrically. Never
+    /// let an optional step veto a preferred width that was safe without it.
+    async fn exact_limits(&mut self, rows: &[Row], phase: ExactTrial<'_>) -> Result<Vec<(usize, i64, Stop)>, CommandError> {
+        let mut widths = Vec::with_capacity(rows.len());
+        let mut baseline = Vec::with_capacity(rows.len());
+        for (i, row) in rows.iter().enumerate() {
+            let original = row.track.width_nm;
+            let width = match phase {
+                ExactTrial::Optimistic(goals) if goals[i].as_ref().is_some_and(|goal| goal.pad_stop.is_none()) => row.preferred,
+                ExactTrial::Optimistic(_) => original,
+                ExactTrial::Preferred => row.retraced_nm,
+                ExactTrial::Steps => row.width_nm,
+            };
+            let base = if matches!(phase, ExactTrial::Steps) { row.retraced_nm } else { original.min(width) };
+            widths.push((row.track.id, width));
+            baseline.push((row.track.id, base));
+        }
+        let growths: BTreeMap<_, _> = (0..rows.len()).filter(|&i| widths[i] != baseline[i]).map(|i| (rows[i].track.id.to_string(), i)).collect();
+        if growths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let after = self.runs(&widths).await?;
+        let mut rivals = BTreeMap::new();
+        for run in worse_runs(&self.before, &after) {
+            yield_unit().await;
+            let finding = &after[&run];
+            for item in &finding.items {
+                if let Some(&i) = growths.get(item) {
+                    rivals.entry(i).or_insert(&finding.items);
+                }
+            }
+        }
+        let mut solo = Vec::new();
+        let mut joint = Vec::new();
+        for (i, items) in rivals {
+            yield_unit().await;
+            let row = &rows[i];
+            let base = baseline[i];
+            let rollback = match phase {
+                ExactTrial::Steps => row.steps_taken_nm.iter().nth_back(1).copied().unwrap_or(row.retraced_nm),
+                _ => base.1,
+            };
+            baseline[i] = widths[i];
+            let trial = self.runs(&baseline).await?;
+            baseline[i] = base;
+            if let Some(run) = worse_runs(&self.before, &trial).first() {
+                solo.push((i, rollback, self.run_stop(row, &trial[run].items)));
+            } else if !matches!(phase, ExactTrial::Optimistic(_)) {
+                joint.push((i, rollback, self.run_stop(row, items)));
+            }
+        }
+        Ok(if solo.is_empty() { joint } else { solo })
     }
 
     /// Largest widths that keep every run within its limit, for the rows that must give way.
     /// Tracks that share an over-long run grow by the same amount, up to their planned widths.
-    async fn limits(&mut self, rows: &[Row]) -> Result<Vec<(usize, i64, Stop)>, CommandError> {
+    async fn partial_limits(&mut self, rows: &[Row]) -> Result<Vec<(usize, i64, Stop)>, CommandError> {
         let after = self.runs(&rows.iter().map(|row| (row.track.id, row.width_nm)).collect::<Vec<_>>()).await?;
         let mut sets = Vec::<GrowthSet>::new();
         for run in worse_runs(&self.before, &after) {
@@ -1803,7 +1909,7 @@ async fn plan(
             yield_unit().await;
             row.reset(overlay)?;
         }
-        let goals: Vec<_> = rows.iter().zip(targets).map(|(row, target)| row.goal(target.as_ref())).collect();
+        let mut goals: Vec<_> = rows.iter().zip(targets).map(|(row, target)| row.goal(target.as_ref())).collect();
         if policy.partial {
             match retrace(overlay, around, rows, &goals, &floors).await? {
                 Unfit::None => {}
@@ -1840,6 +1946,12 @@ async fn plan(
                 continue;
             }
         } else {
+            if let Some(guard) = guard {
+                for (i, _, stop) in guard.exact_limits(rows, ExactTrial::Optimistic(&goals)).await? {
+                    goals[i] = None;
+                    rows[i].stop = Some(stop);
+                }
+            }
             exact(overlay, around, rows, &goals).await?;
             for row in rows.iter_mut() {
                 row.retraced_nm = row.width_nm;
@@ -1851,7 +1963,12 @@ async fn plan(
         let last = limit_passes >= MAX_LIMIT_PASSES;
         limit_passes += 1;
         if let Some(guard) = guard {
-            let limits = guard.limits(rows).await?;
+            let limits = if policy.partial {
+                guard.partial_limits(rows).await?
+            } else {
+                let preferred = guard.exact_limits(rows, ExactTrial::Preferred).await?;
+                if preferred.is_empty() && policy.widen.is_some() { guard.exact_limits(rows, ExactTrial::Steps).await? } else { preferred }
+            };
             if !limits.is_empty() {
                 for (i, width_nm, stop) in limits {
                     rows[i].limit(width_nm, stop, targets[i].as_ref(), last);

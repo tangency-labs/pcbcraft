@@ -365,8 +365,10 @@ preferred width is. With `largest_fit` it is listed in `narrowed` too.
 
 The result must also pass the full design check without a new finding. A parallel run limit
 reports `parallel_run` and a track of the other net. Exact retracing keeps the original width
-when the target would break the limit. With `largest_fit`, tracks that share a limiting run
-start with the same growth allowance, up to their respective targets. An existing overlong
+when the target would break the limit. It rules out widths that fail even on their own
+before testing the remaining changes together. If two targets fit separately but would
+break the limit together, neither wins by selection order. With `largest_fit`, tracks that
+share a limiting run start with the same growth allowance, up to their respective targets. An existing overlong
 run (including a waived one) does not rule out growth elsewhere that neither lengthens it nor adds contributors.
 A track whose new width causes another finding is limited alone, and the others are planned
 again. Partial growth is checked against the resulting widths, including space freed by a
@@ -380,9 +382,10 @@ pay for losing one at another, nor may a different track enter an already bridge
 If a changed design report exceeds the 10,000 retained findings, retrace and gloss return
 `cap_exceeded` rather than relying on totals alone. The request is refused when the board's
 zones cannot be filled to begin with, or when a reviewed subset is unsafe on its own. Every selected
-track is planned against the same state (tracks that must narrow are narrowed first), so the
-result does not depend on selection or UUID order; when two selected tracks would both grow
-into the same gap, they share the available growth and report the limiting clearance.
+track is planned against the same state. Exact retrace retries dependent changes together:
+a narrower track can free space for growth that keeps another junction connected. When two
+selected tracks would both grow into the same gap, `largest_fit` shares the available growth
+and reports the limiting clearance.
 A discrete widening step that would cause a clash is skipped for both tracks. Locked tracks
 are unchanged. Boards containing circular arc tracks or teardrops are refused with `unavailable`
 without edits. Optional `widen: {"steps_nm":{"<copper-layer-uuid>":[300000,400000]}}`

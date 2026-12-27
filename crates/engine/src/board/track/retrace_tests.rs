@@ -948,6 +948,7 @@ fn apply_and_undo(s: &mut Session, board: Uuid, params: &Value) -> Value {
     assert_eq!(counts(s, board), findings, "{shown}");
     let repeat = preview(s, params);
     assert_eq!(repeat["changed"], false, "{repeat}");
+    assert_eq!(repeat["changes"], json!({}), "{repeat}");
     s.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(view(s).tracks(), before);
     shown
@@ -2262,6 +2263,40 @@ fn retrace_exact_match_defers_joint_rivals_across_provisional_reopen() {
         assert!(e_blocker == branch_d.to_string() || e_blocker == rival_f.to_string(), "ids={ids:?}: {shown}");
         assert_eq!(segment(&shown, rival_f)["new_width_nm"], 200_000, "{shown}");
         assert_eq!(segment(&shown, rival_f)["stop"], json!({"reason":"clearance","blocker":rival_e}), "{shown}");
+    }
+}
+
+/// D can grow once B shrinks. X then needs W to grow, W needs Z to shrink, Z needs Y to
+/// grow, and Y needs X to shrink. None of those four changes fits by itself.
+#[test]
+fn retrace_exact_match_recovers_a_cycle_after_releasing_growth() {
+    for ids in [[1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1]] {
+        let (mut s, board, layer) = fixture(300_000);
+        let [b, c, d, x, w, y, z] = ids.map(Uuid::from_u128);
+        let mut project = s.project().unwrap().clone();
+        let copper = Arc::make_mut(&mut project.board);
+        for (id, width_nm, start, end) in [
+            (b, 600_000, Point { x_nm: 2_000_000, y_nm: 400_000 }, Point { x_nm: 2_000_000, y_nm: 2_000_000 }),
+            (c, 600_000, Point { x_nm: 0, y_nm: 0 }, Point { x_nm: 5_000_000, y_nm: 0 }),
+            (d, 200_000, Point { x_nm: 2_550_000, y_nm: 275_000 }, Point { x_nm: 2_550_000, y_nm: 2_500_000 }),
+            (x, 600_000, Point { x_nm: 2_550_000, y_nm: 2_775_000 }, Point { x_nm: 6_500_000, y_nm: 2_775_000 }),
+            (w, 200_000, Point { x_nm: 3_000_000, y_nm: 3_050_000 }, Point { x_nm: 4_000_000, y_nm: 3_050_000 }),
+            (y, 200_000, Point { x_nm: 5_000_000, y_nm: 3_325_000 }, Point { x_nm: 6_000_000, y_nm: 3_325_000 }),
+            (z, 600_000, Point { x_nm: 3_000_000, y_nm: 3_600_000 }, Point { x_nm: 6_500_000, y_nm: 3_600_000 }),
+        ] {
+            copper.tracks.push(Track { id, layer, width_nm, start, end, locked: false });
+        }
+        copper.tracks.sort_by_key(|track| track.id);
+        s.open_snapshot(Arc::new(project));
+        let params = json!({"board":board,"tracks":[b,c,d,x,w,y,z],"match_preferred":true});
+        let shown = apply_and_undo(&mut s, board, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 6, "ids={ids:?}: {shown}");
+        for id in [b, d, x, w, y, z] {
+            assert_eq!(shown["changes"][id.to_string()]["new_width_nm"], 300_000, "{shown}");
+            assert_eq!(segment(&shown, id)["stop"], json!({"reason":"last_step"}), "{shown}");
+        }
+        assert_eq!(segment(&shown, c)["new_width_nm"], 600_000, "{shown}");
+        assert_eq!(segment(&shown, c)["stop"], json!({"reason":"attachment","blocker":b}), "{shown}");
     }
 }
 

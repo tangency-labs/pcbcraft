@@ -565,6 +565,37 @@ fn retracing_stops_before_a_run_gets_too_long() {
     assert_eq!(ids.map(|id| width(&s, id)), [WIDTH; 2]);
 }
 
+/// A alone would leave only 0.13 mm, but B alone leaves 0.155 mm. Exact retrace must
+/// not turn the common partial-fit allowance into a veto on both proposals.
+#[test]
+fn retrace_exact_parallel_run_retries_the_feasible_neighbour() {
+    for reverse in [false, true] {
+        let mut s = side_by_side();
+        width_limits(&mut s, 340_000);
+        let [a, b] = long_tracks(&s);
+        set_width(&mut s, b, 300_000);
+        let ids = if reverse { [b, a] } else { [a, b] };
+        let params = json!({"tracks":ids});
+        let before = s.check_design(&json!({})).unwrap()["counts"].clone();
+        let undo = s.undo.len();
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "{shown}");
+        assert_eq!(shown["changes"][b.to_string()]["new_width_nm"], 340_000, "{shown}");
+        let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
+        assert_eq!(segment(a)["new_width_nm"], 250_000, "{shown}");
+        assert_eq!(segment(a)["stop"], json!({"reason":"parallel_run","blocker":b}), "{shown}");
+        assert_eq!(segment(b)["stop"], json!({"reason":"last_step"}), "{shown}");
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!([width(&s, a), width(&s, b)], [250_000, 340_000]);
+        assert_eq!(s.undo.len(), undo + 1);
+        assert!(findings(&s).is_empty());
+        assert_eq!(s.check_design(&json!({})).unwrap()["counts"], before);
+        assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([width(&s, a), width(&s, b)], [250_000, 300_000]);
+    }
+}
+
 /// The first 25 mm are already over the limit. Beyond the detour, a 0.37 mm pitch leaves
 /// room for 0.24 mm opposite 0.20 mm before the second stretch joins the same finding.
 #[test]
