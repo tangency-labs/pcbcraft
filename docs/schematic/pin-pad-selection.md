@@ -89,8 +89,9 @@ can stay the same after a successful reveal. Read the addressed view's
 - `displayed_view` changed: the pane shows another sheet. Address that ID from
   now on; its `sheet_id` names the sheet. Its pan to the counterpart lands
   with the sheet's next paint, so read its `center` from a later inspection.
-  A `view.center`, `view.fit` or `view.zoom_to_selection` that reaches that
-  view before the paint drops the pan.
+  A `view.center` or `view.fit` that reaches that view before the paint drops
+  the pan. A successful `view.zoom_to_selection` drops it too; a refused one
+  leaves the pan queued.
 - `displayed_view` is the same and that view's `center` changed: the view
   panned.
 - Neither changed: nothing moved.
