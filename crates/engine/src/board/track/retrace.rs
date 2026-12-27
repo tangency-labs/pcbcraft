@@ -306,6 +306,50 @@ impl Probe<'_, '_> {
         if width_nm < self.track.width_nm { self.retain_contacts(width_nm, contacts) } else { None }
     }
 
+    /// Whether `stop` still explains why `width_nm` is blocked against the current overlay.
+    fn stop_still_holds(&self, width_nm: i64, contacts: &Contacts, stop: &Stop) -> Result<bool, CommandError> {
+        let contour = self.contour(width_nm);
+        let layers = [self.track.layer];
+        match stop.reason {
+            "outline" => Ok(!self.around.outline.allows_copper(&contour, self.edge_nm)),
+            "rule_area" => {
+                let checks = self.overlay.probe(&contour, &layers, Some(ObstacleId::Source(self.source)))?;
+                let source = self
+                    .overlay
+                    .object(ObstacleId::Source(self.source))
+                    .ok_or_else(|| CommandError::Unavailable("Track contour unavailable.".into()))?;
+                let area = checks.authority.restricted_area(&contour, &layers, Restriction::Tracks, &source.intended_nets)?;
+                Ok(area.as_deref() == stop.blocker.as_deref())
+            }
+            "clearance" => {
+                let Some(blocker) = stop.blocker.as_deref() else { return Ok(false) };
+                let checks = self.overlay.probe(&contour, &layers, Some(ObstacleId::Source(self.source)))?;
+                Ok(checks.decisions.into_iter().any(|check| {
+                    let Some(other) = self.overlay.object(check.obstacle) else { return false };
+                    if other.name != blocker {
+                        return false;
+                    }
+                    let attached = matches!(check.obstacle, ObstacleId::Source(index) if contacts.sources.binary_search(&index).is_ok());
+                    check.conflicting_nets || (!attached && check.touches) || (check.clearance_violation && !attached)
+                }))
+            }
+            "hole_to_copper" => {
+                let hole = self.around.drills.as_ref().and_then(|drills| drills.blocking_hole(self.around.query, self.source, &contour, &layers));
+                Ok(hole.as_deref() == stop.blocker.as_deref())
+            }
+            "attachment" => {
+                if width_nm >= self.track.width_nm {
+                    return Ok(false);
+                }
+                let Some(blocker) = stop.blocker.as_deref() else { return Ok(false) };
+                Ok(contacts.sources.iter().any(|index| {
+                    self.overlay.object(ObstacleId::Source(*index)).is_some_and(|part| part.name == blocker && !contour.touches(&part.contour))
+                }))
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Largest legal width in `minimum..=preferred` and the stop that capped it (`None` when
     /// `preferred` fits). The caller has found `minimum` itself legal.
     fn largest_clear(&self, minimum: i64, preferred: i64, contacts: &Contacts) -> Result<(i64, Option<Stop>), CommandError> {
@@ -933,8 +977,8 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
                     }
                 }
             }
-            // Refresh stops for unapplied eligible rows against the final settled overlay so no
-            // blocker refers to a discarded intermediate width.
+            // Refresh stops for unapplied eligible rows whose recorded blocker no longer holds
+            // against the final settled overlay, keeping still-valid blockers intact.
             for (i, row) in rows.iter_mut().enumerate() {
                 yield_unit().await;
                 if !eligible[i] || row.width_nm == row.preferred {
@@ -942,6 +986,11 @@ async fn exact(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows: &mut 
                 }
                 let (width, contacts) = (row.preferred, &row.contacts);
                 let probe = row.probe(overlay, around);
+                if let Some(existing) = &row.stop
+                    && probe.stop_still_holds(width, contacts, existing)?
+                {
+                    continue;
+                }
                 let stop = probe.clearance(width, contacts)?.or_else(|| probe.shrink_stop(width, contacts));
                 if let Some(stop) = stop {
                     row.stop = Some(stop);
