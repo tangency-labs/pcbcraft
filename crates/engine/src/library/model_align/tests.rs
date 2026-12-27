@@ -2244,13 +2244,12 @@ fn unavailable_imported_step_bodies_are_reported_in_rows_and_inspection() {
     use crate::board::footprint_assets::{Asset, BodyModel, MediaType, Storage};
     use crate::board::model_pose::ModelBindingStatus;
     use crate::board::model_states::State;
-    use sha2::{Digest, Sha256};
 
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": true})).unwrap();
     let rev = session.revision();
-    let placed = session.apply("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
-    let symbol = placed["project"]["sheets"][0]["schematic"]["symbols"][0]["id"].as_str().unwrap().to_owned();
+    session.apply(crate::PLACE_RESISTOR, &json!({"x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
     let rev = session.revision();
     session
         .apply(
