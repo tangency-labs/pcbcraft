@@ -161,10 +161,7 @@ impl Project {
 
     /// Assembly-variant substitute selections' pinned model records.
     pub(crate) fn substitute_model_records(&self) -> impl Iterator<Item = &Arc<ModelRecord>> {
-        self.assembly_variants
-            .iter()
-            .flat_map(|variant| variant.substitutions.values())
-            .flat_map(|part| part.resolved.models.values())
+        self.assembly_variants.iter().flat_map(|variant| variant.substitutions.values()).flat_map(|part| part.resolved.models.values())
     }
 
     /// Base and substitute selections pin their models even when not fitted in the current build.

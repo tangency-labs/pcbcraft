@@ -3284,7 +3284,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     let base_parts = selections.values();
     let substitute_parts = assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
     let parts = base_parts.clone().chain(substitute_parts.clone());
-    let base_embedded = crate::part_instances::model_storage::embedded_assets(&model_storage, base_parts.flat_map(|part| part.resolved.models.values()));
+    let base_embedded =
+        crate::part_instances::model_storage::embedded_assets(&model_storage, base_parts.flat_map(|part| part.resolved.models.values()));
     let substitute_embedded =
         crate::part_instances::model_storage::embedded_assets(&model_storage, substitute_parts.flat_map(|part| part.resolved.models.values()));
     let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
@@ -3305,10 +3306,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             embedded.insert((path.clone(), bytes.len()));
         }
     }
-    let substitute_only: BTreeSet<(String, usize)> = substitute_embedded
-        .into_iter()
-        .filter(|entry| !base_embedded.contains(entry) && !packaged_steps.contains(&entry.0))
-        .collect();
+    let substitute_only: BTreeSet<(String, usize)> =
+        substitute_embedded.into_iter().filter(|entry| !base_embedded.contains(entry) && !packaged_steps.contains(&entry.0)).collect();
     if variant_model_storage_format {
         if substitute_only.is_empty() {
             return Err(format!(
@@ -3316,13 +3315,10 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             ));
         }
         embedded.extend(substitute_only);
-    } else if let Some(path) = documents
-        .keys()
-        .find(|path| super::assets::is_model_asset_path(path) && substitute_only.iter().any(|(named, _)| named == *path))
+    } else if let Some(path) =
+        documents.keys().find(|path| super::assets::is_model_asset_path(path) && substitute_only.iter().any(|(named, _)| named == *path))
     {
-        return Err(format!(
-            "{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."
-        ));
+        return Err(format!("{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."));
     }
     if !storage_format
         && let Some(path) =
