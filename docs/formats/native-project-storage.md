@@ -441,8 +441,10 @@ offline with them. The project default and a mode for single models are saved in
   these formats require it for embedded library records. Embedded model bytes retained solely by
   assembly-variant substitutions (not also embedded by Base or packaged by a footprint) select
   `pcbcraft-project/87`, so earlier builds refuse the project instead of dropping those bytes on
-  resave; clearing the last such substitution or switching it to Link returns `project.json` to
-  the lowest format its remaining records need.
+  resave. Clearing the last such substitution or switching it to Link returns `project.json` to
+  the lowest format its remaining records need. If a substitute's model record is missing or
+  unreadable, the project still opens with the binding intact. The next save omits unverified
+  bytes and selects the format required by the remaining data.
 - **Imported footprint bodies.** Desktop KiCad import can package STEP bytes at
   the same content address without changing library storage preferences. In
   the absence of model storage, a matching packaged STEP asset referenced by

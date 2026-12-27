@@ -755,13 +755,8 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
 }
 
-/// An embedded 3D model retained only by a variant substitution writes `pcbcraft-project/87` so
-/// readers up to project/86 refuse it instead of dropping the STEP bytes on resave. Recoverable
-/// open rules still hold on missing or tampered assets, earlier formats without those bytes stay
-/// readable, and clearing the substitution returns the header to project/72.
-#[test]
-fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_format_86_reader() {
-    use super::documents::{SIZING_PROJECT_FORMAT, VARIANT_MODEL_STORAGE_PROJECT_FORMAT, refuse_newer_format};
+/// Build a project with distinct Base and substitution-only STEP assets in Embed mode.
+fn embedded_substitution() -> (Session, String, String, &'static str) {
     use crate::library::{
         parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
         sources::{NativeSource, part_digest},
@@ -845,10 +840,24 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
             "substitute": {"library":"parts-demo","definition":"resistor-sub","definition_revision":1,"definition_digest":sub_digest}
         }),
     );
+    assert_eq!(s.project().unwrap().asset_payload(&sub_path), Some(SUB_BODY));
+    (s, sub_path, component, variant)
+}
+
+/// An embedded 3D model retained only by a variant substitution writes `pcbcraft-project/87` so
+/// readers up to project/86 refuse it instead of dropping the STEP bytes on resave.
+#[test]
+fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_format_86_reader() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+
+    let (mut s, sub_path, component, variant) = embedded_substitution();
     let saved = documents(&s);
     let format = document_format(&saved[ENTRY_POINT]).unwrap();
     assert_eq!(format, VARIANT_MODEL_STORAGE_PROJECT_FORMAT);
-    assert_eq!(saved.get(&sub_path).map(Vec::as_slice), Some(SUB_BODY));
+    let archive = encode_packed(s.snapshot().unwrap()).unwrap();
+    let unpacked = decode_packed(&archive).unwrap();
+    assert_eq!(unpacked.documents, saved);
+    assert_eq!(encode_packed(unpacked.project).unwrap(), archive);
     let reopened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &reopened));
     assert_eq!(encode_documents(reopened).unwrap(), saved);
@@ -907,6 +916,53 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     let cleared = documents(&s);
     assert!(!cleared.contains_key(&sub_path));
     assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+}
+
+/// Losing the substitute record must not block electrical editing. Its package binding survives
+/// recovery, but without a record to verify the bytes they no longer select project/87.
+#[test]
+fn a_format_87_project_recovers_when_the_only_substitute_record_is_lost() {
+    let (s, path, _, _) = embedded_substitution();
+    let saved = documents(&s);
+    let record = "library/models/parts-demo/sub-body.r1.json";
+    for corrupt in [false, true] {
+        let mut damaged = saved.clone();
+        if corrupt {
+            damaged.get_mut(record).unwrap().clear();
+        } else {
+            damaged.remove(record).unwrap();
+        }
+        let recovered = decode_documents(&damaged).unwrap();
+        assert!(recovered.asset_payload(&path).is_none());
+        let resaved = encode_documents(recovered).unwrap();
+        assert_eq!(document_format(&resaved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+        assert!(!resaved.contains_key(record));
+        assert!(!resaved.contains_key(&path));
+        let part = "library/parts/parts-demo/resistor-sub.r1.json";
+        assert_eq!(resaved[part], saved[part]);
+        assert_eq!(encode_documents(decode_documents(&resaved).unwrap()).unwrap(), resaved);
+    }
+}
+
+/// A substitute cannot invalidate a Base asset with the same hash and a different declared size.
+#[test]
+fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
+    let (s, path, _, _) = embedded_substitution();
+    let mut shared = documents(&s);
+    shared.remove(&path);
+    edit(&mut shared, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/72"));
+    let base: Value = serde_json::from_slice(&shared["library/models/parts-demo/base-body.r1.json"]).unwrap();
+    let record = "library/models/parts-demo/sub-body.r1.json";
+    for size in [base["geometry"]["size_bytes"].as_u64().unwrap(), 1] {
+        edit(&mut shared, record, |v| {
+            v["geometry"]["sha256"] = base["geometry"]["sha256"].clone();
+            v["geometry"]["size_bytes"] = json!(size);
+        });
+        let resaved = encode_documents(decode_documents(&shared).unwrap()).unwrap();
+        assert_eq!(document_format(&resaved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+        let base_path = format!("assets/{}.step", base["geometry"]["sha256"].as_str().unwrap());
+        assert_eq!(resaved[&base_path], shared[&base_path]);
+    }
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or

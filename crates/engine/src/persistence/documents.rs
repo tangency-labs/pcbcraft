@@ -3282,12 +3282,14 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // A pinned model or a packaged footprint body must verify each model asset; any other model
     // asset never blocks the open and is left out of the next save.
     let base_parts = selections.values();
-    let substitute_parts = assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
+    let mut substitute_parts = assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
     let parts = base_parts.clone().chain(substitute_parts.clone());
-    let base_embedded =
+    let mut embedded =
         crate::part_instances::model_storage::embedded_assets(&model_storage, base_parts.flat_map(|part| part.resolved.models.values()));
-    let substitute_embedded =
-        crate::part_instances::model_storage::embedded_assets(&model_storage, substitute_parts.flat_map(|part| part.resolved.models.values()));
+    let mut substitute_only = crate::part_instances::model_storage::embedded_assets(
+        &model_storage,
+        substitute_parts.clone().flat_map(|part| part.resolved.models.values()),
+    );
     let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
     let mut packaged_steps = BTreeSet::new();
     for definition in project_data
@@ -3300,26 +3302,28 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     {
         packaged_steps.extend(super::assets::footprint_steps(definition).cloned());
     }
-    let mut embedded = base_embedded.clone();
+    substitute_only.retain(|entry| !embedded.contains(entry) && !packaged_steps.contains(&entry.0));
     for path in &packaged_steps {
         if let Some(bytes) = documents.get(path) {
             embedded.insert((path.clone(), bytes.len()));
         }
     }
-    let substitute_only: BTreeSet<(String, usize)> =
-        substitute_embedded.into_iter().filter(|entry| !base_embedded.contains(entry) && !packaged_steps.contains(&entry.0)).collect();
-    if variant_model_storage_format {
-        if substitute_only.is_empty() {
+    // Missing or unreadable model records are recoverable. Their package bindings survive even
+    // when the lost record was the only reason for the newer envelope.
+    if variant_model_storage_format && substitute_only.is_empty() {
+        let missing = substitute_parts.any(|part| {
+            part.resolved.definition.packages.values().filter_map(|package| package.model.as_ref()?.definition()).any(|reference| {
+                model_storage.mode(reference) == crate::part_instances::model_storage::ModelMode::Embed
+                    && !part.resolved.models.contains_key(reference)
+            })
+        });
+        if !missing {
             return Err(format!(
                 "{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."
             ));
         }
-        embedded.extend(substitute_only);
-    } else if let Some(path) =
-        documents.keys().find(|path| super::assets::is_model_asset_path(path) && substitute_only.iter().any(|(named, _)| named == *path))
-    {
-        return Err(format!("{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."));
     }
+    embedded.extend(substitute_only.iter().cloned());
     if !storage_format
         && let Some(path) =
             documents.keys().find(|path| super::assets::is_model_asset_path(path) && !embedded.contains(&((*path).clone(), documents[*path].len())))
@@ -3336,6 +3340,13 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         })
         .map(|(path, bytes)| (path.clone(), Arc::from(bytes.as_slice())))
         .collect();
+    // Only verified bytes require the new envelope. An orphan or corrupt file must not prevent
+    // opening an older project, nor may a substitute with a different declared size mask a Base pin.
+    if !variant_model_storage_format
+        && let Some((path, _)) = substitute_only.iter().find(|(path, size)| payloads.get(path).is_some_and(|bytes| bytes.len() == *size))
+    {
+        return Err(format!("{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."));
+    }
     // An embedded record's asset that is present but was not adopted has bytes that differ
     // from the record: its components report `hash_mismatch`, not `geometry_unavailable`.
     let rejected_model_assets: BTreeSet<String> = documents

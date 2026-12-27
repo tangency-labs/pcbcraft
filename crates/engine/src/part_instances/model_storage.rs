@@ -193,20 +193,11 @@ impl Project {
             return false;
         }
         let base = embedded_assets(&self.model_storage, self.base_model_records());
-        let candidates: Vec<_> = self
-            .asset_payloads
-            .iter()
-            .filter(|(path, bytes)| {
-                let entry = ((*path).clone(), bytes.len());
-                assets::is_model_asset_path(path) && substitute.contains(&entry) && !base.contains(&entry)
-            })
-            .map(|(path, _)| path)
-            .collect();
-        if candidates.is_empty() {
-            return false;
-        }
-        let packaged = assets::packaged_steps(self);
-        candidates.into_iter().any(|path| !packaged.contains(path))
+        let mut packaged = None;
+        substitute.difference(&base).any(|(path, size)| {
+            self.asset_payloads.get(path).is_some_and(|bytes| bytes.len() == *size)
+                && !packaged.get_or_insert_with(|| assets::packaged_steps(self)).contains(path)
+        })
     }
 }
 
