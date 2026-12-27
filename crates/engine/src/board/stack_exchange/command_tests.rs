@@ -458,10 +458,9 @@ fn ambiguous_stackup_group_reference_is_refused_without_revoking_preview() {
     let colliding = xml.replacen("name=\"laminate\"", &format!("name=\"{first_layer}\""), 1);
     let group_target = xml.replacen(&format!("layerOrGroupRef=\"{first_layer}\""), "layerOrGroupRef=\"laminate\"", 1);
 
-    for (candidate_xml, reason) in [
-        (colliding, "ambiguous between layer and stackup group"),
-        (group_target, "stackup group references are not supported"),
-    ] {
+    for (candidate_xml, reason) in
+        [(colliding, "ambiguous between layer and stackup group"), (group_target, "stackup group references are not supported")]
+    {
         let error = session.execute(PREVIEW_STACKUP_IPC2581, &json!({"xml": candidate_xml, "expected_revision": revision})).unwrap_err();
         assert!(matches!(error, CommandError::InvalidParams(ref message) if message.contains(reason)), "{error:?}");
         assert_eq!(json!(session.board_setup_preview().unwrap())["plan_token"], token);
