@@ -658,11 +658,8 @@ impl Camera {
             };
             let max_pad = clearance.edge_pad.max(0.0).max(clearance.marker.map_or(0.0, |(_, r)| r.max(0.0)));
             let inner = safe.size() - Vec2::splat(2.0 * max_pad);
-            let reduced = if inner.x > 0.0 && inner.y > 0.0 {
-                (inner.x / width_unit).min(inner.y / height_unit).clamp(MIN_ZOOM, zoom)
-            } else {
-                MIN_ZOOM
-            };
+            let reduced =
+                if inner.x > 0.0 && inner.y > 0.0 { (inner.x / width_unit).min(inner.y / height_unit).clamp(MIN_ZOOM, zoom) } else { MIN_ZOOM };
             if let Some((cand_patch, cand_painted)) = self.painted_extent_at(corners, reduced, clearance).filter(|(_, rect)| fits(*rect)) {
                 zoom = reduced;
                 patch = cand_patch;
@@ -840,8 +837,7 @@ impl Camera {
                 CenterRequest::GeometryChange(_) => return false,
                 CenterRequest::Frame { corners, token, wait_next_layout, clearance, .. } => {
                     if wait_next_layout {
-                        self.center_requested =
-                            Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance, cannot_fit: false });
+                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance, cannot_fit: false });
                         return true;
                     }
                     // A canvas without sufficient usable area cannot frame yet; keep the request

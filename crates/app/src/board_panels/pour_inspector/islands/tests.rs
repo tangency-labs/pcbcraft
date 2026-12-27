@@ -1592,10 +1592,7 @@ fn parked_board_deferred_island_frame_cancels_on_refill_unfill_without_touching_
         app.views.switch_workspace(pcb_pane, crate::editor_view::Workspace::Board, &app.session);
         app.views.bind(pcb_pane);
     }
-    assert!(
-        h.state().views.active.camera.has_pending_frame(),
-        "stale island cancellation while parked must preserve a newer non-island board frame"
-    );
+    assert!(h.state().views.active.camera.has_pending_frame(), "stale island cancellation while parked must preserve a newer non-island board frame");
     h.set_size(egui::vec2(1600.0, 900.0));
     h.run();
     assert!(!h.state().views.active.camera.has_pending_frame(), "widening must settle the preserved newer board frame");

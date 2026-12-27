@@ -1281,10 +1281,8 @@ impl crate::PcbApp {
         let bounds_finite = left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite();
         self.views.active.board.drc.clear_deferred_frame_hint();
         if bounds_finite {
-            let corners = [
-                Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 },
-                Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 },
-            ];
+            let corners =
+                [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }];
             let clearance = crate::canvas_camera::FrameClearance {
                 edge_pad: pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD,
                 marker: entry.location.map(|loc| (loc, pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)),
