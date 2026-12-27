@@ -927,7 +927,8 @@ fn plan_sites_resolves_track_and_pair_nets_from_supplied_baseline_fill() {
 
     let poll_plan = |resolved: ResolvedMode<'_>, fill: Option<&Fill>| {
         let canceled = AtomicBool::new(false);
-        let mut work = std::pin::pin!(plan_sites(board_view, resolved, fx.gnd_net, FenceSides::Both, 500_000, 1_000_000, fill, &canceled));
+        let layout = FenceLayout { sides: FenceSides::Both, offset_nm: 500_000, pitch_nm: 1_000_000 };
+        let mut work = std::pin::pin!(plan_sites(board_view, resolved, fx.gnd_net, layout, fill, &canceled));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         loop {
             if let std::task::Poll::Ready(result) = std::future::Future::poll(work.as_mut(), &mut cx) {

@@ -93,6 +93,13 @@ enum ResolvedMode<'a> {
     },
 }
 
+#[derive(Clone, Copy)]
+struct FenceLayout {
+    sides: FenceSides,
+    offset_nm: i64,
+    pitch_nm: i64,
+}
+
 /// Resolve routed copper net identities against `baseline_fill` (handles straight tracks,
 /// circular arcs, and tracks connected through copper zone pours identically on cold/warm caches)
 /// and sample the candidate fence sites.
@@ -100,9 +107,7 @@ async fn plan_sites(
     view: BoardView<'_>,
     resolved: ResolvedMode<'_>,
     shield_net: Uuid,
-    sides: FenceSides,
-    offset_nm: i64,
-    pitch_nm: i64,
+    layout: FenceLayout,
     baseline_fill: Option<&Fill>,
     canceled: &AtomicBool,
 ) -> Result<Vec<Point>, CommandError> {
@@ -158,6 +163,7 @@ async fn plan_sites(
         }
     }
 
+    let FenceLayout { sides, offset_nm, pitch_nm } = layout;
     let offset = offset_nm as f64;
     match resolved {
         ResolvedMode::Track { legs, .. } => {
@@ -350,7 +356,8 @@ pub(super) async fn prepare(
         }
     };
 
-    let sites = plan_sites(view, resolved, shield_address.net, sides, offset_nm, pitch_nm, baseline_fill.as_deref(), &canceled).await?;
+    let layout = FenceLayout { sides, offset_nm, pitch_nm };
+    let sites = plan_sites(view, resolved, shield_address.net, layout, baseline_fill.as_deref(), &canceled).await?;
 
     let occupied: BTreeSet<_> = working_arc.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();
