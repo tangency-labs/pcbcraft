@@ -344,3 +344,35 @@ fn a_camera_command_wins_over_a_reveal_waiting_for_its_sheet() {
         }
     }
 }
+
+/// Zoom to selection on a cached sheet that a reveal shows again also wins: its framing is not
+/// displaced by the reveal still waiting for that sheet's paint.
+#[test]
+fn zoom_to_selection_wins_over_a_reveal_waiting_for_a_cached_sheet() {
+    let (mut h, sch, pcb) = fixture();
+    let ctx = h.ctx.clone();
+    let (power, _, land) = power_sheet(&mut h);
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    command(&mut h, sch.0).unwrap();
+    let (_, shown) = h.state().views.pane(sch);
+    assert_ne!(shown, sch);
+    let symbol = h.state().session.snapshot().unwrap().for_sheet(power).unwrap().symbols().last().unwrap().id().to_string();
+    h.state_mut().set_selection_filters(shown, &json!({"pins":false})).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.select", &json!({"view":shown.0,"items":{"symbols":[symbol],"wires":[]}})).unwrap();
+    h.run();
+
+    // Back to the root sheet, so the Power sheet is a cached document that keeps its selection.
+    let r1 = pad(&h, "1");
+    h.state_mut().select_inspection(pcb, vec![r1], "replace").unwrap();
+    h.run();
+    command(&mut h, shown.0).unwrap();
+    assert_eq!(displayed(&h, shown), json!(sch.0));
+
+    h.state_mut().select_inspection(pcb, vec![land], "replace").unwrap();
+    h.run();
+    h.state_mut().run_window_command(&ctx, "view.reveal_counterpart", &json!({"view":sch.0})).unwrap();
+    assert_eq!((displayed(&h, sch), h.state().views.pending_reveals()), (json!(shown.0), 1), "the pan waits for the cached sheet's paint");
+    h.state_mut().run_window_command(&ctx, "view.zoom_to_selection", &json!({"view":shown.0})).unwrap();
+    assert_eq!(h.state().views.pending_reveals(), 0, "the framing drops the waiting reveal");
+}

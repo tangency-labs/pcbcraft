@@ -3116,7 +3116,11 @@ mod live {
                 ) => {
                     return self.set_render_presentation(ctx, view, id, params);
                 }
-                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
+                ("view.zoom_to_selection", Some((view, _)), _) => {
+                    self.zoom_to_selection(ctx, view)?;
+                    // This framing wins over a reveal still waiting for the view's paint.
+                    self.views.drop_pending_reveal(view);
+                }
                 // Every editor repaints below, which also paints a newly shown sheet.
                 ("view.reveal_counterpart", Some((view, _)), _) => self.reveal_counterpart(self.views.displayed(view).unwrap_or(view)),
                 ("view.center", Some((view, _)), _) => {
