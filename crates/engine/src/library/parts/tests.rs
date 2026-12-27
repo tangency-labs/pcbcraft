@@ -1935,7 +1935,8 @@ fn noted_part_diagnostics_skip_invalid_unicode_without_guessing_between_document
         (r"\uD800", "", &null_library, false),
     ];
     for (note, extra, enclosed, attributed) in cases {
-        let wrapper = format!(r#"{{"format":"pcbcraft-library-release/1","change":{{"reason":"other","note":"{note}"}},{extra}"native":{enclosed}}}"#);
+        let wrapper =
+            format!(r#"{{"format":"pcbcraft-library-release/1","change":{{"reason":"other","note":"{note}"}},{extra}"native":{enclosed}}}"#);
         docs.insert(path.into(), wrapper);
         let mut session = crate::Session::default();
         let loaded = session.execute("library.load_source", &json!({"source":"parts-demo","documents":docs})).unwrap();
