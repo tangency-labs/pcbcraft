@@ -77,6 +77,8 @@ pub struct CheckJob {
     zone_worker: Option<super::super::fill::FillJob>,
     zone_problems: Option<Vec<super::super::fill::Problem>>,
     zone_fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+    /// The matching group measurement of the last phase, kept between its steps.
+    matching_check: Option<crate::board::matching_groups::findings::GroupCheck>,
 }
 
 impl Session {
@@ -144,25 +146,94 @@ impl Session {
             zone_worker: fill.worker,
             zone_problems: None,
             zone_fill: fill.ready,
+            matching_check: None,
         }
     }
 }
 
 impl CheckJob {
+    /// Build an incremental DRC job for a private immutable snapshot whose zone fill and
+    /// diagnostics were already computed (never touching a live session or fill cache).
+    pub(in crate::board) fn for_snapshot_with_fill(
+        snapshot: std::sync::Arc<crate::Project>,
+        target: BoardTarget,
+        effective: super::super::rules::Effective,
+        fill: Option<std::sync::Arc<super::super::fill::Fill>>,
+        zone_problems: Vec<super::super::fill::Problem>,
+    ) -> Self {
+        let found = match snapshot.board_view(target) {
+            Some(view) => Findings::with_waivers(Page::default(), view),
+            None => Findings::new(Page::default()),
+        };
+        Self {
+            source: CheckSource {
+                fill_authority: snapshot.fill_authority(),
+                fill_slot_stamp: None,
+                snapshot,
+                session: std::sync::Arc::new(()),
+                opening: 0,
+                revision: 0,
+                target,
+                effective,
+            },
+            phase: 0,
+            lands: Vec::new(),
+            builder: None,
+            arcs: Vec::new(),
+            copper: Copper::default(),
+            members: Vec::new(),
+            geometry: None,
+            outline: None,
+            keepouts: None,
+            class_rules: None,
+            clearance_walk: None,
+            cursor: (0, 1),
+            work: 0,
+            projection: Default::default(),
+            found,
+            courtyards: Vec::new(),
+            silk: None,
+            silk_check: None,
+            mask_openings: None,
+            mask_bridge_check: None,
+            completed_violations: None,
+            holes: Vec::new(),
+            hole_check: None,
+            parallel_check: None,
+            mask_check: None,
+            report: None,
+            zone_worker: None,
+            zone_problems: Some(zone_problems),
+            zone_fill: fill,
+            matching_check: None,
+        }
+    }
+
     /// Capture analytic zone checking for an isolated browser worker. Remaining checker
     /// phases continue incrementally after this result, without any foreground kernel call.
     pub fn browser_zone_request(&mut self) -> Option<Result<String, String>> {
+        if self.zone_problems.is_some() {
+            return None;
+        }
         self.zone_worker.as_mut().map(|job| job.worker_request_with_diagnostics(Some(self.source.effective.values)))
     }
 
     /// Retain validated same-source material and diagnostics before resuming checking. A
     /// calculation refusal becomes an unavailable-zone finding; malformed or stale input fails.
     pub fn accept_browser_zones(&mut self, response: &str) -> Result<(), String> {
-        let job = self.zone_worker.as_mut().ok_or("No isolated checker zone work was requested.")?;
-        let (fill, problems) = job.accept_worker_diagnostics(response)?;
-        self.zone_fill = fill;
-        self.zone_problems = Some(problems);
-        Ok(())
+        let mut job = self.zone_worker.take().ok_or("No isolated checker zone work was requested.")?;
+        let accepted = job.accept_worker_diagnostics(response);
+        match accepted {
+            Ok((fill, problems)) => {
+                self.zone_fill = fill;
+                self.zone_problems = Some(problems);
+                Ok(())
+            }
+            Err(error) => {
+                self.zone_worker = Some(job);
+                Err(error)
+            }
+        }
     }
 
     /// Captured source authority; a host must additionally validate its view/request generation.
@@ -218,6 +289,7 @@ impl CheckJob {
             11 => self.mask_check.as_ref().map_or(1, super::mask::SliverCheck::len),
             12 => self.hole_check.as_ref().map_or(1, super::holes::HoleCheck::len),
             13 => self.parallel_check.as_ref().map_or(1, super::parallel::ParallelCheck::len),
+            14 => self.matching_check.as_ref().map_or(1, crate::board::matching_groups::findings::GroupCheck::len),
             _ => 1,
         };
         let completed = match self.phase {
@@ -225,15 +297,24 @@ impl CheckJob {
             11 => self.mask_check.as_ref().map_or(0, super::mask::SliverCheck::done),
             12 => self.hole_check.as_ref().map_or(0, super::holes::HoleCheck::done),
             13 => self.parallel_check.as_ref().map_or(0, super::parallel::ParallelCheck::done),
+            14 => self.matching_check.as_ref().map_or(0, crate::board::matching_groups::findings::GroupCheck::done),
             _ => self.work,
         };
         CheckProgress { stage: stage[self.phase as usize], completed: completed.min(total), total }
     }
+    /// The checker phase the next step runs, so a test can act between two phases.
+    #[cfg(test)]
+    pub(crate) fn phase(&self) -> u8 {
+        self.phase
+    }
+
     /// Advance at most `budget` pair/outline units, yielding at every stage boundary.
     /// Footprint projection uses ranges of at most 32 placements; remaining preparation/
     /// finalization stages yield at phase boundaries and retain supported model/report bounds.
     /// Zone diagnostics consume material from this check's captured slot, or the isolated
-    /// worker on web. A zero budget does no work; take only a complete report, once.
+    /// worker on web. Matching group copper is prepared in its own step, and then each step
+    /// measures a bounded batch of members. A zero budget does no work; take only a complete
+    /// report, once.
     pub fn step(&mut self, budget: usize) -> bool {
         if self.phase == 15 {
             return true;
@@ -487,7 +568,20 @@ impl CheckJob {
                 self.parallel_check = None;
             }
             14 => {
-                view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
+                if self.matching_check.is_none() {
+                    view.decoupling_violations().into_iter().for_each(|finding| self.found.push(finding));
+                    // The captured fill, or its absence, as every earlier phase read it.
+                    self.matching_check = view.matching_group_check(self.zone_fill.clone());
+                }
+                // Members are measured a bounded batch per step; see GroupCheck::step.
+                if let Some(check) = &mut self.matching_check
+                    && !check.step(view, budget)
+                {
+                    return false;
+                }
+                if let Some(check) = self.matching_check.take() {
+                    BoardView::push_matching_group_findings(&check.finish(view), &mut self.found);
+                }
                 let report = std::mem::take(&mut self.found).finish(view, self.source.effective.clone(), self.class_rules.take());
                 self.completed_violations = Some(report.total);
                 self.report = Some(report);
