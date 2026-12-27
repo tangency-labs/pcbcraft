@@ -1312,10 +1312,8 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     assert_eq!(reply["rotation_deg"], 90, "expected 90° rotation for 60° oblique pad: {reply}");
 }
 
-/// Review 11a F1 regression: supplying explicit `footprint_bounds` equal to the placed footprint's
-/// inferred bounds must still look up placed pad 1 when `model_pin1_nm` is given and
-/// `footprint_pin1_nm` is omitted, in both preview and draft modes. Explicit `footprint_pin1_nm`
-/// remains authoritative, and footprints without pad 1 stay bounds-only.
+/// Preview and draft use the same pin-one target with inferred or explicit bounds:
+/// an explicit landmark, then the assembly orientation, then conventional pad numbers.
 #[test]
 fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
     use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
@@ -1480,9 +1478,50 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
         .unwrap();
     assert_eq!(override_pin1["rotation_deg"], 0, "explicit footprint_pin1_nm must override placed pad 1: {override_pin1}");
 
-    // 4. Bounds-only operation still succeeds when the placed footprint has no pad named "1".
+    // 4. The assembly mark points to pad 2, even though a pad numbered 1 also exists.
+    let mut polarized = session.project().unwrap().clone();
+    let def = Arc::make_mut(Arc::make_mut(&mut polarized.board).definitions.get_mut(&fp_key).unwrap());
+    def.format = crate::board::definition::ORIENTATION_FORMAT.into();
+    def.orientation = Some(crate::board::definition::Orientation { polarized: true, pin_1: Some("2".into()), zero: None });
+    session.change(polarized).unwrap();
+    for explicit_bounds in [false, true] {
+        for dry_run in [true, false] {
+            let mut params = json!({
+                "footprint": fp_id, "model_bounds": model_bounds, "model_pin1_nm": model_pin1, "dry_run": dry_run
+            });
+            if explicit_bounds {
+                params["footprint_bounds"] = explicit_fp_bounds.clone();
+            }
+            if !dry_run {
+                params["expected_revision"] = json!(session.revision());
+            }
+            let aligned = session.execute(ALIGN_AUTO, &params).unwrap();
+            assert_eq!(aligned["rotation_deg"], 0, "{params}: {aligned}");
+            assert!(aligned["alignment"].is_null());
+            if !dry_run {
+                let model = &aligned["draft"]["record"]["packages"]["0603"]["model"];
+                assert_eq!(model["kind"], "library");
+                assert!(model.get("alignment").is_none(), "identity alignment must be omitted: {model}");
+            }
+
+            params["footprint_pin1_nm"] = json!({"x_nm": -1_000_000, "y_nm": 0});
+            let overridden = session.execute(ALIGN_AUTO, &params).unwrap();
+            assert_eq!(overridden["rotation_deg"], 180, "{params}: {overridden}");
+            if !dry_run {
+                assert_eq!(overridden["draft"]["record"]["packages"]["0603"]["model"]["alignment"]["rotation_mdeg"]["z"], 180_000);
+            }
+        }
+    }
+
+    // 5. Without an authored target, prefer 1 to A1 and fall back to bounds if neither exists.
     let mut candidate_no_pad1 = session.project().unwrap().clone();
     let mut fp_no_pad1: FootprintDefinition = (**candidate_no_pad1.board.definitions.get(&fp_key).unwrap()).clone();
+    fp_no_pad1.orientation = None;
+    fp_no_pad1.pads[0].number = "A1".into();
+    fp_no_pad1.pads[1].number = "1".into();
+    assert_eq!(footprint_definition_pad1(&fp_no_pad1), Some(Point2dNm { x_nm: 1_000_000, y_nm: 0 }));
+    fp_no_pad1.pads[1].number = "B1".into();
+    assert_eq!(footprint_definition_pad1(&fp_no_pad1), Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
     fp_no_pad1.pads[0].number = "A".into();
     fp_no_pad1.pads[1].number = "B".into();
     Arc::make_mut(&mut candidate_no_pad1.board).definitions.insert(fp_key, Arc::new(fp_no_pad1));

@@ -1221,7 +1221,9 @@ fn pad_model_center(pad: &crate::board::definition::RectPad) -> Point2dNm {
 }
 
 fn footprint_definition_pad1(def: &FootprintDefinition) -> Option<Point2dNm> {
-    def.pads.iter().find(|pad| pad.number == "1").map(pad_model_center)
+    // Match the assembly pin-one convention used by IPC-2581, even when a pad numbered 1 exists.
+    let authored = def.orientation.as_ref().and_then(|orientation| orientation.pin_1.as_deref());
+    authored.into_iter().chain(["1", "A1"]).find_map(|key| def.pads.iter().find(|pad| pad.number == key)).map(pad_model_center)
 }
 
 fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(FootprintBounds, Option<Point2dNm>), CommandError> {

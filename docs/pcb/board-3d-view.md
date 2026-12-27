@@ -74,7 +74,10 @@ and, unless `dry_run: true`, apply it to a **returned editor draft**:
   or footprint pads, refusing span mismatches beyond `tolerance_nm`.
 - `model.align_auto`: centres and seats a model on its footprint bounds,
   choosing the quarter turn that best matches the footprint aspect ratio.
-  Pin 1 breaks ties between equally good orientations.
+  Supply `model_pin1_nm` to break ties between equally good orientations.
+  The target is `footprint_pin1_nm` if supplied; otherwise a placed footprint
+  uses the pad named by `orientation.pin_1`, then pad `1` or `A1` in that order.
+  Without a target the first matching quarter turn wins.
 
 Use `dry_run: true` to preview a different `source_frame` or, for automatic
 alignment, a different `model`. Applying an alignment changes neither field,
