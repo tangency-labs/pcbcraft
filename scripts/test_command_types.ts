@@ -77,6 +77,16 @@ client["app.library_edit"]({ ...edit, action: { operation: "generate_courtyard",
 client["app.library_edit"]({ ...edit, action: { operation: "edit_pins" } });
 // @ts-expect-error changes must contain records
 client["app.library_edit"]({ ...edit, action: { operation: "edit_pins", changes: [1] } });
+client["app.library_source"]({ action: "refresh", source: "library-1" });
+client["app.library_source"]({ action: "refresh", source: "library-1", wait: true });
+client["app.library_source"]({ view: 3, action: "remove" });
+client["app.library_source"]({ view: 3, action: "refresh" });
+// @ts-expect-error only a refresh that names its source runs without a Library view
+client["app.library_source"]({ action: "remove" });
+// @ts-expect-error a refresh without a view needs its source
+client["app.library_source"]({ action: "refresh" });
+// @ts-expect-error a source alone does not exempt other actions from the view
+client["app.library_source"]({ action: "add", source: "library-1" });
 const variant = { expected_revision: 1, variant: "27b22cbc-faea-4fb3-8cd5-2fa4a5415385" };
 client["project.set_variant_overrides"]({
   ...variant,

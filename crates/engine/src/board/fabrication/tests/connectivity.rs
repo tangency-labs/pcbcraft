@@ -367,6 +367,19 @@ fn a_board_without_a_baseline_keeps_its_placed_references() {
     assert_eq!(expected.references, placed);
 }
 
+/// The shipped sensor-node example has a pour whose read-back trapezoids, with the rest of its
+/// top copper, are more than one kernel union may take at once (#1885). Its unmodified export is
+/// still checked on both copper layers and matches the schematic nets.
+#[test]
+fn the_sensor_node_example_export_matches_its_nets() {
+    let mut s = crate::Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../../../examples/sensor-node.pc")).unwrap().project);
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let report = check(&s, &export(&s));
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+    assert_eq!(report.checked.copper_layers, [1, 2]);
+}
+
 /// A blind via goes back through Manufacturing. An ACCEPTED via from Top to Inner 1 stands over the
 /// other net's Bottom track: its drill joins the Top and Inner 1 copper it reaches, not that track,
 /// so the export still matches the schematic nets.

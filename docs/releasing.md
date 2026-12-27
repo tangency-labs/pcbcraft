@@ -61,7 +61,8 @@ no separate source or tag field to fill in. It pins that commit once and uses it
 for every package and the release tag.
 
 The workflow runs Linux, Windows and macOS workspace tests and builds their
-packages in parallel on Blacksmith, all from the pinned commit. Linux and Windows
+packages in parallel from the pinned commit. Upstream runs use Blacksmith,
+while forks default to standard GitHub-hosted runners. Linux and Windows
 also run Clippy, the short performance harness and repository script regressions;
 Linux checks formatting and schemas. Packaging runs its CLI/fixture smoke checks
 and verifies the download checksums. Every test platform and package build must

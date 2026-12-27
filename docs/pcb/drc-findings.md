@@ -39,6 +39,10 @@ value as the board. Use the source, not value equality, to distinguish those two
   `parallel_class_resolution` names that failure, not a measured length.
 - `tie` or `project`: the capacitor's own `max_distance_nm` or the project's
   decoupling default, respectively.
+- `matching_groups`: the [matching group](../formats/matching-groups.md#design-check-findings)
+  named, with its UUID, in the message. `tolerance` is its length tolerance and
+  `max_pair_skew_nm` its pair skew limit; `measure.value` is the member's absolute
+  deviation or skew.
 - `implicit`: a built-in predicate rather than an authored dimension. The table
   below and the schema give the symbolic IDs.
 
@@ -56,7 +60,7 @@ Do not floor it or use the rounded pair to rerun the decision.
 | `edge_clearance_nm` | Minimum gap; `measure.crosses: true` also fails independently of the gap. Omitted means false. |
 | `min_track_width_nm`, `min_annular_ring_nm` | Minimum width (including hatch lines) or radial copper. |
 | `min_via_diameter_nm`, `min_via_drill_nm` | Lower bound: value must be at least the limit. |
-| `max_via_diameter_nm`, `max_via_drill_nm`, `max_distance_nm` | Upper bound: value must be at most the limit. |
+| `max_via_diameter_nm`, `max_via_drill_nm`, `max_distance_nm`, `tolerance`, `max_pair_skew_nm` | Upper bound: value must be at most the limit. |
 | `min_plated_drill_nm`, `min_plated_slot_width_nm`, `min_non_plated_drill_nm`, `min_non_plated_slot_width_nm` | Minimum hole diameter or slot width, not slot length. |
 | `max_plated_drill_nm`, `max_plated_slot_width_nm`, `max_non_plated_drill_nm`, `max_non_plated_slot_width_nm` | Maximum hole diameter or slot width. Only plated holes and slots can use `class_rules`; non-plated limits use `sources`. |
 | `length_nm` | Maximum parallel run length where spacing is below `measure.gap_limit` (nm). |
@@ -72,6 +76,7 @@ Other implicit checks have no numeric pair:
 | `no_outline`, `ambiguous_outline`, `outside_board`, `courtyard_overlap` | `outline_presence`, `outline_nesting`, `board_containment`, `courtyard_separation` |
 | `silkscreen_unavailable`, `solder_mask_bridge`, `mask_sliver_unavailable` | `silkscreen_availability`, `mask_net_separation`, `sliver_availability` |
 | `decoupling_unavailable`, `rule_area`, `jumper_nets` | `decoupling_availability`, `rule_area_restriction`, `jumper_net_consistency` |
+| `matching_group_unchecked` | `matching_group_measurement` |
 
 Pass an eligible finding back unchanged to [waive a finding](waivers.md). The
 waiver input schema is not the output schema: incomplete checks are not eligible,
