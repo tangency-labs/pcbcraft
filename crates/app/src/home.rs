@@ -32,6 +32,8 @@ enum Action {
     CloseProject,
     Preferences,
     About,
+    /// Pick a PCBcraft fabrication ZIP and review it in Manufacturing.
+    GerberViewer,
     /// Open a fresh copy of the bundled example with this stable ID.
     OpenExample(&'static str),
     #[cfg(not(target_arch = "wasm32"))]
@@ -49,8 +51,15 @@ enum Action {
 }
 
 impl PcbApp {
-    /// Hide the main editors and cancel work whose owner and Cancel control will be hidden.
+    /// Hide the main editors and cancel work whose owner and Cancel control will be hidden. A
+    /// Gerber Viewer request from an earlier visit to Home no longer opens its package: only a
+    /// change from an editor to Home ends that visit, so showing Home while it is already up
+    /// keeps the request it started. Library preparation in a hidden view is cancelled on every
+    /// call.
     pub(super) fn show_home(&mut self) {
+        if !self.home {
+            self.retire_gerber_viewer_request();
+        }
         self.views.cancel_hidden_adoption(true);
         self.home = true;
         self.views.suspend();
@@ -148,8 +157,8 @@ impl PcbApp {
         }
     }
 
-    /// The Start section: project actions, desktop history from successful file jobs, then the
-    /// bundled examples, so a returning user's recent work stays at the top.
+    /// The Start section: project actions, the quick tools that need no project, desktop history
+    /// from successful file jobs, then the bundled examples.
     fn home_start(&self, ui: &mut Ui, action: &mut Option<Action>, #[cfg(not(target_arch = "wasm32"))] path: &mut Option<String>) {
         home::heading(ui, "Start", "Create a schematic or PCB, or open a saved project.");
         #[cfg(not(target_arch = "wasm32"))]
@@ -219,6 +228,7 @@ impl PcbApp {
                 }
             });
         });
+        self.home_quick_tools(ui, action);
         #[cfg(not(target_arch = "wasm32"))]
         home::section(ui, "Recent projects", |ui| {
             let entries = self.files.recent.entries();
@@ -253,6 +263,29 @@ impl PcbApp {
             }
         });
         self.home_examples(ui, action);
+    }
+
+    /// Tools that work without a project, as action cards that wrap with the page like the New
+    /// cards. Gerber Viewer is the live target `home:gerber_viewer_tile`; its caption names the
+    /// only files it opens, and it is disabled while a file job or another package read runs.
+    fn home_quick_tools(&self, ui: &mut Ui, action: &mut Option<Action>) {
+        let tiles = [(
+            "home:gerber_viewer_tile",
+            MenuIcon::Search,
+            "Gerber Viewer",
+            "PCBcraft fabrication ZIPs only",
+            self.gerber_viewer_ready(),
+            Action::GerberViewer,
+        )];
+        home::section(ui, "Quick tools", |ui| {
+            home::action_grid(ui, "home_quick_tools", tiles.len(), |ui, index, width| {
+                let Some((id, icon, label, caption, enabled, picked)) = tiles.get(index) else { return };
+                let tile = home::Tile { icon: *icon, label, caption, primary: false, enabled: *enabled };
+                if home::action_tile(ui, id, width, tile).clicked() {
+                    *action = Some(*picked);
+                }
+            });
+        });
     }
 
     /// Example project cards with their preferred project previews. Each card is the live target
@@ -291,7 +324,8 @@ impl PcbApp {
     /// Apply a Home action. New opens an Untitled project in the workspace at once. Open and the
     /// example cards keep Home up until the project is opened, so cancelling returns to it; saving
     /// returns to the workspace like SolidCraft's start page. Example and recent cards ask about
-    /// unsaved changes first and are ignored while a file job runs.
+    /// unsaved changes first and are ignored while a file job runs. Gerber Viewer keeps Home up
+    /// until its package has loaded and reports a refusal in the status bar.
     fn home_action(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Back => self.home = false,
@@ -334,6 +368,7 @@ impl PcbApp {
             Action::Preferences => self.open_preferences(),
             Action::CloseProject => self.message = self.request_close_document(ctx).err(),
             Action::About => self.dialog = Dialog::About,
+            Action::GerberViewer => self.message = self.open_gerber_viewer(ctx).err(),
             Action::OpenExample(id) => {
                 if !self.files.busy() {
                     self.unless_unsaved(super::unsaved::Then::OpenExample(id), ctx);
