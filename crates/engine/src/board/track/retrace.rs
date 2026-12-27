@@ -1988,9 +1988,7 @@ async fn plan(
             }
             exact(overlay, around, rows, &goals).await?;
             let shrink_blocked = rows.iter().zip(&goals).any(|(row, goal)| {
-                goal.as_ref().is_some_and(|goal| goal.pad_stop.is_none())
-                    && row.preferred < row.track.width_nm
-                    && row.width_nm > row.preferred
+                goal.as_ref().is_some_and(|goal| goal.pad_stop.is_none()) && row.preferred < row.track.width_nm && row.width_nm > row.preferred
             });
             if shrink_blocked && let Some(guard) = guard {
                 let solo = guard.exact_limits(rows, ExactTrial::Surviving(&goals)).await?;
