@@ -1124,7 +1124,7 @@ fn browser_pointer_focus(ui: &Ui, response: &Response, clicked: bool) {
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.
-fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+pub(crate) fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -2060,23 +2060,14 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             }
         }
         ToolIcon::Tune => {
+            // Straight leads in ink and the meander between them in the accent, as Pair and
+            // Track group mark their second track, centred on the glyph's middle.
+            line(&[(6.0, 42.0), (14.0, 42.0)], stroke(4.0, ink));
+            line(&[(50.0, 42.0), (58.0, 42.0)], stroke(4.0, ink));
             line(
-                &[
-                    (6.0, 44.0),
-                    (14.0, 44.0),
-                    (14.0, 20.0),
-                    (24.0, 20.0),
-                    (24.0, 44.0),
-                    (34.0, 44.0),
-                    (34.0, 20.0),
-                    (44.0, 20.0),
-                    (44.0, 44.0),
-                    (58.0, 44.0),
-                ],
-                stroke(4.0, ink),
+                &[(14.0, 42.0), (14.0, 22.0), (23.0, 22.0), (23.0, 42.0), (32.0, 42.0), (32.0, 22.0), (41.0, 22.0), (41.0, 42.0), (50.0, 42.0)],
+                stroke(4.0, accent),
             );
-            p.circle_filled(at(6.0, 44.0), 4.0 * size / 64.0, accent);
-            p.circle_filled(at(58.0, 44.0), 4.0 * size / 64.0, accent);
         }
         ToolIcon::Drc => {
             line(&[(10.0, 10.0), (54.0, 10.0), (54.0, 54.0), (10.0, 54.0), (10.0, 10.0)], stroke(4.0, ink));

@@ -344,3 +344,95 @@ pub fn render_notice(ui: &mut Ui, canvas: Rect, message: &str, busy: bool) {
             });
         });
 }
+
+/// What the 3D workspace's Models card knows about the board's model states.
+pub enum ModelCoverage<'a> {
+    /// No check has run for the shown board yet.
+    Unchecked,
+    /// A check is running: models read so far, out of the distinct models to read.
+    Checking { completed: usize, total: usize },
+    /// The latest completed check. `stale` when the project changed since it ran.
+    Checked { counts: &'a [(&'a str, usize)], rows: &'a [ModelRow<'a>], stale: bool },
+    /// The check could not run or did not finish.
+    Failed(&'a str),
+}
+
+/// One placed footprint whose model is not `bound`, as the Models card lists it.
+pub struct ModelRow<'a> {
+    pub reference: &'a str,
+    pub state: &'a str,
+    pub reason: Option<&'a str>,
+}
+
+/// Live target of the Models panel's check button.
+pub const CHECK_MODELS_HANDLE: &str = "render_models:check";
+/// Live target of the Models panel's collapse header. Its close button is `panel:Models:close`.
+pub const MODELS_HEADER_HANDLE: &str = "render_models:collapse";
+
+/// Height the Models panel needs for its header, so the host can keep it clear of other cards.
+pub fn models_panel_min_height(ctx: &egui::Context) -> f32 {
+    workspace::panel_min_height(workspace::PanelStyle::compact(ctx))
+}
+
+/// What the user asked of the Models panel this frame.
+pub struct ModelsPanelResponse {
+    /// The panel's bounds, or nothing when it did not fit.
+    pub rect: Rect,
+    /// The header was clicked to collapse or expand the body.
+    pub toggle: bool,
+    /// The close button was clicked.
+    pub close: bool,
+    /// The check button was clicked.
+    pub check: bool,
+}
+
+/// Show the board's 3D model coverage in a closable, left-anchored workspace panel: a count per
+/// state, each footprint without a usable body with its state and reason, and a check button
+/// published as [`CHECK_MODELS_HANDLE`]. The button is disabled while a check runs. The caller
+/// owns whether the panel is shown; closing it only reports the click.
+pub fn models_panel(ui: &Ui, id: Id, area: Rect, collapsed: bool, coverage: &ModelCoverage<'_>) -> ModelsPanelResponse {
+    let mut check = false;
+    let width = (area.width() * 0.4).min(260.0);
+    let (rect, toggle, close) = workspace::named_floating_card_width(ui, id, "Models", area, collapsed, false, width, MODELS_HEADER_HANDLE, |ui| {
+        let dim = crate::Tokens::get().text_dim;
+        let label = match coverage {
+            ModelCoverage::Unchecked | ModelCoverage::Failed(_) => "Check models",
+            ModelCoverage::Checking { .. } => "Checking…",
+            ModelCoverage::Checked { .. } => "Check again",
+        };
+        let running = matches!(coverage, ModelCoverage::Checking { .. });
+        check = crate::controls::named_button(ui, !running, label, CHECK_MODELS_HANDLE).clicked();
+        match coverage {
+            ModelCoverage::Unchecked => {
+                ui.label(egui::RichText::new("Reads each bound model and its STEP file.").color(dim));
+            }
+            ModelCoverage::Checking { completed, total } => {
+                ui.label(egui::RichText::new(format!("{completed} of {total} models read")).color(dim));
+            }
+            ModelCoverage::Failed(message) => {
+                ui.label(egui::RichText::new(*message).color(crate::Tokens::get().error));
+            }
+            ModelCoverage::Checked { counts, rows, stale } => {
+                if *stale {
+                    ui.label(egui::RichText::new("The board changed since this check.").color(dim));
+                }
+                for (state, count) in *counts {
+                    ui.horizontal(|ui| {
+                        ui.label(state.replace('_', " "));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(count.to_string()));
+                    });
+                }
+                if !rows.is_empty() {
+                    ui.separator();
+                }
+                for row in *rows {
+                    let response = ui.label(format!("{}  {}", row.reference, row.state.replace('_', " ")));
+                    if let Some(reason) = row.reason {
+                        response.on_hover_text(reason);
+                    }
+                }
+            }
+        }
+    });
+    ModelsPanelResponse { rect, toggle, close, check }
+}

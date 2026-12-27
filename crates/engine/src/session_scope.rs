@@ -80,6 +80,7 @@ pub fn is_read_command(id: &str) -> bool {
         no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
@@ -121,6 +122,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::power::TRACK_CAPACITY
             | board::power::VOLTAGE_DROP
             | board::power::VOLTAGE_DROP_CONTEXT
+            | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
             | board::mass::BOARD_MASS
@@ -128,6 +130,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
+            | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | board::fill::INSPECT_FILL
@@ -138,6 +141,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::height::CHECK_HEIGHTS
             | board::drc::capability::CHECK_CAPABILITY
             | EXPORT_FABRICATION
+            | crate::EXPORT_TEST_POINT_PLOT
             | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
@@ -145,6 +149,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::dxf::EXPORT_DXF
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | crate::CHECK_OUTPUT_ORIGINS
@@ -166,6 +171,7 @@ pub fn is_read_command(id: &str) -> bool {
             | nets::SHEET_OVERVIEW
             | crate::page_references::LIST
             | crate::schematic_pdf::EXPORT_PDF
+            | crate::easyeda_export::EXPORT_SCHEMATIC
             | crate::net_labels::bus::INSPECT
             | crate::buses::INSPECT
             | crate::schematic::sheet_inspect::INSPECT_SHEET
@@ -193,6 +199,8 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
+            | sources::PREVIEW_BSDL
+            | sources::LAND_PATTERN_PRESETS
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREVIEW_LOCAL_SYMBOL

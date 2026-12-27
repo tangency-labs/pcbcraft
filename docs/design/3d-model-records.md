@@ -9,7 +9,8 @@ every solid, and publishes the record with its asset `models/assets/<sha256>.ste
 (`library.prepare_model_import`, `app.library_import_model`). A project pins
 each loaded record that its parts' packages bind, and `project.set_model_storage`
 links or embeds them. `pcb.inspect_model_states` reports the [state](#model-states)
-of each placed footprint through MCP; no panel shows it yet. This page settles the
+of each placed footprint through MCP and in the 3D view's
+[Models panel](../pcb/board-3d-view.md#model-coverage). This page settles the
 shared contract for [#86](https://github.com/tangency-labs/pcbcraft/issues/86)
 so that later slices can build on it: the standalone 3D view, STEP export, the
 board solid and `board/1` for the Craft bridge

@@ -26,7 +26,6 @@ pub(super) struct Overlay<'a> {
     /// Wires drawn as selected and highlighted, which a wire tool clears.
     pub selected_wires: &'a BTreeSet<String>,
     pub highlighted_wires: &'a BTreeSet<String>,
-    pub selected_bus: Option<crate::bus::Item>,
     pub selected_hierarchy: Option<(crate::hierarchy::Kind, u64)>,
     /// The contacts of the highlighted net.
     pub net: Option<&'a BTreeSet<WireEndpoint>>,
@@ -97,9 +96,10 @@ impl Sheet<'_> {
             project,
             overlay.tool,
             overlay.bus_at,
-            overlay.selected_bus,
+            overlay.selected,
             display.appearance,
             display.hatch_unconfirmed_previews,
+            overlay.moving_selection(),
         );
     }
 
@@ -208,7 +208,6 @@ impl Sheet<'_> {
             highlighted: &selection,
             selected_wires: &wires,
             highlighted_wires: &wires,
-            selected_bus: None,
             selected_hierarchy: None,
             net: None,
             editing: None,

@@ -66,6 +66,27 @@ records. Nothing is reported when another label keeps one of the net's names, wh
 the net is renamed, or when no two of its pins stay connected. Whether `new_id`
 equals `id` follows the [net identity](../design/net-identity.md) continuation rule.
 
+### Several names on one net
+
+A wire, a shared pin of a multi-unit part or another connection can join anchors
+that carry different names, such as a +3V3 and a +5V power symbol. The net keeps
+one name in the netlist and loses the others. **Analyze → ERC** reports such a net
+once, with its names and the power symbols and labels that bring them; **Show**
+goes to the first of them. Two different power symbol names on one net are an
+error; any other pair of names is a warning.
+
+Power symbols and global labels name the net on every sheet, so two different
+global names conflict wherever they meet. A local label names the net on its own
+sheet only: it conflicts with another name that this sheet's own wires and labels
+join to it, but not with the name the net has on another sheet. A hierarchical
+label and its sheet pin are the interface between two sheets, not a name of the
+net, so a net that is called `SDA` inside a child sheet and `I2C_SDA` in its parent
+is not reported. A local and a global label with the same name are one name.
+
+The finding can be [waived](erc-waivers.md); the waiver stops applying when the
+net gains or loses a name. The rule id is `multiple_net_names`; see
+[the ERC command reference](../automation/board-commands.md#electrical-rules-check).
+
 ## Global label shapes
 
 A global label can show which way its signal goes. Its optional shape is
@@ -111,7 +132,8 @@ Whole-project inspection includes each bus label's name and range.
 `schematic.inspect_bus_members` takes its `id` and the sheet UUID when the
 project has multiple sheets. It returns the label's members in range order,
 with the net each one joins on that sheet. A member has a `null` net when no
-ordinary label, hierarchical label or power symbol of that name exists there.
+ordinary label, hierarchical label, power symbol or sheet pin of that name
+exists there.
 
 ### Bus wires and entries
 
@@ -131,9 +153,29 @@ drag it to move it, press Delete to remove it, and R, X or Y (or Rotate, Mirror 
 and Mirror Y in the Modify group) to turn an entry. An entry's wire end cannot be
 placed on a wire end marked no-connect; remove the mark first.
 
+Buses and entries belong to the shared item selection, under the **Wires**
+selection filter. Select All, window and crossing boxes, and Shift or Ctrl clicks
+include them, and dragging one of several selected items moves the whole
+selection. Group Move, Mirror, Delete, Copy, Cut, Paste and Move to New Sheet
+then take them along with the wires and labels, so a bus keeps its label and its
+entries stay on their wires. A bus or entry carries no contact, so it moves
+rigidly and nothing unselected follows it: moving a bus without its label or
+entries leaves them where they were. Mirroring flips each entry's direction, and
+a pasted quarter turn turns it. A group move, mirror or paste that would put an
+entry's wire end on a no-connect mark is refused. A reusable block captured from
+a selection that includes a hierarchical label is wrapped in its own sheet, so it
+can hold the selected buses and entries. Without a hierarchical label the
+selection would be inserted flat, and capturing it with buses or entries is
+refused; add a hierarchical label to the selection or capture the whole sheet
+instead.
+
 A bus never merges nets and never connects to a pin, wire, junction or label.
 Each entry reaches the member whose net its wire is on, so name the wire with an
-ordinary label such as D3, as for a bus label alone. Inspection and the
+ordinary label such as D3, as for a bus label alone, or run it to a sheet pin
+named D3 on that sheet. A sheet pin supplies the member only when no label,
+hierarchical label or power symbol on that sheet has the same name; otherwise
+that anchor's net is the member. If several sheet pins have the name, the first
+sheet symbol's pin is used. Inspection and the
 electrical rules check report what does not fit:
 
 | Rule | Severity | Meaning |
@@ -156,15 +198,17 @@ and `schematic.delete_bus` removes it. `schematic.place_bus_entry` takes the bus
 point (`x_nm`, `y_nm`) and a `direction` (`up_right`, `down_right`, `down_left`
 or `up_left`, on the sheet's Y-down axis); `schematic.set_bus_entry` moves or
 turns one and `schematic.delete_bus_entry` removes it. Each takes the sheet,
-`expected_revision` and `dry_run`, and is one undo step. `schematic.inspect_buses`
+`expected_revision` and `dry_run`, and is one undo step. The item lists of
+`schematic.move_items`, `schematic.mirror_items`, `schematic.delete_items`,
+`schematic.copy`, `schematic.cut` and `schematic.split_sheet` take optional
+`buses` (`bus-N`) and `bus_entries` (`bus-entry-N`) lists, and the
+split preview lists the `buses` and `bus_entries` it moves. `schematic.inspect_buses`
 returns the sheet's buses, entries, bus groups with their labels and members,
 and each entry's `status`, `member` and the names involved. Whole-project
 inspection lists `buses`, and `bus_entries` with each entry's status.
 
 Not yet supported: taps from one bus to another bus, buses passed through
-hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`. Buses
-and entries are also not part of the shared item selection yet, so box
-selection, group moves, copy and paste, and Move to New Sheet leave them out.
+hierarchical labels and sheet pins, and bus groups such as `{SDA SCL}`.
 
 ## Generated names and copper labels
 

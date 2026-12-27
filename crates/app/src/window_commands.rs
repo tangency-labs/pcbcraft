@@ -642,7 +642,11 @@ mod live {
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
                     let mut graphics = ids.clone();
                     graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut buses = ids.clone();
+                    buses["maxItems"] = json!(pcbcraft_engine::buses::MAX_BUSES);
+                    let mut bus_entries = ids.clone();
+                    bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -819,6 +823,19 @@ mod live {
         params: &'static [Param],
     }
 
+    /// `app.library_source` needs `view` for every action except a refresh that names its
+    /// source, which reloads a local folder without a Library pane. Published as the parameters'
+    /// `anyOf`, so the generated client requires `view` for `{action: "remove"}` and for a refresh
+    /// without `source`, matching the handler's refusals. The `view` alternative is a bare
+    /// `required` list (types come from `properties`), which keeps the contract compatible with
+    /// the earlier one that always required `view`.
+    fn library_source_view_rule() -> Value {
+        json!([
+            {"required": ["view"]},
+            {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]},
+        ])
+    }
+
     impl WindowCommand {
         /// Describe the command like an engine command, marked as acting on the window.
         fn to_json(self) -> Value {
@@ -837,6 +854,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if self.id == "app.library_source" {
+                params["anyOf"] = library_source_view_rule();
             } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
                 object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
@@ -979,9 +998,14 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's local folder from disk (a Git connection needs its pane). Refresh reloads in the background and replies when it starts; with wait: true it replies when the source has reloaded (up to 10 minutes), with library_source {source,name,state,symbols,footprints,models,parts,problems}, or fails with the load error. No project edits.",
             params: &[
-                VIEW,
+                Param {
+                    name: "view",
+                    summary: "A Library workspace view ID from inspect_editor; required except for refresh with source",
+                    required: false,
+                    kind: Kind::View,
+                },
                 Param {
                     name: "action",
                     summary: "Source operation",
@@ -1020,6 +1044,12 @@ mod live {
                     summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
                     required: false,
                     kind: Kind::Text(128),
+                },
+                Param {
+                    name: "wait",
+                    summary: "Refresh of a registered local folder only (not git, cancel_git or a Git connection): reply when the source has reloaded, with its counts or the load error, instead of when the reload starts",
+                    required: false,
+                    kind: Kind::Bool,
                 },
             ],
         },
@@ -1267,7 +1297,7 @@ mod live {
         WindowCommand {
             id: "app.library_import_model",
             title: "Import 3D Model",
-            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop. By default the reply returns once the import starts and the result arrives later in library_editors.notice and publication; with wait: true the reply waits for the import (up to 10 minutes) and returns model_import {state:\"saved\", model {source,library,id,revision,name,sha256,size_bytes}, notice}, or fails with the refusal.",
             params: &[
                 Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
                 Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
@@ -1279,6 +1309,12 @@ mod live {
                     kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
                 },
                 Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+                Param {
+                    name: "wait",
+                    summary: "Reply when the import has finished, with the saved model's id, revision and sha256 or the refusal, instead of when it starts",
+                    required: false,
+                    kind: Kind::Bool,
+                },
             ],
         },
         WindowCommand {
@@ -1544,6 +1580,24 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: crate::keymap::VIEW_PAN_MODE,
+            title: "Pan Mode",
+            summary: "Toggle or set pointer-motion Pan Mode on the addressed view.",
+            params: &[VIEW, Param { name: "on", summary: "Turn Pan Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: crate::keymap::VIEW_ORBIT_MODE,
+            title: "Orbit Mode",
+            summary: "Toggle or set pointer-motion Orbit Mode on the addressed view (no-op on 2D canvases).",
+            params: &[VIEW, Param { name: "on", summary: "Turn Orbit Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: crate::keymap::VIEW_ZOOM_MODE,
+            title: "Zoom Mode",
+            summary: "Toggle or set pointer-motion Zoom Mode on the addressed view.",
+            params: &[VIEW, Param { name: "on", summary: "Turn Zoom Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_render_orientation",
             title: "Orient 3D Render",
             summary: "Set the addressed 3D Render pane's compass orientation. The project and other panes stay unchanged.",
@@ -1563,7 +1617,12 @@ mod live {
             summary: "Collapse or expand a card in the addressed 3D Render pane.",
             params: &[
                 VIEW,
-                Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
+                Param {
+                    name: "card",
+                    summary: "Render pane card",
+                    required: true,
+                    kind: Kind::Choice(&["browser", "layers", "visibility_filters", "models"]),
+                },
                 Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
             ],
         },
@@ -1773,6 +1832,12 @@ mod live {
             title: "Dim Inactive Layers",
             summary: "Dim copper that is not on the active layer in one PCB view, as the Layers card does. Dimmed copper stays visible and selectable; project data and undo are unchanged.",
             params: &[VIEW, Param { name: "dim", summary: "Dim copper off the active layer", required: true, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: "view.set_force_vectors",
+            title: "Force Vectors",
+            summary: "Show or hide force vectors in one PCB view. Draws an arrow from each footprint to where its connections would be shortest, as the Layers card does; advice only, project data and undo are unchanged.",
+            params: &[VIEW, Param { name: "visible", summary: "Draw force vectors", required: true, kind: Kind::Bool }],
         },
         WindowCommand {
             id: "view.set_net_color",
@@ -2293,7 +2358,7 @@ mod live {
         WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open or KiCad import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open, KiCad import or EasyEDA import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
                 summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
@@ -2304,7 +2369,19 @@ mod live {
         WindowCommand {
             id: crate::kicad_import_ui::CLOSE_REPORT,
             title: "Close import report",
-            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no import report is open.",
+            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no KiCad import report is open.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.import_easyeda",
+            title: "Import EasyEDA Pro Board",
+            summary: "Import an EasyEDA Pro .epru row database or .epro2 archive board into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[Param { name: "path", summary: "Absolute path of an EasyEDA Pro .epru or .epro2 file", required: true, kind: Kind::Path }],
+        },
+        WindowCommand {
+            id: crate::easyeda_import_ui::CLOSE_REPORT,
+            title: "Close EasyEDA import report",
+            summary: "Close the completed or failed EasyEDA Pro import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no EasyEDA import report is open.",
             params: &[],
         },
     ];
@@ -2693,22 +2770,25 @@ mod live {
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
+                    board.insert("force_vectors_visible".into(), json!(view.board.force_vectors_visible()));
                     board.insert("dimensions_visible".into(), json!(view.board.dimensions_visible()));
                     board.insert("relations_visible".into(), json!(view.board.relations_visible()));
                     board.insert("test_points_visible".into(), json!(view.board.test_points_visible()));
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
-                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
+                entry["selected_bus"] = json!(view.schematic.selected_bus().map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
-                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    // (Route › Track), `via`, `pair`, `track_group`, `tune`, `follow_circle`, `radius` or null.
                     let tracks = &view.board.tracks;
                     entry["board"]["route_tool"] = json!(if tracks.pair.tool {
                         Some("pair")
                     } else if tracks.bundle.tool {
                         Some("track_group")
+                    } else if tracks.tune.tool {
+                        Some("tune")
                     } else if tracks.radius.active {
                         Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
                     } else if tracks.via_tool {
@@ -2763,6 +2843,7 @@ mod live {
         inspection["view_presets"] = app.view_presets.inspect();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            inspection["library_sources"] = app.library_sources.folder_status();
             inspection["versions"] = app.inspect_versions();
             inspection["version_restore"] = app.inspect_version_restores();
         }
@@ -2846,7 +2927,7 @@ mod live {
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
         /// A refused command changes nothing.
-        pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
+        pub fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
             if id == "app.compare_board" {
@@ -2929,6 +3010,9 @@ mod live {
                             | "view.dock"
                             | "view.close"
                             | "view.fit"
+                            | "view.pan_mode"
+                            | "view.orbit_mode"
+                            | "view.zoom_mode"
                             | "view.set_panel_position"
                     )))
                 && self.session.project().is_none()
@@ -2985,6 +3069,9 @@ mod live {
                             | "view.dock"
                             | "view.close"
                             | "view.fit"
+                            | "view.pan_mode"
+                            | "view.orbit_mode"
+                            | "view.zoom_mode"
                             | "view.set_panel_position"
                             | "view.set_workspace"
                     )
@@ -3070,6 +3157,22 @@ mod live {
                         self.fit_library_document(document);
                     } else {
                         self.fit_view(view);
+                    }
+                }
+                (id, Some((view, _)), _) if crate::nav_mode::toggle_mode(id).is_some() => {
+                    if let Some(mode) = crate::nav_mode::toggle_mode(id)
+                        && let Some(view) = self.views.view_mut(view)
+                    {
+                        // The Parts Library browser and the unavailable-document placeholder have no canvas
+                        // to navigate, and `nav_mode_shortcuts` skips both, so Escape could not stop a mode.
+                        if view.library.is_some() {
+                            return Err("Pan, Orbit and Zoom Mode are not available in the Parts Library browser.".into());
+                        }
+                        if view.shows_unavailable_document() {
+                            return Err("Pan, Orbit and Zoom Mode are not available while the view's document is unavailable.".into());
+                        }
+                        let on = params.get("on").and_then(Value::as_bool);
+                        view.nav_toggle.apply_command(mode, on, None);
                     }
                 }
                 (
@@ -3162,6 +3265,23 @@ mod live {
                     let state =
                         self.views.view_mut(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
                     state.board.set_dim_inactive_layers(params["dim"].as_bool() == Some(true));
+                }
+                ("view.set_force_vectors", Some((view, _)), _) => {
+                    let state =
+                        self.views.view(view).filter(|view| view.workspace == Workspace::Board).ok_or("The addressed view must show a board")?;
+                    let board = state
+                        .board
+                        .target
+                        .and_then(|target| self.session.project().and_then(|project| project.board_view(target)))
+                        .ok_or("The view's board is unavailable")?;
+                    if !board.has_accepted_connectivity() {
+                        return Err("This board has no accepted connectivity".into());
+                    }
+                    self.views
+                        .view_mut(view)
+                        .ok_or("The addressed view closed")?
+                        .board
+                        .set_force_vectors_visible(params["visible"].as_bool() == Some(true));
                 }
                 ("view.set_net_color", Some((view, _)), _) => {
                     let net = uuid::Uuid::parse_str(params["net"].as_str().unwrap_or_default()).map_err(|_| "Expected a persistent net UUID")?;
@@ -3502,6 +3622,13 @@ mod live {
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
+                ("file.import_easyeda", _, _) => {
+                    if self.files.dirty(&self.session) {
+                        return Err("Save the open project's changes before importing an EasyEDA file.".into());
+                    }
+                    let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
+                    self.begin_easyeda_import(crate::project_files::EasyedaInput::Paths { source: path }, ctx)?;
+                }
                 ("file.new_from_template", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -3518,6 +3645,7 @@ mod live {
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
+                (crate::easyeda_import_ui::CLOSE_REPORT, _, _) => self.close_easyeda_import_report()?,
                 ("file.open_example", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -3910,6 +4038,29 @@ mod live {
             true
         }
 
+        /// The published `app.library_source` schema (live discovery and the committed contract
+        /// snapshot) needs `view` except for a refresh that names its source, the same split the
+        /// handler enforces, so generated clients cannot send `{action: "remove"}` without a view.
+        #[test]
+        fn library_source_published_schema_needs_a_view_except_for_refresh_with_source() {
+            let live = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
+            let committed = &snapshot["window_commands"]["app.library_source"];
+            for (origin, schema) in [("window_catalog", &live["params"]), ("command-contracts.json", &committed["params"])] {
+                for refused in [json!({"action": "remove"}), json!({"action": "refresh"}), json!({"action": "add", "source": "lib"})] {
+                    assert!(!schema_accepts(schema, &refused), "{origin} accepted {refused}");
+                }
+                for accepted in [
+                    json!({"action": "refresh", "source": "lib"}),
+                    json!({"action": "refresh", "source": "lib", "wait": true}),
+                    json!({"action": "remove", "view": 3}),
+                    json!({"action": "refresh", "view": 3}),
+                ] {
+                    assert!(schema_accepts(schema, &accepted), "{origin} refused {accepted}");
+                }
+            }
+        }
+
         /// The published `app.library_edit` action schema (both live discovery and the committed
         /// contract snapshot) must reject `generate_courtyard` without `clearance_nm`, accept it
         /// with a valid `clearance_nm`, and not require `clearance_nm` for other operations.
@@ -4217,6 +4368,19 @@ mod live {
             assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
+        }
+
+        /// The published selection schema lists buses and bus entries with the limits
+        /// `Selection::parse` enforces, so a client can select them for group edits.
+        #[test]
+        fn selection_schema_lists_buses() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["buses"]["maxItems"], json!(pcbcraft_engine::buses::MAX_BUSES));
+            assert_eq!(schema["properties"]["bus_entries"]["maxItems"], json!(pcbcraft_engine::buses::MAX_ENTRIES));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"buses":["bus-1"],"bus_entries":["bus-entry-2"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }
 
         /// Published library commands retain their nonnegative-integer inspection identifiers;
