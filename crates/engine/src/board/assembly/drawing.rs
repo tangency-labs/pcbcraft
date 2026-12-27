@@ -14,6 +14,7 @@ use crate::{
         fabrication::file_part,
         origin::{BottomSide, OriginRecord, Resolved},
         placed_point,
+        plot::{MARGIN, OUTLINE_WIDTH, PAPER, PageFrame, TITLE, TITLE_BAND, TITLE_LINE},
         setup::{LayerPurpose, Side},
         view::{BoardView, FootprintView},
     },
@@ -54,15 +55,6 @@ pub(crate) const COMMAND: Command = Command {
     ],
 };
 
-/// A4 landscape, in PDF points.
-const PAPER: [f64; 2] = [841.89, 595.28];
-const MARGIN: f64 = 36.;
-const TITLE: f64 = 12.;
-/// Room above the board for the drawing title and project name.
-const TITLE_BAND: f64 = 33.;
-/// From the first title line to the second.
-const TITLE_LINE: f64 = 17.;
-const OUTLINE_WIDTH: f64 = 1.;
 const PART_WIDTH: f64 = 0.5;
 const NOTE_WIDTH: f64 = 0.5;
 /// Line width of the cross over a part that is not fitted.
@@ -232,35 +224,6 @@ impl Part {
     }
 }
 
-/// Map board nanometres to page points at one scale for every page, so both sides line up.
-struct Frame {
-    min: [f64; 2],
-    max: [f64; 2],
-    scale: f64,
-    offset: [f64; 2],
-}
-
-impl Frame {
-    /// Fit the box around `points` into the paper below the title band, centred.
-    fn new<'a>(points: impl IntoIterator<Item = &'a Point>) -> Self {
-        let (min, max) = points.into_iter().fold(([f64::MAX; 2], [f64::MIN; 2]), |(min, max), p| {
-            let [x, y] = [p.x_nm as f64, p.y_nm as f64];
-            ([min[0].min(x), min[1].min(y)], [max[0].max(x), max[1].max(y)])
-        });
-        let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
-        let area = [PAPER[0] - 2. * MARGIN, PAPER[1] - 2. * MARGIN - TITLE_BAND];
-        let scale = (area[0] / size[0]).min(area[1] / size[1]);
-        let offset = [MARGIN + (area[0] - size[0] * scale) / 2., MARGIN + (area[1] - size[1] * scale) / 2.];
-        Self { min, max, scale, offset }
-    }
-
-    /// Page point of a board point; a mirrored page reverses X, as seen from below.
-    fn map(&self, point: Point, mirrored: bool) -> [f64; 2] {
-        let x = if mirrored { self.max[0] - point.x_nm as f64 } else { point.x_nm as f64 - self.min[0] };
-        [self.offset[0] + x * self.scale, self.offset[1] + (self.max[1] - point.y_nm as f64) * self.scale]
-    }
-}
-
 /// Check the same nonempty labels as the drawing. A live duplicate is ambiguous even if
 /// only one claimant is placed. A retired claimant survives only on the board, so also
 /// count schematic placements by their resolved label, including accepted history.
@@ -379,7 +342,7 @@ impl BoardView<'_> {
             .collect();
         // A cross can reach past its part's outlines, so the page fits it too.
         fixed.extend(parts.iter().filter_map(Part::cross).flat_map(|lines| lines.into_iter().flatten()));
-        let mut frame = Frame::new(&fixed);
+        let mut frame = PageFrame::new(&fixed);
         // Text keeps a minimum size in points, so its board extent depends on the scale; each
         // refit changes the scale less, and the margin absorbs what remains after three.
         let mut measure = Page::new(PAPER);
@@ -390,7 +353,7 @@ impl BoardView<'_> {
                 .map(|label| label.corners(frame.scale, &mut measure))
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(pdf)?;
-            frame = Frame::new(fixed.iter().chain(boxes.iter().flatten()));
+            frame = PageFrame::new(fixed.iter().chain(boxes.iter().flatten()));
         }
         let name = &self.project().name;
         let heading_name = name.replace(['\r', '\n'], " ");
@@ -459,7 +422,7 @@ impl BoardView<'_> {
 /// Draw the origin datum: a cross at its mapped point when it falls inside the drawing area, or
 /// an outward direction arrow on the drawing boundary with the origin's exact coordinates when
 /// it lies off-page so a remote datum never shrinks the board.
-fn draw_datum(page: &mut Page, frame: &Frame, origin: OriginRecord, mirrored: bool) -> Result<(), PdfError> {
+fn draw_datum(page: &mut Page, frame: &PageFrame, origin: OriginRecord, mirrored: bool) -> Result<(), PdfError> {
     let [left, right] = [MARGIN, PAPER[0] - MARGIN];
     let [bottom, top] = [MARGIN, PAPER[1] - MARGIN - TITLE_BAND];
     let datum = frame.map(origin.at, mirrored);
