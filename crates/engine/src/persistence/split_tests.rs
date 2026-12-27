@@ -966,6 +966,7 @@ fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
         assert_eq!(document_format(&resaved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
         assert_eq!(resaved[&base_path], shared[&base_path]);
     }
+    let shared = encode_documents(decode_documents(&shared).unwrap()).unwrap();
 
     // An intact non-embeddable Base record still enforces the clean /87 downgrade refusal.
     let mut restricted_base = shared.clone();
