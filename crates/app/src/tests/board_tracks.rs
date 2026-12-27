@@ -3975,7 +3975,7 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     assert!(h.ctx.egui_wants_keyboard_input());
     h.key_press(Key::Space);
     h.run();
-    assert!(h.query_by_label(&row0).is_none(), "Space folds the focused group");
+    assert!(h.query_all_by_label(&row0).next().is_none(), "Space folds the focused group");
     assert!(h.get_by_label(first_heading).is_focused());
     assert!(h.ctx.egui_wants_keyboard_input());
 
@@ -3983,14 +3983,14 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
     assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
-    assert!(h.query_by_label(&row0).is_some(), "F3 unfolds and reveals target row");
+    assert_eq!(h.query_all_by_label(&row0).count(), 2, "F3 unfolds and reveals target row");
     assert!(h.get_by_label(first_heading).is_focused());
 
     // 2. Enter still activates the focused disclosure to fold it again, then Shift+F3 steps
     //    backwards (wrapping across pages) without any intervening click or focus release.
     h.key_press(Key::Enter);
     h.run();
-    assert!(h.query_by_label(&row0).is_none(), "Enter folds the focused group");
+    assert!(h.query_all_by_label(&row0).next().is_none(), "Enter folds the focused group");
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
     assert!(h.get_by_label(first_heading).is_focused());
 
@@ -4008,7 +4008,7 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     finish_drc(&mut h);
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
     assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
-    assert!(h.query_by_label(&row0).is_some());
+    assert_eq!(h.query_all_by_label(&row0).count(), 2);
 
     // 3. Keyboard focus on bulk Collapse all / Expand all works with remapped browser chords
     //    (F8 / Shift+F8) in both directions across pages and wrap, without any pointer click.
@@ -4067,7 +4067,7 @@ fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
     h.key_press(Key::Space);
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), before_space, "Space must toggle the disclosure, not step");
-    assert!(h.query_by_label(&row0).is_none());
+    assert!(h.query_all_by_label(&row0).next().is_none());
     h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
 
     // 6. Popup, modal/dialog, text-entry, inactive-view, and pending-work guards stay enforced.
