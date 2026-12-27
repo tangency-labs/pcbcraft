@@ -3953,11 +3953,8 @@ fn decimal_len(value: u64) -> usize {
 /// counted separately by [`omitted_instances_bytes`].
 pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Project) -> Result<usize, String> {
     let rule_bytes = if stripped_project.design_rules.is_empty() { design_rules_entry(&full_project.design_rules)?.len() } else { 0 };
-    let directive_bytes = if stripped_project.schematic_directives.is_empty() {
-        schematic_directives_entry(full_project.schematic_directives())?.len()
-    } else {
-        0
-    };
+    let directive_bytes =
+        if stripped_project.schematic_directives.is_empty() { schematic_directives_entry(full_project.schematic_directives())?.len() } else { 0 };
     let rule_and_directive_bytes = rule_bytes.saturating_add(directive_bytes);
     let written_high_water = |project: &Project| {
         if project.layout.is_none() || project.numeric_id_high_water.is_none() {
