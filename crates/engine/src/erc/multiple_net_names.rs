@@ -24,6 +24,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Stable machine rule identity for the multiple-net-names check.
 pub const RULE_ID: &str = "multiple_net_names";
+/// Stable machine name for the rule that picks [`Finding::net_name`] among authored names.
+pub const RESOLUTION_RULE: &str = "bytewise_smallest_name";
 /// Maximum number of detailed findings kept in one report; totals remain exact.
 pub const MAX_FINDINGS: usize = 256;
 /// Maximum number of anchors listed per finding, bounding report size on heavily named nets.
@@ -70,6 +72,8 @@ pub struct Finding {
     pub net_id: Option<uuid::Uuid>,
     /// The name the netlist uses for this net.
     pub net_name: String,
+    /// Machine name of the rule that chose [`Self::net_name`] (UTF-8 bytewise smallest authored name).
+    pub resolution: &'static str,
     /// The conflicting names, sorted.
     pub names: Vec<String>,
     /// The power symbol names among them, sorted.
@@ -228,6 +232,7 @@ fn conflict(graph: &Connectivity, net: usize, net_id: Option<uuid::Uuid>, mut pl
         severity: if power_names.len() > 1 { "error" } else { "warning" },
         net_id,
         net_name: graph.net_name(net),
+        resolution: RESOLUTION_RULE,
         names,
         power_names,
         anchors,

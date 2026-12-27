@@ -70,8 +70,10 @@ equals `id` follows the [net identity](../design/net-identity.md) continuation r
 
 A wire, a shared pin of a multi-unit part or another connection can join anchors
 that carry different names, such as a +3V3 and a +5V power symbol. The net keeps
-one name in the netlist and loses the others. **Analyze → ERC** reports such a net
-once, with its names and the power symbols and labels that bring them; **Show**
+one name in the netlist (chosen by the UTF-8 bytewise smallest authored name
+rule, `bytewise_smallest_name`) and loses the others. **Analyze → ERC** reports
+such a net once, showing its resolved display name, the resolution rule, all
+conflicting names, and the power symbols and labels that bring them; **Show**
 goes to the first of them. Two different power symbol names on one net are an
 error; any other pair of names is a warning.
 

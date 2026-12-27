@@ -1614,3 +1614,57 @@ fn erc_dialog_counts_waived_findings_instead_of_no_problems() {
     assert!(h.query_by_label("No problems found.").is_none(), "an accepted finding is still reported");
     assert_eq!(h.state().session.erc_report().unwrap().0.waived[0].reason, "Driven by the test fixture");
 }
+
+/// Wiring `SDA` to `I2C_DATA` produces one multiple-net-names warning in the ERC dialog showing
+/// both names, the resolved display name `I2C_DATA`, and `bytewise_smallest_name`, matching live
+/// MCP `schematic.erc_report` and navigating to the first anchor on Show.
+#[test]
+fn erc_dialog_shows_multiple_net_names_resolved_name_and_resolution_rule() {
+    use pcbcraft_engine::{CONNECT_PINS, PLACE_SYMBOL, erc, net_labels};
+
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({"create_board": false}));
+    for x_nm in [0, 20 * 1_270_000] {
+        app.run(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": app.session.revision()}));
+    }
+    let symbols = app.session.project().unwrap().symbols();
+    let (left, right) = (symbols[0].id(), symbols[1].id());
+    let (left_at, right_at) = (symbols[0].pins()[1], symbols[1].pins()[0]);
+    app.run(
+        CONNECT_PINS,
+        &json!({"from": {"symbol": left, "terminal": "2"}, "to": {"symbol": right, "terminal": "1"}, "expected_revision": app.session.revision()}),
+    );
+    for (name, at) in [("SDA", left_at), ("I2C_DATA", right_at)] {
+        app.run(net_labels::ADD, &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": app.session.revision()}));
+    }
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+
+    let (shown, status) = h.state().session.erc_report().unwrap();
+    assert_eq!(status, erc::Status::Current);
+    let report = shown.multiple_net_names().unwrap();
+    assert_eq!((report.total_findings, report.total_errors), (1, 0));
+    let finding = &report.findings[0];
+    assert_eq!(finding.net_name, "I2C_DATA");
+    assert_eq!(finding.resolution, erc::multiple_net_names::RESOLUTION_RULE);
+    assert_eq!(finding.names, ["I2C_DATA", "SDA"]);
+    assert_eq!(finding.anchors.len(), 2);
+    assert_eq!(finding.anchors[0].at, right_at);
+    assert_eq!(finding.anchors[1].at, left_at);
+
+    h.get_by_label("I2C_DATA / SDA · resolved as I2C_DATA (bytewise_smallest_name) · Net has more than one name (warning)");
+    let ctx = h.ctx.clone();
+    let request = json!({"method": "engine.execute", "params": {"command": erc::REPORT, "params": {}, "inspect": false}});
+    let mut editor = crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx };
+    let read = pcbcraft_mcp::live::call_editor(&mut editor, &request).unwrap();
+    assert_eq!(read["erc_report"], json!(&*shown));
+
+    click(&mut h, "Show I2C_DATA / SDA");
+    let first_label = finding.anchors[0].object.as_str();
+    assert_eq!(h.state().views.active.schematic.selection.single_net_label(), first_label.strip_prefix("net-label-").and_then(|id| id.parse().ok()));
+}

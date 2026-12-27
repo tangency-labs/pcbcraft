@@ -231,6 +231,39 @@ fn waiver_goes_stale_when_a_non_conflicting_name_joins_the_net() {
     assert_eq!(changed.stale_waivers[0].status, erc::waivers::Stale::Changed);
 }
 
+/// Two local labels (`SDA` and `I2C_DATA`) on one wire produce one warning listing both names,
+/// both positions, the resolved display name `I2C_DATA`, and the resolution rule.
+#[test]
+fn sda_and_i2c_data_report_resolved_name_and_resolution_rule() {
+    let mut s = session();
+    let sheet = s.project().unwrap().sheet_target();
+    let [_, left] = resistor(&mut s, sheet, 0, 0);
+    let [right, _] = resistor(&mut s, sheet, 20 * G, 0);
+    wire(&mut s, sheet, WireEndpoint::Terminal(left), WireEndpoint::Terminal(right));
+    let left_at = at(&s, sheet, left);
+    let right_at = at(&s, sheet, right);
+    let sda = label(&mut s, sheet, "SDA", "local", left);
+    let i2c = label(&mut s, sheet, "I2C_DATA", "local", right);
+
+    let before = s.snapshot().unwrap();
+    let report = check(s.project().unwrap(), s.revision());
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!((report.total_findings, report.total_errors), (1, 0));
+    let finding = &report.findings[0];
+    assert_eq!(finding.rule, RULE_ID);
+    assert_eq!(finding.severity, "warning");
+    assert_eq!(finding.net_name, "I2C_DATA");
+    assert_eq!(finding.resolution, RESOLUTION_RULE);
+    assert_eq!(finding.names, ["I2C_DATA", "SDA"]);
+    assert!(finding.power_names.is_empty());
+    let anchors: Vec<_> =
+        finding.anchors.iter().map(|anchor| (anchor.kind, anchor.name.as_str(), anchor.object.as_str(), anchor.at)).collect();
+    assert_eq!(
+        anchors,
+        [(AnchorKind::LocalLabel, "I2C_DATA", i2c.as_str(), right_at), (AnchorKind::LocalLabel, "SDA", sda.as_str(), left_at)]
+    );
+}
+
 /// The report lists errors before warnings, so truncating its detail list keeps errors whose
 /// names sort late.
 #[test]
@@ -241,6 +274,7 @@ fn errors_come_first_in_the_report_order() {
         severity,
         net_id: None,
         net_name: name.to_owned(),
+        resolution: RESOLUTION_RULE,
         names: vec![name.to_owned()],
         power_names: Vec::new(),
         anchors: Vec::new(),

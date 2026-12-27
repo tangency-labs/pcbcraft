@@ -438,11 +438,13 @@ The rules, in this order, are:
 - `multiple_net_names`: `result.multiple_net_names_check` reports once per net
   that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
   Each finding has `severity` (`error` when two power symbol names meet,
-  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
-  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
-  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
-  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
-  with exact `total_findings` and `total_errors`.
+  otherwise `warning`), `net_id`, `net_name` (the resolved display name),
+  `resolution` (`"bytewise_smallest_name"`, the UTF-8 bytewise smallest authored
+  name rule that chose `net_name`), the sorted `names` and `power_names`, and up
+  to 64 `anchors`, each with `kind` (`power`, `global_label` or `local_label`),
+  `name`, `sheet`, `object` and `at`, plus `total_anchors` and
+  `anchors_truncated`. The report keeps up to 256 findings with exact
+  `total_findings` and `total_errors`.
 - `missing_pull`: `result.missing_pull_check` warns once per wired or named net
   with an `open_collector` or `open_emitter` pin and no pull resistor. An
   `output` or `power_out` pin on the net exempts it, since it drives both
