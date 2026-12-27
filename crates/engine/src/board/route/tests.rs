@@ -1856,7 +1856,9 @@ fn a_fixed_via_touching_a_net_tie_bridge_blocks_every_mode() {
 }
 
 /// A gesture via near another segment of the pickup's own no-net island is legal in every mode,
-/// as it is for ordinary legs; the same gap to a separate no-net track still blocks (#1927).
+/// as it is for ordinary legs; the same gap to a separate no-net track still blocks (#1927). The
+/// walking modes refuse that via up front; the shove modes leave the unlocked track to the
+/// solver, which cannot push it clear here and names it as the blocker.
 #[test]
 fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
     for joined in [true, false] {
@@ -1875,8 +1877,8 @@ fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
         }
         let q = query(&s);
         // The upper segment's copper is 0.175 mm from the via's, inside the clearance rule.
-        let upper = view(&s).tracks().iter().find(|t| t.start == d || t.end == d).unwrap().id.to_string();
-        let upper = q.objects().iter().find(|o| o.name == upper).unwrap().contour.clone();
+        let upper_id = view(&s).tracks().iter().find(|t| t.start == d || t.end == d).unwrap().id.to_string();
+        let upper = q.objects().iter().find(|o| o.name == upper_id).unwrap().contour.clone();
         assert!((174_000. ..176_000.).contains(&Contour::capsule(a, a, 300_000.).gap(&upper)));
         for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
             let mut req = request(&s, a, p(5_000_000, 2_000_000));
@@ -1885,9 +1887,15 @@ fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
             req.origin = Some((a, front));
             req.fixed = vec![FixedCopper::Via { at: a, diameter_nm: 600_000 }];
             let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
-            assert_eq!(result.start_blocked, !joined, "{mode:?} joined {joined}: {result:?}");
+            let shoves = matches!(mode, Mode::Shove | Mode::ShoveVias);
+            assert_eq!(result.start_blocked, !joined && !shoves, "{mode:?} joined {joined}: {result:?}");
             if joined {
                 assert_eq!(result.outcome, Outcome::Reached, "{mode:?}: {result:?}");
+            } else {
+                assert_eq!(result.points, vec![a], "{mode:?}: {result:?}");
+                if shoves {
+                    assert_eq!(result.blocker.as_deref(), Some(upper_id.as_str()), "{mode:?}");
+                }
             }
         }
     }
