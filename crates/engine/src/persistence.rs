@@ -48,7 +48,8 @@ pub use documents::{
 mod packed;
 mod power_migration;
 pub use packed::{
-    PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, encode_deflated_packed_documents, encode_packed, encode_packed_documents,
+    PackedEncoder, PackedProject, decode_legacy_packed, decode_packed, decode_packed_without_migration, encode_deflated_packed_documents,
+    encode_packed, encode_packed_documents,
 };
 pub use power_migration::migrate_power_markers;
 mod retention;

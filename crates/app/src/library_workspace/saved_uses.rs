@@ -116,16 +116,23 @@ impl SavedUses {
             self.0 = match answer {
                 Ok(Some(Answer::Report(report))) => Some(Search::Complete(Ok(report))),
                 Ok(Some(Answer::Picked(kind, paths))) => {
-                    if !slot.cancelled.load(Ordering::Relaxed) {
-                        match kind {
-                            Pick::Directories => {
-                                recent.remember_search_folders(&paths);
-                                scope.folders = paths;
+                    if slot.cancelled.load(Ordering::Relaxed) {
+                        None
+                    } else {
+                        match validate_picked_paths(&paths) {
+                            Ok(paths) => {
+                                match kind {
+                                    Pick::Directories => {
+                                        recent.remember_search_folders(&paths);
+                                        scope.folders = paths;
+                                    }
+                                    Pick::Files | Pick::Roots => scope.projects = paths,
+                                }
+                                None
                             }
-                            Pick::Files | Pick::Roots => scope.projects = paths,
+                            Err(error) => Some(Search::Complete(Err(error))),
                         }
                     }
-                    None
                 }
                 Ok(None) => None,
                 Err(error) => Some(Search::Complete(Err(error))),
@@ -168,6 +175,22 @@ impl SavedUses {
     }
 }
 
+/// Validate an explicit picked set as a whole so an unsupported path is refused visibly
+/// instead of silently disappearing and leaving a clean subset to run as Complete.
+fn validate_picked_paths(paths: &[String]) -> Result<Vec<String>, String> {
+    if paths.len() > MAX_PROJECT_PATHS {
+        return Err(format!("Select up to {MAX_PROJECT_PATHS} paths"));
+    }
+    let mut accepted = Vec::with_capacity(paths.len());
+    for path in paths {
+        pcbcraft_storage::where_used::validate_path(path)?;
+        if !accepted.contains(path) {
+            accepted.push(path.clone());
+        }
+    }
+    Ok(accepted)
+}
+
 /// A canceled dialog has no report; no loading path runs without the person's explicit choice.
 fn pick(kind: Pick, cancelled: impl Fn() -> bool) -> Result<Option<Answer>, String> {
     let paths = {
@@ -189,9 +212,7 @@ fn pick(kind: Pick, cancelled: impl Fn() -> bool) -> Result<Option<Answer>, Stri
         .into_iter()
         .map(|path| path.into_os_string().into_string().map_err(|_| "Project paths must be UTF-8"))
         .collect::<Result<Vec<_>, _>>()?;
-    if paths.len() > MAX_PROJECT_PATHS {
-        return Err(format!("Select up to {MAX_PROJECT_PATHS} paths"));
-    }
+    let paths = validate_picked_paths(&paths)?;
     Ok(Some(Answer::Picked(kind, paths)))
 }
 
@@ -487,6 +508,49 @@ mod tests {
         assert!(Scope::default().folders.is_empty());
         restored.forget_search_folders();
         assert!(restored.search_folders().is_empty());
+    }
+
+    /// A mixed valid/unsupported folder or file pick is refused visibly as a whole instead of
+    /// silently dropping the unsupported path and leaving a clean subset to run as Complete.
+    #[test]
+    fn saved_uses_rejects_mixed_valid_and_unsupported_picks_visibly() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = dir.path().join("existing").to_str().unwrap().to_owned();
+        let valid = dir.path().join("valid").to_str().unwrap().to_owned();
+        let with_tab = format!("{}/bad\tfolder", dir.path().to_str().unwrap());
+
+        for kind in [Pick::Directories, Pick::Files] {
+            let mut recent = RecentProjects::default();
+            recent.remember_search_folders(std::slice::from_ref(&existing));
+            let mut state = State::default();
+            state.search_scope.folders = vec![existing.clone()];
+            state.search_scope.projects = vec![existing.clone()];
+            let slot = Arc::new(Worker {
+                answer: Mutex::new(Some(Ok(Some(Answer::Picked(kind, vec![valid.clone(), with_tab.clone()]))))),
+                ..Default::default()
+            });
+            state.saved_where_used = SavedUses(Some(Search::Pending(slot)));
+
+            let key = sample_key();
+            let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(320., 600.)).build_ui_state(
+                move |ui, (state, recent): &mut (State, RecentProjects)| {
+                    show(ui, state, &key, recent);
+                },
+                (state, recent),
+            );
+            h.run();
+            assert!(
+                matches!(&h.state().0.saved_where_used.0, Some(Search::Complete(Err(msg))) if msg.contains("control characters")),
+                "{:?}",
+                h.state().0.saved_where_used.0
+            );
+            h.get_by_label("Clear saved-project results");
+            // Neither the valid half nor the invalid path replaced the existing selection.
+            assert_eq!(h.state().0.search_scope.folders, vec![existing.clone()]);
+            assert_eq!(h.state().0.search_scope.projects, vec![existing.clone()]);
+            assert_eq!(h.state().1.search_folders(), std::slice::from_ref(&existing));
+            assert!(!h.state().0.search_scope.folders.contains(&valid));
+        }
     }
 
     /// A fork stays idle and cannot prevent cancellation when the owning pane closes.

@@ -12,7 +12,7 @@ use pcbcraft_engine::{
         Key,
         where_used::{Instance, MAX_PATH_BYTES, MAX_PROJECT_PATHS, instances, key_from_params, validate_key},
     },
-    persistence::{ENTRY_POINT, Encoding, decode_documents, decode_packed, read_bytes},
+    persistence::{ENTRY_POINT, Encoding, decode_documents, decode_packed_without_migration, read_bytes},
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -256,7 +256,7 @@ impl Query {
 }
 
 /// Apply the native path policy before resolution, including for restored desktop settings.
-fn validate_path(path: &str) -> Result<(), String> {
+pub fn validate_path(path: &str) -> Result<(), String> {
     if path.len() <= MAX_PATH_BYTES && !path.chars().any(char::is_control) && network_path(Path::new(path)) {
         return Err(NETWORK_REFUSAL.into());
     }
@@ -427,7 +427,7 @@ impl Target {
     fn read(self) -> Result<Arc<Project>, String> {
         match self {
             Self::Folder { root, parent, path } => decode_documents(&folder::selected_documents(&root, &parent, &path)?),
-            Self::Archive(file) => decode_packed(&read_bytes(file).map_err(|error| error.to_string())?).map(|packed| packed.project),
+            Self::Archive(file) => decode_packed_without_migration(&read_bytes(file).map_err(|error| error.to_string())?).map(|packed| packed.project),
         }
     }
 }

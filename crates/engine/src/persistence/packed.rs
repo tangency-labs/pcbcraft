@@ -194,7 +194,17 @@ fn options(method: CompressionMethod) -> SimpleFileOptions {
 /// are allowed, but malformed or mismatched ones are never ignored. Only manifest-less archives discard ordinary OS
 /// metadata, after validating its ZIP paths, types, CRCs and size limits along with every entry.
 pub fn decode_packed(bytes: &[u8]) -> Result<PackedProject, String> {
-    decode_layout(bytes, FORMAT, super::ENTRY_POINT).or_else(|current_error| decode_legacy_packed(bytes).map_err(|_| current_error))
+    decode_layout_with_migration(bytes, FORMAT, super::ENTRY_POINT, true)
+        .or_else(|current_error| decode_legacy_packed(bytes).map_err(|_| current_error))
+}
+
+/// Read current or previous split archives without running edit-time semantic migrations such as
+/// power-marker conversion or board-layout rewrites. Container, manifest, and document validation
+/// still run; a previous `project.pc` entry name is normalized in memory without altering authored
+/// records. Archives that require semantic migration fail validation instead of synthesizing uses.
+pub fn decode_packed_without_migration(bytes: &[u8]) -> Result<PackedProject, String> {
+    decode_layout_with_migration(bytes, FORMAT, super::ENTRY_POINT, false)
+        .or_else(|current_error| decode_layout_with_migration(bytes, "pcbcraft-container/2", "project.pc", false).map_err(|_| current_error))
 }
 
 /// Read a previous split container-v2 archive for automatic migration or explicit conversion. Manifest hashes
@@ -202,7 +212,7 @@ pub fn decode_packed(bytes: &[u8]) -> Result<PackedProject, String> {
 /// unaffected document bytes survive.
 /// Manifest-less previous split ZIPs are also accepted, but standalone containers remain refused.
 pub fn decode_legacy_packed(bytes: &[u8]) -> Result<PackedProject, String> {
-    decode_layout(bytes, "pcbcraft-container/2", "project.pc")
+    decode_layout_with_migration(bytes, "pcbcraft-container/2", "project.pc", true)
 }
 
 /// Check a manifest's container format before its fields are read. A format from a newer
@@ -250,7 +260,7 @@ fn manifest_not_json(error: serde_json::Error) -> String {
 }
 
 /// Share ZIP bounds, safe-path and integrity validation across explicit layout boundaries.
-fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<PackedProject, String> {
+fn decode_layout_with_migration(bytes: &[u8], format: &str, entry_point: &str, migrate: bool) -> Result<PackedProject, String> {
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err("project ZIP exceeds its size limit".to_owned());
     }
@@ -410,7 +420,18 @@ fn decode_layout(bytes: &[u8], format: &str, entry_point: &str) -> Result<Packed
     }
     let legacy = entry_point != super::ENTRY_POINT;
     let original_documents = documents.clone();
-    let documents = if legacy { super::convert_legacy_documents(documents)? } else { super::migrate_power_markers(documents)? };
+    let documents = if migrate {
+        if legacy { super::convert_legacy_documents(documents)? } else { super::migrate_power_markers(documents)? }
+    } else if legacy {
+        let mut normalized = documents;
+        let entry = normalized.remove(entry_point).ok_or_else(|| format!("{entry_point}: missing previous split entry point"))?;
+        if normalized.insert(super::ENTRY_POINT.into(), entry).is_some() {
+            return Err("Project contains both project.json and project.pc.".into());
+        }
+        normalized
+    } else {
+        documents
+    };
     let migrated = documents != original_documents;
     let mut project = decode_documents(&documents)?;
     if !mismatched.is_empty() {

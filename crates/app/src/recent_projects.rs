@@ -102,10 +102,7 @@ impl RecentProjects {
 
     pub(super) fn remember_search_folders(&mut self, paths: &[String]) {
         for path in paths.iter().rev() {
-            if std::path::Path::new(path).is_absolute()
-                && path.len() <= pcbcraft_engine::library::sources::where_used::MAX_PATH_BYTES
-                && !path.chars().any(char::is_control)
-            {
+            if pcbcraft_storage::where_used::validate_path(path).is_ok() {
                 self.search_folders.retain(|old| old != path);
                 self.search_folders.insert(0, path.clone());
                 self.search_folders.truncate(pcbcraft_engine::library::sources::where_used::MAX_PROJECT_PATHS);

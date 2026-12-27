@@ -247,6 +247,59 @@ fn saved_where_used_is_available_without_an_open_project() {
     assert!(h.state().session.project().is_none());
 }
 
+/// In a narrow Preview-only workspace with expanded Where Used, two items sharing display name,
+/// library, ID and revision remain distinguishable by kind in the persistent identity header.
+#[test]
+fn expanded_where_used_distinguishes_same_address_items_by_kind_in_narrow_preview() {
+    let mut symbol: Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/symbols/resistor.json")).unwrap();
+    symbol["id"] = json!("shared-item");
+    symbol["name"] = json!("Shared Item");
+    symbol["revision"] = json!(1);
+    let mut footprint: Value = serde_json::from_str(include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")).unwrap();
+    footprint["id"] = json!("shared-item");
+    footprint["name"] = json!("Shared Item");
+    footprint["revision"] = json!(1);
+    let documents = std::collections::BTreeMap::from([
+        ("library.json".into(), include_str!("../../../../../examples/native-parts/library.json").into()),
+        ("symbols/shared-item.json".into(), symbol.to_string()),
+        ("footprints/shared-item.json".into(), footprint.to_string()),
+    ]);
+    let mut app = PcbApp::default();
+    app.run("project.new", &json!({}));
+    app.session.install_library_source("shared-kind", Arc::new(sources::NativeSource::load(&documents).unwrap())).unwrap();
+    let ctx = egui::Context::default();
+    app.run_window_command(&ctx, "app.set_workspace", &json!({"workspace":"library"})).unwrap();
+    let view = app.views.active.id().0;
+    app.run_window_command(
+        &ctx,
+        "app.library_browse",
+        &json!({"view":view,"scope":"sources","source":"shared-kind","type":1,"item":"shared-item"}),
+    )
+    .unwrap();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(620., 600.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    click(&mut h, "Preview");
+    click(&mut h, "Expand");
+    let symbol_identity = "Symbol · Shared Item · parts-demo/shared-item · r1";
+    let footprint_identity = "Footprint · Shared Item · parts-demo/shared-item · r1";
+    h.get_by_label(symbol_identity);
+    assert!(h.query_by_label(footprint_identity).is_none());
+
+    let ctx = h.ctx.clone();
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "app.library_browse",
+            &json!({"view":view,"scope":"sources","source":"shared-kind","type":2,"item":"shared-item"}),
+        )
+        .unwrap();
+    h.run();
+    click(&mut h, "Expand");
+    assert!(h.state().views.active.library.as_ref().unwrap().uses_expanded);
+    h.get_by_label(footprint_identity);
+    assert!(h.query_by_label(symbol_identity).is_none());
+}
+
 /// A category is an ordinary All-items row in both source and pinned Project browsing.
 #[test]
 fn where_used_category_is_reachable_from_source_and_offline_project() {

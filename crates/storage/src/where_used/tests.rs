@@ -627,3 +627,154 @@ fn saved_where_used_searches_split_folder_with_assembly_variant() {
         report.inputs[0].outcome
     );
 }
+
+/// Saved where-used must never run edit-time semantic migration (such as converting retired power
+/// labels into `power/vcc r1` symbols): legacy files needing semantic migration are reported
+/// unreadable and incomplete while valid neighbors survive and original bytes stay unchanged.
+#[test]
+fn saved_where_used_refuses_retired_power_markers_without_migrating() {
+    use pcbcraft_engine::persistence::{decode, decode_packed, encode_packed_documents};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let neighbor_file = dir.join("valid-neighbor.pc");
+    fs::write(&neighbor_file, encode_packed(fixture("Valid Neighbor", 2).snapshot().unwrap()).unwrap()).unwrap();
+
+    for (style, definition) in [("power", "vcc"), ("power_bar", "vcc-bar"), ("ground", "gnd")] {
+        let mut session = Session::default();
+        session.open_snapshot(decode(include_bytes!("../../../app/tests/fixtures/two-resistors.pc")).unwrap());
+        let resistor = session.project().unwrap().symbols()[0].clone();
+        let at = resistor.pins()[0];
+        session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":"SUPPLY","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"rotation":90,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let marker = session.project().unwrap().net_labels()[0].id;
+        let mut old = encode_documents(session.snapshot().unwrap()).unwrap();
+        let sheet_path = format!("sheets/{}.json", session.project().unwrap().sheet_target().sheet);
+        let mut sheet: Value = serde_json::from_slice(&old[&sheet_path]).unwrap();
+        sheet["net_labels"][0]["style"] = json!(style);
+        sheet["wires"][0]["from"] = json!({"net_label":marker});
+        old.insert(sheet_path, serde_json::to_vec(&sheet).unwrap());
+
+        let package = encode_packed_documents(old.clone()).unwrap();
+        // Prove the fixture really triggers edit-time migration under ordinary open.
+        let migrated = decode_packed(&package).unwrap();
+        assert!(
+            migrated.project.symbols().iter().any(|s| s.definition.library == "power" && s.definition.id == definition && s.definition.revision == 1)
+        );
+
+        let case_dir = dir.join(style);
+        let split_dir = case_dir.join("retired-split");
+        for (relative, bytes) in &old {
+            let dest = split_dir.join(relative);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::write(dest, bytes).unwrap();
+        }
+        let packed_file = case_dir.join("retired-packed.pc");
+        fs::write(&packed_file, &package).unwrap();
+
+        let before = crate::tests::tree(&case_dir);
+        let paths: Vec<_> =
+            [split_dir, packed_file, neighbor_file.clone()].into_iter().map(|p| p.into_os_string().into_string().unwrap()).collect();
+
+        let power_item = Key { kind: Kind::Symbol, library: "power".into(), id: definition.into(), revision: 1 };
+        for all in [false, true] {
+            let report = search(Query::new(power_item.clone(), paths.clone()).unwrap().with_all_revisions(all), || false).unwrap();
+            assert!(report.incomplete && !report.cancelled);
+            assert_eq!(report.instance_count, 0, "retired {style} marker must not synthesize power/{definition} r1 uses");
+            assert!(matches!(report.inputs[0].outcome, Outcome::Unreadable { .. }), "{:?}", report.inputs[0].outcome);
+            assert!(matches!(report.inputs[1].outcome, Outcome::Unreadable { .. }), "{:?}", report.inputs[1].outcome);
+            assert!(
+                matches!(&report.inputs[2].outcome, Outcome::Searched { name, instance_count: 0, .. } if name == "Valid Neighbor"),
+                "{:?}",
+                report.inputs[2].outcome
+            );
+        }
+
+        let neighbor_report = search(Query::new(key(), paths).unwrap(), || false).unwrap();
+        assert!(neighbor_report.incomplete && !neighbor_report.cancelled);
+        assert_eq!(neighbor_report.instance_count, 2);
+        assert!(matches!(neighbor_report.inputs[0].outcome, Outcome::Unreadable { .. }));
+        assert!(matches!(neighbor_report.inputs[1].outcome, Outcome::Unreadable { .. }));
+        assert!(matches!(&neighbor_report.inputs[2].outcome, Outcome::Searched { name, instance_count: 2, .. } if name == "Valid Neighbor"));
+        assert_eq!(crate::tests::tree(&case_dir), before);
+    }
+}
+
+/// Split projects that own `comments/` validate their direct managed comment documents through
+/// the held folder (with no-link enforcement), ignore user files/subfolders there, refuse corrupt
+/// owned comments even on a zero-use query, and ignore unowned lookalike `comments/` files.
+#[test]
+fn saved_where_used_validates_owned_review_comments_in_split_folders() {
+    use pcbcraft_engine::persistence::project_owns_comments;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+
+    let mut session = fixture("Commented Project", 2);
+    let reply = session
+        .execute(
+            pcbcraft_engine::review_comments::ADD,
+            &json!({"text":"Check clearances","author":"Reviewer","at":{"x_nm":1_000_000,"y_nm":2_000_000},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let comment_id = reply["comment"].as_str().unwrap().to_owned();
+    let comment_rel = format!("comments/{comment_id}.json");
+    let docs = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert!(project_owns_comments(&docs[ENTRY_POINT]));
+    assert!(docs.contains_key(&comment_rel));
+
+    let owned_dir = dir.join("owned-comments");
+    crate::save(&owned_dir, None, &docs, &mut |_| Ok(())).unwrap();
+    fs::write(owned_dir.join("comments/notes.txt"), b"unrelated user notes").unwrap();
+    fs::create_dir_all(owned_dir.join("comments/extra")).unwrap();
+    fs::write(owned_dir.join("comments/extra/sub.json"), b"not a comment document").unwrap();
+
+    let owned_path = owned_dir.clone().into_os_string().into_string().unwrap();
+    let unused_key = Key { kind: Kind::Symbol, library: "power".into(), id: "vcc".into(), revision: 1 };
+
+    let used = search(Query::new(key(), vec![owned_path.clone()]).unwrap(), || false).unwrap();
+    assert!(!used.incomplete && used.instance_count == 2);
+    assert!(matches!(&used.inputs[0].outcome, Outcome::Searched { name, instance_count: 2, .. } if name == "Commented Project"));
+
+    let zero = search(Query::new(unused_key.clone(), vec![owned_path.clone()]).unwrap(), || false).unwrap();
+    assert!(!zero.incomplete && zero.instance_count == 0);
+    assert!(matches!(&zero.inputs[0].outcome, Outcome::Searched { name, instance_count: 0, .. } if name == "Commented Project"));
+
+    // Corrupting an owned comment must mark even a zero-use search Unreadable and Incomplete.
+    fs::write(owned_dir.join(&comment_rel), b"{corrupt comment json").unwrap();
+    let corrupt_zero = search(Query::new(unused_key.clone(), vec![owned_path.clone()]).unwrap(), || false).unwrap();
+    assert!(corrupt_zero.incomplete, "corrupt owned comment must not report Complete");
+    assert_eq!(corrupt_zero.instance_count, 0);
+    assert!(matches!(&corrupt_zero.inputs[0].outcome, Outcome::Unreadable { .. }), "{:?}", corrupt_zero.inputs[0].outcome);
+
+    #[cfg(unix)]
+    {
+        // A symlink inside owned `comments/` is refused rather than followed.
+        let outside = dir.join("outside-comment.json");
+        fs::write(&outside, &docs[&comment_rel]).unwrap();
+        let managed = owned_dir.join(&comment_rel);
+        fs::remove_file(&managed).unwrap();
+        std::os::unix::fs::symlink(&outside, &managed).unwrap();
+        let linked = search(Query::new(unused_key.clone(), vec![owned_path]).unwrap(), || false).unwrap();
+        assert!(linked.incomplete);
+        assert!(matches!(&linked.inputs[0].outcome, Outcome::Unreadable { .. }), "{:?}", linked.inputs[0].outcome);
+    }
+
+    // Unowned lookalike `comments/<uuid>.json` in an older project without comment ownership is ignored.
+    let unowned_docs = encode_documents(fixture("Unowned Comments", 1).snapshot().unwrap()).unwrap();
+    assert!(!project_owns_comments(&unowned_docs[ENTRY_POINT]));
+    let unowned_dir = dir.join("unowned-comments");
+    crate::save(&unowned_dir, None, &unowned_docs, &mut |_| Ok(())).unwrap();
+    fs::create_dir_all(unowned_dir.join("comments")).unwrap();
+    fs::write(unowned_dir.join(&comment_rel), b"{lookalike user file, not valid json").unwrap();
+    let unowned_path = unowned_dir.into_os_string().into_string().unwrap();
+    let unowned_report = search(Query::new(key(), vec![unowned_path.clone()]).unwrap(), || false).unwrap();
+    assert!(!unowned_report.incomplete && unowned_report.instance_count == 1);
+    assert!(matches!(&unowned_report.inputs[0].outcome, Outcome::Searched { name, instance_count: 1, .. } if name == "Unowned Comments"));
+    let unowned_zero = search(Query::new(unused_key, vec![unowned_path]).unwrap(), || false).unwrap();
+    assert!(!unowned_zero.incomplete && unowned_zero.instance_count == 0);
+}

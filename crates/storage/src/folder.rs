@@ -251,7 +251,7 @@ fn selected_with_reader(
     if probe()? && !had_lock {
         return Err(changed.into());
     }
-    readable_documents(baseline)
+    normalize_entry_name(baseline)
 }
 
 /// Keep the actual entry name through both reads so even a byte-identical migration is detected.
@@ -272,6 +272,7 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
     let paths = project_sheet_paths(&entry)?.into_iter().chain(project_board_path(&entry)?).chain(project_instances_path(&entry)?);
     // Only a variant entry point owns `variants/`; older projects may keep unrelated data there.
     let owns_variants = project_owns_variants(&entry);
+    let owns_comments = project_owns_comments(&entry);
     let owns_setup = project_owns_simulation_setup(&entry);
     let mut remaining_bytes = MAX_STORED_BYTES - entry.len();
     let mut documents = Documents::from([(name.into(), entry)]);
@@ -329,6 +330,20 @@ fn read_selected(root: &crate::bound::Directory) -> Result<Documents, String> {
             if is_document_path(&relative) {
                 append_selected(
                     variants.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
+                    relative,
+                    &mut documents,
+                    &mut remaining_bytes,
+                )?;
+            }
+        }
+    }
+    // Likewise read only the direct review-comment documents when the entry point owns `comments/`.
+    if owns_comments && let Some(comments) = root.child("comments", false).map_err(error)? {
+        for name in comments.names(&mut remaining_entries).map_err(error)? {
+            let relative = format!("comments/{name}");
+            if is_document_path(&relative) {
+                append_selected(
+                    comments.read(&name, remaining_bytes.min(MAX_DOCUMENT_BYTES)).map_err(error)?,
                     relative,
                     &mut documents,
                     &mut remaining_bytes,
@@ -741,15 +756,20 @@ fn read_documents(root: &Path, recovering: bool) -> Result<Documents, String> {
     Ok(documents)
 }
 
-/// Normalize the previous entry name and power markers in memory, retaining unaffected bytes.
-/// Callers validate the resulting split document set before adopting it.
-fn readable_documents(mut documents: Documents) -> Result<Documents, String> {
+/// Normalize only the previous entry-point name in memory without running semantic migrations.
+fn normalize_entry_name(mut documents: Documents) -> Result<Documents, String> {
     if let Some(entry) = documents.remove("project.pc")
         && documents.insert(ENTRY_POINT.into(), entry).is_some()
     {
         return Err("Project contains both project.json and project.pc.".into());
     }
-    pcbcraft_engine::persistence::migrate_power_markers(documents)
+    Ok(documents)
+}
+
+/// Normalize the previous entry name and power markers in memory, retaining unaffected bytes.
+/// Callers validate the resulting split document set before adopting it.
+fn readable_documents(documents: Documents) -> Result<Documents, String> {
+    pcbcraft_engine::persistence::migrate_power_markers(normalize_entry_name(documents)?)
 }
 
 /// Read the selected split layout using the normal file/size limits and managed-path policy.
