@@ -98,12 +98,14 @@ impl Edit {
         self.phase == Phase::Applied
     }
 
+    /// A changed or invalid draft needs attention even when the editor is collapsed.
+    fn limit_is_saved(&self, limit: usize) -> bool {
+        self.limit_draft.parse::<u32>().is_ok_and(|value| value as usize == limit)
+    }
+
     /// Only the current selection may use the user's confirmation.
     fn removals_authorized(&self, limit: Option<usize>) -> bool {
-        limit.is_some_and(|limit| {
-            self.limit_draft.parse::<u32>().ok().map(|value| value as usize) == Some(limit)
-                && (self.confirm_removals || self.selected_removals <= limit)
-        })
+        limit.is_some_and(|limit| self.limit_is_saved(limit) && (self.confirm_removals || self.selected_removals <= limit))
     }
 
     /// Changed chooser or project inputs invalidate a successful update result. Preserve the
@@ -302,15 +304,17 @@ impl PcbApp {
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
                             let safety = preview.removal_safety;
-                            pcbcraft_chrome::controls::collapsing(
+                            pcbcraft_chrome::controls::named_collapsing(
                                 ui,
                                 "removal_limit",
                                 &format!("Removal limit: {}", safety.limit),
                                 false,
                                 None,
+                                "board_update:removal_limit".to_owned(),
                                 |ui| {
                                     ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
-                                    pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft);
+                                    let field = pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft);
+                                    pcbcraft_chrome::automation::publish(ui, &field, "board_update:limit_value");
                                     if let Ok(limit) = edit.limit_draft.parse::<u32>() {
                                         if pcbcraft_chrome::controls::named_button(
                                             ui,
@@ -327,6 +331,9 @@ impl PcbApp {
                                     }
                                 },
                             );
+                            if !edit.limit_is_saved(safety.limit) {
+                                ui.label(format!("Unsaved limit. Open Removal limit to save a new value or re-enter {}.", safety.limit));
+                            }
                             if edit.selected_removals > safety.limit {
                                 ui.label(format!(
                                     "This update would remove {} of {} accepted parts (limit {}). Uncheck removals or confirm to continue.",

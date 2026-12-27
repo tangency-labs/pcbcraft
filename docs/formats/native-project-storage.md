@@ -944,14 +944,14 @@ format 101 board as saved by a newer release. Breaking the last tie keeps the po
 the board to the format its remaining records need.
 
 The separate [unsaved-work recovery store](#unsaved-work-recovery-store) uses the same split codec.
-When desktop **Recovery snapshots** is enabled, creating an outline tie can record a format 101
-snapshot or edit before the first Save. Restarting in a build that reads only up to format 100
-refuses to replay that entry without deleting it, even while the saved project remains readable,
-and breaking ties in a saved copy does not convert a separate recovery entry. Choose **Keep for
-later** rather than **Discard**, and recover the entry in a format-101-capable build or copy the
-recovery files to a separate location before opening other projects with recovery enabled: **Keep
-for later** does not prevent automatic cleanup (more than 14 days old or outside the newest 16
-entries). The [advice for format 96](#reference-only-board-relations) applies here too.
+With desktop **Recovery snapshots** enabled, creating an outline tie can record a snapshot or
+edit before Save. Replay requires a build that reads format 101 for a tied board at the default
+limit, or [format 102](#removal-limit) if the recorded board also had a non-default removal
+limit. An older reader refuses replay without deleting the entry. Breaking ties in a saved copy
+does not convert a separate recovery entry. Choose **Keep for later** rather than **Discard**,
+then recover with a compatible build or copy the recovery files to a separate location before
+opening other projects with recovery enabled. **Keep for later** does not prevent automatic
+cleanup of unlocked entries older than 14 days or outside the newest 16.
 
 ### Removal limit
 
@@ -962,6 +962,17 @@ waivers, hatched zones and text readability, and requires `removal_limit`, an un
 integer other than 10. Earlier headers refuse the field. With the default of 10 the field is
 omitted, leaving existing board bytes unchanged. Restoring 10 selects the format required by
 the other records. Readers through format 101 refuse a format 102 board as newer.
+
+**Before downgrading**, check the separate [unsaved-work recovery store](#unsaved-work-recovery-store).
+Desktop **Recovery snapshots** can record a format 102 snapshot or edit as soon as you change
+the limit, even if the last saved project still opens in the older build. A reader supporting
+only through format 101 cannot replay that state, including unrelated unsaved edits. Resetting
+the limit in a saved copy does not convert the recovery entry.
+
+If replay fails, choose **Keep for later**, not **Discard**. Recover and save the work with a
+build that reads format 102, or copy the recovery files to a separate location **before opening
+another project**. **Keep for later** only dismisses the offer. When a desktop recorder starts,
+automatic cleanup can delete unlocked entries older than 14 days or outside the newest 16.
 
 ### Straight-via teardrop intents
 

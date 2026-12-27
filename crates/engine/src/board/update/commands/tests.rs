@@ -1698,6 +1698,23 @@ fn removal_safety_refuses_thirty_percent_without_confirmation() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
 }
 
+/// Both parameter validation and execution accept integer-valued JSON floats, not truncation or saturation.
+#[test]
+fn removal_limit_accepts_only_whole_numbers_in_range() {
+    let mut session = initialized();
+    for limit in [0, 11, u32::MAX, 10] {
+        edit(&mut session, crate::SET_REMOVAL_LIMIT, json!({"limit":f64::from(limit)}));
+        assert_eq!(plan(&mut session)["removal_safety"]["limit"], limit);
+    }
+    assert_eq!(session.project().unwrap().board.removal_limit, None);
+    let revision = session.revision();
+    for limit in [json!(-1.0), json!(11.5), json!(4294967296.0), json!(4294967296_u64), json!("11"), Value::Null] {
+        let result = session.apply(crate::SET_REMOVAL_LIMIT, &json!({"limit":limit,"expected_revision":revision}));
+        assert!(matches!(result, Err(CommandError::InvalidParams(_))), "limit: {limit}");
+        assert_eq!(session.revision(), revision);
+    }
+}
+
 /// The fixed limit survives reopening, while undo and reset recover the original bytes.
 #[test]
 fn removal_limit_round_trip_and_inclusive_boundary() {

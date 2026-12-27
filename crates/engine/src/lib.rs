@@ -2601,7 +2601,7 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartIds if board::assignment::component_ids(value).is_some() => Ok(()),
-            Self::RemovalLimit => value.as_u64().and_then(|n| u32::try_from(n).ok()).map(|_| ()).ok_or("must be a nonnegative 32-bit integer"),
+            Self::RemovalLimit => board::update::parse_removal_limit(value).map(|_| ()),
             Self::BoardUpdateChangeIds if board::update::parse_exclude_changes(value).is_ok() => Ok(()),
             Self::ResolveExistingFootprints if value.is_boolean() => Ok(()),
             Self::PadNumber if matches!(value.as_u64(), Some(1 | 2)) => Ok(()),

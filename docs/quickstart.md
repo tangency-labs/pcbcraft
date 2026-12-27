@@ -650,10 +650,11 @@ first require **Use current state**, which adopts today's schematic, packages an
 connections as the starting point rather than reconstructing earlier history.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages and pad-override conflicts skip only
-the related choices;
-uncheck the removal of a locked footprint, or Update PCB refuses and names it. If more than 10 parts are checked for removal,
-review the references and IDs and confirm, or uncheck changes. Change the board's
-[removal limit](pcb/single-board-update.md#confirming-removals) in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
+the related choices; uncheck the removal of a locked footprint, or Update PCB
+refuses and names it. If the checked changes remove more parts than the board's
+[removal limit](pcb/single-board-update.md#confirming-removals) (10 by default),
+review the references and IDs and confirm, or uncheck changes. You can change
+the limit in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
 the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
