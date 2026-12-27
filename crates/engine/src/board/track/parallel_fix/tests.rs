@@ -123,7 +123,7 @@ fn forty_mm_at_015() -> Session {
     s
 }
 
-/// Done test (Scope ruling 2933): a 40 mm run at 0.15 mm against a 20 mm limit (gap 0.20 mm).
+/// A 40 mm run at a 0.15 mm gap exceeds the 20 mm limit for gaps below 0.20 mm.
 /// Dry run (both default and explicit) changes nothing and proposes spacing 20 mm out to 0.20 mm;
 /// applying is one undo step, makes `pcb.check_design` pass with zero parallel-run findings, and
 /// one Undo restores the exact original tracks.
