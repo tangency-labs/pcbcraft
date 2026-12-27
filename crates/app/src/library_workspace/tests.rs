@@ -487,7 +487,7 @@ fn adoption_review_names_the_package_of_a_changed_model() {
 #[test]
 fn adoption_review_lists_added_units_and_terminals() {
     let report = json!({"changes":[{"reference":"U1","from":{"revision":1},"to":{"library":"demo","id":"part","revision":2},
-        "fields":[],"drawing_changed":false,"added_units":["B"],"added_terminals":["3"]}]});
+        "fields":[],"drawing_changed":false,"added_units":["unit-b"],"added_terminals":["3"]}]});
     let mut h = Harness::new_ui_state(
         move |ui, ready| {
             if *ready {
@@ -501,7 +501,7 @@ fn adoption_review_lists_added_units_and_terminals() {
     );
     h.run();
     h.get_by_label("U1: demo/part r1 → r2");
-    h.get_by_label("Adds unit B; it starts unplaced.");
+    h.get_by_label("Adds unit unit-b; it starts unplaced.");
     h.get_by_label("Adds terminal 3.");
 }
 

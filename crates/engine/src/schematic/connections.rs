@@ -141,14 +141,14 @@ mod tests {
     /// An appended unit may show existing terminals, new ones, or both; new ones are listed once.
     #[test]
     fn appended_units_and_their_new_terminals_are_listed_in_order() {
-        assert_eq!(change(|later| append_unit(later, "B", "2")), Ok(appended(&["B"], &[])));
-        assert_eq!(change(|later| append_unit(later, "B", "3")), Ok(appended(&["B"], &["3"])));
+        assert_eq!(change(|later| append_unit(later, "unit-b", "2")), Ok(appended(&["unit-b"], &[])));
+        assert_eq!(change(|later| append_unit(later, "unit-b", "3")), Ok(appended(&["unit-b"], &["3"])));
         let two = change(|later| {
-            append_unit(later, "B", "3");
-            append_unit(later, "C", "4");
+            append_unit(later, "unit-b", "3");
+            append_unit(later, "unit-c", "4");
             later["units"][2]["pins"].as_array_mut().unwrap().push(json!({"terminal":"1","at_nm":[0,-5_080_000]}));
         });
-        assert_eq!(two, Ok(appended(&["B", "C"], &["3", "4"])));
+        assert_eq!(two, Ok(appended(&["unit-b", "unit-c"], &["3", "4"])));
     }
 
     /// Appending a unit never excuses a change to the existing units, terminals or pins.
@@ -157,23 +157,23 @@ mod tests {
         type Edit = fn(&mut Value);
         let cases: [(&str, Edit); 5] = [
             ("units are added, removed, renamed or reordered", |later| {
-                append_unit(later, "B", "2");
+                append_unit(later, "unit-b", "2");
                 later["units"].as_array_mut().unwrap().swap(0, 1);
             }),
             ("units are added, removed, renamed or reordered", |later| {
-                append_unit(later, "B", "2");
+                append_unit(later, "unit-b", "2");
                 later["units"][0]["id"] = json!("first");
             }),
             ("unit main shows different pins", |later| {
-                append_unit(later, "B", "3");
+                append_unit(later, "unit-b", "3");
                 later["units"][0]["pins"].as_array_mut().unwrap().push(json!({"terminal":"3","at_nm":[0,5_080_000]}));
             }),
             ("pins are added, removed, renumbered or reordered", |later| {
-                append_unit(later, "B", "3");
+                append_unit(later, "unit-b", "3");
                 later["terminals"].as_array_mut().unwrap().swap(1, 2);
             }),
             ("pin 2 moves to another connection point", |later| {
-                append_unit(later, "B", "3");
+                append_unit(later, "unit-b", "3");
                 later["units"][0]["pins"][1]["at_nm"] = json!([5_080_000, 1_270_000]);
             }),
         ];
@@ -202,7 +202,7 @@ mod tests {
     #[test]
     fn fewer_units_are_refused() {
         let mut two = base();
-        append_unit(&mut two, "B", "2");
+        append_unit(&mut two, "unit-b", "2");
         let fewer = read(&two).connection_change(&read(&base()));
         assert_eq!(fewer, Err("units are added, removed, renamed or reordered".to_owned()));
     }

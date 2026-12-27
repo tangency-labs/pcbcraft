@@ -417,12 +417,12 @@ mod tests {
                 "to":{"library":"demo","id":"divider","revision":3},"fields":[],"drawing_changed":false,
                 "added_units":added_units,"added_terminals":added_terminals}]})
         };
-        let view = change_view(&row(json!(["B", "C"]), json!(["3"])));
+        let view = change_view(&row(json!(["unit-b", "unit-c"]), json!(["3"])));
         assert_eq!(view.revision, 4);
         assert_eq!(view.token, "token");
         assert_eq!(
             view.lines,
-            ["U1: demo/divider r2 → r3", "Adds unit B; it starts unplaced.", "Adds unit C; it starts unplaced.", "Adds terminal 3."]
+            ["U1: demo/divider r2 → r3", "Adds unit unit-b; it starts unplaced.", "Adds unit unit-c; it starts unplaced.", "Adds terminal 3."]
         );
         assert_eq!(change_view(&row(json!([]), json!([]))).lines, ["U1: demo/divider r2 → r3"]);
     }
