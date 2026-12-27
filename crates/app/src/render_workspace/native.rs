@@ -154,6 +154,9 @@ pub(crate) struct State {
     filters_collapsed: bool,
     layers_collapsed: bool,
     browser_collapsed: bool,
+    models_collapsed: bool,
+    /// The Models panel is hidden until **Check models** opens it, and Close hides it again.
+    models_open: bool,
     request: Option<Request>,
     displayed: Option<Request>,
     mesh: Option<(Bounds, Thickness, SceneSlot)>,
@@ -169,6 +172,8 @@ pub(crate) struct State {
     pipeline: Option<gpu::Pipeline>,
     key: u64,
     camera: Camera,
+    pub(crate) canvas_rect: Option<Rect>,
+    pub(crate) cards: Option<[Rect; 5]>,
     fit: bool,
     partial_fit: Option<Camera>,
     compass_drag: Drag,
@@ -229,6 +234,18 @@ impl State {
         self.target
     }
 
+    /// Snapshot of the orbit camera once preview geometry is available: `(target, yaw, pitch, distance)`.
+    pub(crate) fn camera_snapshot(&self) -> Option<([f64; 3], f64, f64, f64)> {
+        self.mesh
+            .as_ref()
+            .map(|_| ([self.camera.target.x, self.camera.target.y, self.camera.target.z], self.camera.yaw, self.camera.pitch, self.camera.distance))
+    }
+
+    /// Painted 3D canvas rectangle once preview geometry is available.
+    pub(crate) fn mesh_ready_rect(&self) -> Option<Rect> {
+        self.mesh.is_some().then_some(self.canvas_rect).flatten()
+    }
+
     /// Preserve the pose at selection time so later user navigation takes priority.
     pub(crate) fn reveal_camera(&self) -> Camera {
         self.camera
@@ -283,6 +300,8 @@ impl State {
             filters_collapsed: self.filters_collapsed,
             layers_collapsed: self.layers_collapsed,
             browser_collapsed: self.browser_collapsed,
+            models_collapsed: self.models_collapsed,
+            models_open: self.models_open,
             camera: self.camera,
             fit: self.fit,
             ..Self::default()
@@ -409,12 +428,15 @@ impl State {
         Ok(())
     }
 
+    /// Collapse or expand one card: `browser`, `layers`, `visibility_filters` or `models`.
+    /// Any other name is refused without changing a card.
     #[cfg(not(target_arch = "wasm32"))]
     fn set_card(&mut self, card: &str, collapsed: bool) -> Result<(), String> {
         let value = match card {
             "browser" => &mut self.browser_collapsed,
             "layers" => &mut self.layers_collapsed,
             "visibility_filters" => &mut self.filters_collapsed,
+            "models" => &mut self.models_collapsed,
             _ => return Err("Unknown 3D Render card.".into()),
         };
         *value = collapsed;
@@ -547,7 +569,8 @@ impl State {
             "inspection":self.inspection,
             "layout_copper_colors": self.use_layout_copper,
             "orientation": self.orientation(),
-            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed},
+            "cards_collapsed": {"browser":self.browser_collapsed,"layers":self.layers_collapsed,"visibility_filters":self.filters_collapsed,"models":self.models_collapsed},
+            "models_open": self.models_open,
             "status": if self.error.is_some() {"error"} else if self.mesh.is_some() && self.request.is_some() && self.displayed == self.request {"ready"} else if self.target.is_some() {"building"} else {"empty"},
             "error": self.error,
             "thickness_nm": self.mesh.as_ref().map(|(_, thickness, _)| thickness.nm()),
@@ -984,6 +1007,8 @@ impl PcbApp {
     pub(crate) fn poll_render(&mut self, ctx: &Context) {
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_board_image(ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.poll_render_models(ctx);
         let Some((request, result, complete)) = self.render_worker.poll() else { return };
         if let Some(state) = self.views.view_mut(request.view).and_then(|view| view.render.as_mut())
             && state.request == Some(request)
@@ -1152,6 +1177,20 @@ impl PcbApp {
         area
     }
 
+    /// Show and expand the Models panel of render view `id`. Check `target` only when the panel
+    /// has nothing to show for it yet, so reopening keeps the last result and a second press
+    /// never restarts the reads.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn open_render_models(&mut self, id: ViewId, target: BoardTarget) {
+        if let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) {
+            state.models_open = true;
+            state.models_collapsed = false;
+        }
+        if self.render_models.needs_check(&self.session, target) {
+            self.render_models.check(&self.session, target);
+        }
+    }
+
     /// Offer board selection and Fit through the standard workspace ribbon.
     fn render_ribbon(&mut self, ui: &mut Ui) {
         let entries = self.workspace_entries();
@@ -1179,8 +1218,13 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             toggle,
         ];
+        #[cfg(not(target_arch = "wasm32"))]
+        let models =
+            [tool(ToolIcon::Shared("box"), "Check models", "Check each placed footprint's 3D model and show the results", selected.is_some())];
         let search = self.command_search_shortcut();
         let mut action = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut check_models = false;
         let response = workspace::ribbon(
             ui,
             "3D render",
@@ -1188,8 +1232,19 @@ impl PcbApp {
             &mut 0,
             workspace::Workspaces { entries: &entries, search: Some(&search), ..crate::WORKSPACES },
             &[],
-            |ui, _| action = workspace::ribbon_group(ui, "Board", &tools),
+            |ui, _| {
+                action = workspace::ribbon_group(ui, "Board", &tools);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    workspace::ribbon_separator(ui);
+                    check_models = workspace::ribbon_group(ui, "Models", &models).is_some();
+                }
+            },
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        if check_models && let Some(target) = selected {
+            self.open_render_models(id, target);
+        }
         if response.search {
             self.open_command_search(ui.ctx());
         }
@@ -1223,6 +1278,7 @@ impl PcbApp {
     pub(crate) fn render_pane(&mut self, ui: &mut Ui, id: ViewId, window_area: Option<Rect>, covered: &[Rect]) {
         let host = self.views.host;
         let focused = self.views.active.id() == id;
+        let navigation = self.preferences.navigation;
         let (name, blocked) = (self.canvas_name(id, "3D canvas"), self.navigation_blocked());
         let mut bar_rect = Rect::NOTHING;
         // The parts PCB Layout or the schematic selects on this board, and what the pointer asks
@@ -1236,7 +1292,8 @@ impl PcbApp {
         let mut frame_selection = false;
         let probe = self.views.net_probe_for(id, &self.session).and_then(|probe| probe.board_membership.map(|index| (index, probe.name.clone())));
         let mut net_choice = None;
-        let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut()) else { return };
+        let Some(view) = self.views.view_mut(id) else { return };
+        let (Some(state), nav_toggle) = (view.render.as_mut(), &mut view.nav_toggle) else { return };
         let snapshot = self.session.snapshot();
         if let Some(project) = snapshot.as_deref()
             && state.target.is_none()
@@ -1246,16 +1303,26 @@ impl PcbApp {
         }
         let (canvas, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
         if !canvas.is_positive() {
+            state.canvas_rect = None;
+            nav_toggle.reset_last_pos();
             return;
         }
+        state.canvas_rect = Some(canvas);
         let card_area = window_area.unwrap_or(canvas);
         let panel_id = ui.make_persistent_id(("3d_panels", host, id));
         state.inspection.net = probe.as_ref().map(|(index, _)| *index);
         let mut browser = Rect::NOTHING;
         if focused {
+            // An open Models panel keeps room for its header under the Browser.
+            #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+            let mut browser_area = card_area;
+            #[cfg(not(target_arch = "wasm32"))]
+            if state.models_open && state.target.is_some() {
+                browser_area.max.y = (browser_area.max.y - chrome::models_panel_min_height(ui.ctx())).max(browser_area.min.y);
+            }
             let boards: Vec<_> = snapshot.iter().flat_map(|project| project.boards()).map(|board| (board.target, board.name())).collect();
             let (rect, toggle, board_choice) =
-                chrome::boards_card(ui, panel_id.with("browser"), card_area, state.browser_collapsed, &boards, state.target, |ui| {
+                chrome::boards_card(ui, panel_id.with("browser"), browser_area, state.browser_collapsed, &boards, state.target, |ui| {
                     if let Some(board) = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target))) {
                         let emphasis = state.net_emphasis(state.inspection.net, &self.session);
                         net_choice = state.inspector.show(ui, board, self.session.revision(), probe.as_ref(), emphasis);
@@ -1268,6 +1335,27 @@ impl PcbApp {
                 ui.ctx().request_repaint();
             }
         }
+        // Model coverage, once opened from the ribbon, sits under the Browser on the same edge.
+        #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
+        let mut models = Rect::NOTHING;
+        #[cfg(not(target_arch = "wasm32"))]
+        if focused
+            && state.models_open
+            && let Some(target) = state.target
+        {
+            let mut area = card_area;
+            if browser.is_positive() {
+                area.min.y = browser.bottom().min(area.bottom());
+            }
+            let response = self.render_models.panel(&self.session, ui, panel_id.with("models"), area, state.models_collapsed, target);
+            models = response.rect;
+            state.models_collapsed ^= response.toggle;
+            if response.close {
+                // Closing also stops a check still running, which frees its worker slot.
+                state.models_open = false;
+                self.render_models.cancel();
+            }
+        }
         let board = snapshot.as_ref().and_then(|project| state.target.and_then(|target| project.board_view(target)));
         let catalog = board.map_or_else(Vec::new, super::scene::layers);
         let layers = board.map_or_else(Vec::new, |board| {
@@ -1277,8 +1365,10 @@ impl PcbApp {
             state.sync_layers(&catalog);
         }
         let mut navigation_area = canvas;
-        if browser.intersects(canvas) {
-            navigation_area.min.x = browser.right().max(canvas.left());
+        for card in [browser, models] {
+            if card.intersects(canvas) {
+                navigation_area.min.x = navigation_area.min.x.max(card.right());
+            }
         }
         let navigator = chrome::compass_rect(navigation_area);
         let mut layers_panel = Rect::NOTHING;
@@ -1413,7 +1503,9 @@ impl PcbApp {
         );
         // The bar sits clear of the cards, the compass and what the window floats over the pane;
         // Zoom to Selection frames the parts the pane highlights. Fit and the notices keep above it.
-        let mut cards = [browser, layers_panel, filters_panel, navigator].into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
+        let card_rects = [browser, models, layers_panel, filters_panel, navigator];
+        state.cards = Some(card_rects);
+        let mut cards = card_rects.into_iter().chain(covered.iter().copied()).collect::<Vec<_>>();
         let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), cfg!(not(target_arch = "wasm32")));
         cards.push(bar.rect);
         let clear = workspace::catalog::uncovered(canvas, &[bar.rect]);
@@ -1445,6 +1537,12 @@ impl PcbApp {
             ui.ctx().request_repaint_after(Duration::from_secs_f64(remaining));
             Some(message)
         });
+        let Gesture { dragging, click } = if state.mesh.is_some() {
+            navigate(ui, canvas, &cards, &mut state.camera, navigation, nav_toggle, focused && !blocked)
+        } else {
+            nav_toggle.reset_last_pos();
+            Gesture::default()
+        };
         if let Some((bounds, thickness, scene)) = state.mesh.as_ref()
             && let Some(pipeline) = state.pipeline.as_ref()
         {
@@ -1452,7 +1550,6 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             let scene_bounds = *bounds;
             let notices = if bar.rect.is_positive() { Rect::from_min_max(canvas.min, egui::pos2(canvas.right(), bar.rect.top())) } else { canvas };
-            let Gesture { dragging, click } = navigate(ui, canvas, &cards, &mut state.camera);
             #[cfg(not(target_arch = "wasm32"))]
             {
                 clicked = click;
@@ -1614,7 +1711,7 @@ impl PcbApp {
             }
         }
         if focused && let Some(host) = self.views.hosts.get_mut(&host) {
-            let cards = [browser, layers_panel, filters_panel];
+            let cards = [browser, models, layers_panel, filters_panel];
             host.workspace_cards.extend(cards.into_iter().filter(Rect::is_positive));
             if window_area.is_some() {
                 host.render_window_cards = Some((id, cards));
@@ -1858,16 +1955,40 @@ fn navigate_bar(camera: &mut Camera, command: canvas_navigation::Command) -> boo
 /// What the pointer did on the canvas in one frame.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Gesture {
-    /// A canvas drag is under way, so the view is moving.
+    /// A canvas drag or button-free navigation motion is under way.
     dragging: bool,
     /// Where a primary click landed clear of the controls, with the modifiers held.
     click: Option<(egui::Pos2, egui::Modifiers)>,
 }
 
+/// Intersect the starting pointer ray with the view plane through the orbit target.
+/// This works over empty space too, without picking scene geometry on each motion.
+fn zoom_anchor(camera: &Camera, canvas: Rect, point: egui::Pos2) -> Option<solidcore_record::Vec3> {
+    use solidcraft_viewport::vec::Vec3Ops;
+    if !canvas.is_positive() {
+        return None;
+    }
+    let offset = point - canvas.min;
+    let (origin, direction) = camera.ray(f64::from(offset.x), f64::from(offset.y), f64::from(canvas.width()), f64::from(canvas.height()));
+    let normal = camera.basis().2;
+    let distance = (camera.target - origin).dot(normal) / direction.dot(normal);
+    distance.is_finite().then(|| origin + direction * distance)
+}
+
 /// Read pointer motion from this canvas only. Left drag orbits, middle drag pans, and a left
 /// click that does not move past the drag threshold is reported for picking.
-fn navigate(ui: &Ui, canvas: Rect, controls: &[Rect], camera: &mut Camera) -> Gesture {
+/// Active navigation modes pan, orbit, or zoom without holding a button.
+fn navigate(
+    ui: &Ui,
+    canvas: Rect,
+    controls: &[Rect],
+    camera: &mut Camera,
+    navigation: crate::preferences::Navigation,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_enabled: bool,
+) -> Gesture {
     if !ui.is_enabled() {
+        nav_toggle.reset_last_pos();
         return Gesture::default();
     }
     let response = ui.interact(canvas, ui.scope_id().with("orbit_board"), egui::Sense::click_and_drag());
@@ -1892,6 +2013,33 @@ fn navigate(ui: &Ui, canvas: Rect, controls: &[Rect], camera: &mut Camera) -> Ge
     if response.contains_pointer() && hovered.is_some_and(|point| !over_controls(point)) && scroll != 0.0 {
         camera.zoom_at((-f64::from(scroll) * 0.003).exp(), None);
     }
+    let mut mode_moving = false;
+    if let Some((mode, delta)) = nav_toggle.step_motion(ui.ctx(), nav_enabled, hovered, true) {
+        match mode {
+            crate::nav_mode::NavMode::Pan if delta != egui::Vec2::ZERO => {
+                camera.pan(f64::from(delta.x), f64::from(delta.y), f64::from(canvas.height()));
+                mode_moving = true;
+            }
+            crate::nav_mode::NavMode::Orbit if delta != egui::Vec2::ZERO => {
+                camera.orbit_unlimited(f64::from(delta.x), f64::from(delta.y));
+                mode_moving = true;
+            }
+            crate::nav_mode::NavMode::Zoom if delta.y != 0.0 => {
+                let dir = if navigation.reverse_zoom { -1.0 } else { 1.0 };
+                let factor = (f64::from(delta.y) * f64::from(crate::nav_mode::ZOOM_SENSITIVITY) * f64::from(navigation.zoom_speed()) * dir).exp();
+                let anchor = match navigation.zoom_around {
+                    crate::ZoomAround::Pointer => nav_toggle.anchor.and_then(|point| zoom_anchor(camera, canvas, point)),
+                    crate::ZoomAround::Center => None,
+                };
+                camera.zoom_at(factor, anchor);
+                mode_moving = true;
+            }
+            _ => {}
+        }
+        if mode_moving {
+            ui.ctx().request_repaint();
+        }
+    }
     // egui clears press_origin on release. The response owns the click; exclude overlays
     // at its interaction position rather than requiring a button still held down.
     let click = response
@@ -1900,7 +2048,7 @@ fn navigate(ui: &Ui, canvas: Rect, controls: &[Rect], camera: &mut Camera) -> Ge
         .flatten()
         .filter(|&point| !over_controls(point))
         .map(|point| (point, ui.input(|input| input.modifiers)));
-    Gesture { dragging: button_held && response.is_pointer_button_down_on() && canvas_gesture, click }
+    Gesture { dragging: (button_held && response.is_pointer_button_down_on() && canvas_gesture) || mode_moving, click }
 }
 
 /// Look from the opposite side without changing the pivot, magnification or screen up.
@@ -2095,6 +2243,9 @@ mod tests {
             .unwrap();
     }
 
+    /// Live orientation, fit, card, visibility and layer commands change only the addressed
+    /// render pane, refuse other workspaces, leave the project untouched, and are reported
+    /// back through the editor inspection.
     #[test]
     fn live_render_controls_address_only_the_render_pane() {
         let mut h = harness();
@@ -2131,7 +2282,7 @@ mod tests {
         assert_eq!(run(app, "view.zoom_to_selection", json!({"view":view})), Err("Select something in this view first".to_owned()));
         assert!(app.views.view(render).unwrap().render.as_ref().unwrap().frame.is_none());
         assert_eq!(app.views.view(render).unwrap().render.as_ref().unwrap().camera, camera);
-        for card in ["browser", "layers", "visibility_filters"] {
+        for card in ["browser", "layers", "visibility_filters", "models"] {
             run(app, "view.set_render_card", json!({"view":view,"card":card,"collapsed":true})).unwrap();
         }
         run(app, "view.set_render_card", json!({"view":view,"card":"layers","collapsed":false})).unwrap();
@@ -2152,7 +2303,7 @@ mod tests {
         }
         let inspection = crate::window_commands::inspect_editor(app);
         let inspected = &inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap()["render"];
-        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true}));
+        assert_eq!(inspected["cards_collapsed"], json!({"browser":true,"layers":false,"visibility_filters":true,"models":true}));
         assert_eq!(
             inspected["visibility"],
             json!({"substrate":false,"tracks":false,"pours":false,"smd":false,"through_hole":false,"vias":false,"plating":false,"components":false})
@@ -2465,7 +2616,7 @@ mod tests {
             let input = egui::RawInput { screen_rect: Some(canvas), events, ..Default::default() };
             let mut output = input_ctx.run_ui(input, |ui| {
                 let state = app.views.view_mut(render).unwrap().render.as_mut().unwrap();
-                click = navigate(ui, canvas, controls, &mut state.camera).click;
+                click = navigate(ui, canvas, controls, &mut state.camera, Default::default(), &mut Default::default(), false).click;
             });
             output.textures_delta.clear();
             click
@@ -3481,6 +3632,40 @@ mod tests {
         let state = h.state().views.active.render.as_ref().unwrap();
         assert!(state.mesh.is_some());
         assert_eq!(state.camera, camera);
+    }
+
+    #[test]
+    fn nav_mode_hit_testing_uses_the_new_render_pane_without_a_2d_canvas() {
+        let mut h = harness();
+        h.set_size(egui::vec2(1800., 900.));
+        resistor_with_board_at_origin(&mut h);
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        outline(&mut app.session, [[-7_000_000, -5_000_000], [7_000_000, -5_000_000], [7_000_000, 5_000_000], [-7_000_000, 5_000_000]]);
+        let pcb = app.views.active.id();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.place_render(&ctx, Placement::Beside).unwrap();
+        app.views.active.render.as_mut().unwrap().models_open = true;
+        wait_for_preview(&mut h);
+
+        let app = h.state_mut();
+        assert_ne!(app.views.active.id(), pcb);
+        assert!(app.views.active.camera.painted_rect().is_none());
+        let render = app.views.active.render.as_ref().unwrap();
+        let canvas = render.mesh_ready_rect().unwrap();
+        let cards = render.cards.unwrap();
+        let [_, models, _, _, compass] = cards;
+        assert!(models.is_positive());
+        assert!(!app.pointer_can_start_nav_mode(&ctx, models.center()));
+        assert!(app.pointer_can_start_nav_mode(&ctx, canvas.center()));
+        assert!(!app.pointer_can_start_nav_mode(&ctx, compass.center()));
+
+        // The headless harness has no GPU pipeline to paint and register the bar.
+        let bar = canvas_navigation::layout(workspace::catalog::uncovered(canvas, &cards), false).rect;
+        app.views.active.render.as_mut().unwrap().mesh = None;
+        assert!(!app.pointer_can_start_nav_mode(&ctx, bar.center()));
+        app.note_navigation_bar(bar);
+        assert!(app.pointer_can_start_nav_mode(&ctx, bar.center()));
     }
 
     /// Named-view and fit keyboard shortcuts orient or fit only the focused 3D render pane
