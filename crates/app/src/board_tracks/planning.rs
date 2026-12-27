@@ -966,7 +966,14 @@ mod tests {
             let head = *draft.points.last().unwrap();
             let target = Point { x_nm: head.x_nm + 250_000, y_nm: 0 };
             let mut planning = Planning::default();
-            planning.request(&draft, view.board.target.unwrap(), target, Bend::default(), sizes, Some(Action::Vertex { finish: true }));
+            planning.request(
+                &draft,
+                view.board.target.unwrap(),
+                target,
+                Bend::default(),
+                sizes,
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+            );
             let key = planning.wanted.as_ref().unwrap().key.clone();
             planning.accept(
                 key,
@@ -991,7 +998,7 @@ mod tests {
                 planning.mark_preparation_requested();
                 let adoption = planning.poll(&s, source, Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
                 assert_eq!(adoption.points.len(), count);
-                assert!(matches!(adoption.action, Action::Vertex { finish: true }));
+                assert!(matches!(adoption.action, Action::Vertex { finish: true, remove_loops_modifier: false }));
             } else {
                 assert_eq!(result.unwrap().unwrap_err(), format!("limit path_points ({maximum}) exceeded: count {count}"));
             }
