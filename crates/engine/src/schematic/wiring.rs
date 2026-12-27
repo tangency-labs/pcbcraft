@@ -222,12 +222,23 @@ impl Connectivity {
         self.by_terminal.get(&terminal).copied()
     }
 
+    /// The row index of the net holding a wire endpoint, as [`Self::net_index_for`] does for a
+    /// terminal.
+    pub(crate) fn net_index_of(&self, end: WireEndpoint) -> Option<usize> {
+        match end {
+            WireEndpoint::Terminal(terminal) => self.net_index_for(terminal),
+            WireEndpoint::Junction(id) => self.junctions.iter().position(|junctions| junctions.contains(&id)),
+            other => self.interfaces.iter().position(|interfaces| interfaces.contains(&other)),
+        }
+    }
+
     /// Find the connected group for a terminal without walking the schematic.
     pub fn net_for(&self, terminal: Terminal) -> Option<&[Terminal]> {
         self.by_terminal.get(&terminal).map(|&index| self.nets[index].as_slice())
     }
 
     /// Report terminal groups, junction/interface identities and any resolved authored names.
+    /// A group without an authored or generated name is marked `placeholder`.
     pub(crate) fn inspect(&self) -> Value {
         let nets: Vec<_> = self
             .nets
@@ -239,6 +250,11 @@ impl Connectivity {
                 let mut net = json!({"name":self.net_name(index),"terminals": group.iter().copied().map(Terminal::inspect).collect::<Vec<_>>()});
                 if !self.names[index].is_empty() {
                     net["names"] = json!(self.names[index]);
+                }
+                // Its name is status text, not a net name: the netlist lists its terminals as
+                // unconnected, and an authored net may use the same literal.
+                if self.borrowed_net_name(index).is_none() {
+                    net["placeholder"] = json!(true);
                 }
                 if !junctions.is_empty() {
                     net["junctions"] = json!(junctions.iter().map(|id| format!("junction-{id}")).collect::<Vec<_>>());

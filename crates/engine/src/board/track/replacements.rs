@@ -156,9 +156,11 @@ pub(super) struct Validation {
     split_fragments: BTreeMap<String, Vec<usize>>,
     final_origins: Vec<Option<usize>>,
     final_displaced: Vec<bool>,
+    final_joint: Vec<bool>,
     collisions: Option<BTreeSet<String>>,
     direct_drag: bool,
     track_drag: bool,
+    remove_loops: bool,
     allow_clearance: bool,
     allow_overlap: bool,
     clearance_collisions: BTreeSet<String>,
@@ -272,9 +274,11 @@ impl Validation {
             final_geometry,
             final_origins: Vec::new(),
             final_displaced: Vec::new(),
+            final_joint: Vec::new(),
             collisions: None,
             direct_drag,
             track_drag,
+            remove_loops: params.get("remove_loops").and_then(Value::as_bool) == Some(true),
             allow_clearance,
             allow_overlap,
             clearance_collisions: BTreeSet::new(),
@@ -439,7 +443,15 @@ impl Validation {
                 }
                 let moved_via = (object.kind == ObjectKind::Via && self.final_displaced[index])
                     || (other.kind == ObjectKind::Via && self.final_displaced[decision.second]);
-                let retained_only = moved_via || !self.merge_same_net && (self.final_displaced[index] || self.final_displaced[decision.second]);
+                let non_joint_displaced = (self.final_displaced[index] && !self.final_joint[index])
+                    || (self.final_displaced[decision.second] && !self.final_joint[decision.second]);
+                let drag_loop_merge = !self.drag_ends.is_empty()
+                    && self.remove_loops
+                    && !self.allow_overlap
+                    && (self.final_joint[index] || self.final_joint[decision.second])
+                    && !non_joint_displaced;
+                let retained_only =
+                    moved_via || !(self.merge_same_net || drag_loop_merge) && (self.final_displaced[index] || self.final_displaced[decision.second]);
                 let explicit_landing =
                     self.route_landing.into_iter().chain(self.origin.filter(|_| self.route_landing.is_some())).any(|(at, layer, _)| {
                         let point = PadContour::capsule(at, at, 0.);
@@ -498,8 +510,12 @@ impl Validation {
                     let Some(collisions) = &mut self.collisions else {
                         let message = if self.route_landing.is_some() {
                             format!(
-                                "The compound route violates copper clearance or intended net membership: {} against {} (gap {:.0} nm, required {} nm; conflicting nets {}).",
-                                object.name, other.name, decision.gap_nm, decision.clearance_nm, decision.conflicting_nets
+                                "The compound route violates copper clearance or intended net membership: {} against {} (gap {} nm, required {} nm; conflicting nets {}).",
+                                object.name,
+                                other.name,
+                                crate::board::gap_text::whole_nm(decision.gap_nm),
+                                decision.clearance_nm,
+                                decision.conflicting_nets
                             )
                         } else {
                             "The compound route violates copper clearance or intended net membership.".into()
@@ -779,6 +795,8 @@ impl Validation {
                 None => source_positions.get(item),
             };
             self.final_displaced.push(id.is_some_and(|id| self.origins.contains_key(&id) || self.joints.contains(&id)));
+            self.final_joint
+                .push(id.is_some_and(|id| self.joints.contains(&id) || self.origins.get(&id).is_some_and(|origin| self.joints.contains(origin))));
             if let Some(index) = inherited {
                 let original = &source.objects()[index];
                 self.final_origins.push(Some(index));

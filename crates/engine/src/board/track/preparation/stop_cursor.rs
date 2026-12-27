@@ -13,6 +13,8 @@ pub struct StopCursor {
     pub pickup: Point,
     pub target: Offset,
     pub previous_clear: Offset,
+    pub remove_loops: bool,
+    pub remove_vias: bool,
 }
 
 impl PartialEq for StopCursor {
@@ -22,6 +24,8 @@ impl PartialEq for StopCursor {
             && self.pickup == other.pickup
             && self.target == other.target
             && self.previous_clear == other.previous_clear
+            && self.remove_loops == other.remove_loops
+            && self.remove_vias == other.remove_vias
     }
 }
 
@@ -62,7 +66,11 @@ impl Session {
         {
             return Err(CommandError::InvalidParams("Stop drag exceeds the board coordinate range.".into()));
         }
-        let params = json!({"board":context.source.target().board,"mode":"highlight","expected_revision":context.source.revision()});
+        let mut params = json!({"board":context.source.target().board,"mode":"highlight","expected_revision":context.source.revision()});
+        if cursor.remove_loops {
+            params["remove_loops"] = json!(true);
+            params["remove_vias"] = json!(cursor.remove_vias);
+        }
         let mut job = Self::copper_job(self.copper_job_policy(), context, RESHAPE_TRACKS, Arc::new(params));
         job.stop = Some(Box::new(Search {
             clear: cursor.previous_clear,
@@ -330,7 +338,14 @@ mod tests {
         let id = view.tracks().iter().find(|track| track.start.y_nm == 0).unwrap().id;
         let geometry = Arc::new(TrackDrag::capture(view, &BTreeSet::from([id]), id).unwrap());
         let context = s.copper_preparation(view.target).unwrap();
-        let cursor = StopCursor { geometry, pickup: Point { x_nm: 6_000_000, y_nm: 0 }, target: (0, 100_000_000), previous_clear: (0, 0) };
+        let cursor = StopCursor {
+            geometry,
+            pickup: Point { x_nm: 6_000_000, y_nm: 0 },
+            target: (0, 100_000_000),
+            previous_clear: (0, 0),
+            remove_loops: false,
+            remove_vias: true,
+        };
         (s, context, cursor, id)
     }
 

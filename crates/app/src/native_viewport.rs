@@ -25,9 +25,14 @@ pub(crate) type Pipeline = Arc<Mutex<Renderer>>;
 /// camera, because the shared callback resource supports only one prepared frame per render pass.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn pipeline(rs: &RenderState) -> Pipeline {
-    let window = GpuTarget { format: rs.target_format, depth: None, samples: 1, tess: false, oit: false, edges: false };
+    Arc::new(Mutex::new(renderer(&rs.device, rs.target_format)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn renderer(device: &wgpu::Device, format: wgpu::TextureFormat) -> Renderer {
+    let window = GpuTarget { format, depth: None, samples: 1, tess: false, oit: false, edges: false };
     let scene = GpuTarget { depth: Some(wgpu::TextureFormat::Depth24Plus), ..window };
-    Arc::new(Mutex::new(Renderer::with_window_target(&rs.device, scene, window, None)))
+    Renderer::with_window_target(device, scene, window, None)
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -46,10 +51,26 @@ pub(crate) fn paint(
     pipeline: &Pipeline,
     #[cfg(target_arch = "wasm32")] navigating: bool,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let frame = frame(rect, ui.ctx().pixels_per_point(), camera, bounds, key, slot);
+    #[cfg(target_arch = "wasm32")]
+    let frame = frame(rect, ui.ctx().pixels_per_point(), camera, bounds, key, slot, navigating);
+    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pipeline: pipeline.clone(), frame }));
+}
+
+pub(crate) fn frame(
+    rect: Rect,
+    scale: f32,
+    camera: &Camera,
+    bounds: &Bounds,
+    key: u64,
+    slot: &SceneSlot,
+    #[cfg(target_arch = "wasm32")] navigating: bool,
+) -> Frame {
     let projection = camera.view_proj_bounds(f64::from(rect.width() / rect.height()), bounds);
     let eye = vector(camera.eye());
     let empty = Arc::new(Mutex::new(None));
-    let frame = Frame {
+    Frame {
         product_lights: None,
         product: false,
         upload_error: None,
@@ -67,7 +88,7 @@ pub(crate) fn paint(
         view_proj: projection.to_f32(),
         turned_depth: None,
         back: vector(camera.back()),
-        size_px: (rect.size() * ui.ctx().pixels_per_point()).into(),
+        size_px: (rect.size() * scale).into(),
         // Read-only previews do not apply section planes.
         clip: [[0.0; 4]; solidcraft_viewport::MAX_SECTION_PLANES],
         clip_hatch: [0; solidcraft_viewport::MAX_SECTION_PLANES],
@@ -96,8 +117,7 @@ pub(crate) fn paint(
         moving: None,
         motions: Default::default(),
         ground: None,
-    };
-    ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, Callback { pipeline: pipeline.clone(), frame }));
+    }
 }
 
 struct Callback {
