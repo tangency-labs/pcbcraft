@@ -813,6 +813,8 @@ enum ParamKind {
     LandPatternTolerance,
     /// Identity and body length of a footprint generated from a land pattern.
     LandPatternFootprint,
+    /// A built-in package preset with the density level and process tolerances to apply.
+    LandPatternPreset,
     /// `"all"` or distinct unit IDs of a new part, placed together.
     PartUnits,
     /// Units per row when several units are placed together.
@@ -971,6 +973,7 @@ impl ParamKind {
             Self::LandPatternInput => board::land_pattern::deviation::input_schema(),
             Self::LandPatternTolerance => json!({"type":"integer","minimum":0,"maximum":i64::MAX}),
             Self::LandPatternFootprint => board::land_pattern::generate::request_schema(),
+            Self::LandPatternPreset => board::land_pattern::presets::request_schema(),
             Self::PartUnits => {
                 json!({"oneOf":[{"type":"string","enum":["all"]},{"type":"array","minItems":1,"maxItems":part_instances::units::MAX_PLACED_UNITS,"uniqueItems":true,"items":Self::LibrarySource.schema()}]})
             }
@@ -1763,6 +1766,8 @@ impl ParamKind {
             Self::LandPatternTolerance => Err("must be a non-negative integer nanometer tolerance"),
             Self::LandPatternFootprint if board::land_pattern::generate::validate_request_value(value).is_ok() => Ok(()),
             Self::LandPatternFootprint => Err("must contain a footprint id, name and optional body_length, reference_prefix and default_value"),
+            Self::LandPatternPreset if board::land_pattern::presets::validate_request_value(value).is_ok() => Ok(()),
+            Self::LandPatternPreset => Err("must contain a preset id, density, fabrication_tolerance_nm and placement_tolerance_nm"),
             Self::PartUnits if part_instances::units::valid_units(value) => Ok(()),
             Self::PartUnits => Err("must be \"all\" or 1 to 32 distinct unit IDs"),
             Self::UnitColumns if value.as_u64().is_some_and(|n| (1..=part_instances::units::MAX_PLACED_UNITS).contains(&n)) => Ok(()),
@@ -2854,6 +2859,9 @@ impl Command {
                 {"required":["item"],"properties":{"library":false,"definition":false,"definition_revision":false}},
                 {"required":["library","definition","definition_revision"],"properties":{"item":false}}
             ]);
+        }
+        if self.id == library::sources::GENERATE_LAND_PATTERN_FOOTPRINT {
+            schema["oneOf"] = json!([{"required":["input"]}, {"required":["preset"]}]);
         }
         if self.id == sheet_split::SPLIT {
             schema["dependentRequired"] = json!({"x_nm":["y_nm"], "y_nm":["x_nm"]});
@@ -10227,6 +10235,7 @@ impl Session {
             | library::sources::CHECK_LAND_PATTERN_DEVIATION
             | library::sources::GENERATE_LAND_PATTERN_FOOTPRINT
             | library::sources::PREVIEW_BSDL
+            | library::sources::LAND_PATTERN_PRESETS
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
@@ -14393,6 +14402,8 @@ fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<
         board::land_pattern::deviation::validate_input_value(value).map(|_| ())
     } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
         board::land_pattern::generate::validate_request_value(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::LandPatternPreset) {
+        board::land_pattern::presets::validate_request_value(value).map(|_| ())
     } else if matches!(param.kind, ParamKind::AnnotationOptions) {
         annotation::options::parse(value).map(|_| ())
     } else if matches!(param.kind, ParamKind::FootprintRevisionUpdates) {
