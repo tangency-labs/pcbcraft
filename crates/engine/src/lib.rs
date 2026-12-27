@@ -2492,11 +2492,8 @@ impl ParamKind {
             Self::OutlineCornerStyle if value.as_str().and_then(board::drawing::CornerStyle::parse).is_some() => Ok(()),
             Self::OutlineCornerStyle => Err("must be a supported corner style (chamfer, round or fillet)"),
             Self::CircularRoutePrefix => {
-                if !value.is_object()
-                    || ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "endpoint_contacts"]
-                        .iter()
-                        .any(|name| value.get(name).is_some())
-                {
+                let forbidden = ["board", "expected_revision", "dry_run", "remove_loops", "remove_vias", "endpoint_contacts"];
+                if !value.is_object() || forbidden.iter().any(|name| value.get(name).is_some()) {
                     return Err("must be an ordinary route prefix scoped by the outer board and revision");
                 }
                 {

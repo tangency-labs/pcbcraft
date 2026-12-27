@@ -488,9 +488,7 @@ fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_c
         vec![p(-5_000_000, -19_500_000), p(-5_000_000, -18_000_000)],
         vec![p(0, -18_000_000), p(-5_000_000, -18_000_000), p(-5_000_000, -19_500_000)],
     ] {
-        session
-            .apply(ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":blocker,"expected_revision":session.revision()}))
-            .unwrap();
+        session.apply(ADD_TRACKS, &json!({"layer":front,"width_nm":200_000,"points":blocker,"expected_revision":session.revision()})).unwrap();
         let before = session.snapshot().unwrap();
         let state = (session.revision(), session.undo.len(), session.redo.len());
         for reversed in [false, true] {
