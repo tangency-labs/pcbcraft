@@ -4,7 +4,7 @@ use pcbcraft_board_solid::assembly::AssemblyError;
 use pcbcraft_engine::{
     INITIALIZE_BOARD_SETUP, SET_BOARD_SETUP, SET_SYMBOL_FIELDS, Session,
     board::view::BoardView,
-    persistence::{decode_documents, encode_documents, is_model_asset_path},
+    persistence::{ENTRY_POINT, decode_documents, document_format, encode_documents, is_model_asset_path},
 };
 use serde_json::{Value, json};
 
@@ -326,6 +326,7 @@ fn variant_step_reopens_a_substitute_only_body_offline() {
     apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":substitute}));
     let mut saved = encode_documents(session.snapshot().unwrap()).unwrap();
     assert!(saved.contains_key(&path));
+    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
     let mut offline = Session::default();
     offline.open_snapshot(decode_documents(&saved).unwrap());
     assert_eq!(encode_documents(offline.snapshot().unwrap()).unwrap(), saved);
@@ -343,6 +344,8 @@ fn variant_step_reopens_a_substitute_only_body_offline() {
     assert!(matches!(run(&offline, options), Err(AssemblyError::ModelIntegrity(reason)) if reason.contains(&path)));
     apply(&mut session, "project.set_variant_substitution", json!({"variant":variant,"component":"component-8","substitute":null}));
     assert!(session.project().unwrap().asset_payload(&path).is_none());
+    let cleared = encode_documents(session.snapshot().unwrap()).unwrap();
+    assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
 }
 
 /// A do-not-populate part is reported as excluded and has no occurrence; the others stay.

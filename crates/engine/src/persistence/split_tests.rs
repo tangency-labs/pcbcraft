@@ -755,6 +755,147 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
 }
 
+/// An embedded 3D model retained only by a variant substitution writes `pcbcraft-project/87` so
+/// readers up to project/86 refuse it instead of dropping the STEP bytes on resave. Recoverable
+/// open rules still hold on missing or tampered assets, earlier formats without those bytes stay
+/// readable, and clearing the substitution returns the header to project/72.
+#[test]
+fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_format_86_reader() {
+    use super::documents::{SIZING_PROJECT_FORMAT, VARIANT_MODEL_STORAGE_PROJECT_FORMAT, refuse_newer_format};
+    use crate::library::{
+        parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
+        sources::{NativeSource, part_digest},
+    };
+    use sha2::{Digest, Sha256};
+
+    const BASE_BODY: &[u8] = b"ISO-10303-21;\n/* base */\nEND-ISO-10303-21;\n";
+    const SUB_BODY: &[u8] = b"ISO-10303-21;\n/* substitute */\nEND-ISO-10303-21;\n";
+    let base_sha = format!("{:x}", Sha256::digest(BASE_BODY));
+    let sub_sha = format!("{:x}", Sha256::digest(SUB_BODY));
+    let sub_path = format!("assets/{sub_sha}.step");
+
+    let example = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/native-parts");
+    let read = |rel: &str| std::fs::read_to_string(example.join(rel)).unwrap();
+    let mut base_part: Value = serde_json::from_str(&read("parts/resistor.json")).unwrap();
+    base_part["format"] = json!(BOUND_PART_FORMAT);
+    base_part["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"base-body","revision":1}});
+    let mut sub_part = base_part.clone();
+    sub_part["id"] = json!("resistor-sub");
+    sub_part["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"sub-body","revision":1}});
+    let make_model = |id: &str, sha: &str, len: usize| {
+        serde_json::from_value::<ModelRecord>(json!({
+            "format":"pcbcraft-model/1","library":"parts-demo","id":id,"revision":1,
+            "name":id,"license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"allowed","geometry":{"kind":"step","sha256":sha,"size_bytes":len}
+        }))
+        .unwrap()
+        .encode()
+        .unwrap()
+    };
+    let files = BTreeMap::from([
+        ("library.json".into(), read("library.json")),
+        ("symbols/resistor.json".into(), read("symbols/resistor.json")),
+        ("footprints/resistor-0603.json".into(), read("footprints/resistor-0603.json")),
+        ("categories/resistor.json".into(), read("categories/resistor.json")),
+        ("parts/resistor.json".into(), base_part.to_string()),
+        ("parts/resistor-sub.json".into(), sub_part.to_string()),
+        ("models/base-body.json".into(), make_model("base-body", &base_sha, BASE_BODY.len())),
+        ("models/sub-body.json".into(), make_model("sub-body", &sub_sha, SUB_BODY.len())),
+    ]);
+    let base_sha_copy = base_sha.clone();
+    let sub_sha_copy = sub_sha.clone();
+    let source = NativeSource::load(&files).unwrap().with_model_reader(move |record| {
+        if record.geometry.sha256 == base_sha_copy {
+            Ok(BASE_BODY.to_vec())
+        } else if record.geometry.sha256 == sub_sha_copy {
+            Ok(SUB_BODY.to_vec())
+        } else {
+            Err("unknown model".into())
+        }
+    });
+
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.install_library_source("parts-demo", Arc::new(source)).unwrap();
+    let base_ref = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let base_digest = part_digest(s.libraries().resolve_part(&base_ref).unwrap());
+    apply(
+        &mut s,
+        crate::part_instances::PLACE_PART,
+        json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":base_digest,"x_nm":0,"y_nm":0}),
+    );
+    apply(&mut s, crate::part_instances::model_storage::SET_MODEL_STORAGE, json!({"default":"embed"}));
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let variant = "11110000-0000-4000-8000-000000000001";
+    apply(&mut s, "project.create_variant", json!({"variant": variant, "name": "Alt"}));
+    let base_only = documents(&s);
+    assert_eq!(document_format(&base_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+    let mut forged = base_only.clone();
+    edit(&mut forged, ENTRY_POINT, |v| v["format"] = json!(VARIANT_MODEL_STORAGE_PROJECT_FORMAT));
+    assert!(decode_documents(&forged).unwrap_err().contains("requires an embedded model pinned only by an assembly variant"));
+
+    let sub_ref = Reference { library: "parts-demo".into(), id: "resistor-sub".into(), revision: 1 };
+    let sub_digest = part_digest(s.libraries().resolve_part(&sub_ref).unwrap());
+    apply(
+        &mut s,
+        "project.set_variant_substitution",
+        json!({"variant": variant, "component": component, "substitute": {"library":"parts-demo","definition":"resistor-sub","definition_revision":1,"definition_digest":sub_digest}}),
+    );
+    let saved = documents(&s);
+    let format = document_format(&saved[ENTRY_POINT]).unwrap();
+    assert_eq!(format, VARIANT_MODEL_STORAGE_PROJECT_FORMAT);
+    assert_eq!(saved.get(&sub_path).map(Vec::as_slice), Some(SUB_BODY));
+    let reopened = decode_documents(&saved).unwrap();
+    assert!(has_current_write_formats(&saved, &reopened));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
+    let refused = refuse_newer_format(ENTRY_POINT, &format, SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+
+    for earlier in ["pcbcraft-project/72", "pcbcraft-project/86"] {
+        let mut downgraded = saved.clone();
+        edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
+        assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/87"), "{earlier}");
+    }
+
+    // An older project/72 without substitution-only asset bytes remains readable and keeps /72.
+    let mut legacy_72 = saved.clone();
+    legacy_72.remove(&sub_path);
+    edit(&mut legacy_72, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/72"));
+    let legacy_project = decode_documents(&legacy_72).unwrap();
+    assert!(has_current_write_formats(&legacy_72, &legacy_project));
+    assert_eq!(encode_documents(legacy_project).unwrap(), legacy_72);
+
+    // Missing or tampered substitution-only bytes never block opening a project/87 file.
+    let mut missing = saved.clone();
+    missing.remove(&sub_path);
+    assert!(decode_documents(&missing).unwrap().asset_payload(&sub_path).is_none());
+    let mut tampered = saved.clone();
+    tampered.get_mut(&sub_path).unwrap()[0] ^= 1;
+    assert!(decode_documents(&tampered).unwrap().asset_payload(&sub_path).is_none());
+
+    // Optional project/80..86 records and ownership flags coexist with project/87.
+    let sheet = s.project().unwrap().sheet_target().id();
+    let setup = crate::simulation_setup::Configuration { playback_speed: 2.0, ..Default::default() };
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet": sheet, "configuration": setup}));
+    apply(&mut s, crate::review_comments::ADD, json!({"anchor": {"kind": "sheet", "sheet": sheet}, "body": "Check substitute body"}));
+    let combined = documents(&s);
+    let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], "pcbcraft-project/87");
+    assert_eq!(entry["comments"], json!(true));
+    assert_eq!(entry["simulation_setup"], json!(true));
+    assert!(project_owns_comments(&combined[ENTRY_POINT]));
+    assert!(project_owns_simulation_setup(&combined[ENTRY_POINT]));
+    assert!(project_owns_variants(&combined[ENTRY_POINT]));
+    let combined_open = decode_documents(&combined).unwrap();
+    assert_eq!(encode_documents(combined_open).unwrap(), combined);
+
+    // Clearing the substitution removes the asset and steps the header back to project/79 (owns comments).
+    apply(&mut s, "project.set_variant_substitution", json!({"variant": variant, "component": component, "substitute": null}));
+    let cleared = documents(&s);
+    assert!(!cleared.contains_key(&sub_path));
+    assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -769,7 +910,7 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::SIZING_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
         path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,

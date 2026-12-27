@@ -634,16 +634,17 @@ impl Project {
     /// and package compatibility checks as the assembly files.
     ///
     /// # Errors
-    /// Returns a diagnostic naming an unknown or invalid build.
-    pub fn export_variant(&self, selector: &str) -> Result<&Variant, String> {
-        let unknown = || format!("Unknown assembly variant: {selector:?}");
+    /// Returns [`CommandError::InvalidParams`] for an unknown selector and
+    /// [`CommandError::Unavailable`] for a stale or incompatible build.
+    pub fn export_variant(&self, selector: &str) -> Result<&Variant, CommandError> {
+        let unknown = || CommandError::InvalidParams(format!("Unknown assembly variant: {selector:?}"));
         let variant = self
             .assembly_variants()
             .iter()
             .find(|variant| variant.name == selector)
             .or_else(|| self.assembly_variants().iter().find(|variant| variant.id.to_string() == selector))
             .ok_or_else(unknown)?;
-        self.usable_variant(variant.id).map_err(|error| error.to_string())
+        self.usable_variant(variant.id)
     }
 
     /// The variant `params["variant"]` selects: none for an absent or null value (Base), else

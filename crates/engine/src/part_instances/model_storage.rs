@@ -154,11 +154,22 @@ impl Project {
         &self.model_storage
     }
 
+    /// Base part selections' pinned model records.
+    pub(crate) fn base_model_records(&self) -> impl Iterator<Item = &Arc<ModelRecord>> {
+        self.components.values().filter_map(|component| component.part.as_ref()).flat_map(|part| part.resolved.models.values())
+    }
+
+    /// Assembly-variant substitute selections' pinned model records.
+    pub(crate) fn substitute_model_records(&self) -> impl Iterator<Item = &Arc<ModelRecord>> {
+        self.assembly_variants
+            .iter()
+            .flat_map(|variant| variant.substitutions.values())
+            .flat_map(|part| part.resolved.models.values())
+    }
+
     /// Base and substitute selections pin their models even when not fitted in the current build.
     pub(crate) fn model_records(&self) -> impl Iterator<Item = &Arc<ModelRecord>> {
-        let base = self.components.values().filter_map(|component| component.part.as_ref());
-        let substitutes = self.assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
-        base.chain(substitutes).flat_map(|part| part.resolved.models.values())
+        self.base_model_records().chain(self.substitute_model_records())
     }
 
     /// Every model record pinned by the project, by exact identity.
@@ -166,9 +177,39 @@ impl Project {
         self.model_records().map(|record| (record.reference(), record.clone())).collect()
     }
 
+    /// Whether an edit from `previous` needs a model pin scan: the project must have at least one
+    /// Embed setting, and either its components or assembly-variant allocations must differ by
+    /// identity. Both [`embed_new_pins`] and [`notices`] depend on this guard.
     fn needs_pin_update(&self, previous: &Self) -> bool {
         self.model_storage.has_embed()
             && (!Arc::ptr_eq(&previous.components, &self.components) || !Arc::ptr_eq(&previous.assembly_variants, &self.assembly_variants))
+    }
+
+    /// Whether the project carries embedded STEP bytes retained solely by an assembly-variant
+    /// substitution (not also embedded by Base or packaged by a footprint).
+    pub(crate) fn has_substitute_embedded_assets(&self) -> bool {
+        if self.model_storage.is_default() || self.assembly_variants.is_empty() || self.asset_payloads.is_empty() {
+            return false;
+        }
+        let substitute = embedded_assets(&self.model_storage, self.substitute_model_records());
+        if substitute.is_empty() {
+            return false;
+        }
+        let base = embedded_assets(&self.model_storage, self.base_model_records());
+        let candidates: Vec<_> = self
+            .asset_payloads
+            .iter()
+            .filter(|(path, bytes)| {
+                let entry = ((*path).clone(), bytes.len());
+                assets::is_model_asset_path(path) && substitute.contains(&entry) && !base.contains(&entry)
+            })
+            .map(|(path, _)| path)
+            .collect();
+        if candidates.is_empty() {
+            return false;
+        }
+        let packaged = assets::packaged_steps(self);
+        candidates.into_iter().any(|path| !packaged.contains(path))
     }
 }
 

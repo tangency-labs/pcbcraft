@@ -107,6 +107,11 @@ pub const MATCHING_PROJECT_FORMAT: &str = "pcbcraft-project/85";
 /// requires. Written only while such a target exists, so earlier readers report a newer file
 /// instead of an unknown intent field, and voltage-only projects keep their header.
 pub(crate) const SIZING_PROJECT_FORMAT: &str = "pcbcraft-project/86";
+/// Project/86 with every one of its records optional, sizing targets included, plus embedded 3D
+/// model assets retained only by assembly-variant substitutions. Written only while such an asset
+/// is carried, so earlier readers report a newer file instead of silently dropping those bytes on
+/// save, and projects without substitution-only embedded assets keep their header.
+pub const VARIANT_MODEL_STORAGE_PROJECT_FORMAT: &str = "pcbcraft-project/87";
 /// Formats after project/79. They own the `comments` folder only when their `comments` field is true.
 pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     DECOUPLING_PROJECT_FORMAT,
@@ -116,6 +121,7 @@ pub(crate) const COMMENT_FLAG_FORMATS: &[&str] = &[
     CLASS_HOLE_PROJECT_FORMAT,
     MATCHING_PROJECT_FORMAT,
     SIZING_PROJECT_FORMAT,
+    VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
 ];
 /// Project-relative file owned by an entry point with authored Simulation settings.
 pub const SIMULATION_SETUP_PATH: &str = "simulation.json";
@@ -496,12 +502,13 @@ pub fn project_owns_variants(entry: &[u8]) -> bool {
                     | CLASS_HOLE_PROJECT_FORMAT
                     | MATCHING_PROJECT_FORMAT
                     | SIZING_PROJECT_FORMAT
+                    | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
             ) && header.assembly_variants.is_some())
     })
 }
 
 /// Whether a project of `format` claims the Simulation setup document through its
-/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/86`. `/74` claims it without
+/// `simulation_setup` field, true when present: `/75`, `/76` and `/78` to `/87`. `/74` claims it without
 /// the field, and other formats cannot hold a setup.
 pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
     matches!(
@@ -517,11 +524,12 @@ pub(crate) fn simulation_setup_flagged(format: &str) -> bool {
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
             | SIZING_PROJECT_FORMAT
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT
     )
 }
 
 /// Whether this entry point claims the Simulation setup member of its folder or archive:
-/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/86` do when their
+/// `pcbcraft-project/74` always does, and `/75`, `/76` and `/78` to `/87` do when their
 /// `simulation_setup` field is true.
 pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -536,7 +544,7 @@ pub fn project_owns_simulation_setup(entry: &[u8]) -> bool {
 }
 
 /// Whether this entry point owns the top-level `comments` folder: `pcbcraft-project/79` always
-/// does, and `/80` to `/86` do when their `comments` field is true. In other projects that folder
+/// does, and `/80` to `/87` do when their `comments` field is true. In other projects that folder
 /// belongs to the user.
 pub fn project_owns_comments(entry: &[u8]) -> bool {
     #[derive(Deserialize)]
@@ -582,11 +590,15 @@ struct EnvelopeNeeds {
     matching_groups: bool,
     /// Current or temperature-rise targets on a net or net class.
     sizing: bool,
+    /// Embedded STEP model assets retained solely by assembly-variant substitutions.
+    variant_model_storage: bool,
 }
 
 /// Select the oldest current envelope that represents all authored data.
 fn project_write_format_for(needs: &EnvelopeNeeds) -> &'static str {
-    if needs.sizing {
+    if needs.variant_model_storage {
+        VARIANT_MODEL_STORAGE_PROJECT_FORMAT
+    } else if needs.sizing {
         SIZING_PROJECT_FORMAT
     } else if needs.matching_groups {
         MATCHING_PROJECT_FORMAT
@@ -659,6 +671,7 @@ fn project_write_format(project: &Project) -> &'static str {
         placement_columns: has_placement_columns(project),
         matching_groups: !project.schematic_matching_groups().is_empty(),
         sizing: project.net_registry.has_sizing() || project.net_classes.has_sizing(),
+        variant_model_storage: project.has_substitute_embedded_assets(),
     })
 }
 
@@ -775,7 +788,7 @@ struct ProjectDocument {
     /// Project/82, which requires it, and later: accepted ERC findings.
     #[serde(default, deserialize_with = "present")]
     erc_waivers: Option<Vec<crate::erc::waivers::Waiver>>,
-    /// Project/85, which requires it, and project/86: the matching groups of a project without a board.
+    /// Project/85, which requires it, and later: the matching groups of a project without a board.
     #[serde(default, deserialize_with = "crate::board::matching_groups::stored_groups")]
     matching_groups: Option<Vec<crate::board::matching_groups::MatchingGroup>>,
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
@@ -889,7 +902,8 @@ impl ProjectDocument {
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
-            | SIZING_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
+            | SIZING_PROJECT_FORMAT
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
             OUTPUT_RECIPE_PROJECT_FORMAT => ASSEMBLY_PROFILE_PROJECT_FORMAT,
             RECIPE_LOCK_PROJECT_FORMAT => DESIGNATOR_LOCK_PROJECT_FORMAT,
             RECIPE_PIN_FUNCTION_PROJECT_FORMAT => PIN_FUNCTION_LOCK_PROJECT_FORMAT,
@@ -1228,6 +1242,7 @@ fn decode_comments(documents: &Documents, owned: bool) -> Result<crate::review_c
 /// Project/84 makes the columns optional and requires class hole limits.
 /// Project/85 makes class hole limits optional as well and requires `matching_groups` and no registered board.
 /// Project/86 makes the groups optional and requires a current or temperature-rise target on a net or net class.
+/// Project/87 makes sizing targets optional and carries embedded model assets pinned only by assembly variants.
 /// They own the comment documents only when their `comments` field is true;
 /// false is refused, and so is the field in project/79 and earlier.
 /// Board format 24 requires explicit via intent and accepts optional extended stack fields
@@ -1294,15 +1309,18 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     // groups are checked below, once the net registry is loaded.
     // Project/86 makes the groups optional and requires a current or temperature-rise target, which is
     // also checked once the registry and the class catalog are loaded.
+    // Project/87 makes sizing targets optional and adopts embedded model assets pinned only by
+    // assembly-variant substitutions.
+    let variant_model_storage_format = project.format == VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
     let sizing_format = project.format == SIZING_PROJECT_FORMAT;
     let matching_format = project.format == MATCHING_PROJECT_FORMAT;
     let schematic_groups = project.matching_groups.take();
-    if !sizing_format && matching_format != schematic_groups.is_some() {
+    if !variant_model_storage_format && !sizing_format && matching_format != schematic_groups.is_some() {
         check_project_field(&project.format, "matching_groups", matching_format, schematic_groups.is_some())?;
     }
     let class_hole_format = project.format == CLASS_HOLE_PROJECT_FORMAT;
     let requires_columns = project.format == PLACEMENT_COLUMNS_PROJECT_FORMAT;
-    let placement_format = sizing_format || matching_format || class_hole_format || requires_columns;
+    let placement_format = variant_model_storage_format || sizing_format || matching_format || class_hole_format || requires_columns;
     let waiver_format = placement_format || project.format == WAIVER_PROJECT_FORMAT;
     let erc_waivers = match (waiver_format, project.erc_waivers.take()) {
         (true, None) if placement_format => Vec::new(),
@@ -1371,7 +1389,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
-            | SIZING_PROJECT_FORMAT,
+            | SIZING_PROJECT_FORMAT
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
             Some(true),
         ) => true,
         (
@@ -1385,7 +1404,8 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
             | PLACEMENT_COLUMNS_PROJECT_FORMAT
             | CLASS_HOLE_PROJECT_FORMAT
             | MATCHING_PROJECT_FORMAT
-            | SIZING_PROJECT_FORMAT,
+            | SIZING_PROJECT_FORMAT
+            | VARIANT_MODEL_STORAGE_PROJECT_FORMAT,
             Some(false),
         ) => {
             return Err(format!("{ENTRY_POINT}: simulation_setup is true or omitted."));
@@ -1414,7 +1434,7 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         }
         (true, false) | (false, true) => {
             return Err(format!(
-                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {SIZING_PROJECT_FORMAT}, require each other."
+                "{SIMULATION_SETUP_PATH} and {SIMULATION_SETUP_PROJECT_FORMAT}, or simulation_setup in {CLASS_THERMAL_PROJECT_FORMAT}, {ALTERNATES_PROJECT_FORMAT}, {PAGE_REFERENCE_PROJECT_FORMAT}, {COMMENT_PROJECT_FORMAT}, {DECOUPLING_PROJECT_FORMAT}, {RATING_PROJECT_FORMAT}, {WAIVER_PROJECT_FORMAT}, {PLACEMENT_COLUMNS_PROJECT_FORMAT}, {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, require each other."
             ));
         }
         (false, false) => Default::default(),
@@ -1870,13 +1890,17 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     }
     let sizing =
         stored_registry.is_some_and(crate::nets::Registry::has_sizing) || net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_sizing);
-    if sizing != sizing_format {
-        return Err(format!("Current and temperature-rise targets require {SIZING_PROJECT_FORMAT}, and that format requires at least one target."));
+    if (sizing_format && !sizing) || (sizing && !sizing_format && !variant_model_storage_format) {
+        return Err(format!(
+            "Current and temperature-rise targets require {SIZING_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, and {SIZING_PROJECT_FORMAT} requires at least one target."
+        ));
     }
     let class_holes = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_hole_limits);
-    if (class_hole_format && !class_holes) || (class_holes && !class_hole_format && !matching_format && !sizing_format) {
+    if (class_hole_format && !class_holes)
+        || (class_holes && !class_hole_format && !matching_format && !sizing_format && !variant_model_storage_format)
+    {
         return Err(format!(
-            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT} or {SIZING_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
+            "Class drill and slot limits require {CLASS_HOLE_PROJECT_FORMAT}, {MATCHING_PROJECT_FORMAT}, {SIZING_PROJECT_FORMAT} or {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}, and {CLASS_HOLE_PROJECT_FORMAT} requires at least one limit."
         ));
     }
     let has_thermal = net_classes.as_ref().is_some_and(crate::net_classes::Catalog::has_thermal);
@@ -3257,10 +3281,14 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     project_data.numeric_id_high_water = numeric_id_high_water;
     // A pinned model or a packaged footprint body must verify each model asset; any other model
     // asset never blocks the open and is left out of the next save.
-    let parts = selections.values().chain(assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
-    let models = parts.clone().flat_map(|part| part.resolved.models.values());
-    let mut embedded = crate::part_instances::model_storage::embedded_assets(&model_storage, models);
+    let base_parts = selections.values();
+    let substitute_parts = assembly_variants.iter().flat_map(|variant| variant.substitutions.values());
+    let parts = base_parts.clone().chain(substitute_parts.clone());
+    let base_embedded = crate::part_instances::model_storage::embedded_assets(&model_storage, base_parts.flat_map(|part| part.resolved.models.values()));
+    let substitute_embedded =
+        crate::part_instances::model_storage::embedded_assets(&model_storage, substitute_parts.flat_map(|part| part.resolved.models.values()));
     let local_footprints = local_library.footprints().collect::<Result<Vec<_>, _>>()?;
+    let mut packaged_steps = BTreeSet::new();
     for definition in project_data
         .board
         .definitions
@@ -3269,11 +3297,32 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
         .chain(local_footprints.iter())
         .chain(parts.clone().flat_map(|part| part.resolved.footprints.values()))
     {
-        for path in super::assets::footprint_steps(definition) {
-            if let Some(bytes) = documents.get(path) {
-                embedded.insert((path.clone(), bytes.len()));
-            }
+        packaged_steps.extend(super::assets::footprint_steps(definition).cloned());
+    }
+    let mut embedded = base_embedded.clone();
+    for path in &packaged_steps {
+        if let Some(bytes) = documents.get(path) {
+            embedded.insert((path.clone(), bytes.len()));
         }
+    }
+    let substitute_only: BTreeSet<(String, usize)> = substitute_embedded
+        .into_iter()
+        .filter(|entry| !base_embedded.contains(entry) && !packaged_steps.contains(&entry.0))
+        .collect();
+    if variant_model_storage_format {
+        if substitute_only.is_empty() {
+            return Err(format!(
+                "{ENTRY_POINT}: {VARIANT_MODEL_STORAGE_PROJECT_FORMAT} requires an embedded model pinned only by an assembly variant."
+            ));
+        }
+        embedded.extend(substitute_only);
+    } else if let Some(path) = documents
+        .keys()
+        .find(|path| super::assets::is_model_asset_path(path) && substitute_only.iter().any(|(named, _)| named == *path))
+    {
+        return Err(format!(
+            "{path}: embedded model assets pinned only by assembly variants require {VARIANT_MODEL_STORAGE_PROJECT_FORMAT}."
+        ));
     }
     if !storage_format
         && let Some(path) =
@@ -3803,7 +3852,7 @@ trait Versioned {
 }
 
 impl Versioned for ProjectDocument {
-    const NEWEST: &'static str = SIZING_PROJECT_FORMAT;
+    const NEWEST: &'static str = VARIANT_MODEL_STORAGE_PROJECT_FORMAT;
     fn format(&self) -> &str {
         &self.format
     }
@@ -3894,7 +3943,7 @@ const COMMENTS_FLAG_FIELD: &[u8] = b"  \"comments\": true,\n";
 const SIMULATION_SETUP_FLAG_FIELD: &[u8] = b"  \"simulation_setup\": true,\n";
 
 /// Whether `project.json` writes `"comments": true` because a newer format takes precedence over project/79.
-fn writes_comments_flag(p: &Project, has_sizing: bool) -> bool {
+fn writes_comments_flag(p: &Project, has_sizing: bool, has_variant_model_storage: bool) -> bool {
     p.owns_comments
         && (!p.decoupling.is_empty()
             || !p.rating_rules.is_empty()
@@ -3902,11 +3951,12 @@ fn writes_comments_flag(p: &Project, has_sizing: bool) -> bool {
             || has_placement_columns(p)
             || p.net_classes.has_hole_limits()
             || !p.schematic_matching_groups().is_empty()
-            || has_sizing)
+            || has_sizing
+            || has_variant_model_storage)
 }
 
 /// Whether `project.json` writes `"simulation_setup": true` because a newer format takes precedence over project/74.
-fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: bool) -> bool {
+fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: bool, has_variant_model_storage: bool) -> bool {
     (p.net_classes.has_thermal()
         || has_alternates
         || p.page_reference_settings.is_some()
@@ -3917,7 +3967,8 @@ fn writes_simulation_setup_flag(p: &Project, has_alternates: bool, has_sizing: b
         || has_placement_columns(p)
         || p.net_classes.has_hole_limits()
         || !p.schematic_matching_groups().is_empty()
-        || has_sizing)
+        || has_sizing
+        || has_variant_model_storage)
         && !p.simulation_setups.is_empty()
 }
 
@@ -3953,14 +4004,17 @@ pub(crate) fn omitted_entry_bytes(full_project: &Project, stripped_project: &Pro
         return Ok(rule_bytes.saturating_add(watermark_delta));
     }
     let format_delta = project_write_format(full_project).len().saturating_sub(project_write_format(stripped_project).len());
-    let comments_delta = if writes_comments_flag(full_project, full_sizing) && !writes_comments_flag(stripped_project, stripped_sizing) {
+    let variant_model_storage = full_project.has_substitute_embedded_assets();
+    let comments_delta = if writes_comments_flag(full_project, full_sizing, variant_model_storage)
+        && !writes_comments_flag(stripped_project, stripped_sizing, variant_model_storage)
+    {
         COMMENTS_FLAG_FIELD.len()
     } else {
         0
     };
     let has_alternates = full_project.components.values().any(|part| !part.alternates.is_empty());
-    let simulation_delta = if writes_simulation_setup_flag(full_project, has_alternates, full_sizing)
-        && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing)
+    let simulation_delta = if writes_simulation_setup_flag(full_project, has_alternates, full_sizing, variant_model_storage)
+        && !writes_simulation_setup_flag(stripped_project, has_alternates, stripped_sizing, variant_model_storage)
     {
         SIMULATION_SETUP_FLAG_FIELD.len()
     } else {
@@ -4304,6 +4358,8 @@ struct ProjectHeaderFacts {
     has_alternates: bool,
     /// A net or net class carries a current or temperature-rise target.
     has_sizing: bool,
+    /// Embedded STEP bytes are retained solely by assembly-variant substitutions.
+    has_variant_model_storage: bool,
     marker_count: usize,
 }
 
@@ -4644,8 +4700,8 @@ impl DocumentsEncoder {
             .iter()
             .map(|sheet| SheetReference { id: sheet.sheet_id, name: sheet.sheet_name.clone(), file: format!("sheets/{}.json", sheet.sheet_id) })
             .collect::<Vec<_>>();
-        // /75, /76 and /78 to /86 own the setup document only through this flag; /74 owns it implicitly.
-        if writes_simulation_setup_flag(p, self.header.has_alternates, self.header.has_sizing) {
+        // /75, /76 and /78 to /87 own the setup document only through this flag; /74 owns it implicitly.
+        if writes_simulation_setup_flag(p, self.header.has_alternates, self.header.has_sizing, self.header.has_variant_model_storage) {
             self.bytes.extend_from_slice(SIMULATION_SETUP_FLAG_FIELD);
         }
         write_parameters(&mut self.bytes, &p.parameters)?;
@@ -4849,6 +4905,7 @@ impl DocumentsEncoder {
                         self.documents.insert(SIMULATION_SETUP_PATH.into(), bytes);
                     }
                     self.header.has_sizing |= p.net_classes.has_sizing();
+                    self.header.has_variant_model_storage = p.has_substitute_embedded_assets();
                     let format = project_write_format_for(&EnvelopeNeeds {
                         variants: !p.assembly_variants().is_empty(),
                         pinned_models: self.header.has_pinned_models,
@@ -4867,6 +4924,7 @@ impl DocumentsEncoder {
                         placement_columns: has_placement_columns(p),
                         matching_groups: !p.schematic_matching_groups().is_empty(),
                         sizing: self.header.has_sizing,
+                        variant_model_storage: self.header.has_variant_model_storage,
                     });
                     for (id, bytes) in crate::review_comments::encoded(p.review_comments())? {
                         self.metered_bytes = self.metered_bytes.saturating_add(bytes.len());
@@ -4938,8 +4996,8 @@ impl DocumentsEncoder {
                     if let Some(settings) = p.page_reference_settings {
                         writeln!(self.bytes, "  \"page_references\": {},", json(&settings)?).map_err(|e| e.to_string())?;
                     }
-                    // /80 to /86 own the `comments` folder only through this flag; /79 owns it implicitly.
-                    if writes_comments_flag(p, self.header.has_sizing) {
+                    // /80 to /87 own the `comments` folder only through this flag; /79 owns it implicitly.
+                    if writes_comments_flag(p, self.header.has_sizing, self.header.has_variant_model_storage) {
                         self.bytes.extend_from_slice(COMMENTS_FLAG_FIELD);
                     }
                     let ties = !p.decoupling.is_empty();

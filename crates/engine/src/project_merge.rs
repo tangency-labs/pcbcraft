@@ -199,10 +199,12 @@ pub fn merge(base: &Documents, ours: &Documents, theirs: &Documents, prefer: Opt
     let fits = |error| format!("The merged project does not fit together: {error}");
     let mut mixed = mixed_formats(&our_json, &their_json);
     // The project header also states what other documents hold, so it can need another format while
-    // both copies have the same one: it may claim the dropped setup document, or current and rise
-    // targets that were on board-owned nets and that the copies cleared between them.
+    // both copies have the same one: it may claim the dropped setup document, current and rise
+    // targets that were on board-owned nets and that the copies cleared between them, or variant
+    // substitutions whose embedded assets changed across variant files.
     let instances_changed = mixed.iter().any(|path| path == "instances.json" || path.ends_with("/instances.json"));
-    if (setup_dropped || instances_changed) && !mixed.iter().any(|path| path == ENTRY_POINT) {
+    let variants_changed = mixed.iter().any(|path| path.starts_with("variants/"));
+    if (setup_dropped || instances_changed || variants_changed) && !mixed.iter().any(|path| path == ENTRY_POINT) {
         mixed.push(ENTRY_POINT.to_owned());
     }
     let mut project = open_merged(&mut documents, &restored, &mixed, owns_comments).map_err(fits)?;

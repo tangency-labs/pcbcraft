@@ -2160,3 +2160,19 @@ fn fallback_names_and_shared_short_ids_remain_distinct() {
     apply(&mut s, DELETE_VARIANT, json!({"variant":other}));
     assert!(names(&export(&mut s, json!(LITE)).unwrap())[0].ends_with("-board-BOM.csv"));
 }
+
+#[test]
+fn export_variant_preserves_typed_command_errors() {
+    let mut s = valued().s;
+    create(&mut s, LITE, "Lite");
+    let project = s.project().unwrap();
+    assert_eq!(project.export_variant("Lite").unwrap().id, LITE);
+    assert_eq!(project.export_variant(&LITE.to_string()).unwrap().id, LITE);
+    assert!(matches!(project.export_variant("Missing"), Err(CommandError::InvalidParams(message)) if message.contains("Missing")));
+
+    let component = s.project().unwrap().components().next().unwrap().id();
+    let symbol = s.project().unwrap().symbols().iter().find(|symbol| symbol.component_id() == component).unwrap().id();
+    apply(&mut s, SET_VARIANT_POPULATION, json!({"variant": LITE, "population": {component: false}}));
+    apply(&mut s, crate::DELETE_SYMBOLS, json!({"symbols": [symbol]}));
+    assert!(matches!(s.project().unwrap().export_variant("Lite"), Err(CommandError::Unavailable(message)) if message.contains("Lite")));
+}

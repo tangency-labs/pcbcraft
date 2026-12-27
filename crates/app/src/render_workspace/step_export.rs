@@ -220,7 +220,12 @@ fn export_inner<S: Stop>(
     stop: &S,
 ) -> Result<Export, StopOr<S::Cancelled>> {
     stop.check().map_err(StopOr::Cancelled)?;
-    let variant = options.variant.as_deref().map(|name| project.export_variant(name)).transpose().map_err(AssemblyError::InvalidVariant)?;
+    let variant = options
+        .variant
+        .as_deref()
+        .map(|name| project.export_variant(name))
+        .transpose()
+        .map_err(|error| AssemblyError::InvalidVariant(error.to_string()))?;
     let thickness_nm = assembly::exportable_thickness(board)?;
     let footprints: Vec<_> = board.footprints().collect();
     let label = |reference: &str, footprint: &str| if reference.trim().is_empty() { footprint.to_owned() } else { reference.trim().to_owned() };
