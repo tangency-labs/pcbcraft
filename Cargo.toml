@@ -6,13 +6,14 @@ exclude = ["vendor/eframe", "vendor/egui-winit"]
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
 pcbcraft-app = { path = "crates/app" }
 pcbcraft-chrome = { path = "crates/chrome" }
+pcbcraft-easyeda = { path = "crates/easyeda" }
 pcbcraft-engine = { path = "crates/engine" }
 pcbcraft-kicad = { path = "crates/kicad" }
 pcbcraft-mcp = { path = "crates/mcp" }

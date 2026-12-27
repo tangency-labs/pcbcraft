@@ -15,12 +15,13 @@ design plans and verification history.
 
 ## Build and find your way around
 
-Use Rust 1.95 or later with Cargo, rustfmt and Clippy, a platform linker and a
-graphical session for the desktop app. These commands run from the repository
-root unless noted:
+Use the latest stable Rust (1.101 or later), a platform linker and a graphical
+session for the desktop app. The [toolchain file](rust-toolchain.toml) selects
+stable with rustfmt and Clippy. Update your local stable toolchain to match CI
+before running checks. Run these commands from the repository root unless noted.
 
 ```sh
-rustup component add rustfmt clippy
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
