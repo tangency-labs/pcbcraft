@@ -653,7 +653,17 @@ fn saved_where_used_refuses_retired_power_markers_without_migrating() {
             .unwrap();
         let marker = session.project().unwrap().net_labels()[0].id;
         let mut old = encode_documents(session.snapshot().unwrap()).unwrap();
-        let sheet_path = old.keys().find(|path| path.starts_with("sheets/")).unwrap().clone();
+        // Like the previous-entry migration fixture, use the pre-registry vocabulary.
+        // Persistent net records cannot coexist with a retired marker or its old wire endpoint.
+        let mut entry: Value = serde_json::from_slice(&old[ENTRY_POINT]).unwrap();
+        entry["format"] = json!("pcbcraft-project/16");
+        old.insert(ENTRY_POINT.into(), serde_json::to_vec(&entry).unwrap());
+        let instances = session.project().unwrap().instances_document_path().unwrap();
+        let mut records: Value = serde_json::from_slice(&old[&instances]).unwrap();
+        records["format"] = json!("pcbcraft-instances/1");
+        records.as_object_mut().unwrap().remove("net_registry");
+        old.insert(instances, serde_json::to_vec(&records).unwrap());
+        let sheet_path = format!("sheets/{}.json", session.project().unwrap().sheet_target().id());
         let mut sheet: Value = serde_json::from_slice(&old[&sheet_path]).unwrap();
         sheet["net_labels"][0]["style"] = json!(style);
         sheet["wires"][0]["from"] = json!({"net_label":marker});
