@@ -239,11 +239,17 @@ pub(crate) fn build_island_review(
     net_names: &BTreeMap<Uuid, String>,
     appearance: &crate::board_appearance::Appearance,
 ) -> (IslandCounts, Vec<IslandReviewEntry>, Vec<IncompleteZone>) {
+    let stack_order: BTreeMap<Uuid, usize> =
+        view.setup().into_iter().flat_map(|setup| setup.copper_stack()).enumerate().map(|(index, copper)| (copper.layer, index)).collect();
+    let fallback_base = stack_order.len();
     let copper_layers: Vec<_> = view.layers().into_iter().filter(|layer| layer.purpose == LayerPurpose::Copper).collect();
     let layer_info: BTreeMap<Uuid, (usize, String, Color32)> = copper_layers
         .iter()
         .enumerate()
-        .map(|(stack_index, layer)| (layer.id, (stack_index, layer.name.clone(), appearance.color(view, layer))))
+        .map(|(catalog_index, layer)| {
+            let stack_index = stack_order.get(&layer.id).copied().unwrap_or(fallback_base + catalog_index);
+            (layer.id, (stack_index, layer.name.clone(), appearance.color(view, layer)))
+        })
         .collect();
     let authored_zones = view.zones();
     let zone_priorities: BTreeMap<Uuid, u16> = authored_zones.iter().map(|zone| (zone.id, zone.options.priority)).collect();

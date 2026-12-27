@@ -237,8 +237,9 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
         );
         assert!(ka <= kb, "island order must be deterministic: {ka:?} vs {kb:?}");
     }
-    assert!(entries.iter().any(|e| e.target.key.layer == front));
-    assert!(entries.iter().any(|e| e.target.key.layer == back));
+    let last_front = entries.iter().rposition(|e| e.target.key.layer == front).expect("front entries");
+    let first_back = entries.iter().position(|e| e.target.key.layer == back).expect("back entries");
+    assert!(last_front < first_back, "Top copper islands must precede Bottom copper islands in physical stack order");
 }
 
 /// 2. Empty list, long virtualized list, and stepping once through every affected patch in both
