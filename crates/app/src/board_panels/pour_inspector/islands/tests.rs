@@ -1680,8 +1680,7 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
     assert!(strip_2pt.is_positive() && strip_14pt.is_positive());
 
     let [left, top, right, bottom] = entry.bounds_nm;
-    let corners =
-        [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }];
+    let corners = [Point { x_nm: left.floor() as i64, y_nm: top.floor() as i64 }, Point { x_nm: right.ceil() as i64, y_nm: bottom.ceil() as i64 }];
     let clearance = crate::canvas_camera::FrameClearance {
         edge_pad: pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD,
         marker: entry.location.map(|loc| (loc, pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)),
