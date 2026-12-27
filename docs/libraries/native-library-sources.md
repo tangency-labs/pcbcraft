@@ -540,8 +540,9 @@ headless sessions.
 for the chosen `instances` (a nonempty list of distinct `component-N` IDs;
 `N` is a canonical positive decimal integer no greater than 18446744073709551615).
 Use the `expected_revision` from project inspection. The result lists the exact
-old and new pins, candidate digest, changed text and whether the drawing changed
-(`drawing_changed`) per instance without making an edit. Pass the returned `preview` token with the same parameters to
+old and new pins, candidate digest, changed text, whether the existing units' drawing changed
+(`drawing_changed`), and any appended schematic units (`added_units`) and terminals
+(`added_terminals`) per instance without making an edit. Pass the returned `preview` token with the same parameters to
 `library.apply_adoption` in the same session. Another successful preview, an
 intervening project edit (including Undo), adoption of new saved project
 metadata, or a source change requires a new preview. A different selection also
@@ -552,15 +553,27 @@ record to live and headless MCP even with `inspect: false`. Live requests must
 still be authorized when their prepared result is ready. A canceled, refused or
 oversized live response neither replaces the last preview nor makes an edit.
 
-For plain symbols, an update may bring a new drawing, name or default value. The
+For plain symbols, an update may bring a new drawing, name or default value, and may
+append new schematic units after the existing ones. The
 drawing includes the body, text, and each pin's lead, marker and label layout, and may
-use a newer symbol format. Placed values, positions and wires stay as they are. The
-connections must match exactly: units, terminal IDs, the pins each unit shows,
-connection points, electrical types, alternate functions (in any order) and power behavior. Otherwise
-the update is refused and names the pin or unit that differs. Changed pin names,
-reference prefix, default fields, category, simulation model or attribution are refused too.
-Generic-part updates allow only a new name, a newer, redrawn revision of the
-part's own symbol, which follows the same rules as a plain symbol, and new 3D models or
+use a newer symbol format. Placed values, positions and wires stay as they are. Existing
+connections must match exactly as a prefix in order: existing units, existing terminal IDs,
+the pins each existing unit shows, connection points, electrical types, alternate functions
+(in any order) and power behavior. Otherwise the update is refused and names the pin or
+unit that differs. Appended units are never placed automatically; they appear as unplaced
+units of the same physical part. Changed existing pin names, reference prefix, default
+fields, category, simulation model or attribution are refused too; newly appended
+terminals may carry names.
+
+| Instance | Appended unit rule |
+| --- | --- |
+| **Native-part instance** | Allowed when a newer part revision supplies complete, valid package mappings for every added terminal across every package variant while keeping all existing terminal-to-pad mappings, footprints and package IDs unchanged. A previously explicitly unconnected pad may serve an added terminal only when the candidate part declares that mapping; already connected pads cannot be reassigned. Desired package intent updates without mutating accepted board geometry; use **Update PCB** to reconcile placed footprints. |
+| **Symbol-only without a footprint** | Allowed, including appended units and new terminals, while existing units and connections stay unchanged. |
+| **Symbol-only with a footprint** | Allowed only when the appended unit introduces no new terminals (for example, another appearance of existing terminals). Appended terminals are refused, naming the unmapped terminal(s). |
+
+Generic-part updates allow a new name, a newer compatible revision of the
+part's own symbol (redrawn and/or with appended units under the rules above, with
+package mappings for any added terminals), and new 3D models or
 alignments for its packages; its dependencies and
 requirements otherwise stay identical. Each changed model is listed in `fields` as `model` with its
 `package`, and the project pins and stores it as it does for a newly placed part. The update is refused
@@ -568,11 +581,11 @@ when a changed model's record is neither pinned by the part nor loaded, or when 
 content at that record's address; a record the part already pins is kept as it is. A model that was not
 loaded when the part was placed, and now is, is listed too. A different, older, added or removed
 symbol or any other part change is refused. The change record then also carries
-the new symbol's `symbol_digest`, so Apply refuses a different drawing loaded at
+the new symbol's `symbol_digest`, so Apply refuses a different drawing or unit change loaded at
 the same address after the preview. `models_digest` does the same for newly pinned model records. Explicit manufacturer selections still
 pin the old generic part revision: use a separate review for those. Standalone
-footprint updates, changed pin connections or names (in a plain symbol or a part's
-redrawn symbol) and changed package maps are not adopted by these commands. A conflict, unresolved
+footprint updates, changed existing pin connections or names (in a plain symbol or a part's
+symbol) and arbitrary package map edits are not adopted by these commands. A conflict, unresolved
 candidate or ineligible selection refuses the entire batch; there is no fallback
 to a different revision.
 

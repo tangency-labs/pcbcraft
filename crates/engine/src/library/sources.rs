@@ -363,9 +363,36 @@ pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &Foot
 /// symbol and package models separately; the format follows those bindings. Neither mode permits
 /// a change to capacitor polarity, even if the terminal IDs and package mappings stay the same.
 pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition, adoption: bool, meter: &WorkMeter) -> bool {
+    same_part_with_added_terminals_cooperative(a, b, adoption, &[], meter).await
+}
+
+/// Compare candidate `candidate` against pinned part `old` for reviewed adoption. When
+/// `added_terminals` is non-empty, every package variant may also map those added terminals to
+/// pads that were explicitly listed in `old`'s `unconnected_pads` (removing only those claimed
+/// pads from `unconnected_pads`), while every existing terminal-to-pad mapping, package ID,
+/// footprint and part semantic field stays identical.
+pub(super) async fn same_part_for_adoption_cooperative(
+    candidate: &PartDefinition,
+    old: &PartDefinition,
+    added_terminals: &[String],
+    meter: &WorkMeter,
+) -> bool {
+    same_part_with_added_terminals_cooperative(candidate, old, true, added_terminals, meter).await
+}
+
+async fn same_part_with_added_terminals_cooperative(
+    a: &PartDefinition,
+    b: &PartDefinition,
+    adoption: bool,
+    added_terminals: &[String],
+    meter: &WorkMeter,
+) -> bool {
     if std::ptr::eq(a, b) {
         meter.charge(1).await;
-        return true;
+        return added_terminals.is_empty();
+    }
+    if !adoption && !added_terminals.is_empty() {
+        return false;
     }
     meter.charge(1).await;
     let PartDefinition {
@@ -402,6 +429,10 @@ pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition
     {
         return false;
     }
+    let added: BTreeSet<&str> = added_terminals.iter().map(String::as_str).collect();
+    if added.len() != added_terminals.len() {
+        return false;
+    }
     let mut pending = 0usize;
     for (x, y) in a.terminal_ratings.iter().zip(&b.terminal_ratings) {
         if x != y {
@@ -414,33 +445,84 @@ pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition
         }
     }
     for ((ka, pa), (kb, pb)) in a.packages.iter().zip(&b.packages) {
-        if ka != kb
-            || pa.name != pb.name
-            || (!adoption && pa.model != pb.model)
-            || pa.footprint != pb.footprint
-            || pa.mapping.len() != pb.mapping.len()
-            || pa.unconnected_pads.len() != pb.unconnected_pads.len()
-        {
+        if ka != kb || pa.name != pb.name || (!adoption && pa.model != pb.model) || pa.footprint != pb.footprint {
             return false;
         }
-        for ((ta, pads_a), (tb, pads_b)) in pa.mapping.iter().zip(&pb.mapping) {
-            if ta != tb || pads_a != pads_b {
+        if added.is_empty() {
+            if pa.mapping.len() != pb.mapping.len() || pa.unconnected_pads.len() != pb.unconnected_pads.len() {
                 return false;
             }
-            pending += 1 + pads_a.len();
-            if pending >= 32 {
-                meter.charge(pending).await;
-                pending = 0;
+            for ((ta, pads_a), (tb, pads_b)) in pa.mapping.iter().zip(&pb.mapping) {
+                if ta != tb || pads_a != pads_b {
+                    return false;
+                }
+                pending += 1 + pads_a.len();
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
             }
-        }
-        for (ua, ub) in pa.unconnected_pads.iter().zip(&pb.unconnected_pads) {
-            if ua != ub {
+            for (ua, ub) in pa.unconnected_pads.iter().zip(&pb.unconnected_pads) {
+                if ua != ub {
+                    return false;
+                }
+                pending += 1;
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
+            }
+        } else {
+            if pb.mapping.len().checked_add(added.len()) != Some(pa.mapping.len()) {
                 return false;
             }
-            pending += 1;
-            if pending >= 32 {
-                meter.charge(pending).await;
-                pending = 0;
+            let mut claimed_pads: BTreeSet<&str> = BTreeSet::new();
+            for (ta, pads_a) in &pa.mapping {
+                if added.contains(ta.as_str()) {
+                    if pb.mapping.contains_key(ta) || pads_a.is_empty() {
+                        return false;
+                    }
+                    for pad in pads_a {
+                        if !claimed_pads.insert(pad.as_str()) {
+                            return false;
+                        }
+                    }
+                } else if pb.mapping.get(ta) != Some(pads_a) {
+                    return false;
+                }
+                pending += 1 + pads_a.len();
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
+            }
+            if pa.unconnected_pads.len().checked_add(claimed_pads.len()) != Some(pb.unconnected_pads.len()) {
+                return false;
+            }
+            let mut old_unconnected: BTreeSet<&str> = BTreeSet::new();
+            for pad in &pb.unconnected_pads {
+                if !old_unconnected.insert(pad.as_str()) {
+                    return false;
+                }
+                pending += 1;
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
+            }
+            if !claimed_pads.is_subset(&old_unconnected) {
+                return false;
+            }
+            let mut new_unconnected: BTreeSet<&str> = BTreeSet::new();
+            for pad in &pa.unconnected_pads {
+                if !new_unconnected.insert(pad.as_str()) || claimed_pads.contains(pad.as_str()) || !old_unconnected.contains(pad.as_str()) {
+                    return false;
+                }
+                pending += 1;
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
             }
         }
     }
@@ -683,7 +765,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: PREVIEW_ADOPTION,
         title: "Preview library adoption",
-        summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
+        summary: "Review drawing, name, default value and appended units for selected instances; other connection changes are refused. No project edit.",
         params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
     },
     Command {

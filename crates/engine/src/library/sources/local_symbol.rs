@@ -86,10 +86,11 @@ pub(super) fn run(session: &mut Session, params: &Value, apply: bool) -> Result<
     // the shared diagnostic for a removed or renumbered pin. Validate the final copy too.
     let check_connections = |value| {
         let copy = crate::library::read_saved_copy(value).map_err(CommandError::InvalidParams)?;
-        if let Some(reason) = pinned.connection_change(&copy) {
-            return Err(CommandError::InvalidParams(format!("The symbol copy changes connections: {reason}.")));
+        match pinned.connection_change(&copy) {
+            Ok(appended) if appended.is_empty() => Ok(copy),
+            Ok(_) => Err(CommandError::InvalidParams("The symbol copy changes connections: units are added, removed, renamed or reordered.".into())),
+            Err(reason) => Err(CommandError::InvalidParams(format!("The symbol copy changes connections: {reason}."))),
         }
-        Ok(copy)
     };
     let expected_simulation = crate::library::simulation_binding(&pinned);
     let derived = if pinned.format_version < 10

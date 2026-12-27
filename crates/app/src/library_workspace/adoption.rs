@@ -285,7 +285,7 @@ impl Review {
         }
         let Some(list_revision) = self.list_revision else { return };
         ui.heading("Available library revisions");
-        ui.label("Choose instances to review their updates. Connections always stay the same.");
+        ui.label("Choose instances to review their updates. Existing connections stay the same.");
         if self.candidates.is_empty() {
             ui.label("No supported updates from loaded sources.");
         } else {
@@ -374,6 +374,12 @@ fn change_view(report: &Value) -> ChangeView {
         if row["drawing_changed"] == true {
             lines.push("Drawing changed; pins and connection points stay the same.".to_owned());
         }
+        for unit in row["added_units"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            lines.push(format!("Adds unit {unit}; it starts unplaced."));
+        }
+        for terminal in row["added_terminals"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            lines.push(format!("Adds terminal {terminal}."));
+        }
     }
     ChangeView { revision: report["revision"].as_u64().unwrap_or(0), token: report["preview"].as_str().unwrap_or_default().to_owned(), lines }
 }
@@ -395,4 +401,29 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, lines: &[String]) {
             ui.label(line.as_str());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::change_view;
+    use serde_json::{Value, json};
+
+    /// The review lists every appended unit and terminal after the revision line, and an
+    /// update without additions shows no extra lines.
+    #[test]
+    fn change_view_lists_appended_units_and_terminals() {
+        let row = |added_units: Value, added_terminals: Value| {
+            json!({"revision":4,"preview":"token","changes":[{"reference":"U1","from":{"revision":2},
+                "to":{"library":"demo","id":"divider","revision":3},"fields":[],"drawing_changed":false,
+                "added_units":added_units,"added_terminals":added_terminals}]})
+        };
+        let view = change_view(&row(json!(["B", "C"]), json!(["3"])));
+        assert_eq!(view.revision, 4);
+        assert_eq!(view.token, "token");
+        assert_eq!(
+            view.lines,
+            ["U1: demo/divider r2 → r3", "Adds unit B; it starts unplaced.", "Adds unit C; it starts unplaced.", "Adds terminal 3."]
+        );
+        assert_eq!(change_view(&row(json!([]), json!([]))).lines, ["U1: demo/divider r2 → r3"]);
+    }
 }

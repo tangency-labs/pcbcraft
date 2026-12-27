@@ -829,6 +829,186 @@ fn adoption_refuses_changed_connections_and_metadata() {
     }
 }
 
+/// Append unit `id` to a [`resistor`] revision. It shows `terminal` with the first unit's first
+/// pin geometry; a terminal not yet in the table joins it after the existing ones.
+fn append_unit(symbol: &mut Value, id: &str, terminal: &str) {
+    let mut unit = symbol["units"][0].clone();
+    unit["id"] = json!(id);
+    let mut pin = unit["pins"][0].clone();
+    pin["terminal"] = json!(terminal);
+    unit["pins"] = json!([pin]);
+    symbol["units"].as_array_mut().unwrap().push(unit);
+    let terminals = symbol["terminals"].as_array_mut().unwrap();
+    if !terminals.iter().any(|known| known["id"] == terminal) {
+        terminals.push(json!({"id":terminal,"electrical_type":"passive"}));
+    }
+}
+
+/// The parts and units the netlist reports as not placed.
+fn unplaced_units(project: &crate::Project) -> Vec<(Value, Value)> {
+    let findings = project.netlist().unwrap().findings;
+    findings.iter().filter(|finding| finding["kind"] == "unplaced_unit").map(|finding| (finding["part"].clone(), finding["unit"].clone())).collect()
+}
+
+/// Load a two-pad footprint from its own source and assign it to `instance`, mapping both
+/// [`resistor`] terminals.
+fn assign_footprint(session: &mut Session, instance: &str) {
+    let manifest = new_library("pad-demo", "Pad demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Draft::new(DraftKind::Footprint).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut documents = first.documents().clone();
+    documents.insert("library.json".into(), manifest);
+    session.execute(LOAD, &json!({"source":"pad-demo","documents":documents})).unwrap();
+    let footprint = first.item().footprint().unwrap();
+    session
+        .apply(
+            ASSIGN_FOOTPRINT,
+            &json!({"component":instance,"library":footprint.library,"definition":footprint.id,
+                "definition_revision":1,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+}
+
+/// A symbol without a footprint takes a revision that appends a unit with a new, named
+/// terminal. The preview lists both; the placed unit keeps its position and wire, the other
+/// instance keeps its original revision, the new unit starts unplaced and can then be placed,
+/// and Undo/Redo restore exact bytes.
+#[test]
+fn adoption_appends_a_unit_and_terminal_to_a_symbol_without_footprint() {
+    let (mut session, instances) = redrawn(2, |later| {
+        append_unit(later, "B", "3");
+        later["terminals"][2]["name"] = json!("SENSE");
+    });
+    let symbols: Vec<_> = session.snapshot().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    assert!(unplaced_units(&before).is_empty());
+    let changes = adopt(&mut session, &instances[..1]);
+    assert_eq!(changes[0]["added_units"], json!(["B"]));
+    assert_eq!(changes[0]["added_terminals"], json!(["3"]));
+    assert_eq!(changes[0]["drawing_changed"], false);
+    assert_eq!(changes[0]["fields"], json!([]));
+    let after = session.snapshot().unwrap();
+    assert_eq!(after.symbols().len(), 2);
+    assert_eq!(after.symbols()[0].definition.revision(), 3);
+    assert_eq!(after.symbols()[0].definition.units().len(), 2);
+    assert_eq!(after.symbols()[0].unit_definition().unit_id(), "main");
+    assert_eq!(after.symbols()[0].pins(), before.symbols()[0].pins());
+    assert_eq!(after.symbols()[1], before.symbols()[1]);
+    assert_eq!(after.wires(), before.wires());
+    assert_eq!(after.netlist().unwrap().netlist.nets, before.netlist().unwrap().netlist.nets);
+    assert_eq!(unplaced_units(&after), [(json!(instances[0]), json!("B"))]);
+    let saved = encode_documents(after.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    session
+        .apply(crate::PLACE_UNIT, &json!({"component":instances[0],"unit":"B","x_nm":0,"y_nm":25_400_000,"expected_revision":session.revision()}))
+        .unwrap();
+    let placed = session.snapshot().unwrap();
+    assert_eq!(placed.symbols().len(), 3);
+    assert!(unplaced_units(&placed).is_empty());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// With a footprint assigned, an appended unit that shows only existing terminals is taken and
+/// the assignment and board stay as they are; one that brings new terminal(s) is refused,
+/// naming them, without any edit.
+#[test]
+fn adoption_with_a_footprint_takes_only_units_that_show_existing_terminals() {
+    let (mut session, instances) = redrawn(1, |later| append_unit(later, "B", "2"));
+    assign_footprint(&mut session, &instances[0]);
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    let changes = adopt(&mut session, &instances);
+    assert_eq!(changes[0]["added_units"], json!(["B"]));
+    assert_eq!(changes[0]["added_terminals"], json!([]));
+    let after = session.snapshot().unwrap();
+    assert_eq!(after.symbols()[0].definition.revision(), 3);
+    assert_eq!(after.effective_package_assignments(), before.effective_package_assignments());
+    assert!(Arc::ptr_eq(&before.board, &after.board));
+    assert!(Arc::ptr_eq(&before.schematic_packages, &after.schematic_packages));
+    assert_eq!(unplaced_units(&after), [(json!(instances[0]), json!("B"))]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+
+    let (mut session, instances) = redrawn(1, |later| append_unit(later, "B", "3"));
+    assign_footprint(&mut session, &instances[0]);
+    let state = AdoptionState::capture(&session);
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("adds terminal 3, but the assigned footprint maps no pad to it"), "{error}");
+    state.assert_unchanged(&session);
+
+    let (mut session, instances) = redrawn(1, |later| {
+        append_unit(later, "B", "3");
+        append_unit(later, "C", "4");
+    });
+    assign_footprint(&mut session, &instances[0]);
+    let state = AdoptionState::capture(&session);
+    let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+    assert!(matches!(error, CommandError::InvalidParams(_)), "{error}");
+    assert!(error.to_string().contains("adds terminals 3, 4, but the assigned footprint maps no pad to them"), "{error}");
+    state.assert_unchanged(&session);
+}
+
+/// Appending a unit never excuses another connection or pin-name change: each is refused with
+/// its existing reason and leaves no edit.
+#[test]
+fn adoption_refuses_appended_units_that_change_existing_connections() {
+    type Edit = fn(&mut Value);
+    let cases: [(&str, Edit); 5] = [
+        ("units are added, removed, renamed or reordered", |later| {
+            append_unit(later, "B", "2");
+            later["units"].as_array_mut().unwrap().swap(0, 1);
+        }),
+        ("unit main shows different pins", |later| {
+            append_unit(later, "B", "3");
+            let mut pin = later["units"][0]["pins"][0].clone();
+            pin["terminal"] = json!("3");
+            pin["at_nm"] = json!([-5_080_000, 2_540_000]);
+            later["units"][0]["pins"].as_array_mut().unwrap().push(pin);
+        }),
+        ("pins are added, removed, renumbered or reordered", |later| {
+            append_unit(later, "B", "3");
+            later["terminals"].as_array_mut().unwrap().swap(1, 2);
+        }),
+        ("pins are added, removed, renumbered or reordered", |later| {
+            append_unit(later, "B", "3");
+            later["terminals"].as_array_mut().unwrap().remove(1);
+            later["units"][0]["pins"].as_array_mut().unwrap().remove(1);
+        }),
+        ("changes pin names;", |later| {
+            append_unit(later, "B", "3");
+            later["terminals"][0]["name"] = json!("A");
+        }),
+    ];
+    for (reason, edit) in cases {
+        let (mut session, instances) = redrawn(1, edit);
+        let state = AdoptionState::capture(&session);
+        let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":instances,"expected_revision":session.revision()})).unwrap_err();
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        state.assert_unchanged(&session);
+    }
+}
+
+/// An update that appends nothing still lists both additions, empty.
+#[test]
+fn adoption_lists_no_additions_for_a_redrawn_symbol() {
+    let (mut session, instances) = redrawn(1, |later| later["units"][0]["drawing"][2]["points_nm"][1][1] = json!(-2_000_000));
+    let changes = adopt(&mut session, &instances);
+    assert_eq!((&changes[0]["added_units"], &changes[0]["added_terminals"]), (&json!([]), &json!([])));
+}
+
 /// A project opened from an older file format, which cannot hold this symbol format itself,
 /// still saves and reopens after taking the redrawn symbol.
 #[test]
@@ -1414,6 +1594,416 @@ fn adoption_refuses_an_instance_with_a_manufacturer_selection() {
     let error = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap_err();
     assert!(error.to_string().contains("orderable selection names the old exact generic part revision"), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Footprint document derived from the example 0603 package with `pad_count` pads (at least 2).
+fn multipad_footprint(library: &str, id: &str, revision: u32, pad_count: usize) -> String {
+    let raw = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/native-parts/footprints/resistor-0603.json"));
+    let mut fp: Value = serde_json::from_str(raw).unwrap();
+    fp["library"] = json!(library);
+    fp["id"] = json!(id);
+    fp["revision"] = json!(revision);
+    fp["name"] = json!(format!("Package {id}"));
+    let template = fp["pads"][0].clone();
+    let pads = fp["pads"].as_array_mut().unwrap();
+    for index in 3..=pad_count {
+        let mut extra = template.clone();
+        extra["number"] = json!(index.to_string());
+        extra["center"] = json!({"x_nm": 0, "y_nm": (index as i64 - 2) * 2_000_000});
+        pads.push(extra);
+    }
+    fp.to_string()
+}
+
+/// Multi-package native part fixture: two variants (`soic` with 3 pads, `qfn` with 4 pads) where
+/// pads 3 and 4 start explicitly unconnected, and `count` instances placed with package `soic`.
+fn multipackage_part_fixture(create_board: bool, count: i64) -> (Session, Documents, Value, PartDefinition, Vec<String>) {
+    use crate::{library::sources::part_digest, part_instances::PLACE_PART};
+
+    let library = "part-units";
+    let mut sym = resistor();
+    sym["library"] = json!(library);
+    sym["id"] = json!("divider");
+    sym["revision"] = json!(1);
+    let manifest = new_library(library, "Part units demo", "MIT OR Apache-2.0").unwrap();
+    let part = PartDefinition::read(
+        &json!({
+            "format": "pcbcraft-part/1",
+            "library": library,
+            "id": "divider-part",
+            "revision": 1,
+            "name": "Divider part",
+            "license": "MIT OR Apache-2.0",
+            "source": {"kind": "original", "reference": "Additive unit test", "locator": "synthetic-native-part"},
+            "symbol": {"library": library, "id": "divider", "revision": 1},
+            "packages": {
+                "soic": {
+                    "name": "SOIC-3",
+                    "footprint": {"library": library, "id": "pkg3", "revision": 1},
+                    "mapping": {"1": ["1"], "2": ["2"]},
+                    "unconnected_pads": ["3"]
+                },
+                "qfn": {
+                    "name": "QFN-4",
+                    "footprint": {"library": library, "id": "pkg4", "revision": 1},
+                    "mapping": {"1": ["1"], "2": ["2"]},
+                    "unconnected_pads": ["3", "4"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let documents = Documents::from([
+        ("library.json".into(), manifest),
+        ("symbols/divider-r1.json".into(), sym.to_string()),
+        ("footprints/pkg3-r1.json".into(), multipad_footprint(library, "pkg3", 1, 3)),
+        ("footprints/pkg4-r1.json".into(), multipad_footprint(library, "pkg4", 1, 4)),
+        ("parts/divider-r1.json".into(), part.encode().unwrap()),
+    ]);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": create_board})).unwrap();
+    session.execute(LOAD, &json!({"source": library, "documents": documents})).unwrap();
+    let digest = part_digest(session.libraries().resolve_part(&part.reference()).unwrap());
+    for index in 0..count {
+        session
+            .apply(
+                PLACE_PART,
+                &json!({
+                    "library": library,
+                    "definition": part.id,
+                    "definition_revision": 1,
+                    "definition_digest": digest,
+                    "package": "soic",
+                    "x_nm": index * 25_400_000,
+                    "y_nm": 0,
+                    "expected_revision": session.revision()
+                }),
+            )
+            .unwrap();
+    }
+    let instances = session.snapshot().unwrap().components().map(|instance| instance.id()).collect();
+    (session, documents, sym, part, instances)
+}
+
+/// A native part revision that appends a unit and a new terminal maps that terminal onto a
+/// previously explicitly unconnected pad in every package variant. Only the selected instance
+/// updates; existing units keep placement and wires, the added unit starts unplaced and can be
+/// placed onto the same part, offline save/reopen stays byte-stable, and Undo/Redo restore bytes.
+#[test]
+fn adoption_appends_a_unit_and_terminal_to_a_native_part_and_maps_unconnected_pads() {
+    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 2);
+    let symbols: Vec<_> = session.snapshot().unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[0],"terminal":"2"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    sym_r2["revision"] = json!(2);
+    append_unit(&mut sym_r2, "B", "3");
+    sym_r2["terminals"][2]["name"] = json!("SENSE");
+    part_r2.revision = 2;
+    part_r2.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
+    let soic = part_r2.packages.get_mut("soic").unwrap();
+    soic.mapping.insert("3".into(), vec!["3".into()]);
+    soic.unconnected_pads.clear();
+    let qfn = part_r2.packages.get_mut("qfn").unwrap();
+    qfn.mapping.insert("3".into(), vec!["4".into()]);
+    qfn.unconnected_pads = vec!["3".into()];
+    documents.insert("symbols/divider-r2.json".into(), sym_r2.to_string());
+    documents.insert("parts/divider-r2.json".into(), part_r2.encode().unwrap());
+    session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
+
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    assert!(unplaced_units(&before).is_empty());
+    let changes = adopt(&mut session, &instances[..1]);
+    assert_eq!(changes[0]["added_units"], json!(["B"]));
+    assert_eq!(changes[0]["added_terminals"], json!(["3"]));
+    assert_eq!(changes[0]["drawing_changed"], false);
+    assert!(changes[0]["symbol_digest"].as_str().is_some());
+
+    let after = session.snapshot().unwrap();
+    let first_id = after.symbols()[0].component;
+    let first = after.components.get(&first_id).unwrap();
+    let second_id = after.symbols()[1].component;
+    let second = after.components.get(&second_id).unwrap();
+    assert_eq!(first.part.as_ref().unwrap().resolved.definition.revision, 2);
+    assert_eq!(first.definition.revision(), 2);
+    assert_eq!(second.part.as_ref().unwrap().resolved.definition.revision, 1);
+    assert_eq!(second.definition.revision(), 1);
+    assert_eq!(after.symbols().len(), 2);
+    assert_eq!(after.symbols()[0].pins(), before.symbols()[0].pins());
+    assert_eq!(after.symbols()[1], before.symbols()[1]);
+    assert_eq!(after.wires(), before.wires());
+    let first_assignment = &after.schematic_packages.assignments[&first_id];
+    assert_eq!(first_assignment.mapping["3"].pads(), ["3"]);
+    assert!(first_assignment.unconnected_pads.is_empty());
+    assert_eq!(after.schematic_packages.assignments[&second_id].unconnected_pads, ["3"]);
+    assert_eq!(unplaced_units(&after), [(json!(instances[0]), json!("B"))]);
+    let saved = encode_documents(after.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    session
+        .apply(crate::PLACE_UNIT, &json!({"component":instances[0],"unit":"B","x_nm":0,"y_nm":25_400_000,"expected_revision":session.revision()}))
+        .unwrap();
+    let placed = session.snapshot().unwrap();
+    assert_eq!(placed.symbols().len(), 3);
+    assert!(unplaced_units(&placed).is_empty());
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+    session.apply("edit.redo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// On an initialized board with an accepted baseline, adopting a native part revision that adds a
+/// terminal updates desired package intent (`board.assignments`) without silently mutating the
+/// placed footprint; `pcb.preview_update` / `pcb.apply_update` then reconciles the new pin map.
+#[test]
+fn adoption_native_part_with_initialized_board_updates_desired_assignment_without_mutating_placed_footprint() {
+    use crate::board::{
+        assignment::PLACE_ASSIGNED_FOOTPRINT,
+        update::{APPLY_UPDATE, PREVIEW_UPDATE},
+    };
+
+    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(true, 1);
+    let preview = session.execute(PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+    session.apply(APPLY_UPDATE, &json!({"plan_token": preview["plan_token"], "expected_revision": session.revision()})).unwrap();
+    session
+        .apply(
+            PLACE_ASSIGNED_FOOTPRINT,
+            &json!({"component": instances[0], "x_nm": 5_000_000, "y_nm": 5_000_000, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+
+    sym_r2["revision"] = json!(2);
+    append_unit(&mut sym_r2, "B", "3");
+    part_r2.revision = 2;
+    part_r2.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
+    for pkg in part_r2.packages.values_mut() {
+        pkg.mapping.insert("3".into(), vec!["3".into()]);
+        pkg.unconnected_pads.retain(|pad| pad != "3");
+    }
+    documents.insert("symbols/divider-r2.json".into(), sym_r2.to_string());
+    documents.insert("parts/divider-r2.json".into(), part_r2.encode().unwrap());
+    session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
+
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    let comp_id = before.symbols()[0].component;
+    let changes = adopt(&mut session, &instances);
+    assert_eq!(changes[0]["added_units"], json!(["B"]));
+    assert_eq!(changes[0]["added_terminals"], json!(["3"]));
+
+    let after = session.snapshot().unwrap();
+    // Accepted board geometry stays untouched until Update PCB runs.
+    assert_eq!(after.board.footprints(), before.board.footprints());
+    assert_eq!(after.board.baseline, before.board.baseline);
+    assert_eq!(after.board.footprints()[0].unconnected_pads, ["3"]);
+    // Desired package assignment carries the new pin-to-pad map and flags a pending board update.
+    let desired = &after.board.assignments[&comp_id];
+    assert_eq!(desired.mapping["3"].pads(), ["3"]);
+    assert!(desired.unconnected_pads.is_empty());
+    assert!(desired.pending_update(&after));
+    let saved = encode_documents(after.clone()).unwrap();
+    assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
+
+    // Explicit schematic-to-board reconciliation applies the new pin map to the placed footprint.
+    let update = session.execute(PREVIEW_UPDATE, &json!({"expected_revision": session.revision()})).unwrap();
+    session.apply(APPLY_UPDATE, &json!({"plan_token": update["plan_token"], "expected_revision": session.revision()})).unwrap();
+    let reconciled = session.snapshot().unwrap();
+    assert_eq!(reconciled.board.footprints()[0].mapping.as_ref().unwrap()["3"].pads(), ["3"]);
+    assert!(reconciled.board.footprints()[0].unconnected_pads.is_empty());
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), saved);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// A native part revision that appends a unit showing only existing terminals needs no mapping
+/// edit and keeps package assignments and board pointers untouched.
+#[test]
+fn adoption_native_part_appends_unit_without_new_terminals_keeps_assignments_unchanged() {
+    let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1);
+    sym_r2["revision"] = json!(2);
+    append_unit(&mut sym_r2, "B", "2");
+    part_r2.revision = 2;
+    part_r2.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
+    documents.insert("symbols/divider-r2.json".into(), sym_r2.to_string());
+    documents.insert("parts/divider-r2.json".into(), part_r2.encode().unwrap());
+    session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
+
+    let before = session.snapshot().unwrap();
+    let original = encode_documents(before.clone()).unwrap();
+    let changes = adopt(&mut session, &instances);
+    assert_eq!(changes[0]["added_units"], json!(["B"]));
+    assert_eq!(changes[0]["added_terminals"], json!([]));
+    let after = session.snapshot().unwrap();
+    assert!(Arc::ptr_eq(&before.board, &after.board));
+    assert!(Arc::ptr_eq(&before.schematic_packages, &after.schematic_packages));
+    assert_eq!(unplaced_units(&after), [(json!(instances[0]), json!("B"))]);
+    session.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), original);
+}
+
+/// Native-part additive-unit refusals: incomplete variant mapping, reassigning connected pads,
+/// arbitrary unconnected-pad edits, changed footprints, renamed/removed existing pins, and MPN
+/// selections are all refused without editing the project.
+#[test]
+fn adoption_refuses_invalid_native_part_additive_unit_revisions() {
+    let run_refused = |edit: Box<dyn FnOnce(&mut Documents, &mut Value, &mut PartDefinition)>| -> String {
+        let (mut session, mut documents, mut sym_r2, mut part_r2, instances) = multipackage_part_fixture(false, 1);
+        sym_r2["revision"] = json!(2);
+        part_r2.revision = 2;
+        part_r2.symbol = Some(Reference { library: "part-units".into(), id: "divider".into(), revision: 2 });
+        edit(&mut documents, &mut sym_r2, &mut part_r2);
+        documents.insert("symbols/divider-r2.json".into(), sym_r2.to_string());
+        documents.insert("parts/divider-r2.json".into(), part_r2.encode().unwrap());
+        session.execute(LOAD, &json!({"source": "part-units", "documents": documents})).unwrap();
+        let state = AdoptionState::capture(&session);
+        let error = session.execute(PREVIEW_ADOPTION, &json!({"instances": instances, "expected_revision": session.revision()})).unwrap_err();
+        state.assert_unchanged(&session);
+        error.to_string()
+    };
+
+    // 1. Missing added-terminal mapping in one package variant (`qfn` left unmapped).
+    let err = run_refused(Box::new(|_, sym, part| {
+        append_unit(sym, "B", "3");
+        let soic = part.packages.get_mut("soic").unwrap();
+        soic.mapping.insert("3".into(), vec!["3".into()]);
+        soic.unconnected_pads.clear();
+    }));
+    assert!(err.contains("missing terminal 3"), "{err}");
+
+    // 2. Existing connected terminal reassigned to another pad while adding terminal 3.
+    let err = run_refused(Box::new(|_, sym, part| {
+        append_unit(sym, "B", "3");
+        let soic = part.packages.get_mut("soic").unwrap();
+        soic.mapping.insert("2".into(), vec!["3".into()]);
+        soic.mapping.insert("3".into(), vec!["2".into()]);
+        soic.unconnected_pads.clear();
+        let qfn = part.packages.get_mut("qfn").unwrap();
+        qfn.mapping.insert("3".into(), vec!["3".into()]);
+        qfn.unconnected_pads = vec!["4".into()];
+    }));
+    assert!(err.contains("changes part semantics or exact dependencies"), "{err}");
+
+    // 3. Arbitrary mapping/unconnected-pad change when appended unit adds no new terminal.
+    let err = run_refused(Box::new(|_, sym, part| {
+        append_unit(sym, "B", "2");
+        let soic = part.packages.get_mut("soic").unwrap();
+        soic.mapping.insert("2".into(), vec!["2".into(), "3".into()]);
+        soic.unconnected_pads.clear();
+    }));
+    assert!(err.contains("changes part semantics or exact dependencies"), "{err}");
+
+    // 4. Changing footprint revision (e.g. adding a pad) to accommodate the added terminal.
+    let err = run_refused(Box::new(|documents, sym, part| {
+        append_unit(sym, "B", "3");
+        documents.insert("footprints/pkg3-r2.json".into(), multipad_footprint("part-units", "pkg3", 2, 4));
+        let soic = part.packages.get_mut("soic").unwrap();
+        soic.footprint.revision = 2;
+        soic.mapping.insert("3".into(), vec!["4".into()]);
+        let qfn = part.packages.get_mut("qfn").unwrap();
+        qfn.mapping.insert("3".into(), vec!["3".into()]);
+        qfn.unconnected_pads = vec!["4".into()];
+    }));
+    assert!(err.contains("changes part semantics or exact dependencies"), "{err}");
+
+    // 5. Renaming an existing pin while appending a unit.
+    let err = run_refused(Box::new(|_, sym, part| {
+        append_unit(sym, "B", "3");
+        sym["terminals"][0]["name"] = json!("RENAMED");
+        for pkg in part.packages.values_mut() {
+            pkg.mapping.insert("3".into(), vec!["3".into()]);
+            pkg.unconnected_pads.retain(|pad| pad != "3");
+        }
+    }));
+    assert!(err.contains("changes pin names"), "{err}");
+
+    // 6. Removing an existing pin while appending a unit.
+    let err = run_refused(Box::new(|_, sym, part| {
+        append_unit(sym, "B", "3");
+        sym["terminals"].as_array_mut().unwrap().remove(1);
+        sym["units"][0]["pins"].as_array_mut().unwrap().remove(1);
+        for pkg in part.packages.values_mut() {
+            pkg.mapping.remove("2");
+            pkg.mapping.insert("3".into(), vec!["3".into()]);
+            pkg.unconnected_pads.retain(|pad| pad != "3");
+            pkg.unconnected_pads.push("2".into());
+        }
+    }));
+    assert!(err.contains("changes connections: pins are added, removed, renumbered or reordered"), "{err}");
+
+    // 7. Reassigning a pad already connected to a multi-pad existing terminal to an added terminal.
+    {
+        use crate::{library::sources::part_digest, part_instances::PLACE_PART};
+        let library = "part-reclaim";
+        let mut sym_r1 = resistor();
+        sym_r1["library"] = json!(library);
+        sym_r1["id"] = json!("divider");
+        sym_r1["revision"] = json!(1);
+        let mut sym_r2 = sym_r1.clone();
+        sym_r2["revision"] = json!(2);
+        append_unit(&mut sym_r2, "B", "3");
+        let manifest = new_library(library, "Part reclaim demo", "MIT OR Apache-2.0").unwrap();
+        let part_r1 = PartDefinition::read(
+            &json!({
+                "format": "pcbcraft-part/1",
+                "library": library,
+                "id": "divider-part",
+                "revision": 1,
+                "name": "Divider part",
+                "license": "MIT OR Apache-2.0",
+                "source": {"kind": "original", "reference": "Reclaim test", "locator": "synthetic"},
+                "symbol": {"library": library, "id": "divider", "revision": 1},
+                "packages": {
+                    "soic": {
+                        "name": "SOIC-3",
+                        "footprint": {"library": library, "id": "pkg3", "revision": 1},
+                        "mapping": {"1": ["1", "3"], "2": ["2"]},
+                        "unconnected_pads": []
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut part_r2 = part_r1.clone();
+        part_r2.revision = 2;
+        part_r2.symbol = Some(Reference { library: library.into(), id: "divider".into(), revision: 2 });
+        let soic = part_r2.packages.get_mut("soic").unwrap();
+        soic.mapping.insert("1".into(), vec!["1".into()]);
+        soic.mapping.insert("3".into(), vec!["3".into()]);
+        let docs = Documents::from([
+            ("library.json".into(), manifest),
+            ("symbols/divider-r1.json".into(), sym_r1.to_string()),
+            ("symbols/divider-r2.json".into(), sym_r2.to_string()),
+            ("footprints/pkg3-r1.json".into(), multipad_footprint(library, "pkg3", 1, 3)),
+            ("parts/divider-r1.json".into(), part_r1.encode().unwrap()),
+            ("parts/divider-r2.json".into(), part_r2.encode().unwrap()),
+        ]);
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        session.execute(LOAD, &json!({"source": library, "documents": docs})).unwrap();
+        let digest = part_digest(session.libraries().resolve_part(&part_r1.reference()).unwrap());
+        session
+            .apply(
+                PLACE_PART,
+                &json!({"library": library, "definition": part_r1.id, "definition_revision": 1, "definition_digest": digest,
+                    "package": "soic", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let state = AdoptionState::capture(&session);
+        let id = session.snapshot().unwrap().components().next().unwrap().id();
+        let err = session.execute(PREVIEW_ADOPTION, &json!({"instances": [id], "expected_revision": session.revision()})).unwrap_err();
+        assert!(err.to_string().contains("changes part semantics or exact dependencies"), "{err}");
+        state.assert_unchanged(&session);
+    }
 }
 
 /// Preview is a read: a read-only session gets the same changes, while Apply stays out of scope.
