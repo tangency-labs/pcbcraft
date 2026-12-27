@@ -1355,6 +1355,9 @@ async fn retrace(
 enum ExactTrial<'a> {
     /// Rule out independently impossible growth before local clearance rivals compete.
     Optimistic(&'a [Option<Target>]),
+    /// Re-evaluate solo parallel viability of all planned growths against the shrinks that
+    /// survived local planning, including rows locally rejected as clearance rivals.
+    Surviving(&'a [Option<Target>]),
     /// Check preferred widths against the shrinks that actually survived planning.
     Preferred,
     /// Check additional steps against the already safe retraced widths.
@@ -1432,10 +1435,18 @@ impl<'a> ParallelGuard<'a> {
             let width = match phase {
                 ExactTrial::Optimistic(goals) if goals[i].as_ref().is_some_and(|goal| goal.pad_stop.is_none()) => row.preferred,
                 ExactTrial::Optimistic(_) => original,
+                ExactTrial::Surviving(goals) if goals[i].as_ref().is_some_and(|goal| goal.pad_stop.is_none()) && row.preferred > original => {
+                    row.preferred
+                }
+                ExactTrial::Surviving(_) => row.width_nm,
                 ExactTrial::Preferred => row.retraced_nm,
                 ExactTrial::Steps => row.width_nm,
             };
-            let base = if matches!(phase, ExactTrial::Steps) { row.retraced_nm } else { original.min(width) };
+            let base = match phase {
+                ExactTrial::Steps => row.retraced_nm,
+                ExactTrial::Surviving(_) => original.min(row.width_nm),
+                ExactTrial::Optimistic(_) | ExactTrial::Preferred => original.min(width),
+            };
             widths.push((row.track.id, width));
             baseline.push((row.track.id, base));
         }
@@ -1470,7 +1481,7 @@ impl<'a> ParallelGuard<'a> {
             baseline[i] = base;
             if let Some(run) = worse_runs(&self.before, &trial).first() {
                 solo.push((i, rollback, self.run_stop(row, &trial[run].items)));
-            } else if !matches!(phase, ExactTrial::Optimistic(_)) {
+            } else if !matches!(phase, ExactTrial::Optimistic(_) | ExactTrial::Surviving(_)) {
                 joint.push((i, rollback, self.run_stop(row, items)));
             }
         }
@@ -1498,22 +1509,23 @@ impl<'a> ParallelGuard<'a> {
         Ok(if causal.is_empty() { joint } else { causal })
     }
 
-    /// Largest widths that keep every run within its limit, for the rows that must give way.
-    /// Tracks that share an over-long run grow by the same amount, up to their planned widths.
+    /// Largest retraced widths that keep every run within its limit, for the rows that must give
+    /// way. Tracks that share an over-long run grow by the same amount, up to their retraced
+    /// widths, before optional widening steps are considered.
     async fn partial_limits(&mut self, rows: &[Row]) -> Result<Vec<(usize, i64, Stop)>, CommandError> {
-        let after = self.runs(&rows.iter().map(|row| (row.track.id, row.width_nm)).collect::<Vec<_>>()).await?;
+        let after = self.runs(&rows.iter().map(|row| (row.track.id, row.retraced_nm)).collect::<Vec<_>>()).await?;
         let mut sets = Vec::<GrowthSet>::new();
         for run in worse_runs(&self.before, &after) {
             let Some(finding) = after.get(&run) else { continue };
             let items: BTreeSet<_> = finding.items.iter().map(String::as_str).collect();
-            let grown = |row: &Row| row.width_nm > row.track.width_nm && items.contains(row.track.id.to_string().as_str());
+            let grown = |row: &Row| row.retraced_nm > row.track.width_nm && items.contains(row.track.id.to_string().as_str());
             let members: BTreeSet<_> = (0..rows.len()).filter(|&i| grown(&rows[i])).collect();
             if members.is_empty() {
                 // The design check of the whole plan finds the track that causes it.
                 continue;
             }
             // Even on a net pair already over its limit, another stretch can grow until it
-            // starts contributing to that run. Only the planned growth is known to fail.
+            // starts contributing to that run. Only the retraced growth is known to fail.
             let mut set = GrowthSet { members, runs: BTreeSet::from([run]), fits: 0, fails: 0 };
             // Joining sets keeps each track in one of them.
             for other in std::mem::take(&mut sets) {
@@ -1524,13 +1536,13 @@ impl<'a> ParallelGuard<'a> {
                     set.runs.extend(other.runs);
                 }
             }
-            set.fails = set.members.iter().map(|&i| rows[i].width_nm - rows[i].track.width_nm).max().unwrap_or_default();
+            set.fails = set.members.iter().map(|&i| rows[i].retraced_nm - rows[i].track.width_nm).max().unwrap_or_default();
             sets.push(set);
         }
         while sets.iter().any(|set| set.fails - set.fits > 1) {
-            let mut widths: BTreeMap<_, _> = rows.iter().map(|row| (row.track.id, row.width_nm)).collect();
+            let mut widths: BTreeMap<_, _> = rows.iter().map(|row| (row.track.id, row.retraced_nm)).collect();
             for set in &sets {
-                widths.extend(set.members.iter().map(|&i| (rows[i].track.id, rows[i].width_nm.min(rows[i].track.width_nm + set.middle()))));
+                widths.extend(set.members.iter().map(|&i| (rows[i].track.id, rows[i].retraced_nm.min(rows[i].track.width_nm + set.middle()))));
             }
             let trial = self.runs(&widths.into_iter().collect::<Vec<_>>()).await?;
             let worse: BTreeSet<_> = worse_runs(&self.before, &trial).into_iter().collect();
@@ -1556,7 +1568,7 @@ impl<'a> ParallelGuard<'a> {
             for &i in &set.members {
                 let row = &rows[i];
                 let width_nm = row.track.width_nm + set.fits;
-                if width_nm < row.width_nm {
+                if width_nm < row.retraced_nm {
                     let own = &self.query.objects()[row.source].intended_nets;
                     let other = items.iter().find(|item| nets.get(item.as_str()).is_some_and(|nets| *nets != own));
                     limits.push((i, width_nm, Stop::new("parallel_run", other.map(|item| item.as_str()))));
@@ -1975,6 +1987,25 @@ async fn plan(
                 }
             }
             exact(overlay, around, rows, &goals).await?;
+            let shrink_blocked = rows.iter().zip(&goals).any(|(row, goal)| {
+                goal.as_ref().is_some_and(|goal| goal.pad_stop.is_none())
+                    && row.preferred < row.track.width_nm
+                    && row.width_nm > row.preferred
+            });
+            if shrink_blocked && let Some(guard) = guard {
+                let solo = guard.exact_limits(rows, ExactTrial::Surviving(&goals)).await?;
+                if !solo.is_empty() {
+                    for (i, width_nm, stop) in solo {
+                        rows[i].limit(width_nm, stop, targets[i].as_ref(), true);
+                        holds[i] = match holds[i] {
+                            Hold::Initial | Hold::Released => Hold::Fixed,
+                            Hold::Recovered => Hold::Permanent,
+                            other => other,
+                        };
+                    }
+                    continue;
+                }
+            }
             for row in rows.iter_mut() {
                 row.retraced_nm = row.width_nm;
             }
@@ -1986,7 +2017,8 @@ async fn plan(
         limit_passes += 1;
         if let Some(guard) = guard {
             let limits = if policy.partial {
-                guard.partial_limits(rows).await?
+                let retraced = guard.partial_limits(rows).await?;
+                if retraced.is_empty() && policy.widen.is_some() { guard.exact_limits(rows, ExactTrial::Steps).await? } else { retraced }
             } else {
                 let preferred = guard.exact_limits(rows, ExactTrial::Preferred).await?;
                 if preferred.is_empty() && policy.widen.is_some() { guard.exact_limits(rows, ExactTrial::Steps).await? } else { preferred }

@@ -802,6 +802,74 @@ fn a_widening_step_stops_before_a_run_gets_too_long() {
     assert!(findings(&s).is_empty());
 }
 
+/// An optional widening step in largest-fit mode must not displace a neighbour's legal preferred
+/// width before discrete steps are evaluated against the safe retraced widths.
+#[test]
+fn partial_retrace_fits_preferred_widths_before_optional_widening_steps() {
+    for reverse in [false, true] {
+        let mut s = side_by_side();
+        width_limits(&mut s, 300_000);
+        let [a, b] = long_tracks(&s);
+        set_width(&mut s, a, 250_000);
+        set_width(&mut s, b, 200_000);
+        assert!(findings(&s).is_empty());
+        let layer = copper_layers(&s)[0];
+        let order = if reverse { [b, a] } else { [a, b] };
+        let params = json!({"tracks":order,"largest_fit":true,"widen":{"steps_nm":{(layer.to_string()):[320_000]}}});
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        for row in shown["segments"].as_array().unwrap() {
+            assert_eq!(row["new_width_nm"], 300_000, "{shown}");
+            assert_eq!(row["steps_taken_nm"], json!([]), "{shown}");
+            assert_eq!(row["stop"]["reason"], "parallel_run", "{shown}");
+        }
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!([width(&s, a), width(&s, b)], [300_000, 300_000]);
+        assert!(findings(&s).is_empty());
+        assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([width(&s, a), width(&s, b)], [250_000, 200_000]);
+    }
+}
+
+/// When a mandatory shrink is blocked by an attachment, a growth that depended on that shrink
+/// becomes impossible under the parallel run limit and must not veto a viable local neighbour.
+#[test]
+fn exact_retrace_rechecks_parallel_viability_after_blocked_shrink() {
+    for reverse in [false, true] {
+        let mut s = side_by_side();
+        width_limits(&mut s, 300_000);
+        let [a, c] = long_tracks(&s);
+        set_width(&mut s, a, 200_000);
+        set_width(&mut s, c, 400_000);
+        let layer = copper_layers(&s)[0];
+        let add_seg = |s: &mut Session, x: i64, y0: i64, y1: i64| {
+            let before: std::collections::BTreeSet<_> = view(s).tracks().iter().map(|t| t.id).collect();
+            apply(s, ADD_TRACKS, json!({"layer":layer,"width_nm":WIDTH,"points":[{"x_nm":x,"y_nm":y0},{"x_nm":x,"y_nm":y1}]}));
+            view(s).tracks().iter().find(|t| !before.contains(&t.id)).unwrap().id
+        };
+        let b = add_seg(&mut s, 15 * MM, 8_440_000, 9_440_000);
+        let stub = add_seg(&mut s, 22 * MM, 10_525_000, 11_525_000);
+        assert!(findings(&s).is_empty());
+        let order = if reverse { [c, b, a] } else { [a, b, c] };
+        let params = json!({"tracks":order,"match_preferred":true});
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "{shown}");
+        assert_eq!(shown["changes"][b.to_string()]["new_width_nm"], 300_000, "{shown}");
+        let by_id = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|r| r["track"] == json!(id)).unwrap();
+        assert_eq!(by_id(b)["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(by_id(a)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(by_id(a)["stop"], json!({"reason":"parallel_run","blocker":c}), "{shown}");
+        assert_eq!(by_id(c)["new_width_nm"], 400_000, "{shown}");
+        assert_eq!(by_id(c)["stop"], json!({"reason":"attachment","blocker":stub}), "{shown}");
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!([width(&s, a), width(&s, b), width(&s, c)], [200_000, 300_000, 400_000]);
+        assert!(findings(&s).is_empty());
+        assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([width(&s, a), width(&s, b), width(&s, c)], [200_000, 200_000, 400_000]);
+    }
+}
+
 /// Narrowing one track makes room for its neighbour. Leaving the narrowing out of the reviewed
 /// changes would bring them too close for too long, so that subset is refused.
 #[test]
