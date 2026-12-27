@@ -526,6 +526,12 @@ pub(crate) fn read_block_file(path: &std::path::Path) -> Result<String, String> 
     }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_BYTES));
     file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|error| format!("Could not read block file: {error}"))?;
+    decode_block_text(bytes)
+}
+
+/// Decode the original file bytes on both platforms. Browser File.text() would silently
+/// replace malformed UTF-8 inside native documents before the engine can validate them.
+fn decode_block_text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!("Block file exceeds the {} MiB limit.", MAX_BYTES / (1024 * 1024)));
     }
@@ -567,7 +573,7 @@ export function pickReusableBlock(maxBytes) {
             const file = input.files?.[0];
             if (!file) { finish(resolve, null); return; }
             if (file.size > maxBytes) { finish(reject, 'Block file exceeds the 8 MiB limit.'); return; }
-            try { finish(resolve, await file.text()); }
+            try { finish(resolve, await file.arrayBuffer()); }
             catch (e) { finish(reject, String(e)); }
         }, { once: true });
         input.click();
@@ -594,10 +600,11 @@ async fn wasm_pick_block(picker: js_sys::Promise) -> Result<Outcome, String> {
     if value.is_null() || value.is_undefined() {
         return Ok(Outcome::Cancelled);
     }
-    let text = value.as_string().ok_or_else(|| "Browser returned a non-text block file.".to_owned())?;
-    if text.len() > MAX_BYTES {
+    let bytes = js_sys::Uint8Array::new(&value);
+    if bytes.length() as usize > MAX_BYTES {
         return Err(format!("Block file exceeds the {} MiB limit.", MAX_BYTES / (1024 * 1024)));
     }
+    let text = decode_block_text(bytes.to_vec())?;
     Ok(Outcome::Loaded { text })
 }
 

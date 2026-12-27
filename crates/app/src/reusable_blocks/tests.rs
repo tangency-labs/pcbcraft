@@ -393,6 +393,49 @@ fn block_file_io_enforces_atomic_regular_bounded_utf8() {
     assert!(utf8_err.contains("UTF-8"), "unexpected invalid UTF-8 error: {utf8_err}");
 }
 
+/// The same note that a lossy browser decoder would manufacture must preview only when
+/// the file actually contains the UTF-8 encoding of the replacement character.
+#[test]
+fn block_picker_rejects_malformed_note_bytes_before_preview() {
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+    let mut source = Session::default();
+    source.apply("project.new", &json!({"name": "Note source"})).unwrap();
+    let sheet = populate_five_part_block(&mut source);
+    let params = json!({"sheet": sheet.id(), "name": "Note block", "expected_revision": source.revision()});
+    let capture = source.execute(CAPTURE, &params).unwrap();
+    let block = capture["block"].as_str().unwrap();
+    let offset = block.find("5-part analog stage").unwrap();
+    let mut malformed = block.as_bytes().to_vec();
+    malformed[offset] = 0xff;
+    let valid = block.replacen("5-part analog stage", "\u{fffd}-part analog stage", 1);
+    assert_eq!(String::from_utf8_lossy(&malformed), valid);
+
+    let mut dest = harness_with_project("Note destination");
+    let ctx = dest.ctx.clone();
+    let before = dest.state().session.inspect();
+    dest.state_mut().begin_insert_block_active(&ctx, None);
+    let result = decode_block_text(malformed).map(|text| Outcome::Loaded { text });
+    dest.state_mut().reusable_block_files.complete_open_for_test(result).unwrap();
+    dest.state_mut().poll_reusable_block_files(&ctx);
+    assert_eq!(dest.state().message.as_deref(), Some("Block file is not valid UTF-8 text."));
+    assert!(matches!(dest.state().dialog, Dialog::None));
+    assert!(!dest.state().reusable_block_busy());
+    assert_eq!(dest.state().session.inspect(), before);
+
+    dest.state_mut().begin_insert_block_active(&ctx, None);
+    let result = decode_block_text(valid.into_bytes()).map(|text| Outcome::Loaded { text });
+    dest.state_mut().reusable_block_files.complete_open_for_test(result).unwrap();
+    dest.step();
+    wait_for_block_job(&mut dest);
+    let Dialog::InsertBlock(draft) = &dest.state().dialog else {
+        panic!("expected a preview for a correctly encoded note");
+    };
+    assert!(draft.can_insert());
+    assert_eq!(draft.preview.as_ref().unwrap().texts[0].text, "\u{fffd}-part analog stage");
+    assert_eq!(dest.state().session.inspect(), before);
+}
+
 /// End-to-end 5-part block parity test: save via off-thread GUI `BlockJob` with named MCP handles,
 /// persist to disk atomically, insert into colliding destination projects (with an existing
 /// `SIG_LOCAL` net label) via GUI off-thread preview/commit, headless `schematic.insert_block`,
