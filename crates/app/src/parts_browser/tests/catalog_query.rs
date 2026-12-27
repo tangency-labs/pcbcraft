@@ -246,3 +246,24 @@ fn a_service_pane_over_the_schematic_refuses_the_query() {
     assert_eq!((browsing(&h), document(&h)), (kept, before));
     assert_eq!(inspected(&h), "cap");
 }
+
+/// Home takes the place of the main window's workspace and hides its catalog though the catalog
+/// stays open behind it, so the search text is refused there and nothing changes. Back in the
+/// workspace the field is on screen again and takes the text.
+#[test]
+fn home_over_the_workspace_refuses_the_query() {
+    let mut h = catalog(true);
+    live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "cap"})).unwrap();
+    live(&mut h, "app.set_home", json!({"shown": true})).unwrap();
+    assert!(h.state().parts.open, "the catalog stays open behind Home");
+    assert!(h.query_by_label("Search parts").is_none(), "Home hides the search field");
+    let (kept, before) = (browsing(&h), document(&h));
+    let refused = live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap_err();
+    assert!(refused.contains("Home is showing"), "{refused}");
+    assert_eq!((browsing(&h), document(&h)), (kept, before));
+    assert_eq!(inspected(&h), "cap");
+
+    live(&mut h, "app.set_home", json!({"shown": false})).unwrap();
+    live(&mut h, "window.set_catalog_query", json!({"window": 0, "query": "res"})).unwrap();
+    assert_eq!(h.get_by_label("Search parts").value().as_deref(), Some("res"));
+}

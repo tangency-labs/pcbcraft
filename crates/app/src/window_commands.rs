@@ -125,7 +125,8 @@ impl PcbApp {
     /// does, in the expanded chooser or the compact dock. The window's focused view must be a
     /// schematic and its catalog must be showing, as the field is only there to type in; the
     /// text must be one line. A Parts Library, Manufacturing or 3D pane taken over the schematic
-    /// hides the catalog, so it is refused as any other view is. A refusal changes nothing.
+    /// hides the catalog, so it is refused as any other view is, and so is the main window while
+    /// Home takes the place of its workspace. A refusal changes nothing.
     /// Library, category, presentation, keyboard focus, placement, the project and its history
     /// are never touched.
     #[cfg(not(target_arch = "wasm32"))]
@@ -133,6 +134,9 @@ impl PcbApp {
         self.catalog_window(host)?;
         if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.auxiliary()) {
             return Err("The Parts Catalog is available in a schematic view.".into());
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).".into());
         }
         if query.chars().any(char::is_control) {
             return Err("`query` must be one line of text, as the Search parts field holds".into());
