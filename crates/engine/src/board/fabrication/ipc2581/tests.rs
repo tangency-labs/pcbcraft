@@ -617,12 +617,13 @@ fn pin_one_width(document: &Document<'_>, component: Node<'_, '_>) -> f64 {
 fn a_changed_pad_gives_its_part_its_own_package() {
     use crate::board::padstack::SET_PAD_PROPERTIES;
     let mut s = round_trip_fixture().unwrap();
-    let (id, mut changed) = {
+    let (id, edited, mut changed) = {
         let project = s.project().unwrap();
         let view = project.board_view(project.board_target().unwrap()).unwrap();
-        let id = view.footprints().last().unwrap().id.clone();
+        let footprint = view.footprints().last().unwrap();
+        let (id, edited) = (footprint.id.clone(), footprint.reference.to_string());
         let changed = view.pad_properties(&id, "1").unwrap().effective.clone();
-        (id, changed)
+        (id, edited, changed)
     };
     changed.width_nm += 400_000;
     changed.height_nm += 400_000;
@@ -639,6 +640,7 @@ fn a_changed_pad_gives_its_part_its_own_package() {
     let widened: Vec<_> = components.iter().filter(|component| (pin_one_width(&document, **component) - width).abs() < 1e-6).collect();
     let [component] = widened.as_slice() else { panic!("one component has the changed pin: {}", widened.len()) };
     let reference = component.attribute("refDes").unwrap();
+    assert_eq!(reference, edited, "the widened pin belongs to the edited part");
     assert!(component.attribute("packageRef").unwrap().ends_with(&format!("({reference})")));
     let sharing = components.iter().filter(|other| other.attribute("packageRef") == component.attribute("packageRef")).count();
     assert_eq!(sharing, 1);
