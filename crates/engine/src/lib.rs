@@ -9086,11 +9086,7 @@ pub fn replaces_project(id: &str) -> bool {
 pub fn headless_only(id: &str) -> bool {
     matches!(
         id,
-        kicad_import::IMPORT
-            | easyeda_import::IMPORT
-            | altium_import::IMPORT
-            | library::check::CHECK
-            | library::sources::PREPARE_MODEL_IMPORT
+        kicad_import::IMPORT | easyeda_import::IMPORT | altium_import::IMPORT | library::check::CHECK | library::sources::PREPARE_MODEL_IMPORT
     )
 }
 
