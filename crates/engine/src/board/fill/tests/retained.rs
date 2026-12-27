@@ -175,17 +175,16 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
 /// whose bounding-box center falls inside the central void.
 #[test]
 fn island_point_stays_on_retained_copper_for_holed_and_disjoint_patches() {
-    let mut s = fixture(Connection::Solid, 0);
+    let mut s = two_islands(false);
     let v = view(&s);
     let zone = v.zones()[0].clone();
     let rect = |left, right, top, bottom| {
         [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
     };
-    // Create a zone extending outside the board outline with a large central cutout (whose
-    // bounding-box center lies in the void) plus a vertical slot strictly inside the zone exterior
-    // that slices through the board outline to split a second disjoint patch on the right.
-    let points = rect(-5, 25, -5, 35);
-    let holes = [rect(3, 11, 5, 25), rect(14, 16, -4, 34)];
+    // Punch a large central cutout inside the right disjoint board region [35..65, -5..35] so
+    // its bounding-box center (50, 15) lies strictly inside the central void.
+    let points = rect(-5, 65, -5, 35);
+    let holes = [rect(42, 58, 5, 25)];
     let options = Options { connection: Connection::Solid, ..Options::default() };
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"points":points,"holes":holes,"options":options,"expected_revision":s.revision()}))
         .unwrap();
