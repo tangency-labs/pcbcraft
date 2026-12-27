@@ -61,10 +61,36 @@ pub(super) fn layer_copper(view: BoardView<'_>, layer: Uuid, purpose: &str) -> R
 /// the size of the board.
 pub(super) fn joined(parts: Vec<Regions>) -> Result<Vec<Regions>, String> {
     let mut parts: Vec<_> = parts.into_iter().filter_map(|part| part.bounds_nm().map(|bounds| (part, bounds))).collect();
-    let tree = Tree::new(parts.iter().map(|(_, bounds)| *bounds).collect());
-    let mut seen = vec![false; parts.len()];
+    let bounds: Vec<_> = parts.iter().map(|(_, bounds)| *bounds).collect();
     let mut pieces = Vec::new();
-    for first in 0..parts.len() {
+    for group in touching_groups(&bounds) {
+        if let [only] = group.as_slice() {
+            pieces.push(std::mem::take(&mut parts[*only].0));
+        } else {
+            let inputs: Vec<_> = group.into_iter().map(|index| parts[index].0.clone()).collect();
+            pieces.push(Regions::union_all(&inputs).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(pieces)
+}
+
+/// Group shapes by their boxes, given in board nanometres: two shapes share a group when their
+/// boxes meet, edges and corners included, directly or through a chain of other boxes that meet.
+/// Shapes in different groups cannot share any point, so each group can be joined on its own.
+/// Groups come in the order of their first shape, each listing its shapes in ascending order.
+pub(in crate::board) fn touching_groups(bounds: &[[f64; 4]]) -> Vec<Vec<usize>> {
+    touching_groups_within(bounds, &mut |_| true).unwrap_or_default()
+}
+
+/// [`touching_groups`] that reports its work to `charge` before doing more: one unit for each
+/// box search plus one for each candidate the search returns, including shapes already grouped.
+/// When `charge` answers `false` the grouping stops and returns `None`, so a caller with a work
+/// budget is not held by many mutually overlapping boxes.
+pub(in crate::board) fn touching_groups_within(bounds: &[[f64; 4]], charge: &mut dyn FnMut(usize) -> bool) -> Option<Vec<Vec<usize>>> {
+    let tree = Tree::new(bounds.to_vec());
+    let mut seen = vec![false; bounds.len()];
+    let mut groups = Vec::new();
+    for first in 0..bounds.len() {
         if std::mem::replace(&mut seen[first], true) {
             continue;
         }
@@ -74,24 +100,26 @@ pub(super) fn joined(parts: Vec<Regions>) -> Result<Vec<Regions>, String> {
         let mut searched = BTreeSet::new();
         while let Some(&index) = group.get(next) {
             next += 1;
-            if !searched.insert(parts[index].1.map(f64::to_bits)) {
+            if !searched.insert(bounds[index].map(f64::to_bits)) {
                 continue;
             }
-            for other in tree.candidates(parts[index].1, 0.) {
+            if !charge(1) {
+                return None;
+            }
+            let candidates = tree.candidates(bounds[index], 0.);
+            if !charge(candidates.len()) {
+                return None;
+            }
+            for other in candidates {
                 if !std::mem::replace(&mut seen[other], true) {
                     group.push(other);
                 }
             }
         }
-        if let [only] = group.as_slice() {
-            pieces.push(std::mem::take(&mut parts[*only].0));
-        } else {
-            group.sort_unstable();
-            let inputs: Vec<_> = group.into_iter().map(|index| parts[index].0.clone()).collect();
-            pieces.push(Regions::union_all(&inputs).map_err(|error| error.to_string())?);
-        }
+        group.sort_unstable();
+        groups.push(group);
     }
-    Ok(pieces)
+    Some(groups)
 }
 
 /// The exact material of one contour, circular sweeps included.

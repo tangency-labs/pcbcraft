@@ -11,7 +11,7 @@ use crate::{
 };
 
 const ID: Uuid = Uuid::from_u128(0x51);
-const FORMAT: &str = "pcbcraft-project/86";
+const FORMAT: &str = "pcbcraft-project/90";
 /// PDF points per board millimetre at 1:1.
 const POINTS_PER_MM: f64 = 72. / 25.4;
 /// The A4 landscape drawing area: the paper less 36 pt margins and the 104 pt title block with
@@ -558,7 +558,7 @@ fn stored_set_round_trips_and_undo_restores_previous_bytes() {
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), empty);
 }
 
-/// Only project/86 stores print sets, and it requires a nonempty, valid list for the registered
+/// Only project/90 stores print sets, and it requires a nonempty, valid list for the registered
 /// board; page references stay optional in it.
 #[test]
 fn print_set_envelope_is_required_and_checked() {
@@ -575,8 +575,9 @@ fn print_set_envelope_is_required_and_checked() {
             entry["format"] = json!("pcbcraft-project/78");
             entry["page_references"] = json!({"limit":5});
         }),
-        "print_sets require pcbcraft-project/86",
+        "print_sets require pcbcraft-project/90",
     );
+    refused(replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/86")), "print_sets require pcbcraft-project/90");
     refused(replace_entry(&saved, |entry| drop(entry.as_object_mut().unwrap().remove("print_sets"))), "requires a nonempty print_sets list");
     refused(replace_entry(&saved, |entry| entry["print_sets"] = json!([])), "requires a nonempty print_sets list");
     refused(
@@ -627,6 +628,64 @@ fn merging_disjoint_print_set_removals_restores_class_hole_format() {
         let merged = crate::project_merge::merge(&base, left, right, None).unwrap();
         assert_eq!(merged.documents, original);
     }
+}
+
+/// Print sets coexist with format 86 sizing targets under project/90, keep comments and setup
+/// ownership flags, and step back to project/86 when the last print set is removed.
+#[test]
+fn print_sets_coexist_with_sizing_targets_and_step_back_cleanly() {
+    let (mut s, layers) = fixture();
+    let sheet = s.project().unwrap().sheet_target().id();
+    apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet":sheet,"configuration":{"playback_speed":2.0}}));
+    let comment = json!({"expected_revision":s.revision(),"at":{"x_nm":0,"y_nm":0},"text":"Check print set","author":"Ada"});
+    s.execute(crate::review_comments::ADD, &comment).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let project = s.project().unwrap();
+    let class = project.net_classes().definitions[0].id;
+    let target = json!({"kind":"net_class","project":project.id(),"class":class});
+    let sized_intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":sized_intent}));
+    let sizing_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&sizing_only[ENTRY_POINT]).unwrap()["format"], "pcbcraft-project/86");
+
+    let content = two_pages(&s, &layers);
+    set(&mut s, ID, &content).unwrap();
+    let both = encode_documents(s.snapshot().unwrap()).unwrap();
+    let entry: Value = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["format"], FORMAT);
+    assert_eq!(entry["comments"], json!(true));
+    assert_eq!(entry["simulation_setup"], json!(true));
+    assert!(crate::persistence::project_owns_comments(&both[ENTRY_POINT]));
+    assert!(crate::persistence::project_owns_simulation_setup(&both[ENTRY_POINT]));
+    let reopened = decode_documents(&both).unwrap();
+    assert!(reopened.net_classes.has_sizing());
+    assert_eq!(reopened.print_sets().len(), 1);
+    assert_eq!(encode_documents(reopened).unwrap(), both);
+
+    // Reserved intermediate formats /87../89 are refused, and /91 reports a newer format.
+    for reserved in ["pcbcraft-project/87", "pcbcraft-project/88", "pcbcraft-project/89"] {
+        assert!(decode_documents(&replace_entry(&both, |entry| entry["format"] = json!(reserved))).is_err(), "{reserved}");
+    }
+    let newer = decode_documents(&replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/91"))).unwrap_err();
+    assert!(newer.contains("reads formats up to pcbcraft-project/90"), "{newer}");
+
+    // Removing print sets returns byte-identically to project/86 sizing format.
+    set(&mut s, ID, &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), sizing_only);
+
+    // Restoring print sets and clearing sizing keeps project/90 with flags and print set intact.
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), both);
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":{"allowed_temperature_rise":null}}));
+    let print_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    let print_entry: Value = serde_json::from_slice(&print_only[ENTRY_POINT]).unwrap();
+    assert_eq!(print_entry["format"], FORMAT);
+    assert_eq!(print_entry["comments"], json!(true));
+    assert_eq!(print_entry["simulation_setup"], json!(true));
+    let reopened_print_only = decode_documents(&print_only).unwrap();
+    assert!(!reopened_print_only.net_classes.has_sizing());
+    assert_eq!(reopened_print_only.print_sets().len(), 1);
+    assert_eq!(encode_documents(reopened_print_only).unwrap(), print_only);
 }
 
 #[test]

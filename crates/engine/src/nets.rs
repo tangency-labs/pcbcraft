@@ -2,14 +2,17 @@
 
 mod anchor;
 mod appearance;
+mod bulk_classes;
 pub mod candidates;
 pub use candidates::FIND_CLASS_CANDIDATES;
 mod classes;
 mod commands;
 pub use appearance::{Appearance, DEFAULT_WIDTH_CP, INSPECT_APPEARANCE, MAX_WIDTH_CP, MIN_WIDTH_CP, SET_APPEARANCE};
 pub(crate) use appearance::{appearance_param_schema, validate_appearance_patch};
+pub use bulk_classes::{NetClassBulkJob, PreparedNetClassBulk};
+pub(crate) use bulk_classes::{parse as parse_class_assignments, schema as class_assignments_schema};
 pub(crate) use classes::target_schema as class_target_schema;
-pub use classes::{BoundResolution, ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES};
+pub use classes::{BoundResolution, ClassBinding, ClassTarget, INSPECT_CLASSES, NetAddress, SET_CLASSES, SET_CLASSES_BULK};
 pub mod display;
 mod graph;
 pub mod intent;
@@ -159,6 +162,11 @@ impl Registry {
     /// Whether any record carries authored values; older project headers refuse them.
     pub(crate) fn has_authored_intent(&self) -> bool {
         self.records.iter().any(|record| !record.authored_intent.is_empty())
+    }
+
+    /// Whether any record carries a current or temperature-rise target, which needs a newer project header.
+    pub(crate) fn has_sizing(&self) -> bool {
+        self.records.iter().any(|record| record.authored_intent.has_sizing())
     }
 
     /// Numbered identities select the newer native envelope; old unnumbered files stay exact.
