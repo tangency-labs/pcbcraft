@@ -691,7 +691,17 @@ pub(crate) const COMMANDS: [Command; 29] = [
         id: PREVIEW_ADOPTION,
         title: "Preview library adoption",
         summary: "Review drawing, name and default-value changes for selected instances; changed connections are refused. No project edit.",
-        params: &[ADOPTION_INSTANCES, crate::EXPECTED_REVISION],
+        params: &[
+            ADOPTION_INSTANCES,
+            crate::EXPECTED_REVISION,
+            Param {
+                name: "note_offset",
+                summary: "Continue publisher notes at next_note_offset with the same preview token and selection, before applying",
+                required: false,
+                kind: ParamKind::PageOffset,
+            },
+            Param { name: "preview", summary: "Pending review token for note_offset only", required: false, kind: ParamKind::LibraryDigest },
+        ],
     },
     Command {
         id: SAVE_PROJECT_ITEM,

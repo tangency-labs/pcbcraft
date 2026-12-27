@@ -26,6 +26,15 @@ use std::{
 /// than bare checkpoint counts.
 pub const WORK_BUDGET: usize = 2_048;
 
+/// One command page across all shared histories. Even 1,024 four-byte scalars per note
+/// leave most of the 16 MiB live frame for the change rows, warnings and envelope.
+const NOTES_PER_PAGE: usize = 1_024;
+
+struct PublisherNotes {
+    histories: Vec<Value>,
+    total: usize,
+}
+
 /// A generic part keeps its exact dependency closure, and also replaces the drawing pin when its
 /// new revision names a redrawn symbol; a plain symbol replaces its drawing pin.
 enum Replacement {
@@ -86,6 +95,7 @@ pub struct AdoptionJob {
     previous_review: Option<Arc<Preview>>,
     params: Value,
     kind: JobKind,
+    note_limit: usize,
 }
 
 /// Opaque output: only the session that captured it can publish it.
@@ -166,6 +176,7 @@ impl Session {
             previous_review: self.adoption_preview.clone(),
             params,
             kind,
+            note_limit: NOTES_PER_PAGE,
         })
     }
 
@@ -258,6 +269,12 @@ impl AdoptionJob {
         }
     }
 
+    /// The in-process Updates pane pages the full review locally, without a wire reply.
+    pub fn with_full_publisher_notes(mut self) -> Self {
+        self.note_limit = usize::MAX;
+        self
+    }
+
     /// Set up a continuation without visiting any input records.
     pub fn into_preparation(self) -> AdoptionPreparation {
         let meter = WorkMeter::default();
@@ -312,21 +329,35 @@ impl AdoptionJob {
             ids.push(id);
         }
         let generation = self.catalog.generation();
-        let reviewed = if self.kind == JobKind::Apply {
+        let offset = self.params["note_offset"].as_u64().map(|n| n as usize);
+        if self.kind == JobKind::Preview && offset.is_some() != given.contains_key("preview") {
+            return Err(CommandError::InvalidParams("Supply `note_offset` and `preview` together to continue a review.".into()));
+        }
+        let reviewed = if self.kind == JobKind::Apply || offset.is_some() {
             let preview = self.previous_review.as_ref().ok_or_else(|| stale("no review is pending in this session"))?;
             preview.check(&self.params["preview"], project, self.revision, generation, &ids)?;
             Some(preview)
         } else {
             None
         };
+        let start = offset.unwrap_or(0);
+        let end = start.saturating_add(self.note_limit);
         let (candidate, changes, notes, content, refused) =
-            prepare_project(project, &self.catalog, &ids, &meter).await.map_err(CommandError::InvalidParams)?;
+            prepare_project(project, &self.catalog, &ids, start..end, &meter).await.map_err(CommandError::InvalidParams)?;
         meter.charge(1).await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
                 return Err(stale("candidate content changed after review"));
             }
-            (preview.token.clone(), Update::Edit(candidate, refused), self.revision + 1)
+            if self.kind == JobKind::Apply {
+                (preview.token.clone(), Update::Edit(candidate, refused), self.revision + 1)
+            } else {
+                if start >= notes.total {
+                    return Err(CommandError::InvalidParams("`note_offset` is outside the reviewed publisher notes.".into()));
+                }
+                // Reuse the same review, including its identity for concurrent publication checks.
+                (preview.token.clone(), Update::Review(preview.clone()), self.revision)
+            }
         } else {
             let token = format!("{:x}", Sha256::digest(crate::fresh_id()?.as_bytes()));
             let preview =
@@ -341,7 +372,14 @@ impl AdoptionJob {
             "applied": self.kind == JobKind::Apply
         });
         report["changes"] = Value::Array(changes);
-        report["publisher_notes"] = Value::Array(notes);
+        report["publisher_notes"] = Value::Array(notes.histories);
+        if start != 0 || end < notes.total {
+            report["note_offset"] = json!(start);
+            report["note_count"] = json!(notes.total);
+            if self.kind == JobKind::Preview && end < notes.total {
+                report["next_note_offset"] = json!(end);
+            }
+        }
         Ok(PreparedAdoption { job: self, update, report })
     }
 }
@@ -353,8 +391,9 @@ async fn prepare_project(
     project: &Project,
     registered: &Catalog,
     ids: &[u64],
+    note_page: std::ops::Range<usize>,
     meter: &WorkMeter,
-) -> Result<(Arc<Project>, Vec<Value>, Vec<Value>, String, Vec<(Reference, String)>), String> {
+) -> Result<(Arc<Project>, Vec<Value>, PublisherNotes, String, Vec<(Reference, String)>), String> {
     let (inventory, overlay) = project.review_inputs(registered, meter).await?;
     let pinned_models = project.pinned_models();
     let catalog = overlay.as_ref();
@@ -499,7 +538,7 @@ async fn prepare_project(
     digest.update(b"]");
     // Share each history across instances, including those pinned at different revisions.
     // Only traverse loaded addresses, never the numeric gaps between revision numbers.
-    let mut notes = vec![Value::Null; histories.len()];
+    let mut notes = PublisherNotes { histories: vec![Value::Null; histories.len()], total: 0 };
     let mut target_notes = Vec::new();
     let index = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
     for (target, (slot, mut first)) in histories {
@@ -514,12 +553,16 @@ async fn prepare_project(
                         target_notes.push((key, change));
                     }
                     let entry = json!({"revision":key.revision,"reason":change.reason,"note":change.note});
+                    // Always bind the entire history, even when only one page goes on the wire.
                     digest.update(entry.to_string());
-                    history.push(entry);
+                    if note_page.contains(&notes.total) {
+                        history.push(entry);
+                    }
+                    notes.total += 1;
                 }
             }
         }
-        notes[slot] = Value::Array(history);
+        notes.histories[slot] = Value::Array(history);
         digest.update(b"]");
     }
 

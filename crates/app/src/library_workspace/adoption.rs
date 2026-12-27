@@ -210,8 +210,11 @@ impl Review {
             app.message = Some(reason);
             return;
         }
-        let pending =
-            app.session.prepare_library_adoption(command, params).map_err(|error| error.to_string()).and_then(|job| PanePreparation::start(ctx, job));
+        let pending = app
+            .session
+            .prepare_library_adoption(command, params)
+            .map_err(|error| error.to_string())
+            .and_then(|job| PanePreparation::start(ctx, job.with_full_publisher_notes()));
         match pending {
             Ok(pending) => {
                 self.pending = Some((kind, pending));

@@ -564,7 +564,7 @@ for the chosen `instances` (a nonempty list of distinct `component-N` IDs;
 Use the `expected_revision` from project inspection. The result lists the exact
 old and new pins, candidate digest, changed text and whether the drawing changed
 (`drawing_changed`) per instance without making an edit. Pass the returned `preview` token with the same parameters to
-`library.apply_adoption` in the same session. Another successful preview, an
+`library.apply_adoption` in the same session. Starting a different review, an
 intervening project edit (including Undo), adoption of new saved project
 metadata, or a source change requires a new preview. A different selection also
 requires its own preview. If apply refuses a stale preview, get a new preview
@@ -617,7 +617,20 @@ Preview and Apply return `change` for the target (null if absent) and a zero-bas
 index into the report's `publisher_notes` arrays. Instances sharing a target share a history;
 read entries with `revision` greater than that row's `from.revision`. The desktop shows up to
 eight changes per page and eight notes at a time per row, with controls to read the rest.
-These are the publisher's statements, not evidence that the checker was run. The
+
+Live and headless commands return up to 1,024 `publisher_notes` entries across all histories
+per reply, in addition to the target `change` on each row. For a
+longer review, **before applying**, repeat `library.preview_adoption` with the same `instances`
+and `expected_revision`, the returned `preview` token and `note_offset` set to `next_note_offset`.
+Append entries to the corresponding history by index, including when a page has an empty array
+for that history. Stop when `next_note_offset` is absent. Pages keep the same review token and
+check the complete history, not just the visible entries. Start over if the review becomes stale.
+Apply takes the original selection, revision and token without `note_offset`. It returns the
+first page and the target notes, not a new review. Paged replies include `note_offset` and
+`note_count` (total shared entries); keep the preview pages if you need the history after Apply.
+The usual live reply limit still applies to the complete frame, including change rows and warnings.
+
+The notes are the publisher's statements, not evidence that the checker was run. The
 checker-gated authoring path and reporting are not part of this source slice.
 **Save Library Copy** still saves the draft without running publication checks.
 

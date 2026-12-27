@@ -517,6 +517,52 @@ fn adoption_shares_ordered_publisher_notes_and_explains_refusals() {
     }
 }
 
+/// Paging is global, not per target. Combining corresponding slots must reproduce the full pane
+/// review, and neither a continuation nor a bad cursor may supersede its confirmation.
+#[test]
+fn adoption_note_pages_share_one_review_across_targets() {
+    use crate::library::revision_change::{Change, Reason};
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    for source in ["alpha", "beta"] {
+        let (mut documents, key) = symbols(2);
+        let mut native: Value = serde_json::from_str(&documents.remove("symbols/later-r2.json").unwrap()).unwrap();
+        for revision in 2..=514 {
+            native["revision"] = json!(revision);
+            let change = Change { reason: Reason::Other, note: format!("{source} r{revision}") };
+            documents.insert(format!("symbols/r{revision}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+        }
+        session.execute(LOAD, &json!({"source":source,"documents":documents})).unwrap();
+        place(&mut session, &key);
+    }
+    let ids: Vec<_> = session.snapshot().unwrap().components().map(|instance| instance.id()).collect();
+    let mut params = json!({"instances":ids,"expected_revision":session.revision()});
+    let job = session.prepare_library_adoption(PREVIEW_ADOPTION, params.clone()).unwrap();
+    let pane = job.with_full_publisher_notes().run(&AtomicBool::new(false)).unwrap();
+    let first = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(first["note_count"], 1026);
+    assert_eq!(first["next_note_offset"], 1024);
+    let state = AdoptionState::capture(&session);
+    params["note_offset"] = first["next_note_offset"].clone();
+    assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+    params["preview"] = first["preview"].clone();
+    let last = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    assert_eq!(last["preview"], first["preview"]);
+    assert!(last.get("next_note_offset").is_none());
+    for slot in 0..2 {
+        let mut combined = first["publisher_notes"][slot].as_array().unwrap().clone();
+        combined.extend_from_slice(last["publisher_notes"][slot].as_array().unwrap());
+        assert_eq!(combined.len(), 513);
+        assert_eq!(Value::Array(combined), pane.report()["publisher_notes"][slot]);
+    }
+    params["note_offset"] = json!(1026);
+    assert!(session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string().contains("outside"));
+    params["note_offset"] = json!(1024);
+    session.execute(REMOVE, &json!({"source":"beta"})).unwrap();
+    assert!(session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string().contains("library sources changed"));
+    state.assert_unchanged(&session);
+}
+
 /// A change reason is read from the exact loaded revision and included in its adoption review.
 #[test]
 fn adoption_preview_reports_change_reason_from_the_exact_revision() {

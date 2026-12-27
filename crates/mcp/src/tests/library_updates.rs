@@ -480,6 +480,83 @@ fn adoption_returns_the_same_preview_and_transaction_through_live_and_headless()
     }
 }
 
+/// A single compatible interval can exceed the live frame even before JSON overhead. Read every
+/// page under one confirmation, then apply it without sending the whole history again.
+#[test]
+fn live_adoption_pages_one_history_larger_than_the_reply_limit() {
+    use crate::live::MAX_REPLY_BYTES;
+    use pcbcraft_engine::library::{
+        revision_change::{Change, Reason},
+        sources::NativeSource,
+    };
+    let manifest = new_library("paged-demo", "Paged demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut native: Value = serde_json::from_str(first.documents().values().next().unwrap()).unwrap();
+    let change = Change { reason: Reason::ErrorFix, note: "📐".repeat(1024) };
+    let count = 4097;
+    assert!(count * change.note.len() > MAX_REPLY_BYTES);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    // Load the catalog locally like the desktop, not through a size-limited MCP request.
+    for (source, revisions) in [("earlier", 2..=2049), ("later", 2050..=count + 1)] {
+        let mut documents = if source == "earlier" { first.documents().clone() } else { Documents::new() };
+        documents.insert("library.json".into(), manifest.clone());
+        for revision in revisions {
+            native["revision"] = json!(revision);
+            documents.insert(format!("symbols/r{revision}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+        }
+        session.install_library_source(source, Arc::new(NativeSource::load(&documents).unwrap())).unwrap();
+    }
+    let draft = first.item();
+    let symbol = session.libraries().symbol(&draft.library, &draft.id, draft.revision).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
+                "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let before = session.snapshot().unwrap();
+    let instance = before.components().next().unwrap().id();
+    let params = json!({"instances":[instance],"expected_revision":session.revision()});
+    let mut editor = OpenEditor { session, blocked: false };
+    let mut request = json!({"method":"engine.execute","params":{"command":PREVIEW_ADOPTION,"params":params,"inspect":false}});
+    let mut page = call_editor(&mut editor, &request).unwrap();
+    let token = page["preview"].clone();
+    request["params"]["params"]["preview"] = token.clone();
+    let mut read = 0;
+    loop {
+        assert_eq!(page["preview"], token);
+        assert_eq!(page["note_count"], count);
+        assert_eq!(page["note_offset"], read);
+        assert_eq!(page["changes"][0]["change"], json!(change));
+        let entries = page["publisher_notes"][0].as_array().unwrap();
+        assert!((1..=1024).contains(&entries.len()));
+        for entry in entries {
+            assert_eq!(entry["revision"], read + 2);
+            assert_eq!(entry["note"], change.note);
+            read += 1;
+        }
+        if page["next_note_offset"].is_null() {
+            break;
+        }
+        assert_eq!(page["next_note_offset"], read);
+        request["params"]["params"]["note_offset"] = json!(read);
+        page = call_editor(&mut editor, &request).unwrap();
+    }
+    assert_eq!(read, count);
+    assert!(Arc::ptr_eq(&before, &editor.session.snapshot().unwrap()));
+    let mut apply = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":params,"inspect":false}});
+    apply["params"]["params"]["preview"] = token;
+    let result = call_editor(&mut editor, &apply).unwrap();
+    assert_eq!(result["applied"], true);
+    assert_eq!(result["note_count"], count);
+    assert_eq!(result["publisher_notes"][0].as_array().unwrap().len(), 1024);
+    assert_eq!(result["changes"][0]["to"]["revision"], count + 1);
+    assert_eq!(result["changes"][0]["change"], json!(change));
+    assert!(result.get("next_note_offset").is_none());
+}
+
 fn check_adoption_dispatch(editor: &mut OpenEditor, request: &Value, before: &Arc<pcbcraft_engine::Project>, revision: u64) {
     use crate::live::{MAX_REPLY_BYTES, call_editor_with_commit_limit};
     for timed in [false, true] {
