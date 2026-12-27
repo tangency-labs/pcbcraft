@@ -25,13 +25,14 @@ pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
     LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
     PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
-    STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT,
-    check_omitted_entry_bytes, decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
+    STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+    ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes, decode_documents_with_relation_policy, design_rules_entry, historical_documents,
+    take_board_record_writes,
 };
 pub(crate) use documents::{
     BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
-    check_documents_size, design_rules_entry, document_row_framing_bytes, encode_documents_with_omitted_entry_bytes, newest_format,
-    oldest_written_format, simulation_setup_flagged,
+    check_documents_size, document_row_framing_bytes, encode_documents_with_omitted_bytes, newest_format, oldest_written_format, omitted_board_bytes,
+    omitted_entry_bytes, omitted_instances_bytes, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;

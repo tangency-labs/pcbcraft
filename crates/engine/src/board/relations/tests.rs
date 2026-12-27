@@ -583,7 +583,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/101"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/102"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -2098,7 +2098,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(severity.remove("symbol.contact.mixed").is_some());
                 // The optional missing-courtyard warning adds one more override the same way.
                 assert!(severity.remove("footprint.courtyard.missing").is_some());
-                for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+                for rule in [
+                    "pad.annular_ring.plated",
+                    "hole.annular_ring.non_plated",
+                    "pad.paste.area_ratio",
+                    "footprint.courtyard.enclosure",
+                    "footprint.pin1.missing",
+                    "pad.silkscreen.overlap",
+                ] {
                     assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
                 }
             }
@@ -2224,6 +2231,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
             }
+            board::track::RESHAPE_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("remove_vias").is_some());
+            }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());
                 // An optional printed code (#1382); omission keeps the other drawing kinds.
@@ -2335,6 +2346,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
                 assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                if name == board::zones::SET_ZONE {
+                    assert_eq!(props.remove("outline_tie"), Some(board::zones::outline_tie_schema()), "{name}");
+                }
                 let params = now["params"].as_object_mut().unwrap();
                 if name == board::zones::ADD_ZONE {
                     assert_eq!(params.remove("oneOf"), Some(json!([{"required":["layer"]}, {"required":["layers"]}])));
@@ -2353,6 +2367,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             // path schema, and omission keeps ordinary walkaround/shove planning.
             board::route::PLAN_ROUTE => {
                 assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
+            }
+            // Sheet pins that land on another net ask first, as part pins do (#1903).
+            crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
+                assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
             }
             _ => {}
         }
