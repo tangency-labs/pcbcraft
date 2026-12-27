@@ -365,7 +365,7 @@ impl ArcGeometry {
     }
 
     /// Closed-form centerline distance to a floating-point segment `(a, b)`.
-    fn distance_to_segment_f64(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
+    pub(in crate::board) fn distance_to_segment_f64(&self, a: (f64, f64), b: (f64, f64)) -> f64 {
         let mut best = point_to_segment_distance(self.start, a, b)
             .min(point_to_segment_distance(self.end, a, b))
             .min(point_to_segment_distance(self.circular_end, a, b))

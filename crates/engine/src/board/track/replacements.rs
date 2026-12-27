@@ -145,6 +145,7 @@ pub(super) struct Validation {
     changed: BTreeSet<Uuid>,
     origin: Option<(Point, Uuid, i64)>,
     route_landing: Option<(Point, Uuid, i64)>,
+    endpoint_contacts: bool,
     /// Request-local edge authority, resolved only when a changed contour reaches its edge check.
     outline: Option<crate::board::drc::Outline>,
     joints: BTreeSet<Uuid>,
@@ -288,6 +289,7 @@ impl Validation {
             changed,
             origin,
             route_landing: None,
+            endpoint_contacts: params["endpoint_contacts"].as_bool() == Some(true),
             outline: None,
             joints,
             drag_ends,
@@ -462,9 +464,9 @@ impl Validation {
                             && object.contour.touches(&point)
                             && other.contour.touches(&point)
                     });
-                let circular_contact = self.circular_operand_contact(query, index, decision.second);
-                let unauthorized_circular_touch = circular_contact == Some(false) && decision.touches;
-                let exempt = if let Some(allowed) = circular_contact {
+                let route_contact = self.route_operand_contact(query, index, decision.second, decision.clearance_nm as f64);
+                let unauthorized_touch = route_contact == Some(false) && decision.touches;
+                let exempt = if let Some(allowed) = route_contact {
                     allowed
                 } else if retained_only {
                     needs_clearance && self.preserves_local_contact(&source, query, index, decision.second, decision.clearance_nm as f64)
@@ -472,7 +474,7 @@ impl Validation {
                     same_net || same_island || explicit_landing
                 };
                 let tie_bridge = self.final_geometry.is_tie_bridge(decision.second);
-                let violates = unauthorized_circular_touch
+                let violates = unauthorized_touch
                     || if tie_bridge {
                         // The disposable query retains original intent for displacement checks.
                         // Bridge contact instead needs the independently resolved final copper.
@@ -576,7 +578,7 @@ impl Validation {
     /// permission to touch an entire source island. Each operand must meet a picked endpoint
     /// itself. Internal prefix/lead/arc joints keep the existing new-copper policy, including
     /// layer-change vias.
-    fn circular_operand_contact(&self, query: &ClearanceQuery, a: usize, b: usize) -> Option<bool> {
+    fn route_operand_contact(&self, query: &ClearanceQuery, a: usize, b: usize, clearance: f64) -> Option<bool> {
         self.route_landing?;
         let (left, right) = (&query.objects()[a], &query.objects()[b]);
         let endpoints = |object: &Object| {
@@ -592,7 +594,7 @@ impl Validation {
             (Some(_), Some(_)) => None,
             (None, None) => None,
             (aa, _) => {
-                let new = if aa.is_none() { left } else { right };
+                let (new, old) = if aa.is_none() { (left, right) } else { (right, left) };
                 Some(
                     !left.mechanical
                         && !right.mechanical
@@ -604,6 +606,9 @@ impl Validation {
                                 && right.layers.contains(&layer)
                                 && left.contour.touches(&point)
                                 && right.contour.touches(&point)
+                                && (!self.endpoint_contacts
+                                    || old.kind != ObjectKind::Track
+                                    || local_track_joint(&new.contour, &old.contour, at, clearance))
                         }),
                 )
             }
@@ -923,6 +928,28 @@ fn within_contact(shape: &PadContour, other: &PadContour, original: &PadContour,
     let at =
         |t: f64| Point { x_nm: a.x_nm + ((b.x_nm - a.x_nm) as f64 * t).round() as i64, y_nm: a.y_nm + ((b.y_nm - a.y_nm) as f64 * t).round() as i64 };
     local_departure(shape, other, &PadContour::capsule(at(start), at(end), 0.), clearance)
+}
+
+/// A legal endpoint joint must not authorize a second crossing of the same source
+/// track. Allow the usual 45-degree departure envelope, then check the rest of the
+/// straight stroke against the actual sweep (not its chord or its bounding box).
+fn local_track_joint(shape: &PadContour, other: &PadContour, at: Point, clearance: f64) -> bool {
+    let Some(arc) = other.arc_geometry() else {
+        return local_departure(shape, other, &PadContour::capsule(at, at, 0.), clearance);
+    };
+    let Some([a, b]) = shape.track_centerline() else { return false };
+    let end = if a == at { b } else { a };
+    let (dx, dy) = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
+    let length = dx.hypot(dy);
+    let reach = (shape.radius + other.radius + clearance) * std::f64::consts::SQRT_2;
+    // Both ends may independently land on this arc.
+    let stop = if other.touches(&PadContour::capsule(end, end, 0.)) { length - reach } else { length };
+    if stop <= reach {
+        return true;
+    }
+    let point = |d: f64| (at.x_nm as f64 + dx * d / length, at.y_nm as f64 + dy * d / length);
+    let gap = arc.distance_to_segment_f64(point(reach), point(stop)) - shape.radius - other.radius;
+    other.clearance_gap(shape, gap, 0.) > 0. && other.clearance_gap(shape, gap, clearance) >= clearance
 }
 
 /// The clearance interval on a leg must fit inside the contact region, with

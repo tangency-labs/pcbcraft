@@ -228,6 +228,60 @@ fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
 }
 
 #[test]
+fn edge_route_follows_cutout_material_and_rechecks_width_against_a_via() {
+    let (mut session, mut params) = fixture();
+    params["drawing"] = json!(outline_square(&mut session, -12, -16, 8));
+    params["from"] = json!(p(-11_000_000, -16_000_000));
+    params["to"] = json!(p(-5_000_000, -16_000_000));
+    params["expected_revision"] = json!(session.revision());
+    // The authored left side is inside the hole, unlike the outer contour.
+    assert!(session.execute(PLAN, &params).is_err());
+    params["side"] = json!("right");
+    for width in [200_000, 400_000] {
+        params["width_nm"] = json!(width);
+        let plan = session.execute(PLAN, &params).unwrap();
+        let y = -16_500_000 - width / 2;
+        assert_eq!(plan["edge_route_plan"]["placement"]["points"], json!([p(-11_000_000, y), p(-5_000_000, y)]));
+        assert_eq!(plan["edge_route_plan"]["achieved_offset_nm"].as_f64(), Some(500_000.));
+    }
+    // The narrow stroke clears the via by 210 µm; the wide one leaves only 10 µm.
+    session
+        .apply(
+            crate::ADD_VIA,
+            &json!({"at":p(-8_000_000,-17_210_000),"via_diameter_nm":600_000,"via_drill_nm":300_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    params["expected_revision"] = json!(session.revision());
+    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
+    params["width_nm"] = json!(200_000);
+    let plan = session.execute(PLAN, &params).unwrap();
+    session.apply(ADD_TRACKS, &plan["edge_route_plan"]["placement"]).unwrap();
+    assert_eq!(view(&session).tracks()[0].start, p(-11_000_000, -16_600_000));
+}
+
+#[test]
+fn edge_route_checks_the_opposite_concave_corner_of_a_narrow_neck() {
+    let (mut session, mut params) = fixture();
+    // The selected bottom edge is unchanged, but a notch narrows the board to 650 µm.
+    let points = [
+        (-20_000_000, -20_000_000),
+        (20_000_000, -20_000_000),
+        (20_000_000, 20_000_000),
+        (-4_000_000, 20_000_000),
+        (-4_000_000, -19_350_000),
+        (-6_000_000, -19_350_000),
+        (-6_000_000, 20_000_000),
+        (-20_000_000, 20_000_000),
+    ]
+    .map(|(x, y)| p(x, y));
+    session.apply(SET_DRAWING, &json!({"drawing":params["drawing"],"closed":true,"points":points,"expected_revision":session.revision()})).unwrap();
+    params["expected_revision"] = json!(session.revision());
+    assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("Board Outline")));
+    params["to"] = json!(p(-7_000_000, -20_000_000));
+    assert!(session.execute(PLAN, &params).is_ok());
+}
+
+#[test]
 fn edge_route_refuses_open_moved_or_stale_guide_without_editing() {
     let (mut session, mut params) = fixture();
     let plan = session.execute(PLAN, &params).unwrap();
@@ -552,6 +606,49 @@ fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_c
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
     }
+}
+
+/// An arc can meet the chosen endpoint and return to the middle of the very same leg.
+/// A straight source track can likewise double back along the proposed centerline.
+#[test]
+fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
+    for (end, blocked) in [(p(-2_500_000, -16_900_000), false), (p(-5_000_000, -19_400_000), true)] {
+        let (mut session, mut params) = fixture();
+        let start = p(0, -19_400_000);
+        let arc = json!({"id":Uuid::from_u128(0xa22c),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
+            "start":start,"center":p(-2_500_000,-19_400_000),"end":end});
+        let request = json!({"board":params["board"],"arcs":[arc],"expected_revision":session.revision()});
+        session.apply(crate::board::arc::SET_ARCS, &request).unwrap();
+        for reversed in [false, true] {
+            if reversed {
+                let from = params["from"].take();
+                params["from"] = params["to"].take();
+                params["to"] = from;
+            }
+            params["expected_revision"] = json!(session.revision());
+            let other = p(-10_000_000, -19_400_000);
+            let points = if reversed { [start, other] } else { [other, start] };
+            let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+                "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+            let before = session.snapshot().unwrap();
+            let plan = session.execute(PLAN, &params);
+            if blocked {
+                assert!(matches!(plan, Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
+                assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
+                assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            } else {
+                assert_eq!(plan.unwrap()["edge_route_plan"]["placement"], placement);
+                session.apply(ADD_TRACKS, &placement).unwrap();
+                session.apply("edit.undo", &json!({})).unwrap();
+            }
+        }
+    }
+    let (mut session, mut params) = fixture();
+    let overlap = json!({"layer":params["layer"],"width_nm":200_000,"points":[p(0,-19_400_000),p(-5_000_000,-19_400_000)],
+        "expected_revision":session.revision()});
+    session.apply(ADD_TRACKS, &overlap).unwrap();
+    params["expected_revision"] = json!(session.revision());
+    assert!(session.execute(PLAN, &params).is_err());
 }
 
 #[test]
