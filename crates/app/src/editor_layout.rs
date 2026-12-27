@@ -297,7 +297,7 @@ pub(super) struct ViewHost {
     /// on one leaves pane focus alone, as it does on a project pane's bar.
     pub(super) navigation_bars: Vec<Rect>,
     /// Window-edge 3D cards can cover a neighboring pane before it is painted.
-    pub(super) render_window_cards: Option<(ViewId, [Rect; 3])>,
+    pub(super) render_window_cards: Option<(ViewId, [Rect; 4])>,
 }
 
 impl ViewHost {

@@ -433,6 +433,10 @@ fn bulk_net_class_jobs_respect_read_only_scope_and_cancellation() {
 
     let fresh = json!({"expected_revision":s.revision(),"targets":[{"target":address(&s,id),"classes":[pwr]}]});
     let job = s.prepare_net_class_bulk(&fresh).unwrap();
+    // WASI runs the same job inline because the test runner has no OS threads.
+    #[cfg(target_arch = "wasm32")]
+    let prepared = job.finish().unwrap();
+    #[cfg(not(target_arch = "wasm32"))]
     let prepared = std::thread::spawn(move || job.finish()).join().unwrap().unwrap();
     assert!(prepared.is_effectful());
     assert!(s.commit_net_class_bulk(prepared).unwrap().is_none());
