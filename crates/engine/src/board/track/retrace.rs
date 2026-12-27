@@ -1444,10 +1444,11 @@ impl<'a> ParallelGuard<'a> {
             return Ok(Vec::new());
         }
         let after = self.runs(&widths).await?;
+        let worse: BTreeSet<_> = worse_runs(&self.before, &after).into_iter().collect();
         let mut rivals = BTreeMap::new();
-        for run in worse_runs(&self.before, &after) {
+        for run in &worse {
             yield_unit().await;
-            let finding = &after[&run];
+            let finding = &after[run];
             for item in &finding.items {
                 if let Some(&i) = growths.get(item) {
                     rivals.entry(i).or_insert(&finding.items);
@@ -1473,7 +1474,28 @@ impl<'a> ParallelGuard<'a> {
                 joint.push((i, rollback, self.run_stop(row, items)));
             }
         }
-        Ok(if solo.is_empty() { joint } else { solo })
+        if !solo.is_empty() {
+            return Ok(solo);
+        }
+        if joint.len() <= 2 {
+            return Ok(joint);
+        }
+        // A run aggregates stretches across a net pair. A third track already contributing its
+        // full length need not give way merely because it appears in the same finding. Compare
+        // with each width restored, keeping both sides of a genuine joint conflict symmetric.
+        let mut causal = Vec::new();
+        for &(i, rollback, _) in &joint {
+            yield_unit().await;
+            let proposed = widths[i];
+            widths[i] = baseline[i];
+            let without = self.runs(&widths).await?;
+            widths[i] = proposed;
+            if let Some(run) = worse_runs(&without, &after).into_iter().find(|run| worse.contains(run)) {
+                causal.push((i, rollback, self.run_stop(&rows[i], &after[&run].items)));
+            }
+        }
+        // Overlapping contributions can mask one another even when none can be singled out.
+        Ok(if causal.is_empty() { joint } else { causal })
     }
 
     /// Largest widths that keep every run within its limit, for the rows that must give way.

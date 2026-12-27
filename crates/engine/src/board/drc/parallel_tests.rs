@@ -596,6 +596,31 @@ fn retrace_exact_parallel_run_retries_the_feasible_neighbour() {
     }
 }
 
+/// The first 10 mm already count toward the 20 mm limit. Widening that stretch does not
+/// extend it. Only the two competing widths on the next 17 mm would make the run too long.
+#[test]
+fn retrace_exact_parallel_rivals_do_not_block_an_unchanged_run_length() {
+    let mut s = fixture(2);
+    width_limits(&mut s, 320_000);
+    route(&mut s, 5, &[(8 * MM, 9_835_000), (18 * MM, 9_835_000), (18 * MM, 8 * MM), (21 * MM, 8 * MM), (21 * MM, 9_800_000), (38 * MM, 9_800_000)]);
+    route(&mut s, 15, &[(8 * MM, 10_250_000), (38 * MM, 10_250_000)]);
+    let [second, other] = long_tracks(&s);
+    let first = view(&s).tracks().iter().find(|track| track.start.y_nm == 9_835_000 && track.end.y_nm == 9_835_000).unwrap().id;
+    set_width(&mut s, first, 300_000);
+    for ids in [[first, second, other], [other, second, first]] {
+        let params = json!({"tracks":ids});
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "{shown}");
+        assert_eq!(shown["changes"][first.to_string()]["new_width_nm"], 320_000, "{shown}");
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!([first, second, other].map(|id| width(&s, id)), [320_000, WIDTH, WIDTH]);
+        assert!(findings(&s).is_empty());
+        assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(width(&s, first), 300_000);
+    }
+}
+
 /// The first 25 mm are already over the limit. Beyond the detour, a 0.37 mm pitch leaves
 /// room for 0.24 mm opposite 0.20 mm before the second stretch joins the same finding.
 #[test]
