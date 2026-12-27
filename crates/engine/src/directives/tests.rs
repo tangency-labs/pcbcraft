@@ -86,7 +86,8 @@ fn intent_is_undoable_and_follows_identity_not_spelling_or_registry_storage() {
     assert_eq!(s.inspect()["project"]["directives_needing_review"], json!([d.id]));
     round_trip(&s, &d);
     set(&mut s, vec![]).unwrap();
-    assert_eq!(crate::persistence::document_format(&encode_documents(s.snapshot().unwrap()).unwrap()[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/68"));
+    let cleared = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(crate::persistence::document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/68"));
     assert!(set(&mut s, vec![d]).is_err());
 }
 
@@ -413,9 +414,8 @@ fn topology_edit_that_flags_directive_review_checks_storage_limits_before_public
     let over = Arc::new(pad(MAX_DOCUMENT_BYTES - 1));
     over_session.open_snapshot(over.clone());
     let rev = over_session.revision();
-    let cut_err = over_session
-        .execute(crate::clipboard::CUT, &json!({"items":{"symbols":[],"wires":[middle]},"expected_revision":rev}))
-        .unwrap_err();
+    let cut_params = json!({"items":{"symbols":[],"wires":[middle]},"expected_revision":rev});
+    let cut_err = over_session.execute(crate::clipboard::CUT, &cut_params).unwrap_err();
     assert!(matches!(&cut_err, CommandError::InvalidParams(msg) if msg.contains("size limit")), "{cut_err:?}");
     assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
     assert_eq!(over_session.revision(), rev);

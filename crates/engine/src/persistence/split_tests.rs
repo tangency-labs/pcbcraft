@@ -760,20 +760,20 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
 #[test]
 fn a_format_87_project_with_schematic_directives_is_refused_by_a_format_86_reader() {
     use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
     let mut s = Session::default();
     s.apply("project.new", &json!({})).unwrap();
     apply(&mut s, crate::net_labels::ADD, json!({"name":"CLK","style":"local","x_nm":0,"y_nm":0}));
     let project = s.project().unwrap();
     let net = project.net_registry.records[0].id;
-    let directive = crate::directives::Directive {
+    let directive = Directive {
         id: Uuid::from_u128(1),
         net,
         topology_changed: false,
-        entries: vec![crate::directives::Entry::Rule {
-            property: crate::net_classes::Property::ClearanceNm,
-            value_nm: 150_000,
-            priority: 1,
-        }],
+        entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
     };
     s.set_schematic_directives(project.id(), s.revision(), vec![directive]).unwrap();
     let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();

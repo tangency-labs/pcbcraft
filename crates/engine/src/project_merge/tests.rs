@@ -897,7 +897,10 @@ fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back
 /// comment from the other copy. When each copy clears a different directive, the header steps back.
 #[test]
 fn schematic_directives_select_the_merged_project_format() {
-    use crate::{directives::{Directive, Entry}, net_classes::Property};
+    use crate::{
+        directives::{Directive, Entry},
+        net_classes::Property,
+    };
     let net_of = |session: &Session, name: &str| {
         let project = session.project().unwrap();
         let label = project.net_labels().iter().find(|label| label.name == name).unwrap().id;

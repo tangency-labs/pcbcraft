@@ -638,11 +638,10 @@ impl Project {
                     (branches.len() > 1 || branches.iter().any(|&branch| sources[branch].len() > 1)).then_some(record.id)
                 })
                 .collect();
-            if !changed.is_empty()
-                && self.schematic_directives.iter().any(|directive| !directive.topology_changed && directive.targets().any(|id| changed.contains(&id)))
-            {
+            let affects = |d: &crate::directives::Directive| !d.topology_changed && d.targets().any(|id| changed.contains(&id));
+            if !changed.is_empty() && self.schematic_directives.iter().any(affects) {
                 for directive in Arc::make_mut(&mut self.schematic_directives) {
-                    if !directive.topology_changed && directive.targets().any(|id| changed.contains(&id)) {
+                    if affects(directive) {
                         directive.topology_changed = true;
                     }
                 }
