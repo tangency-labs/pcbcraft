@@ -447,17 +447,13 @@ fn query_property_edit_returns_counts_with_inspect_false_and_in_batch() {
     let via = execute(ADD_VIA, json!({"at":{"x_nm":0,"y_nm":0},"expected_revision":setup["revision"]}));
     let rev = via["revision"].as_u64().unwrap();
 
-    let preview = execute(
-        SET_PROPERTY,
-        json!({"query":"kind = \"via\"","property":"diameter_nm","value":800_000,"dry_run":true,"expected_revision":rev}),
-    );
+    let preview =
+        execute(SET_PROPERTY, json!({"query":"kind = \"via\"","property":"diameter_nm","value":800_000,"dry_run":true,"expected_revision":rev}));
     assert_eq!(preview["revision"], rev);
     assert_eq!(preview["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
 
-    let applied = execute(
-        SET_PROPERTY,
-        json!({"query":"kind = \"via\"","property":"diameter_nm","value":800_000,"dry_run":false,"expected_revision":rev}),
-    );
+    let applied =
+        execute(SET_PROPERTY, json!({"query":"kind = \"via\"","property":"diameter_nm","value":800_000,"dry_run":false,"expected_revision":rev}));
     assert_eq!(applied["revision"], rev + 1);
     assert_eq!(applied["property_edit"], json!({"matched":1,"changed":1,"already_ok":0,"refused":0}));
 
