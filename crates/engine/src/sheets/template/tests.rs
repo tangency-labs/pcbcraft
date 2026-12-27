@@ -151,7 +151,7 @@ fn fit_shrinks_then_shortens_with_an_ellipsis() {
         room_nm,
     };
     // Every character is as wide as the text is tall.
-    let measure = |size: i64, text: &str| Ok::<_, ()>(size * text.chars().count() as i64);
+    let measure = |size: i64, text: &str, _: bool| Ok::<_, ()>(size * text.chars().count() as i64);
     let fit = |t: FrameText| t.fit("…", measure).unwrap();
     assert_eq!(fit(text("abcd", None)), Fitted { size_nm: 2_000_000, text: "abcd".into(), shortened: false });
     assert_eq!(fit(text("abcd", Some(8_000_000))), Fitted { size_nm: 2_000_000, text: "abcd".into(), shortened: false });
@@ -160,6 +160,43 @@ fn fit_shrinks_then_shortens_with_an_ellipsis() {
     assert_eq!(fit(text("abcd efghij", Some(7_200_000))), Fitted { size_nm: 1_200_000, text: "abcd…".into(), shortened: true });
     assert_eq!(fit(text("abcdefghijkl", Some(7_200_000))), Fitted { size_nm: 1_200_000, text: "abcde…".into(), shortened: true });
     assert_eq!(fit(text("abc", Some(0))), Fitted { size_nm: 1_200_000, text: "…".into(), shortened: true });
+}
+
+/// Shortened candidates are measured as the literal characters they print as, not as markup.
+#[test]
+fn fit_measures_shortened_candidates_as_literal_text() {
+    let text = FrameText {
+        at: Point { x_nm: 0, y_nm: 0 },
+        size_nm: 2_000_000,
+        align: Align::Left,
+        style: TextStyle::Value,
+        text: "~{_}{abcdefghij}".into(),
+        unknown: Vec::new(),
+        room_nm: Some(7_200_000),
+    };
+    // Read as markup a character is half as wide as printed literally.
+    let measure = |size: i64, text: &str, literal: bool| Ok::<_, ()>(size * text.chars().count() as i64 / if literal { 1 } else { 2 });
+    let fitted = text.fit("…", measure).unwrap();
+    assert_eq!(fitted, Fitted { size_nm: 1_200_000, text: "_{abc…".into(), shortened: true });
+}
+
+/// Multiline text is measured by its widest line, and shortening cuts only the lines too wide,
+/// dropping the trailing empty lines that print nothing.
+#[test]
+fn fit_shortens_each_line_too_wide() {
+    let text = |text: &str| FrameText {
+        at: Point { x_nm: 0, y_nm: 0 },
+        size_nm: 2_000_000,
+        align: Align::Left,
+        style: TextStyle::Value,
+        text: text.into(),
+        unknown: Vec::new(),
+        room_nm: Some(8_000_000),
+    };
+    let measure = |size: i64, text: &str, _: bool| Ok::<_, ()>(text.lines().map(|line| size * line.chars().count() as i64).max().unwrap_or(0));
+    let fit = |t: FrameText| t.fit("…", measure).unwrap();
+    assert_eq!(fit(text("abcd\nefgh\n\n\n")), Fitted { size_nm: 2_000_000, text: "abcd\nefgh\n\n\n".into(), shortened: false });
+    assert_eq!(fit(text("abcdefghijkl\n\nmn\n\n")), Fitted { size_nm: 1_200_000, text: "abcde…\n\nmn".into(), shortened: true });
 }
 
 /// New sheets get the Default frame; choosing none or Default again is one undo step each, a

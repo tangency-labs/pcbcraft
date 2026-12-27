@@ -168,19 +168,31 @@ fn sized_runs(objects: &[&str], page: usize) -> Vec<(String, [f64; 2], f64)> {
 /// title and Sheet-cell runs, each with its text, its size in millimetres and whether it ends
 /// inside the block's right edge as measured in the PDF font.
 fn title_and_sheet_cell(name: &str) -> [(String, f64, bool); 2] {
+    title_block(name, None).0
+}
+
+/// As [`title_and_sheet_cell`], with the sheet's Title parameter set to `title` when given. Also
+/// returns every text run on the page and the page's content stream.
+fn title_block(name: &str, title: Option<&str>) -> ([(String, f64, bool); 2], Vec<(String, [f64; 2], f64)>, String) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Monitor"})).unwrap();
     let sheet = s.project().unwrap().sheet_target();
-    for (command, mut params) in [
+    let mut commands = vec![
         (crate::sheets::page::SET_PAGE, json!({"sheet":sheet.id(),"paper":"a4","orientation":"landscape"})),
         (crate::sheets::RENAME_SHEET, json!({"sheet":sheet.id(),"name":name})),
-    ] {
+    ];
+    if let Some(title) = title {
+        commands.push((crate::parameters::SET, json!({"scope":"sheet","sheet":sheet.id(),"name":"Title","value":title})));
+    }
+    for (command, mut params) in commands {
         params["expected_revision"] = json!(s.revision());
         s.apply(command, &params).unwrap();
     }
     let bytes = pdf(&mut s, json!({"style":"color"})).1;
     let objects = objects(&bytes);
-    let runs = sized_runs(&objects, kids(&objects)[0]);
+    let page = kids(&objects)[0];
+    let runs = sized_runs(&objects, page);
+    let contents = crate::schematic_pdf::tests::reference(objects[page - 1], "/Contents ").unwrap();
     let mut measure = crate::schematic_pdf::pdf::Page::new([1., 1.]);
     // The block's right edge is 10 mm inside the paper's; anchors sit at mid height.
     let mut cell = |x_mm: f64, y_mm: f64| {
@@ -192,7 +204,13 @@ fn title_and_sheet_cell(name: &str) -> [(String, f64, bool); 2] {
         let inside = x + measure.text_width(size, &text).unwrap() <= (297. - 10.) * MM + 1e-6;
         (text, size / MM, inside)
     };
-    [cell(297. - 128., 34.5), cell(297. - 49., 27.5)]
+    let cells = [cell(297. - 128., 34.5), cell(297. - 49., 27.5)];
+    (cells, runs, objects[contents - 1].to_owned())
+}
+
+/// The `/ActualText` value that makes readers search and copy `text`.
+fn actual_text(text: &str) -> String {
+    format!("/ActualText <FEFF{}>", text.encode_utf16().map(|unit| format!("{unit:04X}")).collect::<String>())
 }
 
 /// A sheet name too long for the title block at full size prints smaller in both the title and
@@ -222,6 +240,38 @@ fn an_endless_sheet_name_is_shortened_with_an_ellipsis() {
         assert!(text.starts_with("WWW") && text.ends_with("W…") && inside, "{text}");
         assert!((size - smallest).abs() < 1e-3, "{text} at {size} mm");
     }
+}
+
+/// A shortened value still searches and copies whole: its printed prefix stands for the full
+/// value through `/ActualText`. A value that fits prints with no such span.
+#[test]
+fn a_shortened_title_block_value_searches_as_the_whole_value() {
+    let name = "W".repeat(120);
+    let (_, _, contents) = title_block(&name, None);
+    assert!(contents.contains(&actual_text(&name)), "{contents}");
+    assert!(!title_block("Power", None).2.contains("/ActualText"));
+}
+
+/// A Title whose markup is left unmatched once reduced to its visible characters is shortened as
+/// those literal characters print, so the printed prefix and ellipsis stay inside the block.
+#[test]
+fn a_shortened_title_with_markup_is_measured_as_printed() {
+    let title = format!("~{{_}}{{{}}}", "i".repeat(300));
+    let ([(text, size, inside), _], _, contents) = title_block("Power", Some(&title));
+    assert!(text.starts_with("_{iii") && text.ends_with('…') && inside, "{text} at {size} mm");
+    assert!((size - 2.1).abs() < 1e-3, "{text} at {size} mm");
+    assert!(contents.contains(&actual_text(&format!("_{{{}}}", "i".repeat(300)))));
+}
+
+/// A multiline Title is measured by its widest printed line: line breaks and the trailing empty
+/// lines the writer skips take no room, so lines that fit keep the template's size.
+#[test]
+fn a_multiline_title_that_fits_keeps_its_size() {
+    let title = format!("{}\nSecond line{}", "W".repeat(20), "\n".repeat(100));
+    let ([(text, size, inside), _], runs, contents) = title_block("Power", Some(&title));
+    assert!(text == "W".repeat(20) && (size - 3.5).abs() < 1e-3 && inside, "{text} at {size} mm");
+    assert!(runs.iter().any(|(text, _, size)| text == "Second line" && (size / MM - 3.5).abs() < 1e-3), "{runs:?}");
+    assert!(!contents.contains("/ActualText"));
 }
 
 /// The sheet Title that refers to a part prints the variant's value, as the part's own Value field

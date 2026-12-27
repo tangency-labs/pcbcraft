@@ -190,19 +190,24 @@ pub struct Fitted {
     pub size_nm: i64,
     /// What to print.
     pub text: String,
-    /// Whether `text` was shortened. A shortened text is plain characters: markup in the original
-    /// is reduced to its visible characters.
+    /// Whether `text` was shortened, and so is to print as literal characters: markup in the
+    /// original is reduced to its visible characters, and lines too wide end with the ellipsis.
     pub shortened: bool,
 }
 
 impl FrameText {
-    /// Fit the text into [`Self::room_nm`], with `measure(size_nm, text)` giving the printed width
-    /// in nanometres in the caller's font. A text that fits, or that has no room, keeps its size
-    /// and characters. A wider text prints smaller, down to 60 % of its size or 1 mm, whichever is
-    /// larger but no larger than its size. A text still too wide at that size keeps as many leading
-    /// characters as fit followed by `ellipsis`, without trailing spaces before it; when not even
-    /// one character fits, the ellipsis alone. Errors from `measure` are returned unchanged.
-    pub fn fit<E>(&self, ellipsis: &str, mut measure: impl FnMut(i64, &str) -> Result<i64, E>) -> Result<Fitted, E> {
+    /// Fit the text into [`Self::room_nm`], with `measure(size_nm, text, literal)` giving the
+    /// printed width in nanometres in the caller's font: of `text` as typed when `literal` is
+    /// false, or of its characters without reading markup when true, as a shortened text prints.
+    /// Either is the width of the widest printed line, so line breaks and empty lines take no room.
+    ///
+    /// A text that fits, or that has no room, keeps its size and characters. A wider text prints
+    /// smaller, down to 60 % of its size or 1 mm, whichever is larger but no larger than its size.
+    /// A text still too wide at that size is shortened line by line: lines that fit stay whole,
+    /// and each wider line keeps as many leading characters as fit followed by `ellipsis`, without
+    /// trailing spaces before it; when not even one character fits, the ellipsis alone. Empty
+    /// lines after the last printed one are dropped. Errors from `measure` are returned unchanged.
+    pub fn fit<E>(&self, ellipsis: &str, mut measure: impl FnMut(i64, &str, bool) -> Result<i64, E>) -> Result<Fitted, E> {
         let kept = |size_nm| Fitted { size_nm, text: self.text.clone(), shortened: false };
         let Some(room) = self.room_nm else { return Ok(kept(self.size_nm)) };
         let mut size = self.size_nm;
@@ -210,7 +215,7 @@ impl FrameText {
         // Measured widths need not scale exactly with size, as they are rounded up, so a size
         // just over the room takes another, smaller step.
         for _ in 0..3 {
-            let width = measure(size, &self.text)?;
+            let width = measure(size, &self.text, false)?;
             if width <= room {
                 return Ok(kept(size));
             }
@@ -219,25 +224,43 @@ impl FrameText {
             }
             size = ((i128::from(size) * i128::from(room) / i128::from(width)) as i64).min(size - 1).max(floor);
         }
-        let plain = if pcbcraft_text::has_markup(&self.text) {
+        let plain: String = if pcbcraft_text::has_markup(&self.text) {
             pcbcraft_text::runs(&self.text).iter().map(|run| run.text).collect()
         } else {
             self.text.clone()
         };
-        let ends: Vec<usize> = plain.char_indices().map(|(at, _)| at).collect();
-        let shortened = |count: usize| format!("{}{ellipsis}", plain[..ends.get(count).copied().unwrap_or(plain.len())].trim_end());
-        // The most leading characters that fit with the ellipsis; widths grow with the count.
-        let (mut fits, mut too_many) = (0, ends.len());
-        while too_many - fits > 1 {
-            let middle = fits + (too_many - fits) / 2;
-            if measure(floor, &shortened(middle))? <= room {
-                fits = middle;
+        let mut lines = Vec::new();
+        for line in plain.lines() {
+            lines.push(if measure(floor, line, true)? <= room {
+                line.to_owned()
             } else {
-                too_many = middle;
-            }
+                shorten_line(line, ellipsis, |text| measure(floor, text, true).map(|width| width <= room))?
+            });
         }
-        Ok(Fitted { size_nm: floor, text: shortened(fits), shortened: true })
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        Ok(Fitted { size_nm: floor, text: lines.join("\n"), shortened: true })
     }
+}
+
+/// `line`'s most leading characters for which `fits` holds with `ellipsis` after them, trailing
+/// spaces before the ellipsis dropped; the ellipsis alone when not even one character fits.
+/// `fits` must hold for a prefix whenever it holds for a longer one.
+fn shorten_line<E>(line: &str, ellipsis: &str, mut fits: impl FnMut(&str) -> Result<bool, E>) -> Result<String, E> {
+    let ends: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+    let shortened = |count: usize| format!("{}{ellipsis}", line[..ends.get(count).copied().unwrap_or(line.len())].trim_end());
+    // The most leading characters that fit with the ellipsis; widths grow with the count.
+    let (mut fitting, mut too_many) = (0, ends.len());
+    while too_many - fitting > 1 {
+        let middle = fitting + (too_many - fitting) / 2;
+        if fits(&shortened(middle))? {
+            fitting = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    Ok(shortened(fitting))
 }
 
 /// Read and check a template document. Errors name the first problem found.

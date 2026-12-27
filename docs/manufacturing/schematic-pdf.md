@@ -84,8 +84,10 @@ retaining their original search text.
 
 A title-block value too wide for its cell in this face, such as a long sheet
 name, prints smaller, down to 60 % of the template's size (at least 1 mm). Past
-that it is cut short and ends with `…`. A cell ends at the next ruled line or
-the next text on its row. Zone markers keep their size.
+that it is cut short and ends with `…`. A value on several lines is measured
+by its widest line, and only the lines too wide are cut. A shortened value
+still searches and copies as the whole value. A cell ends at the next ruled
+line or the next text on its row. Zone markers keep their size.
 
 ## Fitted parts and variants
 
