@@ -1902,6 +1902,90 @@ fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
     }
 }
 
+/// A gesture via touching its own pad and an unlocked track of another net leaves the track to
+/// the shove modes: the track adds no net to the via, so the pad is not taken for a short and
+/// the via is not refused up front, while Walkaround refuses it (#1927).
+#[test]
+fn a_movable_foreign_track_does_not_make_the_via_pad_a_short() {
+    let mut s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (own, other) = (pad(&s, "footprint-8", "2"), pad(&s, "footprint-8", "1"));
+    let q = query(&s);
+    let contour = |name: &str| q.objects().iter().find(|o| o.name == name).unwrap().contour.clone();
+    let (own_pad, other_pad) = (contour("footprint-8:2"), contour("footprint-8:1"));
+    let clearance = q.authority().rules().values.clearance_nm as f64;
+    // A net-1 track from the other pad runs above the own pad at the rule's clearance plus 0.05 mm.
+    let mut y = own.y_nm;
+    while Contour::capsule(p(other.x_nm, y), p(own.x_nm + 2_000_000, y), WIDTH as f64 / 2.).gap(&own_pad) < clearance + 50_000. {
+        y += 10_000;
+    }
+    add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[other, p(other.x_nm, y), p(own.x_nm + 2_000_000, y)]}));
+    let q = query(&s);
+    let track = Contour::capsule(p(other.x_nm, y), p(own.x_nm + 2_000_000, y), WIDTH as f64 / 2.);
+    // A via right of the own pad's centre that reaches both the pad and the track.
+    let at = p(own.x_nm + 300_000, (own.y_nm + y) / 2);
+    let radius = (y - own.y_nm) as f64 / 2. + 50_000.;
+    let via = Contour::capsule(at, at, radius);
+    assert!(via.gap(&own_pad) < 0. && via.gap(&track) < 0., "via must touch the pad and the track");
+    assert!(via.gap(&other_pad) >= clearance, "via must clear the other pad");
+    for mode in [Mode::Walkaround, Mode::Shove, Mode::ShoveVias] {
+        let mut req = request(&s, at, p(at.x_nm, at.y_nm - 3_000_000));
+        req.mode = mode;
+        req.layer = back;
+        req.origin = Some((own, front));
+        req.fixed = vec![
+            FixedCopper::Segment { start: own, end: at, layer: front, width_nm: WIDTH },
+            FixedCopper::Via { at, diameter_nm: 2 * radius as i64 },
+        ];
+        let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+        // Walkaround cannot move the track, so the via joining two nets is refused up front.
+        assert_eq!(result.start_blocked, mode == Mode::Walkaround, "{mode:?}: {result:?}");
+    }
+}
+
+/// A gesture that starts in free space joins a net through an earlier piece; a later via may
+/// then sit within clearance of copper on that net without touching it, in every mode (#1927).
+#[test]
+fn a_later_gesture_via_keeps_the_net_an_earlier_piece_joined() {
+    let s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let q = query(&s);
+    let contour = |name: &str| q.objects().iter().find(|o| o.name == name).unwrap().contour.clone();
+    // Both pads are on net 0; the gesture starts in free space below the first.
+    let (first, second) = (pad(&s, "footprint-8", "2"), pad(&s, "footprint-11", "2"));
+    let second_pad = contour("footprint-11:2");
+    const VIA: i64 = 600_000;
+    let mut x = second.x_nm;
+    let late = loop {
+        x += 1_000;
+        let at = p(x, second.y_nm);
+        if Contour::capsule(at, at, VIA as f64 / 2.).gap(&second_pad) >= 100_000. {
+            break at;
+        }
+    };
+    let start = p(first.x_nm, first.y_nm - 2_000_000);
+    for (joined, mode) in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias].into_iter().flat_map(|mode| [(true, mode), (false, mode)])
+    {
+        // Joined: the front segment ends on the first pad. Not joined: it stops short of it.
+        let early = if joined { first } else { p(first.x_nm, first.y_nm - 1_000_000) };
+        let mut req = request(&s, late, p(late.x_nm, late.y_nm - 3_000_000));
+        req.mode = mode;
+        req.layer = back;
+        req.origin = Some((start, front));
+        req.fixed = vec![
+            FixedCopper::Segment { start, end: early, layer: front, width_nm: WIDTH },
+            FixedCopper::Via { at: early, diameter_nm: VIA },
+            FixedCopper::Segment { start: early, end: late, layer: back, width_nm: WIDTH },
+            FixedCopper::Via { at: late, diameter_nm: VIA },
+        ];
+        let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+        assert_eq!(result.start_blocked, !joined, "{mode:?} joined {joined}: {result:?}");
+        if !joined {
+            assert_eq!(result.start_blocker.as_deref(), Some("footprint-11:2"), "{mode:?}");
+        }
+    }
+}
+
 /// A gesture via dropped on a net-tie member pad may overlap the tie's bridge: the pad it starts
 /// from proves the via's net is a member, as candidate validation accepts, so the walking modes
 /// reach while a via touching only the bridge stays refused (#1927). The shove planner checks the

@@ -915,6 +915,14 @@ fn shove_displaces_a_movable_neighbor_of_a_gesture_via() {
             assert!(!plan.start_blocked, "{mode:?}: {plan:?}");
             assert_eq!(plan.outcome, Outcome::Reached, "{mode:?}: {plan:?}");
             assert!(plan.replacements.iter().any(|replacement| replacement.track == id), "{mode:?}: {plan:?}");
+            // The pushed track keeps the rule's clearance from the via.
+            let clearance = query(&s).authority().rules().values.clearance_nm as f64;
+            let via_copper = Contour::capsule(via, via, 300_000.);
+            for replacement in plan.replacements.iter().filter(|replacement| replacement.track == id) {
+                for leg in replacement.points.windows(2) {
+                    assert!(Contour::capsule(leg[0], leg[1], 125_000.).gap(&via_copper) >= clearance, "{mode:?}: {replacement:?}");
+                }
+            }
         } else {
             assert!(plan.start_blocked, "{mode:?} locked {locked}: {plan:?}");
             assert_eq!(plan.points, vec![via], "{mode:?}");

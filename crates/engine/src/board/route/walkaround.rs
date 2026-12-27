@@ -488,8 +488,10 @@ impl<'a> Walker<'a> {
     /// leg: a contact it does not approve blocks. The via replaces no copper, so unlike a leg
     /// probe it keeps the pickup contact: a via on a tie's member pad thereby proves that pad's
     /// net and may touch the bridge, while a via touching only the bridge stays refused.
-    /// Copper for which `may_move` holds is left to the caller's solver, which may displace it
-    /// and validates the final placement itself.
+    /// Copper for which `may_move` holds is left out of the probe entirely, so it adds no net to
+    /// the via; the caller's solver may displace it and validates the final placement itself.
+    /// Nets the gesture joins accumulate in order: a fixed segment or via touching copper adds
+    /// that copper's nets for every later via.
     ///
     /// # Errors
     ///
@@ -499,8 +501,22 @@ impl<'a> Walker<'a> {
             let view = self.query.authority().view().ok_or_else(|| Stop::Failed(CommandError::Unavailable("Board unavailable.".into())))?;
             view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect()
         };
+        let mut gesture: BTreeSet<usize> = self.route_nets.iter().copied().collect();
         for piece in &request.fixed {
-            let super::FixedCopper::Via { at, diameter_nm } = *piece else { continue };
+            let (at, diameter_nm) = match *piece {
+                super::FixedCopper::Via { at, diameter_nm } => (at, diameter_nm),
+                super::FixedCopper::Segment { start, end, layer, width_nm } => {
+                    // A segment changes no clearance here, but the nets it touches join the gesture.
+                    let Ok(shape) = Contour::segment(start, end, width_nm) else { continue };
+                    for index in self.query.candidates(&shape, &[layer]).map_err(Stop::Failed)? {
+                        let object = &self.query[index];
+                        if !may_move(index) && !object.mechanical && object.contour.gap(&shape) <= 0. {
+                            gesture.extend(object.intended_nets.iter().copied());
+                        }
+                    }
+                    continue;
+                }
+            };
             super::search::yield_unit().await;
             if self.probes >= self.budget {
                 return Err(Stop::Exhausted);
@@ -509,19 +525,17 @@ impl<'a> Walker<'a> {
             self.progress.store(self.probes, std::sync::atomic::Ordering::Relaxed);
             let contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
             let mut batch = RouteBatch::default();
-            let results = self.query.probe_membership_batched(&contour, &copper, &self.route_nets, None, &mut batch).await.map_err(Stop::Failed)?;
+            let nets: Vec<usize> = gesture.iter().copied().collect();
+            let results = self.query.probe_membership_batched_without(&contour, &copper, &nets, may_move, &mut batch).await.map_err(Stop::Failed)?;
             let objects = self.query;
-            // The nets the via joins: the route's own and those of copper it touches.
-            let mut own: BTreeSet<usize> = self.route_nets.iter().copied().collect();
+            // The nets the via joins: the gesture's so far and those of copper it touches.
+            let mut own = gesture.clone();
             for decision in results.decisions.iter().filter(|decision| decision.touches && !decision.conflicting_nets) {
                 own.extend(objects[decision.second].intended_nets.iter().copied());
             }
             let mut blockers = Vec::new();
             for decision in &results.decisions {
                 batch.visit().await;
-                if may_move(decision.second) {
-                    continue;
-                }
                 let object = &objects[decision.second];
                 let shares_net = !object.intended_nets.is_empty() && object.intended_nets.iter().all(|net| own.contains(net));
                 let violation = if objects.is_tie_bridge(decision.second) {
@@ -543,6 +557,7 @@ impl<'a> Walker<'a> {
             let baseline = self.query.authority().rules().values;
             let rules = results.probe_rules.as_ref().map_or(baseline, |rules| rules.hard_values(baseline));
             if blockers.is_empty() && self.outline.allows_copper(&contour, rules.edge_clearance_nm) {
+                gesture = own;
                 continue;
             }
             let blocker = self.named_blocker(&blockers);
