@@ -1768,28 +1768,27 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
         app.views.active.board.pour_inspector.set_open(true);
         app.views.active.board.pour_inspector.islands_expanded = true;
     }
-    let mut win_width = 1280.0_f32;
-    h.set_size(egui::vec2(win_width, 820.0));
-    h.run();
-    let full_canvas = h.state().views.active.camera.painted_rect().expect("painted canvas");
-    let full_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(full_canvas, &h.state().views.active.canvas_cards);
-    win_width -= 3.0 * (full_uncovered.width() - 2.0);
-
     for mirrored in [false, true] {
         h.state_mut().views.active.camera.set_mirrored(mirrored);
+        let (mut lo, mut hi) = (400.0_f32, 1600.0_f32);
         let mut strip_uncovered = egui::Rect::NOTHING;
-        for _ in 0..6 {
-            h.set_size(egui::vec2(win_width, 820.0));
+        for _ in 0..14 {
+            let mid = (lo + hi) * 0.5;
+            h.set_size(egui::vec2(mid, 820.0));
             h.run();
             let strip_canvas = h.state().views.active.camera.painted_rect().expect("strip canvas");
             strip_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(strip_canvas, &h.state().views.active.canvas_cards);
-            if strip_uncovered.is_positive() && strip_uncovered.width() <= 3.5 {
+            if strip_uncovered.is_positive() && strip_uncovered.width() <= 3.0 {
                 break;
             }
-            win_width += 3.0 * (2.0 - strip_uncovered.width());
+            if strip_uncovered.width() < 2.0 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
         assert!(
-            strip_uncovered.is_positive() && strip_uncovered.width() <= 3.5,
+            strip_uncovered.is_positive() && strip_uncovered.width() <= 3.0,
             "expected a positive ~2-point clear strip beside Pour Inspector, got {strip_uncovered:?} (cards={:?})",
             h.state().views.active.canvas_cards
         );
