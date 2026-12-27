@@ -1208,11 +1208,9 @@ impl Drc {
                         action = Action::Page { trail };
                     }
                 });
-                if close || !matches!(action, Action::None | Action::Focus { .. }) {
-                    self.reveal = None;
-                } else if scroll_to.is_none()
-                    && self.reveal.is_some_and(|reveal| reveal.awaiting_focus || self.waiting || self.focus != Some(reveal.index))
-                {
+                let stale_reveal = scroll_to.is_none()
+                    && self.reveal.is_some_and(|reveal| reveal.awaiting_focus || self.waiting || self.focus != Some(reveal.index));
+                if close || stale_reveal || !matches!(action, Action::None | Action::Focus { .. }) {
                     self.reveal = None;
                 }
                 // Keep the controls still when a new selection replaces a framing hint.
