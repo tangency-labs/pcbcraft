@@ -62,6 +62,9 @@ A selection can hold both conductors of a [differential pair](../formats/net-reg
 Where they bend in parallel at a constant pitch, both get arcs around one
 centre. The inner conductor gets the requested radius and the outer one
 that radius plus the pitch, so the gap stays the same through the bend.
+Arc ends are whole nanometres; on a pair they round away from the partner,
+so neither the arcs nor the legs between bends come closer than the sharp
+pair did, and a pair at exactly the clearance still passes the design check.
 When several corners could match, the pairing that keeps the farthest partners
 closest together is used. The radius does not change the pairing: when it does not
 fit those partners, the request is refused with `radius_does_not_fit`. If one
@@ -104,8 +107,8 @@ a message that names the corner in nanometres:
 | --- | --- |
 | `radius_does_not_fit` | A segment is too short for the tangent lengths of its corners. The message gives the largest radius that fits there; for a pair that is the inner radius. |
 | `radius_too_small` | The radius is below half the track width. |
-| `corner_clearance` | An arc would come closer to other copper than the clearance rule allows, where the sharp corner did not. The board and net-class clearance rules apply. |
-| `corner_edge_clearance` | An arc would come closer to the board edge or a cutout than the edge clearance allows, where the sharp corner did not. Each edge is compared with itself. |
+| `corner_clearance` | An arc, or a segment whose shortened end left its line, would come closer to other copper than the clearance rule allows, where the sharp corner did not. It is measured as stored, with whole-nanometre ends, so even a fraction of a nanometre inside the rule is refused and an accepted rounding passes the design check. The board and net-class clearance rules apply. |
+| `corner_edge_clearance` | An arc, or a segment whose shortened end left its line, would come closer to the board edge or a cutout than the edge clearance allows, where the sharp corner did not. Each edge is compared with itself. |
 | `corner_keepout` | An arc would enter a footprint area that forbids tracks. |
 | `arc_too_short` | The corner turns so little that the arc's ends would be less than 2 µm apart, which Gerber export refuses. The message gives a rough radius that would be long enough when one is within the limits; the segments may not have room for it. |
 | `corner_disconnects` | Rounding would drop a contact, such as a pad under the corner or a via beside a segment the arc replaces. |

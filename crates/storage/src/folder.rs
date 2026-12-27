@@ -125,6 +125,11 @@ fn check_archive_source(directory: &Path, owned: &BTreeSet<PathBuf>, directories
 /// Read, recover if needed, and validate a split project folder, also reporting whether reading
 /// normalized a legacy entry point (`project.pc`) or power-marker representation in memory.
 pub fn load_with_upgrade(root: &Path) -> Result<(Documents, bool), String> {
+    load_for_edit(root, None)
+}
+
+/// For an exporting session, verify the raw inventory through the retained directory under the save lock.
+pub(super) fn load_for_edit(root: &Path, binding: Option<&crate::PreviewFolder>) -> Result<(Documents, bool), String> {
     regular_directory(root)?;
     let lock = lock(root, true)?;
     if lock.can_recover {
@@ -132,7 +137,13 @@ pub fn load_with_upgrade(root: &Path) -> Result<(Documents, bool), String> {
     } else {
         require_no_journal(root)?;
     }
-    let raw = read_documents(root, false)?;
+    let mut raw = read_documents(root, false)?;
+    if let Some(folder) = binding {
+        confirm_payloads(&folder.0, &mut raw)?;
+        if !folder.0.matches_path(root).map_err(error)? {
+            return Err("Project folder changed while opening".to_owned());
+        }
+    }
     let documents = readable_documents(raw.clone())?;
     let upgraded = documents != raw;
     if !lock.can_recover {
@@ -157,6 +168,19 @@ pub(super) fn bound_preview(root: &Path) -> Result<(Documents, crate::PreviewFol
     Ok((documents, binding))
 }
 
+/// Decode only bytes obtained from the held root, rejecting any disagreement with the inventory.
+fn confirm_payloads(directory: &crate::bound::Directory, documents: &mut Documents) -> Result<(), String> {
+    let changed = "Project changed while reading its preview.";
+    for (name, bytes) in documents {
+        let confirmed = bound_existing(directory, name)?.ok_or(changed)?;
+        if confirmed != *bytes {
+            return Err(changed.to_owned());
+        }
+        *bytes = confirmed;
+    }
+    Ok(())
+}
+
 /// Check the journal and existing lock around two bounded document reads. Refuse a changed
 /// set rather than retrying, and normalize legacy documents only after comparing raw bytes.
 fn preview_with_reader(
@@ -172,13 +196,7 @@ fn preview_with_reader(
     require_no_journal(root)?;
     let changed = "Project changed while reading its preview.";
     if let Some(directory) = binding {
-        for (name, bytes) in &mut baseline {
-            let confirmed = bound_existing(directory, name)?.ok_or(changed)?;
-            if confirmed != *bytes {
-                return Err(changed.to_owned());
-            }
-            *bytes = confirmed;
-        }
+        confirm_payloads(directory, &mut baseline)?;
     }
     if read(root)? != baseline || binding.is_some_and(|dir| !dir.matches_path(root).unwrap_or(false)) {
         return Err(changed.to_owned());

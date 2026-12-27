@@ -39,7 +39,7 @@ impl Inventory {
                 continue;
             }
             // Each sheet's library digest includes its other symbols.
-            let mut body = entry.item.canonical.clone();
+            let mut body = entry.item.canonical().clone();
             body["library"] = serde_json::Value::Null;
             let digest = Sha256::digest(body.to_string());
             if let Some(first) = seen.get(&digest) {
@@ -145,6 +145,7 @@ impl Inventory {
                     fixed_parameters: BTreeMap::new(),
                     packages: BTreeMap::from([("package".into(), package)]),
                     terminal_ratings: BTreeMap::new(),
+                    capacitor_polarity: None,
                     description: None,
                     keywords: vec![],
                     links: vec![],

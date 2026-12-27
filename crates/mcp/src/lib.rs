@@ -19,14 +19,14 @@ pub mod timing;
 mod tools;
 
 pub use backend::{
-    Backend, COMPARE_BOARD, Catalog, Headless, ProjectVersions, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject, VERSIONS,
-    WINDOW_NAMESPACES, is_window_command,
+    Backend, COMPARE_BOARD, COMPARE_DESIGN, Catalog, Headless, ProjectVersions, RESTORE_VERSION, ReadCopy, SAVE, SAVE_AS, Save, SaveAs, SavedProject,
+    VERSIONS, WINDOW_NAMESPACES, is_window_command,
 };
 pub use compact::{COMPACT_LIST_BUDGET, compact_list_commands};
 pub use failure::Failure;
 pub use server::{PROTOCOL_VERSION, SUPPORTED_VERSIONS, Server};
 pub use timing::{TIMING_ENV, TimingSink};
-pub use tools::{MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
+pub use tools::{EXECUTE_BATCH, MAX_BATCH_STEPS, MAX_DESCRIBE_COMMANDS, call_tool, tool_definitions};
 
 /// Recognize the explicit native I/O mode so editor hosts can defer it off the UI thread and
 /// apply their endpoint's permission and cancellation policy before any path is read.

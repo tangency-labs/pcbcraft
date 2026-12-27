@@ -67,7 +67,7 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
         }
     }
     let role = role.ok_or("Drill plating is unspecified")?;
-    if function.is_some_and(|function| function != role) {
+    if function.is_some_and(|(function, _)| function != role) {
         return Err("XNC drill file function disagrees with the TYPE plating declaration".into());
     }
     if !format || !metric || lines.next() != Some("G90") || lines.next() != Some("G05") {
@@ -108,22 +108,29 @@ pub(super) fn read(text: &str, budget: &mut usize) -> Result<(Layer, CoordinateF
     if lines.any(|line| !line.trim().is_empty()) {
         return Err("Unexpected records after Excellon end".into());
     }
-    let layer = Layer { name: String::new(), role, copper: None, marks, tools: tools.into_values().collect(), pads: Vec::new() };
+    let drilled = function.and_then(|(_, span)| span);
+    let layer = Layer { name: String::new(), role, copper: None, drilled, marks, tools: tools.into_values().collect(), pads: Vec::new() };
     Ok((layer, frame.unwrap_or(CoordinateFrame::Legacy)))
 }
 
-/// Recognize the writer's drill and rout through-hole file functions, including the copper layer span.
-fn file_function(value: &str) -> Result<LayerRole, String> {
+/// Recognize the writer's drill file functions with their copper layer span: through holes from
+/// layer 1, and plated blind or buried via holes between any two layers. The span is returned only
+/// for blind and buried holes; through holes join every copper layer.
+fn file_function(value: &str) -> Result<(LayerRole, Option<[u8; 2]>), String> {
     let fields: Vec<_> = value.splitn(5, ',').collect();
-    let [plating, "1", last, kind] = fields.as_slice() else {
+    let [plating, first, last, kind] = fields.as_slice() else {
         return Err("Unsupported XNC drill file function".into());
     };
-    if !last.parse::<u8>().is_ok_and(|layer| (1..=64).contains(&layer)) {
+    let layer = |text: &str| text.parse::<u8>().ok().filter(|layer| (1..=64).contains(layer));
+    let (Some(first), Some(last)) = (layer(first), layer(last)) else {
         return Err("Invalid XNC drill file function layer span".into());
-    }
+    };
     match (*plating, *kind) {
-        ("Plated", "PTH") => Ok(LayerRole::PlatedDrill),
-        ("NonPlated", "NPTH") => Ok(LayerRole::NonPlatedDrill),
+        ("Plated", "PTH") | ("NonPlated", "NPTH") if first != 1 => Err("Invalid XNC drill file function layer span".into()),
+        ("Plated", "Blind" | "Buried") if first >= last => Err("Invalid XNC drill file function layer span".into()),
+        ("Plated", "PTH") => Ok((LayerRole::PlatedDrill, None)),
+        ("Plated", "Blind" | "Buried") => Ok((LayerRole::PlatedDrill, Some([first, last]))),
+        ("NonPlated", "NPTH") => Ok((LayerRole::NonPlatedDrill, None)),
         _ => Err("Unsupported XNC drill file function".into()),
     }
 }
