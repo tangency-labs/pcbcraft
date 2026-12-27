@@ -483,7 +483,9 @@ impl<'a> Walker<'a> {
     /// the start blocker; `None` when every fixed via is legal. Each via is probed on every
     /// copper layer, so front-only copper near a via counts even while the route continues on
     /// the back. Copper the via touches without joining distinct nets is a contact, not an
-    /// obstacle, and copper on the route's or those contacts' nets needs no clearance.
+    /// obstacle, and copper on the route's or those contacts' nets, or in the pickup's own
+    /// islands (even without a net), needs no clearance. A net-tie bridge is judged as for any
+    /// leg: a contact it does not approve blocks.
     ///
     /// # Errors
     ///
@@ -519,9 +521,18 @@ impl<'a> Walker<'a> {
                 batch.visit().await;
                 let object = &objects[decision.second];
                 let shares_net = !object.intended_nets.is_empty() && object.intended_nets.iter().all(|net| own.contains(net));
-                let violation = decision.conflicting_nets
-                    || (object.mechanical && decision.clearance_violation)
-                    || (!object.mechanical && !decision.touches && !shares_net && decision.gap_nm < decision.clearance_nm as f64);
+                let violation = if objects.is_tie_bridge(decision.second) {
+                    // As for any leg: an unapproved net-tie bridge contact blocks in every mode.
+                    decision.clearance_violation || decision.conflicting_nets
+                } else {
+                    decision.conflicting_nets
+                        || (object.mechanical && decision.clearance_violation)
+                        || (!object.mechanical
+                            && !decision.touches
+                            && !shares_net
+                            && !self.own_islands.contains(&object.island)
+                            && decision.gap_nm < decision.clearance_nm as f64)
+                };
                 if violation {
                     blockers.push((decision.second, decision.clearance_nm));
                 }

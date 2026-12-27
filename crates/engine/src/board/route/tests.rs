@@ -1823,6 +1823,71 @@ fn a_fixed_via_too_close_to_front_copper_blocks_every_mode_alike() {
     }
 }
 
+/// A gesture via touching a net-tie bridge it does not belong to is refused in every mode, as a
+/// leg touching it would be; the same via clear of the bridge lets every mode go on (#1927).
+#[test]
+fn a_fixed_via_touching_a_net_tie_bridge_blocks_every_mode() {
+    let mut s = crate::board::track::preparation::tests::tie_bridge_fixture();
+    outline(&mut s);
+    let layers = copper_layers(&s);
+    let (front, back) = (layers[0], layers[1]);
+    let q = query(&s);
+    let at = view(&s).footprints().next().unwrap().position;
+    const VIA: i64 = 400_000;
+    let start = p(at.x_nm, at.y_nm + 1_000_000);
+    // The bridge spans ±0.1 mm about the footprint: 0.25 mm up the via overlaps it, 0.5 mm clears it.
+    for (rise, legal) in [(250_000, false), (500_000, true)] {
+        let via = p(at.x_nm, at.y_nm + rise);
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+            let mut req = request(&s, via, start);
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((start, front));
+            req.fixed = vec![FixedCopper::Segment { start, end: via, layer: front, width_nm: WIDTH }, FixedCopper::Via { at: via, diameter_nm: VIA }];
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(result.start_blocked, !legal, "{mode:?} at {rise}: {result:?}");
+            if !legal {
+                assert_eq!(result.points, vec![via], "{mode:?}");
+            }
+        }
+    }
+}
+
+/// A gesture via near another segment of the pickup's own no-net island is legal in every mode,
+/// as it is for ordinary legs; the same gap to a separate no-net track still blocks (#1927).
+#[test]
+fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
+    for joined in [true, false] {
+        let mut s = Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        add(&mut s, INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+        outline_square(&mut s, 0, 0, 10);
+        let layers = copper_layers(&s);
+        let (front, back) = (layers[0], layers[1]);
+        let (a, b, c, d) = (p(5_000_000, 5_000_000), p(7_000_000, 5_000_000), p(7_000_000, 5_600_000), p(5_000_000, 5_600_000));
+        if joined {
+            add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[a, b, c, d]}));
+        } else {
+            add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[a, b]}));
+            add(&mut s, ADD_TRACKS, json!({"layer":front,"width_nm":WIDTH,"points":[c, d]}));
+        }
+        let q = query(&s);
+        // The upper segment's copper is 0.175 mm from the via's, inside the clearance rule.
+        let upper = view(&s).tracks().iter().find(|t| t.start == d || t.end == d).unwrap().id.to_string();
+        let upper = q.objects().iter().find(|o| o.name == upper).unwrap().contour.clone();
+        assert!((174_000. ..176_000.).contains(&Contour::capsule(a, a, 300_000.).gap(&upper)));
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+            let mut req = request(&s, a, p(5_000_000, 2_000_000));
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((a, front));
+            req.fixed = vec![FixedCopper::Via { at: a, diameter_nm: 600_000 }];
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(result.start_blocked, !joined, "{mode:?} joined {joined}: {result:?}");
+        }
+    }
+}
+
 /// A front-only (SMD) pad is no obstacle on back copper. A back probe over its centre meets
 /// nothing of it while a front probe touches it, and a back route runs straight under it in every
 /// mode, also when the route continues from a via it has just placed.
