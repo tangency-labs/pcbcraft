@@ -115,6 +115,95 @@ fn channel_session(locals: &[&str]) -> Session {
     s
 }
 
+/// Sparse value overrides survive renames, row reordering and shared default edits, while
+/// clearing restores the current default and invalid values are rejected.
+#[test]
+fn channel_overrides_follow_identity_and_reset_to_the_current_default() {
+    let mut s = channel_session(&["SIGNAL"]);
+    let p = s.project().unwrap();
+    let plain = p.repeat_sheet(p.sheet_target(), 3).unwrap();
+    let encoded = serde_json::to_value(&plain).unwrap();
+    assert!(encoded["component_instances"].as_array().unwrap().iter().all(|row| row.get("overrides").is_none()));
+    assert_eq!(serde_json::from_value::<Instances>(encoded).unwrap(), plain);
+    let [first, second, third] = &plain.component_instances[..] else { panic!() };
+    let definition = first.definition;
+    let original = p.instance_properties(&plain, first.circuit_use, definition).unwrap();
+    let mut choices = original.overrides;
+    choices.value = Some(original.default.value().to_owned());
+    let pinned = p.with_instance_overrides(&plain, first.circuit_use, definition, choices.clone()).unwrap();
+    assert_ne!(pinned, plain);
+    choices.value = Some("47k".into());
+    let edited = p.with_instance_overrides(&pinned, second.circuit_use, definition, choices.clone()).unwrap();
+    assert!(p.with_instance_overrides(&edited, Uuid::nil(), definition, choices.clone()).is_err());
+    assert!(p.with_instance_overrides(&edited, second.circuit_use, u64::MAX, choices.clone()).is_err());
+    let naming = scheme(DesignatorScheme::Suffix, ChannelLabel::Alpha, "_");
+    let mut renamed = p.rename_channels(&edited, Some(naming)).unwrap().records;
+    renamed.component_instances.reverse();
+    let restored: Instances = serde_json::from_slice(&serde_json::to_vec(&renamed).unwrap()).unwrap();
+    let before = p.instance_netlist(&restored).unwrap();
+    assert_eq!(before.components[1].value, "47k");
+    assert_eq!(before.components[2].value, original.default.value());
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":original.default.id(),"value":"22k"}]}));
+    let p = s.project().unwrap();
+    let after = p.instance_netlist(&restored).unwrap();
+    assert_eq!(before.nets, after.nets);
+    assert_eq!(after.components[0].value, original.default.value());
+    assert_eq!(after.components[1].value, "47k");
+    assert_eq!(after.components[2].value, "22k");
+    let inspected = p.instance_properties(&restored, second.circuit_use, definition).unwrap();
+    assert_eq!(inspected.default.value(), "22k");
+    assert_eq!(inspected.overrides, choices);
+    assert_eq!(inspected.resolved.id(), after.components[1].id);
+    assert_eq!(inspected.resolved.value(), "47k");
+    assert_eq!(p.instance_properties(&restored, third.circuit_use, definition).unwrap().overrides, InstanceOverrides::default());
+    let reset = p.with_instance_overrides(&restored, second.circuit_use, definition, InstanceOverrides::default()).unwrap();
+    assert_eq!(p.instance_netlist(&reset).unwrap().components[1].value, "22k");
+    assert_eq!(p.instance_netlist(&restored).unwrap(), after);
+    for invalid in ["", "bad\nvalue", &"x".repeat(65)] {
+        choices.value = Some(invalid.into());
+        assert!(p.with_instance_overrides(&reset, second.circuit_use, definition, choices.clone()).is_err());
+    }
+    let mut invalid = reset;
+    invalid.component_instances[0].overrides = choices;
+    assert!(p.instance_netlist(&invalid).unwrap_err().contains(&format!("component-{}", third.id)));
+}
+
+/// Power symbols define electrical net connectivity and refuse value overrides on both
+/// editing and netlist/inspection resolution while still allowing stale overrides to reset.
+#[test]
+fn channel_overrides_reject_power_symbols() {
+    let mut s = channel_session(&["SIGNAL"]);
+    let symbol = s.libraries.symbol("power", "gnd", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&symbol).unwrap();
+    apply(
+        &mut s,
+        crate::PLACE_SYMBOL,
+        json!({"library":"power","definition":"gnd","definition_revision":1,"definition_digest":digest,"value":"VCC","x_nm":20_000_000,"y_nm":0}),
+    );
+    let p = s.project().unwrap();
+    let records = p.repeat_sheet(p.sheet_target(), 2).unwrap();
+    let power_rows: Vec<_> =
+        records.component_instances.iter().filter(|row| p.components[&row.definition].definition.power_terminal().is_some()).collect();
+    assert_eq!(power_rows.len(), 2);
+    let resistor_row = records.component_instances.iter().find(|row| p.components[&row.definition].definition.power_terminal().is_none()).unwrap();
+    let mut override_value = InstanceOverrides::default();
+    override_value.value = Some("GND".into());
+    for row in &power_rows {
+        assert_eq!(p.instance_properties(&records, row.circuit_use, row.definition).unwrap().resolved.value(), "VCC");
+        let error = p.with_instance_overrides(&records, row.circuit_use, row.definition, override_value.clone()).unwrap_err();
+        assert!(error.contains("Power symbols"), "{error}");
+    }
+    let added = power_rows[1];
+    let mut tampered = records.clone();
+    tampered.component_instances.iter_mut().find(|row| row.id == added.id).unwrap().overrides = override_value;
+    assert!(p.instance_netlist(&tampered).unwrap_err().contains("Power symbols"));
+    assert!(p.instance_properties(&tampered, added.circuit_use, added.definition).unwrap_err().contains("Power symbols"));
+    assert_eq!(p.instance_properties(&tampered, resistor_row.circuit_use, resistor_row.definition).unwrap().resolved.ordinal, resistor_row.id);
+    let recovered = p.with_instance_overrides(&tampered, added.circuit_use, added.definition, InstanceOverrides::default()).unwrap();
+    let netlist = p.instance_netlist(&recovered).unwrap();
+    assert!(netlist.components.iter().filter(|c| c.kind == crate::netlist::ComponentKind::Power).all(|c| c.value == "VCC"));
+}
+
 /// A scheme with the given designators, label and separator.
 fn scheme(designators: DesignatorScheme, label: ChannelLabel, separator: &str) -> ChannelNaming {
     ChannelNaming { designators, label, separator: separator.into() }
