@@ -8,6 +8,7 @@ use pcbcraft_engine::{
         clipboard::BoardSelection,
         definition::GraphicPurpose,
         drc::{CheckSource, Cursor, FINDING_KINDS, Filter, Kind, Report, Severity, Violation},
+        matching_groups::Member,
         rules::ParallelRun,
         setup::{Layer, LayerPurpose, Side},
         update::TerminalKey,
@@ -53,6 +54,7 @@ struct Identity {
     zone_layer: Option<String>,
     parallel_place: Option<String>,
     parallel_rule: Option<ParallelRun>,
+    matching_group: Option<(Uuid, Option<Member>)>,
     crosses: bool,
     nets: Vec<(String, Vec<TerminalKey>)>,
     detail: Option<String>,
@@ -98,9 +100,7 @@ impl Identity {
             | Kind::UnconnectedUnavailable
             | Kind::SilkscreenUnavailable
             | Kind::MaskSliverUnavailable
-            | Kind::DecouplingUnavailable
-            | Kind::MatchingGroupUnchecked => Some(row.message.clone()),
-            Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew => row.message.split_once(": ").map(|(group, _)| group.to_owned()),
+            | Kind::DecouplingUnavailable => Some(row.message.clone()),
             Kind::AnnularRing => row.message.split_once(" annular ring").map(|(subject, _)| subject.to_owned()),
             _ => None,
         };
@@ -113,6 +113,7 @@ impl Identity {
             zone_layer,
             parallel_place,
             parallel_rule: report.parallel_rule(row),
+            matching_group: row.matching_group(),
             crosses: row.measure.is_some_and(|measure| measure.crosses),
             nets: row.nets.iter().map(|net| (net.name.clone(), net.terminals.clone())).collect(),
             detail,
@@ -156,7 +157,16 @@ struct Bookmark {
 
 impl Bookmark {
     /// Keep looking across pages for the preferred row before settling for the same object.
+    /// Matching-group findings carry a unique `(kind, group_id, member)` identity independent
+    /// of display text or tie position, so the first matching row is exact.
     fn find(&mut self, report: &Report) -> Option<usize> {
+        if let Some(group) = self.identity.matching_group {
+            return report
+                .violations
+                .iter()
+                .position(|row| row.kind == self.identity.kind && row.matching_group() == Some(group))
+                .map(|i| report.offset + i);
+        }
         for (i, row) in report.violations.iter().enumerate() {
             if row.kind != self.identity.kind || row.at != self.identity.at || row.items != self.identity.items {
                 // All rows sharing these fields are contiguous, even across page boundaries.

@@ -392,6 +392,47 @@ fn clearance_land_survives_board_pad_and_class_attribution() {
     }
 }
 
+/// Matching-group navigation metadata must survive rule identification for all three
+/// matching-group kinds without altering the wire JSON or finding fingerprint.
+#[test]
+fn matching_group_origin_survives_identification_without_changing_the_wire_finding() {
+    use crate::board::matching_groups::Member;
+    let group = Uuid::from_u128(41);
+    let net = Member::Net { net: Uuid::from_u128(42) };
+    let pair = Member::Pair { pair: Uuid::from_u128(43) };
+    let rules = Rules::default();
+    let cases = [
+        (Kind::MatchingGroupLength, Some(net), Some(Measure::new(800_000., 500_000)), "matching_groups"),
+        (Kind::MatchingGroupPairSkew, Some(pair), Some(Measure::new(300_000., 100_000)), "matching_groups"),
+        (Kind::MatchingGroupUnchecked, None, None, "implicit"),
+        (Kind::MatchingGroupUnchecked, Some(net), None, "implicit"),
+    ];
+    for (kind, member, measure, source) in cases {
+        let mut base = Violation {
+            origin: Origin::Standard,
+            kind,
+            message: "Matching group \"Bus: A\" (id 00000000-0000-0000-0000-000000000029): net N1".into(),
+            at: Point { x_nm: 0, y_nm: 0 },
+            items: vec!["footprint-1:1".into()],
+            clearance: None,
+            nets: Vec::new(),
+            measure,
+        };
+        let mut other = Violation { origin: Origin::MatchingGroup { group, member }, ..base.clone() };
+        base.identify(rules);
+        other.identify(rules);
+        assert_eq!(base.matching_group(), None);
+        assert_eq!(other.matching_group(), Some((group, member)));
+        assert_eq!(json!(other)["rule_source"], source);
+        assert_eq!(json!(other), json!(base));
+        let mut first = Fingerprint::default();
+        let mut second = Fingerprint::default();
+        first.add(&base);
+        second.add(&other);
+        assert_eq!(first, second);
+    }
+}
+
 /// A stronger class supplies the actual operand while source references retain both the
 /// weaker baseline and exact class revision; a still-stronger request wins pair clearance.
 #[test]
