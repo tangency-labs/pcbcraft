@@ -348,6 +348,7 @@ fn rule_label(rule: &str) -> &'static str {
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
         erc::multiple_net_names::RULE_ID => "Net has more than one name",
+        erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -460,6 +461,12 @@ impl<'a> Rows<'a> {
                 let summary = format!("{label} · {} ({})", rule_label(finding.rule), finding.severity);
                 row(label, summary, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
             }
+            Finding::MissingPull(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} open-collector/emitter pin(s) without a pull resistor (warning)", finding.total_open_pins);
+                let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
         }
     }
 
@@ -525,6 +532,9 @@ impl<'a> Rows<'a> {
         }
         if let Some(check) = report.multiple_net_names() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultipleNetNames(found.clone()))));
+        }
+        if let Some(check) = report.missing_pull() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MissingPull(found.clone()))));
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
@@ -726,7 +736,8 @@ impl PcbApp {
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + polarity.map_or(0, |report| report.findings.len())
                     + ran.multiple_net_names().map_or(0, |report| report.findings.len())
-                    + ratings.map_or(0, |report| report.findings.len());
+                    + ratings.map_or(0, |report| report.findings.len())
+                    + ran.missing_pull().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
