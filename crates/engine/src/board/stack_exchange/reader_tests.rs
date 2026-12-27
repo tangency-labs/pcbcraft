@@ -627,19 +627,21 @@ fn copper_layer_side_conflicts_with_resolved_stack_order_are_refused() {
     let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
 
     // Swapping sequence 1 and 11 puts BOTTOM at position 0 and TOP at the last position.
-    let swapped_outer = xml
-        .replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1)
-        .replacen("sequence=\"11\"", "sequence=\"1\"", 1)
-        .replacen("sequence=\"__TMP__\"", "sequence=\"11\"", 1);
+    let swapped_outer = xml.replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1).replacen("sequence=\"11\"", "sequence=\"1\"", 1).replacen(
+        "sequence=\"__TMP__\"",
+        "sequence=\"11\"",
+        1,
+    );
     assert!(
         matches!(import(setup, &swapped_outer, None), Err(CommandError::InvalidParams(message)) if message.contains("copper layer side contradicts stack order"))
     );
 
     // Swapping sequence 1 and 3 puts an INTERNAL layer at TOP and a TOP layer at INTERNAL.
-    let swapped_internal = xml
-        .replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1)
-        .replacen("sequence=\"3\"", "sequence=\"1\"", 1)
-        .replacen("sequence=\"__TMP__\"", "sequence=\"3\"", 1);
+    let swapped_internal = xml.replacen("sequence=\"1\"", "sequence=\"__TMP__\"", 1).replacen("sequence=\"3\"", "sequence=\"1\"", 1).replacen(
+        "sequence=\"__TMP__\"",
+        "sequence=\"3\"",
+        1,
+    );
     assert!(
         matches!(import(setup, &swapped_internal, None), Err(CommandError::InvalidParams(message)) if message.contains("copper layer side contradicts stack order"))
     );
