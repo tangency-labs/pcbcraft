@@ -839,7 +839,11 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     apply(
         &mut s,
         "project.set_variant_substitution",
-        json!({"variant": variant, "component": component, "substitute": {"library":"parts-demo","definition":"resistor-sub","definition_revision":1,"definition_digest":sub_digest}}),
+        json!({
+            "variant": variant,
+            "component": component,
+            "substitute": {"library":"parts-demo","definition":"resistor-sub","definition_revision":1,"definition_digest":sub_digest}
+        }),
     );
     let saved = documents(&s);
     let format = document_format(&saved[ENTRY_POINT]).unwrap();
@@ -851,11 +855,9 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     let refused = refuse_newer_format(ENTRY_POINT, &format, SIZING_PROJECT_FORMAT).unwrap_err();
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
 
-    for earlier in ["pcbcraft-project/72", "pcbcraft-project/86"] {
-        let mut downgraded = saved.clone();
-        edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!(earlier));
-        assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/87"), "{earlier}");
-    }
+    let mut downgraded = saved.clone();
+    edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/72"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/87"));
 
     // An older project/72 without substitution-only asset bytes remains readable and keeps /72.
     let mut legacy_72 = saved.clone();
@@ -878,6 +880,11 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     let setup = crate::simulation_setup::Configuration { playback_speed: 2.0, ..Default::default() };
     apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet": sheet, "configuration": setup}));
     apply(&mut s, crate::review_comments::ADD, json!({"anchor": {"kind": "sheet", "sheet": sheet}, "body": "Check substitute body"}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name": "Power", "rules": {}}));
+    let project = s.project().unwrap();
+    let target = json!({"kind": "net_class", "project": project.id(), "class": project.net_classes().definitions[0].id});
+    let intent = json!({"allowed_temperature_rise": {"value": "10", "unit": "K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version": 1, "target": target, "intent": intent}));
     let combined = documents(&s);
     let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
     assert_eq!(entry["format"], "pcbcraft-project/87");
@@ -888,12 +895,15 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     assert!(project_owns_variants(&combined[ENTRY_POINT]));
     let combined_open = decode_documents(&combined).unwrap();
     assert_eq!(encode_documents(combined_open).unwrap(), combined);
+    let mut downgraded_86 = combined.clone();
+    edit(&mut downgraded_86, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/86"));
+    assert!(decode_documents(&downgraded_86).unwrap_err().contains("require pcbcraft-project/87"));
 
-    // Clearing the substitution removes the asset and steps the header back to project/79 (owns comments).
+    // Clearing the substitution removes the asset and steps the header back to project/86 (sizing target remains).
     apply(&mut s, "project.set_variant_substitution", json!({"variant": variant, "component": component, "substitute": null}));
     let cleared = documents(&s);
     assert!(!cleared.contains_key(&sub_path));
-    assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/79"));
+    assert_eq!(document_format(&cleared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
 }
 
 /// Each versioned document saved by a newer release is refused as newer before any field or
