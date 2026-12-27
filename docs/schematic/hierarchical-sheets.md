@@ -13,7 +13,8 @@ PCB workspaces, and other panes/windows keep their own document and camera.
 Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
 and enter a name and direction. The label exposes a matching pin on the parent's
 sheet symbol automatically. Placing the child label exactly on a wire end or
-segment connects it without redrawing the wire. At a crossing the label joins
+segment connects it without redrawing the wire, and placing it on a symbol pin, or
+a pin on it, connects that pin as a local label would. At a crossing the label joins
 every wire through its anchor. Draw a wire to the pointed label anchor or parent
 pin with **W**; an ordinary click also starts a wire at an unconnected anchor.
 Parent wires and child wires then belong to one project electrical net. Repeated
@@ -72,6 +73,15 @@ its four corner handles to resize; the opposite corner stays fixed and the
 minimum size leaves room for its pins. Attached wires follow both movement and
 resizing. A gesture commits on release as one undo step; **Esc**, a secondary
 click, focus loss or dropping outside the canvas cancels it.
+
+Moving or resizing a sheet symbol, or moving one of its pins, asks before a pin joins
+another net, as [moving a part does](../editor-guide.md#wires): a pin that lands on a net label
+or on a wire through one, for instance, lists the pair of nets and offers **Join Nets** or
+**Cancel**. A pin landing on a loose unnamed wire or on its own net needs no answer.
+`schematic.move_sheet`, `schematic.resize_sheet` and `schematic.move_sheet_pin` refuse such
+an edit with the same `details.merges`; each entry names the sheet pin in `pin`
+(`{"sheet_pin":"label-N"}`) and `pin_name`, with the child sheet's name as its `part`.
+Repeat the command at the same `expected_revision` with `join_nets: true` to accept.
 
 Drag a hierarchical label from anywhere but its anchor to move it, as a net label; the
 release places it as one undo step, and a drag from its anchor starts a wire.

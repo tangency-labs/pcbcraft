@@ -242,3 +242,27 @@ fn spread_bumps_stay_low_and_cover_the_segment() {
         }
     }
 }
+
+/// The capacity at `amplitude_max_nm` is what the segment holds with every bump at that height:
+/// planning it succeeds in both layouts with full-height bumps, and a micrometre more is refused.
+#[test]
+fn capacity_is_the_most_the_segment_holds_at_full_height() {
+    for height in [600_000, 1_000_000, 1_500_000] {
+        let mut full = spec(0);
+        full.amplitude_max_nm = height;
+        let most = capacity(&full).unwrap();
+        for layout in [Layout::Spread, Layout::Packed] {
+            let mut at = full;
+            at.add_nm = most;
+            at.layout = layout;
+            let meander = plan(&at).unwrap();
+            assert_eq!(meander.amplitude_nm, (height, height), "{height} {layout:?}");
+            assert!((meander.added_nm - most as f64).abs() <= 1., "{height} {layout:?}");
+            at.add_nm = most + 1_000;
+            assert!(plan(&at).unwrap_err().contains("holds at most"), "{height} {layout:?}: a micrometre more fits");
+        }
+    }
+    let mut short = spec(0);
+    short.end.x_nm = 1_500_000;
+    assert!(capacity(&short).unwrap_err().contains("one bump needs at least"));
+}

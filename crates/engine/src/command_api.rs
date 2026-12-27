@@ -270,6 +270,9 @@ const RESTRICTIONS: &[&str] = &["pattern", "format", "const", "multipleOf"];
 ///   is compatible when one alternative names only old required parameters and every other one
 ///   requires a parameter the old schema refused, so each old call matches exactly one (see
 ///   `is_exclusive_required_one_of`).
+/// - an `anyOf` added where none was is compatible when one alternative is only a non-empty
+///   `required` list naming parameters the old schema already required: every old call matches
+///   that alternative (see `is_covering_required_any_of`).
 /// - wrapping a typed schema without `default` in a pure `oneOf` that keeps the old schema verbatim
 ///   as one arm and adds only arms with disjoint JSON `type`s (`integer` overlapping `number`) is
 ///   compatible, because every old value matches that one arm and no other (see
@@ -367,12 +370,14 @@ fn schema(walk: &mut Walk, path: &str, old: &Value, new: &Value) {
     let compatible_if_then = is_disjoint_if_then(old_object, new_object, closed);
     let compatible_all_of = is_disjoint_all_of(old_object, new_object, closed);
     let compatible_one_of = is_exclusive_required_one_of(old_object, new_object, closed);
+    let compatible_any_of = is_covering_required_any_of(old_object, new_object);
     for key in old_object.keys().chain(new_object.keys()).collect::<BTreeSet<_>>() {
         let (before, after) = (old_object.get(key), new_object.get(key));
         if before != after {
             if (compatible_if_then && matches!(key.as_str(), "if" | "then"))
                 || (compatible_all_of && key == "allOf")
                 || (compatible_one_of && key == "oneOf")
+                || (compatible_any_of && key == "anyOf")
             {
                 walk.push(false, &format!("{path}.{key}"), format!("changed from {} to {}", shown(before), shown(after)));
             } else {
@@ -426,6 +431,27 @@ fn is_disjoint_all_of(old: &Map<String, Value>, new: &Map<String, Value>, closed
         let Some(entry) = entry.as_object() else { return false };
         let Some(if_obj) = entry.get("if").and_then(Value::as_object) else { return false };
         entry.len() == 2 && entry.contains_key("then") && is_disjoint_guard(old, if_obj, closed)
+    })
+}
+
+/// An `anyOf` added where the old schema had none accepts every old call when one of its
+/// alternatives is only a non-empty `required` list of names the old schema already required:
+/// every value the old schema accepted has those names (or is not an object, which `required`
+/// does not constrain), so it matches that alternative. Returns `false` otherwise, leaving the
+/// change to the general `anyOf` rule.
+fn is_covering_required_any_of(old: &Map<String, Value>, new: &Map<String, Value>) -> bool {
+    if old.contains_key("anyOf") {
+        return false;
+    }
+    let Some(alternatives) = new.get("anyOf").and_then(Value::as_array) else { return false };
+    let old_required: Vec<&str> =
+        old.get("required").and_then(Value::as_array).map_or_else(Vec::new, |names| names.iter().filter_map(Value::as_str).collect());
+    alternatives.iter().any(|alternative| {
+        let Some(alternative) = alternative.as_object().filter(|alternative| alternative.len() == 1) else { return false };
+        alternative
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|names| !names.is_empty() && names.iter().all(|name| name.as_str().is_some_and(|name| old_required.contains(&name))))
     })
 }
 
