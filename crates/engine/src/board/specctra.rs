@@ -20,6 +20,7 @@ use crate::{CommandError, Session, net_classes::Property, schematic::Point};
 use pcbcraft_geometry::planar::Edge;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -136,10 +137,33 @@ fn grid(point: [f64; 2]) -> Point {
     Point { x_nm: point[0].round() as i64, y_nm: point[1].round() as i64 }
 }
 
+/// Outline convex copper, given as its `core` corners grown by `radius`, with straight lines.
+/// Some routers ignore a polygon's aperture width, so the outline itself must cover the copper.
+/// It passes a round corner by at most 8.5 % of `radius`. The core needs three or more corners.
+fn tangent_outline(core: &[Point], radius: f64) -> Vec<Point> {
+    let heading = |from: Point, to: Point| ((to.y_nm - from.y_nm) as f64).atan2((to.x_nm - from.x_nm) as f64);
+    let outward = if doubled_area(core) > 0 { -FRAC_PI_2 } else { FRAC_PI_2 };
+    let mut outline = Vec::with_capacity(2 * core.len());
+    for (i, &corner) in core.iter().enumerate() {
+        let arriving = heading(core[(i + core.len() - 1) % core.len()], corner);
+        let leaving = heading(corner, core[(i + 1) % core.len()]);
+        let turn = (leaving - arriving + PI).rem_euclid(TAU) - PI;
+        // One vertex per 45 degrees. The slack absorbs the rounding of the corners to nanometres.
+        let vertices = (turn.abs() / FRAC_PI_4 - 0.01).ceil().max(1.);
+        let step = turn / vertices;
+        let reach = radius / (step / 2.).cos();
+        outline.extend((0..vertices as usize).map(|vertex| {
+            let angle = arriving + outward + step * (vertex as f64 + 0.5);
+            grid([corner.x_nm as f64 + reach * angle.cos(), corner.y_nm as f64 + reach * angle.sin()])
+        }));
+    }
+    outline
+}
+
 /// Write one copper land as a Specctra shape on `layer`, relative to its pin at `pin`.
 /// Circles, axis-aligned rectangles and ovals use `circle`, `rect` and `path`; rotated
-/// rectangles, polygons, rounded rectangles (their core with the corner diameter as the
-/// polygon's aperture) and straight-edged analytic lands use `polygon`. A land with curved
+/// rectangles, polygons, rounded rectangles (their round corners traced by
+/// [`tangent_outline`]) and straight-edged analytic lands use `polygon`. A land with curved
 /// edges other than these, holes or several regions returns the reason it is unsupported.
 fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'static str> {
     let layer = token(layer);
@@ -217,10 +241,12 @@ fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'stati
                 [] => return Err("its rounded outline could not be resolved"),
                 [center] => circle(*center, diameter),
                 [a, b] => path(*a, *b, diameter),
-                points => polygon(points, diameter),
+                points => polygon(&tangent_outline(points, radius), 0),
             })
         }
-        PadShape::Polygon { points, stroke_nm } => Ok(polygon(&points[..], *stroke_nm)),
+        PadShape::Polygon { points, stroke_nm: 0 } => Ok(polygon(&points[..], 0)),
+        // A polygon with a stroke is always convex.
+        PadShape::Polygon { points, stroke_nm } => Ok(polygon(&tangent_outline(points, *stroke_nm as f64 / 2.), 0)),
         PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => Err("its shape could not be resolved"),
     }
 }

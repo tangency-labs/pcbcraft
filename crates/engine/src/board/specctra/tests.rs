@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
-    board::{drc::tests::outline, track::tests::view, update::INITIALIZE_BASELINE},
+    board::{drc::tests::outline, padstack::LandGeometry, track::tests::view, update::INITIALIZE_BASELINE},
     nets::{Anchor, AnchorKind, ClassTarget},
 };
 use serde_json::json;
@@ -110,15 +110,15 @@ fn a_two_footprint_board_writes_every_key_section() {
         dsn.contains(&format!("    (component resistor-0402\n      (place {r1} 0 -2000 front 0)\n      (place {r2} 8000 -2000 front 0)\n    )\n")),
         "{dsn}"
     );
-    // 0402 lands are 0.6 mm squares with 0.15 mm corners: a 0.3 mm core with a 0.3 mm aperture.
+    // 0402 lands are 0.6 mm squares with 0.15 mm corners, outlined with zero aperture.
     assert!(
         dsn.contains("    (image resistor-0402\n      (pin RoundRect_600x600 \"1\" -525 0)\n      (pin RoundRect_600x600 \"2\" 525 0)\n    )\n"),
         "{dsn}"
     );
     let padstack = dsn.split("    (padstack RoundRect_600x600\n").nth(1).expect("the pad padstack is written");
     let shape = padstack.lines().next().unwrap();
-    assert!(shape.starts_with("      (shape (polygon Top 300 "), "{shape}");
-    for corner in ["-150 150", "150 150", "150 -150", "-150 -150"] {
+    assert!(shape.starts_with("      (shape (polygon Top 0 "), "{shape}");
+    for corner in ["-300 212.1", "300 212.1", "300 -212.1", "-300 -212.1"] {
         assert!(shape.contains(corner), "{shape} lacks {corner}");
     }
     assert!(!padstack.split("    )\n").next().unwrap().contains("Bottom"), "front-side SMD pads are on front copper only");
@@ -133,6 +133,41 @@ fn a_two_footprint_board_writes_every_key_section() {
     assert!(dsn.ends_with("  (wiring)\n)\n"), "{dsn}");
     let track = report["findings"].as_array().unwrap().iter().find(|finding| finding["kind"] == "track").expect("the track is reported");
     assert_eq!(track["count"], 1);
+}
+
+/// In every direction, the outline of a rounded or stroked pad reaches the edge of the copper and
+/// passes it by at most 8.5 % of the corner radius.
+#[test]
+fn rounded_and_stroked_pads_are_outlined_around_their_copper() {
+    let at = |x_nm, y_nm| Point { x_nm, y_nm };
+    let rectangle = |x, y| vec![at(-x, -y), at(x, -y), at(x, y), at(-x, y)];
+    let triangle = vec![at(-300_000, 200_000), at(0, -400_000), at(300_000, 200_000)];
+    let reversed: Vec<_> = triangle.iter().rev().copied().collect();
+    // Copper is these corner points grown by a radius, turned by whole degrees.
+    let cases = [
+        (true, rectangle(225_000, 250_000), 225_000, 0),
+        (true, rectangle(225_000, 250_000), 225_000, 30),
+        // The ends are round. Turned, their corner points round to different nanometres.
+        (true, rectangle(650_000, 0), 150_000, 6),
+        (false, triangle, 100_000, 0),
+        (false, reversed, 100_000, 17),
+    ];
+    for (rounded, core, radius, rotation) in cases {
+        let shape = if rounded { PadShape::RoundedRectangle } else { PadShape::Polygon { points: core.clone().into(), stroke_nm: 2 * radius } };
+        let (width_nm, height_nm) = (2 * (core[2].x_nm.abs() + radius), 2 * (core[2].y_nm.abs() + radius));
+        let geometry = LandGeometry { width_nm, height_nm, rotation, shape, corner_radius_nm: if rounded { radius } else { 0 } };
+        let written = land_shape(&geometry.place(at(0, 0), &|point| point), at(0, 0), "Top").unwrap();
+        let outline = written.strip_prefix("(polygon Top 0 ").and_then(|rest| rest.strip_suffix(')')).expect(&written);
+        let outline: Vec<f64> = outline.split(' ').map(|value| value.parse().unwrap()).collect();
+        for degree in 0..360 {
+            let (sin, cos) = f64::from(degree).to_radians().sin_cos();
+            let (pad_sin, pad_cos) = f64::from(degree - i32::from(rotation)).to_radians().sin_cos();
+            let reach = outline.chunks(2).map(|point| point[0] * cos + point[1] * sin).fold(f64::MIN, f64::max);
+            let copper = core.iter().map(|p| p.x_nm as f64 * pad_cos - p.y_nm as f64 * pad_sin).fold(f64::MIN, f64::max) + radius as f64;
+            let past = reach - copper / 1_000.;
+            assert!((-0.1..=0.085 * radius as f64 / 1_000. + 0.1).contains(&past), "{degree} degrees: {past} um past the copper in {written}");
+        }
+    }
 }
 
 /// The same board gives the same bytes: twice in one session and again after reopening its
