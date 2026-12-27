@@ -13,19 +13,20 @@ use std::{
 
 use craft_control::loopback::{AcceptedPeer, Listener, Token};
 use pcbcraft_engine::{
-    APPLY_FOOTPRINT_REVISION, CommandError, Session,
+    CommandError, Session,
     board::{
-        drc,
+        drc, impedance,
         matching_groups::{self, MatchingGroupEditJob, PreparedMatchingGroupEdit},
         model_states, reference_check,
         track::preparation::{CopperEditJob, PreparedCopperEdit, can_prepare_copper_edit},
         work::{Progress, Source},
     },
     error_codes::ErrorCode,
+    is_footprint_revision,
     library::sources::{FootprintRevisionJob, PreparedFootprintRevision},
-    nets,
+    nets::{self, NetClassBulkJob, PreparedNetClassBulk},
     package_completion::{PackageCompletionJob, PreparedPackageCompletion, ProjectEditSource},
-    part_groups::{self, GroupRebindJob, PreparedGroupRebind},
+    part_groups::{self, GroupRebindJob, PartGroupBulkJob, PreparedGroupRebind, PreparedPartGroupBulk},
 };
 use pcbcraft_mcp::{
     Failure, TimingSink,
@@ -53,6 +54,8 @@ mod model_states_tests;
 #[cfg(test)]
 mod reference_tests;
 #[cfg(test)]
+mod routed_impedance_tests;
+#[cfg(test)]
 mod setup_upload_tests;
 pub(super) use crate::live_editor::LiveEditor;
 #[cfg(test)]
@@ -65,7 +68,7 @@ mod design_check;
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
 const EDITOR_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long the copied-configuration endpoint waits for a design or reference check, prepared
-/// copper edit, footprint revision or package completion. These run on a background worker while the window
+/// copper edit, footprint revision, package completion, model import or library refresh sent with `wait: true`. These run on a background worker while the window
 /// keeps responding, so they are not held to [`EDITOR_TIMEOUT`] (#794).
 const DEFERRED_JOB_TIMEOUT: Duration = Duration::from_secs(600);
 /// The `--wait` written into the copied configuration. It outlasts [`DEFERRED_JOB_TIMEOUT`] so the
@@ -449,6 +452,7 @@ enum CheckKind {
     Design,
     Reference,
     Models,
+    RoutedImpedance,
 }
 
 impl CheckKind {
@@ -461,6 +465,7 @@ impl CheckKind {
             pcbcraft_engine::CHECK_DESIGN => Some(Self::Design),
             reference_check::CHECK => Some(Self::Reference),
             model_states::INSPECT_MODEL_STATES => Some(Self::Models),
+            impedance::SOLVE_ROUTED_NET => Some(Self::RoutedImpedance),
             _ => None,
         }
     }
@@ -471,6 +476,7 @@ impl CheckKind {
             Self::Design => pcbcraft_engine::CHECK_DESIGN,
             Self::Reference => reference_check::CHECK,
             Self::Models => model_states::INSPECT_MODEL_STATES,
+            Self::RoutedImpedance => impedance::SOLVE_ROUTED_NET,
         }
     }
 
@@ -480,6 +486,7 @@ impl CheckKind {
             Self::Design => "Design check",
             Self::Reference => "Reference copper check",
             Self::Models => "Model state check",
+            Self::RoutedImpedance => "Routed net impedance solve",
         }
     }
 
@@ -492,6 +499,7 @@ impl CheckKind {
             }
             Self::Reference => session.reference_check_job(params).map(|job| RemoteCheckJob::Reference(Box::new(job))),
             Self::Models => session.model_states_job(params).map(|job| RemoteCheckJob::Models(Box::new(job))),
+            Self::RoutedImpedance => session.routed_impedance_job(params).map(|job| RemoteCheckJob::RoutedImpedance(Box::new(job))),
         }
     }
 }
@@ -502,14 +510,17 @@ fn is_copper_job(body: &Value) -> bool {
     let call = &body["params"];
     body["method"] == "engine.execute"
         && call["command"].as_str().is_some_and(|command| {
-            command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(command) || can_prepare_copper_edit(command, &call["params"])
+            is_footprint_revision(command) || matching_groups::is_edit(command) || can_prepare_copper_edit(command, &call["params"])
         })
 }
 
 fn is_package_completion(body: &Value) -> bool {
     let params = &body["params"];
     body["method"] == "engine.execute"
-        && params["command"].as_str().is_some_and(|id| id == pcbcraft_engine::COMPLETE_PACKAGES || part_groups::is_rebind(id, &params["params"]))
+        && params["command"].as_str().is_some_and(|id| {
+            matches!(id, pcbcraft_engine::COMPLETE_PACKAGES | nets::SET_CLASSES_BULK | part_groups::SET_GROUPS_BULK)
+                || part_groups::is_rebind(id, &params["params"])
+        })
 }
 
 /// Differential-pair edits, previews and name-based reviews prepare on a background worker.
@@ -535,10 +546,60 @@ fn is_netlist_comparison(body: &Value) -> bool {
 }
 
 /// Whether the editor runs this request on a background worker instead of answering it in the
-/// frame that receives it. Such a job publishes only through its commit grant or is read-only, so
-/// an expired one has changed nothing.
+/// frame that receives it, and the socket worker gives it the long deferred wait. A project job
+/// publishes only through its commit grant or is read-only, so an expired one has changed
+/// nothing. A waited library job ([`LibraryWait`]) has no grant: it carries on after expiry and
+/// may still publish, so its expiry reply is `no_reply`.
 fn is_deferred_job(body: &Value) -> bool {
-    CheckKind::from_request(body).is_some() || is_copper_job(body) || is_package_completion(body) || is_pair_job(body) || is_netlist_comparison(body)
+    CheckKind::from_request(body).is_some()
+        || is_copper_job(body)
+        || is_package_completion(body)
+        || is_pair_job(body)
+        || is_netlist_comparison(body)
+        || is_adoption(body)
+        || LibraryWait::requested(body).is_some()
+}
+
+/// A library job whose live reply waits for its background worker when sent with `wait: true`,
+/// instead of returning as soon as the worker starts. The worker carries on when the request
+/// expires or its connection closes and may still publish, so every reply that comes before the
+/// job's own outcome is `no_reply` (outcome unknown) with the job's message, never `cancelled`
+/// ("nothing changed"): the editor's, and the socket worker's at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryWait {
+    /// `app.library_import_model`: waits for the model import worker.
+    ModelImport,
+    /// `app.library_source` with `action: "refresh"`: waits for the source's background read.
+    SourceRefresh,
+}
+
+impl LibraryWait {
+    /// The waited library job `body` asks for, or `None` when it is another request or does not
+    /// set `wait: true`. A refresh is the only `app.library_source` action that can wait.
+    fn requested(body: &Value) -> Option<Self> {
+        let call = &body["params"];
+        if body["method"] != "engine.execute" || call["params"]["wait"] != true {
+            return None;
+        }
+        match call["command"].as_str()? {
+            "app.library_import_model" => Some(Self::ModelImport),
+            "app.library_source" if call["params"]["action"] == "refresh" => Some(Self::SourceRefresh),
+            _ => None,
+        }
+    }
+
+    /// Why a reply came before the job's outcome, and where to follow the job up. The request
+    /// expired or its connection closed, or it reached its reply time; the job carries on.
+    fn unknown_outcome(self) -> &'static str {
+        match self {
+            Self::ModelImport => {
+                "The model import request ended before the import did; the import continues and may still save the model. Wait until library_editors.publication.busy is false, then read library_editors.notice"
+            }
+            Self::SourceRefresh => {
+                "The library refresh request ended before the reload did; the refresh continues and may still reload the source. Poll inspect_editor until library_sources.reading is no longer this source, then read its status in library_sources.sources (Available, or why it did not reload)"
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for LiveControl {
@@ -718,12 +779,14 @@ enum RemoteCheckJob {
     Design(Box<drc::CheckJob>),
     Reference(Box<reference_check::Job>),
     Models(Box<model_states::Job>),
+    RoutedImpedance(Box<impedance::RoutedImpedanceJob>),
 }
 
 enum RemoteCheckReport {
     Design(Box<drc::Report>),
     Reference(reference_check::Report),
     Models(model_states::Report),
+    RoutedImpedance(impedance::RoutedImpedanceReport),
 }
 
 impl RemoteCheckReport {
@@ -733,6 +796,7 @@ impl RemoteCheckReport {
             Self::Design(report) => json!({"revision":source.revision(),"design_check":report.as_ref()}),
             Self::Reference(report) => report.reply(source),
             Self::Models(report) => report.reply(source),
+            Self::RoutedImpedance(report) => report.reply(source),
         }
     }
 }
@@ -747,6 +811,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::source(job.as_ref()),
             Self::Reference(job) => Work::source(job.as_ref()),
             Self::Models(job) => Work::source(job.as_ref()),
+            Self::RoutedImpedance(job) => Work::source(job.as_ref()),
         }
     }
 
@@ -756,6 +821,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::progress(job.as_ref()),
             Self::Reference(job) => Work::progress(job.as_ref()),
             Self::Models(job) => Work::progress(job.as_ref()),
+            Self::RoutedImpedance(job) => Work::progress(job.as_ref()),
         }
     }
 
@@ -765,6 +831,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::step(job.as_mut(), budget),
             Self::Reference(job) => Work::step(job.as_mut(), budget),
             Self::Models(job) => Work::step(job.as_mut(), budget),
+            Self::RoutedImpedance(job) => Work::step(job.as_mut(), budget),
         }
     }
 
@@ -774,6 +841,7 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::take_output(job.as_mut()).map(|report| report.map(|report| RemoteCheckReport::Design(Box::new(report)))),
             Self::Reference(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Reference)),
             Self::Models(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::Models)),
+            Self::RoutedImpedance(job) => Work::take_output(job.as_mut()).map(|report| report.map(RemoteCheckReport::RoutedImpedance)),
         }
     }
 
@@ -783,7 +851,52 @@ impl Work for RemoteCheckJob {
             Self::Design(job) => Work::cancellation(job.as_ref()),
             Self::Reference(job) => Work::cancellation(job.as_ref()),
             Self::Models(job) => Work::cancellation(job.as_ref()),
+            Self::RoutedImpedance(job) => Work::cancellation(job.as_ref()),
         }
+    }
+}
+
+pub(super) fn is_adoption(body: &Value) -> bool {
+    use pcbcraft_engine::library::sources::{APPLY_ADOPTION, AVAILABLE_REVISIONS, PREVIEW_ADOPTION};
+    body["method"] == "engine.execute" && matches!(body["params"]["command"].as_str(), Some(AVAILABLE_REVISIONS | APPLY_ADOPTION | PREVIEW_ADOPTION))
+}
+
+struct PendingAdoption {
+    preparation: crate::adoption_work::Preparation,
+    request: Request,
+    chat: bool,
+    endpoint: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Default)]
+pub(super) struct RemoteAdoption {
+    pending: Option<PendingAdoption>,
+    #[cfg(test)]
+    reply_limit: Option<usize>,
+}
+
+impl RemoteAdoption {
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    fn reply_limit(&self) -> usize {
+        #[cfg(test)]
+        if let Some(limit) = self.reply_limit {
+            return limit;
+        }
+        pcbcraft_mcp::live::MAX_REPLY_BYTES
+    }
+}
+
+/// Pending desktop and MCP adoption use the same editor modal/file guard.
+pub(crate) fn adoption_refusal(app: &mut PcbApp, ctx: &egui::Context, command: &str) -> Option<String> {
+    (LiveEditor { app, ctx }).refusal(command)
+}
+
+impl std::fmt::Debug for RemoteAdoption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteAdoption").field("busy", &self.pending.is_some()).finish_non_exhaustive()
     }
 }
 
@@ -805,6 +918,47 @@ fn screenshot_token(body: &Value, result: &Result<Value, Failure>) -> Option<u64
     let result = result.as_ref().ok().filter(|result| result["state"] == "pending")?;
     result["screenshot"].as_u64()
 }
+
+/// Live library jobs sent with `wait: true` whose dispatch started a background worker, held until
+/// the worker finishes (see [`LibraryWait`]).
+#[derive(Debug, Default)]
+pub(super) struct RemoteLibraryWaits(Vec<HeldLibraryWait>);
+
+/// One held library job: the request, whether it came from the Assistant's chat, the endpoint's
+/// port and the worker it waits for.
+#[derive(Debug)]
+pub(super) struct HeldLibraryWait {
+    request: Request,
+    chat: bool,
+    port: u16,
+    job: WaitedJob,
+}
+
+/// The background worker a held library request waits for, with what its answer needs.
+#[derive(Debug)]
+enum WaitedJob {
+    /// A model import, by its ticket from `publisher.model_job`.
+    ModelImport { ticket: u64 },
+    /// A source read, by its ticket from `library_sources.running_read`, with the source ID and
+    /// the successful dispatch reply that the answer extends.
+    SourceRefresh { ticket: u64, source: String, reply: Value },
+}
+
+impl WaitedJob {
+    /// The `no_reply` failure for a request answered before this job's outcome: it expired, its
+    /// connection or chat turn ended, or it reached its reply time. The job carries on.
+    fn unknown_outcome(&self) -> Failure {
+        let wait = match self {
+            Self::ModelImport { .. } => LibraryWait::ModelImport,
+            Self::SourceRefresh { .. } => LibraryWait::SourceRefresh,
+        };
+        Failure::new(ErrorCode::NoReply, wait.unknown_outcome())
+    }
+}
+
+/// A held library job still running this close to its connection's deadline is answered with
+/// why, since the endpoint would otherwise close the request or answer that nothing changed.
+const LIBRARY_WAIT_ANSWER_MARGIN: Duration = Duration::from_millis(500);
 
 /// One deferred mutation shares the checker worker limit and retains an authenticated lease.
 #[derive(Debug, Default)]
@@ -967,7 +1121,7 @@ impl PreparedRemoteEdit {
 
 /// Preserve the existing copper diagnostics and distinguish footprint and matching-group preparation.
 fn edit_subject(command: &str) -> &'static str {
-    if command == APPLY_FOOTPRINT_REVISION {
+    if is_footprint_revision(command) {
         "Footprint revision"
     } else if matching_groups::is_edit(command) {
         "Matching group edit"
@@ -980,7 +1134,7 @@ fn edit_subject(command: &str) -> &'static str {
 fn edit_request_subject(command: &str) -> &'static str {
     if matching_groups::is_edit(command) {
         "Matching group edit"
-    } else if command == APPLY_FOOTPRINT_REVISION {
+    } else if is_footprint_revision(command) {
         "Footprint revision"
     } else {
         "Copper edit"
@@ -999,11 +1153,15 @@ impl Drop for CancelOnDrop {
 enum ProjectJob {
     Packages(PackageCompletionJob),
     Rebind(GroupRebindJob),
+    NetClassBulk(NetClassBulkJob),
+    PartGroupBulk(PartGroupBulkJob),
 }
 
 enum PreparedProjectEdit {
     Packages(Box<PreparedPackageCompletion>),
     Rebind(Box<PreparedGroupRebind>),
+    NetClassBulk(Box<PreparedNetClassBulk>),
+    PartGroupBulk(Box<PreparedPartGroupBulk>),
 }
 
 impl ProjectJob {
@@ -1011,6 +1169,8 @@ impl ProjectJob {
         match self {
             Self::Packages(job) => job.source(),
             Self::Rebind(job) => job.source(),
+            Self::NetClassBulk(job) => job.source(),
+            Self::PartGroupBulk(job) => job.source(),
         }
     }
 
@@ -1018,6 +1178,8 @@ impl ProjectJob {
         Ok(match self {
             Self::Packages(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::Packages(Box::new(edit))),
             Self::Rebind(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::Rebind(Box::new(edit))),
+            Self::NetClassBulk(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::NetClassBulk(Box::new(edit))),
+            Self::PartGroupBulk(job) => job.run_cancellable(cancel)?.map(|edit| PreparedProjectEdit::PartGroupBulk(Box::new(edit))),
         })
     }
 }
@@ -1146,9 +1308,27 @@ fn with_warnings(mut reply: Value, warnings: Vec<Value>) -> Value {
 }
 
 impl PcbApp {
-    /// Answer a dispatched request, except an accepted `ui.screenshot`, which is held until its
-    /// picture is ready. `chat`: the request came from the Assistant's chat.
+    /// Answer a dispatched request, or hold it: an accepted `ui.screenshot` until its picture is
+    /// ready, and a started library job sent with `wait: true` until its worker finishes (see
+    /// [`Self::poll_remote_library_waits`]). A library job that didn't start is answered at once.
+    /// `chat`: the request came from the Assistant's chat.
     pub(super) fn answer_or_hold(&mut self, request: Request, result: Result<Value, Failure>, chat: bool) {
+        // A started library job asked to wait is answered when its worker finishes; see
+        // `poll_remote_library_waits`.
+        let result = match result {
+            Ok(reply) => match LibraryWait::requested(request.body()) {
+                Some(wait) => match self.started_library_job(wait, reply) {
+                    Ok(job) => {
+                        let port = self.live_control.as_ref().map_or(0, LiveControl::port);
+                        self.remote_library_waits.0.push(HeldLibraryWait { request, chat, port, job });
+                        return;
+                    }
+                    Err(reply) => Ok(reply),
+                },
+                None => Ok(reply),
+            },
+            result => result,
+        };
         match screenshot_token(request.body(), &result) {
             Some(token) => {
                 request.with_timing(|timing| {
@@ -1209,6 +1389,131 @@ impl PcbApp {
                 self.remote_screenshots.0.push((request, chat, port, token));
             }
         }
+    }
+
+    /// Answer held library jobs sent with `wait: true` once their worker has finished, with the
+    /// reply [`Self::finished_library_job`] builds. A request that expired, or whose endpoint or
+    /// chat turn ended, or that is still running near its connection's deadline, is answered
+    /// `no_reply` with the job's message while the job carries on. Runs on painted and unpainted
+    /// passes.
+    ///
+    /// A running publication is polled whether or not anything waits for it: a hidden window has
+    /// no painted pass to finish it, and until it finishes `publication.busy` stays true, its
+    /// notice isn't written and library commands are refused as busy. Source reads are finished
+    /// by the unpainted pass's own `poll_library_sources`, and here as well while a refresh waits.
+    pub(super) fn poll_remote_library_waits(&mut self, ctx: &egui::Context) {
+        if self.library_editors.publisher.busy() {
+            self.poll_library_publication(ctx);
+        }
+        if self.remote_library_waits.0.is_empty() {
+            return;
+        }
+        self.poll_library_sources(ctx);
+        let now = Instant::now();
+        let held = std::mem::take(&mut self.remote_library_waits.0);
+        for HeldLibraryWait { request, chat, port, job } in held {
+            let valid = !request.expired_at(now)
+                && if chat {
+                    self.assistant.turn_open() && self.assistant.generation() == Some(request.generation())
+                } else {
+                    self.live_control.as_ref().is_some_and(|live| live.port() == port && live.current() == request.generation())
+                };
+            if !valid {
+                request.answer(Err(job.unknown_outcome()));
+                continue;
+            }
+            match self.finished_library_job(job) {
+                Ok(outcome) => request.answer(outcome),
+                Err(job) if request.deadline.saturating_duration_since(now) <= LIBRARY_WAIT_ANSWER_MARGIN => {
+                    request.answer(Err(job.unknown_outcome()));
+                }
+                Err(job) => {
+                    self.remote_library_waits.0.push(HeldLibraryWait { request, chat, port, job });
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    /// The worker a waited library job's dispatch just started, or the dispatch reply back when
+    /// none is running (nothing was started), so the request is answered at once.
+    fn started_library_job(&self, wait: LibraryWait, reply: Value) -> Result<WaitedJob, Value> {
+        match wait {
+            LibraryWait::ModelImport => match self.library_editors.publisher.model_job {
+                Some(ticket) => Ok(WaitedJob::ModelImport { ticket }),
+                None => Err(reply),
+            },
+            LibraryWait::SourceRefresh => match self.library_sources.running_read() {
+                Some((ticket, source)) => Ok(WaitedJob::SourceRefresh { ticket, source: source.to_owned(), reply }),
+                None => Err(reply),
+            },
+        }
+    }
+
+    /// The answer to a held library job whose worker has finished, or the job back while it
+    /// runs. A model import answers `{"model_import": {state: "saved", model: {source, library,
+    /// id, revision, name, sha256, size_bytes}, notice}}` or its refusal or failure, and
+    /// `no_reply` if it ended without an outcome. A refresh answers its dispatch reply plus
+    /// `library_source` (see [`Self::refreshed_source`]) or the source's load error.
+    fn finished_library_job(&mut self, job: WaitedJob) -> Result<Result<Value, Failure>, WaitedJob> {
+        match job {
+            WaitedJob::ModelImport { ticket } => {
+                let publisher = &mut self.library_editors.publisher;
+                if let Some((_, outcome)) = publisher.model_outcome.take_if(|(done, _)| *done == ticket) {
+                    Ok(outcome.map(|import| json!({"model_import": import})).map_err(Failure::from))
+                } else if publisher.model_job != Some(ticket) {
+                    Ok(Err(Failure::new(ErrorCode::NoReply, "The model import finished without reporting a result; see library_editors.notice")))
+                } else {
+                    Err(WaitedJob::ModelImport { ticket })
+                }
+            }
+            WaitedJob::SourceRefresh { ticket, source, mut reply } => {
+                if self.library_sources.finished_reads() < ticket {
+                    return Err(WaitedJob::SourceRefresh { ticket, source, reply });
+                }
+                // The outcome of this refresh's own read: another read of the source may have
+                // started since and set its status to `Loading…`.
+                let outcome = self.library_sources.read_outcome(ticket).cloned().unwrap_or_else(|| {
+                    let status = self.library_sources.statuses.get(&source).cloned();
+                    let catalog =
+                        self.session.libraries().inspect().as_array().into_iter().flatten().find(|row| row["source"] == source.as_str()).cloned();
+                    crate::native_sources::ReadOutcome { status, catalog }
+                });
+                Ok(Self::refreshed_source(&source, &outcome).map(|row| {
+                    reply["library_source"] = row;
+                    reply
+                }))
+            }
+        }
+    }
+
+    /// The reply for the finished read of `source`, built only from what that read left
+    /// (`outcome`): its name, counts and problems when it made the source available, otherwise
+    /// its status (the load error, or why the result was discarded) as a failure.
+    fn refreshed_source(source: &str, outcome: &crate::native_sources::ReadOutcome) -> Result<Value, Failure> {
+        let status = outcome.status.as_deref();
+        if status != Some("Available") {
+            let why = status.map_or_else(
+                || format!("Library source `{source}` was removed while it reloaded"),
+                |status| format!("Library source `{source}` did not reload: {status}"),
+            );
+            return Err(Failure::new(ErrorCode::Unavailable, why));
+        }
+        let row = outcome
+            .catalog
+            .as_ref()
+            .ok_or_else(|| Failure::new(ErrorCode::Unavailable, format!("Library source `{source}` is not in the catalog after reloading")))?;
+        let count = |field: &str| row[field].as_u64().unwrap_or(0);
+        Ok(json!({
+            "source": source,
+            "name": row["name"],
+            "state": "available",
+            "symbols": count("symbols"),
+            "footprints": count("footprints"),
+            "models": count("models"),
+            "parts": count("parts"),
+            "problems": row["problems"].as_array().map_or(0, Vec::len),
+        }))
     }
 
     /// Recognize read-only checks that must run on the shared snapshot worker.
@@ -1313,9 +1618,19 @@ impl PcbApp {
                 Err(obsolete(valid, &format!("{subject} canceled or its source changed"), self.session.revision()))
             } else {
                 completion.report.map_err(|message| snapshot_worker_failure(completion.schedule_failure, message)).and_then(|report| {
-                    report
-                        .map(|report| report.reply(&completion.source))
-                        .ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))
+                    let report = report.ok_or_else(|| Failure::new(ErrorCode::Cancelled, format!("{subject} canceled")))?;
+                    let is_routed_impedance = matches!(report, RemoteCheckReport::RoutedImpedance(_));
+                    if let RemoteCheckReport::RoutedImpedance(ref routed) = report {
+                        self.session.cache_routed_impedance_geometry(routed);
+                    }
+                    let reply = report.reply(&completion.source);
+                    if is_routed_impedance && pcbcraft_mcp::live::check_reply_size(&reply).is_err() {
+                        return Err(Failure::new(
+                            ErrorCode::CapExceeded,
+                            "The routed-net impedance report exceeds the 16 MiB live reply limit. Lower `limit` and page with `offset`.",
+                        ));
+                    }
+                    Ok(reply)
                 })
             };
             if let Some(started) = prep_start {
@@ -1367,7 +1682,7 @@ impl PcbApp {
             if let Some(started) = dispatch_start {
                 request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
             }
-            let subject = if command == APPLY_FOOTPRINT_REVISION || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
+            let subject = if is_footprint_revision(&command) || matching_groups::is_edit(&command) { "An edit" } else { "A copper edit" };
             request.answer(Err(Failure::new(ErrorCode::Busy, format!("{subject} is already preparing; retry after it completes"))));
             return;
         }
@@ -1389,8 +1704,8 @@ impl PcbApp {
             request.with_timing(|t| t.editor.editor_dispatch_ns = t.editor.editor_dispatch_ns.saturating_add(elapsed_ns(started)));
         }
         let exec_start = timed.then(Instant::now);
-        let job = if command == APPLY_FOOTPRINT_REVISION {
-            self.session.prepare_footprint_revision(&request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
+        let job = if is_footprint_revision(&command) {
+            self.session.prepare_footprint_revisions(&command, &request.body()["params"]["params"]).map(|job| RemoteEditJob::Footprint(Box::new(job)))
         } else if matching_groups::is_edit(&command) {
             self.session
                 .prepare_matching_group_edit(&command, &request.body()["params"]["params"])
@@ -1730,10 +2045,11 @@ impl PcbApp {
         }
         let exec_start = timed.then(Instant::now);
         let params = &request.body()["params"]["params"];
-        let job = if command == part_groups::REMOVE {
-            self.session.prepare_group_rebind(params).map(ProjectJob::Rebind)
-        } else {
-            self.session.prepare_package_completion(params).map(ProjectJob::Packages)
+        let job = match command {
+            part_groups::REMOVE => self.session.prepare_group_rebind(params).map(ProjectJob::Rebind),
+            nets::SET_CLASSES_BULK => self.session.prepare_net_class_bulk(params).map(ProjectJob::NetClassBulk),
+            part_groups::SET_GROUPS_BULK => self.session.prepare_part_group_bulk(params).map(ProjectJob::PartGroupBulk),
+            _ => self.session.prepare_package_completion(params).map(ProjectJob::Packages),
         };
         if let Some(started) = exec_start {
             request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
@@ -1832,6 +2148,15 @@ impl PcbApp {
         } else {
             outcome.and_then(|worker_result| {
                 let prepared = worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Project edit canceled"))?;
+                let check_preview = |preview: &Value| {
+                    let size_start = timed.then(Instant::now);
+                    let checked = pcbcraft_mcp::live::check_assignment_preview_reply_size_limit(preview, reply_limit);
+                    if let Some(started) = size_start {
+                        let size_ns = elapsed_ns(started);
+                        request.with_timing(|t| t.editor.reply_size_check_ns = t.editor.reply_size_check_ns.saturating_add(size_ns));
+                    }
+                    checked
+                };
                 let effectful = match &prepared {
                     PreparedProjectEdit::Packages(edit) => {
                         let size_start = timed.then(Instant::now);
@@ -1848,31 +2173,48 @@ impl PcbApp {
                         edit.is_effectful()
                     }
                     PreparedProjectEdit::Rebind(_) => true,
+                    PreparedProjectEdit::NetClassBulk(edit) => {
+                        if let Some(preview) = edit.preview() {
+                            check_preview(preview)?;
+                        }
+                        edit.is_effectful()
+                    }
+                    PreparedProjectEdit::PartGroupBulk(edit) => {
+                        if let Some(preview) = edit.preview() {
+                            check_preview(preview)?;
+                        }
+                        edit.is_effectful()
+                    }
                 };
-                let rebind = matches!(prepared, PreparedProjectEdit::Rebind(_));
                 if effectful && !request.authority.grant_commit(request.deadline) {
                     return Err(Failure::new(ErrorCode::Cancelled, "Project edit request expired or disconnected before publication"));
                 }
+                // Package completion and bulk assignment previews answer with their own report
+                // (`Some`); a rebind, bulk edit or bulk no-op answers with its revision or with
+                // post-edit inspection (`None`).
                 let commit_start = timed.then(Instant::now);
                 let committed = match prepared {
-                    PreparedProjectEdit::Packages(edit) => self.session.commit_package_completion(*edit).map_err(Failure::from),
-                    PreparedProjectEdit::Rebind(edit) => {
-                        self.session.commit_group_rebind(*edit).map(|revision| json!({"revision":revision})).map_err(Failure::from)
-                    }
+                    PreparedProjectEdit::Packages(edit) => self.session.commit_package_completion(*edit).map(Some).map_err(Failure::from),
+                    PreparedProjectEdit::Rebind(edit) => self.session.commit_group_rebind(*edit).map(|_| None).map_err(Failure::from),
+                    PreparedProjectEdit::NetClassBulk(edit) => self.session.commit_net_class_bulk(*edit).map_err(Failure::from),
+                    PreparedProjectEdit::PartGroupBulk(edit) => self.session.commit_part_group_bulk(*edit).map_err(Failure::from),
                 };
                 if let Some(started) = commit_start {
                     request.with_timing(|t| t.editor.execute_ns = t.editor.execute_ns.saturating_add(elapsed_ns(started)));
                 }
-                // A rebind's default inspection is post-edit inspection, timed apart from the commit.
-                if rebind && committed.is_ok() && request.body()["params"]["inspect"].as_bool() != Some(false) {
-                    let inspect_start = timed.then(Instant::now);
-                    let inspected = self.session.inspect();
-                    if let Some(started) = inspect_start {
-                        request.with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
-                    }
-                    return Ok(inspected);
+                if let Some(reply) = committed? {
+                    return Ok(reply);
                 }
-                committed
+                if request.body()["params"]["inspect"].as_bool() == Some(false) {
+                    return Ok(json!({"revision":self.session.revision()}));
+                }
+                // Default inspection is post-edit inspection, timed apart from the commit.
+                let inspect_start = timed.then(Instant::now);
+                let inspected = self.session.inspect();
+                if let Some(started) = inspect_start {
+                    request.with_timing(|t| t.editor.post_edit_inspect_ns = t.editor.post_edit_inspect_ns.saturating_add(elapsed_ns(started)));
+                }
+                Ok(inspected)
             })
         };
         if self.session.revision() != revision {
@@ -1886,6 +2228,92 @@ impl PcbApp {
             self.repaint_editors(ctx);
         }
         request.answer(result);
+    }
+
+    /// Capture the request without cloning its selection or walking project records.
+    pub(super) fn start_remote_adoption(&mut self, ctx: &egui::Context, mut request: Request, chat: bool) {
+        let result = (|| {
+            if request.expired() {
+                return Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"));
+            }
+            if self.remote_adoption.busy() {
+                return Err(Failure::new(ErrorCode::Busy, "A library adoption request is already preparing"));
+            }
+            let command = request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+            if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+                return Err(failure);
+            }
+            check_deferred_version(&command, &request.body()["params"])?;
+            let params = request.take_command_params();
+            let job = self.session.prepare_library_adoption(&command, params)?;
+            let existing_warnings = request.warnings.clone();
+            let reply_limit = self.remote_adoption.reply_limit();
+            // The retained request no longer has command arguments; size the same wire wrapper
+            // without cloning any unrecognized envelope fields.
+            let envelope = json!({"method":"engine.execute","params":{"command":command}});
+            crate::adoption_work::Preparation::start(ctx, job, move |prepared| {
+                let mut warnings = existing_warnings;
+                warnings.extend(prepared.model_notices());
+                pcbcraft_mcp::live::check_library_adoption_reply_size(&envelope, prepared.report(), &warnings, reply_limit)
+            })
+        })();
+        match result {
+            Ok(preparation) => {
+                let endpoint = self.live_control.as_ref().map(|control| control.stop.clone());
+                self.remote_adoption.pending = Some(PendingAdoption { preparation, request, chat, endpoint });
+                ctx.request_repaint();
+            }
+            Err(error) => request.answer(Err(error)),
+        }
+    }
+
+    /// Only the editor publishes; scope, endpoint and latest review must still match.
+    pub(super) fn poll_remote_adoption(&mut self, ctx: &egui::Context) {
+        let Some(mut pending) = self.remote_adoption.pending.take() else { return };
+        let current = if pending.chat {
+            self.assistant.turn_open() && self.assistant.generation() == Some(pending.request.generation())
+        } else {
+            self.live_control.as_ref().is_some_and(|live| {
+                pending.endpoint.as_ref().is_some_and(|endpoint| Arc::ptr_eq(endpoint, &live.stop))
+                    && !live.stop.load(Ordering::Acquire)
+                    && live.current() == pending.request.generation()
+            })
+        };
+        let command = pending.request.body()["params"]["command"].as_str().unwrap_or_default().to_owned();
+        let result = if !current || pending.request.expired() {
+            Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected"))
+        } else if let Some(failure) = (LiveEditor { app: self, ctx }).refusal_failure(&command) {
+            Err(failure)
+        } else {
+            let Some(result) = pending.preparation.poll() else {
+                self.remote_adoption.pending = Some(pending);
+                return;
+            };
+            let before = self.session.revision();
+            let deadline = pending.request.deadline;
+            let result = result.and_then(|prepared| {
+                self.session.commit_library_adoption(prepared, || {
+                    if pending.request.authority.grant_commit(deadline) {
+                        Ok(())
+                    } else {
+                        Err(Failure::new(ErrorCode::Cancelled, "Library adoption request expired or disconnected before publication"))
+                    }
+                })
+            });
+            if self.session.revision() != before {
+                pending.request.warn(self.session.model_notices());
+                self.views.sync(&self.session);
+                self.message = None;
+                self.file_notice =
+                    Some(if pending.chat { "Applied library adoption by the Assistant" } else { "Applied library adoption through MCP" }.into());
+                if pending.chat {
+                    self.assistant.note("Edited: Apply library adoption. Undo reverts it.".into());
+                }
+                self.repaint_editors(ctx);
+            }
+            result
+        };
+        pending.request.answer(result);
     }
 
     /// Recognize read-only netlist comparisons so parsing, export and full-tree assembly run off
@@ -2096,6 +2524,10 @@ impl PcbApp {
         }
         if self.defer_package_completion(request.body()) {
             self.start_remote_package_completion(ctx, request, true);
+            return;
+        }
+        if is_adoption(request.body()) {
+            self.start_remote_adoption(ctx, request, true);
             return;
         }
         if self.defer_netlist_comparison(request.body()) {
@@ -2434,6 +2866,7 @@ fn serve_peer(
     let (reply, response) = mpsc::sync_channel(1);
     let budget = wait.for_request(&body);
     let deferred = is_deferred_job(&body);
+    let library_wait = LibraryWait::requested(&body);
     let method = body["method"].as_str().unwrap_or("<unknown>").to_owned();
     let command = body["params"]["command"].as_str().map(str::to_owned);
     let deadline = Instant::now() + budget;
@@ -2477,14 +2910,18 @@ fn serve_peer(
         let Some(wait) = authority.next_wait(deadline) else {
             trace.timeout();
             // A deferred job publishes only through its commit grant, which now refuses, so it is
-            // safe to say nothing changed. Prefer an answer the editor sent just in time. Other
-            // requests may already be running on the editor thread: close without a reply so the
-            // client reports `no_reply` and inspects before retrying.
+            // safe to say nothing changed; a waited library job has no grant and carries on, so its
+            // outcome is unknown. Prefer an answer the editor sent just in time. Other requests may
+            // already be running on the editor thread: close without a reply so the client reports
+            // `no_reply` and inspects before retrying.
             if deferred {
                 let answer = response.try_recv().unwrap_or_else(|_| {
                     // A synthetic timeout answers the client without consuming the editor reply.
                     authority.note_reply(ReplyEvent::SocketAbandoned);
-                    expired_reply(command.as_deref(), budget)
+                    match library_wait {
+                        Some(wait) => failed_reply(&Failure::new(ErrorCode::NoReply, wait.unknown_outcome())),
+                        None => expired_reply(command.as_deref(), budget),
+                    }
                 });
                 let editor_timing = request_timing
                     .as_ref()
@@ -2721,6 +3158,35 @@ mod tests {
         assert_eq!(waits.for_request(&other), waits.command);
     }
 
+    /// Only a model import or a library refresh that asks to wait is held for the deferred wait;
+    /// other source actions, and either job without `wait`, keep the short command wait.
+    #[test]
+    fn waited_library_jobs_are_deferred_jobs() {
+        let waits = Waits { command: Duration::from_millis(100), deferred: Duration::from_secs(30) };
+        let import = |wait: Value| json!({"method":"engine.execute","params":{"command":"app.library_import_model","params":{"wait":wait}}});
+        let source = |action: &str, wait: Value| json!({"method":"engine.execute","params":{"command":"app.library_source","params":{"action":action,"wait":wait}}});
+        assert_eq!(waits.for_request(&import(json!(true))), waits.deferred);
+        assert_eq!(waits.for_request(&source("refresh", json!(true))), waits.deferred);
+        for not_waiting in [
+            import(json!(false)),
+            import(Value::Null),
+            source("refresh", json!(false)),
+            source("refresh", Value::Null),
+            source("remove", json!(true)),
+        ] {
+            assert_eq!(waits.for_request(&not_waiting), waits.command);
+        }
+    }
+
+    /// A batch of footprint revisions runs on the edit worker with the deferred wait, as one does.
+    #[test]
+    fn footprint_revision_batches_are_deferred_jobs() {
+        for command in [pcbcraft_engine::APPLY_FOOTPRINT_REVISION, pcbcraft_engine::APPLY_FOOTPRINT_REVISIONS] {
+            let body = json!({"method":"engine.execute","params":{"command":command,"params":{}}});
+            assert!(is_copper_job(&body) && is_deferred_job(&body), "{command}");
+        }
+    }
+
     /// An expired deferred job gets a typed `cancelled` reply; an expired ordinary request, which
     /// may already have run, is closed without one so the client reports `no_reply` (#794).
     #[test]
@@ -2741,6 +3207,33 @@ mod tests {
         let mut client = Connection::connect(endpoint.port, &endpoint.token, inspect, Duration::from_secs(10))?;
         let _request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(client.receive(4096).map_or(true, |reply| reply.is_none()), "an ordinary request closes without a reply");
+        Ok(())
+    }
+
+    /// A waited library job that is still unanswered at the socket's deadline gets `no_reply`
+    /// with the job's own message: it has no commit grant to refuse and may still publish, so
+    /// "canceled; nothing changed" would be wrong (review of #1819).
+    #[test]
+    fn expired_waited_library_jobs_get_an_unknown_outcome() -> io::Result<()> {
+        let waits = Waits { command: Duration::from_millis(200), deferred: Duration::from_secs(1) };
+        let endpoint = LiveControl::start_with_waits(&egui::Context::default(), waits)?;
+        for (params, job) in [
+            (
+                json!({"command":"app.library_import_model","params":{"source":"s","path":"x.step","metadata":{},"wait":true}}),
+                "may still save the model",
+            ),
+            (json!({"command":"app.library_source","params":{"action":"refresh","source":"s","wait":true}}), "may still reload the source"),
+        ] {
+            let body = json!({"method":"engine.execute","params":params});
+            let mut client = Connection::connect(endpoint.port, &endpoint.token, body, Duration::from_secs(10))?;
+            let _request = endpoint.requests.recv_timeout(Duration::from_secs(2)).unwrap();
+            let reply = client.receive(4096)?.expect("an expired waited library job must get a reply");
+            assert_eq!(reply["code"], "no_reply", "{reply}");
+            let error = reply["error"].as_str().unwrap();
+            assert!(error.contains(job) && !error.contains("nothing changed"), "{reply}");
+            // `library.search` can answer with the old catalog while a reload runs.
+            assert!(!error.contains("library.search"), "{reply}");
+        }
         Ok(())
     }
 
@@ -2959,12 +3452,157 @@ mod copper_tests {
             authority,
         )
     }
+    /// The actual deferred live caller must not publish a denied Apply or replace its review.
+    #[test]
+    fn deferred_library_adoption_denied_commit_preserves_the_current_review() {
+        use pcbcraft_engine::library::sources::{APPLY_ADOPTION, PREVIEW_ADOPTION};
+        let (mut app, ctx, _) = fixture();
+        crate::library_workspace::place_reviewable_symbol(&mut app, true);
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let id = before.components().next().unwrap().id();
+        let params = json!({"instances":[id],"expected_revision":revision});
+        let review = app.session.execute(PREVIEW_ADOPTION, &params).unwrap();
+        let send = |app: &mut PcbApp, command, params, deny_grant| {
+            let body = json!({"method":"engine.execute","params":{"command":command,"params":params}});
+            assert!(is_adoption(&body));
+            let (request, reply, authority) = request(app, body);
+            if deny_grant {
+                assert!(authority.grant_commit(request.deadline)); // No second grant; not yet expired.
+            }
+            app.start_remote_adoption(&ctx, request, false);
+            assert!(app.remote_adoption.busy());
+            assert_eq!(app.session.revision(), revision);
+            assert!(matches!(reply.try_recv(), Err(mpsc::TryRecvError::Empty)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                // Hidden windows must retire both denied and successful requests without painting.
+                app.native_project_tick(&ctx, Duration::ZERO);
+                if let Ok(reply) = reply.try_recv() {
+                    assert!(!app.remote_adoption.busy());
+                    break reply;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for deferred library adoption");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        assert_eq!(send(&mut app, PREVIEW_ADOPTION, params.clone(), true)["code"], "cancelled");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        let mut apply = params;
+        apply["preview"] = review["preview"].clone();
+        assert_eq!(send(&mut app, APPLY_ADOPTION, apply.clone(), true)["code"], "cancelled");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert_eq!(send(&mut app, APPLY_ADOPTION, apply, false)["result"]["applied"], true);
+        assert_eq!(app.session.revision(), revision + 1);
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+    }
+
+    /// The live Apply reply limit counts `model_not_embedded` warnings before publication:
+    /// a limit fitting the report alone refuses with `cap_exceeded`, keeps the revision and
+    /// review token intact, and an exact-fit limit succeeds with the same token.
+    #[test]
+    fn deferred_library_adoption_reply_limit_counts_model_warnings() {
+        use pcbcraft_engine::{
+            library::{
+                parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
+                sources::{APPLY_ADOPTION, LOAD, PREVIEW_ADOPTION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx, _) = fixture();
+        let original: Value = serde_json::from_str(include_str!("../../../examples/native-parts/parts/resistor.json")).unwrap();
+        let mut newer = original.clone();
+        newer["format"] = json!(BOUND_PART_FORMAT);
+        newer["revision"] = json!(2);
+        newer["packages"]["0603"]["model"] = json!({"kind":"library","definition":{"library":"parts-demo","id":"resistor-body","revision":1},
+            "alignment":{"rotation_mdeg":{"x":0,"y":0,"z":90000}}});
+        let record: ModelRecord = serde_json::from_value(json!({"format":"pcbcraft-model/1","library":"parts-demo","id":"resistor-body",
+            "revision":1,"name":"resistor-body","license":"CC0-1.0","source":{"kind":"original","reference":"pcbcraft","locator":"tests"},
+            "redistribution":"not_allowed","geometry":{"kind":"step","sha256":"ab".repeat(32),"size_bytes":10}}))
+        .unwrap();
+        let documents = json!({
+            "library.json":include_str!("../../../examples/native-parts/library.json"),
+            "symbols/resistor.json":include_str!("../../../examples/native-parts/symbols/resistor.json"),
+            "footprints/resistor-0603.json":include_str!("../../../examples/native-parts/footprints/resistor-0603.json"),
+            "categories/resistor.json":include_str!("../../../examples/native-parts/categories/resistor.json"),
+            "parts/resistor.json":original.to_string(),
+            "parts/resistor-r2.json":newer.to_string(),
+            "models/resistor-body.json":record.encode().unwrap(),
+        });
+        app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        let before = app.session.snapshot().unwrap();
+        let revision = app.session.revision();
+        let review = app.session.execute(PREVIEW_ADOPTION, &json!({"instances":[part],"expected_revision":revision})).unwrap();
+        let apply_params = json!({"instances":[part],"expected_revision":revision,"preview":review["preview"]});
+        let probe = app.session.prepare_library_adoption(APPLY_ADOPTION, apply_params.clone()).unwrap().run(&AtomicBool::new(false)).unwrap();
+        let report_only_size = serde_json::to_vec(&json!({"result": probe.report()})).unwrap().len();
+        let notices = probe.model_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0]["code"], "model_not_embedded");
+        let full_size = serde_json::to_vec(&json!({"result": probe.report(), "warnings": notices})).unwrap().len();
+        assert!(full_size > report_only_size);
+
+        let send = |app: &mut PcbApp| {
+            let body = json!({"method":"engine.execute","params":{"command":APPLY_ADOPTION,"params":apply_params}});
+            let (req, reply, _) = request(app, body);
+            app.start_remote_adoption(&ctx, req, false);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                app.poll_remote_adoption(&ctx);
+                if let Ok(answer) = reply.try_recv() {
+                    break answer;
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for deferred library adoption");
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // Report alone fits, but the complete reply with model_not_embedded does not.
+        app.remote_adoption.reply_limit = Some(report_only_size);
+        let refused = send(&mut app);
+        assert_eq!(refused["code"], "cap_exceeded", "{refused}");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // One byte short of the complete reply still refuses without consuming the token.
+        app.remote_adoption.reply_limit = Some(full_size - 1);
+        let refused = send(&mut app);
+        assert_eq!(refused["code"], "cap_exceeded", "{refused}");
+        assert_eq!(app.session.revision(), revision);
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+        // Exact-fit limit succeeds with the same review token and carries the model warning.
+        app.remote_adoption.reply_limit = Some(full_size);
+        let applied = send(&mut app);
+        assert_eq!(applied["result"]["applied"], true, "{applied}");
+        assert_eq!(app.session.revision(), revision + 1);
+        assert_eq!(serde_json::to_vec(&applied).unwrap().len(), full_size);
+        let warnings = applied["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {applied}"));
+        assert_eq!(warnings.len(), 1, "{applied}");
+        assert_eq!(warnings[0]["code"], "model_not_embedded");
+        assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
     /// The native request path captures large Apply jobs without a synchronous commit. In the
     /// test scheduler one poll runs at most one 256-record batch, and disconnects cannot publish.
     #[test]
     fn large_board_live_footprint_revision_defers_and_bounds_editor_work() {
         use pcbcraft_engine::{
-            ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
+            APPLY_FOOTPRINT_REVISION, ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_SYMBOL,
             authoring::{
                 Item, Kind, Primitive,
                 publishing::{new_library, prepare},
@@ -3097,7 +3735,7 @@ mod copper_tests {
     #[test]
     fn deferred_footprint_revision_reply_carries_model_warnings() {
         use pcbcraft_engine::{
-            PLACE_ASSIGNED_FOOTPRINT,
+            APPLY_FOOTPRINT_REVISION, PLACE_ASSIGNED_FOOTPRINT,
             library::{
                 parts::Reference,
                 sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
@@ -3136,6 +3774,52 @@ mod copper_tests {
         assert_eq!(warnings.len(), 1, "{answer}");
         assert_eq!(warnings[0]["code"], "model_not_embedded");
         assert_eq!(warnings[0]["reason"], "redistribution: not_allowed");
+    }
+
+    /// A live `pcb.apply_footprint_revisions` batch takes the same deferred edit path as the single
+    /// command: it is held for the worker, publishes one revision and keeps the model warnings.
+    #[test]
+    fn deferred_footprint_revision_batch_runs_from_a_live_window() {
+        use pcbcraft_engine::{
+            APPLY_FOOTPRINT_REVISIONS, PLACE_ASSIGNED_FOOTPRINT,
+            library::{
+                parts::Reference,
+                sources::{PREVIEW_FOOTPRINT_REVISION, part_digest},
+            },
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":1,"definition_digest":digest,
+                "package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let part = app.session.project().unwrap().components().next().unwrap().id();
+        app.session.apply(PLACE_ASSIGNED_FOOTPRINT, &json!({"component":part,"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let board = app.session.project().unwrap().board_target().unwrap().board;
+        let report = app.session.execute(PREVIEW_FOOTPRINT_REVISION, &json!({"board":board,"part_instance":part})).unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":APPLY_FOOTPRINT_REVISIONS,"inspect":false,"params":{
+            "board":board,"expected_revision":revision,
+            "updates":[{"part_instance":part,"acceptance":report["acceptance"],"mapping":{"1":"1","2":"2"}}]}}});
+        assert!(app.defer_copper(&body));
+        let (r, reply, _) = request(&app, body);
+        app.start_remote_copper(&ctx, r, false);
+        let answer = (0..64)
+            .find_map(|_| {
+                app.poll_remote_copper(&ctx);
+                reply.try_recv().ok()
+            })
+            .expect("the footprint revision batch finishes within 64 worker batches");
+        assert_eq!(answer["result"]["revision"], json!(revision + 1), "{answer}");
+        assert_eq!(app.session.revision(), revision + 1);
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warnings: {answer}"));
+        assert_eq!(warnings[0]["code"], "model_not_embedded", "{answer}");
     }
 
     /// An Assistant edit run on the editor thread that pins a model it cannot embed answers with
@@ -5140,6 +5824,117 @@ mod package_completion_tests {
         assert_eq!(answer["result"]["changes"].as_array().unwrap().len(), 1);
         assert_eq!(answer["result"]["revision"], redo_revision + 1);
         assert_eq!(app.session.revision(), redo_revision + 1);
+    }
+
+    /// Live bulk net-class and part-group requests prepare off the editor thread, enforce the
+    /// preview reply byte limit, require the final commit grant for effectful edits and preserve
+    /// both Undo and Redo history on refusal or cancellation.
+    #[test]
+    fn live_bulk_assignments_run_off_thread_check_preview_budget_and_require_final_grant() {
+        let (mut app, ctx) = fixture();
+        app.session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name":"VBUS","style":"local","x_nm":0,"y_nm":25_400_000,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        app.session
+            .apply(pcbcraft_engine::net_classes::CREATE, &json!({"name":"Power","rules":{},"expected_revision":app.session.revision()}))
+            .unwrap();
+        app.session.apply(part_groups::CREATE, &json!({"name":"HighVoltage","expected_revision":app.session.revision()})).unwrap();
+        let p = app.session.project().unwrap();
+        let class = p.net_classes().definitions[0].id;
+        let group = p.part_groups().groups[0].id;
+        let part = p.part_instance_addresses().next().unwrap();
+        let net_id = app.session.inspect()["project"]["net_registry"]["records"][0]["id"].clone();
+        let target = json!({"kind":"persistent","project":p.id(),"scope":p.net_scope(),"net":net_id});
+        let undo = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Before"})).unwrap();
+        let before = app.session.snapshot().unwrap();
+        app.session.apply("project.rename", &json!({"name":"Later"})).unwrap();
+        let mut redo = app.session.snapshot().unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+
+        for (command, base_params) in [
+            (nets::SET_CLASSES_BULK, json!({"targets":[{"target":target,"classes":[class]}]})),
+            (part_groups::SET_GROUPS_BULK, json!({"part_instances":[{"part_instance":part,"groups":[group]}]})),
+        ] {
+            let revision = app.session.revision();
+            let mut preview_params = base_params.clone();
+            preview_params["expected_revision"] = json!(revision);
+            preview_params["dry_run"] = json!(true);
+            let preview_body = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":preview_params}});
+            assert!(app.defer_package_completion(&preview_body));
+            let (mut req, reply, _) = request(&app, preview_body.clone());
+            let timing = Arc::new(Mutex::new(LiveRequestTiming::new(0, 0)));
+            req.timing = Some(timing.clone());
+            app.start_remote_package_completion(&ctx, req, false);
+            assert!(app.remote_package_completion.busy());
+            let preview = poll_until_reply(&mut app, &ctx, &reply);
+            assert!(timing.lock().unwrap().editor.reply_size_check_ns > 0);
+            assert_eq!(preview["result"]["revision"], revision, "{command}: {preview}");
+            assert_eq!(preview["result"]["assignments"].as_array().unwrap().len(), 1);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+
+            app.remote_package_completion.reply_limit = Some(32);
+            let (req, reply, _) = request(&app, preview_body);
+            app.start_remote_package_completion(&ctx, req, false);
+            let capped = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(capped["code"], "cap_exceeded", "{command}: {capped}");
+            assert_eq!(capped["details"]["max_reply_bytes"], json!(32));
+            assert_eq!(app.session.revision(), revision);
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            app.remote_package_completion.reply_limit = None;
+
+            let mut apply_params = base_params.clone();
+            apply_params["expected_revision"] = json!(revision);
+            let apply_body = json!({"method":"engine.execute","params":{"command":command,"inspect":false,"params":apply_params}});
+            assert!(app.defer_package_completion(&apply_body));
+            for cancel in [true, false] {
+                let (req, reply, authority) = request(&app, apply_body.clone());
+                app.start_remote_package_completion(&ctx, req, false);
+                assert!(app.remote_package_completion.busy());
+                if cancel {
+                    authority.cancel();
+                } else {
+                    assert!(authority.grant_commit(Instant::now() + Duration::from_secs(5)));
+                }
+                let refused = poll_until_reply(&mut app, &ctx, &reply);
+                assert_eq!(refused["code"], "cancelled", "{command}: {refused}");
+                assert_eq!(app.session.revision(), revision);
+                assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            }
+            app.session.apply("edit.redo", &Value::Null).unwrap();
+            assert!(Arc::ptr_eq(&redo, &app.session.snapshot().unwrap()));
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            assert!(Arc::ptr_eq(&undo, &app.session.snapshot().unwrap()));
+            app.session.apply("edit.redo", &Value::Null).unwrap();
+
+            let mut fresh_body = apply_body;
+            fresh_body["params"]["params"]["expected_revision"] = json!(app.session.revision());
+            let expected_revision = app.session.revision() + 1;
+            let (mut req, reply, _) = request(&app, fresh_body);
+            let timing = Arc::new(Mutex::new(LiveRequestTiming::new(0, 0)));
+            req.timing = Some(timing.clone());
+            app.start_remote_package_completion(&ctx, req, false);
+            let success = poll_until_reply(&mut app, &ctx, &reply);
+            assert_eq!(timing.lock().unwrap().editor.reply_size_check_ns, 0);
+            assert_eq!(success["result"], json!({"revision":expected_revision}), "{command}: {success}");
+            assert_eq!(app.session.revision(), expected_revision);
+            if command == part_groups::SET_GROUPS_BULK {
+                let key = part_groups::part_instance_key(&part).unwrap();
+                assert_eq!(app.session.project().unwrap().part_group_memberships().groups_of(key), &[group]);
+            } else {
+                let record = &app.session.inspect()["project"]["net_registry"]["records"][0];
+                assert_eq!(record["class_bindings"][0]["class"], json!(class));
+            }
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+            assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+            app.session.apply("project.rename", &json!({"name":"Later"})).unwrap();
+            redo = app.session.snapshot().unwrap();
+            app.session.apply("edit.undo", &Value::Null).unwrap();
+        }
     }
 }
 

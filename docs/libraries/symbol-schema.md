@@ -22,7 +22,10 @@ The machine-readable schemas describe canonical standalone library files:
 | `pcbcraft-symbol/11` | [Version 11](../schemas/symbol-v11.schema.json) | Diode and bipolar transistor models with SPICE parameters |
 | `pcbcraft-symbol/12` | [Version 12](../schemas/symbol-v12.schema.json) | At least one explicit pin or gate swap group; optional alternate functions |
 
-[The dispatcher](../schemas/symbol.schema.json) accepts these versions. All schemas
+[The standalone dispatcher](../schemas/symbol.schema.json) accepts these versions.
+A separate [version 13 schema](../schemas/symbol-v13.schema.json) describes saved
+Project-only variants carrying `provenance.origin`. It is not a publication
+format. All schemas
 use JSON Schema Draft 2020-12 and registered URNs; validation needs no network
 retrieval. Their common vocabulary is in
 [library-common-v1.schema.json](../schemas/library-common-v1.schema.json).
@@ -63,7 +66,7 @@ Version 1 refuses electrical behavior/default fields, and versions 1–2 refuse
 The [symbol guide](symbol-library.md) defines the existing geometry, pin
 appearance, defaults and power behavior. A unit can contain at most 441 pins on
 the 1.27 mm grid. Formats 1–3 have one unit and therefore accept at most 441
-terminals. Formats 4–12 allow up to 1,024 logical terminals across multiple units.
+terminals. Formats 4–13 allow up to 1,024 logical terminals across multiple units.
 
 In version 6, the wire end of each pin is an exact integer nanometer coordinate
 within ±100 mm of the symbol origin on each axis. A unit may have no pins,
@@ -121,6 +124,12 @@ the draft to `pcbcraft-library-item/12` and exports version 9, an explicit
 `null` removes it while keeping version 9, and omitting the field leaves it
 unchanged. A new revision that changes the record is a structural change for
 project symbol updates, like a change of library attribution.
+
+Saved Project-only version 13 retains the version 11 geometry, optional `source`
+record, optional `simulation` binding and optional version 12 `swap_groups`, and
+requires `provenance.origin`. An independent copy made for standalone
+publication uses its ordinary version without the Project-only provenance
+envelope.
 
 A placed part instance also owns `designator_locked`, independently of its
 symbol definition and unit drawings. All placed units share that flag; unit

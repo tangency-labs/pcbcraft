@@ -429,6 +429,20 @@ class LibrarySchemaTests(unittest.TestCase):
         part["keywords"] = []
         self.assertFalse(validator.is_valid(part))
 
+    def test_part8_requires_explicit_polarity_and_symbol(self):
+        validator = self.checks[checker.FORMATS["pcbcraft-part/8"]]
+        part = self.part5()
+        part["format"] = "pcbcraft-part/8"
+        self.assertFalse(validator.is_valid(part))
+        part["capacitor_polarity"] = {"kind": "terminals", "positive": "2", "negative": "1"}
+        validator.validate(part)
+        del part["capacitor_polarity"]["negative"]
+        self.assertFalse(validator.is_valid(part))
+        part["capacitor_polarity"] = {"kind": "unknown"}
+        validator.validate(part)
+        del part["symbol"]
+        self.assertFalse(validator.is_valid(part))
+
     def test_part7_binds_package_models_in_canonical_form_only(self):
         validator = self.checks[checker.FORMATS["pcbcraft-part/7"]]
         part = self.part5()
