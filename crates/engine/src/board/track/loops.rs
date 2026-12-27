@@ -1,6 +1,7 @@
-//! Loop removal after re-route.
+//! Loop removal after re-route (`pcb.add_tracks` with `remove_loops: true`) and
+//! the editor's revision-bound last-route cleanup.
 //!
-//! When a new route (`pcb.add_tracks` with `remove_loops: true`) closes a cycle with
+//! When a new route (or the last placed route) closes a cycle with
 //! existing copper on the same island, redundant old chains in that cycle are removed in
 //! the same undo step while keeping pad connectivity and copper outside the cycle intact.
 //!
@@ -68,6 +69,8 @@ thread_local! {
 /// Result of loop removal for one `pcb.add_tracks` edit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LoopRemovalReport {
+    /// Free Highlight drags can change connectivity, so no cleanup search ran.
+    pub skipped_copper_collisions: bool,
     /// Track segments added by this route, in UUID order.
     pub added_tracks: Vec<Uuid>,
     /// Vias added by this route, in UUID order.
@@ -101,7 +104,7 @@ impl LoopRemovalReport {
 
     /// JSON diff returned to command and MCP callers.
     pub fn report(&self, board: Uuid, dry_run: bool) -> Value {
-        json!({
+        let mut result = json!({
             "board": board,
             "added_tracks": self.added_tracks,
             "added_vias": self.added_vias,
@@ -115,7 +118,11 @@ impl LoopRemovalReport {
             "kept_vias": self.kept_vias,
             "changed": self.changed(),
             "dry_run": dry_run,
-        })
+        });
+        if self.skipped_copper_collisions {
+            result["cleanup_skipped"] = json!("allow_copper_collisions");
+        }
+        result
     }
 }
 
@@ -130,9 +137,12 @@ pub(super) struct Planner {
     completed: usize,
 }
 
+/// Route item -> (placement order, cleanup disabled, explicit terminal landing).
+type PlacementHistory = BTreeMap<Uuid, (usize, bool, bool)>;
+
 impl Planner {
-    /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
-    /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
+    /// Test fixtures without interactive placement history.
+    #[cfg(test)]
     pub(super) fn new(
         source: Arc<Project>,
         candidate: Arc<Project>,
@@ -142,8 +152,25 @@ impl Planner {
         displaced: Option<BTreeSet<Uuid>>,
         remove_vias: bool,
     ) -> Self {
+        Self::with_preserved(source, candidate, lands, members, added, displaced, remove_vias, PlacementHistory::new(), false)
+    }
+
+    /// Keep the pre-edit snapshot for split-tail rule checks. The first planning unit runs when polled.
+    /// `Some(displaced)` indicates compound clearance validation, even for an empty set.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn with_preserved(
+        source: Arc<Project>,
+        candidate: Arc<Project>,
+        lands: Arc<Vec<Land>>,
+        members: Vec<Vec<usize>>,
+        added: BTreeSet<Uuid>,
+        displaced: Option<BTreeSet<Uuid>>,
+        remove_vias: bool,
+        preserved: PlacementHistory,
+        reshaping: bool,
+    ) -> Self {
         Self {
-            work: Box::pin(async move { remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias).await }),
+            work: Box::pin(remove_redundant_loops_async(source, candidate, lands, members, added, displaced, remove_vias, preserved, reshaping)),
             completed: 0,
         }
     }
@@ -169,7 +196,7 @@ impl Planner {
 /// Return the cleaned candidate and report without publishing either. Displaced tracks and
 /// vias are protected, not new route copper. With `remove_vias` off, keep chains that need
 /// an old internal via removed. Only straight tracks can split; remove arcs only whole.
-/// Without added straight tracks, return the candidate unchanged.
+/// Without added tracks or arcs, return the candidate unchanged.
 ///
 /// Keep the island's old copper if its tails would break connectivity, risk an external
 /// contact, escape the original copper after compound clearance validation, exhaust the
@@ -177,6 +204,7 @@ impl Planner {
 /// graph contact/expansion limits, ID allocation failures and forbidden split tails instead
 /// fail the edit. Yield cooperatively so dropping the planner cancels the work without
 /// changing the session.
+#[allow(clippy::too_many_arguments)]
 async fn remove_redundant_loops_async(
     source: Arc<Project>,
     candidate: Arc<Project>,
@@ -185,12 +213,16 @@ async fn remove_redundant_loops_async(
     added: BTreeSet<Uuid>,
     displaced: Option<BTreeSet<Uuid>>,
     remove_vias: bool,
+    preserved: PlacementHistory,
+    reshaping: bool,
 ) -> Result<(Arc<Project>, LoopRemovalReport), CommandError> {
     let compound = displaced.is_some();
     let displaced = displaced.unwrap_or_default();
     let mut added_tracks = BTreeSet::new();
     let mut displaced_tracks = BTreeSet::new();
     let mut new_width_nm: Option<i64> = None;
+    let joint = |layer: Uuid, p: Point| (layer, p.x_nm, p.y_nm);
+    let mut fixed = Vec::new();
     for (step, track) in candidate.board.tracks.iter().enumerate() {
         if step > 0 && step.is_multiple_of(WORK_CHUNK) {
             yield_unit().await;
@@ -200,6 +232,30 @@ async fn remove_redundant_loops_async(
         } else if added.contains(&track.id) {
             new_width_nm = Some(new_width_nm.map_or(track.width_nm, |w| w.min(track.width_nm)));
             added_tracks.insert(track.id);
+            // Only reshapes change existing IDs. An unchanged end still leads back along
+            // the user's approach to the drag, not along the redundant old detour.
+            if let Ok(i) = source.board.tracks.binary_search_by_key(&track.id, |old| old.id) {
+                let old = &source.board.tracks[i];
+                if (old.start, old.end) != (track.start, track.end) {
+                    for p in [track.start, track.end] {
+                        if p == old.start || p == old.end {
+                            fixed.push((joint(track.layer, p), track.id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Rounded corners are part of the replacement, not old copper eligible for removal.
+    for (step, arc) in candidate.board.arcs.iter().enumerate() {
+        if step > 0 && step.is_multiple_of(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        if displaced.contains(&arc.id) {
+            displaced_tracks.insert(arc.id);
+        } else if added.contains(&arc.id) {
+            new_width_nm = Some(new_width_nm.map_or(arc.width_nm, |w| w.min(arc.width_nm)));
+            added_tracks.insert(arc.id);
         }
     }
     let mut added_vias = BTreeSet::new();
@@ -222,10 +278,117 @@ async fn remove_redundant_loops_async(
     if added_tracks.is_empty() {
         return Ok((candidate, report));
     }
+    // Protect unchanged approach legs up to a pad, via or branch. Otherwise a locked
+    // or via-protected detour can make the solver cut the approach instead. Keep these
+    // out of the report's added IDs: they were not themselves edited.
+    if !fixed.is_empty() {
+        let mut ends = BTreeMap::<_, Vec<_>>::new();
+        for (step, t) in candidate.board.tracks.iter().enumerate() {
+            if step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let (a, b) = (joint(t.layer, t.start), joint(t.layer, t.end));
+            ends.entry(a).or_default().push((t.id, b));
+            ends.entry(b).or_default().push((t.id, a));
+        }
+        let mut pins = BTreeSet::new();
+        for (step, p) in lands.iter().map(|land| land.center).chain(candidate.board.vias.iter().map(|via| via.at)).enumerate() {
+            if step.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            pins.insert((p.x_nm, p.y_nm));
+        }
+        let mut steps = 0usize;
+        while let Some((at, prev)) = fixed.pop() {
+            steps += 1;
+            if steps.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            if pins.contains(&(at.1, at.2)) {
+                continue;
+            }
+            if let Some([a, b]) = ends.get(&at).map(Vec::as_slice) {
+                let &(id, next) = if a.0 == prev { b } else { a };
+                if !displaced_tracks.contains(&id) && added_tracks.insert(id) {
+                    fixed.push((next, id));
+                }
+            }
+        }
+    }
     let new_width_nm = new_width_nm.unwrap_or(0);
     let direct_pad_ties =
         candidate.board_target().and_then(|target| candidate.board_view(target)).map_or_else(DirectPadTies::default, DirectPadTies::capture);
     yield_unit().await;
+
+    // A reshaped branch is not a new path. Omitting it from the candidate's old graph
+    // alone would turn the opposite side of an existing ring into removable bridges.
+    let mut source_rings = BTreeSet::new();
+    if reshaping {
+        let original = Strand::all_async(&source).await?;
+        let items = CopperItems { lands: &lands, tracks: &source.board.tracks, vias: &source.board.vias, arcs: &source.board.arcs };
+        let mut builder = IslandBuilder::try_with_arcs(items).map_err(CommandError::InvalidParams)?;
+        while !builder.step(WORK_CHUNK) {
+            yield_unit().await;
+        }
+        builder.begin_pad_contacts();
+        builder.install_direct_pad_ties(&lands, &direct_pad_ties);
+        while !builder.step_pads(lands.len(), WORK_CHUNK) {
+            yield_unit().await;
+        }
+        let empty = BTreeSet::new();
+        let mut steps = 0usize;
+        // Each replacement retains its source ID on one leg. Only source groups
+        // containing changed copper can lose a ring edge during this reshape.
+        for group in builder.finish_members() {
+            let (mut pads, mut tracks, mut vias) = (Vec::new(), Vec::new(), Vec::new());
+            let mut affected = false;
+            for node in group {
+                steps += 1;
+                if steps.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                let Some(index) = node.checked_sub(lands.len()) else {
+                    pads.push(node);
+                    continue;
+                };
+                // Contact nodes are tracks, vias, arcs. Strands omit the via block.
+                if (items.tracks.len()..items.tracks.len() + items.vias.len()).contains(&index) {
+                    let via = index - items.tracks.len();
+                    affected |= added.contains(&items.vias[via].id);
+                    vias.push(via);
+                } else {
+                    let strand = if index < items.tracks.len() { index } else { index - items.vias.len() };
+                    affected |= added.contains(&original[strand].id());
+                    tracks.push(strand);
+                }
+            }
+            if !affected {
+                continue;
+            }
+            let ctx = IslandContext {
+                lands: &lands,
+                tracks: &original,
+                vias: &source.board.vias,
+                local_nets: &source.board.local_nets,
+                safe_local_nets: &BTreeSet::new(),
+                direct_pad_ties: &direct_pad_ties,
+                island_lands: &pads,
+                island_tracks: &tracks,
+                island_vias: &vias,
+                added_tracks: &empty,
+                added_vias: &empty,
+                preserved: &PlacementHistory::new(),
+                displaced_tracks: &empty,
+                displaced_vias: &empty,
+                pour_items: &empty,
+                prior_split_tails: &[],
+                compound: false,
+                new_width_nm,
+                remove_vias,
+            };
+            ctx.solve_async(Topology::Capture(&mut source_rings)).await?;
+        }
+    }
 
     let n_lands = lands.len();
     let n_tracks = candidate.board.tracks.len();
@@ -325,6 +488,7 @@ async fn remove_redundant_loops_async(
             island_vias: &island_vias,
             added_tracks: &added_tracks,
             added_vias: &added_vias,
+            preserved: &preserved,
             displaced_tracks: &displaced_tracks,
             displaced_vias: &displaced_vias,
             pour_items: &pour_items,
@@ -333,7 +497,7 @@ async fn remove_redundant_loops_async(
             new_width_nm,
             remove_vias,
         };
-        let outcome = ctx.solve_async().await?;
+        let outcome = ctx.solve_async(Topology::Preserve(&source_rings)).await?;
         // Reserve the entire island before publishing any tails or dependent removals. Whole
         // deletions free slots; each split reuses its original slot for the first tail.
         let mut island_count = projected_track_count;
@@ -1139,6 +1303,12 @@ impl PourScan {
     }
 }
 
+/// The source pass stops at bridge classification. The candidate pass also solves the edit.
+enum Topology<'a> {
+    Capture(&'a mut BTreeSet<Uuid>),
+    Preserve(&'a BTreeSet<Uuid>),
+}
+
 /// Borrowed board data and island membership for one loop-removal solve.
 struct IslandContext<'a> {
     lands: &'a [Land],
@@ -1155,6 +1325,7 @@ struct IslandContext<'a> {
     /// New route tracks only, excluding displaced legs.
     added_tracks: &'a BTreeSet<Uuid>,
     added_vias: &'a BTreeSet<Uuid>,
+    preserved: &'a PlacementHistory,
     displaced_tracks: &'a BTreeSet<Uuid>,
     displaced_vias: &'a BTreeSet<Uuid>,
     /// Old island tracks and vias that touch an authored copper pour which may carry this
@@ -1172,7 +1343,7 @@ impl IslandContext<'_> {
     /// Build the topological graph for one island and remove eligible redundant old chains
     /// inside each `added`-containing biconnected block. Keep the island if a split
     /// would invalidate the compound edit's clearance check.
-    async fn solve_async(&self) -> Result<IslandOutcome, CommandError> {
+    async fn solve_async(&self, mut topology: Topology<'_>) -> Result<IslandOutcome, CommandError> {
         let lands = self.lands;
         let tracks = self.tracks;
         let vias = self.vias;
@@ -1371,8 +1542,24 @@ impl IslandContext<'_> {
 
         // Pre-route bridge flags computed strictly on pre-existing copper (no added tracks or
         // added vias), then dropped before post-route block solving to minimize peak memory.
-        let track_is_old_bridge = old_track_bridge_flags_async(n_tracks, track_port_base, &track_is_added, &mut old_graph).await;
+        let mut track_is_old_bridge = old_track_bridge_flags_async(n_tracks, track_port_base, &track_is_added, &mut old_graph).await;
         drop(old_graph);
+        for (i, bridge) in track_is_old_bridge.iter_mut().enumerate() {
+            if i > 0 && i.is_multiple_of(WORK_CHUNK) {
+                yield_unit().await;
+            }
+            let id = tracks[island_tracks[i]].id();
+            match &mut topology {
+                Topology::Capture(rings) if !*bridge => {
+                    rings.insert(id);
+                }
+                Topology::Preserve(rings) if rings.contains(&id) => *bridge = false,
+                _ => {}
+            }
+        }
+        if matches!(topology, Topology::Capture(_)) {
+            return Ok(IslandOutcome::default());
+        }
 
         // Assign compact vertex IDs to each post-route port root.
         let mut root_to_vert: BTreeMap<usize, usize> = BTreeMap::new();
@@ -1438,6 +1625,7 @@ impl IslandContext<'_> {
 
         // Build edges (splitting a track along its centerline wherever interior contacts exist).
         let mut edges: Vec<Edge> = Vec::new();
+        let mut placement_order = BTreeMap::<usize, Vec<(usize, bool)>>::new();
         let mut sub_edge_count: Vec<usize> = vec![0; n_tracks];
         let mut splittable: Vec<bool> = vec![false; n_tracks];
         let mut track_sub_edges: Vec<Vec<(Point, Point)>> = vec![Vec::new(); n_tracks];
@@ -1503,6 +1691,10 @@ impl IslandContext<'_> {
                         Strand::Circular(..) if emitted == 0 => track.length_nm(),
                         Strand::Circular(..) => 0,
                     };
+                    if is_added && let Some(&(step, disabled, terminal)) = self.preserved.get(&track.id()) {
+                        let landing = terminal && emitted + 2 == seq.len();
+                        placement_order.entry(step).or_default().push((edges.len(), disabled && !landing));
+                    }
                     edges.push(Edge { u, v, track_local: local_ti, sub_index: emitted, length_nm, is_added, is_displaced });
                     sub_pts.push((start_pt, end_pt));
                     emitted += 1;
@@ -1538,6 +1730,11 @@ impl IslandContext<'_> {
                 vert.has_added = true;
             }
             if u != v && seen_via_edges.insert((u.min(v), u.max(v))) {
+                if let Some(via) = island_vias.get(p_va - n_pads).and_then(|&i| vias.get(i))
+                    && let Some(&(step, disabled, _)) = self.preserved.get(&via.id)
+                {
+                    placement_order.entry(step).or_default().push((edges.len(), disabled));
+                }
                 edges.push(Edge { u, v, track_local: usize::MAX, sub_index: 0, length_nm: 0, is_added: true, is_displaced: false });
             }
         }
@@ -1565,6 +1762,36 @@ impl IslandContext<'_> {
         }
         let blocks = biconnected_blocks_async(verts.len(), &adj).await;
 
+        // Replay only connectivity, not geometry. Even an interior crossing creates a
+        // graph vertex. A disabled approach is harmless until it actually closes a
+        // cycle; the rest of that same leg may start a later, independent replacement.
+        let mut closed_off = BTreeSet::new();
+        if !placement_order.is_empty() {
+            let mut prefix = UnionFind::new_async(verts.len()).await;
+            for (i, edge) in edges.iter().enumerate() {
+                if i.is_multiple_of(WORK_CHUNK) {
+                    yield_unit().await;
+                }
+                if !edge.is_added {
+                    prefix.union(edge.u, edge.v);
+                }
+            }
+            let mut steps = 0usize;
+            for indices in placement_order.into_values() {
+                for (ei, disabled) in indices {
+                    steps += 1;
+                    if steps.is_multiple_of(WORK_CHUNK) {
+                        yield_unit().await;
+                    }
+                    let edge = &edges[ei];
+                    if disabled && prefix.find(edge.u) == prefix.find(edge.v) {
+                        closed_off.insert(ei);
+                    }
+                    prefix.union(edge.u, edge.v);
+                }
+            }
+        }
+
         let mut block_scan_steps = 0usize;
         for block in blocks {
             block_scan_steps = block_scan_steps.saturating_add(1);
@@ -1578,8 +1805,14 @@ impl IslandContext<'_> {
                     yield_unit().await;
                 }
                 if edges.get(ei).is_some_and(|e| e.is_added) {
+                    if closed_off.contains(&ei) {
+                        has_added = false;
+                        break;
+                    }
                     has_added = true;
-                    break;
+                    if closed_off.is_empty() {
+                        break;
+                    }
                 }
             }
             if !has_added {
