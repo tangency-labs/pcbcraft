@@ -1943,23 +1943,22 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
     let top_label = top_entry.accessible_label(h.state().preferences.units);
     let back_label = back_entry.accessible_label(h.state().preferences.units);
 
-    let find_strip = |h: &mut Harness<'_, PcbApp>, min_h: f32, max_h: f32| -> egui::Rect {
-        let (mut lo, mut hi) = (400.0_f32, 1600.0_f32);
+    let calibrate_strip = |h: &mut Harness<'_, PcbApp>, target_gap: f32, drc_open: bool| -> egui::Rect {
+        let mut window_h = 1500.0_f32;
         let mut strip = egui::Rect::NOTHING;
-        for _ in 0..22 {
-            let mid = (lo + hi) * 0.5;
-            h.set_size(egui::vec2(720.0, mid));
+        for _ in 0..6 {
+            h.set_size(egui::vec2(720.0, window_h));
             h.run();
             let canvas = h.state().views.active.camera.painted_rect().expect("canvas");
             strip = pcbcraft_chrome::workspace::catalog::uncovered(canvas, &h.state().views.active.canvas_cards);
-            if strip.is_positive() && strip.height() >= min_h && strip.height() <= max_h {
+            if strip.is_positive() && (target_gap - 2.0..=target_gap + 2.0).contains(&strip.height()) {
                 break;
             }
-            if strip.height() < min_h {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
+            let pi_bottom = h.state().views.active.board.pour_inspector.rect.bottom();
+            let drc_bottom = if drc_open { h.state().views.active.board.drc.rect.bottom() } else { 0.0 };
+            let cards_bottom = pi_bottom.max(drc_bottom);
+            let bottom_margin = window_h - canvas.bottom();
+            window_h = (cards_bottom + bottom_margin + target_gap).max(400.0);
         }
         strip
     };
@@ -1973,12 +1972,13 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
 
     for mirrored in [false, true] {
         for trigger in [Trigger::RowClick, Trigger::ArrowStep, Trigger::DrcJump] {
+            let drc_open = matches!(trigger, Trigger::DrcJump);
             h.state_mut().views.active.camera.set_mirrored(mirrored);
             h.state_mut().views.active.cancel_pour_inspector_pending_frame();
             h.state_mut().views.active.board.pour_inspector.set_open(true);
             h.state_mut().views.active.board.pour_inspector.collapsed = false;
             h.state_mut().views.active.board.pour_inspector.islands_expanded = true;
-            h.state_mut().views.active.board.drc.open = matches!(trigger, Trigger::DrcJump);
+            h.state_mut().views.active.board.drc.open = drc_open;
             h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
             h.set_size(egui::vec2(1280.0, 900.0));
             h.run();
@@ -1987,7 +1987,7 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
             // card (fits the Bottom island's marker/patch before the hidden-layer cue grows it).
             assert!(h.state_mut().focus_pour_island(top_entry.target.clone(), false));
             h.run();
-            let pre_strip = find_strip(&mut h, 20.0, 24.0);
+            let pre_strip = calibrate_strip(&mut h, 22.0, drc_open);
             assert!(
                 pre_strip.is_positive() && (20.0..=24.0).contains(&pre_strip.height()),
                 "trigger={trigger:?} mirrored={mirrored} pre_strip={pre_strip:?} (pi={:?}, drc={:?}, cards={:?})",
@@ -2049,7 +2049,7 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
                     cam_before,
                     "trigger={trigger:?} mirrored={mirrored} must leave camera unchanged until widened"
                 );
-                h.set_size(egui::vec2(1600.0, 1000.0));
+                h.set_size(egui::vec2(1600.0, 1200.0));
                 h.run();
                 assert!(!h.state().views.active.camera.has_pending_frame(), "widening must settle deferred frame");
                 assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening must clear cue");
