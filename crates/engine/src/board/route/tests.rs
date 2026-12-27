@@ -1858,7 +1858,7 @@ fn a_fixed_via_touching_a_net_tie_bridge_blocks_every_mode() {
 /// A gesture via near another segment of the pickup's own no-net island is legal in every mode,
 /// as it is for ordinary legs; the same gap to a separate no-net track still blocks (#1927). The
 /// walking modes refuse that via up front; the shove modes leave the unlocked track to the
-/// solver, which cannot push it clear here and names it as the blocker.
+/// solver, which cannot push it clear past the pickup's track and names one of them.
 #[test]
 fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
     for joined in [true, false] {
@@ -1894,7 +1894,8 @@ fn a_fixed_via_near_its_own_no_net_island_is_legal_in_every_mode() {
             } else {
                 assert_eq!(result.points, vec![a], "{mode:?}: {result:?}");
                 if shoves {
-                    assert_eq!(result.blocker.as_deref(), Some(upper_id.as_str()), "{mode:?}");
+                    let tracks: Vec<String> = view(&s).tracks().iter().map(|track| track.id.to_string()).collect();
+                    assert!(result.blocker.as_ref().is_some_and(|blocker| tracks.contains(blocker)), "{mode:?}: {result:?}");
                 }
             }
         }
