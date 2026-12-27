@@ -16,6 +16,12 @@ pub(crate) enum Origin {
         class: bool,
     },
     Parallel(usize),
+    /// A length-matching group finding, carrying the group's persistent UUID and optional
+    /// member identity (`None` for group-level unchecked findings).
+    MatchingGroup {
+        group: uuid::Uuid,
+        member: Option<crate::board::matching_groups::Member>,
+    },
     Project,
     Tie,
 }
@@ -54,6 +60,16 @@ impl Violation {
     /// objects return `None`. This navigation cue is not a waiver or wire measurement.
     pub fn land_layer(&self) -> Option<uuid::Uuid> {
         self.origin.layer()
+    }
+
+    /// Persistent matching-group UUID and member identity (`None` for group-level unchecked
+    /// findings) that produced this finding. Non-matching-group findings return `None`.
+    /// This navigation cue is not serialized on the wire or used in waiver comparisons.
+    pub fn matching_group(&self) -> Option<(uuid::Uuid, Option<crate::board::matching_groups::Member>)> {
+        match self.origin {
+            Origin::MatchingGroup { group, member } => Some((group, member)),
+            _ => None,
+        }
     }
 
     /// Via and hole dimensions are integral. Compare with the endpoint actually

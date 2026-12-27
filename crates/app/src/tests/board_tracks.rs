@@ -4531,6 +4531,245 @@ fn drc_rerun_retains_back_mask_sliver_across_one_row_pages_and_reorder() {
     }
 }
 
+/// Three matching groups sharing a colon-prefixed label and the same routed net produce
+/// identical `(kind, at, items, measure)` length findings. Removing the earlier group and
+/// renaming the selected group without changing its UUID must both keep the selected UUID
+/// focused across one-row pages rather than drifting to a later group at the old tie index.
+#[test]
+fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_rename() {
+    use engine::board::matching_groups::{CREATE, Member, REMOVE, UPDATE};
+    let mut h = routable_two_nets();
+    let (board, layer, nets, lines) = {
+        let project = h.state().session.project().unwrap();
+        let target = project.board_target().unwrap();
+        let view = project.board_view(target).unwrap();
+        let layer = layer_named(&h, "Top");
+        let registry = project.inspect_net_registry().unwrap();
+        let nets: Vec<Uuid> =
+            registry["nets"].as_array().unwrap().iter().filter_map(|net| serde_json::from_value(net["id"].clone()).ok()).collect();
+        let lines: Vec<_> = view.ratsnest().unwrap().lines.iter().map(|line| (line.from.position, line.to.position)).collect();
+        (target.board, layer, nets, lines)
+    };
+    assert_eq!(nets.len(), 2);
+    assert_eq!(lines.len(), 2);
+    for ((from, to), y_offset) in lines.into_iter().zip([-2_000_000_i64, 6_000_000_i64]) {
+        let mid_y = from.y_nm + y_offset;
+        let points = [from, Point { x_nm: from.x_nm, y_nm: mid_y }, Point { x_nm: to.x_nm, y_nm: mid_y }, to];
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":200_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let members = json!([{"kind":"net","net":nets[0]},{"kind":"net","net":nets[1]}]);
+    let tolerance = json!({"kind":"absolute","length_nm":500_000});
+    for name in ["Bus: 1", "Bus: 2", "Bus: 3"] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(CREATE, &json!({"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let ids: Vec<Uuid> = h.state().session.project().unwrap().matching_groups().iter().map(|group| group.id).collect();
+    assert_eq!(ids.len(), 3);
+    for (&id, name) in ids.iter().zip(["Bus: A", "Bus: B", "Bus: C"]) {
+        let revision = h.state().session.revision();
+        h.state_mut().run(UPDATE, &json!({"group":id,"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    // Confirm all three length findings share identical location, items and measurement.
+    let report = h.state().session.check_design(&json!({"board":board})).unwrap();
+    let lengths: Vec<_> = report["violations"].as_array().unwrap().iter().filter(|v| v["kind"] == "matching_group_length").collect();
+    assert_eq!(lengths.len(), 3, "{report:#}");
+    for other in &lengths[1..] {
+        assert_eq!(other["at"], lengths[0]["at"]);
+        assert_eq!(other["items"], lengths[0]["items"]);
+        assert_eq!(other["measure"], lengths[0]["measure"]);
+    }
+
+    let finish_restore = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..16 {
+            finish_drc(h);
+            if !h.state().views.active.board.drc.pending() && h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Matching group length");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    for _ in 0..2 {
+        h.key_press(Key::F3);
+        h.run();
+        finish_drc(&mut h);
+    }
+    let selected = {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (3, 1, Some(1)));
+        let meta = page.violations[0].matching_group().expect("matching group metadata");
+        assert_eq!(meta.0, ids[1]);
+        assert!(matches!(meta.1, Some(Member::Net { .. })));
+        assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+        meta
+    };
+
+    // Removing the earlier group shifts Bus: B from tie 1 to tie 0; Bus: B must stay focused
+    // rather than moving to Bus: C at tie 1.
+    let revision = h.state().session.revision();
+    h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (2, 0, Some(0)));
+        assert_eq!(page.violations[0].matching_group(), Some(selected));
+        assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+    }
+
+    // Renaming the surviving group without changing its UUID must also retain selection.
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!((page.total, page.offset, drc.focused()), (2, 0, Some(0)));
+        assert_eq!(page.violations[0].matching_group(), Some(selected));
+        assert!(page.violations[0].message.contains("\"Clock: Renamed\""), "{}", page.violations[0].message);
+    }
+}
+
+/// Unchecked matching-group findings (both member-level and group-level) must retain their
+/// stable group UUID and member identity across earlier-group removal and display-name renames.
+#[test]
+fn drc_rerun_retains_matching_group_unchecked_identity_across_removal_and_rename() {
+    use engine::board::matching_groups::{CREATE, Member, REMOVE, UPDATE};
+    let mut h = routable_two_nets();
+    let nets: Vec<Uuid> = {
+        let registry = h.state().session.project().unwrap().inspect_net_registry().unwrap();
+        registry["nets"].as_array().unwrap().iter().filter_map(|net| serde_json::from_value(net["id"].clone()).ok()).collect()
+    };
+    assert_eq!(nets.len(), 2);
+    let members = json!([{"kind":"net","net":nets[0]},{"kind":"net","net":nets[1]}]);
+    let tolerance = json!({"kind":"absolute","length_nm":500_000});
+    for name in ["Bus: 1", "Bus: 2", "Bus: 3"] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(CREATE, &json!({"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    let (ids, first_member) = {
+        let groups = h.state().session.project().unwrap().matching_groups();
+        let ids: Vec<Uuid> = groups.iter().map(|group| group.id).collect();
+        (ids, groups[1].members[0])
+    };
+    assert_eq!(ids.len(), 3);
+    for (&id, name) in ids.iter().zip(["Bus: A", "Bus: B", "Bus: C"]) {
+        let revision = h.state().session.revision();
+        h.state_mut().run(UPDATE, &json!({"group":id,"name":name,"members":members,"tolerance":tolerance,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+
+    let finish_restore = |h: &mut Harness<'_, PcbApp>| {
+        for _ in 0..24 {
+            finish_drc(h);
+            if !h.state().views.active.board.drc.pending() && h.state().views.active.board.drc.focused().is_some() {
+                return;
+            }
+        }
+        panic!("restore did not focus a finding");
+    };
+    let step_to = |h: &mut Harness<'_, PcbApp>, target: (Uuid, Option<Member>)| {
+        let total = h.state().views.active.board.drc.report().unwrap().total;
+        for _ in 0..=total {
+            h.key_press(Key::F3);
+            h.run();
+            finish_drc(h);
+            if h.state().views.active.board.drc.report().unwrap().violations[0].matching_group() == Some(target) {
+                return;
+            }
+        }
+        panic!("did not find matching group finding {target:?}");
+    };
+
+    h.state_mut().views.active.board.drc.page_limit = Some(1);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Matching group not checked");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.report().unwrap().total, 9);
+
+    // Select Bus: B's member-level unchecked finding; remove Bus: A and rename Bus: B.
+    let member_target = (ids[1], Some(first_member));
+    step_to(&mut h, member_target);
+    let revision = h.state().session.revision();
+    h.state_mut().run(REMOVE, &json!({"group":ids[0],"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!(page.total, 6);
+        assert_eq!(drc.focused(), Some(page.offset));
+        assert_eq!(page.violations[0].matching_group(), Some(member_target));
+        assert!(page.violations[0].message.contains("\"Bus: B\""), "{}", page.violations[0].message);
+    }
+
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(UPDATE, &json!({"group":ids[1],"name":"Clock: Renamed","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!(drc.focused(), Some(page.offset));
+        assert_eq!(page.violations[0].matching_group(), Some(member_target));
+        assert!(page.violations[0].message.contains("\"Clock: Renamed\""), "{}", page.violations[0].message);
+    }
+
+    // Now select the group-level unchecked finding on the same UUID (which shares location
+    // and items with first_member) and verify rename keeps it distinct from member-level rows.
+    let group_target = (ids[1], None);
+    step_to(&mut h, group_target);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(UPDATE, &json!({"group":ids[1],"name":"Clock: Unchecked","members":members,"tolerance":tolerance,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    h.state_mut().run_drc();
+    finish_restore(&mut h);
+    {
+        let drc = &h.state().views.active.board.drc;
+        let page = drc.report().unwrap();
+        assert_eq!(drc.focused(), Some(page.offset));
+        assert_eq!(page.violations[0].matching_group(), Some(group_target));
+        assert!(page.violations[0].message.contains("\"Clock: Unchecked\""), "{}", page.violations[0].message);
+    }
+}
+
 /// A short's pad addresses select their owning footprints for editing and reveal their
 /// schematic units without selecting them there. A marker-only finding replaces that highlight
 /// and clears the selection without guessing a counterpart.

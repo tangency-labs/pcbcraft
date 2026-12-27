@@ -223,9 +223,17 @@ fn member_place(member: &Member, length: Option<&MemberLength>, locate: &dyn Fn(
     (at, pads.into_iter().chain(objects).collect())
 }
 
-/// A finding without nets or clearance detail.
-fn finding(kind: Kind, message: String, (at, items): (Point, Vec<String>), measure: Option<Measure>) -> Violation {
-    Violation { origin: Origin::Standard, kind, message, at, items, clearance: None, nets: Vec::new(), measure }
+/// A finding without nets or clearance detail, carrying its group and optional member identity
+/// as non-wire navigation metadata.
+fn finding(
+    group: uuid::Uuid,
+    member: Option<Member>,
+    kind: Kind,
+    message: String,
+    (at, items): (Point, Vec<String>),
+    measure: Option<Measure>,
+) -> Violation {
+    Violation { origin: Origin::MatchingGroup { group, member }, kind, message, at, items, clearance: None, nets: Vec::new(), measure }
 }
 
 /// The findings of one group from its report `row`, as [`report::evaluate`] returns it,
@@ -272,7 +280,7 @@ pub(super) fn group_findings(
         None
     };
     if let Some(reason) = unsettled {
-        found(finding(Kind::MatchingGroupUnchecked, format!("{name} is not checked: {reason}"), group_place(), None));
+        found(finding(group.id, None, Kind::MatchingGroupUnchecked, format!("{name} is not checked: {reason}"), group_place(), None));
     }
     let basis = match group.tolerance {
         Tolerance::Absolute { .. } => "the longest member",
@@ -288,7 +296,7 @@ pub(super) fn group_findings(
                 entry["reasons"].as_array().map(|reasons| reasons.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
             let why = if reasons.is_empty() { status.replace('_', " ") } else { format!("{}: {}", status.replace('_', " "), reasons.join("; ")) };
             let message = format!("{name}: {label} is not checked ({why})");
-            found(finding(Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
+            found(finding(group.id, Some(*member), Kind::MatchingGroupUnchecked, message, member_place(member, length, locate), None));
             continue;
         }
         let failures: Vec<&str> =
@@ -304,14 +312,14 @@ pub(super) fn group_findings(
                 mm(tolerance)
             );
             let measure = Measure::new(deviation.saturating_abs() as f64, tolerance);
-            found(finding(Kind::MatchingGroupLength, message, member_place(member, length, locate), Some(measure)));
+            found(finding(group.id, Some(*member), Kind::MatchingGroupLength, message, member_place(member, length, locate), Some(measure)));
         }
         if let (true, Some(skew), Some(limit)) =
             (failures.contains(&"pair_skew"), entry["pair_skew"]["skew_nm"].as_i64(), entry["pair_skew"]["limit_nm"].as_i64())
         {
             let message = format!("{name}: {label} has {} skew (positive minus negative side), over the {} limit", signed_mm(skew), mm(limit));
             let measure = Measure::new(skew.saturating_abs() as f64, limit);
-            found(finding(Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
+            found(finding(group.id, Some(*member), Kind::MatchingGroupPairSkew, message, member_place(member, length, locate), Some(measure)));
         }
     }
 }
