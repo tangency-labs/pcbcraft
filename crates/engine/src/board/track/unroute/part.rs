@@ -706,9 +706,7 @@ async fn one_junction(
             let at = if let Some(arm) = track(hit) {
                 let landing = arm_lands.get(&hit).copied();
                 if let Some(trunk) = trunk {
-                    junction_site(trunk, arm)
-                        .or_else(|| landing_crossing(trunk, arm, landing?))
-                        .or_else(|| cap_junction(trunk, arm, landing?))
+                    junction_site(trunk, arm).or_else(|| landing_crossing(trunk, arm, landing?)).or_else(|| cap_junction(trunk, arm, landing?))
                 } else {
                     center.filter(|&p| on_centerline(arm, p)).or_else(|| {
                         let land = landing?;
