@@ -46,8 +46,8 @@ fn mixed_multilayer_board() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
             SET_ZONE,
             &json!({
                 "zone": zone_id,
-                "points": rect_mm(-4, 14, -4, 6),
-                "holes": [rect_mm(2, 3, -5, 7), rect_mm(6, 7, -5, 7)],
+                "points": rect_mm(-6, 16, -7, 9),
+                "holes": [rect_mm(2, 3, -6, 8), rect_mm(6, 7, -6, 8)],
                 "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
                 "expected_revision": rev
             }),
@@ -109,8 +109,8 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             SET_ZONE,
             &json!({
                 "zone": top_zone,
-                "points": rect_mm(-4, 14, -4, 6),
-                "holes": [rect_mm(2, 3, -5, 7), rect_mm(6, 7, -5, 7), rect_mm(11, 12, -5, 7)],
+                "points": rect_mm(-6, 16, -7, 9),
+                "holes": [rect_mm(2, 3, -6, 8), rect_mm(6, 7, -6, 8), rect_mm(11, 12, -6, 8)],
                 "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
                 "expected_revision": rev
             }),
@@ -396,8 +396,8 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
             SET_ZONE,
             &json!({
                 "zone": top_zone,
-                "points": rect_mm(-4, 14, -4, 6),
-                "holes": [rect_mm(2, 3, -5, 7), rect_mm(7, 8, -5, 7), rect_mm(4, 6, 0, 2)],
+                "points": rect_mm(-6, 16, -7, 9),
+                "holes": [rect_mm(2, 3, -6, 8), rect_mm(7, 8, -6, 8), rect_mm(4, 6, 0, 2)],
                 "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
                 "expected_revision": rev
             }),

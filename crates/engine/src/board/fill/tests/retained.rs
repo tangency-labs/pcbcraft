@@ -181,10 +181,11 @@ fn island_point_stays_on_retained_copper_for_holed_and_disjoint_patches() {
     let rect = |left, right, top, bottom| {
         [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
     };
-    // Create a zone with a large central cutout (bounding-box center lies in the void) plus a
-    // vertical slot splitting a second disjoint patch on the right.
-    let points = rect(1, 27, 1, 27);
-    let holes = [rect(5, 13, 5, 23), rect(16, 18, -2, 30)];
+    // Create a zone extending outside the board outline with a large central cutout (whose
+    // bounding-box center lies in the void) plus a vertical slot strictly inside the zone exterior
+    // that slices through the board outline to split a second disjoint patch on the right.
+    let points = rect(-5, 25, -5, 35);
+    let holes = [rect(3, 11, 5, 25), rect(14, 16, -4, 34)];
     let options = Options { connection: Connection::Solid, ..Options::default() };
     s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone.id,"points":points,"holes":holes,"options":options,"expected_revision":s.revision()}))
         .unwrap();
