@@ -85,14 +85,16 @@ fn mixed_multilayer_board() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
 /// Run DRC synchronously inside the app harness until complete.
 fn run_drc_to_completion(h: &mut Harness<'_, PcbApp>) {
     h.state_mut().run_drc();
-    for _ in 0..80 {
+    for _ in 0..1000 {
         h.step();
-        let waiting = h.state().views.active.board.drc.status(h.state().views.active.board.target, &h.state().session).contains("Checking");
-        if !waiting {
-            break;
+        if !h.state().views.active.board.drc.pending() {
+            h.step();
+            h.run();
+            return;
         }
+        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    h.run();
+    panic!("DRC checker did not complete");
 }
 
 /// 1. Mixed statuses on one pour, multiple layers, indirect-vs-isolated distinction, exact
@@ -100,8 +102,11 @@ fn run_drc_to_completion(h: &mut Harness<'_, PcbApp>) {
 #[test]
 fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order() {
     let (mut h, front, back, top_zone) = mixed_multilayer_board();
-    // Add a track bridging the Top right-hand split patch to a fourth patch that has NO direct pad
-    // or via contact, so we also verify indirect-vs-isolated distinction!
+    // Split Top pour into 4 patches:
+    // - [-4..2]: Connected (left pad, reference group)
+    // - [3..6]: Floating (isolated, 0 pads, 0 vias)
+    // - [7..11]: Split (right pad, direct_pad == true)
+    // - [12..14]: Split + indirect_only (bridged to [7..11] via track, 0 direct pads/vias)
     let rev = h.state().session.revision();
     h.state_mut()
         .session
@@ -116,11 +121,6 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             }),
         )
         .unwrap();
-    // Bridge left (connected) patch at x=1mm across to a track stub? Even better: bridge the
-    // far-right patch (x=12.5..13.5, no pad/via) directly to the connected left patch via a Bottom
-    // track? No, top track bridging from x=10mm (split pad patch) to x=12.5mm (no-direct-contact patch):
-    // that makes x=12.5mm INDIRECTLY connected to the split pad (Split + indirect_only == true!),
-    // while x=4.5mm stays Floating (isolated, 0 group pads/vias)!
     let rev = h.state().session.revision();
     h.state_mut()
         .session
@@ -134,13 +134,37 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             }),
         )
         .unwrap();
-    // Also place a via inside the Bottom pour so it becomes Unanchored (or Split with via contact),
-    // exercising direct via contact reporting alongside isolated Floating and indirect Split patches.
+    // Add a second Bottom pour touching a same-net via (direct_via == true) on the right split group.
+    let net_target = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let line = v.ratsnest().unwrap().lines[0].clone();
+        v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap()))
+            .unwrap()
+            .unwrap()
+    };
     let rev = h.state().session.revision();
-    let _ = h.state_mut().session.apply(
-        ADD_VIA,
-        &json!({"position": Point { x_nm: 4_500_000, y_nm: 3_000_000 }, "diameter_nm": 600_000, "drill_nm": 300_000, "expected_revision": rev}),
-    );
+    h.state_mut()
+        .session
+        .apply(
+            ADD_ZONE,
+            &json!({
+                "target": net_target,
+                "layer": back,
+                "points": rect_mm(7, 11, 2, 5),
+                "options": Options { connection: Connection::Solid, priority: 1, ..Options::default() },
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let rev = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(
+            ADD_VIA,
+            &json!({"at": {"x_nm": 9_000_000, "y_nm": 4_000_000}, "target": net_target, "expected_revision": rev}),
+        )
+        .unwrap();
 
     let target = h.state().session.project().unwrap().board_target().unwrap();
     h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target.board})).unwrap();
@@ -154,11 +178,12 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
     let entries = h.state().views.active.board.pour_inspector.island_entries().to_vec();
     let counts = h.state().views.active.board.pour_inspector.island_counts();
 
-    assert!(counts.floating >= 1 || counts.unanchored >= 1, "expected floating or unanchored island, got {counts:?}");
-    assert!(counts.split >= 1, "expected split island(s) on Top, got {counts:?}");
+    assert!(counts.floating >= 2, "expected floating islands across Top and Bottom, got {counts:?}");
+    assert!(counts.split >= 2, "expected split islands (direct + indirect), got {counts:?}");
     assert_eq!(entries.len(), counts.flagged());
 
     // Every entry must match the exact fill classification and carry a verified point on retained copper.
+    let mut saw_isolated_floating = false;
     let mut saw_indirect_split = false;
     let mut saw_via_contact = false;
     for entry in &entries {
@@ -175,6 +200,10 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
         assert!(!entry.layer.is_empty());
         assert!(!entry.pour_label.is_empty());
         assert!(!entry.reason().is_empty());
+        if entry.connectivity.status == IslandStatus::Floating {
+            saw_isolated_floating = true;
+            assert!(entry.contacts_summary().contains("isolated"));
+        }
         if entry.connectivity.direct_via {
             saw_via_contact = true;
             assert!(entry.contacts_summary().contains("via"));
@@ -185,6 +214,7 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
             assert!(entry.reason().contains("Indirectly"));
         }
     }
+    assert!(saw_isolated_floating, "must report isolated floating patches");
     assert!(saw_via_contact, "must surface direct via contact metadata");
     assert!(saw_indirect_split, "must distinguish indirectly connected split patch from isolated copper");
 
@@ -236,7 +266,7 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
     assert_eq!(clean.state().views.active.board.pour_inspector.island_entries().len(), 0);
     assert_eq!(clean.state().views.active.board.pour_inspector.island_counts().flagged(), 0);
     assert!(clean.state_mut().views.active.board.pour_inspector.step_island(true).is_none());
-    let _ = clean.get_by_label_contains("0 flagged");
+    let _ = clean.get_by_label("All retained copper patches are connected to their net reference.");
 
     // Long virtualized list: 300 entries render only visible rows inside show_rows.
     let (h, front, _, _) = mixed_multilayer_board();
@@ -455,17 +485,19 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(vis[0].x_nm <= top_entries[0].location.x_nm && top_entries[0].location.x_nm <= vis[1].x_nm);
     assert!(vis[0].y_nm <= top_entries[0].location.y_nm && top_entries[0].location.y_nm <= vis[1].y_nm);
 
-    // Narrow layout: panels cover canvas -> defers frame cleanly with cue, then frames when widened!
+    // Narrow layout: DRC card + Pour Inspector cover the narrow canvas -> defers frame with cue,
+    // then frames outside panels once widened!
     h.state_mut().views.active.camera.set_mirrored(false);
-    h.set_size(egui::vec2(280.0, 420.0));
+    run_drc_to_completion(&mut h);
+    h.set_size(egui::vec2(540.0, 420.0));
     h.run();
     assert!(h.state_mut().focus_pour_island(top_entries[1].target.clone(), true));
     h.run();
     assert!(
         h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
-        "narrow viewport covered by panel must defer frame and show cue"
+        "narrow viewport covered by panels must defer frame and show cue"
     );
-    h.set_size(egui::vec2(1280.0, 820.0));
+    h.set_size(egui::vec2(1400.0, 820.0));
     h.run();
     assert!(
         !h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
@@ -552,13 +584,18 @@ fn invalidation_across_removed_pending_refill_board_switch_undo_and_redo() {
     h.run();
     let rev0 = h.state().session.revision();
 
-    // (a) Same-revision refill invalidates old target AND breaks DRC fill-authority match!
+    // (a) Same-revision refill invalidates old target AND invalidates the prior DRC check so
+    // stale supplemental warnings are never shown alongside a mismatched fill authority!
     h.state_mut().session.execute(REFILL_ZONES, &json!({"board": target_board.board})).unwrap();
     assert_eq!(h.state().session.revision(), rev0, "refill keeps same revision");
     h.run();
     assert_eq!(h.state().views.active.board.pour_inspector.focused_island, None, "same-revision refill clears old focus");
     assert!(!h.state_mut().focus_pour_island(old_target.clone(), false), "old target from before refill must be rejected");
-    let _ = h.get_by_label_contains("Fill authority does not match this DRC check");
+    let _ = h.get_by_label(crate::board_drc::OUT_OF_DATE);
+    assert!(
+        h.query_by_label_contains("Supplemental review from current fill").is_none(),
+        "DRC card must not display supplemental warnings after fill authority changed"
+    );
 
     // Re-run DRC to match new fill, focus fresh target, then remove pours (unfilled).
     run_drc_to_completion(&mut h);
