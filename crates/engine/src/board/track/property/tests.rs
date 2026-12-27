@@ -285,6 +285,12 @@ fn query_args(s: &Session, query: &str, property: &str, value: impl Into<Value>)
     json!({"query":query,"property":property,"value":value,"expected_revision":s.revision()})
 }
 
+/// Preview and apply refuse a query-driven edit with the same message, leaving everything alone.
+fn refused_query(s: &mut Session, query: &str, property: &str, value: impl Into<Value>) -> String {
+    let params = query_args(s, query, property, value);
+    refused_with(s, params)
+}
+
 /// Preview and apply a query-driven edit, checking report parity, counts, and single-step revision.
 fn set_query(s: &mut Session, query: &str, property: &str, value: impl Into<Value>, expected_matched: usize) -> Value {
     let mut params = query_args(s, query, property, value);
@@ -385,13 +391,13 @@ fn query_refuses_unsupported_kinds_with_counts_and_allows_supported_kinds_on_arc
     });
     s.open_snapshot(Arc::new(project));
 
-    let width_err = refused_with(&mut s, query_args(&s, "true", "width_nm", 400_000));
+    let width_err = refused_query(&mut s, "true", "width_nm", 400_000);
     assert!(width_err.contains("1 arc and 2 vias") && width_err.contains("kind = \"track\""), "{width_err}");
 
-    let dia_err = refused_with(&mut s, query_args(&s, "true", "diameter_nm", 800_000));
+    let dia_err = refused_query(&mut s, "true", "diameter_nm", 800_000);
     assert!(dia_err.contains("3 tracks and 1 arc") && dia_err.contains("kind = \"via\""), "{dia_err}");
 
-    let lock_err = refused_with(&mut s, query_args(&s, "true", "locked", true));
+    let lock_err = refused_query(&mut s, "true", "locked", true);
     assert!(lock_err.contains("1 arc") && lock_err.contains("kind != \"arc\""), "{lock_err}");
 
     // Narrowing to supported kinds succeeds even though an arc exists on the board.
@@ -427,8 +433,8 @@ fn query_zero_matches_is_noop_and_preserves_redo_while_rejecting_bad_values() {
     }
 
     // Wrong value type for the property must still fail even when the query matches nothing.
-    assert!(refused_with(&mut s, query_args(&s, &empty_query, "width_nm", true)).contains("integer number of nanometers"));
-    assert!(refused_with(&mut s, query_args(&s, &empty_query, "locked", 400_000)).contains("true or false"));
+    assert!(refused_query(&mut s, &empty_query, "width_nm", true).contains("integer number of nanometers"));
+    assert!(refused_query(&mut s, &empty_query, "locked", 400_000).contains("true or false"));
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(view(&s).tracks()[0].width_nm, 350_000);
 }
@@ -445,20 +451,20 @@ fn query_validation_offsets_byte_limit_cap_revision_and_board() {
     assert!(refused_with(&mut s, neither).contains("either `ids` or `query`"));
 
     // Syntax and semantic errors keep zero-based UTF-8 byte offsets (including multibyte text).
-    let syntax = refused_with(&mut s, query_args(&s, "kind = @", "width_nm", 400_000));
+    let syntax = refused_query(&mut s, "kind = @", "width_nm", 400_000);
     assert!(syntax.contains("byte 7"), "{syntax}");
-    let multibyte = refused_with(&mut s, query_args(&s, "net = \"電源\" and )", "width_nm", 400_000));
+    let multibyte = refused_query(&mut s, "net = \"電源\" and )", "width_nm", 400_000);
     assert!(multibyte.contains("byte 19"), "{multibyte}");
-    let unknown_layer = refused_with(&mut s, query_args(&s, "layer = \"Missing\"", "width_nm", 400_000));
+    let unknown_layer = refused_query(&mut s, "layer = \"Missing\"", "width_nm", 400_000);
     assert!(unknown_layer.contains("byte 0"), "{unknown_layer}");
 
     // UTF-8 byte cap (16,384 bytes) enforced before tokenization, even when char count is smaller.
     let too_long_ascii = " ".repeat(crate::query::MAX_QUERY_BYTES + 1);
-    assert!(refused_with(&mut s, query_args(&s, &too_long_ascii, "width_nm", 400_000)).contains("16384 UTF-8 bytes"));
+    assert!(refused_query(&mut s, &too_long_ascii, "width_nm", 400_000).contains("16384 UTF-8 bytes"));
     let too_long_multibyte = "電".repeat(5_462); // 5462 chars < 16384, but 16386 UTF-8 bytes > 16384
     assert!(too_long_multibyte.chars().count() < crate::query::MAX_QUERY_BYTES);
     assert!(too_long_multibyte.len() > crate::query::MAX_QUERY_BYTES);
-    assert!(refused_with(&mut s, query_args(&s, &too_long_multibyte, "width_nm", 400_000)).contains("16384 UTF-8 bytes"));
+    assert!(refused_query(&mut s, &too_long_multibyte, "width_nm", 400_000).contains("16384 UTF-8 bytes"));
 
     // Exact 16,384-byte query is accepted.
     let exact_query = format!("{}{}", " ".repeat(crate::query::MAX_QUERY_BYTES - "kind = \"track\"".len()), "kind = \"track\"");
