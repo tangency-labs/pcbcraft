@@ -1,10 +1,11 @@
 //! Package-level connectivity cases built directly from plotted marks, without a board: how pad
 //! names, polygon pads, profile marks and holes in a large plane decide contact.
-use super::extract::{Island, extract, loops_meet, strip_offset, touches};
+use super::extract::{Island, WORK_BUDGET, extract, extract_within, loops_meet, strip_offset, touches};
 use super::{Expected, GapKind, Group, NetRef, PadRef, Verdict, compare};
 use crate::board::fabrication::review::{Layer, LayerRole, Mark, Package, PadMarks};
 use crate::schematic::Point;
 use pcbcraft_geometry::planar::{Operation, Regions};
+use std::collections::BTreeSet;
 
 const MM: i64 = 1_000_000;
 
@@ -217,6 +218,64 @@ fn a_column_of_profile_loops_past_the_budget_gives_no_answer() {
     assert_eq!(loops_meet(&crossing, 1_000), Some(true));
 }
 
+/// Many small separate pads whose marks together have more edges than one kernel union may take
+/// (8,192) are still evaluated (#1885): marks are united in groups whose boxes meet, so each pad
+/// is an island of its own and a track joins only the two pads it reaches.
+#[test]
+fn a_layer_of_separate_pads_past_one_unions_budget_is_evaluated() {
+    // 60 × 50 squares of four edges each: 12,000 edges.
+    let centre = |index: usize| at(2 * MM + (index % 60) as i64 * MM / 2, 2 * MM + (index / 60) as i64 * MM / 2);
+    let mut marks: Vec<Mark> = (0..3000).map(|index| square(centre(index), MM / 5)).collect();
+    marks.push(Mark::Stroke { ends: [centre(0), centre(1)], diameter_nm: 100_000 });
+    let pads = (0..3000).map(|index| pad(&format!("R{index}"), "1", index..index + 1)).collect();
+    let found = extract(&package(vec![profile(40 * MM), layer(LayerRole::TopCopper, Some(1), marks, pads)])).unwrap();
+    assert_eq!(found.copper_layers, [1]);
+    let group = |index: usize| found.pads[&(format!("R{index}"), "1".to_owned())].clone();
+    assert_eq!(group(0).len(), 1, "each pad lies on one island");
+    assert_eq!(group(0), group(1), "the track joins the first two pads");
+    let distinct: BTreeSet<_> = (1..3000).map(group).collect();
+    assert_eq!(distinct.len(), 2999, "every other pad is on an island of its own");
+}
+
+/// A pour is read back as trapezoids that tile one plane. When the tiles have more edges than
+/// one kernel union may take, they are united in halves (#1885), and the plane still joins the
+/// pads at its two ends.
+#[test]
+fn a_plane_tiled_past_one_unions_budget_joins_its_pads() {
+    // 60 × 40 overlapping tiles of four edges each: 9,600 edges.
+    let mut marks: Vec<Mark> =
+        (0..60_i64).flat_map(|column| (0..40_i64).map(move |row| square(at(5 * MM + column * MM / 2, 5 * MM + row * MM / 2), 6 * MM / 10))).collect();
+    let tiles = marks.len();
+    marks.push(square(at(5 * MM, 5 * MM), MM / 5));
+    marks.push(square(at(5 * MM + 59 * MM / 2, 5 * MM + 39 * MM / 2), MM / 5));
+    let pads = vec![pad("R1", "1", tiles..tiles + 1), pad("R2", "1", tiles + 1..tiles + 2)];
+    let found = extract(&package(vec![profile(40 * MM), layer(LayerRole::TopCopper, Some(1), marks, pads)])).unwrap();
+    let report = compare(&expected(&[("N", &[("R1", "1"), ("R2", "1")])]), &found);
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+}
+
+/// The read-back of a whole package is bounded (#1885): a package needing more work than the
+/// budget gives an `unsupported_geometry` gap, which makes the verdict incomplete, while the same
+/// package within the budget is evaluated as before. A tiny budget stands in for a huge package.
+#[test]
+fn a_package_past_the_work_budget_is_unsupported_geometry() {
+    let marks = vec![
+        square(at(4 * MM, 10 * MM), MM),
+        square(at(16 * MM, 10 * MM), MM),
+        Mark::Stroke { ends: [at(4 * MM, 10 * MM), at(16 * MM, 10 * MM)], diameter_nm: 200_000 },
+    ];
+    let pads = vec![pad("R1", "1", 0..1), pad("R2", "1", 1..2)];
+    let package = package(vec![profile(20 * MM), layer(LayerRole::TopCopper, Some(1), marks, pads)]);
+
+    let gap = extract_within(&package, 2).unwrap_err();
+    assert_eq!(gap.kind, GapKind::UnsupportedGeometry, "{gap:?}");
+    assert!(gap.message.contains("more work than the check allows"), "{}", gap.message);
+
+    let found = extract_within(&package, WORK_BUDGET).unwrap();
+    let report = compare(&expected(&[("N", &[("R1", "1"), ("R2", "1")])]), &found);
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+}
+
 /// A rotated rounded rectangle draws strips whose exact half width is no whole number of
 /// nanometres. Rounded to the nearest nanometre, the 30 degree pad of #1886 put every strip corner
 /// 0.16 nm outside the corner circle of the same width, and the layer union split the pad from a
@@ -294,4 +353,29 @@ fn a_blind_drill_joins_only_the_layers_it_reaches() {
     assert!(!through.shorts.is_empty(), "{through:#?}");
     let blind = compare(&nets, &extract(&board(Some([1, 2]))).unwrap());
     assert_eq!(blind.verdict, Verdict::Match, "{blind:#?}");
+}
+
+/// Grouping marks by their boxes is charged to the work budget: boxes that all overlap cost a
+/// search and every candidate it returns, already grouped ones included, and the grouping stops
+/// as soon as the charge is refused.
+#[test]
+fn grouping_overlapping_boxes_stops_when_the_work_runs_out() {
+    use crate::board::layer_copper::touching_groups_within;
+    let bounds: Vec<[f64; 4]> = (0..8).map(|i| [f64::from(i) * 100., 0., 20e6 + f64::from(i) * 100., 20e6]).collect();
+    let mut spent = 0;
+    let groups = touching_groups_within(&bounds, &mut |cost| {
+        spent += cost;
+        true
+    });
+    assert_eq!(groups, Some(vec![(0..8).collect::<Vec<usize>>()]));
+    assert_eq!(spent, 8 * (1 + 8), "eight searches, each returning all eight boxes");
+    let mut left = 20usize;
+    let stopped = touching_groups_within(&bounds, &mut |cost| match left.checked_sub(cost) {
+        Some(rest) => {
+            left = rest;
+            true
+        }
+        None => false,
+    });
+    assert_eq!(stopped, None);
 }

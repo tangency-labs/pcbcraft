@@ -12,7 +12,7 @@ fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: serde_json::Valu
 }
 
 /// Three surface resistors in a row on the top, joined at two nodes, in an open PCB view.
-fn open_board<'a>() -> Harness<'a, PcbApp> {
+pub(super) fn open_board<'a>() -> Harness<'a, PcbApp> {
     let mut h = harness();
     h.set_size(egui::vec2(1400., 900.));
     h.state_mut().preferences.units = pcbcraft_chrome::units::Unit::Mm;
@@ -153,7 +153,7 @@ fn first_pad(h: &Harness<'_, PcbApp>) -> (serde_json::Value, pcbcraft_engine::sc
 }
 
 /// Set or clear the assembly mark of an object through the engine command.
-fn set_mark(h: &mut Harness<'_, PcbApp>, target: &serde_json::Value, sides: serde_json::Value) {
+pub(super) fn set_mark(h: &mut Harness<'_, PcbApp>, target: &serde_json::Value, sides: serde_json::Value) {
     let board = h.state().views.active.board.target.unwrap().board;
     edit(h, pcbcraft_engine::SET_TEST_POINT, json!({"board":board,"target":target,"purpose":"assembly","sides":sides}));
     h.run();
