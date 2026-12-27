@@ -1943,45 +1943,52 @@ fn a_movable_foreign_track_does_not_make_the_via_pad_a_short() {
     }
 }
 
-/// A gesture that starts in free space joins a net through an earlier piece; a later via may
-/// then sit within clearance of copper on that net without touching it, in every mode (#1927).
+/// A gesture that starts in free space joins a net through one of its pieces; a via of the same
+/// connected gesture may then sit within clearance of copper on that net without touching it,
+/// in every mode and whichever piece joins the net first. A piece that shares no end with the
+/// via's part of the gesture lends it no net, so the via stays refused (#1927).
 #[test]
-fn a_later_gesture_via_keeps_the_net_an_earlier_piece_joined() {
+fn a_gesture_via_takes_the_nets_of_its_connected_gesture() {
     let s = board();
     let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
     let q = query(&s);
-    let contour = |name: &str| q.objects().iter().find(|o| o.name == name).unwrap().contour.clone();
-    // Both pads are on net 0; the gesture starts in free space below the first.
-    let (first, second) = (pad(&s, "footprint-8", "2"), pad(&s, "footprint-11", "2"));
-    let second_pad = contour("footprint-11:2");
+    // Both pads are on net 0; the near via sits 0.1 mm right of the second, inside clearance.
+    let (pad_at, second) = (pad(&s, "footprint-8", "2"), pad(&s, "footprint-11", "2"));
+    let second_pad = q.objects().iter().find(|o| o.name == "footprint-11:2").unwrap().contour.clone();
     const VIA: i64 = 600_000;
     let mut x = second.x_nm;
-    let late = loop {
+    let near = loop {
         x += 1_000;
         let at = p(x, second.y_nm);
         if Contour::capsule(at, at, VIA as f64 / 2.).gap(&second_pad) >= 100_000. {
             break at;
         }
     };
-    let start = p(first.x_nm, first.y_nm - 2_000_000);
-    for (joined, mode) in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias].into_iter().flat_map(|mode| [(true, mode), (false, mode)])
-    {
-        // Joined: the front segment ends on the first pad. Not joined: it stops short of it.
-        let early = if joined { first } else { p(first.x_nm, first.y_nm - 1_000_000) };
-        let mut req = request(&s, late, p(late.x_nm, late.y_nm - 3_000_000));
-        req.mode = mode;
-        req.layer = back;
-        req.origin = Some((start, front));
-        req.fixed = vec![
-            FixedCopper::Segment { start, end: early, layer: front, width_nm: WIDTH },
-            FixedCopper::Via { at: early, diameter_nm: VIA },
-            FixedCopper::Segment { start: early, end: late, layer: back, width_nm: WIDTH },
-            FixedCopper::Via { at: late, diameter_nm: VIA },
-        ];
-        let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
-        assert_eq!(result.start_blocked, !joined, "{mode:?} joined {joined}: {result:?}");
-        if !joined {
-            assert_eq!(result.start_blocker.as_deref(), Some("footprint-11:2"), "{mode:?}");
+    let short = p(pad_at.x_nm, pad_at.y_nm - 1_000_000);
+    let segment = |start, end, layer| FixedCopper::Segment { start, end, layer, width_nm: WIDTH };
+    let via = |at| FixedCopper::Via { at, diameter_nm: VIA };
+    // (case, fixed pieces, head, legal): the head is the last piece's end.
+    let below = |at: Point| p(at.x_nm, at.y_nm - 2_000_000);
+    let cases = [
+        ("joined first", vec![segment(below(pad_at), pad_at, front), via(pad_at), segment(pad_at, near, back), via(near)], near, true),
+        ("stops short", vec![segment(below(short), short, front), via(short), segment(short, near, back), via(near)], near, false),
+        ("joined last", vec![segment(below(near), near, front), via(near), segment(near, pad_at, back), via(pad_at)], pad_at, true),
+        ("joined last short", vec![segment(below(near), near, front), via(near), segment(near, short, back), via(short)], short, false),
+        ("no via between", vec![segment(below(pad_at), pad_at, front), segment(pad_at, near, back), via(near)], near, false),
+    ];
+    for (case, fixed, head, legal) in cases {
+        let FixedCopper::Segment { start, .. } = fixed[0] else { unreachable!() };
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+            let mut req = request(&s, head, p(head.x_nm, head.y_nm - 3_000_000));
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((start, front));
+            req.fixed = fixed.clone();
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(result.start_blocked, !legal, "{case} {mode:?}: {result:?}");
+            if !legal {
+                assert_eq!(result.start_blocker.as_deref(), Some("footprint-11:2"), "{case} {mode:?}");
+            }
         }
     }
 }
