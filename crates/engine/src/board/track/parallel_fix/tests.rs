@@ -1606,8 +1606,8 @@ fn member_pairs_walk_the_whole_product_in_order() {
 /// without raising `minItems` on other commands that accept a single track.
 #[test]
 fn tracks_schema_requires_at_least_two_uuids_for_parallel_run_fix_only() {
-    let propose_schema = crate::command(PROPOSE_PARALLEL_RUN_FIX).unwrap().params_schema();
-    assert_eq!(propose_schema["properties"]["tracks"]["minItems"], json!(2));
-    let delete_schema = crate::command(crate::DELETE_TRACKS).unwrap().params_schema();
-    assert_eq!(delete_schema["properties"]["tracks"]["minItems"], json!(1));
+    let propose_schema = crate::command(PROPOSE_PARALLEL_RUN_FIX).unwrap().to_json();
+    assert_eq!(propose_schema["params"]["properties"]["tracks"]["minItems"], json!(2));
+    let delete_schema = crate::command(crate::DELETE_TRACKS).unwrap().to_json();
+    assert_eq!(delete_schema["params"]["properties"]["tracks"]["minItems"], json!(1));
 }
