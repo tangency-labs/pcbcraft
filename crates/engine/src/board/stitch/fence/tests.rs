@@ -1122,20 +1122,27 @@ fn unpromoted_derived_shield_target_promotes_working_registry_and_fences_cleanly
 #[test]
 fn pair_fence_planner_steps_and_cancels_during_geometry_validation() {
     let mut fx = fence_fixture(2);
+    let pair_id = Uuid::from_u128(0x00da_0c01);
     fx.session
         .apply(
             CREATE_PAIR,
-            &json!({"name": "DIFF_COOP", "positive": fx.sig_p_net, "negative": fx.sig_n_net, "expected_revision": fx.session.revision()}),
+            &json!({
+                "pair": pair_id,
+                "name": "DIFF_COOP",
+                "positive": fx.sig_p_net,
+                "negative": fx.sig_n_net,
+                "expected_revision": fx.session.revision(),
+            }),
         )
         .unwrap();
-    let pair_id = fx.session.project().unwrap().differential_pairs().iter().find(|p| p.name == "DIFF_COOP").unwrap().id;
 
     add_net_via(&mut fx.session, pt(-5_000_000, 0), &fx.sig_p_target);
     add_track(&mut fx.session, fx.copper[0], pt(-5_000_000, 0), pt(0, 0));
-    add_net_via(&mut fx.session, pt(-5_000_000, 400_000), &fx.sig_n_target);
+    add_net_via(&mut fx.session, pt(-5_000_000, 1_500_000), &fx.sig_n_target);
     // Route the negative member on the second copper layer so its double crossover in board
     // projection is a valid board edit (no copper short) that pair geometry validation must catch.
-    add_track(&mut fx.session, fx.copper[1], pt(-5_000_000, 400_000), pt(0, 400_000));
+    add_track(&mut fx.session, fx.copper[1], pt(-5_000_000, 1_500_000), pt(-2_000_000, 400_000));
+    add_track(&mut fx.session, fx.copper[1], pt(-2_000_000, 400_000), pt(0, 400_000));
 
     // 17 legs per member => 36-edge boundary. Matching start/end sides pass the endpoint check and
     // scan >= 384 non-adjacent contact pairs (> 12 batches) before reaching the crossover near the
