@@ -1576,3 +1576,73 @@ fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
     assert_eq!(session.revision(), before_rev);
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
 }
+
+/// Removing a net's membership from an otherwise empty class that is targeted by another class's
+/// pairwise `clearance_to` rule would relax the symmetric pair clearance, so CSV import keeps the
+/// membership by default and removes it only when `apply_looser_limits` is set.
+#[test]
+fn csv_import_protects_membership_targeted_by_incoming_pair_clearance() {
+    let mut session = empty();
+    let class_a = class(&mut session, "Source", json!({}));
+    let class_b = class(&mut session, "Target", json!({}));
+    edit(&mut session, net_classes::UPDATE, json!({"class":class_a,"name":"Source","rules":{},"clearance_to":{(class_b.to_string()):800_000}}))
+        .unwrap();
+    let (_, net_a) = add_net(&mut session, "NET_A", 0);
+    let (_, net_b) = add_net(&mut session, "NET_B", 25_400_000);
+    bind_net(&mut session, net_a, &[class_a]);
+    bind_net(&mut session, net_b, &[class_b]);
+
+    let pair_clearance = |session: &Session| {
+        let a_classes: Vec<Uuid> = net_class_ids(session, net_a).into_iter().collect();
+        let b_classes: Vec<Uuid> = net_class_ids(session, net_b).into_iter().collect();
+        let project = session.project().unwrap();
+        let forward = project.resolve_class_clearance(&a_classes, &b_classes, None).unwrap().clearance_nm;
+        let reverse = project.resolve_class_clearance(&b_classes, &a_classes, None).unwrap().clearance_nm;
+        assert_eq!(forward, reverse);
+        forward
+    };
+    let baseline = session.project().unwrap().resolve_class_clearance(&[], &[], None).unwrap().clearance_nm;
+    assert_eq!(pair_clearance(&session), 800_000);
+    assert!(baseline < 800_000);
+
+    // Membership-only CSV retaining only `net_a -> class_a`, omitting `net_b -> class_b`.
+    let doc = RuleCsvDocument {
+        rule_set: RuleSet {
+            format: FORMAT.into(),
+            name: "Memberships only".into(),
+            source_board: board(&session),
+            board: None,
+            net_classes: None,
+            scoped_rules: None,
+        },
+        class_memberships: Some(vec![ClassMembership { net: net_a, class: class_a }]),
+    };
+    let csv = doc.encode().unwrap();
+    let before = session.snapshot().unwrap();
+    let before_rev = session.revision();
+
+    // Without `apply_looser_limits`, removing `net_b`'s membership in `class_b` is kept.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":csv,"remove_missing":true,"apply_looser_limits":false})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    let has_row = |review: &Value, change: &str| {
+        review["rows"].as_array().unwrap().iter().any(|r| {
+            r["section"] == "class_memberships" && r["id"] == net_b.to_string() && r["field"] == class_b.to_string() && r["change"] == change
+        })
+    };
+    assert!(has_row(&review, "kept"));
+    edit(&mut session, IMPORT_CSV, json!({"csv":csv,"remove_missing":true,"apply_looser_limits":false,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(session.revision(), before_rev);
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+    assert_eq!(net_class_ids(&session, net_b), BTreeSet::from([class_b]));
+    assert_eq!(pair_clearance(&session), 800_000);
+
+    // With `apply_looser_limits`, `net_b`'s membership in `class_b` is removed and the pair
+    // clearance relaxes back to the baseline.
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":csv,"remove_missing":true,"apply_looser_limits":true})).unwrap();
+    assert!(review["acceptance"].is_string(), "{review}");
+    assert!(has_row(&review, "removed"));
+    edit(&mut session, IMPORT_CSV, json!({"csv":csv,"remove_missing":true,"apply_looser_limits":true,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(net_class_ids(&session, net_a), BTreeSet::from([class_a]));
+    assert!(net_class_ids(&session, net_b).is_empty());
+    assert_eq!(pair_clearance(&session), baseline);
+}

@@ -427,19 +427,21 @@ fn merge_rules(
 }
 
 /// Whether `class_id` currently enforces any hard limit in `project`, either directly on the
-/// class, via an active limiting scoped rule, or via a board parallel-run limit.
+/// class, via an incoming class-to-class clearance, via an active limiting scoped rule, or via a
+/// board parallel-run limit.
 fn class_enforces_limit(project: &Project, class_id: Uuid) -> bool {
-    let own = project
-        .net_classes()
+    let catalog = project.net_classes();
+    let own = catalog
         .get(class_id)
         .is_some_and(|class| class.rules.keys().any(|property| !property.is_preference()) || !class.clearance_to.is_empty());
+    let incoming_clearance = catalog.definitions.iter().any(|other| other.clearance_to.contains_key(&class_id));
     let scoped = project
         .design_rules()
         .iter()
         .any(|rule| !rule.kind.is_preference() && (rule.enabled.live || rule.enabled.full) && rule.scope.names_class(class_id));
     let parallel =
         project.board.rules.as_ref().is_some_and(|settings| settings.parallel_runs.iter().any(|run| run.classes.contains(&Some(class_id))));
-    own || scoped || parallel
+    own || incoming_clearance || scoped || parallel
 }
 
 /// Combine active net-class memberships with the project's net registry. Existing bindings retain
