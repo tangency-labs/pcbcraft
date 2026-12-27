@@ -625,10 +625,7 @@ fn live_adoption_shares_max_size_target_note_across_max_selection() {
     let sheets: Vec<_> = session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
     for &sheet in &sheets[1..] {
         session
-            .apply(
-                clipboard::PASTE,
-                &json!({"text": copied, "sheet": sheet.id(), "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}),
-            )
+            .apply(clipboard::PASTE, &json!({"text": copied, "sheet": sheet.id(), "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
             .unwrap();
     }
     let snapshot = session.snapshot().unwrap();

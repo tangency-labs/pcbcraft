@@ -1559,7 +1559,7 @@ fn disjoint_dependent_required_addition_is_compatible_on_closed_objects() {
         ("existing entry dropped", existing.clone(), with_abc(json!({"c": ["a"]}))),
         ("non-string target list", closed_base.clone(), with_b(json!({"b": [1]}))),
         ("under not", json!({"not": closed_base}), json!({"not": with_b(json!({"b": ["a"]}))})),
-        ("under oneOf", json!({"oneOf": [closed_base]}), json!({"oneOf": [with_b(json!({"b": ["a"]}))]}))
+        ("under oneOf", json!({"oneOf": [closed_base]}), json!({"oneOf": [with_b(json!({"b": ["a"]}))]})),
     ] {
         let changes = differences(old, new);
         assert!(changes.iter().any(|change| change.starts_with("breaking:")), "{case}: {changes:?}");

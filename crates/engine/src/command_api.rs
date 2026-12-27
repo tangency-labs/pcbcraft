@@ -465,9 +465,10 @@ fn is_disjoint_dependent_required(old: &Map<String, Value>, new: &Map<String, Va
         return false;
     }
     let old_props = old.get("properties").and_then(Value::as_object).unwrap_or(&empty);
-    new_deps.iter().filter(|(key, _)| !old_deps.contains_key(*key)).all(|(key, value)| {
-        !old_props.contains_key(key) && value.as_array().is_some_and(|names| names.iter().all(Value::is_string))
-    })
+    new_deps
+        .iter()
+        .filter(|(key, _)| !old_deps.contains_key(*key))
+        .all(|(key, value)| !old_props.contains_key(key) && value.as_array().is_some_and(|names| names.iter().all(Value::is_string)))
 }
 
 /// An `anyOf` added where the old schema had none accepts every old call when one of its
