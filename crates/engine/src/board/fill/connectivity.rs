@@ -37,6 +37,7 @@ type Terminal = (String, String);
 
 #[derive(Default)]
 struct Group<'a> {
+    intrinsic: Option<usize>,
     net: Option<Uuid>,
     unknown: bool,
     pads: BTreeSet<&'a Terminal>,
@@ -44,6 +45,13 @@ struct Group<'a> {
 }
 
 impl Group<'_> {
+    /// Distinct accepted board nets must stay conflicting even when a pending schematic merge
+    /// projects them onto one current persistent UUID.
+    fn observe_intrinsic(&mut self, intrinsic: usize) {
+        self.unknown |= self.intrinsic.is_some_and(|previous| previous != intrinsic);
+        self.intrinsic = Some(intrinsic);
+    }
+
     /// A physical short must not turn two logical nets into one reference.
     fn observe(&mut self, net: Uuid) {
         self.unknown |= self.net.is_some_and(|previous| previous != net);
@@ -87,6 +95,7 @@ fn references(groups: &BTreeMap<IslandComponent, Group<'_>>) -> BTreeMap<Uuid, I
 /// assignment inherits its physical group's intent; it is never a terminal by itself.
 struct Nodes<'a> {
     items: track::CopperItems<'a>,
+    intrinsic: Vec<Option<usize>>,
     nets: Vec<Option<Uuid>>,
     unknown: Vec<bool>,
 }
@@ -109,7 +118,7 @@ impl<'a> Nodes<'a> {
                 nets[node].is_none() && (member.is_some() || node < lands.len() || assigned_via)
             })
             .collect();
-        Self { items, nets, unknown }
+        Self { items, intrinsic, nets, unknown }
     }
 
     fn via(&self, node: usize) -> bool {
@@ -177,6 +186,9 @@ pub(super) fn classify(fill: &mut Fill, view: BoardView<'_>, lands: &[track::Lan
         let group = groups.entry(IslandComponent::Copper(id)).or_default();
         for &node in members {
             group.unknown |= nodes.unknown[node];
+            if let Some(intrinsic) = nodes.intrinsic[node] {
+                group.observe_intrinsic(intrinsic);
+            }
             if let Some(net) = nodes.nets[node] {
                 group.observe(net);
                 if let Some(land) = lands.get(node) {
@@ -258,5 +270,35 @@ mod tests {
         group.via = true;
         assert_eq!(group.status(root, other), IslandStatus::Split);
         assert_eq!(group.status(root, None), IslandStatus::Unanchored);
+    }
+
+    #[test]
+    fn retained_connectivity_rejects_competing_intrinsic_nets_on_same_uuid() {
+        let net = Uuid::from_u128(1);
+        let a = ("footprint-1".to_owned(), "A".to_owned());
+        let b = ("footprint-1".to_owned(), "B".to_owned());
+        let c = ("footprint-2".to_owned(), "C".to_owned());
+        let first = IslandComponent::Copper(0);
+        let second = IslandComponent::Copper(1);
+        let mut single = Group::default();
+        single.observe_intrinsic(0);
+        single.observe(net);
+        single.pads.insert(&a);
+        let mut bridged = Group::default();
+        bridged.observe_intrinsic(0);
+        bridged.observe(net);
+        bridged.pads.insert(&b);
+        // An automatic route contributes no intrinsic net; observing the same intrinsic ID stays valid.
+        bridged.observe_intrinsic(0);
+        bridged.observe(net);
+        bridged.pads.insert(&c);
+        let mut groups = BTreeMap::from([(first, single), (second, bridged)]);
+        assert_eq!(references(&groups)[&net], second);
+        assert_eq!(groups[&second].status(second, Some(second)), IslandStatus::Connected);
+        // A second distinct accepted net projecting onto the same live UUID disqualifies the group.
+        groups.get_mut(&second).unwrap().observe_intrinsic(1);
+        groups.get_mut(&second).unwrap().observe(net);
+        assert_eq!(groups[&second].status(second, Some(second)), IslandStatus::Unknown);
+        assert_eq!(references(&groups)[&net], first);
     }
 }
