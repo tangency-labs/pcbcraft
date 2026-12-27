@@ -1,7 +1,7 @@
 //! ERC findings a designer has reviewed and accepted, saved with the project.
 //!
 //! A waiver names one finding by its key and keeps a fingerprint of the circuit behind it: the pins
-//! on its net, a pin's type, or the voltages that were compared. While the fingerprint matches, the
+//! on its net, a pin's type, the names of a net, or the voltages that were compared. While the fingerprint matches, the
 //! finding is listed as waived and does not count. When the circuit changes, the finding counts
 //! again and the waiver is reported as stale. Rules apply waivers before they cut their lists, so
 //! a waiver also works for a finding beyond the detailed list.
@@ -89,6 +89,9 @@ pub enum Finding {
     VoltageRating(super::voltage_rating::Finding),
     /// A reversed polarized capacitor finding.
     CapacitorPolarity(super::capacitor_polarity::Finding),
+    MultipleNetNames(super::multiple_net_names::Finding),
+    /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
+    MissingPull(super::missing_pull::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {
@@ -100,6 +103,12 @@ impl From<super::undriven_input::Finding> for Finding {
 impl From<super::multiply_driven::Finding> for Finding {
     fn from(finding: super::multiply_driven::Finding) -> Self {
         Self::MultiplyDriven(finding)
+    }
+}
+
+impl From<super::missing_pull::Finding> for Finding {
+    fn from(finding: super::missing_pull::Finding) -> Self {
+        Self::MissingPull(finding)
     }
 }
 
