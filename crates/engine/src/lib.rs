@@ -20,6 +20,8 @@ pub mod command_rank;
 pub mod command_search;
 pub mod decoupling;
 pub mod design_rules;
+pub mod easyeda_export;
+pub mod easyeda_import;
 pub mod edits;
 pub mod erc;
 pub mod error_codes;
@@ -88,8 +90,8 @@ pub use board::orientation::CHECK_ASSEMBLY;
 pub use board::origin::{CHECK_OUTPUT_ORIGINS, SET_PLACEMENT_ORIGIN};
 pub use board::output_recipe::SET_OUTPUT_RECIPE;
 pub use board::rules::SET_RULES;
-pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP};
-pub use board::test_point_report::EXPORT_TEST_POINTS;
+pub use board::stitch::{REMOVE_STITCH_GROUP, SET_VIA_STITCH_GROUP, STITCH_ZONES};
+pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
@@ -289,6 +291,10 @@ enum ParamKind {
     BomSeverities,
     /// A KiCad schematic file's text, bounded so every transport can carry it.
     KicadSchematicText,
+    /// An EasyEDA board row database's text, bounded so every transport can carry it.
+    EasyedaBoardText,
+    /// An EasyEDA `.epro2` project archive as base64, bounded like the row database text.
+    EasyedaArchive,
     AltiumSchematicText,
     ClipboardUnits,
     BoardSelection,
@@ -311,6 +317,8 @@ enum ParamKind {
     CommentObject,
     /// Bulk component edit rows, one per `component-N`.
     PartFieldEdits,
+    /// Reviewed footprint revision updates for `pcb.apply_footprint_revisions`.
+    FootprintRevisionUpdates,
     OptionalNativeId,
     NativeReference,
     PartRequirements,
@@ -448,6 +456,10 @@ enum ParamKind {
     BoardSetup,
     SilkscreenSettings,
     ZoneOptions,
+    /// Non-negative inward pullback from the Board Outline in nanometres (0..=100_000_000).
+    OutlinePullback,
+    /// Board Outline tie record (`{pullback_nm}`) or `null` to break the tie.
+    OutlineTie,
     ZonePoints,
     ZoneHoles,
     ZoneIds,
@@ -566,6 +578,20 @@ enum ParamKind {
     CircleFacing,
     /// Which footprint takes which place on the circle.
     CircleOrder,
+    /// Unique placed footprint IDs to repeat in a placement array.
+    ArrayFootprintIds,
+    /// Footprint array layout kind: grid or circular.
+    FootprintArrayKind,
+    /// Coordinate frame for footprint array references.
+    ArrayCoordinateFrame,
+    /// Row or column count of a grid footprint array.
+    ArrayGridAxis,
+    /// Signed nanometer step between grid array rows or columns.
+    ArrayPitch,
+    /// Grid corner held at the source footprint selection.
+    ArrayGridAnchor,
+    /// Total instance count of a circular footprint array.
+    ArrayCircularCount,
     /// Unique symbol IDs on the addressed sheet, at least one.
     SymbolIds,
     /// The coordinate a symbol arrangement changes: x or y.
@@ -714,6 +740,12 @@ enum ParamKind {
     ImpedanceTarget,
     /// A caller-stated relative model error in millionths.
     ImpedanceErrorBound,
+    /// Evaluation mode for `pcb.solve_routed_net` (`single`).
+    RoutedImpedanceMode,
+    /// Bounded search radius in nanometres for geometry-only nearest-neighbour distance.
+    RoutedCouplingSearch,
+    /// Maximum segment groups returned per page by `pcb.solve_routed_net`.
+    RoutedGroupLimit,
     /// Sparse schematic wire appearance patch, or null to reset to theme defaults.
     NetAppearance,
     /// Distinct scoped nets in one batch edit.
@@ -730,6 +762,9 @@ enum ParamKind {
     Locked,
     /// A non-nil stitch group UUID.
     StitchGroupId,
+    /// A stitching grid pitch in nanometers.
+    StitchPitch,
+    StitchZones,
     BoardId,
     SheetId,
     CopperLayers,
@@ -836,6 +871,9 @@ impl ParamKind {
                 "description":"An Altium ASCII .SchDoc's text, at most 8 MiB when encoded as UTF-8."}),
             Self::KicadSchematicText => json!({"type":"string","maxLength":kicad_import::MAX_TEXT_BYTES,
                 "description":"A .kicad_sch file's text, at most 8 MiB when encoded as UTF-8."}),
+            Self::EasyedaArchive => json!({"type":"string","minLength":1,"maxLength":easyeda_import::MAX_TEXT_BASE64}),
+            Self::EasyedaBoardText => json!({"type":"string","maxLength":easyeda_import::MAX_TEXT_BYTES,
+                "description":"A .epru clipboard/file text, at most 8 MiB when encoded as UTF-8."}),
             Self::NetlistInputs => {
                 json!({"type":"array","minItems":netlist::compare::MIN_INPUTS,"maxItems":netlist::compare::MAX_INPUTS,"items":{"oneOf":[
                     {"type":"string","enum":["open"],"description":"The open project, as it exports now"},
@@ -877,6 +915,7 @@ impl ParamKind {
             Self::CommentAuthor => json!({"type":"string","minLength":1,"maxLength":review_comments::MAX_AUTHOR}),
             Self::CommentObject => review_comments::Object::schema(),
             Self::PartFieldEdits => part_instances::fields::edits_schema(),
+            Self::FootprintRevisionUpdates => library::sources::footprint_revision_updates_schema(),
             Self::UnconnectedPads => {
                 json!({"type":"array","maxItems":board::definition::MAX_PADS,"uniqueItems":true,"items":{"type":"string","pattern":"^[A-Za-z0-9+_-]{1,8}$"}})
             }
@@ -953,6 +992,8 @@ impl ParamKind {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
             Self::ZoneOptions => board::zones::options_schema(),
+            Self::OutlinePullback => board::zones::pullback_schema(),
+            Self::OutlineTie => board::zones::outline_tie_schema(),
             Self::ZonePoints => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_POINTS);
                 schema["minItems"] = json!(3);
@@ -1082,6 +1123,13 @@ impl ParamKind {
             Self::CircleStep => board::transform::circle::angle_schema(1),
             Self::CircleFacing => json!({"type":"string","enum":["keep","center","outward"]}),
             Self::CircleOrder => json!({"type":"string","enum":["given","reference","current"]}),
+            Self::ArrayFootprintIds => board::transform::array::footprint_ids_schema(),
+            Self::FootprintArrayKind => board::transform::array::kind_schema(),
+            Self::ArrayCoordinateFrame => board::transform::array::coordinate_frame_schema(),
+            Self::ArrayGridAxis => board::transform::array::grid_axis_schema(),
+            Self::ArrayPitch => board::transform::array::pitch_schema(),
+            Self::ArrayGridAnchor => board::transform::array::grid_anchor_schema(),
+            Self::ArrayCircularCount => board::transform::array::circular_count_schema(),
             Self::FootprintPitch => json!({"type":"integer","minimum":1,"maximum":board::transform::MAX_FOOTPRINT_PITCH_NM}),
             Self::HeightArea => {
                 json!({"type":"object","properties":{"min":point_schema(),"max":point_schema()},"required":["min","max"],"additionalProperties":false})
@@ -1195,6 +1243,9 @@ impl ParamKind {
             Self::ImpedanceCover => board::impedance::cover_schema(),
             Self::ImpedanceTarget => board::impedance::target_schema(),
             Self::ImpedanceErrorBound => board::impedance::error_bound_schema(),
+            Self::RoutedImpedanceMode => board::impedance::routed_mode_schema(),
+            Self::RoutedCouplingSearch => board::impedance::coupling_search_schema(),
+            Self::RoutedGroupLimit => board::impedance::group_limit_schema(),
             Self::NetAppearance => nets::appearance_param_schema(),
             Self::NetPropertyTargets => nets::property_targets_schema(),
             Self::NetPropertyChanges => nets::property_changes_schema(),
@@ -1205,6 +1256,10 @@ impl ParamKind {
             Self::DesignRuleQuery => design_rules::query_schema(),
             Self::DesignRuleId => json!({"type":"string","format":"uuid"}),
             Self::StitchGroupId => non_nil_uuid_schema(),
+            Self::StitchZones => {
+                json!({"type":"array","minItems":2,"maxItems":board::zones::MAX_ZONES,"uniqueItems":true,"items":non_nil_uuid_schema()})
+            }
+            Self::StitchPitch => json!({"type":"integer","minimum":1,"maximum":board::stitch::MAX_STITCH_PITCH_NM}),
             Self::PairId => json!({"type":"string", "format":"uuid", "not":{"const":uuid::Uuid::nil()}, "minLength":36,"maxLength":36,
                 "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$"}),
             Self::PairName => nets::pair_name_schema(),
@@ -1482,6 +1537,10 @@ impl ParamKind {
             Self::AltiumSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::KicadSchematicText if value.as_str().is_some_and(|s| s.len() <= kicad_import::MAX_TEXT_BYTES) => Ok(()),
             Self::KicadSchematicText => Err("must be UTF-8 text of at most 8 MiB"),
+            Self::EasyedaArchive if value.as_str().is_some_and(|s| !s.is_empty() && s.len() <= easyeda_import::MAX_TEXT_BASE64) => Ok(()),
+            Self::EasyedaArchive => Err("must be base64 of an .epro2 archive of at most 8 MiB"),
+            Self::EasyedaBoardText if value.as_str().is_some_and(|s| s.len() <= easyeda_import::MAX_TEXT_BYTES) => Ok(()),
+            Self::EasyedaBoardText => Err("must be UTF-8 text of at most 8 MiB"),
             Self::NetlistInputs
                 if value.as_array().is_some_and(|items| {
                     (netlist::compare::MIN_INPUTS..=netlist::compare::MAX_INPUTS).contains(&items.len())
@@ -1630,6 +1689,11 @@ impl ParamKind {
                 .map(|_| ())
                 .map_err(|_| "must contain valid independent source settings or null"),
             Self::PartFieldEdits => part_instances::fields::validate_edits(value),
+            // `check_params` reports a refusal of one update with its own number and part instance.
+            Self::FootprintRevisionUpdates => library::sources::validate_footprint_revision_updates(value).map_err(|refusal| match refusal {
+                library::sources::FootprintRevisionUpdatesRefusal::List(message) => message,
+                library::sources::FootprintRevisionUpdatesRefusal::Update(_) => "must list valid reviewed updates",
+            }),
             Self::ReferenceText => serde_json::from_value::<Option<board::reference::Text>>(value.clone())
                 .ok()
                 .filter(|text| text.as_ref().is_none_or(|text| text.validate().is_ok()))
@@ -1790,6 +1854,21 @@ impl ParamKind {
             Self::Closed | Self::Locked if value.is_boolean() => Ok(()),
             Self::StitchGroupId if value.as_str().is_some_and(|v| uuid::Uuid::parse_str(v).is_ok_and(|id| !id.is_nil())) => Ok(()),
             Self::StitchGroupId => Err("must be a non-nil UUID"),
+            Self::StitchPitch if value.as_i64().is_some_and(|n| (1..=board::stitch::MAX_STITCH_PITCH_NM).contains(&n)) => Ok(()),
+            Self::StitchPitch => Err("must be a pitch from 1 to 100000000 nanometers"),
+            Self::StitchZones => {
+                let valid = value.as_array().is_some_and(|ids| {
+                    (2..=board::zones::MAX_ZONES).contains(&ids.len())
+                        && ids
+                            .iter()
+                            .filter_map(|v| uuid::Uuid::parse_str(v.as_str()?).ok())
+                            .filter(|id| !id.is_nil())
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == ids.len()
+                });
+                valid.then_some(()).ok_or("must contain at least two distinct zones, up to 256 non-nil UUIDs")
+            }
             Self::DragMode => {
                 if matches!(value.as_str(), Some("shove" | "shove_vias" | "walkaround" | "highlight")) {
                     Ok(())
@@ -2001,6 +2080,20 @@ impl ParamKind {
             Self::ZoneOptions => serde_json::from_value::<board::zones::Options>(value.clone())
                 .map_err(|_| "must contain complete zone options")
                 .and_then(|options| options.validate().map_err(|_| "zone option values are out of range")),
+            Self::OutlinePullback => value
+                .as_i64()
+                .filter(|n| (0..=board::zones::MAX_OUTLINE_PULLBACK_NM).contains(n))
+                .map(|_| ())
+                .ok_or("must be an integer from 0 to 100000000 nm"),
+            Self::OutlineTie => {
+                if value.is_null() {
+                    Ok(())
+                } else {
+                    serde_json::from_value::<board::zones::OutlineTie>(value.clone())
+                        .map_err(|_| "must be null or {pullback_nm}")
+                        .and_then(|tie| tie.validate().map_err(|_| "pullback_nm must be from 0 to 100000000 nm"))
+                }
+            }
             Self::ClassRules => serde_json::from_value::<net_classes::Rules>(value.clone())
                 .map_err(|_| "must contain supported integer-nanometre class rules")
                 .and_then(|rules| net_classes::validate_rules(&rules).map_err(|_| "class dimensions are invalid or contradictory")),
@@ -2030,6 +2123,9 @@ impl ParamKind {
             Self::ImpedanceCover => board::impedance::validate_cover(value),
             Self::ImpedanceTarget => board::impedance::validate_target(value),
             Self::ImpedanceErrorBound => board::impedance::validate_error_bound(value),
+            Self::RoutedImpedanceMode => board::impedance::validate_routed_mode(value),
+            Self::RoutedCouplingSearch => board::impedance::validate_coupling_search(value),
+            Self::RoutedGroupLimit => board::impedance::validate_group_limit(value),
             Self::ClassTarget => nets::ClassTarget::parse(value)
                 .map(|_| ())
                 .map_err(|_| "must contain a scoped persistent net address or current typed derived anchor"),
@@ -2317,6 +2413,20 @@ impl ParamKind {
             Self::CircleFacing => Err("must be keep, center or outward"),
             Self::CircleOrder if serde_json::from_value::<board::transform::circle::Order>(value.clone()).is_ok() => Ok(()),
             Self::CircleOrder => Err("must be given, reference or current"),
+            Self::ArrayFootprintIds if board::transform::array::valid_footprint_ids(value) => Ok(()),
+            Self::ArrayFootprintIds => Err("must list 1 to 64 unique placed footprint IDs"),
+            Self::FootprintArrayKind if board::transform::array::valid_kind(value) => Ok(()),
+            Self::FootprintArrayKind => Err("must be grid or circular"),
+            Self::ArrayCoordinateFrame if board::transform::array::valid_coordinate_frame(value) => Ok(()),
+            Self::ArrayCoordinateFrame => Err("must be board_zero or placement_origin"),
+            Self::ArrayGridAxis if board::transform::array::valid_grid_axis(value) => Ok(()),
+            Self::ArrayGridAxis => Err("must be an integer from 1 to 256"),
+            Self::ArrayPitch if board::transform::array::valid_pitch(value) => Ok(()),
+            Self::ArrayPitch => Err("must be an integer nanometer pitch within board coordinate span"),
+            Self::ArrayGridAnchor if board::transform::array::valid_grid_anchor(value) => Ok(()),
+            Self::ArrayGridAnchor => Err("must be top_left, top_right, bottom_left or bottom_right"),
+            Self::ArrayCircularCount if board::transform::array::valid_circular_count(value) => Ok(()),
+            Self::ArrayCircularCount => Err("must be an integer from 2 to 256"),
             Self::FootprintPitch => Err("requires pitch_nm to be a positive whole number of nanometers within the maximum placement span"),
             Self::SymbolIds
                 if value.as_array().is_some_and(|ids| {
@@ -2753,6 +2863,25 @@ impl Command {
             schema["if"] = json!({"required": ["recipe"]});
             schema["then"] = json!({"properties": {"configuration": {"type": "null"}}});
         }
+        if self.id == PLACE_FOOTPRINT_ARRAY {
+            schema["oneOf"] = json!([
+                {
+                    "required":["rows","columns"],
+                    "properties":{"kind":{"const":"grid"},"count":false,"center":false,"step_mdeg":false,"clockwise":false,"rotate_copies":false},
+                    "not":{"properties":{"rows":{"const":1},"columns":{"const":1}}},
+                    "allOf":[
+                        {"if":{"properties":{"rows":{"minimum":2}}},
+                         "then":{"required":["row_pitch_nm"],"properties":{"row_pitch_nm":{"not":{"const":0}}}}},
+                        {"if":{"properties":{"columns":{"minimum":2}}},
+                         "then":{"required":["column_pitch_nm"],"properties":{"column_pitch_nm":{"not":{"const":0}}}}}
+                    ]
+                },
+                {
+                    "required":["count","center"],
+                    "properties":{"kind":{"const":"circular"},"rows":false,"columns":false,"row_pitch_nm":false,"column_pitch_nm":false,"anchor":false}
+                }
+            ]);
+        }
         if self.id == board::impedance::ESTIMATE_IMPEDANCE {
             // A track alone, or a side with its width; the handler refuses any mix of the two.
             schema["oneOf"] = json!([
@@ -2777,6 +2906,13 @@ impl Command {
         }
         if self.id == no_connect::SET {
             schema["oneOf"] = json!([{"required":["target"]}, {"required":["targets"]}]);
+        }
+        if self.id == easyeda_import::IMPORT {
+            // Exactly one input form; the handler refuses both or neither.
+            schema["oneOf"] = json!([
+                {"required":["text"], "not":{"required":["archive"]}},
+                {"required":["archive"], "not":{"required":["text"]}}
+            ]);
         }
         if self.id == library::sources::REVIEW_PACKAGE_MAP {
             // A draft `record` alone, or the full catalog reference alone; `package` is optional in both.
@@ -2857,6 +2993,8 @@ impl Command {
             ]);
             // A measured span names both pads or neither.
             schema["dependentRequired"] = json!({"from": ["to"], "to": ["from"]});
+            schema["if"] = at_most_guard();
+            schema["then"] = json!({"required": ["add_length_nm"]});
         }
         if self.id == TUNE_PAIR_LENGTH {
             // An added length, a target for the pair's mean length, or a matching group with the
@@ -2868,9 +3006,18 @@ impl Command {
                 {"required": ["target_length_nm"], "not": {"anyOf": [&group[0], &group[1], &add]}},
                 {"required": ["group", "member"], "not": {"anyOf": [&target, &add]}}
             ]);
+            schema["if"] = at_most_guard();
+            schema["then"] = json!({"required": ["add_length_nm"]});
         }
         schema
     }
+}
+
+/// The guard of the tune commands' `if`/`then`: `at_most: true` caps an added length, so with it
+/// the `then` requires `add_length_nm`, which the `oneOf` keeps apart from a target or a group,
+/// as the handlers refuse it. `at_most: false` (or absent) stays valid with every form.
+fn at_most_guard() -> Value {
+    json!({"required": ["at_most"], "properties": {"at_most": {"const": true}}})
 }
 
 const INTENT_VERSION: Param =
@@ -2942,11 +3089,12 @@ pub use board::assignment::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_AS
 pub use board::back_annotation::{APPLY_REFERENCE_RENAME, PREVIEW_REFERENCE_RENAME, PREVIEW_REFERENCE_RENUMBER};
 pub use board::near::PLACE_NEAR_PAD;
 pub use board::replication::layout::COPY_BLOCK_LAYOUT;
+pub use board::transform::array::{self as footprint_array, PLACE_FOOTPRINT_ARRAY};
 pub use board::transform::circle::{self as footprint_circle, ARRANGE_ON_CIRCLE};
 pub use board::transform::{ALIGN_FOOTPRINTS, ALIGN_MODES, AlignMode, SWAP_FOOTPRINTS};
 pub use board::update::INITIALIZE_BASELINE as INITIALIZE_UPDATE_BASELINE;
 pub use board::update::{APPLY_UPDATE, CANCEL_UPDATE, PREVIEW_UPDATE};
-pub use library::sources::APPLY_FOOTPRINT_REVISION;
+pub use library::sources::{APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, is_footprint_revision};
 /// Set a footprint's board-local position and counterclockwise whole-degree orientation atomically.
 pub const SET_FOOTPRINT_TRANSFORM: &str = "pcb.set_footprint_transform";
 /// Move a placed footprint's reference without moving its physical package.
@@ -3848,6 +3996,26 @@ const CATALOG: &[Command] = &[
         ],
     },
     Command {
+        id: easyeda_import::IMPORT,
+        title: "Import EasyEDA Pro Board",
+        summary: "Replace the open project with a new board project converted from an EasyEDA Pro PCB row database (.epru text), or, when the text has schematic pages and no PCB, a schematic project with one sheet per page. Supported pads, tracks, vias, outline, silkscreen and process artwork, or symbols, wires and power symbols, become native objects; unsupported data is refused with addressed reasons or reported. Undoable. Headless sessions only.",
+        params: &[
+            NEW_NAME,
+            Param {
+                name: "text",
+                kind: ParamKind::EasyedaBoardText,
+                required: false,
+                summary: "The .epru row database UTF-8 text, at most 8 MiB; give this or archive",
+            },
+            Param {
+                name: "archive",
+                kind: ParamKind::EasyedaArchive,
+                required: false,
+                summary: "An .epro2 project archive as base64, at most 8 MiB decoded; give this or text",
+            },
+        ],
+    },
+    Command {
         id: board::identity::CREATE_BOARD,
         title: "Create Board",
         summary: "Create the first physical board, optionally adopting validated setup and silkscreen drafts in the same undo step. Without setup the board has no copper layers: the reply's next field names pcb.initialize_board_setup, needed before tracks, zones or footprints that require a stackup.",
@@ -4596,6 +4764,7 @@ const CATALOG: &[Command] = &[
         ],
     },
     library::sources::FOOTPRINT_REVISION_COMMAND,
+    library::sources::FOOTPRINT_REVISIONS_COMMAND,
     Command {
         id: CANCEL_UPDATE,
         title: "Cancel Board Update Preview",
@@ -5212,6 +5381,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param { name: "net", required: false, summary: "Registered net UUID", kind: ParamKind::DrawingId },
             Param { name: "target", required: false, summary: "Scoped persistent net or current derived anchor", kind: ParamKind::ClassTarget },
             Param { name: "options", required: false, summary: "Replace all zone settings; omitted retains settings", kind: ParamKind::ZoneOptions },
+            Param {
+                name: "outline_tie",
+                required: false,
+                summary: "Tie the zone to the Board Outline with {pullback_nm}, or pass null to break an existing tie; omitted retains the current tie",
+                kind: ParamKind::OutlineTie,
+            },
         ],
     },
     Command {
@@ -5752,7 +5927,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: ADD_TRACKS,
         title: "Route Track",
-        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Omit `corner_radius_nm` when `remove_loops` is true.",
+        summary: "Add a path of straight copper segments, with a through via at each layer change, in one undo step. Refused if its copper would join two different nets or enter a footprint rule area that forbids tracks or vias on that layer. Returns the new track IDs in path order as `track_ids`, the layer-change via IDs as `via_ids`, the new extra legs of shoved tracks split by `replacements` as `replacement_track_ids`, and with `corner_radius_nm` the new arcs as `arc_ids`. Loop removal follows the realized route, including its rounded corners.",
         params: &[
             BOARD,
             EXPECTED_REVISION,
@@ -5951,6 +6126,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 summary: "Each track UUID with its start, end and optional intermediate bends for a connected drag",
                 kind: ParamKind::TrackEnds,
             },
+            Param {
+                name: "remove_loops",
+                required: false,
+                summary: "Remove redundant old loops closed by the reshaped tracks while keeping locked copper, wider paths, and copper needed for surviving connections or pours",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                name: "remove_vias",
+                required: false,
+                summary: "Allow loop removal to delete redundant internal old vias along removed loops (defaults to true when remove_loops is set)",
+                kind: ParamKind::Flag,
+            },
         ],
     },
     Command {
@@ -6037,6 +6224,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Largest bump height, segment centerline to bump centerline, in integer nanometers; a cap for the spread layout",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "at_most",
+                required: false,
+                summary: "With add_length_nm only: treat it as a cap, so where the segment cannot hold it within amplitude_max_nm the meander adds the most it holds, every bump at amplitude_max_nm",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "amplitude_min_nm",
@@ -6137,6 +6330,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: true,
                 summary: "Largest bump height, pair centerline to bump centerline, in integer nanometers; a cap for the spread layout",
                 kind: ParamKind::RuleLength,
+            },
+            Param {
+                name: "at_most",
+                required: false,
+                summary: "With add_length_nm only: treat it as a cap, so where the pair's side-by-side stretch cannot hold it within amplitude_max_nm the meander adds the most it holds, every bump at amplitude_max_nm",
+                kind: ParamKind::Flag,
             },
             Param {
                 name: "amplitude_min_nm",
@@ -6539,6 +6738,89 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: PLACE_FOOTPRINT_ARRAY,
+        title: "Place Footprint Array",
+        summary: "Place a grid or circular array of footprints. Repeat unlocked footprints with fresh stable identities and matching schematic counterparts in one undo step. Positions are exact to 1 nm; each copy keeps the source side and rotation (plus the step angle for rotated circular arrays). dry_run: true returns the full planned change without editing.",
+        params: &[
+            BOARD,
+            Param {
+                required: true,
+                name: "footprints",
+                summary: "1 to 64 unique unlocked placed footprint IDs to repeat",
+                kind: ParamKind::ArrayFootprintIds,
+            },
+            Param { required: true, name: "kind", summary: "grid or circular", kind: ParamKind::FootprintArrayKind },
+            Param {
+                required: false,
+                name: "coordinate_frame",
+                summary: "board_zero (default) or placement_origin",
+                kind: ParamKind::ArrayCoordinateFrame,
+            },
+            Param {
+                required: false,
+                name: "rows",
+                summary: "Grid row count (1 to 256; rows * columns must be 2 to 256)",
+                kind: ParamKind::ArrayGridAxis,
+            },
+            Param {
+                required: false,
+                name: "columns",
+                summary: "Grid column count (1 to 256; rows * columns must be 2 to 256)",
+                kind: ParamKind::ArrayGridAxis,
+            },
+            Param {
+                required: false,
+                name: "row_pitch_nm",
+                summary: "Signed vertical pitch between grid rows in nanometers (nonzero when rows > 1)",
+                kind: ParamKind::ArrayPitch,
+            },
+            Param {
+                required: false,
+                name: "column_pitch_nm",
+                summary: "Signed horizontal pitch between grid columns in nanometers (nonzero when columns > 1)",
+                kind: ParamKind::ArrayPitch,
+            },
+            Param {
+                required: false,
+                name: "anchor",
+                summary: "Grid corner held at the source selection: top_left (default), top_right, bottom_left or bottom_right",
+                kind: ParamKind::ArrayGridAnchor,
+            },
+            Param {
+                required: false,
+                name: "count",
+                summary: "Total circular array instances including the source selection (2 to 256)",
+                kind: ParamKind::ArrayCircularCount,
+            },
+            Param {
+                required: false,
+                name: "center",
+                summary: "Circular array center in nanometers in the chosen coordinate_frame",
+                kind: ParamKind::Point,
+            },
+            Param {
+                required: false,
+                name: "step_mdeg",
+                summary: "Angle step between circular copies in thousandths of a degree; omit for an even full-circle spread",
+                kind: ParamKind::CircleStep,
+            },
+            Param {
+                required: false,
+                name: "clockwise",
+                summary: "Place circular copies clockwise instead of counterclockwise (default false)",
+                kind: ParamKind::Flag,
+            },
+            Param {
+                required: false,
+                name: "rotate_copies",
+                summary: "Rotate each circular copy by its angular step (default true)",
+                kind: ParamKind::Flag,
+            },
+            MOVE_DRY_RUN,
+            EXPECTED_REVISION,
+        ],
+    },
+    Command {
         id: SWAP_FOOTPRINTS,
         title: "Swap Footprints",
         summary: "Exchange the position, rotation and side of two placed footprints. Track ends follow the moving pads as in an ordinary move; edits that join two nets or move a locked footprint are refused, and courtyard overlaps with neighbours are reported as warnings. One undo step.",
@@ -6677,7 +6959,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: design_rules::INSPECT,
         title: "Inspect Scoped Rules",
-        summary: "List or resolve project design rules. Returns the revision and either all rules or the winner, level, contributors and conflicts without changing history.",
+        summary: "List rules or resolve the winner, level, contributors and conflicts. Supply a copper layer for current-based minimum width.",
         params: &[Param {
             name: "resolve",
             kind: ParamKind::DesignRuleQuery,
@@ -7116,17 +7398,23 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::route_length::MEASURE_ROUTES,
         title: "Measure Routes",
-        summary: "Measure a net's routed length without editing. Includes total and per-layer length, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected.",
+        summary: "Measure a net's routed length without editing. Includes total and per-layer length, track, arc and via counts, and via barrel lengths per layer pair from the stackup. With from and to pads, also the routed path between them with its layers, vias and stubs. Parallel routes and zone-joined copper are ambiguous, unrouted pads not_connected. With a saved differential pair, also the pair's skew (positive minus negative) and each bend both conductors take together, with its inner and outer length and the skew it adds; bends that cannot be paired in order are unmatched with a reason.",
         params: &[
             BOARD,
             Param {
                 name: "target",
-                required: true,
-                summary: "A scoped net target of this board, persistent or derived",
+                required: false,
+                summary: "A scoped net target of this board, persistent or derived; required unless pair is given, which defaults it to the pair's positive net, or its negative net when only that one resolves",
                 kind: ParamKind::ClassTarget,
             },
             Param { name: "from", required: false, summary: "Pad the measured path starts at; give with to", kind: ParamKind::PadAddress },
             Param { name: "to", required: false, summary: "Pad the measured path ends at; give with from", kind: ParamKind::PadAddress },
+            Param {
+                name: "pair",
+                required: false,
+                summary: "UUID of a saved differential pair from net inspection; adds the skew its bends add",
+                kind: ParamKind::PairId,
+            },
         ],
     },
     Command {
@@ -7182,6 +7470,62 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Relative model error the caller accepts, in millionths; required for a band decision",
                 kind: ParamKind::ImpedanceErrorBound,
+            },
+        ],
+    },
+    Command {
+        id: board::impedance::SOLVE_ROUTED_NET,
+        title: "Solve Routed Net Impedance",
+        summary: "Estimate per-segment impedance along one routed net. Groups straight and circular-arc tracks by copper layer and width, then delegates each group to the shared closed-form microstrip (outer layers) or stripline (inner layers with bracketing reference planes) solver. Nearest copper separation on each layer is reported strictly as geometry only, separating identified other-net copper from unknown and conflicting copper. Edits nothing and never marks results field-solved or qualified.",
+        params: &[
+            BOARD,
+            Param {
+                name: "target",
+                required: true,
+                summary: "A scoped net target of this board, persistent or derived",
+                kind: ParamKind::ClassTarget,
+            },
+            Param {
+                name: "mode",
+                required: false,
+                summary: "Evaluation mode; defaults to single (single-ended per-segment solve)",
+                kind: ParamKind::RoutedImpedanceMode,
+            },
+            Param {
+                name: "selector",
+                required: false,
+                summary: "Select a dielectric report for inner-layer stripline stackup Dk",
+                kind: ParamKind::ImpedanceSelector,
+            },
+            Param {
+                name: "cover",
+                required: false,
+                summary: "Planar cover over outer-layer copper, or none for uncoated traces; omit to use the stackup solder mask",
+                kind: ParamKind::ImpedanceCover,
+            },
+            Param {
+                name: "profile",
+                required: false,
+                summary: "Optional board-local reference profile UUID selecting above/below reference layers per signal layer",
+                kind: ParamKind::ReferenceProfileId,
+            },
+            Param {
+                name: "search_nm",
+                required: false,
+                summary: "Search radius in integer nanometres (1 to 100000000, default 1000000) for geometry-only nearest other-net copper distance",
+                kind: ParamKind::RoutedCouplingSearch,
+            },
+            Param {
+                name: "offset",
+                required: false,
+                summary: "First group index in canonical layer/width order to return, from a previous page's next_offset; default 0",
+                kind: ParamKind::PageOffset,
+            },
+            Param {
+                name: "limit",
+                required: false,
+                summary: "Most segment groups to return per page (1 to 200, default 100); pages also stop before the 12 MiB reply budget",
+                kind: ParamKind::RoutedGroupLimit,
             },
         ],
     },
@@ -7346,6 +7690,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             },
             Param { name: "options", required: false, summary: "Identical zone options to the reviewed preview", kind: ParamKind::ZoneOptions },
             Param {
+                name: "pullback_nm",
+                required: false,
+                summary: "Inward pullback from the Board Outline in integer nanometres (0 to 100000000); defaults to 0",
+                kind: ParamKind::OutlinePullback,
+            },
+            Param {
+                name: "tie_to_outline",
+                required: false,
+                summary: "When true, keep the generated plane tied to the Board Outline so outline edits regenerate it in the same undo step; defaults to false",
+                kind: ParamKind::Closed,
+            },
+            Param {
                 name: "acceptance",
                 required: true,
                 summary: "Exact acceptance digest from pcb.preview_plane_zone",
@@ -7372,6 +7728,18 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 required: false,
                 summary: "Complete ordinary zone settings; omitted uses defaults",
                 kind: ParamKind::ZoneOptions,
+            },
+            Param {
+                name: "pullback_nm",
+                required: false,
+                summary: "Inward pullback from the Board Outline in integer nanometres (0 to 100000000); defaults to 0",
+                kind: ParamKind::OutlinePullback,
+            },
+            Param {
+                name: "tie_to_outline",
+                required: false,
+                summary: "When true, preview a plane tied to the Board Outline so outline edits regenerate it in the same undo step; defaults to false",
+                kind: ParamKind::Closed,
             },
         ],
     },
@@ -7786,6 +8154,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     board::assembly::drawing::COMMAND,
     board::fabrication::drawing::COMMAND,
     schematic_pdf::command::COMMAND,
+    easyeda_export::COMMAND,
     Command {
         id: EXPORT_FABRICATION,
         title: "Generate Fabrication Outputs",
@@ -7889,6 +8258,15 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: EXPORT_TEST_POINT_PLOT,
+        title: "Plot Test Points",
+        summary: "Export marked test points as a vector PDF. One page per populated side, top first and bottom mirrored. Returns a base64 file, sides and point counts; edits nothing.",
+        params: &[
+            Param { required: true, ..BOARD },
+            Param { name: "purpose", required: true, summary: "Assembly or fabrication test", kind: ParamKind::TestPointPurpose },
+        ],
+    },
+    Command {
         id: EXPORT_TEST_POINTS,
         title: "Export Test-Point Report",
         summary: "Export marked test points as CSV and JSON. Includes same-side probe-access checks and staleness metadata; edits nothing.",
@@ -7976,6 +8354,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         id: board::specctra::EXPORT_SPECCTRA_DSN,
         title: "Export Specctra DSN",
         summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
+        params: &[BOARD],
+    },
+    Command {
+        id: board::easyeda_export::EXPORT_EASYEDA_PRO,
+        title: "Export EasyEDA Pro board",
+        summary: "Generate an EasyEDA Pro .epru row database of the board: outline, copper layers, top-side placed footprints with their pads and pad nets, tracks and vias. Content the file leaves out, such as artwork, zones and stackup thicknesses, is listed in findings; footprints or pads it cannot express exactly refuse the export. Edits nothing; execute returns the file's name and text.",
         params: &[BOARD],
     },
     Command {
@@ -8099,6 +8483,41 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
             EXPECTED_REVISION,
             Param { name: "group", required: true, summary: "Stitch group UUID from board inspection", kind: ParamKind::StitchGroupId },
+        ],
+    },
+    Command {
+        id: STITCH_ZONES,
+        title: "Stitch Zone Overlap",
+        summary: "Place stitching vias where same-net zones overlap. Places a grid of vias on the zones' net in one stitch group and one undo step. Sites whose via would add a design-check finding are skipped and reported with the rule; the placed count is returned. dry_run reports without editing.",
+        params: &[
+            Param { required: true, summary: "Board UUID from inspection; required even for a single board", ..BOARD },
+            EXPECTED_REVISION,
+            Param {
+                name: "zones",
+                required: true,
+                summary: "Two or more zone UUIDs of one net on at least two copper layers",
+                kind: ParamKind::StitchZones,
+            },
+            Param { name: "pitch_nm", required: true, summary: "Grid pitch, larger than the via diameter", kind: ParamKind::StitchPitch },
+            Param {
+                name: "group",
+                required: true,
+                summary: "Stitch group UUID chosen by the caller; use a fresh UUID for isolated removal with pcb.remove_stitch_group",
+                kind: ParamKind::StitchGroupId,
+            },
+            Param {
+                name: "via_diameter_nm",
+                required: false,
+                summary: "Via diameter; defaults to the board's preferred via diameter",
+                kind: ParamKind::ViaDiameter,
+            },
+            Param {
+                name: "via_drill_nm",
+                required: false,
+                summary: "Via drill; defaults to the board's preferred via drill",
+                kind: ParamKind::ViaDrill,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sites without changing revision or history", kind: ParamKind::Flag },
         ],
     },
     Command {
@@ -8361,7 +8780,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::SET,
         title: "Set Authored Electrical Intent",
-        summary: "Replace the working-voltage requirement on one net or class in one undo step, or validate it without changing it.",
+        summary: "Set net or class electrical intent. Replace voltage and, if either sizing key is present, current and rise. Use dry_run to validate without saving.",
         params: &[
             INTENT_VERSION,
             EXPECTED_REVISION,
@@ -8370,7 +8789,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "intent",
                 kind: ParamKind::AuthoredIntent,
                 required: true,
-                summary: "Complete replacement; omitted or null fields are unset",
+                summary: "Omitted or null working_voltage clears voltage. Omit both maximum_continuous_current and allowed_temperature_rise to preserve existing sizing and its pending split review. Supplying either key, even null, replaces the pair; omitted or null members are cleared. Historical owners require a complete clear.",
             },
             Param { name: "dry_run", kind: ParamKind::Flag, required: false, summary: "Validate the same edit without publishing it" },
         ],
@@ -8378,7 +8797,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: nets::intent::INSPECT,
         title: "Inspect Authored Electrical Intent",
-        summary: "Read the authored working voltage, its source, unverified status and review state on one net or class; unset is null.",
+        summary: "Read net or class electrical intent. Returns authored voltage, current, rise and unverified review status.",
         params: &[INTENT_VERSION, INTENT_TARGET],
     },
     Command {
@@ -8673,7 +9092,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
 /// Hosts protect unsaved work and ask for approval before such commands. The KiCad import is
 /// also [`headless_only`], so open editors refuse it before reaching those checks.
 pub fn replaces_project(id: &str) -> bool {
-    matches!(id, "project.new" | kicad_import::IMPORT | altium_import::IMPORT)
+    matches!(id, "project.new" | kicad_import::IMPORT | easyeda_import::IMPORT | altium_import::IMPORT)
 }
 
 /// Whether the synchronous command must stay out of live editor automation. Live hosts leave
@@ -8686,6 +9105,7 @@ pub fn headless_only(id: &str) -> bool {
     matches!(
         id,
         kicad_import::IMPORT
+            | easyeda_import::IMPORT
             | altium_import::IMPORT
             | library::check::CHECK
             | library::sources::PREPARE_MODEL_IMPORT
@@ -9343,7 +9763,9 @@ impl Project {
 #[derive(Debug)]
 #[cfg_attr(test, derive(Clone))]
 enum HistoryEntry {
-    Project(Option<Arc<Project>>, usize),
+    /// The snapshot being left, its retained membership bytes, and whether a whole-project
+    /// replacement was in effect for it.
+    Project(Option<Arc<Project>>, usize, bool),
     Local(Arc<dyn std::any::Any + Send + Sync>),
 }
 
@@ -9351,7 +9773,7 @@ impl HistoryEntry {
     /// Save metadata adoption touches authored snapshots only.
     fn project_mut(&mut self) -> Option<&mut Option<Arc<Project>>> {
         match self {
-            Self::Project(project, _) => Some(project),
+            Self::Project(project, _, _) => Some(project),
             Self::Local(_) => None,
         }
     }
@@ -9359,7 +9781,7 @@ impl HistoryEntry {
     /// Membership bytes only this entry keeps alive; local entries keep none.
     fn retained_bytes(&self) -> usize {
         match self {
-            Self::Project(_, bytes) => *bytes,
+            Self::Project(_, bytes, _) => *bytes,
             Self::Local(_) => 0,
         }
     }
@@ -9382,7 +9804,7 @@ impl HistoryEntry {
     /// Access authored snapshots in tests that exercise only the document history.
     fn project(&self) -> Option<&Arc<Project>> {
         match self {
-            Self::Project(project, _) => project.as_ref(),
+            Self::Project(project, _, _) => project.as_ref(),
             Self::Local(_) => None,
         }
     }
@@ -9390,8 +9812,8 @@ impl HistoryEntry {
     /// Refused commands must preserve the exact allocations and the kind of every history entry.
     fn same_entry(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Project(Some(a), _), Self::Project(Some(b), _)) => Arc::ptr_eq(a, b),
-            (Self::Project(None, _), Self::Project(None, _)) => true,
+            (Self::Project(Some(a), _, a_replaced), Self::Project(Some(b), _, b_replaced)) => Arc::ptr_eq(a, b) && a_replaced == b_replaced,
+            (Self::Project(None, _, a_replaced), Self::Project(None, _, b_replaced)) => a_replaced == b_replaced,
             (Self::Local(a), Self::Local(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
@@ -9441,6 +9863,10 @@ pub struct Session {
     /// Revision at the latest file adoption. View bindings use it to distinguish reopening the
     /// same persistent project from an edit or undo within the current history.
     history_root_revision: u64,
+    /// Whether a command that replaces the whole project succeeded since the last file open.
+    /// Never persisted; hosts use it to retire a saved location even when a deterministic
+    /// replacement keeps the opened project's ID.
+    project_replaced: bool,
     /// Lazily allocated cursor authority, renewed at file opens, closes and save metadata adoption.
     inspection_opening: OnceLock<Result<uuid::Uuid, CommandError>>,
     /// One disposable serialized project summary for paged `kind: "summary"` reads; never retained by history snapshots.
@@ -9459,6 +9885,8 @@ pub struct Session {
     setup_preview: Option<board::setup::preview::CachedPreview>,
     /// One runtime-only annotation review, retained across edits to diagnose stale proposals.
     annotation_preview: Option<annotation::ReviewedPreview>,
+    /// The latest library adoption review, never part of the project or its history.
+    adoption_preview: Option<Arc<library::sources::AdoptionPreview>>,
     /// The latest on-demand ERC run of this opening. Edits keep it so it can be reported
     /// stale; never part of a document or history snapshot.
     erc: Option<Arc<erc::Report>>,
@@ -9508,6 +9936,7 @@ impl Session {
             local_history_step: None,
             revision: 0,
             history_root_revision: 0,
+            project_replaced: false,
             inspection_opening: OnceLock::new(),
             inspection_summary_cache: std::sync::Mutex::new(None),
             update_plan: None,
@@ -9517,6 +9946,7 @@ impl Session {
             test_point_report_identity: std::sync::OnceLock::new(),
             setup_preview: None,
             annotation_preview: None,
+            adoption_preview: None,
             erc: None,
             defer_net_reconciliation: false,
             relocated_net_anchors: BTreeMap::new(),
@@ -9579,9 +10009,11 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.adoption_preview = None;
         self.erc = None;
         self.revision = self.revision.max(highest) + 1;
         self.history_root_revision = self.revision;
+        self.project_replaced = false;
         self.inspection_opening = OnceLock::new();
         self.inspection_summary_cache = std::sync::Mutex::new(None);
         self.project = Some(project);
@@ -9611,6 +10043,7 @@ impl Session {
         }
         self.revision += 1;
         self.history_root_revision = self.revision;
+        self.project_replaced = false;
         self.undo.clear();
         self.redo.clear();
         self.local_history_step = None;
@@ -9620,6 +10053,7 @@ impl Session {
         self.update_plan = None;
         self.setup_preview = None;
         self.annotation_preview = None;
+        self.adoption_preview = None;
         self.erc = None;
     }
 
@@ -9721,6 +10155,18 @@ impl Session {
         self.history_root_revision
     }
 
+    /// Whether a whole-project replacement is in effect at the current snapshot.
+    ///
+    /// `project.new` and the import commands mark the snapshot they publish even when a
+    /// deterministic import regenerates the same project ID as the opened project. Hosts that
+    /// bind a save location to an opened file use this to distinguish a replacement from an edit
+    /// and require Save As instead. Undo and Redo restore the flag recorded with each snapshot:
+    /// undoing a replacement back to an edit of the opened project reports false again so the host
+    /// can recheck that project's ID and disk baseline, while redoing it reports true.
+    pub fn project_was_replaced(&self) -> bool {
+        self.project_replaced
+    }
+
     /// Whether the next Undo restores an authored snapshot rather than a host-local edit.
     /// Local edits do not change the revision, so a host offering Undo for one authored edit
     /// checks both this and the revision.
@@ -9771,7 +10217,7 @@ impl Session {
             | library::check::CHECK
             | library::sources::lifecycle::LOOKUP => true,
             "project.new" => true,
-            kicad_import::IMPORT | altium_import::IMPORT => true,
+            kicad_import::IMPORT | altium_import::IMPORT | easyeda_import::IMPORT => true,
             sheets::CREATE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() < sheets::MAX_SHEETS),
             sheets::DELETE_SHEET => self.project.as_ref().is_some_and(|p| p.sheets.len() > 1),
             net_labels::ADD
@@ -9862,6 +10308,7 @@ impl Session {
             | page_references::SET
             | page_references::LIST
             | schematic_pdf::EXPORT_PDF
+            | easyeda_export::EXPORT_SCHEMATIC
             | net_labels::bus::INSPECT
             | nets::SET_APPEARANCE
             | nets::SET_PROPERTIES
@@ -9908,6 +10355,7 @@ impl Session {
             | APPLY_REFERENCE_RENAME
             | APPLY_UPDATE
             | APPLY_FOOTPRINT_REVISION
+            | APPLY_FOOTPRINT_REVISIONS
             | CANCEL_UPDATE
             | PLACE_ASSIGNED_FOOTPRINT
             | PLACE_ASSIGNED_FOOTPRINTS
@@ -9915,6 +10363,7 @@ impl Session {
             | SET_FOOTPRINT_TRANSFORM
             | PLACE_NEAR_PAD
             | ARRANGE_ON_CIRCLE
+            | PLACE_FOOTPRINT_ARRAY
             | SET_FOOTPRINT_REFERENCE_OFFSET
             | SET_FOOTPRINT_REFERENCE_TEXT
             | TIDY_FOOTPRINT_REFERENCES
@@ -9990,9 +10439,11 @@ impl Session {
             | board::route_length::MEASURE_ROUTES
             | board::route_length::MEASURE_SIGNAL_PATH
             | board::impedance::ESTIMATE_IMPEDANCE
+            | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
+            | EXPORT_TEST_POINT_PLOT
             | EXPORT_TEST_POINTS
             | INSPECT_PAD_OPENINGS
             | EXPORT_ASSEMBLY
@@ -10001,6 +10452,7 @@ impl Session {
             | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
+            | board::easyeda_export::EXPORT_EASYEDA_PRO
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | CHECK_OUTPUT_ORIGINS
@@ -10032,6 +10484,7 @@ impl Session {
             | SET_VIA_STITCH_GROUP
             | REMOVE_STITCH_GROUP
             | SET_VIA_PROTECTION
+            | STITCH_ZONES
             | board::drc::waivers::WAIVE_FINDING
             | board::drc::waivers::REMOVE_WAIVER
             | DRAW_WIRE
@@ -10319,6 +10772,10 @@ impl Session {
             }
             return Ok(result);
         }
+        if id == PLACE_FOOTPRINT_ARRAY {
+            self.validate_project_command(id, params)?;
+            return self.place_footprint_array_reply(params, Some(&mut inspect));
+        }
         if is_assignment_preview(id, params) {
             self.validate_project_command(id, params)?;
             return if matches!(id, nets::SET_CLASSES | nets::SET_CLASSES_BULK) {
@@ -10335,6 +10792,9 @@ impl Session {
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
             return self.add_tracks_with_report(params);
+        }
+        if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
+            return self.reshape_tracks_with_report(params);
         }
         if id == nets::intent::INSPECT {
             self.validate_project_command(id, params)?;
@@ -10462,6 +10922,11 @@ impl Session {
             self.report_committed(id, params);
             return Ok(json!({"revision": self.revision, "report": report.to_json()}));
         }
+        if id == easyeda_import::IMPORT {
+            let report = self.import_easyeda(params)?;
+            self.report_committed(id, params);
+            return Ok(json!({"revision": self.revision, "report": report.to_json()}));
+        }
         if id == COMPLETE_PACKAGES {
             return self.complete_packages(params);
         }
@@ -10518,6 +10983,10 @@ impl Session {
             let setup = self.open_project()?.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
             return Ok(json!({"revision":self.revision,"layer_groups":setup.layer_groups()}));
         }
+        if id == EXPORT_TEST_POINT_PLOT {
+            self.validate_project_command(id, params)?;
+            return self.test_point_plot(params);
+        }
         if id == EXPORT_TEST_POINTS {
             self.validate_project_command(id, params)?;
             return Ok(json!({"revision":self.revision,"test_points":self.test_point_report(params, true)?}));
@@ -10549,6 +11018,10 @@ impl Session {
         if id == board::specctra::EXPORT_SPECCTRA_DSN {
             self.validate_project_command(id, params)?;
             return self.specctra_dsn_report(params);
+        }
+        if id == board::easyeda_export::EXPORT_EASYEDA_PRO {
+            self.validate_project_command(id, params)?;
+            return self.easyeda_pro_report(params);
         }
         if id == board::fabrication::ipc2581::EXPORT_IPC2581 {
             self.validate_project_command(id, params)?;
@@ -10593,6 +11066,10 @@ impl Session {
         if id == schematic_pdf::EXPORT_PDF {
             self.validate_project_command(id, params)?;
             return self.schematic_pdf_report(params);
+        }
+        if id == easyeda_export::EXPORT_SCHEMATIC {
+            self.validate_project_command(id, params)?;
+            return self.easyeda_schematic_report();
         }
         if id == nets::SHEET_OVERVIEW {
             self.validate_project_command(id, params)?;
@@ -10681,6 +11158,10 @@ impl Session {
         if id == board::impedance::ESTIMATE_IMPEDANCE {
             self.validate_project_command(id, params)?;
             return self.estimate_impedance_query(params);
+        }
+        if id == board::impedance::SOLVE_ROUTED_NET {
+            self.validate_project_command(id, params)?;
+            return self.solve_routed_net_query(params);
         }
         if id == board::route::PLAN_ROUTE {
             self.validate_project_command(id, params)?;
@@ -10870,6 +11351,9 @@ impl Session {
         if id == UNROUTE_CONNECTION {
             return self.unroute_connection(params);
         }
+        if id == STITCH_ZONES {
+            return self.stitch_zones(params);
+        }
         if matches!(id, ESCAPE_PADS | FANOUT_PADS) {
             return self.plan_pads(id, params);
         }
@@ -10988,6 +11472,8 @@ impl Session {
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
     /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// `pcb.place_footprint_array` returns `placement` and `courtyard_overlaps` alongside the
+    /// revision; its dry run returns the preview without publishing any changes.
     /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
@@ -11007,10 +11493,19 @@ impl Session {
         if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
             return self.execute(id, params);
         }
+        if id == PLACE_FOOTPRINT_ARRAY {
+            self.authorize_command(id)?;
+            self.refuse_stale(id, params)?;
+            self.validate_project_command(id, params)?;
+            return self.place_footprint_array_reply(params, None);
+        }
         if id == ADD_TRACKS
             && (params.get("remove_loops").and_then(Value::as_bool) == Some(true) || params.get("dry_run").and_then(Value::as_bool) == Some(true))
         {
             return self.add_tracks_with_report(params);
+        }
+        if id == RESHAPE_TRACKS && params.get("remove_loops").and_then(Value::as_bool) == Some(true) {
+            return self.reshape_tracks_with_report(params);
         }
         if id == DRAW_WIRE {
             return self.draw_wire_with_changes(params, false);
@@ -11375,21 +11870,54 @@ impl Session {
             _ => return Err(CommandError::Unknown(id.to_owned())),
         };
         self.change(Project::clone(&project))?;
+        self.project_replaced = true;
         self.erc = None;
         Ok(report)
     }
 
+    /// Replace the open project with one imported from the EasyEDA board row database text in
+    /// `params`, as one undoable change. A refused or unreadable file leaves the session unchanged.
+    fn import_easyeda(&mut self, params: &Value) -> Result<easyeda_import::Report, CommandError> {
+        self.validate_project_command(easyeda_import::IMPORT, params)?;
+        let name = if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() };
+        let imported = match (params.get("text").and_then(Value::as_str), params.get("archive").and_then(Value::as_str)) {
+            (Some(text), None) => easyeda_import::import_standalone(&name, text)?,
+            (None, Some(archive)) => {
+                let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, archive)
+                    .map_err(|_| CommandError::InvalidParams("`archive` must be base64".into()))?;
+                easyeda_import::import_archive(&name, &bytes)?
+            }
+            _ => return Err(CommandError::InvalidParams("give exactly one of `text` or `archive`".into())),
+        };
+        self.change_replacing(Project::clone(&imported.project))?;
+        self.project_replaced = true;
+        self.erc = None;
+        Ok(imported.report)
+    }
+
     /// Tell the edit observer that `command` with `params` produced the current project. Large
-    /// payloads (KiCad, Altium, artwork and `.pcblock` imports) are reported as their SHA-256
+    /// payloads (KiCad, Altium, EasyEDA, artwork and `.pcblock` imports) are reported as their SHA-256
     /// and length: the resulting project already carries everything a journal needs, and the file
     /// itself stays out of recovery records.
     pub(crate) fn report_committed(&self, command: &str, params: &Value) {
         if let (Some(observer), Some(project)) = (&self.observer, &self.project) {
             let mut params = params.clone();
-            if matches!(command, kicad_import::IMPORT | altium_import::IMPORT | board::artwork_import::IMPORT_ARTWORK | clipboard::blocks::INSERT)
-                && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
+            if matches!(
+                command,
+                kicad_import::IMPORT
+                    | altium_import::IMPORT
+                    | easyeda_import::IMPORT
+                    | board::artwork_import::IMPORT_ARTWORK
+                    | clipboard::blocks::INSERT
+            ) && let Some(text) = params.get("text").and_then(Value::as_str).map(str::to_owned)
             {
                 params["text"] = json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(text.as_bytes())), "bytes": text.len()});
+            }
+            if command == easyeda_import::IMPORT
+                && let Some(archive) = params.get("archive").and_then(Value::as_str).map(str::to_owned)
+            {
+                params["archive"] =
+                    json!({"sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(archive.as_bytes())), "bytes": archive.len()});
             }
             observer.committed(edits::CommittedEdit { command: command.to_owned(), params, revision: self.revision, project: project.clone() });
         }
@@ -11489,6 +12017,7 @@ impl Session {
                     | CHECK_HEIGHTS
                     | board::drc::capability::CHECK_CAPABILITY
                     | EXPORT_FABRICATION
+                    | EXPORT_TEST_POINT_PLOT
                     | EXPORT_TEST_POINTS
                     | INSPECT_PAD_OPENINGS
                     | EXPORT_ASSEMBLY
@@ -11496,6 +12025,7 @@ impl Session {
                     | board::dxf::EXPORT_DXF
                     | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
+                    | board::easyeda_export::EXPORT_EASYEDA_PRO
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
                     | PREVIEW_REFERENCE_RENUMBER
@@ -11531,7 +12061,7 @@ impl Session {
         }
         if check_copper_geometry
             && !matches!(id, board::teardrop::EDIT_TEARDROPS | SET_RULES)
-            // Unroute cannot regenerate teardrops, and merge and straighten can absorb a track
+            // Unroute and zone stitching cannot regenerate teardrops, and merge and straighten can absorb a track
             // referenced by an intent without reporting its loss in preview. Refuse them before planning.
             // The plane-zone commands carry their own restriction: an exact-match confirmation
             // edits no copper and stays available, while creation refuses in its own branch.
@@ -11543,7 +12073,7 @@ impl Session {
                     | board::statistics::STATISTICS
                     | board::mass::BOARD_MASS
             )
-            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION) || !board::track::preparation::is_copper_edit(id))
+            && (matches!(id, MERGE_TRACKS | STRAIGHTEN_TRACKS | UNROUTE_CONNECTION | STITCH_ZONES) || !board::track::preparation::is_copper_edit(id))
             && let Some(project) = self.project().filter(|p| !p.board.teardrops.is_empty())
         {
             project.resolve_board(params.get("board").and_then(Value::as_str))?;
@@ -11561,6 +12091,7 @@ impl Session {
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
+                | APPLY_FOOTPRINT_REVISIONS
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
                 | PLACE_FOOTPRINT
@@ -11568,6 +12099,7 @@ impl Session {
                 | SET_FOOTPRINT_TRANSFORM
                 | PLACE_NEAR_PAD
                 | ARRANGE_ON_CIRCLE
+                | PLACE_FOOTPRINT_ARRAY
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | TIDY_FOOTPRINT_REFERENCES
@@ -11629,9 +12161,11 @@ impl Session {
                 | board::route_length::MEASURE_ROUTES
                 | board::route_length::MEASURE_SIGNAL_PATH
                 | board::impedance::ESTIMATE_IMPEDANCE
+                | board::impedance::SOLVE_ROUTED_NET
                 | board::route::PLAN_ROUTE
                 | board::route_quality::ROUTE_QUALITY
                 | EXPORT_FABRICATION
+                | EXPORT_TEST_POINT_PLOT
                 | EXPORT_TEST_POINTS
                 | INSPECT_PAD_OPENINGS
                 | EXPORT_ASSEMBLY
@@ -11640,6 +12174,7 @@ impl Session {
                 | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
+                | board::easyeda_export::EXPORT_EASYEDA_PRO
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | CHECK_OUTPUT_ORIGINS
@@ -11671,6 +12206,7 @@ impl Session {
                 | SET_VIA_STITCH_GROUP
                 | REMOVE_STITCH_GROUP
                 | SET_VIA_PROTECTION
+                | STITCH_ZONES
                 | board::drc::waivers::WAIVE_FINDING
                 | board::drc::waivers::REMOVE_WAIVER
         ) {
@@ -11756,6 +12292,7 @@ impl Session {
                 | page_references::SET
                 | page_references::LIST
                 | schematic_pdf::EXPORT_PDF
+                | easyeda_export::EXPORT_SCHEMATIC
                 | net_labels::bus::INSPECT
                 | buses::DRAW
                 | buses::SET
@@ -11817,6 +12354,7 @@ impl Session {
                 | APPLY_REFERENCE_RENAME
                 | APPLY_UPDATE
                 | APPLY_FOOTPRINT_REVISION
+                | APPLY_FOOTPRINT_REVISIONS
                 | CANCEL_UPDATE
                 | PLACE_ASSIGNED_FOOTPRINT
                 | PLACE_ASSIGNED_FOOTPRINTS
@@ -11824,6 +12362,7 @@ impl Session {
                 | SET_FOOTPRINT_TRANSFORM
                 | PLACE_NEAR_PAD
                 | ARRANGE_ON_CIRCLE
+                | PLACE_FOOTPRINT_ARRAY
                 | SET_FOOTPRINT_REFERENCE_OFFSET
                 | SET_FOOTPRINT_REFERENCE_TEXT
                 | TIDY_FOOTPRINT_REFERENCES
@@ -11873,6 +12412,7 @@ impl Session {
         phase_timing::timed("validate", || self.validate_project_command(id, params))?;
         match id {
             kicad_import::IMPORT | altium_import::IMPORT => self.import_schematic(id, params).map(|_| ())?,
+            easyeda_import::IMPORT => self.import_easyeda(params).map(|_| ())?,
             "project.new" => {
                 self.change(Project {
                     name: if params.get("name").is_some() { name_param(params)? } else { UNTITLED.to_owned() },
@@ -11923,6 +12463,7 @@ impl Session {
                     prefer_compact_part_groups: false,
                 })?;
                 self.annotation_preview = None;
+                self.adoption_preview = None;
                 self.erc = None;
             }
             "project.rename" => {
@@ -11982,6 +12523,9 @@ impl Session {
             }
             schematic_pdf::EXPORT_PDF => {
                 self.schematic_pdf_report(params)?;
+            }
+            easyeda_export::EXPORT_SCHEMATIC => {
+                self.easyeda_schematic_report()?;
             }
             nets::SHEET_OVERVIEW => {
                 self.sheet_overview_query(params)?;
@@ -12164,6 +12708,7 @@ impl Session {
             }
             APPLY_UPDATE => self.apply_board_update(params)?,
             APPLY_FOOTPRINT_REVISION => self.apply_footprint_revision(params)?,
+            APPLY_FOOTPRINT_REVISIONS => self.apply_footprint_revisions(APPLY_FOOTPRINT_REVISIONS, params)?,
             CANCEL_UPDATE => self.cancel_board_update(params)?,
             PLACE_ASSIGNED_FOOTPRINT => self.place_assigned_footprint(params)?,
             PLACE_ASSIGNED_FOOTPRINTS => self.place_assigned_footprints(params)?,
@@ -12182,6 +12727,7 @@ impl Session {
                 let planned = self.arranged_on_circle(params)?.0;
                 self.commit_planned_move(planned.next, planned.poses, params)?;
             }
+            PLACE_FOOTPRINT_ARRAY => self.place_footprint_array(params)?,
             SET_FOOTPRINT_REFERENCE_OFFSET => self.set_footprint_reference_offset(params)?,
             SET_FOOTPRINT_REFERENCE_TEXT => self.set_footprint_reference_text(params)?,
             TIDY_FOOTPRINT_REFERENCES => self.tidy_footprint_references(params)?,
@@ -12347,6 +12893,9 @@ impl Session {
             board::impedance::ESTIMATE_IMPEDANCE => {
                 self.estimate_impedance_query(params)?;
             }
+            board::impedance::SOLVE_ROUTED_NET => {
+                self.solve_routed_net_query(params)?;
+            }
             board::route::PLAN_ROUTE => {
                 self.route_plan_query(params)?;
             }
@@ -12364,6 +12913,9 @@ impl Session {
             }
             EXPORT_FABRICATION => {
                 self.export_fabrication(params)?;
+            }
+            EXPORT_TEST_POINT_PLOT => {
+                self.test_point_plot(params)?;
             }
             EXPORT_TEST_POINTS => {
                 self.test_point_report(params, false)?;
@@ -12385,6 +12937,9 @@ impl Session {
             }
             board::specctra::EXPORT_SPECCTRA_DSN => {
                 self.specctra_dsn_report(params)?;
+            }
+            board::easyeda_export::EXPORT_EASYEDA_PRO => {
+                self.easyeda_pro_report(params)?;
             }
             board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 self.ipc2581_report(params)?;
@@ -12413,6 +12968,9 @@ impl Session {
             }
             SET_VIA_STITCH_GROUP => self.set_via_stitch_group(params)?,
             REMOVE_STITCH_GROUP => self.remove_stitch_group(params)?,
+            STITCH_ZONES => {
+                self.stitch_zones(params)?;
+            }
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
             }
@@ -12454,6 +13012,9 @@ impl Session {
             "edit.undo" => self.step(false),
             "edit.redo" => self.step(true),
             _ => return Err(CommandError::Unknown(id.to_owned())),
+        }
+        if replaces_project(id) {
+            self.project_replaced = true;
         }
         Ok(self.revision)
     }
@@ -13108,6 +13669,10 @@ impl Session {
         allow_regeneration: bool,
     ) -> Result<board::relations::Disclosure, CommandError> {
         use board::relations;
+        // Only the outer candidate has all drawings and footprint poses in their final locations.
+        if let Some(previous) = previous {
+            board::plane_zone::sync_tied_zones(previous, project)?;
+        }
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if had_relations || project.board.relations.is_some() || !input.choices.is_empty() || input.review {
             relations::verify_final_with_contacts(previous, project, revision, input, contacts)?
@@ -13306,7 +13871,7 @@ impl Session {
         input: &board::relations::RelationInput,
         check_board_size: bool,
     ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_board_check_and_reconcile(project, input, check_board_size, Project::reconcile_nets)
+        self.prepare_with_source(self.project.as_ref(), project, input, check_board_size, Project::reconcile_nets)
     }
 
     /// Variant of [`Self::prepare_with`] that runs a caller-supplied net reconciliation step
@@ -13317,13 +13882,16 @@ impl Session {
         input: &board::relations::RelationInput,
         reconcile: impl FnOnce(&mut Project, Option<&Project>) -> Result<(), CommandError>,
     ) -> Result<board::relations::Prepared, CommandError> {
-        self.prepare_with_board_check_and_reconcile(project, input, true, reconcile)
+        self.prepare_with_source(self.project.as_ref(), project, input, true, reconcile)
     }
 
-    /// Shared preparation with an optional board size check and a caller-supplied net
-    /// reconciliation step.
-    fn prepare_with_board_check_and_reconcile(
+    /// Prepare `project` against an explicit predecessor `source`, with an optional board size
+    /// check. A whole-project replacement passes `None` so the replaced project's lock guards
+    /// and relations do not constrain the fresh candidate; size checks still compare with the
+    /// open project.
+    fn prepare_with_source(
         &self,
+        source: Option<&Arc<Project>>,
         project: Project,
         input: &board::relations::RelationInput,
         check_board_size: bool,
@@ -13332,14 +13900,13 @@ impl Session {
         use board::relations::{self, RelationStage};
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::Prepare(self.relation_stage));
-        let (mut project, highest) = phase_timing::timed("core", || {
-            Self::prepare_core_from_snapshot(self.project.as_ref(), self.defer_net_reconciliation, project, reconcile)
-        })?;
+        let (mut project, highest) =
+            phase_timing::timed("core", || Self::prepare_core_from_snapshot(source, self.defer_net_reconciliation, project, reconcile))?;
         self.embed_new_model_pins(&mut project);
         // Drop unused pins before certification. Ordinary edits (notably paste) never
         // acquire provenance from coincidental matches in the destination catalog.
         self.libraries.pin_git(self.project.as_deref(), &mut project, false).map_err(CommandError::InvalidParams)?;
-        let previous = self.project.as_deref().filter(|p| p.same_document(&project));
+        let previous = source.map(Arc::as_ref).filter(|p| p.same_document(&project));
         let outer = self.relation_stage == RelationStage::Outer;
         let had_relations = previous.is_some_and(|p| p.board.relations.is_some());
         let disclosure = if outer {
@@ -13505,6 +14072,20 @@ impl Session {
         Ok(())
     }
 
+    /// Publish `project` as a replacement of the open project, prepared without the open project
+    /// as its editing predecessor. Re-importing identical source regenerates the same project
+    /// and record IDs, which `change` would reject against locked items of the replaced
+    /// project. The open snapshot stays in history for Undo, and a failure changes nothing.
+    fn change_replacing(&mut self, project: Project) -> Result<(), CommandError> {
+        if self.relation_capture.is_some() {
+            return self.change(project);
+        }
+        let prepared = self.prepare_with_source(None, project, &board::relations::RelationInput::default(), true, Project::reconcile_nets)?;
+        prepared.disclosure.require_no_decisions()?;
+        self.publish(prepared);
+        Ok(())
+    }
+
     /// Publish an already validated candidate. Metadata-only handlers use the same history
     /// boundary after verifying their own payload; only topology edits prepare connectivity.
     fn publish_prepared_change(&mut self, project: Project, highest: u64) {
@@ -13562,13 +14143,15 @@ impl Session {
         let inspection_summary_cache = self.inspection_summary_cache.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).take();
         let redo = std::mem::take(&mut self.redo);
         let revision = self.revision;
+        let previous_replaced = self.project_replaced;
         let previous = self.project.replace(project);
         let retained = retained_membership_bytes(previous.as_deref(), self.project.as_deref());
-        self.undo.push(HistoryEntry::Project(previous, retained));
+        self.undo.push(HistoryEntry::Project(previous, retained, previous_replaced));
         self.revision = (revision + 1).max(highest);
         if let Err(error) = check(self) {
-            if let Some(HistoryEntry::Project(previous, _)) = self.undo.pop() {
+            if let Some(HistoryEntry::Project(previous, _, replaced)) = self.undo.pop() {
                 self.project = previous;
+                self.project_replaced = replaced;
             }
             self.revision = revision;
             self.redo = redo;
@@ -13579,7 +14162,7 @@ impl Session {
         }
         let refused = std::mem::take(&mut *self.model_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         let previous = match self.undo.last() {
-            Some(HistoryEntry::Project(previous, _)) => previous.as_deref(),
+            Some(HistoryEntry::Project(previous, _, _)) => previous.as_deref(),
             _ => None,
         };
         let notices = part_instances::model_storage::notices(previous, self.project.as_deref(), &refused);
@@ -13628,7 +14211,7 @@ impl Session {
         for stack in [&mut self.undo, &mut self.redo] {
             let mut next = self.project.clone();
             for entry in stack.iter_mut().rev() {
-                if let HistoryEntry::Project(project, retained) = entry {
+                if let HistoryEntry::Project(project, retained, _) = entry {
                     *retained = retained_membership_bytes(project.as_deref(), next.as_deref());
                     next = project.clone();
                 }
@@ -13646,11 +14229,13 @@ impl Session {
                 self.local_history_step = Some(edits::LocalHistoryStep { edit: edit.clone(), forward });
                 to.push(HistoryEntry::Local(edit));
             }
-            Some(HistoryEntry::Project(state, _)) => {
+            Some(HistoryEntry::Project(state, _, replaced)) => {
                 self.update_plan = None;
                 self.setup_preview = None;
                 self.inspection_summary_cache = std::sync::Mutex::new(None);
+                let prior_replaced = self.project_replaced;
                 let prior = std::mem::replace(&mut self.project, state);
+                self.project_replaced = replaced;
                 if let (Some(project), Some(previous)) = (&self.project, &prior)
                     && previous.same_document(project)
                 {
@@ -13658,7 +14243,7 @@ impl Session {
                     self.project = Some(Project::with_assembly_profile_watermarks(project, previous));
                 }
                 let retained = retained_membership_bytes(prior.as_deref(), self.project.as_deref());
-                to.push(HistoryEntry::Project(prior, retained));
+                to.push(HistoryEntry::Project(prior, retained, prior_replaced));
                 self.revision += 1;
             }
             None => {}
@@ -13739,8 +14324,18 @@ fn is_assignment_preview(id: &str, params: &Value) -> bool {
 /// The native item envelope is decoded separately after this outer check.
 fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     let empty = Map::new();
+    let given = check_param_object(command, params, &empty)?;
+    for param in command.params {
+        if let Some(value) = declared_value(command, param, given)? {
+            check_param_value(command, param, value)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_param_object<'a>(command: &Command, params: &'a Value, empty: &'a Map<String, Value>) -> Result<&'a Map<String, Value>, CommandError> {
     let given = match params {
-        Value::Null => &empty,
+        Value::Null => empty,
         Value::Object(o) => o,
         _ => return Err(CommandError::InvalidParams(format!("`{}` takes an object of parameters", command.id))),
     };
@@ -13752,51 +14347,64 @@ fn check_params(command: &Command, params: &Value) -> Result<(), CommandError> {
     if let Some(sheet) = given.get("sheet") {
         sheets::SHEET.kind.validate(sheet).map_err(|message| CommandError::InvalidParams(message.to_owned()))?;
     }
-    for param in command.params {
-        if !param.required && !given.contains_key(param.name) {
-            continue;
-        }
-        let value = given.get(param.name).ok_or_else(|| CommandError::InvalidParams(format!("`{}` needs `{}`", command.id, param.name)))?;
-        if let Some(message) = param.kind.footprint_size_error(value) {
-            return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
-        }
-        let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
-            value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
-        } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
-            board::assembly_profile::integer(value)
-                .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
-                .map(|_| ())
-                .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
-        } else if matches!(param.kind, ParamKind::PinRemaps) {
-            authoring::remap::decode(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::LandPatternInput) {
-            board::land_pattern::deviation::validate_input_value(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
-            board::land_pattern::generate::validate_request_value(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::AnnotationOptions) {
-            annotation::options::parse(value).map(|_| ())
-        } else if matches!(param.kind, ParamKind::AuthoringItem) {
-            // Say why the item does not decode, as saving the same item does (#1955).
-            param.kind.validate(value).map_err(|shape| {
-                serde_json::to_vec(value)
-                    .ok()
-                    .and_then(|bytes| authoring::Item::decode(&bytes).err())
-                    .map_or_else(|| shape.to_owned(), |reason| format!("{shape}: {reason}"))
-            })
-        } else if matches!(param.kind, ParamKind::PartMetadata) {
-            // Name the broken field rule rather than only saying the metadata is invalid.
-            param.kind.validate(value).map_err(|shape| {
-                serde_json::from_value::<schematic::fields::Metadata>(value.clone())
-                    .ok()
-                    .and_then(|metadata| metadata.validate().err())
-                    .unwrap_or_else(|| shape.to_owned())
-            })
-        } else {
-            param.kind.validate(value).map_err(str::to_owned)
-        };
-        checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))?;
+    Ok(given)
+}
+
+fn declared_value<'a>(command: &Command, param: &Param, given: &'a Map<String, Value>) -> Result<Option<&'a Value>, CommandError> {
+    let value = given.get(param.name);
+    if param.required && value.is_none() {
+        return Err(CommandError::InvalidParams(format!("`{}` needs `{}`", command.id, param.name)));
     }
-    Ok(())
+    Ok(value)
+}
+
+fn check_param_value(command: &Command, param: &Param, value: &Value) -> Result<(), CommandError> {
+    if let Some(message) = param.kind.footprint_size_error(value) {
+        return Err(CommandError::InvalidParams(format!("`{}` {message}", param.name)));
+    }
+    let checked = if command.id == library::sources::PREVIEW_PIN_REMAP && param.name == "item" {
+        value.is_object().then_some(()).ok_or_else(|| "Pin remap item must be an object.".into())
+    } else if command.id == library::sources::CHECK_LAND_PATTERN_DEVIATION && param.name == "definition_revision" {
+        board::assembly_profile::integer(value)
+            .filter(|n| (1..=i64::from(u32::MAX)).contains(n))
+            .map(|_| ())
+            .ok_or_else(|| "must be a positive 32-bit revision".to_owned())
+    } else if matches!(param.kind, ParamKind::PinRemaps) {
+        authoring::remap::decode(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::LandPatternInput) {
+        board::land_pattern::deviation::validate_input_value(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::LandPatternFootprint) {
+        board::land_pattern::generate::validate_request_value(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::AnnotationOptions) {
+        annotation::options::parse(value).map(|_| ())
+    } else if matches!(param.kind, ParamKind::FootprintRevisionUpdates) {
+        // A refusal of one update already reads `Update N (part-instance): ...`; report it as
+        // it is, without the parameter name. A refusal of the whole list keeps the name.
+        match library::sources::validate_footprint_revision_updates(value) {
+            Err(library::sources::FootprintRevisionUpdatesRefusal::Update(message)) => return Err(CommandError::InvalidParams(message)),
+            Err(library::sources::FootprintRevisionUpdatesRefusal::List(message)) => Err(message.to_owned()),
+            Ok(()) => Ok(()),
+        }
+    } else if matches!(param.kind, ParamKind::AuthoringItem) {
+        // Say why the item does not decode, as saving the same item does (#1955).
+        param.kind.validate(value).map_err(|shape| {
+            serde_json::to_vec(value)
+                .ok()
+                .and_then(|bytes| authoring::Item::decode(&bytes).err())
+                .map_or_else(|| shape.to_owned(), |reason| format!("{shape}: {reason}"))
+        })
+    } else if matches!(param.kind, ParamKind::PartMetadata) {
+        // Name the broken field rule rather than only saying the metadata is invalid.
+        param.kind.validate(value).map_err(|shape| {
+            serde_json::from_value::<schematic::fields::Metadata>(value.clone())
+                .ok()
+                .and_then(|metadata| metadata.validate().err())
+                .unwrap_or_else(|| shape.to_owned())
+        })
+    } else {
+        param.kind.validate(value).map_err(str::to_owned)
+    };
+    checked.map_err(|message| CommandError::InvalidParams(format!("`{}` {message}", param.name)))
 }
 
 fn name_param(params: &Value) -> Result<String, CommandError> {

@@ -10,7 +10,8 @@
 //! give the same report. Analytic zone fill shares connectivity and spacing checks.
 //! Silkscreen clearance and solder-mask bridge checks use the plotted same-side solder-mask
 //! openings, and the optional minimum solder mask sliver measures the strips of mask left between
-//! those openings.
+//! those openings. Matching groups are checked as `pcb.matching_group_report` evaluates them,
+//! against the same zone fill as the other checks.
 use super::{
     clearance::{BoardGeometry, Object as Item},
     drawing::Drawing,
@@ -96,9 +97,14 @@ impl Cursor {
     }
 
     /// Whether `kind` stores a fixed-size digest tag in the cursor's `items` slot so large
-    /// component item lists never exceed [`MAX_CURSOR_LEN`].
+    /// component item lists, or a matching group member's measured route objects, never exceed
+    /// [`MAX_CURSOR_LEN`]. Each such kind's checker restores the full items before it streams
+    /// findings of that kind; until then the page is marked stale.
     fn is_compact_kind(kind: Kind) -> bool {
-        matches!(kind, Kind::SolderMaskBridge | Kind::JumperNets)
+        matches!(
+            kind,
+            Kind::SolderMaskBridge | Kind::JumperNets | Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked
+        )
     }
 
     /// Whether an oversized ordinary key needs a first pass to recover its full item list.
@@ -343,6 +349,15 @@ pub enum Kind {
     /// A decoupling tie names a part or pin that is gone, or no pads that share a net, or pads
     /// whose distance cannot be measured.
     DecouplingUnavailable,
+    /// A matching group member's routed length is further from the group's target than its
+    /// tolerance allows, as `pcb.matching_group_report` evaluates it.
+    MatchingGroupLength,
+    /// A differential pair member of a matching group has more skew between its sides than the
+    /// group's `max_pair_skew_nm`.
+    MatchingGroupPairSkew,
+    /// A matching group member could not be measured, or the group has no settled target, so
+    /// its lengths were not checked; the message gives the reason.
+    MatchingGroupUnchecked,
     RuleArea,
     /// One internal wire-jumper group (or connected set of overlapping jumper groups) of a placed
     /// footprint has pads on distinct intended nets, so the part itself joins those nets.
@@ -351,7 +366,7 @@ pub enum Kind {
 
 impl Kind {
     /// Every kind in report order.
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 42] = [
         Self::ZoneNetUnavailable,
         Self::ZoneDisconnected,
         Self::ThermalSpokes,
@@ -389,6 +404,9 @@ impl Kind {
         Self::ParallelRunUnavailable,
         Self::DecouplingDistance,
         Self::DecouplingUnavailable,
+        Self::MatchingGroupLength,
+        Self::MatchingGroupPairSkew,
+        Self::MatchingGroupUnchecked,
         Self::RuleArea,
         Self::JumperNets,
     ];
@@ -832,8 +850,9 @@ impl Findings {
         let more = !missing_boundary && end < self.total;
         let next = listed.last().filter(|_| more).map(|(key, violation)| Cursor::boundary(key, violation));
         let total: usize = self.overall_counts.values().sum();
+        let incomplete: Vec<Kind> = self.overall_counts.keys().copied().filter(|kind| kind.is_incomplete()).collect();
         let warnings: usize = self.overall_counts.iter().filter(|(kind, _)| kind.is_incomplete()).map(|(_, n)| n).sum();
-        let (mut waived, stale_waivers) = self.waivers.finish(view, warnings == 0);
+        let (mut waived, stale_waivers) = self.waivers.finish(view, &incomplete);
         let mut violations: Vec<_> = listed.into_iter().map(|(_, violation)| violation).collect();
         for finding in violations.iter_mut().chain(waived.iter_mut().map(|entry| &mut entry.finding)) {
             finding.identify(effective.values);
@@ -1137,10 +1156,10 @@ fn capture_class_rules(
 }
 
 impl BoardView<'_> {
-    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
-    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
-    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
-    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+    /// Validate strictly closed stock for synchronous opt-in operations (whole-board and
+    /// outline-tied plane generation). Bounds the resolver's pairwise work before admitting input,
+    /// including footprint paths.
+    fn validated_closed_outline(self) -> Result<Outline, String> {
         const MAX_PATHS: usize = 128;
         const MAX_VERTICES: usize = 4096;
         const MAX_CONTOURS: usize = 64;
@@ -1199,6 +1218,14 @@ impl BoardView<'_> {
         if stock.is_empty() {
             return Err("Draw a closed Board Outline before generating a full-board zone.".into());
         }
+        Ok(outline)
+    }
+
+    /// Resolve strictly closed stock for a synchronous opt-in operation. Unlike ordinary fill
+    /// and design checks, this operation cannot infer intent from open or meeting boundaries.
+    /// Bound the resolver's pairwise work before admitting input, including footprint paths.
+    pub(super) fn closed_stock_bounds(self) -> Result<[i64; 4], String> {
+        let outline = self.validated_closed_outline()?;
         // Voids are enclosed and cannot widen their aggregate envelope. Each contour carries
         // its exact integer extrema; keep those rather than rounding the kernel's millimetres
         // back to nanometres, which could expand a coordinate past the native limit.
@@ -1208,6 +1235,39 @@ impl BoardView<'_> {
             .map(|polygon| polygon.bounds)
             .reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
             .ok_or_else(|| "The Board Outline has no closed contours.".into())
+    }
+
+    /// Resolve the sole straight closed exterior contour of the board stock, ignoring enclosed
+    /// cutouts (which normal fill clips). Refuses open, curved, self-crossing or multi-exterior
+    /// outlines. Any circular-arc edge, on the exterior or on a cut-out, is refused up front:
+    /// the contour resolver below works on vertices only and would flatten an arc to its chord.
+    pub(super) fn closed_stock_exterior(self) -> Result<Vec<Point>, String> {
+        const CURVED: &str = "An outline-tied or pulled-back plane needs a Board Outline of straight edges; curved Board Outline edges, including circular cut-outs, are not supported. Replace the arcs with straight segments, break the outline tie, or draw an ordinary zone.";
+        // Footprint-owned outline paths carry no arcs, so the authored drawings decide this.
+        if self.authored_outline().iter().any(|drawing| !drawing.arcs.is_empty()) {
+            return Err(CURVED.into());
+        }
+        let outline = self.validated_closed_outline()?;
+        if outline.polygons.iter().any(|polygon| polygon.curved) {
+            return Err(CURVED.into());
+        }
+        let paths: Vec<_> = outline
+            .polygons
+            .iter()
+            .map(|polygon| pcbcraft_geometry::substrate::OutlinePath {
+                points: polygon.edges.iter().map(|edge| pcbcraft_geometry::substrate::BoardPoint([edge.start().x_nm, edge.start().y_nm])).collect(),
+                closed: true,
+            })
+            .collect();
+        let exteriors = pcbcraft_geometry::substrate::outline_exteriors(&paths).map_err(|error| format!("Invalid Board Outline: {error}"))?;
+        match exteriors.as_slice() {
+            [] => Err("Draw a closed Board Outline before generating a full-board zone.".into()),
+            [sole] => Ok(sole.iter().map(|&pcbcraft_geometry::substrate::BoardPoint([x_nm, y_nm])| Point { x_nm, y_nm }).collect()),
+            _ => Err(
+                "The Board Outline has multiple separate exteriors. An outline-tied or pulled-back plane requires a single closed exterior contour."
+                    .into(),
+            ),
+        }
     }
 
     /// Native and isolated browser zone diagnostics share the same stable finding mapping.
@@ -1323,6 +1383,37 @@ impl BoardView<'_> {
         found.finish(self, effective.clone(), None)
     }
 
+    /// Stream the board's matching group findings into `found`, measured against the checker's
+    /// zone `fill` (`None`: no completed fill, so zones take part by their authored outlines).
+    /// See [`Self::push_matching_group_findings`].
+    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
+        if let Some(evaluation) = self.matching_group_evaluation(fill) {
+            Self::push_matching_group_findings(&evaluation, found);
+        }
+    }
+
+    /// Stream the findings of an `evaluation` of this board's matching groups into `found`.
+    /// A page continuing after a matching group finding names it by a compact cursor; before
+    /// any finding is pushed, the full item tie-breaker is restored from the finding whose
+    /// kind, position and digest match, which also clears the page's stale mark. When no
+    /// finding matches, the findings changed and the page stays stale.
+    fn push_matching_group_findings(evaluation: &super::matching_groups::findings::Evaluation<'_>, found: &mut Findings) {
+        let matching = |kind: Kind| matches!(kind, Kind::MatchingGroupLength | Kind::MatchingGroupPairSkew | Kind::MatchingGroupUnchecked);
+        if found.stale_compact && found.page.after.as_ref().is_some_and(|after| matching(after.0.0)) {
+            evaluation.for_each_finding(&mut |violation: Violation| {
+                if found.stale_compact
+                    && let Some(after) = &mut found.page.after
+                    && (after.0.0, after.0.1, after.0.2) == (violation.kind, violation.at.x_nm, violation.at.y_nm)
+                    && after.0.3 == Cursor::compact_tag(&violation)
+                {
+                    after.0.3 = violation.items;
+                    found.stale_compact = false;
+                }
+            });
+        }
+        evaluation.for_each_finding(&mut |violation: Violation| found.push(violation));
+    }
+
     /// Sync and incremental checks retain identical request provenance and object policy.
     /// Every finding is computed and counted; only `page` of the canonical order is listed.
     pub(super) fn check_design_resolved(self, effective: super::rules::Effective, page: Page) -> Report {
@@ -1394,6 +1485,7 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
+        self.check_matching_groups(fill, &mut found);
 
         if let Some(page) = found.replay() {
             return self.check_filtered(effective, page, found.filter);
