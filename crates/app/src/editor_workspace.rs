@@ -2211,6 +2211,7 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         let mut compare_focus = None;
         if board && board_panel.is_some() {
+            use crate::workspace_panels::POURS;
             use pcbcraft_chrome::workspace::panels::Position;
             let mut drc_area = area;
             let right_panels: Vec<Rect> = slot_panels
@@ -2219,9 +2220,10 @@ impl PcbApp {
                 .filter(|(panel, rect)| panel.position() == Position::Right && rect.is_positive())
                 .map(|(_, rect)| rect)
                 .collect();
+            let pours_on_right = slot_panels[POURS].position() == Position::Right && cards[POURS].is_positive();
             if let Some(bottom) = right_panels.iter().map(|rect| rect.bottom()).reduce(f32::max) {
                 let below_top = bottom + if compact { 0. } else { 8. };
-                if area.bottom() - below_top >= 220.0 {
+                if !pours_on_right || area.bottom() - below_top >= 220.0 {
                     drc_area.min.y = below_top;
                 } else if let Some(right_edge) = right_panels.iter().map(|rect| rect.left()).reduce(f32::min) {
                     let beside_right = right_edge - if compact { 0. } else { 8. };
