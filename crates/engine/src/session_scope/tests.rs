@@ -203,6 +203,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | crate::schematic::overlaps::CHECK
             | sheets::page::LIST_TEMPLATES
             | netlist::EXPORT_NETLIST

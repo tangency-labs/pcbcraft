@@ -409,6 +409,30 @@ fn a_waiver_accepts_the_compared_voltages() {
     assert_eq!(higher.stale_waivers[0].status, erc::waivers::Stale::Changed);
 }
 
+/// The power tree lists the findings of this rule and nothing else: none without a rule, the same
+/// values as the check with one, and none once the finding is waived.
+#[test]
+fn the_power_tree_lists_the_unwaived_findings() {
+    let mut session = session();
+    let part = place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    let tree = |session: &Session| session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+
+    apply(&mut session, SET, rules(50)).unwrap();
+    let (listed, checked) = (tree(&session), report(&session));
+    assert_eq!((listed.summary.voltage_warnings, listed.voltage_warnings.len()), (1, 1));
+    let (warning, finding) = (&listed.voltage_warnings[0], &checked.findings[0]);
+    assert_eq!((&warning.component, warning.severity, &warning.key), (&part, "warning", &finding.key));
+    assert_eq!([&warning.rating_volts, &warning.limit_volts, &warning.applied_volts], ["6.3", "3.15", "5"]);
+    assert_eq!((&warning.nets, &warning.message), (&finding.nets, &finding.message));
+    assert_eq!(serde_json::to_vec(&listed).unwrap(), serde_json::to_vec(&tree(&session)).unwrap());
+
+    let key = finding.key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+}
+
 /// A part over its limit keeps the pair of nets it could not compare, so a waiver of the finding
 /// does not hide that the part was only partly checked. Without a voltage over the limit, the
 /// unknown pair leaves the part unchecked as before.

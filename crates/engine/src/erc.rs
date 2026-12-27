@@ -30,6 +30,7 @@ pub mod hierarchy_pairing;
 pub mod multiply_driven;
 mod net_pins;
 pub mod pin_conflict;
+pub mod power_tree;
 pub mod undriven_input;
 pub mod voltage_rating;
 pub mod waivers;
