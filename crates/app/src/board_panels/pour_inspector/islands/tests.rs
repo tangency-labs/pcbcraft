@@ -1613,8 +1613,8 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
     h.set_size(egui::vec2(1280.0, 820.0));
     h.run();
 
-    // Expand the board outline so a 100 mm wide floating copper patch (4.0 pt wide at MIN_ZOOM = 0.005)
-    // stays completely inside the board and clear of all pads.
+    // Expand the board outline so a 100 mm x 100 mm floating copper patch (4.0 x 4.0 pt at
+    // MIN_ZOOM = 0.005) stays completely inside the board and clear of all pads.
     let (front, outline_drawing, zone_id) = {
         let p = h.state().session.project().unwrap();
         let b = p.board_target().unwrap();
@@ -1631,7 +1631,7 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
             pcbcraft_engine::board::drawing::SET_DRAWING,
             &json!({
                 "drawing": outline_drawing,
-                "points": rect_mm(-10, 140, -10, 60),
+                "points": rect_mm(-10, 140, -10, 140),
                 "closed": true,
                 "expected_revision": rev
             }),
@@ -1644,7 +1644,7 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
             SET_ZONE,
             &json!({
                 "zone": zone_id,
-                "points": rect_mm(20, 120, 20, 40),
+                "points": rect_mm(20, 120, 20, 120),
                 "holes": [],
                 "options": Options { connection: Connection::Solid, priority: 2, ..Options::default() },
                 "expected_revision": rev
@@ -1770,26 +1770,26 @@ fn thin_positive_strip_defers_100mm_island_and_marker_until_widened_normal_and_m
     }
     for mirrored in [false, true] {
         h.state_mut().views.active.camera.set_mirrored(mirrored);
-        let (mut lo, mut hi) = (400.0_f32, 1600.0_f32);
+        let (mut lo, mut hi) = (400.0_f32, 900.0_f32);
         let mut strip_uncovered = egui::Rect::NOTHING;
         for _ in 0..14 {
             let mid = (lo + hi) * 0.5;
-            h.set_size(egui::vec2(mid, 820.0));
+            h.set_size(egui::vec2(720.0, mid));
             h.run();
             let strip_canvas = h.state().views.active.camera.painted_rect().expect("strip canvas");
             strip_uncovered = pcbcraft_chrome::workspace::catalog::uncovered(strip_canvas, &h.state().views.active.canvas_cards);
-            if strip_uncovered.is_positive() && strip_uncovered.width() <= 3.0 {
+            if strip_uncovered.is_positive() && strip_uncovered.height() <= 3.0 {
                 break;
             }
-            if strip_uncovered.width() < 2.0 {
+            if strip_uncovered.height() < 2.0 {
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
         assert!(
-            strip_uncovered.is_positive() && strip_uncovered.width() <= 3.0,
-            "expected a positive ~2-point clear strip beside Pour Inspector, got {strip_uncovered:?} (cards={:?})",
+            strip_uncovered.is_positive() && strip_uncovered.height() <= 3.0,
+            "expected a positive ~2-point clear strip below Pour Inspector, got {strip_uncovered:?} (cards={:?})",
             h.state().views.active.canvas_cards
         );
 
