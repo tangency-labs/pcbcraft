@@ -1906,9 +1906,10 @@ fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_in_every_mode() {
     let placed = view(&s);
     let lead = placed.footprints().next().unwrap().pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
     const VIA: i64 = 400_000;
-    // The member pad sits 1 mm from the footprint and the bridge spans ±0.9 mm, so the via overlaps it.
-    let bridge = (0..q.objects().len()).find(|&index| q.is_tie_bridge(index)).unwrap();
-    assert!(Contour::capsule(lead, lead, VIA as f64 / 2.).gap(&q.objects()[bridge].contour) < 0.);
+    // The member pad sits 1 mm from the footprint and its bridge spans ±0.9 mm, so the via overlaps
+    // it. The fixture's definition is placed more than once, so look for this footprint's bridge.
+    let via = Contour::capsule(lead, lead, VIA as f64 / 2.);
+    assert!((0..q.objects().len()).any(|index| q.is_tie_bridge(index) && via.gap(&q.objects()[index].contour) < 0.));
     let target = p(lead.x_nm, lead.y_nm + 3_000_000);
     for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
         let mut req = request(&s, lead, target);
