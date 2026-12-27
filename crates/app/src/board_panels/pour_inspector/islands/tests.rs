@@ -239,7 +239,7 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
     let _ = clean.get_by_label_contains("0 flagged");
 
     // Long virtualized list: 300 entries render only visible rows inside show_rows.
-    let (mut h, front, _, _) = mixed_multilayer_board();
+    let (h, front, _, _) = mixed_multilayer_board();
     let target = h.state().session.project().unwrap().board_target().unwrap();
     let (identity, _) = h.state().session.project().unwrap().board_view(target).unwrap().completed_zone_fill_identity().unwrap();
     let authority = FillAuthority {
@@ -277,12 +277,11 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
             location: Point { x_nm: 500_000, y_nm: 750_000 },
         })
         .collect();
-    let mut rendered_rows = 0usize;
     let mut vh = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(360.0, 220.0)).build_ui_state(
-        |ui, entries: &mut Vec<IslandReviewEntry>| {
-            rendered_rows = 0;
+        |ui, (entries, rendered_rows): &mut (Vec<IslandReviewEntry>, usize)| {
+            *rendered_rows = 0;
             egui::ScrollArea::vertical().max_height(160.0).show_rows(ui, pcbcraft_chrome::pour_inspector::ISLAND_ROW_HEIGHT, entries.len(), |ui, range| {
-                rendered_rows = range.len();
+                *rendered_rows = range.len();
                 for idx in range {
                     let e = &entries[idx];
                     let _ = pcbcraft_chrome::pour_inspector::island_row(
@@ -306,9 +305,10 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
                 }
             });
         },
-        long_entries,
+        (long_entries, 0usize),
     );
     vh.run();
+    let rendered_rows = vh.state().1;
     assert!(rendered_rows > 0 && rendered_rows < 20, "virtualized scroll area must bound rendered rows, got {rendered_rows}");
 }
 

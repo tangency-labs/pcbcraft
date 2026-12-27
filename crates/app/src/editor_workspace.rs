@@ -2236,7 +2236,7 @@ impl PcbApp {
             }
             let has_zones = self
                 .session
-                .snapshot()
+                .project()
                 .and_then(|project| target.and_then(|t| project.board_view(t)))
                 .is_some_and(|board| !board.zones().is_empty());
             let drc_action = {
