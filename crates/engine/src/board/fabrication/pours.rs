@@ -318,7 +318,7 @@ impl Pours {
                 )
             };
             for island in &zone.islands {
-                outline_guard.check(&island.region).map_err(&refuse)?;
+                outline_guard.check(&island.region).map_err(refuse)?;
                 let contours = island_contours(&island.region, frame, &mut pours.stats).map_err(|mut refusal| {
                     let authored = view.zones().iter().find(|authored| authored.id == zone.id);
                     refusal.reason += authored.map_or("", |authored| min_width_advice(authored.options.min_width_nm));
@@ -993,8 +993,9 @@ fn separated(loops: &[Vec<Segment>], cut_ins: impl Iterator<Item = (Vertex, Vert
             let (gap, at) = gap(&parts[i], &parts[j]);
             if gap < MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz {
                 let reason = format!(
-                    "Two of its edges that do not meet are {gap:.0} nm apart. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm and still requires 1 µm between them, so they need {:.0} nm.",
-                    MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz
+                    "Two of its edges that do not meet are {} nm apart. Gerber §4.14.2 lets processing move each coordinate by 0.5 µm and still requires 1 µm between them, so they need {} nm.",
+                    crate::board::gap_text::whole_nm(gap),
+                    crate::board::gap_text::whole_nm_up(MIN_SEPARATION_NM + parts[i].fuzz + parts[j].fuzz)
                 );
                 return Err(Refusal::at(reason, at));
             }

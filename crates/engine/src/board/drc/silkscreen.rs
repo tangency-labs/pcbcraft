@@ -480,7 +480,8 @@ fn compare(opening: &Shape, clearance: f64, side: usize, ink: &str, stroke: &Con
     }
     listed.insert(Arc::clone(&opening.item));
     let face = if side == 0 { "Front" } else { "Back" };
-    let message = format!("{face} silkscreen to solder-mask opening: {:.3} mm, required {:.3} mm", gap.max(0.) * 1e-6, clearance * 1e-6);
+    let (shown, required) = crate::board::gap_text::gap_and_rule_mm(gap.max(0.), clearance);
+    let message = format!("{face} silkscreen to solder-mask opening: {shown}, required {required}");
     Some(Violation {
         origin: super::Origin::Standard,
         kind: Kind::SilkscreenClearance,

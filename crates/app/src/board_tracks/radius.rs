@@ -168,12 +168,21 @@ pub(super) struct Input<'a> {
     pub enabled: bool,
     /// An unrelated nonmodal popup owns pointer input while this view keeps authority.
     pub popup_suspended: bool,
+    pub connectivity: Option<&'a Connectivity>,
+    pub per_net_remove_loops: bool,
 }
 
 /// Capture each click against one revision and layer. Pointer changes coalesce on the existing
 /// preparation queue; blocked clicks retain the draft so the user can move to a clear sweep.
-pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    state: &mut State,
+    input: Input<'_>,
+    routing: RoutingPreferences,
+) -> Interaction {
+    let Input { view, active, hidden, source, enabled, popup_suspended, .. } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if !can_route(view, active, hidden) {
         state.cancel();
@@ -181,7 +190,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     if state.radius.guided {
-        return guided::interact(ui, response, camera, state, input);
+        return guided::interact(ui, response, camera, state, input, routing);
     }
     if state.radius.start.as_ref().is_some_and(|(old, layer, _)| Some(*old) != source || Some(layer.as_str()) != active)
         || active.is_none_or(|layer| hidden.contains(layer))
@@ -193,7 +202,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
     // Opening a routing-settings choice suspends canvas input without discarding the start
     // and tangent. The host cancels pending work while modal operations own the view.
     if !enabled {
-        if !popup_suspended || !state.preparation.committing() {
+        if !state.preparation.is_last_route_commit(source) && (!popup_suspended || !state.preparation.committing()) {
             state.preparation.cancel();
         }
         return out;
@@ -207,7 +216,8 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     let (Some(source), Some(layer), Some(pointer)) = (source, active, response.hover_pos()) else { return out };
-    let point = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), state.radius.start.is_none()).0;
+    let point =
+        route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), state.radius.start.is_none(), None, None).point;
     let clicked = response.clicked_by(PointerButton::Primary);
     let Some((captured, start_layer, start)) = state.radius.start.clone() else {
         if clicked {
@@ -447,7 +457,17 @@ mod tests {
                         &response,
                         &Camera::default(),
                         &mut state,
-                        Input { view: board, active: Some(&layer), hidden: &hidden, source: Some(captured), enabled: false, popup_suspended: popup },
+                        Input {
+                            view: board,
+                            active: Some(&layer),
+                            hidden: &hidden,
+                            source: Some(captured),
+                            enabled: false,
+                            popup_suspended: popup,
+                            connectivity: None,
+                            per_net_remove_loops: false,
+                        },
+                        RoutingPreferences::default(),
                     );
                 });
                 output.textures_delta.clear();

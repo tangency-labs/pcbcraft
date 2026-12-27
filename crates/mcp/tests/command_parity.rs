@@ -963,6 +963,16 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.board_mass", Payload("mass"), json!({"board":board,"laminate_density_kg_m3":1900})),
         ],
     );
+    let mut routed = Session::default();
+    routed.execute("project.new", &json!({"create_board":true})).unwrap();
+    let ra = seed(&mut routed, "schematic.place_resistor", json!({"x_nm":0,"y_nm":0}))["project"]["schematic"]["symbols"][0]["id"].clone();
+    let rb = seed(&mut routed, "schematic.place_resistor", json!({"x_nm":25_400_000,"y_nm":0}))["project"]["schematic"]["symbols"][1]["id"].clone();
+    let r_net = seed(&mut routed, "schematic.connect_pins", json!({"from":{"symbol":ra,"terminal":"1"},"to":{"symbol":rb,"terminal":"1"}}));
+    let r_setup = seed(&mut routed, "pcb.initialize_board_setup", json!({"copper_layers":2}));
+    let r_board = &r_setup["project"]["boards"][0]["id"];
+    let r_reg = routed.project().unwrap().inspect_net_registry().unwrap();
+    let r_target = json!({"kind":"persistent","project":r_net["project"]["id"],"scope":r_reg["scope"],"net":r_reg["nets"][0]["id"]});
+    coverage.run(&routed, &[("pcb.solve_routed_net", Payload("routed_impedance"), json!({"board":r_board,"target":r_target}))]);
     let layers = state["project"]["boards"][0]["layers"].as_array().unwrap();
     let outline = &layers.iter().find(|l| l["purpose"] == "outline").unwrap()["id"];
     let copper = &layers.iter().find(|l| l["purpose"] == "copper").unwrap()["id"];
@@ -1030,6 +1040,8 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.export_fabrication_drawing", Payload("file"), json!({})),
             ("pcb.export_ipc2581", Payload("ipc2581"), json!({})),
             ("pcb.export_specctra_dsn", Payload("specctra_dsn"), json!({})),
+            ("pcb.export_easyeda_pro", Payload("easyeda_pro"), json!({})),
+            ("schematic.export_easyeda_pro", Payload("easyeda_pro_schematic"), json!({})),
             (
                 "pcb.check_capability",
                 Payload("capability_check"),
@@ -1205,7 +1217,7 @@ fn bus_selection_cases(coverage: &mut Coverage) {
         .run(&s, &[("pcb.resolve_bus_connections", Payload("members"), json!({"board":board,"bus":{"name":"D[0..1]"},"expected_revision":null}))]);
 }
 
-/// Fill the assignment and placement cases without relying on any installed library source.
+/// Check assignment and placement parity, including one-step array undo, without an installed library source.
 fn placement_cases(coverage: &mut Coverage) {
     let mut s = Session::default();
     s.execute("project.new", &json!({"create_board":true})).unwrap();
@@ -1252,6 +1264,17 @@ fn placement_cases(coverage: &mut Coverage) {
     );
     let circle = json!({"footprints":footprints,"center":{"x_nm":0,"y_nm":0},"radius_nm":20_000_000,"facing":"center","expected_revision":null});
     coverage.run(&s, &[("pcb.arrange_on_circle", EditWith(&["dragged_tracks", "courtyard_overlaps", "placement"]), circle)]);
+    let array = json!({
+        "footprints":[footprints[0]],
+        "kind":"grid",
+        "rows":2,
+        "columns":3,
+        "column_pitch_nm":5_080_000,
+        "row_pitch_nm":2_540_000,
+        "anchor":"top_left",
+        "expected_revision":null
+    });
+    coverage.run(&s, &[("pcb.place_footprint_array", EditWith(&["courtyard_overlaps", "placement"]), array)]);
 
     // Two footprints stacked at one point put each reference over the other's pads and
     // reference, so tidying them moves at least one reference.
@@ -1342,7 +1365,10 @@ fn replication_cases(coverage: &mut Coverage) {
     probed.open_snapshot(s.snapshot().unwrap());
     seed(&mut probed, "pcb.initialize_board_setup", json!({"copper_layers":2,"resolve_existing_footprints":true}));
     let choose = json!({"purpose":"fabrication","side":"top","spacing_nm":100_000,"land_nm":100_000,"expected_revision":null});
-    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose)]);
+    coverage.run(&probed, &[("pcb.choose_test_points", EditReport("test_points"), choose.clone())]);
+    seed(&mut probed, "pcb.choose_test_points", choose);
+    let board = probed.project().unwrap().board_target().unwrap().board;
+    coverage.run(&probed, &[("pcb.export_test_point_plot", Payload("file"), json!({"board":board,"purpose":"fabrication"}))]);
     let params = json!({"footprints":[footprints[0], footprints[1]]});
     let expected = s.execute("pcb.match_block_targets", &params).unwrap();
     assert_eq!(expected["block"]["targets"].as_array().unwrap().len(), 1);
@@ -1700,7 +1726,14 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
     ("no paired polarized footprint with an orientation finding", &["pcb.check_assembly"]),
     (
         "headless-only commands: omitted from live discovery and refused by live editors",
-        &["library.check", "project.import_altium_schematic", "project.import_kicad_schematic", "schematic.capture_block", "schematic.insert_block"],
+        &[
+            "library.check",
+            "project.import_altium_schematic",
+            "project.import_easyeda_board",
+            "project.import_kicad_schematic",
+            "schematic.capture_block",
+            "schematic.insert_block",
+        ],
     ),
     ("no paired group reflection with mirror-specific state assertions", &["schematic.mirror_items"]),
     (
@@ -1725,6 +1758,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.analyze_track_capacity",
             "pcb.analyze_voltage_drop",
             "pcb.apply_footprint_revision",
+            "pcb.apply_footprint_revisions",
             "pcb.apply_relation_preview",
             "pcb.cancel_relation_preview",
             "pcb.check_fabrication_connectivity",
@@ -1740,6 +1774,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "pcb.measure_routes",
             "pcb.merge_tracks",
             "pcb.place_near_pad",
+            "pcb.placement_forces",
             "pcb.placement_report",
             "pcb.preview_relation",
             "pcb.refill_zones",

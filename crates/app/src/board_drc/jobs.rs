@@ -131,6 +131,30 @@ impl Work for pcbcraft_engine::board::model_states::Job {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::impedance::RoutedImpedanceJob {
+    type Output = pcbcraft_engine::board::impedance::RoutedImpedanceReport;
+    type Source = CheckSource;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Prepare geometry once, then solve one segment group per step.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    /// Propagate worker failures separately from cancellation.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        self.take_report()
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
     type Source = CheckSource;
@@ -685,6 +709,9 @@ mod incremental {
 
 #[cfg(target_arch = "wasm32")]
 mod browser_worker;
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+pub(crate) use native::WorkerSlot;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
@@ -697,10 +724,10 @@ mod native {
     #[cfg(test)]
     pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
     pub(super) static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-    struct WorkerSlot;
+    pub(crate) struct WorkerSlot;
     impl WorkerSlot {
         /// Refuse excess work immediately rather than allocating another worker thread.
-        fn acquire() -> Option<Self> {
+        pub(crate) fn acquire() -> Option<Self> {
             let mut active = ACTIVE_WORKERS.load(Ordering::Acquire);
             loop {
                 if active >= 2 {
