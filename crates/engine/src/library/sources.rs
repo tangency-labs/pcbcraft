@@ -28,7 +28,14 @@ use std::{
 pub(crate) use updates::adopt::Preview as AdoptionPreview;
 pub use updates::adopt::{AdoptionJob, AdoptionPreparation, PreparedAdoption, WORK_BUDGET};
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
-pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
+pub use updates::adoption::{
+    APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, FootprintRevisionJob, MAX_FOOTPRINT_REVISIONS, PreparedFootprintRevision,
+    is_footprint_revision,
+};
+pub(crate) use updates::adoption::{
+    BATCH_COMMAND as FOOTPRINT_REVISIONS_COMMAND, UpdatesRefusal as FootprintRevisionUpdatesRefusal,
+    updates_schema as footprint_revision_updates_schema, validate_updates as validate_footprint_revision_updates,
+};
 
 /// Maximum files in a source, including its manifest.
 pub const MAX_FILES: usize = 8192;
@@ -957,7 +964,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring and paste area-ratio findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
