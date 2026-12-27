@@ -1323,7 +1323,8 @@ impl Drc {
                 }
                 if scroll_to.is_some() {
                     if let Some(row_rect) = shown.inner {
-                        let target = if vertically_visible(row_rect, shown.inner_rect) { row_rect } else { shown.inner_rect };
+                        let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
+                        let target = if inner_fits || !vertically_visible(row_rect, shown.inner_rect) { shown.inner_rect } else { row_rect };
                         if !vertically_visible(target, outer_clip) {
                             ui.scroll_to_rect(target, Some(egui::Align::Center));
                         }
@@ -1331,12 +1332,14 @@ impl Drc {
                 } else if let Some(mut reveal) = self.reveal {
                     if let Some(row_rect) = shown.inner {
                         let inner_ok = vertically_visible(row_rect, shown.inner_rect);
-                        let outer_ok = vertically_visible(row_rect, outer_clip.intersect(shown.inner_rect));
+                        let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
+                        let outer_ok = vertically_visible(row_rect, outer_clip.intersect(shown.inner_rect))
+                            && (!inner_fits || vertically_visible(shown.inner_rect, outer_clip));
                         if inner_ok && outer_ok {
                             self.reveal = None;
                         } else {
                             reveal.scroll_inner = !inner_ok;
-                            let target = if inner_ok { row_rect } else { shown.inner_rect };
+                            let target = if inner_fits || !inner_ok { shown.inner_rect } else { row_rect };
                             if !vertically_visible(target, outer_clip) {
                                 ui.scroll_to_rect(target, Some(egui::Align::Center));
                             }

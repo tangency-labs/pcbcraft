@@ -3865,12 +3865,12 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     assert_ne!(first_text, last_text);
     assert_eq!(h.state().views.active.board.drc.focused(), None);
 
-    let fold_rings = |h: &mut Harness<'_, PcbApp>| {
+    let fold_rings = |h: &mut Harness<'_, PcbApp>, context: &str| {
         h.get_by_label(heading).scroll_to_me();
         h.run();
         click(h, heading);
-        assert!(h.query_by_label(&first_text).is_none());
-        assert!(h.query_by_label(&last_text).is_none());
+        assert!(h.query_by_label(&first_text).is_none(), "{context}: first via row still visible after folding");
+        assert!(h.query_by_label(&last_text).is_none(), "{context}: last via row still visible after folding");
     };
     let assert_row_painted = |h: &Harness<'_, PcbApp>, expected: &str, context: &str| {
         let drc_rect = h.state().views.active.board.drc.rect;
@@ -3885,7 +3885,7 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     };
 
     // 1. From no focus with the group folded, step forward to the first via finding.
-    fold_rings(&mut h);
+    fold_rings(&mut h, "initial fold");
     h.key_press(Key::F3);
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
@@ -3896,14 +3896,14 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
     h.run();
     assert!(h.query_by_label_contains("hidden layer(s)").is_none());
-    fold_rings(&mut h);
+    fold_rings(&mut h, "fold before deep step");
     h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
     h.run();
     assert_eq!(h.state().views.active.board.drc.focused(), Some(last_index));
     assert_row_painted(&h, &last_text, "step backward into deep via");
 
     // 3. A subsequent manual fold stays closed across later frames without losing focus.
-    fold_rings(&mut h);
+    fold_rings(&mut h, "manual fold after navigation");
     for _ in 0..4 {
         h.step();
     }
@@ -3919,7 +3919,7 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     assert_row_painted(&h, &last_text, "rerun restoration");
 
     // 5. Folding manually after rerun also stays closed across later frames.
-    fold_rings(&mut h);
+    fold_rings(&mut h, "manual fold after rerun");
     for _ in 0..4 {
         h.step();
     }
