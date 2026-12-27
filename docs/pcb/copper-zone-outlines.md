@@ -520,6 +520,43 @@ The Pour Inspector has its own panel, so Properties stays visible while it is op
 the right above Selection filters by default, and can dock left or float. Drag its edge to
 make it wider, or float it and drag its edges to resize it; the overview grows with the panel.
 
+### Reviewing disconnected islands
+
+Below the whole-pour table, the Pour Inspector shows counts and an expandable read-only
+**Island review** built from the exact current-fill connectivity classification used to mark
+retained copper on the 2D canvas. It never recalculates connectivity from zone outlines,
+direct contact counts or mesh proximity.
+
+- **Classification & contacts**: Lists **Floating**, **Split**, **Unanchored** and **Unknown**
+  retained patches with their net, copper layer, pour label, status, plain-English reason,
+  exact area, a verified coordinate strictly on retained copper (never the center of a cutout
+  or void), and direct versus indirect pad/via contact counts. Retained patches that reach the
+  net's reference group indirectly through tracks, arcs or overlapping copper are distinguished
+  from genuinely isolated material and are not flagged.
+- **Deterministic order & virtualization**: Rows are ordered deterministically by copper stack
+  layer, pour priority and UUID, and island position, and rendered through a virtualized scroll
+  area so long lists remain bounded. Each island target is bound to its exact fill result;
+  pending, failed, stale, canceled or removed fills, same-revision refills, edits, undo, redo
+  and board switches invalidate prior targets rather than jumping to stale geometry or implying
+  zero problems.
+- **Framing, stepping & keyboard behavior**: Click or keyboard-activate any island row, or use
+  **Previous** / **Next** (or Up/Down while an island review control has focus), to step once
+  through every affected patch in either direction before wrapping. Whole-pour Up/Down stepping
+  stays unchanged when stepping the pour table. Activation switches the active copper layer and
+  frames and highlights just that single patch—including in mirrored **Bottom view** and narrow
+  viewports (where a deferred frame queues with a clear cue until panels clear)—without editing
+  the board, changing selection or unhiding hidden layers (a hidden-layer cue is shown instead).
+  Keys are never intercepted while another field, popup or canvas tool owns input, leaving you
+  free to place stitching vias manually.
+- **Optional DRC card warnings**: Inside the **DRC** card, **Pour island warnings (supplemental)**
+  is off by default. Opting in shows the current count and the same review list alongside a DRC
+  check only when the board, revision and fill authority match. The section is clearly labeled
+  as supplemental review, not a native DRC violation, and leaves the DRC report schema, native
+  counts, pass status, filters, cursors, waivers, ordinary finding shortcuts and ratsnest
+  unchanged.
+
+![Pour island review in wide and narrow layouts](island-review-layouts.svg)
+
 ### Fill geometry
 
 Pass `geometry: true` to `pcb.inspect_zone_fill` to read where the copper is.

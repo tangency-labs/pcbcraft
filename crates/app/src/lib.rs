@@ -2480,6 +2480,7 @@ impl PcbApp {
         if view.camera.request_frame(bounds) {
             if view.workspace == Workspace::Board {
                 view.board.drc.clear_deferred_frame_hint();
+                view.board.pour_inspector.clear_deferred_frame_hint();
             }
             ctx.request_repaint();
         }
@@ -2682,6 +2683,10 @@ impl PcbApp {
                             &self.session,
                             self.views.active.camera.has_pending_frame(),
                         ) {
+                            ui.label(dim(hint));
+                        } else if let Some(hint) =
+                            self.views.active.board.pour_inspector.collapsed_focus_hint(self.views.active.camera.has_pending_frame())
+                        {
                             ui.label(dim(hint));
                         }
                     }
@@ -4809,6 +4814,10 @@ impl PcbApp {
             if had_deferred && !view.board.drc.has_deferred_frame_hint() {
                 view.cancel_board_pending_frame();
             }
+            let pi_opening = self.session.history_root_revision();
+            let pi_revision = self.session.revision();
+            let pi_board = view.board.target.and_then(|target| self.session.project()?.board_view(target));
+            view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, pi_opening, pi_revision, pi_board);
         }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();

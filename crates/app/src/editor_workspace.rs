@@ -2231,7 +2231,27 @@ impl PcbApp {
             ) {
                 ui.ctx().request_repaint();
             }
-            match self.views.active.board.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view) {
+            if self.views.active.board.drc.open {
+                self.refresh_pour_island_review();
+            }
+            let has_zones = self
+                .session
+                .snapshot()
+                .and_then(|project| target.and_then(|t| project.board_view(t)))
+                .is_some_and(|board| !board.zones().is_empty());
+            let drc_action = {
+                let board_state = &mut self.views.active.board;
+                let pour_islands = crate::board_drc::PourIslandWarnings {
+                    has_zones,
+                    fill_state: board_state.pour_inspector.fill_state(),
+                    authority: board_state.pour_inspector.current_authority(),
+                    counts: board_state.pour_inspector.island_counts(),
+                    entries: board_state.pour_inspector.island_entries(),
+                    focused: board_state.pour_inspector.focused_island.as_ref(),
+                };
+                board_state.drc.show(ui, drc_area, &self.session, target, self.preferences.units, view, pour_islands)
+            };
+            match drc_action {
                 crate::board_drc::Action::Focus { at, board, index } => {
                     self.focus_drc_finding(at, board, index);
                     self.repaint_editors(ui.ctx());
@@ -2243,6 +2263,11 @@ impl PcbApp {
                     let deferred = self.views.active.board.target == Some(board) && self.views.active.camera.has_pending_frame();
                     self.views.active.board.drc.set_deferred_frame_hint(deferred);
                     self.repaint_editors(ui.ctx());
+                }
+                crate::board_drc::Action::FocusPourIsland(island_target) => {
+                    if self.focus_pour_island(island_target, true) {
+                        self.repaint_editors(ui.ctx());
+                    }
                 }
                 crate::board_drc::Action::Waive { index } => self.open_waive(index),
                 crate::board_drc::Action::RemoveWaiver { board, waiver } => self.remove_waiver(board, waiver),
@@ -2459,14 +2484,22 @@ impl PcbApp {
                 }
                 pcbcraft_chrome::automation::region(ui, format!("canvas:{}", id.0), uncovered, matches!(self.dialog, Dialog::None));
                 if self.views.view(id).is_some_and(|view| view.workspace == Workspace::Board) {
+                    let snapshot = self.session.snapshot();
+                    let opening = self.session.history_root_revision();
+                    let revision = self.session.revision();
                     if let Some(view) = self.views.view_mut(id) {
                         let invalidated = view.board.drc.invalidate_stale_deferred_frame(&self.session, view.board.target);
                         if invalidated {
                             view.cancel_board_pending_frame();
                         }
+                        let board_view = snapshot.as_deref().and_then(|p| view.board.target.and_then(|t| p.board_view(t)));
+                        let pi_had_deferred = view.board.pour_inspector.has_deferred_frame_hint();
+                        view.board.pour_inspector.discard_stale_deferred_frame(&mut view.camera, opening, revision, board_view);
+                        let pi_invalidated = pi_had_deferred && !view.board.pour_inspector.has_deferred_frame_hint();
                         let settled = view.camera.set_uncovered(canvas, uncovered);
-                        let cleared = !view.camera.has_pending_frame() && view.board.drc.clear_deferred_frame_hint();
-                        if invalidated || settled || cleared {
+                        let cleared = !view.camera.has_pending_frame()
+                            && (view.board.drc.clear_deferred_frame_hint() | view.board.pour_inspector.clear_deferred_frame_hint());
+                        if invalidated || pi_invalidated || settled || cleared {
                             ui.ctx().request_repaint();
                         }
                     }

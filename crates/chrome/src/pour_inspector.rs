@@ -9,6 +9,8 @@ pub const CARD_WIDTH: f32 = 468.0;
 pub const OVERVIEW_HEIGHT: f32 = 128.0;
 /// Ordered column titles shown in the Pour Inspector table header.
 pub const COLUMNS: [&str; 6] = ["Net", "Layer", "Priority", "Pieces", "Coverage %", "Stitching vias"];
+/// Fixed logical height of one virtualized island review row in the Pour Inspector.
+pub const ISLAND_ROW_HEIGHT: f32 = 38.0;
 
 const HEADER_HEIGHT: f32 = 22.0;
 const ROW_HEIGHT: f32 = 24.0;
@@ -60,6 +62,8 @@ pub struct Overview<'a> {
     pub viewport: Option<Rect>,
     /// Whether the board canvas is currently mirrored ("Bottom view").
     pub mirrored: bool,
+    /// Optional retained-copper location of the focused disconnected island in board millimetres.
+    pub highlighted_island_point: Option<Pos2>,
 }
 
 /// Fractional widths of the six columns (summing to 1.0):
@@ -86,6 +90,90 @@ pub fn format_coverage(percent: f64) -> String {
 /// Format an optional integer metric count, using an em-dash while fill metrics are unavailable.
 pub fn format_count(count: Option<usize>) -> String {
     count.map_or_else(|| "—".to_owned(), |n| n.to_string())
+}
+
+/// Format an exact island area in square millimetres.
+pub fn format_area_mm2(area_nm2: f64) -> String {
+    let mm2 = (area_nm2 * 1e-12).max(0.0);
+    if mm2 >= 100.0 {
+        format!("{mm2:.1} mm²")
+    } else if mm2 >= 1.0 {
+        format!("{mm2:.2} mm²")
+    } else if mm2 >= 0.01 {
+        format!("{mm2:.3} mm²")
+    } else if mm2 > 0.0 {
+        "< 0.01 mm²".to_owned()
+    } else {
+        "0.00 mm²".to_owned()
+    }
+}
+
+/// One retained-island review row rendered in the Pour Inspector's virtualized island list.
+pub struct IslandRow<'a> {
+    pub status: &'a str,
+    pub status_color: Color32,
+    pub net: &'a str,
+    pub layer: &'a str,
+    pub layer_color: Color32,
+    pub pour: &'a str,
+    pub area: &'a str,
+    pub location: &'a str,
+    pub contacts: &'a str,
+    pub highlighted: bool,
+}
+
+/// Render one selectable fixed-height island review row for virtualized `ScrollArea::show_rows`.
+pub fn island_row(ui: &mut Ui, id: egui::Id, row: &IslandRow<'_>, accessible_label: &str, handle: Option<&str>) -> Response {
+    let t = Tokens::get();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().max(1.0), ISLAND_ROW_HEIGHT), Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| WidgetInfo::selected(Role::Button, ui.is_enabled(), row.highlighted, accessible_label));
+    if let Some(handle) = handle {
+        automation::publish(ui, &response, handle);
+    }
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter();
+        if row.highlighted {
+            p.rect_filled(rect, t.radius_sm, t.accent_soft);
+            let bar = Rect::from_min_max(rect.min, pos2(rect.left() + ACCENT_BAR_WIDTH, rect.bottom()));
+            p.rect_filled(bar, 0, t.accent);
+        } else if response.hovered() || response.has_focus() {
+            p.rect_filled(rect, t.radius_sm, t.hover);
+        }
+        let inner = rect.shrink2(vec2(t.space_6, 2.0));
+        let mid_y = inner.center().y;
+        let top = Rect::from_min_max(inner.min, pos2(inner.right(), mid_y));
+        let bottom = Rect::from_min_max(pos2(inner.left(), mid_y), inner.max);
+        let top_font = if row.highlighted { fonts::interface_heading(ui, t.font_body) } else { fonts::semibold(t.font_body) };
+        let sub_font = FontId::proportional(t.font_small);
+
+        // Status swatch + compact top summary: Status · Net · Layer · Pour.
+        let dot_cy = top.center().y;
+        let dot = Rect::from_center_size(pos2(top.left() + SWATCH_SIZE / 2.0, dot_cy), vec2(SWATCH_SIZE, SWATCH_SIZE));
+        let rp = p.with_clip_rect(p.clip_rect().intersect(top));
+        rp.rect_filled(dot, 2.0, row.status_color);
+        rp.rect_stroke(dot, 2.0, Stroke::new(0.75, t.border), egui::StrokeKind::Inside);
+
+        let layer_dot_x = (dot.right() + SWATCH_GAP).min(top.right());
+        let status_galley = elided(p, row.status, top_font.clone(), row.status_color, (top.right() - layer_dot_x).max(0.0));
+        let status_w = status_galley.size().x;
+        rp.galley(pos2(layer_dot_x, dot_cy - status_galley.size().y / 2.0), status_galley, row.status_color);
+
+        let rest_left = (layer_dot_x + status_w + t.space_6).min(top.right());
+        if top.right() - rest_left > SWATCH_SIZE + SWATCH_GAP {
+            let lswatch = Rect::from_center_size(pos2(rest_left + SWATCH_SIZE / 2.0, dot_cy), vec2(SWATCH_SIZE, SWATCH_SIZE));
+            rp.rect_filled(lswatch, 2.0, row.layer_color);
+            rp.rect_stroke(lswatch, 2.0, Stroke::new(0.75, t.border), egui::StrokeKind::Inside);
+            let title_rect = Rect::from_min_max(pos2((lswatch.right() + SWATCH_GAP).min(top.right()), top.top()), top.max);
+            let title = format!("{} · {} · {}", row.net, row.layer, row.pour);
+            paint_left(p, title_rect, &title, top_font, t.text, t.space_3);
+        }
+
+        // Bottom metadata line: Area · Location · Contacts.
+        let detail = format!("{} · {} · {}", row.area, row.location, row.contacts);
+        paint_left(p, bottom, &detail, sub_font, t.text_dim, t.space_3);
+    }
+    response
 }
 
 /// Split `rect` into six horizontally contiguous column cells with inner padding.
@@ -406,6 +494,16 @@ pub fn overview(ui: &mut Ui, id: egui::Id, height: f32, data: &Overview<'_>, acc
                 }
             }
 
+            // 4b. Focused island retained-copper location marker in the overview.
+            if let Some(pt) = data.highlighted_island_point
+                && pt.x.is_finite()
+                && pt.y.is_finite()
+            {
+                let screen = proj.map(pt);
+                p.circle_stroke(screen, 5.0, Stroke::new(2.0, s.selection.gamma_multiply(0.55)));
+                p.circle_filled(screen, 2.5, s.selection);
+            }
+
             // 5. Zoomed-in canvas viewport box (omitted when the canvas already frames the full board).
             if let Some(vp) = data.viewport
                 && vp.is_finite()
@@ -553,6 +651,7 @@ mod tests {
                     highlighted_label: highlighted.map(|i| if i == 0 { ("GND", "Top", colors[0]) } else { ("VCC", "Bottom", colors[1]) }),
                     viewport,
                     mirrored: false,
+                    highlighted_island_point: None,
                 };
                 ov_rect = overview(ui, egui::Id::unique("test_ov"), OVERVIEW_HEIGHT, &data, "Board overview", None).rect;
             });
@@ -601,5 +700,43 @@ mod tests {
         assert!(shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Path(path)
             if (path.stroke.width - OVERVIEW_HIGHLIGHT_STROKE).abs() < 1e-3 && path.stroke.color == egui::epaint::ColorMode::Solid(colors[1]))));
         assert!(shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Circle(circle) if circle.stroke.color == colors[1])));
+    }
+
+    #[test]
+    fn island_row_and_area_formatter_stay_bounded_in_wide_and_narrow_widths() {
+        assert_eq!(format_area_mm2(125_400_000_000_000.0), "125.4 mm²");
+        assert_eq!(format_area_mm2(12_340_000_000_000.0), "12.34 mm²");
+        assert_eq!(format_area_mm2(250_000_000_000.0), "0.250 mm²");
+        assert_eq!(format_area_mm2(1_000_000_000.0), "< 0.01 mm²");
+        assert_eq!(format_area_mm2(0.0), "0.00 mm²");
+
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        for width in [460.0_f32, 220.0_f32] {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 120.0))), ..Default::default() };
+            let mut row_rect = Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                let row = IslandRow {
+                    status: "Floating",
+                    status_color: Color32::from_rgb(255, 127, 98),
+                    net: "VERY_LONG_POWER_GROUND_NET_NAME",
+                    layer: "Inner 2",
+                    layer_color: Color32::from_rgb(80, 180, 120),
+                    pour: "P10 · abcd",
+                    area: "12.34 mm²",
+                    location: "(14.20 mm, 8.50 mm)",
+                    contacts: "0 direct pads, 0 direct vias · isolated",
+                    highlighted: true,
+                };
+                row_rect = island_row(ui, egui::Id::unique(("island_row_test", width as u32)), &row, "Floating island", None).rect;
+            });
+            out.textures_delta.clear();
+            assert!((row_rect.height() - ISLAND_ROW_HEIGHT).abs() < 1e-3, "fixed row height required for virtualization");
+            for clipped in &out.shapes {
+                if matches!(clipped.shape, egui::Shape::Text(_)) {
+                    assert!(clipped.clip_rect.right() <= row_rect.right() + 1e-3, "island row text must stay inside row bounds at width {width}");
+                }
+            }
+        }
     }
 }

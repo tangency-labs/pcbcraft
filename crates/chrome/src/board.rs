@@ -1768,6 +1768,26 @@ pub fn pour_highlight_outline(p: &Painter, points: Vec<Pos2>, color: Color32) {
     p.add(egui::Shape::closed_line(points, Stroke::new(2.2, accent)));
 }
 
+/// Highlight a single retained copper island's exact boundary edges (outer contour and holes)
+/// together with a target marker at a verified point on its retained copper. Purely read-only
+/// without edit handles.
+pub fn island_highlight_edges(p: &Painter, edges: &[[Pos2; 2]], point: Option<Pos2>, color: Color32) {
+    let accent = selected_copper(color, canvas_scheme::active().selection);
+    let halo = Stroke::new(5.0, accent.gamma_multiply(0.35));
+    let crisp = Stroke::new(2.2, accent);
+    for &segment in edges {
+        p.line_segment(segment, halo);
+    }
+    for &segment in edges {
+        p.line_segment(segment, crisp);
+    }
+    if let Some(at) = point {
+        p.circle_stroke(at, 6.5, Stroke::new(3.0, accent.gamma_multiply(0.35)));
+        p.circle_stroke(at, 4.5, Stroke::new(1.8, accent));
+        p.circle_filled(at, 1.8, accent);
+    }
+}
+
 /// Hatch the material between the exterior and any interior zone boundaries.
 pub fn zone_hatch_with_holes(p: &Painter, points: &[Pos2], holes: &[Vec<Pos2>], color: Color32) {
     zone_hatch_segments_with_holes(points, holes, p.clip_rect(), |segment| {

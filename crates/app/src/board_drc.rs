@@ -59,6 +59,8 @@ pub(super) struct Drc {
     deferred_frame_hint: bool,
     /// The cursor trail of the outstanding request, kept with its result when it completes.
     requested: Vec<Cursor>,
+    /// Opt-in supplemental Pour island warnings section inside the DRC card (off by default).
+    pub(super) show_pour_island_warnings: bool,
 }
 
 impl Default for Drc {
@@ -79,8 +81,20 @@ impl Default for Drc {
             hidden_layers_synced: None,
             deferred_frame_hint: false,
             requested: Vec::new(),
+            show_pour_island_warnings: false,
         }
     }
+}
+
+/// Read-only snapshot of the current fill's disconnected copper island review passed to the
+/// optional supplemental section of the DRC card. Never alters DRC report data or pass status.
+pub(super) struct PourIslandWarnings<'a> {
+    pub(super) has_zones: bool,
+    pub(super) fill_state: crate::board_panels::pour_inspector::FillState,
+    pub(super) authority: Option<&'a crate::board_panels::pour_inspector::FillAuthority>,
+    pub(super) counts: crate::board_panels::pour_inspector::IslandCounts,
+    pub(super) entries: &'a [crate::board_panels::pour_inspector::IslandReviewEntry],
+    pub(super) focused: Option<&'a crate::board_panels::pour_inspector::IslandTarget>,
 }
 
 /// What a person did in the card this frame.
@@ -100,6 +114,8 @@ pub(super) enum Action {
         board: BoardTarget,
         items: Vec<String>,
     },
+    /// Jump to one disconnected copper island from the opt-in supplemental review section.
+    FocusPourIsland(crate::board_panels::pour_inspector::IslandTarget),
     /// Ask for a reason to accept the finding at this global position.
     Waive {
         index: usize,
@@ -461,6 +477,7 @@ impl Drc {
     /// and Next page buttons, published as `board_drc:{view}:page:previous` and `:next`; they are
     /// disabled at the ends and while a check is running. A focused finding that can be waived
     /// offers `board_drc:{view}:waive`; the waived findings and stale waivers follow the findings.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn show(
         &mut self,
         ui: &Ui,
@@ -469,6 +486,7 @@ impl Drc {
         board: Option<BoardTarget>,
         unit: units::Unit,
         view: crate::ViewId,
+        pour_islands: PourIslandWarnings<'_>,
     ) -> Action {
         if !self.open {
             let cancel_deferred_frame = self.deferred_frame_hint;
@@ -606,6 +624,94 @@ impl Drc {
                         action = picked;
                     }
                 });
+
+                // Optional supplemental Pour island warnings section (off by default).
+                // Never alters native DRC report schema, counts, pass status, waivers or cursors.
+                ui.add_space(4.0);
+                ui.separator();
+                let toggle = pcbcraft_chrome::controls::checkbox(
+                    ui,
+                    &mut self.show_pour_island_warnings,
+                    "Pour island warnings (supplemental)",
+                );
+                automation::publish(ui, &toggle, format!("board_drc:{}:pour_islands:toggle", view.0));
+                if self.show_pour_island_warnings {
+                    ui.label(shell::dim("Supplemental review from current fill — not a DRC violation."));
+                    let authority_matches = pour_islands.authority.is_some_and(|auth| {
+                        auth.opening == session.history_root_revision()
+                            && auth.revision == ran.source.revision()
+                            && ran.source.matches_fill(&auth.identity)
+                    });
+                    if !pour_islands.has_zones {
+                        ui.label(shell::dim("No copper pours on this board."));
+                    } else {
+                        match &pour_islands.fill_state {
+                            crate::board_panels::pour_inspector::FillState::Unfilled => {
+                                ui.label(shell::dim("Copper pours are removed — fill status unknown."));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Pending => {
+                                ui.label(shell::dim("Copper fill pending — island warnings unavailable."));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Unavailable(_) => {
+                                ui.label(shell::dim("Copper fill unavailable — island warnings unavailable."));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Ready if !authority_matches => {
+                                ui.label(shell::dim(
+                                    "Fill authority does not match this DRC check. Run DRC again to review current island warnings.",
+                                ));
+                            }
+                            crate::board_panels::pour_inspector::FillState::Ready => {
+                                let flagged = pour_islands.counts.flagged();
+                                if flagged == 0 {
+                                    ui.label("0 pour island warnings (supplemental).");
+                                } else {
+                                    ui.label(format!(
+                                        "{flagged} pour island warning{} (supplemental): {}",
+                                        if flagged == 1 { "" } else { "s" },
+                                        pour_islands.counts.summary_parts()
+                                    ));
+                                }
+                                if pour_islands.counts.indirect_connected > 0 {
+                                    ui.label(shell::dim(format!(
+                                        "{} additional retained {} connected indirectly (not flagged).",
+                                        pour_islands.counts.indirect_connected,
+                                        if pour_islands.counts.indirect_connected == 1 { "patch is" } else { "patches are" }
+                                    )));
+                                }
+                                if !pour_islands.entries.is_empty() {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(("board_drc_pour_islands", view.0))
+                                        .max_height(144.0)
+                                        .min_scrolled_height(0.0)
+                                        .auto_shrink([false, true])
+                                        .show_rows(ui, 24.0, pour_islands.entries.len(), |ui, range| {
+                                            for idx in range {
+                                                let entry = &pour_islands.entries[idx];
+                                                let selected = pour_islands.focused == Some(&entry.target);
+                                                let row_text = entry.drc_row_text(unit);
+                                                let row = ui.add_sized(
+                                                    [ui.available_width().max(1.0), 24.0],
+                                                    egui::Button::selectable(selected, row_text).truncate(),
+                                                );
+                                                row.widget_info(|| {
+                                                    egui::WidgetInfo::selected(
+                                                        egui::Role::Button,
+                                                        ui.is_enabled(),
+                                                        selected,
+                                                        &entry.accessible_label(unit),
+                                                    )
+                                                });
+                                                automation::publish(ui, &row, format!("board_drc:{}:pour_island:{idx}", view.0));
+                                                if row.clicked() {
+                                                    action = Action::FocusPourIsland(entry.target.clone());
+                                                }
+                                            }
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
             },
         );
         self.rect = rect;
@@ -827,8 +933,9 @@ impl crate::PcbApp {
             self.select_board_items(editable);
             self.views.active.board.filter_hint = filters.excluded_hint(crate::editor_view::Workspace::Board, excluded);
         }
-        // A frame that a design check finding still waited for is replaced by this one.
+        // A frame that a design check finding or Pour Inspector still waited for is replaced by this one.
         self.views.active.board.drc.clear_deferred_frame_hint();
+        self.views.active.board.pour_inspector.clear_deferred_frame_hint();
         let camera = &mut self.views.active.camera;
         if !bounds.is_finite() {
             camera.center_on(at);
@@ -886,6 +993,7 @@ impl crate::PcbApp {
         }
         // The report highlight replaces the selection broadcast, so peers do not follow it.
         self.views.probe_drc_finding(source, board, index, &self.session);
+        self.views.active.board.pour_inspector.clear_deferred_frame_hint();
         let camera = &mut self.views.active.camera;
         let deferred_frame = if bounds.is_finite() {
             if camera.frame_bounds(bounds) { false } else { camera.request_frame(bounds) }
