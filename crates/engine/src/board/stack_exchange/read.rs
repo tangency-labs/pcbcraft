@@ -188,20 +188,31 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
             let base_copper = weight.map(|weight| crate::board::setup::BaseCopper { weight_milli_oz: Some(weight), thickness_nm: None });
             let candidate =
                 Stratum::Copper { layer: id, thickness_nm: thickness, role, base_copper, thickness_tolerance_nm: tolerance, thickness_basis: None };
-            let matching = current.stackup().strata.iter().find(|s| match (s, &candidate) {
+            let matching = match (current.stackup().strata.get(position), &candidate) {
                 (
-                    Stratum::Copper { layer: a, thickness_nm: at, role: ar, base_copper: ab, thickness_tolerance_nm: ato, .. },
-                    Stratum::Copper { layer: b, thickness_nm: bt, role: br, base_copper: bb, thickness_tolerance_nm: bto, .. },
-                ) => {
-                    a == b
-                        && at == bt
-                        && ar == br
-                        && ato == bto
-                        && ab.as_ref().and_then(|x| x.weight_milli_oz) == bb.as_ref().and_then(|x| x.weight_milli_oz)
+                    Some(
+                        existing @ Stratum::Copper {
+                            layer: a,
+                            thickness_nm: Some(at),
+                            role: ar,
+                            base_copper: ab,
+                            thickness_tolerance_nm: Some(ato),
+                            ..
+                        },
+                    ),
+                    Stratum::Copper { layer: b, thickness_nm: Some(bt), role: br, base_copper: bb, thickness_tolerance_nm: Some(bto), .. },
+                ) if a == b
+                    && at == bt
+                    && ar == br
+                    && ato == bto
+                    && ab.as_ref().and_then(|x| x.weight_milli_oz) == bb.as_ref().and_then(|x| x.weight_milli_oz)
+                    && own_copper_spec(*entry, position, *bt, &specs) =>
+                {
+                    Some(existing.clone())
                 }
-                _ => false,
-            });
-            strata.push(matching.cloned().unwrap_or(candidate));
+                _ => None,
+            };
+            strata.push(matching.unwrap_or(candidate));
         } else {
             let mut refs = Vec::new();
             for reference in children(*entry, "SpecRef") {
@@ -329,7 +340,12 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     }
     let finished_changed = candidate["stackup"]["finished_thickness_nm"] != json!(current.stackup().finished_thickness_nm)
         || candidate["stackup"]["finished_thickness_tolerance_nm"] != json!(current.stackup().finished_thickness_tolerance_nm);
-    if finished_changed {
+    if finished_changed
+        || strata != current.stackup().strata
+        || skipped_surface_coating
+        || candidate["stackup"].get("finished_thickness_nm").is_none()
+        || candidate["stackup"].get("finished_thickness_tolerance_nm").is_none()
+    {
         candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?.remove("declared_minimum_thickness_nm");
     }
     if finished_changed || strata != current.stackup().strata || skipped_surface_coating {
@@ -462,6 +478,27 @@ fn tolerance(node: Node<'_, '_>, thickness: Option<i64>, units: i64, warnings: &
             Ok(None)
         }
     }
+}
+
+/// Match the writer's exact exported copper specification (`copper-{position}`) and finished height
+/// before preserving unmapped native copper fields (`base_copper.thickness_nm`, `thickness_basis`).
+fn own_copper_spec(entry: Node<'_, '_>, position: usize, thickness_nm: i64, specs: &BTreeMap<&str, Node<'_, '_>>) -> bool {
+    let expected = format!("copper-{position}");
+    let mut refs = children(entry, "SpecRef");
+    if refs.next().and_then(|r| r.attribute("id")) != Some(expected.as_str()) || refs.next().is_some() {
+        return false;
+    }
+    let Some(spec) = specs.get(expected.as_str()) else {
+        return false;
+    };
+    let mut heights =
+        children(*spec, "Conductor").filter(|n| n.attribute("type") == Some("FINISHED_HEIGHT")).flat_map(|n| children(n, "Property"));
+    let Some(property) = heights.next() else {
+        return false;
+    };
+    heights.next().is_none()
+        && property.attribute("unit") == Some("MM")
+        && property.attribute("value").and_then(|v| scaled(v, 1_000_000).ok()) == Some(thickness_nm)
 }
 
 /// Combine explicitly stated foil weights, caching each immutable specification across references

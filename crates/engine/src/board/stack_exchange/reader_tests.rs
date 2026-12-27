@@ -5,7 +5,7 @@ use crate::{
     CommandError,
     board::{
         materials::{Construction, Material, PrepregPly},
-        setup::{BoardSetup, LayerPurpose, Stratum},
+        setup::{BoardSetup, LayerPurpose, Stratum, ThicknessBasis, groups::candidate_from_setup},
     },
 };
 use serde_json::json;
@@ -666,4 +666,150 @@ fn copper_layer_side_conflicts_with_resolved_stack_order_are_refused() {
             matches!(import(setup, &fallback, None), Err(CommandError::InvalidParams(message)) if message.contains("copper layer side contradicts stack order"))
         );
     }
+}
+
+/// Unmapped copper fields (`base_copper.thickness_nm` and `thickness_basis`) are preserved only on
+/// an unchanged own export at the same ordinal with the writer's `copper-{position}` specification.
+#[test]
+fn unmapped_copper_fields_do_not_leak_across_foreign_or_moved_layers() {
+    let session = fixture();
+    let base_setup = session.project().unwrap().board_setup().unwrap();
+    let mut setup_json = json!(base_setup);
+    setup_json["stackup"]["strata"][0]["base_copper"] = json!({"weight_milli_oz": 1001, "thickness_nm": 18_000});
+    setup_json["stackup"]["strata"][0]["thickness_basis"] = json!("nominal");
+    let (setup, _) = candidate_from_setup(Some(base_setup), setup_json).unwrap();
+    let own_xml = export(&setup, "2026-01-01T00:00:00Z").unwrap().xml;
+
+    // Unchanged own export/re-import preserves unmapped base copper thickness and basis.
+    let roundtrip = import(&setup, &own_xml, None).unwrap();
+    let Stratum::Copper { base_copper: Some(base), thickness_basis, .. } = &roundtrip.setup.stackup().strata[0] else {
+        panic!("expected front copper stratum");
+    };
+    assert_eq!(base.thickness_nm, Some(18_000));
+    assert_eq!(*thickness_basis, Some(ThicknessBasis::Nominal));
+
+    // Foreign copper layer without SpecRef (matching thickness/tolerance) must not inherit unmapped fields.
+    let foreign_no_spec = own_xml.replacen("<SpecRef id=\"copper-0\"/>", "", 1);
+    let imported = import(&setup, &foreign_no_spec, None).unwrap();
+    let Stratum::Copper { base_copper, thickness_basis, .. } = &imported.setup.stackup().strata[0] else {
+        panic!("expected front copper stratum");
+    };
+    assert!(base_copper.is_none());
+    assert_eq!(*thickness_basis, None);
+
+    // Foreign copper layer with unspecified thickness/tolerance must not inherit unmapped base_copper.thickness_nm.
+    let mut unspecified_json = json!(&setup);
+    let front = unspecified_json["stackup"]["strata"][0].as_object_mut().unwrap();
+    front.remove("thickness_nm");
+    front.remove("thickness_tolerance_nm");
+    front.remove("thickness_basis");
+    front.insert("base_copper".into(), json!({"thickness_nm": 18_000}));
+    let (unspecified, _) = candidate_from_setup(Some(&setup), unspecified_json).unwrap();
+    let foreign_unspecified = r#"<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+      <Ecad name="b"><CadHeader units="MILLIMETER"/><CadData>
+        <Layer name="F.Cu" layerFunction="SIGNAL" side="TOP"/>
+        <Layer name="core" layerFunction="DIELCORE" side="INTERNAL"/>
+        <Layer name="B.Cu" layerFunction="SIGNAL" side="BOTTOM"/>
+        <Stackup name="s" whereMeasured="METAL" overallThickness="1.0">
+          <StackupGroup name="g">
+            <StackupLayer layerOrGroupRef="F.Cu" sequence="1"/>
+            <StackupLayer layerOrGroupRef="core" sequence="2" thickness="0.9"/>
+            <StackupLayer layerOrGroupRef="B.Cu" sequence="3" thickness="0.035"/>
+          </StackupGroup>
+        </Stackup>
+      </CadData></Ecad>
+    </IPC-2581>"#;
+    let imported = import(&unspecified, foreign_unspecified, None).unwrap();
+    let Stratum::Copper { base_copper, thickness_basis, .. } = &imported.setup.stackup().strata[0] else {
+        panic!("expected front copper stratum");
+    };
+    assert!(base_copper.is_none());
+    assert_eq!(*thickness_basis, None);
+
+    // Copper layer moved to a different stack ordinal must not inherit unmapped fields from its old ordinal.
+    let moved_xml = r#"<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+      <Ecad name="b"><CadHeader units="MILLIMETER">
+        <Spec name="copper-2"><Conductor type="FINISHED_HEIGHT"><Property value="0.035001" unit="MM"/></Conductor>
+          <Conductor type="WEIGHT"><Property value="1.001" unit="OZ/SQ-FT"/></Conductor></Spec>
+      </CadHeader><CadData>
+        <Layer name="TopNew" layerFunction="SIGNAL" side="TOP"/>
+        <Layer name="d1" layerFunction="DIELCORE" side="INTERNAL"/>
+        <Layer name="F.Cu" layerFunction="SIGNAL" side="INTERNAL"/>
+        <Layer name="d2" layerFunction="DIELCORE" side="INTERNAL"/>
+        <Layer name="B.Cu" layerFunction="SIGNAL" side="BOTTOM"/>
+        <Stackup name="s" whereMeasured="OTHER" overallThickness="1.210021" tolPlus="0.100001" tolMinus="0.100001">
+          <StackupGroup name="g">
+            <StackupLayer layerOrGroupRef="TopNew" sequence="1" thickness="0.035" tolPlus="0.005" tolMinus="0.005"/>
+            <StackupLayer layerOrGroupRef="d1" sequence="2" thickness="0.5" tolPlus="0.05" tolMinus="0.05"/>
+            <StackupLayer layerOrGroupRef="F.Cu" sequence="3" thickness="0.035001" tolPlus="0.0001" tolMinus="0.0001">
+              <SpecRef id="copper-2"/>
+            </StackupLayer>
+            <StackupLayer layerOrGroupRef="d2" sequence="4" thickness="0.5" tolPlus="0.05" tolMinus="0.05"/>
+            <StackupLayer layerOrGroupRef="B.Cu" sequence="5" thickness="0.035" tolPlus="0.005" tolMinus="0.005"/>
+          </StackupGroup>
+        </Stackup>
+      </CadData></Ecad>
+    </IPC-2581>"#;
+    let moved = import(&setup, moved_xml, None).unwrap();
+    let Stratum::Copper { base_copper, thickness_basis, .. } = &moved.setup.stackup().strata[2] else {
+        panic!("expected moved copper stratum");
+    };
+    assert_eq!(base_copper.as_ref().and_then(|b| b.thickness_nm), None);
+    assert_eq!(base_copper.as_ref().and_then(|b| b.weight_milli_oz), Some(1001));
+    assert_eq!(*thickness_basis, None);
+}
+
+/// `declared_minimum_thickness_nm` is retained only on an unchanged own round-trip with specified
+/// finished thickness and tolerance; foreign, changed, or unspecified-finished imports clear it.
+#[test]
+fn declared_minimum_thickness_clears_on_foreign_changed_or_unspecified_imports() {
+    let session = fixture();
+    let base_setup = session.project().unwrap().board_setup().unwrap();
+    let mut setup_json = json!(base_setup);
+    setup_json["stackup"]["declared_minimum_thickness_nm"] = json!(1_110_020);
+    let (setup, _) = candidate_from_setup(Some(base_setup), setup_json).unwrap();
+    let own_xml = export(&setup, "2026-01-01T00:00:00Z").unwrap().xml;
+
+    // Unchanged own round-trip preserves declared_minimum_thickness_nm.
+    let roundtrip = import(&setup, &own_xml, None).unwrap();
+    assert_eq!(roundtrip.setup.stackup().declared_minimum_thickness_nm, Some(1_110_020));
+
+    // Current setup with finished_thickness_nm: None and declared_minimum_thickness_nm: Some(...)
+    // must clear declared_minimum_thickness_nm when importing a foreign METAL or missing-basis stackup.
+    let mut no_finished_json = json!(&setup);
+    let stackup_obj = no_finished_json["stackup"].as_object_mut().unwrap();
+    stackup_obj.remove("finished_thickness_nm");
+    stackup_obj.remove("finished_thickness_tolerance_nm");
+    let (no_finished, _) = candidate_from_setup(Some(&setup), no_finished_json).unwrap();
+    assert_eq!(no_finished.stackup().finished_thickness_nm, None);
+    assert_eq!(no_finished.stackup().declared_minimum_thickness_nm, Some(1_110_020));
+
+    let metal_xml = own_xml.replacen("whereMeasured=\"OTHER\"", "whereMeasured=\"METAL\"", 1);
+    let missing_basis_xml = own_xml.replacen(" whereMeasured=\"OTHER\"", "", 1);
+    for foreign_xml in [&metal_xml, &missing_basis_xml] {
+        let imported = import(&no_finished, foreign_xml, None).unwrap();
+        assert_eq!(imported.setup.stackup().declared_minimum_thickness_nm, None);
+    }
+
+    // Changed strata with matching finished thickness and tolerance must clear declared_minimum_thickness_nm.
+    let changed_strata_xml = own_xml.replacen("thickness=\"0.035001\"", "thickness=\"0.036\"", 1);
+    let changed_strata = import(&setup, &changed_strata_xml, None).unwrap();
+    assert_eq!(changed_strata.setup.stackup().finished_thickness_nm, setup.stackup().finished_thickness_nm);
+    assert_eq!(changed_strata.setup.stackup().declared_minimum_thickness_nm, None);
+
+    // Skipped surface coating with matching finished thickness and tolerance must clear declared_minimum_thickness_nm.
+    let with_mask_xml = own_xml
+        .replacen(
+            "<Layer name=\"F.Cu\"",
+            "<Layer name=\"TopMask\" layerFunction=\"SOLDERMASK\" side=\"TOP\" polarity=\"POSITIVE\"/><Layer name=\"F.Cu\"",
+            1,
+        )
+        .replacen(
+            "<StackupLayer thickness=\"0.035001\"",
+            "<StackupLayer thickness=\"0.015\" tolPlus=\"0.005\" tolMinus=\"0.005\" layerOrGroupRef=\"TopMask\" sequence=\"0\"/><StackupLayer thickness=\"0.035001\"",
+            1,
+        );
+    let with_mask = import(&setup, &with_mask_xml, None).unwrap();
+    assert_eq!(with_mask.setup.stackup().finished_thickness_nm, setup.stackup().finished_thickness_nm);
+    assert_eq!(with_mask.setup.stackup().declared_minimum_thickness_nm, None);
 }
