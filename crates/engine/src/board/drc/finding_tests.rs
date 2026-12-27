@@ -439,6 +439,8 @@ fn every_kind_has_a_valid_serialized_fixture() {
     );
 }
 
+/// A fractional gap is rounded once for the finding's measure, with the rule set past the 3 nm
+/// rounding slack so that the gap is reported; invalid results are rejected.
 #[test]
 fn fractional_gap_rounds_once_and_invalid_results_are_rejected() {
     let mut s = super::contour_tests::fixture(crate::board::definition::PadShape::Circle, 600_001, 600_001, Point { x_nm: 0, y_nm: 430_000 }, 60_000);

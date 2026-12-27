@@ -1836,8 +1836,8 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
 
 /// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
 /// `check_design` and resumable `design_check_job`): a mid-sweep approach with endpoints far from
-/// a circular cut-out respects exact clearance equality, 1 nm violation, exact tangency at zero
-/// edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
+/// a circular cut-out respects exact clearance equality, a 1 nm deficit passing within the 3 nm
+/// rounding slack and a 4 nm deficit failing, exact tangency at zero edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
 #[test]
 fn circular_copper_arc_checked_against_curved_board_outline() {
     use crate::persistence::{decode_documents, encode_documents};

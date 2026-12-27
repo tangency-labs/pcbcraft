@@ -1776,7 +1776,9 @@ impl BoardView<'_> {
     }
 
     /// Require a closed Board Outline, every copper item on the board, and copper at least the
-    /// edge clearance from every outline segment. Closed contours whose boundaries meet are
+    /// edge clearance from every outline segment. A gap short of the edge clearance by no more
+    /// than the whole-nanometre rounding slack
+    /// ([`ROUNDING_SLACK_NM`](super::clearance::ROUNDING_SLACK_NM)) passes. Closed contours whose boundaries meet are
     /// grouped into one union component and reported as `ambiguous_outline`, while disjoint
     /// contours continue to nest by even-odd parity so a cut-out away from an overlap stays a
     /// cut-out and names its drawing. Penetration remains a finding at zero required clearance.

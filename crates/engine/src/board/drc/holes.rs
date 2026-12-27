@@ -227,7 +227,8 @@ impl HoleCheck {
     /// a limit of zero when the rule is unset. Both `index` and `other` must be valid indices
     /// into `self.holes`. Returns `None` when `other <= index` (so each pair is visited once),
     /// when both holes belong to the same object or share no copper layer, or when their gap
-    /// meets the limit without overlapping or touching. Overlapping or touching holes always
+    /// meets the limit, or misses it by no more than the rounding slack, without overlapping or
+    /// touching. Overlapping or touching holes always
     /// violate, with or without a rule, and two vias that duplicate each other are named so
     /// one can be removed.
     pub(super) fn measure_pair(&self, index: usize, other: usize) -> Option<Violation> {
@@ -287,7 +288,8 @@ impl HoleCheck {
     }
 
     /// Record copper candidate `candidate` in `nearest` when it is of another net, or of no
-    /// net, and closer than the hole-to-copper limit to hole `index`. The hole's own lands and
+    /// net, and closer to hole `index` than the hole-to-copper limit by more than the rounding
+    /// slack, or touching it. The hole's own lands and
     /// barrel, copper on the same physical island or the same single resolved net as them, and
     /// copper on layers the hole does not pass through are excluded. Only the nearest land of each copper object is kept.
     fn measure_copper(&self, index: usize, candidate: usize, geometry: &BoardGeometry, nearest: &mut BTreeMap<String, (f64, usize)>) {
