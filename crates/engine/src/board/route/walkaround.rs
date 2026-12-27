@@ -29,6 +29,10 @@ use crate::{
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
 
+/// A gesture piece's node and the copper layer of one of its ends; a via's `None` reaches
+/// every layer.
+type PieceEnd = (usize, Option<Uuid>);
+
 /// Most blocking obstacles (or merged clusters) one walk goes round.
 const MAX_BLOCKS: usize = 24;
 /// Most times a blocked walk returns to an earlier obstacle to go round its other side.
@@ -519,7 +523,7 @@ impl<'a> Walker<'a> {
         };
         let (origin, origin_layer, _) = super::shove::pickup_geometry(request);
         // Ends by point: (node, layer), where a via's `None` reaches every layer.
-        let mut ends: BTreeMap<(i64, i64), Vec<(usize, Option<Uuid>)>> = BTreeMap::new();
+        let mut ends: BTreeMap<(i64, i64), Vec<PieceEnd>> = BTreeMap::new();
         ends.entry((origin.x_nm, origin.y_nm)).or_default().push((count, Some(origin_layer)));
         let mut touched = Vec::with_capacity(count);
         for (index, piece) in request.fixed.iter().enumerate() {

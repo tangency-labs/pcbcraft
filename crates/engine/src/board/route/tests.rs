@@ -1977,7 +1977,10 @@ fn a_gesture_via_takes_the_nets_of_its_connected_gesture() {
         ("no via between", vec![segment(below(pad_at), pad_at, front), segment(pad_at, near, back), via(near)], near, false),
     ];
     for (case, fixed, head, legal) in cases {
-        let FixedCopper::Segment { start, .. } = fixed[0] else { unreachable!() };
+        let start = match fixed[0] {
+            FixedCopper::Segment { start, .. } => start,
+            FixedCopper::Via { at, .. } => at,
+        };
         for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
             let mut req = request(&s, head, p(head.x_nm, head.y_nm - 3_000_000));
             req.mode = mode;
