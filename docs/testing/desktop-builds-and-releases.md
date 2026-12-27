@@ -1,9 +1,17 @@
 # Desktop builds and releases
 
 Run **Desktop preview packages** from GitHub Actions once the workflow is on
-the default branch. It builds the selected revision on three Blacksmith runners
+the default branch. It builds the selected revision on three runners
 in parallel and uploads temporary workflow artifacts. The Nightly and stable
 release workflows reuse the same packaging jobs.
+
+The upstream repository uses Blacksmith for packaging and release qualification.
+Forks default to standard GitHub-hosted runners without any runner variables.
+For packages from a feature or integration branch, select that branch in
+**Desktop preview packages**. For a release draft, first point the fork’s
+`release` branch at the tested commit and run **Release PCBcraft** from that
+branch with **Publish** unchecked. The workflow always builds from `release`
+and checks the branch again before staging the draft.
 
 | Target | Package |
 | --- | --- |
@@ -85,7 +93,7 @@ image so you can replace the application after quitting.
 ## Nightlies
 
 The **PCBcraft Nightly** workflow runs daily at 06:23 UTC and builds desktop
-packages from `main` on Blacksmith runners for Linux, Windows and macOS.
+packages from `main` on runners for Linux, Windows and macOS.
 To start it manually, open [PCBcraft Nightly in Actions](https://github.com/tangency-labs/pcbcraft/actions/workflows/nightly.yml),
 click **Run workflow**, select `main`, and click the green **Run workflow** button.
 GitHub shows the button to users with write access. The
@@ -107,7 +115,7 @@ release of the same workspace version has a higher package revision.
 ## Prepare a release
 
 Run **Actions → Release PCBcraft → Run workflow** to build the current `release`
-branch on Blacksmith. Native workspace tests run on Linux, Windows and macOS in
+branch. Native workspace tests run on Linux, Windows and macOS in
 parallel with packaging. Select **Publish release** to create the version tag and
 publish only after all tests and packages pass; leave it unchecked to stage a
 draft under the same test gate. No job in this workflow uses GitHub-hosted runners. See [Releasing PCBcraft](../releasing.md) for versioning and the

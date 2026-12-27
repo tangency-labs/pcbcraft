@@ -113,10 +113,12 @@ fn adoption_requires_unchanged_swap_groups() -> Result<(), Box<dyn std::error::E
         let mut params = json!({"instances":[instance.id()],"expected_revision":revision});
         let preview = session.execute(PREVIEW_ADOPTION, &params);
         if change_permissions {
+            assert!(matches!(preview, Err(CommandError::InvalidParams(reason)) if reason.contains("changes the swap groups")));
+            // A refused preview grants no review. Apply rejects the fabricated token before
+            // re-evaluating the candidate's swap permissions.
             params["preview"] = json!("0".repeat(64));
-            for result in [preview, session.execute(APPLY_ADOPTION, &params)] {
-                assert!(matches!(result, Err(CommandError::InvalidParams(reason)) if reason.contains("changes the swap groups")));
-            }
+            let apply = session.execute(APPLY_ADOPTION, &params);
+            assert!(matches!(apply, Err(CommandError::InvalidParams(reason)) if reason.contains("no review is pending")));
             assert_eq!(session.revision(), revision);
             assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().ok_or("missing project after refusal")?));
         } else {

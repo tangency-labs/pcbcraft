@@ -1776,3 +1776,79 @@ fn named_head_blocker_is_reported_for_the_refusal() {
         assert!(blocker.starts_with(&id), "{mode:?}: the refusal names a pad of the footprint: {plan:?}");
     }
 }
+
+/// A front-only (SMD) pad is no obstacle on back copper. A back probe over its centre meets
+/// nothing of it while a front probe touches it, and a back route runs straight under it in every
+/// mode, also when the route continues from a via it has just placed.
+#[test]
+fn a_front_smd_pad_does_not_block_a_back_route_under_it() {
+    let s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let (footprint, smd) = view(&s)
+        .footprints()
+        .flat_map(|f| {
+            let id = f.id.clone();
+            f.pads.into_iter().map(move |pad| (id.clone(), pad))
+        })
+        .find(
+            |(_, pad)| matches!(&pad.copper_layers, Some(crate::board::view::CopperLayers::Resolved { layers, .. }) if layers.as_slice() == [front]),
+        )
+        .expect("the fixture has a front-only pad");
+    let q = query(&s);
+    let name = format!("{footprint}:{}", smd.number);
+    let at = Contour::capsule(smd.center, smd.center, WIDTH as f64 / 2.);
+    let back_hits = q.probe(&at, &[back], None).unwrap();
+    assert!(back_hits.decisions.iter().all(|d| q.objects()[d.second].name != name), "{name} is an obstacle on back copper");
+    let front_hits = q.probe(&at, &[front], None).unwrap();
+    assert!(front_hits.decisions.iter().any(|d| q.objects()[d.second].name == name && d.touches), "{name} is on front copper");
+    let (head, target) = (p(smd.center.x_nm - 1_000_000, smd.center.y_nm), p(smd.center.x_nm + 1_000_000, smd.center.y_nm));
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        for fixed in [Vec::new(), vec![FixedCopper::Via { at: head, diameter_nm: 600_000 }]] {
+            let vias = fixed.len();
+            let request = Request { mode, fixed, layer: back, ..request(&s, head, target) };
+            let plan = plan(&s, &request);
+            assert_eq!(plan.outcome, Outcome::Reached, "{mode:?} with {vias} via(s): {plan:?}");
+            assert_eq!(plan.points, [head, target], "{mode:?} with {vias} via(s) runs straight under {name}");
+        }
+    }
+}
+
+/// The interactive case after a via in Shove mode: a front stub leaves a front SMD pad, a via
+/// changes to back copper, and the back section runs under the row of front SMD pads of other
+/// nets. Nothing is on back copper, so every target gets the plain posture from the via, with
+/// no displacement, exactly as in walkaround mode.
+#[test]
+fn a_back_section_after_a_via_ignores_front_smd_pads_when_shoving() {
+    let s = board();
+    let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+    let start = view(&s)
+        .footprints()
+        .flat_map(|f| f.pads)
+        .filter(|pad| matches!(&pad.copper_layers, Some(crate::board::view::CopperLayers::Resolved { layers, .. }) if layers.as_slice() == [front]))
+        .map(|pad| pad.center)
+        .max_by_key(|center| center.x_nm)
+        .expect("the fixture has front-only pads");
+    let via = p(start.x_nm + 3_000_000, start.y_nm);
+    let fixed = vec![FixedCopper::Segment { start, end: via, layer: front, width_nm: WIDTH }, FixedCopper::Via { at: via, diameter_nm: 600_000 }];
+    let targets = [
+        p(start.x_nm - 12_000_000, start.y_nm),
+        p(via.x_nm - 3_000_000, via.y_nm - 3_000_000),
+        p(via.x_nm - 9_000_000, via.y_nm + 2_000_000),
+        p(via.x_nm - 9_000_000, via.y_nm - 2_000_000),
+    ];
+    for mode in [Mode::Walkaround, Mode::Shove, Mode::ShoveVias] {
+        for target in targets {
+            for flipped in [false, true] {
+                let request = Request { mode, fixed: fixed.clone(), layer: back, origin: Some((start, front)), flipped, ..request(&s, via, target) };
+                let plan = plan(&s, &request);
+                assert_eq!(plan.outcome, Outcome::Reached, "{mode:?} to {target:?}, flipped {flipped}: {plan:?}");
+                assert_eq!(
+                    plan.points,
+                    super::posture::elbow(via, target, Posture::Diagonal, flipped),
+                    "{mode:?} to {target:?}, flipped {flipped} runs the plain posture"
+                );
+                assert!(plan.replacements.is_empty() && plan.via_moves.is_empty(), "{mode:?} to {target:?} displaces nothing");
+            }
+        }
+    }
+}
