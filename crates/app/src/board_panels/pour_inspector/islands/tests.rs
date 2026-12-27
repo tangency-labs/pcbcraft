@@ -786,7 +786,7 @@ fn warning_click_from_closed_inspector_frames_after_layout_normal_mirrored_and_n
     h.state_mut().views.active.board.drc.show_pour_island_warnings = true;
     h.get_by_label("Collapse Properties").click();
     h.run();
-    h.set_size(egui::vec2(720.0, 560.0));
+    h.set_size(egui::vec2(520.0, 580.0));
     h.run();
     assert!(!h.state().views.active.board.pour_inspector.open);
     let narrow_entry = h.state().views.active.board.pour_inspector.island_entries()[0].clone();
