@@ -487,12 +487,27 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(vis[0].x_nm <= top_entries[0].location.x_nm && top_entries[0].location.x_nm <= vis[1].x_nm);
     assert!(vis[0].y_nm <= top_entries[0].location.y_nm && top_entries[0].location.y_nm <= vis[1].y_nm);
 
-    // Narrow layout (Compact style with Properties closed so Pour Inspector covers 100% of the
-    // narrow 260px canvas): defers frame with cue, then frames outside panels once widened!
+    // Narrow layout (same 3-pane Compact WindowEdges layout as DRC's narrow-pane test):
+    // panels cover the entire narrow PCB pane -> defers frame with cue, then frames outside
+    // panels once widened!
     h.state_mut().views.active.camera.set_mirrored(false);
+    h.state_mut().preferences.panel_placement = crate::preferences::PanelPlacement::WindowEdges;
     h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
-    h.state_mut().properties_open = false;
-    h.set_size(egui::vec2(260.0, 420.0));
+    {
+        use pcbcraft_chrome::editor::DockSide;
+        let app = h.state_mut();
+        let origin = app.views.active.id();
+        let peer = app.views.open_at(origin, Some(DockSide::Right)).unwrap();
+        let pcb = app.views.open_at(peer, Some(DockSide::Right)).unwrap();
+        app.views.switch_workspace(pcb, crate::editor_view::Workspace::Board, &app.session);
+        app.views.bind(pcb);
+        app.views.active.board.target = Some(target);
+    }
+    h.run();
+    run_drc_to_completion(&mut h);
+    h.get_by_label("Collapse Properties").click();
+    h.run();
+    h.set_size(egui::vec2(960.0, 460.0));
     h.run();
     assert!(h.state_mut().focus_pour_island(top_entries[1].target.clone(), true));
     h.run();
@@ -501,7 +516,7 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
         "narrow viewport covered by panels must defer frame and show cue"
     );
     assert!(h.state().views.active.camera.has_pending_frame());
-    h.set_size(egui::vec2(1400.0, 820.0));
+    h.set_size(egui::vec2(1600.0, 900.0));
     h.run();
     assert!(
         !h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
