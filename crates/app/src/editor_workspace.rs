@@ -2244,11 +2244,8 @@ impl PcbApp {
             if self.views.active.board.drc.open {
                 self.refresh_pour_island_review();
             }
-            let has_zones = self
-                .session
-                .project()
-                .and_then(|project| target.and_then(|t| project.board_view(t)))
-                .is_some_and(|board| !board.zones().is_empty());
+            let has_zones =
+                self.session.project().and_then(|project| target.and_then(|t| project.board_view(t))).is_some_and(|board| !board.zones().is_empty());
             let drc_action = {
                 let board_state = &mut self.views.active.board;
                 let pour_islands = crate::board_drc::PourIslandWarnings {

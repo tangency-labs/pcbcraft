@@ -58,10 +58,7 @@ impl FillIdentity {
 
 impl PartialEq for FillIdentity {
     fn eq(&self, other: &Self) -> bool {
-        self.board == other.board
-            && self.authority.ptr_eq(&other.authority)
-            && self.stamp == other.stamp
-            && self.fill.ptr_eq(&other.fill)
+        self.board == other.board && self.authority.ptr_eq(&other.authority) && self.stamp == other.stamp && self.fill.ptr_eq(&other.fill)
     }
 }
 
@@ -238,12 +235,8 @@ impl BoardView<'_> {
         if fill.board != self.target {
             return None;
         }
-        let identity = FillIdentity {
-            board: self.target,
-            authority: Arc::downgrade(&cache.authority),
-            stamp: cache.stamp(),
-            fill: Arc::downgrade(fill),
-        };
+        let identity =
+            FillIdentity { board: self.target, authority: Arc::downgrade(&cache.authority), stamp: cache.stamp(), fill: Arc::downgrade(fill) };
         Some((identity, fill.clone()))
     }
 

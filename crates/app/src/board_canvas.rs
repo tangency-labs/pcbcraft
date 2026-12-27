@@ -958,12 +958,7 @@ pub(super) fn show(
         };
         project.zones().iter().any(|z| z.id == zone && z.on_layer(layer)) && project.layers().iter().any(|l| l.id == layer)
     });
-    let fill_pass = |on_active| crate::board_fills::Pass {
-        active: active_copper,
-        on_active,
-        dim_inactive,
-        highlighted: fill_highlight,
-    };
+    let fill_pass = |on_active| crate::board_fills::Pass { active: active_copper, on_active, dim_inactive, highlighted: fill_highlight };
     let mut pour_warnings = crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.

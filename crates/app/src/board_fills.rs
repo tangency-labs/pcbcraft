@@ -280,13 +280,7 @@ pub(super) enum Highlight<'a> {
     /// Whole `(zone, layer)` pour highlight from the pour table.
     Pour(uuid::Uuid, uuid::Uuid),
     /// Single retained copper patch within its exact completed fill result.
-    Island {
-        identity: &'a pcbcraft_engine::board::fill::FillIdentity,
-        zone: uuid::Uuid,
-        layer: uuid::Uuid,
-        zone_index: usize,
-        island_index: usize,
-    },
+    Island { identity: &'a pcbcraft_engine::board::fill::FillIdentity, zone: uuid::Uuid, layer: uuid::Uuid, zone_index: usize, island_index: usize },
 }
 
 /// Extract the exact boundary edges (outer contour and hole contours) of one triangulated
@@ -387,14 +381,13 @@ pub(super) fn paint(
             let color = match active_highlight {
                 Some(_) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
                 Some(_) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
-                None => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false)),
+                None => {
+                    pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false))
+                }
             };
             let dimmed = active_highlight.map_or(dim_inactive && !on && active.is_some(), |_| !is_highlighted);
-            let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false)).gamma_multiply(if is_highlighted {
-                0.90
-            } else {
-                0.66
-            });
+            let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false))
+                .gamma_multiply(if is_highlighted { 0.90 } else { 0.66 });
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island
                 .mesh

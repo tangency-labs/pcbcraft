@@ -414,12 +414,9 @@ impl State {
     /// Update the hidden-layer cue to reflect whether the focused island's layer is currently hidden.
     pub(crate) fn sync_hidden_layer_hint(&mut self, hidden_layers: &BTreeSet<String>) {
         self.hidden_layer_hint = self.active_island().and_then(|entry| {
-            hidden_layers.contains(&entry.target.key.layer.to_string()).then(|| {
-                format!(
-                    "Layer {} is hidden — showing only this patch on canvas without changing layer visibility.",
-                    entry.layer
-                )
-            })
+            hidden_layers
+                .contains(&entry.target.key.layer.to_string())
+                .then(|| format!("Layer {} is hidden — showing only this patch on canvas without changing layer visibility.", entry.layer))
         });
     }
 
@@ -457,9 +454,7 @@ impl State {
             && self.focused_island.as_ref().is_some_and(|target| {
                 target.authority.opening == opening
                     && target.authority.revision == revision
-                    && view
-                        .and_then(|board| board.completed_zone_fill_identity())
-                        .is_some_and(|(identity, _)| identity == target.authority.identity)
+                    && view.and_then(|board| board.completed_zone_fill_identity()).is_some_and(|(identity, _)| identity == target.authority.identity)
             });
         if !live {
             if self.deferred_frame_hint {
@@ -695,9 +690,7 @@ impl State {
         let row_focused = focused.is_some_and(|id| self.rows.iter().any(|row| row_id(row.key) == id));
         let island_count = self.island_entries().len();
         let island_focused = focused.is_some_and(|id| {
-            self.prev_button_id == Some(id)
-                || self.next_button_id == Some(id)
-                || (0..island_count).any(|idx| island_row_id(idx) == id)
+            self.prev_button_id == Some(id) || self.next_button_id == Some(id) || (0..island_count).any(|idx| island_row_id(idx) == id)
         });
         let island_row_focused = focused.is_some_and(|id| (0..island_count).any(|idx| island_row_id(idx) == id));
 
@@ -705,14 +698,8 @@ impl State {
         let mut island_step_target: Option<IslandTarget> = None;
         let mut focus_island_row: Option<usize> = None;
         let window_focused = ui.input(|input| input.focused);
-        let kb_ready = islands::keyboard_ready(
-            crate::IN_BROWSER,
-            window_focused,
-            enabled,
-            self.collapsed,
-            egui::Popup::is_any_open(ui.ctx()),
-            tool_busy,
-        );
+        let kb_ready =
+            islands::keyboard_ready(crate::IN_BROWSER, window_focused, enabled, self.collapsed, egui::Popup::is_any_open(ui.ctx()), tool_busy);
         if kb_ready {
             if island_focused && self.islands_expanded && *fill_state == FillState::Ready && island_count > 0 {
                 let steps = ui.input_mut(consume_vertical_steps);
@@ -919,10 +906,7 @@ impl State {
                                         .as_ref()
                                         .and_then(|target| self.island_entries().iter().position(|e| e.target == *target));
                                     ui.horizontal_wrapped(|ui| {
-                                        let prev = ui.add_enabled(
-                                            entries_len > 0,
-                                            egui::Button::new("Previous"),
-                                        );
+                                        let prev = ui.add_enabled(entries_len > 0, egui::Button::new("Previous"));
                                         self.prev_button_id = Some(prev.id);
                                         prev.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Previous copper island"));
                                         automation::publish(ui, &prev, format!("{scope}:islands:previous"));
@@ -934,10 +918,7 @@ impl State {
                                                 m.set_focus_lock_filter(prev.id, egui::EventFilter { vertical_arrows: true, ..Default::default() })
                                             });
                                         }
-                                        let next = ui.add_enabled(
-                                            entries_len > 0,
-                                            egui::Button::new("Next"),
-                                        );
+                                        let next = ui.add_enabled(entries_len > 0, egui::Button::new("Next"));
                                         self.next_button_id = Some(next.id);
                                         next.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Next copper island"));
                                         automation::publish(ui, &next, format!("{scope}:islands:next"));
@@ -1026,20 +1007,14 @@ impl State {
                                             ))
                                             .strong(),
                                         );
-                                        ui.label(shell::dim(format!(
-                                            "Area: {} · Copper point: {}",
-                                            entry.area_text(),
-                                            entry.location_text(unit)
-                                        )));
+                                        ui.label(shell::dim(format!("Area: {} · Copper point: {}", entry.area_text(), entry.location_text(unit))));
                                         ui.label(shell::dim(format!("Contacts: {}", entry.contacts_summary())));
                                         ui.label(shell::dim(entry.reason()));
                                         if let Some(cue) = self.hidden_layer_hint.as_deref() {
                                             ui.label(egui::RichText::new(cue).color(entry.status_color()));
                                         }
                                         if self.deferred_frame_hint {
-                                            ui.label(shell::dim(
-                                                "Widen the window or collapse panels to frame this copper island clearly.",
-                                            ));
+                                            ui.label(shell::dim("Widen the window or collapse panels to frame this copper island clearly."));
                                         }
                                         ui.label(shell::dim("Read-only review — place a stitching via manually if needed."));
                                     }

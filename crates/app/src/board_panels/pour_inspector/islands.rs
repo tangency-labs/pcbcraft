@@ -138,9 +138,7 @@ impl IslandReviewEntry {
             IslandStatus::Split if self.connectivity.indirect_only() => {
                 "Indirectly connected to a split same-net pad or via group (via track, arc or pour), but disconnected from the net's reference group."
             }
-            IslandStatus::Split => {
-                "Directly contacts a same-net pad or via, but this copper group is split from the net's reference terminal group."
-            }
+            IslandStatus::Split => "Directly contacts a same-net pad or via, but this copper group is split from the net's reference terminal group.",
             IslandStatus::Unanchored if self.connectivity.indirect_only() => {
                 "Indirectly connected to a via through tracks, arcs or overlapping pours on a net with no pad reference."
             }
@@ -156,11 +154,7 @@ impl IslandReviewEntry {
         match c.status {
             IslandStatus::Floating => "0 direct pads, 0 direct vias · isolated".to_owned(),
             IslandStatus::Split | IslandStatus::Unanchored if c.indirect_only() => {
-                format!(
-                    "No direct pad/via · indirect ({}, {} in group)",
-                    plural(c.group_pads, "pad"),
-                    plural(c.group_vias, "via")
-                )
+                format!("No direct pad/via · indirect ({}, {} in group)", plural(c.group_pads, "pad"), plural(c.group_vias, "via"))
             }
             IslandStatus::Split | IslandStatus::Unanchored => {
                 format!(
@@ -206,24 +200,12 @@ impl IslandReviewEntry {
     }
 
     pub(crate) fn drc_row_text(&self, unit: units::Unit) -> String {
-        format!(
-            "{} · {} · {} ({}) · {} · {}",
-            self.status_label(),
-            self.net,
-            self.layer,
-            self.pour_label,
-            self.area_text(),
-            self.location_text(unit)
-        )
+        format!("{} · {} · {} ({}) · {} · {}", self.status_label(), self.net, self.layer, self.pour_label, self.area_text(), self.location_text(unit))
     }
 }
 
 fn plural(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
+    if count == 1 { format!("1 {noun}") } else { format!("{count} {noun}s") }
 }
 
 fn bounds_sort_key(bounds: [f64; 4]) -> (i64, i64, i64, i64) {
@@ -254,10 +236,8 @@ pub(crate) fn build_island_review(
 
     for (zone_index, zone_fill) in fill.zones.iter().enumerate() {
         let key = PourKey { zone: zone_fill.id, layer: zone_fill.layer };
-        let (stack_index, layer_name, layer_color) = layer_info
-            .get(&zone_fill.layer)
-            .cloned()
-            .unwrap_or((usize::MAX, "Unknown layer".to_owned(), Color32::GRAY));
+        let (stack_index, layer_name, layer_color) =
+            layer_info.get(&zone_fill.layer).cloned().unwrap_or((usize::MAX, "Unknown layer".to_owned(), Color32::GRAY));
         let priority = zone_priorities.get(&zone_fill.id).copied().unwrap_or(0);
         let net = net_names.get(&zone_fill.net).cloned().unwrap_or_else(|| crate::board_appearance::unnamed_net(zone_fill.net));
         let simple = zone_fill.id.simple().to_string();
@@ -352,14 +332,7 @@ pub(crate) fn step_index(current: Option<usize>, len: usize, forward: bool) -> O
 /// Whether keyboard stepping in the Pour Inspector is allowed in this host and UI focus state.
 /// Desktop hosts require OS window focus; browser hosts allow keys when the canvas/tab is active.
 /// Never intercepts keys while disabled, collapsed, a popup is open, or a canvas tool owns input.
-pub(crate) fn keyboard_ready(
-    in_browser: bool,
-    window_focused: bool,
-    enabled: bool,
-    collapsed: bool,
-    popup_open: bool,
-    tool_busy: bool,
-) -> bool {
+pub(crate) fn keyboard_ready(in_browser: bool, window_focused: bool, enabled: bool, collapsed: bool, popup_open: bool, tool_busy: bool) -> bool {
     enabled && !collapsed && !popup_open && !tool_busy && (in_browser || window_focused)
 }
 

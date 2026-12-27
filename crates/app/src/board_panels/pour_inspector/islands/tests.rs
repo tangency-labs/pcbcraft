@@ -58,9 +58,7 @@ fn mixed_multilayer_board() -> (Harness<'static, PcbApp>, Uuid, Uuid, Uuid) {
         let p = h.state().session.project().unwrap();
         let v = p.board_view(p.board_target().unwrap()).unwrap();
         let line = v.ratsnest().unwrap().lines[0].clone();
-        v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap()))
-            .unwrap()
-            .unwrap()
+        v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap()
     };
     let _ = target_net;
     h.state_mut()
@@ -128,9 +126,7 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
         let p = h.state().session.project().unwrap();
         let v = p.board_view(p.board_target().unwrap()).unwrap();
         let line = v.ratsnest().unwrap().lines[0].clone();
-        v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap()))
-            .unwrap()
-            .unwrap()
+        v.net_class_target_for_copper(&format!("{}:{}", line.from.footprint, line.from.pad.inspect()["pad"].as_str().unwrap())).unwrap().unwrap()
     };
     let rev = h.state().session.revision();
     h.state_mut()
@@ -149,10 +145,7 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
     let rev = h.state().session.revision();
     h.state_mut()
         .session
-        .apply(
-            ADD_VIA,
-            &json!({"at": {"x_nm": 9_000_000, "y_nm": 4_000_000}, "target": net_target, "expected_revision": rev}),
-        )
+        .apply(ADD_VIA, &json!({"at": {"x_nm": 9_000_000, "y_nm": 4_000_000}, "target": net_target, "expected_revision": rev}))
         .unwrap();
     let rev = h.state().session.revision();
     h.state_mut()
@@ -224,8 +217,24 @@ fn mixed_statuses_multiple_layers_indirect_distinction_and_deterministic_order()
     for pair in entries.windows(2) {
         let a = &pair[0];
         let b = &pair[1];
-        let ka = (a.stack_index, Reverse(a.priority), a.target.key.zone, bounds_sort_key(a.bounds_nm), a.location.y_nm, a.location.x_nm, a.target.island_index);
-        let kb = (b.stack_index, Reverse(b.priority), b.target.key.zone, bounds_sort_key(b.bounds_nm), b.location.y_nm, b.location.x_nm, b.target.island_index);
+        let ka = (
+            a.stack_index,
+            Reverse(a.priority),
+            a.target.key.zone,
+            bounds_sort_key(a.bounds_nm),
+            a.location.y_nm,
+            a.location.x_nm,
+            a.target.island_index,
+        );
+        let kb = (
+            b.stack_index,
+            Reverse(b.priority),
+            b.target.key.zone,
+            bounds_sort_key(b.bounds_nm),
+            b.location.y_nm,
+            b.location.x_nm,
+            b.target.island_index,
+        );
         assert!(ka <= kb, "island order must be deterministic: {ka:?} vs {kb:?}");
     }
     assert!(entries.iter().any(|e| e.target.key.layer == front));
@@ -274,11 +283,7 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
     let (h, front, _, _) = mixed_multilayer_board();
     let target = h.state().session.project().unwrap().board_target().unwrap();
     let (identity, _) = h.state().session.project().unwrap().board_view(target).unwrap().completed_zone_fill_identity().unwrap();
-    let authority = FillAuthority {
-        opening: h.state().session.history_root_revision(),
-        revision: h.state().session.revision(),
-        identity,
-    };
+    let authority = FillAuthority { opening: h.state().session.history_root_revision(), revision: h.state().session.revision(), identity };
     let long_entries: Vec<IslandReviewEntry> = (0..300)
         .map(|i| IslandReviewEntry {
             target: IslandTarget {
@@ -312,30 +317,35 @@ fn empty_and_long_lists_virtualize_and_step_every_patch_once_both_directions() {
     let mut vh = Harness::builder().with_context_setup(pcbcraft_chrome::install).with_size(Vec2::new(360.0, 220.0)).build_ui_state(
         |ui, (entries, rendered_rows): &mut (Vec<IslandReviewEntry>, usize)| {
             *rendered_rows = 0;
-            egui::ScrollArea::vertical().max_height(160.0).show_rows(ui, pcbcraft_chrome::pour_inspector::ISLAND_ROW_HEIGHT, entries.len(), |ui, range| {
-                *rendered_rows = range.len();
-                for idx in range {
-                    let e = &entries[idx];
-                    let _ = pcbcraft_chrome::pour_inspector::island_row(
-                        ui,
-                        egui::Id::unique(("virt_island", idx)),
-                        &pcbcraft_chrome::pour_inspector::IslandRow {
-                            status: e.status_label(),
-                            status_color: e.status_color(),
-                            net: &e.net,
-                            layer: &e.layer,
-                            layer_color: e.layer_color,
-                            pour: &e.pour_label,
-                            area: &e.area_text(),
-                            location: &e.location_text(pcbcraft_chrome::units::Unit::Mm),
-                            contacts: &e.contacts_summary(),
-                            highlighted: false,
-                        },
-                        &e.accessible_label(pcbcraft_chrome::units::Unit::Mm),
-                        None,
-                    );
-                }
-            });
+            egui::ScrollArea::vertical().max_height(160.0).show_rows(
+                ui,
+                pcbcraft_chrome::pour_inspector::ISLAND_ROW_HEIGHT,
+                entries.len(),
+                |ui, range| {
+                    *rendered_rows = range.len();
+                    for idx in range {
+                        let e = &entries[idx];
+                        let _ = pcbcraft_chrome::pour_inspector::island_row(
+                            ui,
+                            egui::Id::unique(("virt_island", idx)),
+                            &pcbcraft_chrome::pour_inspector::IslandRow {
+                                status: e.status_label(),
+                                status_color: e.status_color(),
+                                net: &e.net,
+                                layer: &e.layer,
+                                layer_color: e.layer_color,
+                                pour: &e.pour_label,
+                                area: &e.area_text(),
+                                location: &e.location_text(pcbcraft_chrome::units::Unit::Mm),
+                                contacts: &e.contacts_summary(),
+                                highlighted: false,
+                            },
+                            &e.accessible_label(pcbcraft_chrome::units::Unit::Mm),
+                            None,
+                        );
+                    }
+                },
+            );
         },
         (long_entries, 0usize),
     );
@@ -521,10 +531,7 @@ fn exact_framing_disjoint_holed_hidden_narrow_mirrored_and_no_edits() {
     assert!(h.state().views.active.camera.has_pending_frame());
     h.set_size(egui::vec2(1600.0, 900.0));
     h.run();
-    assert!(
-        !h.state().views.active.board.pour_inspector.has_deferred_frame_hint(),
-        "widening viewport must settle deferred frame and clear cue"
-    );
+    assert!(!h.state().views.active.board.pour_inspector.has_deferred_frame_hint(), "widening viewport must settle deferred frame and clear cue");
     let vis_after = h.state().views.active.camera.visible_bounds_nm().unwrap();
     assert!(vis_after[0].x_nm <= top_entries[1].location.x_nm && top_entries[1].location.x_nm <= vis_after[1].x_nm);
     assert!(vis_after[0].y_nm <= top_entries[1].location.y_nm && top_entries[1].location.y_nm <= vis_after[1].y_nm);

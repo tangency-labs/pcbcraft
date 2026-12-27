@@ -629,11 +629,7 @@ impl Drc {
                 // Never alters native DRC report schema, counts, pass status, waivers or cursors.
                 ui.add_space(4.0);
                 ui.separator();
-                let toggle = pcbcraft_chrome::controls::checkbox(
-                    ui,
-                    &mut self.show_pour_island_warnings,
-                    "Pour island warnings (supplemental)",
-                );
+                let toggle = pcbcraft_chrome::controls::checkbox(ui, &mut self.show_pour_island_warnings, "Pour island warnings (supplemental)");
                 automation::publish(ui, &toggle, format!("board_drc:{}:pour_islands:toggle", view.0));
                 if self.show_pour_island_warnings {
                     ui.label(shell::dim("Supplemental review from current fill — not a DRC violation."));
