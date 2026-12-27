@@ -149,9 +149,11 @@ enum CenterRequest {
     Frame {
         corners: [Point; 2],
         token: u64,
-        /// When true, skip settling on the current pass so panels opened later in this frame
-        /// enter `covered` before the camera frames or reports a narrow pane.
-        wait_next_layout: bool,
+        /// Remaining `set_uncovered` layout passes to skip before attempting to frame, so any
+        /// post-selection panel resize (opening/expanding Pour Inspector, adding or resizing
+        /// details/cues, or repositioning DRC) enters `covered` before framing settles or reports
+        /// a narrow pane.
+        wait_layouts: u8,
         /// When set, verify that the achievable projected bounds (including highlight and marker
         /// clearance) fit inside the actual uncovered rectangle before consuming the request.
         clearance: Option<FrameClearance>,
@@ -797,19 +799,19 @@ impl Camera {
             return false;
         }
         let corners = [bounds.min, bounds.max].map(|corner| self.unsnapped(corner, Rect::ZERO));
-        self.queue_frame(corners, false, None);
+        self.queue_frame(corners, 0, None);
         true
     }
 
     /// Queue a deferred model-space frame request carrying an ownership token and required
-    /// screen-space clearance. When `wait_next_layout` is true, the current pass skips settling
-    /// so newly opened or repositioned panels enter `uncovered` before checking whether the
-    /// projected target and clearance fit.
-    pub(crate) fn request_frame_model_tracked(&mut self, corners: [Point; 2], wait_next_layout: bool, clearance: FrameClearance) -> u64 {
-        self.queue_frame(corners, wait_next_layout, Some(clearance))
+    /// screen-space clearance. `wait_layouts` skips that many `set_uncovered` passes so newly
+    /// opened, expanded, resized, or repositioned panels enter `uncovered` before checking whether
+    /// the projected target and clearance fit.
+    pub(crate) fn request_frame_model_tracked(&mut self, corners: [Point; 2], wait_layouts: u8, clearance: FrameClearance) -> u64 {
+        self.queue_frame(corners, wait_layouts, Some(clearance))
     }
 
-    fn queue_frame(&mut self, corners: [Point; 2], wait_next_layout: bool, clearance: Option<FrameClearance>) -> u64 {
+    fn queue_frame(&mut self, corners: [Point; 2], wait_layouts: u8, clearance: Option<FrameClearance>) -> u64 {
         self.next_frame_token = self.next_frame_token.wrapping_add(1);
         if self.next_frame_token == 0 {
             self.next_frame_token = 1;
@@ -817,8 +819,8 @@ impl Camera {
         let token = self.next_frame_token;
         self.cancel_zoom();
         self.fit_requested = None;
-        let cannot_fit = clearance.is_some() && !wait_next_layout;
-        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout, clearance, cannot_fit });
+        let cannot_fit = clearance.is_some() && wait_layouts == 0;
+        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_layouts, clearance, cannot_fit });
         token
     }
 
@@ -835,9 +837,10 @@ impl Camera {
                 CenterRequest::NextLayout(point) => point,
                 CenterRequest::GeometryChange(point) if !stable => point,
                 CenterRequest::GeometryChange(_) => return false,
-                CenterRequest::Frame { corners, token, wait_next_layout, clearance, .. } => {
-                    if wait_next_layout {
-                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance, cannot_fit: false });
+                CenterRequest::Frame { corners, token, wait_layouts, clearance, .. } => {
+                    if wait_layouts > 0 {
+                        self.center_requested =
+                            Some(CenterRequest::Frame { corners, token, wait_layouts: wait_layouts - 1, clearance, cannot_fit: false });
                         return true;
                     }
                     // A canvas without sufficient usable area cannot frame yet; keep the request
@@ -850,8 +853,7 @@ impl Camera {
                         }
                     };
                     if !framed || !stable {
-                        self.center_requested =
-                            Some(CenterRequest::Frame { corners, token, wait_next_layout: false, clearance, cannot_fit: !framed });
+                        self.center_requested = Some(CenterRequest::Frame { corners, token, wait_layouts: 0, clearance, cannot_fit: !framed });
                     }
                     return !stable;
                 }

@@ -1255,11 +1255,7 @@ impl crate::PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.views.active.board.compare.leave_earlier();
 
-        let layout_changed = open_inspector
-            && (!self.views.active.board.pour_inspector.open
-                || self.views.active.board.pour_inspector.collapsed
-                || !self.views.active.board.pour_inspector.islands_expanded
-                || self.views.active.board.pour_inspector.focused_island.is_none());
+        let wait_layouts = if open_inspector && self.views.active.panels[crate::workspace_panels::POURS].wanted_height().is_some() { 2 } else { 1 };
         if open_inspector {
             self.views.active.board.pour_inspector.open = true;
             self.views.active.board.pour_inspector.collapsed = false;
@@ -1287,17 +1283,12 @@ impl crate::PcbApp {
                 edge_pad: pcbcraft_chrome::board::ISLAND_HIGHLIGHT_EDGE_PAD,
                 marker: entry.location.map(|loc| (loc, pcbcraft_chrome::board::ISLAND_HIGHLIGHT_MARKER_RADIUS)),
             };
-            if layout_changed {
-                // Retain the authority-bound request across this pass so newly opened Pour
-                // Inspector and repositioned DRC cards enter `uncovered` before settling.
-                let token = self.views.active.camera.request_frame_model_tracked(corners, true, clearance);
-                self.views.active.board.pour_inspector.set_owned_pending_frame(Some((token, target)), false);
-            } else if self.views.active.camera.frame_model_bounds_fitting(corners, clearance) {
-                self.views.active.board.pour_inspector.set_owned_pending_frame(None, false);
-            } else {
-                let token = self.views.active.camera.request_frame_model_tracked(corners, false, clearance);
-                self.views.active.board.pour_inspector.set_owned_pending_frame(Some((token, target)), true);
-            }
+            // Always retain an authority-bound tracked request across the current pass so any
+            // post-selection layout change (newly rendered or resized island details, hidden-layer
+            // cues, opening/expanding Pour Inspector, or DRC repositioning) enters `uncovered`
+            // before framing settles or reports a narrow pane.
+            let token = self.views.active.camera.request_frame_model_tracked(corners, wait_layouts, clearance);
+            self.views.active.board.pour_inspector.set_owned_pending_frame(Some((token, target)), false);
         } else if let Some(location) = entry.location {
             self.views.active.camera.center_on(location);
             self.views.active.board.pour_inspector.set_owned_pending_frame(None, false);
