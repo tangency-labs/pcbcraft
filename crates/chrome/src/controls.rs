@@ -174,9 +174,6 @@ pub fn disclosure_heading(ui: &mut Ui, handle: String, title: &str, open: bool) 
     let text = ui.painter().layout(title.to_owned(), egui::TextStyle::Button.resolve(ui.style()), t.text, (width - side).max(1.));
     let (_, rect) = ui.allocate_space(egui::vec2(width, side.max(text.size().y + 4.)));
     let response = ui.interact(rect, ui.make_persistent_id(&handle), egui::Sense::click());
-    if response.clicked() {
-        response.request_focus();
-    }
     let expanded = open ^ response.clicked();
     if response.hovered() {
         kit::panel_header_hover(ui.painter(), rect);

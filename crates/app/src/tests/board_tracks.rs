@@ -3676,10 +3676,12 @@ fn drc_groups_preserve_selection_counts_and_other_views() {
     let selected = snapshot(&h);
     assert_eq!(selected.1, Some(0));
     click(&mut h, error);
-    assert!(h.get_by_label(error).is_focused());
     assert!(h.query_by_label_contains(row).is_none());
     assert!(h.query_by_label_contains("No outline · The board").is_some());
     assert_eq!(snapshot(&h), selected);
+    h.get_by_label(error).focus();
+    h.run();
+    assert!(h.get_by_label(error).is_focused());
     h.key_press(Key::Space);
     h.run();
     assert!(h.query_by_label_contains(row).is_some());
