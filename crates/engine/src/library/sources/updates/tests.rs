@@ -545,7 +545,10 @@ fn adoption_note_pages_share_one_review_across_targets() {
     let state = AdoptionState::capture(&session);
     params["note_offset"] = first["next_note_offset"].clone();
     assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+    params.as_object_mut().unwrap().remove("note_offset");
     params["preview"] = first["preview"].clone();
+    assert!(session.execute(PREVIEW_ADOPTION, &params).is_err());
+    params["note_offset"] = first["next_note_offset"].clone();
     let last = session.execute(PREVIEW_ADOPTION, &params).unwrap();
     assert_eq!(last["preview"], first["preview"]);
     assert!(last.get("next_note_offset").is_none());
@@ -577,7 +580,9 @@ fn adoption_preview_reports_change_reason_from_the_exact_revision() {
     let before = session.snapshot().unwrap();
     let instance = before.components().next().unwrap().id();
     let preview = session.execute(PREVIEW_ADOPTION, &json!({"instances":[instance],"expected_revision":session.revision()})).unwrap();
-    assert_eq!(preview["changes"][0]["change"], json!(change));
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
+    assert_eq!(preview["changes"][0]["history"], 0);
+    assert_eq!(preview["publisher_notes"], json!([[{"revision": 2, "reason": change.reason, "note": change.note}]]));
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     let mut other = documents;
     let change = Change { reason: Reason::Customer, note: "A conflicting reason at the same pin".into() };
@@ -614,8 +619,10 @@ fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
         let revision = session.revision();
         let instance = before.components().next().unwrap().id();
         let params = json!({"instances":[instance],"expected_revision":revision});
+        let expected_notes = json!([[{"revision": 2, "reason": original.reason, "note": original.note}]]);
         let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
-        assert_eq!(review["changes"][0]["change"], json!(original));
+        assert!(review["changes"][0].get("change").is_none(), "{review}");
+        assert_eq!(review["publisher_notes"], expected_notes);
 
         if let Some(malformed) = malformed_gap {
             let unchanged = documents.remove(wrapped).unwrap();
@@ -630,7 +637,9 @@ fn same_registration_metadata_refresh_refuses_adoption_without_editing() {
                 // Reappearance alone is allowed. Omit it again before sending divergent text.
                 documents.insert(wrapped.into(), unchanged);
                 session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
-                assert_eq!(session.execute(PREVIEW_ADOPTION, &params).unwrap()["changes"][0]["change"], json!(original));
+                let reopened = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+                assert!(reopened["changes"][0].get("change").is_none(), "{reopened}");
+                assert_eq!(reopened["publisher_notes"], expected_notes);
                 documents.remove(wrapped);
                 session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
             }
@@ -2405,7 +2414,7 @@ fn publisher_notes_come_from_registrations_when_project_copies_sort_first() {
         assert_eq!(rows.len(), 2);
         for row in rows {
             assert_eq!(row["history"], 0);
-            assert_eq!(row["change"], json!(noted(3)));
+            assert!(row.get("change").is_none(), "{row}");
         }
         params["preview"] = preview["preview"].clone();
         let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
@@ -2416,7 +2425,7 @@ fn publisher_notes_come_from_registrations_when_project_copies_sort_first() {
 
 /// Project-scoped KiCad-imported revisions update only from the project's own saved copies.
 /// A colliding external `kicad-*` source with `.pcrelease.json` notes must never inject its
-/// publisher notes into an imported update's `change`, `publisher_notes`, or refusal message.
+/// publisher notes into an imported update's `publisher_notes` or refusal message.
 #[test]
 fn kicad_imported_updates_ignore_colliding_external_publisher_notes() {
     use crate::library::revision_change::{Change, Reason};
@@ -2503,11 +2512,11 @@ fn kicad_imported_updates_ignore_colliding_external_publisher_notes() {
     let mut params = json!({"instances":[adopt_id],"expected_revision":session.revision()});
     let preview = session.execute(PREVIEW_ADOPTION, &params).unwrap();
     assert_eq!(preview["changes"][0]["to"]["revision"], 3);
-    assert!(preview["changes"][0]["change"].is_null(), "{preview}");
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
     assert_eq!(preview["publisher_notes"], json!([[]]), "{preview}");
     params["preview"] = preview["preview"].clone();
     let applied = session.execute(APPLY_ADOPTION, &params).unwrap();
-    assert!(applied["changes"][0]["change"].is_null(), "{applied}");
+    assert!(applied["changes"][0].get("change").is_none(), "{applied}");
     assert_eq!(applied["publisher_notes"], json!([[]]), "{applied}");
 
     let err = session.execute(PREVIEW_ADOPTION, &json!({"instances":[refuse_id],"expected_revision":session.revision()})).unwrap_err();

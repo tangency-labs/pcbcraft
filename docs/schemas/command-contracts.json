@@ -2274,6 +2274,14 @@
     "library.preview_adoption": {
       "params": {
         "additionalProperties": false,
+        "dependentRequired": {
+          "note_offset": [
+            "preview"
+          ],
+          "preview": [
+            "note_offset"
+          ]
+        },
         "properties": {
           "expected_revision": {
             "minimum": 0,

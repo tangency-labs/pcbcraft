@@ -157,8 +157,11 @@ Without references or unevaluated keywords, the rules are:
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
   loosened, `anyOf` alternatives appended, an `anyOf` added where one
   alternative is only a `required` list of names the old schema already
-  required (every old call matches it), a `$defs` or `definitions` entry
-  added, `examples` changed, or an equal-length `prefixItems` child loosened;
+  required (every old call matches it), `dependentRequired` added or extended
+  on a closed object while keeping existing entries unchanged and triggering
+  only on parameter names absent from the old schema's `properties`, a `$defs`
+  or `definitions` entry added, `examples` changed, or an equal-length
+  `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or
   added, a `pattern`, `format`, `const` or `multipleOf` added or changed, a

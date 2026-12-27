@@ -135,7 +135,9 @@ fn logic_only_pass_answers_library_adoption_commands() {
 
     let preview = execute_unpainted(&mut app, &ctx, PREVIEW_ADOPTION, json!({"instances":[instance],"expected_revision":revision})).unwrap();
     assert_eq!(preview["applied"], false, "{preview}");
-    assert_eq!(preview["changes"][0]["change"]["note"], "Correct the shared symbol title", "{preview}");
+    assert!(preview["changes"][0].get("change").is_none(), "{preview}");
+    assert_eq!(preview["changes"][0]["history"], 0, "{preview}");
+    assert_eq!(preview["publisher_notes"][0][0]["note"], "Correct the shared symbol title", "{preview}");
     assert_eq!(app.session.revision(), revision);
 
     let applied =

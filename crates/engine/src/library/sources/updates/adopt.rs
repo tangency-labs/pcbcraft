@@ -500,9 +500,8 @@ async fn prepare_project(
         let index = histories.len();
         let (history, earliest) = histories.entry(target).or_insert((index, key.clone()));
         earliest.revision = earliest.revision.min(key.revision);
-        let target_change = (!inventory.is_imported_library(&target.library)).then(|| catalog.publisher_change(target)).flatten();
         let mut change = json!({"part_instance":instance.id(),"reference":instance.reference(),"from":key,"to":target,"history":*history,
-            "digest":discovery.value["latest_digest"],"fields":fields,"change":target_change,"drawing_changed":drawing_changed});
+            "digest":discovery.value["latest_digest"],"fields":fields,"drawing_changed":drawing_changed});
         if let Replacement::Part(_, Some(symbol)) = &replacement {
             // The part digest covers only the part document. Binding the redrawn symbol's content
             // into the preview makes Apply refuse a different drawing loaded at the same address.
