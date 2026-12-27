@@ -4545,8 +4545,7 @@ fn drc_rerun_retains_matching_group_identity_across_one_row_pages_removal_and_re
         let view = project.board_view(target).unwrap();
         let layer = layer_named(&h, "Top");
         let registry = project.inspect_net_registry().unwrap();
-        let nets: Vec<Uuid> =
-            registry["nets"].as_array().unwrap().iter().filter_map(|net| serde_json::from_value(net["id"].clone()).ok()).collect();
+        let nets: Vec<Uuid> = registry["nets"].as_array().unwrap().iter().filter_map(|net| serde_json::from_value(net["id"].clone()).ok()).collect();
         let lines: Vec<_> = view.ratsnest().unwrap().lines.iter().map(|line| (line.from.position, line.to.position)).collect();
         (target.board, layer, nets, lines)
     };
