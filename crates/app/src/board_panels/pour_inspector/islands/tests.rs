@@ -2102,11 +2102,11 @@ fn switching_to_taller_island_details_waits_for_post_switch_layout() {
 }
 
 /// 17. With mixed Floating and Split copper warnings visible and a narrow top strip
-/// (~300x96) above a floating Pour Inspector, framing a small 0.25 mm square patch must keep the
-/// entire projected island, highlight halo and copper-point marker clear of both workspace cards
-/// and the actual painted copper warning legend in normal and mirrored views — while preserving
-/// normal top-left legend placement outside island review, relocating when another clear corner
-/// exists, and leaving native DRC framing unchanged.
+///     (~300x96) above a floating Pour Inspector, framing a small 0.25 mm square patch must keep the
+///     entire projected island, highlight halo and copper-point marker clear of both workspace cards
+///     and the actual painted copper warning legend in normal and mirrored views — while preserving
+///     normal top-left legend placement outside island review, relocating when another clear corner
+///     exists, and leaving native DRC framing unchanged.
 #[test]
 fn floating_split_warning_legend_stays_clear_of_focused_small_patch_normal_and_mirrored() {
     use pcbcraft_chrome::workspace::panels::Position;

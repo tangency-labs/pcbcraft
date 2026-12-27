@@ -117,19 +117,12 @@ pub(crate) fn legend_rect(rect: Rect, pattern_count: usize, avoid: Option<Rect>,
     };
 
     let clear = pcbcraft_chrome::workspace::catalog::uncovered(rect, cards);
-    if clear.is_positive() {
-        for candidate in corners_of(clear) {
-            if valid(candidate) {
-                return Some(candidate);
-            }
-        }
+    if clear.is_positive()
+        && let Some(candidate) = corners_of(clear).into_iter().find(|&candidate| valid(candidate))
+    {
+        return Some(candidate);
     }
-    for candidate in corners_of(rect) {
-        if valid(candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+    corners_of(rect).into_iter().find(|&candidate| valid(candidate))
 }
 
 /// Only list warnings painted by this frame's two visible-layer passes. No input capture.
