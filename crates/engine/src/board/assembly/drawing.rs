@@ -306,8 +306,14 @@ struct PrintPart {
     fitted: bool,
 }
 
+struct SelectedPrintPart<'a> {
+    outlines: &'a [(Vec<Point>, bool)],
+    label: Option<&'a Label>,
+    cross: Option<[[Point; 2]; 2]>,
+}
+
 impl PrintPart {
-    fn selected(&self, selected_layers: &[Uuid], default_layer: Option<Uuid>) -> (&[(Vec<Point>, bool)], Option<&Label>, Option<[[Point; 2]; 2]>) {
+    fn selected(&self, selected_layers: &[Uuid], default_layer: Option<Uuid>) -> SelectedPrintPart<'_> {
         let has_default = default_layer.is_some_and(|id| selected_layers.contains(&id));
         let (outlines, label) = if has_default { &self.shared_with_layer } else { &self.shared_without_layer };
         let cross = (!self.fitted)
@@ -320,7 +326,7 @@ impl PrintPart {
                 cross_lines(points, label.as_ref().map(|label| label.at))
             })
             .flatten();
-        (outlines, label.as_ref(), cross)
+        SelectedPrintPart { outlines, label: label.as_ref(), cross }
     }
 }
 
@@ -351,8 +357,8 @@ impl PrintParts {
     ) -> Result<(), PdfError> {
         let default_layer = self.default_fabrication[usize::from(side == Side::Back)];
         for part in self.parts.iter().filter(|part| part.side == side) {
-            let (outlines, label, cross) = part.selected(selected_layers, default_layer);
-            for (points, _) in outlines {
+            let selected = part.selected(selected_layers, default_layer);
+            for (points, _) in selected.outlines {
                 for &point in points {
                     include(point, PART_WIDTH / 2.);
                 }
@@ -362,12 +368,12 @@ impl PrintParts {
                     include(point, PART_WIDTH / 2.);
                 }
             }
-            if let Some(lines) = cross {
+            if let Some(lines) = selected.cross {
                 for point in lines.into_iter().flatten() {
                     include(point, CROSS_WIDTH / 2.);
                 }
             }
-            if let Some(label) = label {
+            if let Some(label) = selected.label {
                 for point in label.corners(scale, page)? {
                     include(point, 0.);
                 }
@@ -379,9 +385,9 @@ impl PrintParts {
     pub(in crate::board) fn draw(&self, target: PrintLayer<'_>, page: &mut Page, map: impl Fn(Point) -> [f64; 2]) -> Result<(), PdfError> {
         let default_layer = self.default_fabrication[usize::from(target.side == Side::Back)];
         for part in self.parts.iter().filter(|part| part.side == target.side) {
-            let (outlines, label, cross) = part.selected(target.selected, default_layer);
+            let selected = part.selected(target.selected, default_layer);
             if target.include_shared {
-                for (points, closed) in outlines {
+                for (points, closed) in selected.outlines {
                     page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
                 }
             }
@@ -389,14 +395,14 @@ impl PrintParts {
                 page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
             }
             if target.include_shared {
-                if let Some(lines) = cross {
+                if let Some(lines) = selected.cross {
                     page.set_ink(target.cross_ink);
                     for line in lines {
                         page.path(line.map(&map), CROSS_WIDTH, false, Fill::None);
                     }
                     page.set_ink([0; 3]);
                 }
-                if let Some(label) = label {
+                if let Some(label) = selected.label {
                     let [at, toward] = [label.at, label.toward].map(&map);
                     let angle = (toward[1] - at[1]).atan2(toward[0] - at[0]);
                     let height = label.height(target.scale);

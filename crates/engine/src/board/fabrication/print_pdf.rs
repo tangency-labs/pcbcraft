@@ -195,8 +195,10 @@ fn drawing_artwork(drawing: &Drawing, frame: Frame) -> Vec<Artwork> {
     out
 }
 
+type Bounds = ([f64; 2], [f64; 2]);
+
 /// Extend an optional output-frame bounding box with `[low, high]`.
-fn include_box(bounds: &mut Option<([f64; 2], [f64; 2])>, low: [f64; 2], high: [f64; 2]) {
+fn include_box(bounds: &mut Option<Bounds>, low: [f64; 2], high: [f64; 2]) {
     *bounds = Some(match *bounds {
         Some((a, b)) => ([a[0].min(low[0]), a[1].min(low[1])], [b[0].max(high[0]), b[1].max(high[1])]),
         None => (low, high),
@@ -204,7 +206,7 @@ fn include_box(bounds: &mut Option<([f64; 2], [f64; 2])>, low: [f64; 2], high: [
 }
 
 /// Include one artwork's stroke/fill extents into an optional bounding box.
-fn include_artwork(bounds: &mut Option<([f64; 2], [f64; 2])>, art: &Artwork) {
+fn include_artwork(bounds: &mut Option<Bounds>, art: &Artwork) {
     let (mut low, mut high) = bounds.unwrap_or(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]));
     art.include(&mut low, &mut high);
     if low[0].is_finite() && high[0].is_finite() {
@@ -216,8 +218,8 @@ fn include_artwork(bounds: &mut Option<([f64; 2], [f64; 2])>, art: &Artwork) {
 /// layer-keyed drawings so selecting one layer UUID never measures another layer's ink.
 struct PlotBounds {
     surface: Surface,
-    shared: Option<([f64; 2], [f64; 2])>,
-    by_layer: BTreeMap<Uuid, ([f64; 2], [f64; 2])>,
+    shared: Option<Bounds>,
+    by_layer: BTreeMap<Uuid, Bounds>,
 }
 
 /// One flattened Board Outline contour with its source Outline layer UUID and exact bounds.
@@ -450,7 +452,7 @@ impl BoardView<'_> {
             .iter()
             .map(|plot| {
                 let mut shared = None;
-                let mut by_layer: BTreeMap<Uuid, Option<([f64; 2], [f64; 2])>> = BTreeMap::new();
+                let mut by_layer: BTreeMap<Uuid, Option<Bounds>> = BTreeMap::new();
                 for item in &plot.items {
                     let art = artwork(&item.ink);
                     match item.layer {
@@ -464,7 +466,7 @@ impl BoardView<'_> {
             .collect();
         // Collect board drawings authored on any selected Fabrication layer UUID.
         let mut fab_drawings: BTreeMap<Uuid, Vec<Artwork>> = BTreeMap::new();
-        let mut fab_bounds: BTreeMap<Uuid, ([f64; 2], [f64; 2])> = BTreeMap::new();
+        let mut fab_bounds: BTreeMap<Uuid, Bounds> = BTreeMap::new();
         let selected_fab_ids: std::collections::BTreeSet<Uuid> =
             pages.iter().flatten().filter(|(_, draw)| matches!(draw, Drawn::Assembly(_))).map(|(layer, _)| layer.id).collect();
         if !selected_fab_ids.is_empty() {
@@ -496,40 +498,44 @@ impl BoardView<'_> {
             let area = [area_max[0] - area_min[0], area_max[1] - area_min[1]];
             let weight = f64::from(spec.presentation.line_weight_nm) * POINTS_PER_NM;
             let explicit_outline = resolved.iter().any(|(_, layer)| *layer == Drawn::Outline);
-            let mut extent: Option<([f64; 2], [f64; 2])> = None;
-            if explicit_outline {
+            let (mut min, mut max) = if explicit_outline {
+                let mut explicit = None;
                 for (layer, _) in resolved.iter().filter(|(_, drawn)| *drawn == Drawn::Outline) {
                     for contour in outline_contours.iter().filter(|contour| contour.layer == layer.id) {
-                        include_box(&mut extent, contour.low, contour.high);
+                        include_box(&mut explicit, contour.low, contour.high);
                     }
                 }
-                if extent.is_none() {
+                let Some(bounds) = explicit else {
                     return Err(CommandError::Unavailable(format!("Print set page {number} selects an Outline layer with no closed Board Outline.")));
-                }
+                };
+                bounds
             } else {
-                include_box(&mut extent, at(outline.min), at(outline.max));
-            }
+                (at(outline.min), at(outline.max))
+            };
+            let mut extend = |low: [f64; 2], high: [f64; 2]| {
+                min = [min[0].min(low[0]), min[1].min(low[1])];
+                max = [max[0].max(high[0]), max[1].max(high[1])];
+            };
             for (layer, drawn) in resolved {
                 match drawn {
                     Drawn::Plot(surface) => {
                         if let Some(bounds) = plot_bounds.iter().find(|entry| entry.surface == *surface) {
                             if let Some((low, high)) = bounds.shared {
-                                include_box(&mut extent, low, high);
+                                extend(low, high);
                             }
                             if let Some(&(low, high)) = bounds.by_layer.get(&layer.id) {
-                                include_box(&mut extent, low, high);
+                                extend(low, high);
                             }
                         }
                     }
                     Drawn::Assembly(_) => {
                         if let Some(&(low, high)) = fab_bounds.get(&layer.id) {
-                            include_box(&mut extent, low, high);
+                            extend(low, high);
                         }
                     }
                     Drawn::Outline => {}
                 }
             }
-            let (min, max) = extent.expect("page has either explicit or implicit closed outline bounds");
             let size = [(max[0] - min[0]).max(1.), (max[1] - min[1]).max(1.)];
             let selected_fab = |side: Side| -> Vec<Uuid> {
                 resolved.iter().filter(|(_, drawn)| *drawn == Drawn::Assembly(side)).map(|(layer, _)| layer.id).collect()
