@@ -435,6 +435,13 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
+- `unwired_sheet_pin`: `result.unwired_sheet_pin` warns for each
+  [sheet pin with nothing attached on its parent sheet](../schematic/hierarchical-sheets.md#unwired-sheet-pins).
+  A finding names the pin (`name`, `direction`) and addresses it on the parent:
+  `sheet`, `sheet_symbol`, `label` (the pin's ID, which wire commands take as
+  `sheet_pin`) and `at`, with the `child` sheet and `child_name` it leads into.
+  The result includes at most 256 detailed findings, with the exact
+  `total_findings` and a `truncated` flag.
 
 Two runs on one revision return identical bytes.
 

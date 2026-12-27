@@ -610,6 +610,7 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
+    assert_eq!(ran["erc_report"]["rules"][8]["rule"], "unwired_sheet_pin");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
     assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
 }
@@ -650,6 +651,62 @@ fn erc_commands_report_hierarchy_pairing_findings_through_mcp() {
     assert_eq!(finding["name"], "EN");
     assert_eq!(finding["child"]["sheet"]["path"], "Power");
     assert!(finding.get("parent").is_none());
+}
+
+/// An unwired sheet pin is returned through the shared `schematic.run_erc` and
+/// `schematic.erc_report` MCP commands, addressed on its parent sheet, and can be waived and
+/// wired there through MCP too.
+#[test]
+fn erc_commands_report_unwired_sheet_pins_through_mcp() {
+    use pcbcraft_engine::{
+        erc,
+        hierarchy::{ADD_LABEL, CREATE_CHILD},
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let main = s.project().unwrap().sheet_target();
+    s.apply(CREATE_CHILD, &json!({"sheet": main.id(), "name": "Driver", "x_nm": 10_160_000, "y_nm": 0, "expected_revision": s.revision()})).unwrap();
+    let child = s.project().unwrap().sheets().find(|sheet| sheet.name == "Driver").unwrap().target;
+    s.apply(ADD_LABEL, &json!({"sheet": child.id(), "name": "CTRL", "direction": "output", "x_nm": 0, "y_nm": 0, "expected_revision": s.revision()}))
+        .unwrap();
+    let block = s.project().unwrap().sheet_symbols()[0].id;
+    let label = s.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+
+    let call = |s: &mut Session, command: &str, params: Value| {
+        crate::backend::call_session(s, "engine.execute", &json!({"command": command, "params": params, "inspect": false})).unwrap()
+    };
+    let before = s.snapshot().unwrap();
+    let revision = s.revision();
+    let ran = call(&mut s, erc::RUN, json!({}));
+    assert_eq!(s.revision(), revision);
+    assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+    assert_eq!(call(&mut s, erc::REPORT, json!({})), ran);
+    assert_eq!(ran["erc_report"]["total_findings"], 1);
+    let rule = &ran["erc_report"]["rules"][8];
+    assert_eq!((&rule["rule"], &rule["title"], &rule["total_findings"]), (&json!("unwired_sheet_pin"), &json!("Unwired sheet pins"), &json!(1)));
+    let finding = &rule["result"]["unwired_sheet_pin"]["findings"][0];
+    let key = format!("unwired_sheet_pin/{}/sheet-symbol-{block}/label-{label}", main.id());
+    assert_eq!(finding["key"], key);
+    assert_eq!((&finding["rule"], &finding["severity"]), (&json!("unwired_sheet_pin"), &json!("warning")));
+    assert_eq!((&finding["name"], &finding["direction"], &finding["child_name"]), (&json!("CTRL"), &json!("output"), &json!("Driver")));
+    assert_eq!((&finding["sheet"], &finding["child"]), (&json!(main), &json!(child)));
+    assert_eq!((&finding["sheet_symbol"], &finding["label"]), (&json!(format!("sheet-symbol-{block}")), &json!(format!("label-{label}"))));
+    let at = s.project().unwrap().sheet_pins(&s.project().unwrap().sheet_symbols()[0]).next().unwrap().at;
+    assert_eq!(finding["at"], json!(at));
+
+    let waive = json!({"finding": {"key": key}, "reason": "Spare output", "expected_revision": s.revision()});
+    call(&mut s, erc::waivers::WAIVE, waive);
+    let waived = call(&mut s, erc::RUN, json!({}));
+    assert_eq!(waived["erc_report"]["total_findings"], 0);
+    assert_eq!(waived["erc_report"]["waived"][0]["finding"]["key"], key);
+    assert_eq!(waived["erc_report"]["waived"][0]["reason"], "Spare output");
+
+    // A wire from the pin, addressed as the finding names it, clears the finding and its waiver.
+    let stub = json!({"sheet": main.id(), "from": {"sheet_pin": finding["label"]}, "to": {"x_nm": at.x_nm + 5_080_000, "y_nm": at.y_nm}, "bends": [], "expected_revision": s.revision()});
+    call(&mut s, pcbcraft_engine::DRAW_WIRE, stub);
+    let wired = call(&mut s, erc::RUN, json!({}));
+    assert_eq!(wired["erc_report"]["rules"][8]["total_findings"], 0);
+    assert_eq!(wired["erc_report"]["stale_waivers"][0]["status"], "not_found");
 }
 
 /// Replacing the open project over MCP via `project.new` or `project.import_kicad_schematic`

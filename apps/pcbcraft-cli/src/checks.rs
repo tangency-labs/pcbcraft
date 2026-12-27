@@ -308,6 +308,10 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     for finding in report.hierarchy_pairing().into_iter().flat_map(|report| &report.findings) {
         add(finding.severity, finding.rule, &finding.name, Some((finding.appearance.sheet, finding.appearance.at)));
     }
+    for finding in report.unwired_sheet_pin().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("sheet pin {} of {}", finding.name, finding.child_name);
+        add(finding.severity, finding.rule, &what, Some((finding.sheet, finding.at)));
+    }
     // One finding covers a net, so the line names the net and its first listed pin gives the place.
     for finding in report.undriven_input().into_iter().flat_map(|report| &report.findings) {
         let what = format!("net {}, {} without a driver", finding.net_name, counted(finding.total_receivers, "input pin"));

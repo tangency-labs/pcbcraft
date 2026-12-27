@@ -233,7 +233,9 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 (**Analyze → ERC**, `schematic.run_erc`/`schematic.erc_report`) runs the no-connect check, the
 [bus name and entry check](../schematic/net-labels.md#bus-wires-and-entries), an
 [unmatched hierarchical label check](../schematic/hierarchical-sheets.md) for labels on sheets
-without a parent placement. It also warns once per wired or named net with input pins but no
+without a parent placement, and a warning for each
+[sheet pin with nothing attached on its parent sheet](../schematic/hierarchical-sheets.md#unwired-sheet-pins).
+It also warns once per wired or named net with input pins but no
 [driving pin](../automation/board-commands.md#electrical-rules-check), and checks pairs of physical driver types
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
 one warning or error per conflicting net. Use **Show** to navigate to a receiver

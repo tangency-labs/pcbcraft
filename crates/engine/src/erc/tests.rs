@@ -19,7 +19,17 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     let ids = rules().iter().map(|rule| rule.id).collect::<Vec<_>>();
     assert_eq!(
         ids,
-        ["no_connect", "bus", "hierarchy_pairing", "undriven_input", "multiply_driven", "pin_conflict", "voltage_rating", "capacitor_polarity"]
+        [
+            "no_connect",
+            "bus",
+            "hierarchy_pairing",
+            "undriven_input",
+            "multiply_driven",
+            "pin_conflict",
+            "voltage_rating",
+            "capacitor_polarity",
+            "unwired_sheet_pin"
+        ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
     assert_eq!(rules()[1].title, "Bus names and entries");
@@ -361,8 +371,10 @@ fn run_erc_reports_unmatched_hierarchical_label_and_clears_when_placed() {
     )
     .unwrap();
     let after = s.execute(RUN, &json!({})).unwrap();
-    assert_eq!(after["erc_report"]["total_findings"], 0);
     assert_eq!(after["erc_report"]["rules"][2]["total_findings"], 0);
+    // The label now has a parent pin, which nothing is wired to yet.
+    assert_eq!(after["erc_report"]["total_findings"], 1);
+    assert_eq!(after["erc_report"]["rules"][8]["result"]["unwired_sheet_pin"]["findings"][0]["name"], "CLK");
 }
 
 /// Shared ERC stays deterministic and keeps exact totals under detail capping at the full

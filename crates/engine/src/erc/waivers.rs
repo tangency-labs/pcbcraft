@@ -89,6 +89,8 @@ pub enum Finding {
     VoltageRating(super::voltage_rating::Finding),
     /// A reversed polarized capacitor finding.
     CapacitorPolarity(super::capacitor_polarity::Finding),
+    /// A sheet pin with nothing attached on its parent sheet.
+    UnwiredSheetPin(super::unwired_sheet_pin::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

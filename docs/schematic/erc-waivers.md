@@ -31,6 +31,7 @@ for example, keeps its voltage rating waiver.
 | Bus without a name, or with labels that disagree | Its joined bus lines and label texts |
 | Bus entry | The names on its wire and the members of its bus |
 | Hierarchical label without a parent | The label's name and direction |
+| Sheet pin with nothing attached on its parent sheet | The pin's name and direction |
 | Net with inputs but no driver, or with conflicting drivers | The names of the net, and every pin on it with its electrical type |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |

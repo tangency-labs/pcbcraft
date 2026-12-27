@@ -46,6 +46,25 @@ remaining hierarchical label on that unparented sheet. Direction compatibility i
 checked. Up to 64 labels fit on a sheet, with stable slots so removing one does not move
 neighboring pins.
 
+## Unwired sheet pins
+
+ERC also warns for each sheet pin that has nothing attached on its parent sheet
+(`unwired_sheet_pin`): no wire ends on the pin, and no net label or power symbol sits on it.
+The signal then stops at the sheet outline, even when its label is wired inside the child
+sheet. Two child sheets whose pins were never wired together on the parent get one warning
+per pin, whatever parts are on the nets.
+
+In the ERC dialog, **Show** opens the parent sheet with the pin in the middle of the view.
+Wire the pin to clear the warning. For a pin that stays open on purpose, either
+[waive the finding](erc-waivers.md) with a reason, or draw a short wire from the pin and put a
+[no-connect marker](no-connect-markers.md) on its open end.
+
+The check reads each parent sheet on its own and follows the netlist's contact rules. A pin
+with a wire on it counts as attached, also when that wire leads nowhere; the open wire end is
+then reported as an unterminated wire end. A part pin that only shares the pin's position is
+not a connection, so the pin is still reported. A label on a sheet without a parent placement
+has no sheet pin and stays an `unmatched_hierarchical_label` error.
+
 Click a sheet pin, on its stub or its name, to select it; a click on the pin's end,
 or just outside the outline beside it, starts a wire as it does at a symbol pin.
 Drag a sheet pin from its stub or name, or select or hover it and press **M** (or
