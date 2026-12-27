@@ -4,7 +4,11 @@ use crate::{
     canvas_camera::Camera,
     schematic_canvas::{Draft, LegTarget, Tool},
 };
-use pcbcraft_engine::{Session, SheetTarget, board::view::BoardTarget, selection::Selection};
+use pcbcraft_engine::{
+    Session, SheetTarget,
+    board::view::{BoardTarget, BoardView},
+    selection::Selection,
+};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -2000,12 +2004,7 @@ impl EditorView {
     /// Reconcile Pour Inspector's owned deferred frame and island focus against this view's board
     /// camera, whether the board workspace is active or parked behind the schematic workspace.
     /// Never inspects or cancels pending frames on the schematic camera.
-    pub(super) fn discard_stale_pour_inspector_deferred_frame(
-        &mut self,
-        opening: u64,
-        revision: u64,
-        board: Option<pcbcraft_engine::BoardView<'_>>,
-    ) -> bool {
+    pub(super) fn discard_stale_pour_inspector_deferred_frame(&mut self, opening: u64, revision: u64, board: Option<BoardView<'_>>) -> bool {
         let camera = match self.workspace {
             Workspace::Board => &mut self.camera,
             Workspace::Schematic => &mut self.parked_camera,
