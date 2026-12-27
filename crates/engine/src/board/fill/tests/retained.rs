@@ -104,7 +104,8 @@ fn retained_connectivity_does_not_promote_a_stub_inside_an_orphan() {
     assert!(info.no_direct_pad_or_via());
 }
 
-/// Neither a plausible but substituted component nor malformed source addresses may publish.
+/// Neither a plausible but substituted component, a swapped display mesh, nor malformed source
+/// addresses may publish. Valid curved-coordinate meshes still round-trip cleanly.
 #[test]
 fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
     let s = two_islands(false);
@@ -112,7 +113,7 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
     let mut job = s.prepare_zone_fill(v.target, true).unwrap();
     let response = worker::execute(&job.worker_request().unwrap());
     let valid: serde_json::Value = serde_json::from_str(&response).unwrap();
-    for case in 0..7 {
+    for case in 0..9 {
         let mut bad = valid.clone();
         let fill = &mut bad["result"]["Ok"];
         match case {
@@ -124,10 +125,41 @@ fn retained_connectivity_rejects_damaged_worker_partition_before_publication() {
             5 => {
                 fill["zones"][0]["islands"][0].as_object_mut().unwrap().remove("component");
             }
-            _ => fill["zones"][0]["islands"].as_array_mut().unwrap().reverse(),
+            6 => fill["zones"][0]["islands"].as_array_mut().unwrap().reverse(),
+            // Swap only the display meshes between the connected and floating islands in the same zone.
+            7 => {
+                let islands = fill["zones"][0]["islands"].as_array_mut().unwrap();
+                let a = islands[0]["mesh"].clone();
+                let b = islands[1]["mesh"].clone();
+                islands[0]["mesh"] = b;
+                islands[1]["mesh"] = a;
+            }
+            // Shift a single structurally valid vertex coordinate in one island's display mesh.
+            _ => {
+                let x = fill["zones"][0]["islands"][0]["mesh"]["vertices_nm"][0][0].as_f64().unwrap();
+                fill["zones"][0]["islands"][0]["mesh"]["vertices_nm"][0][0] = json!(x + 1_000.0);
+            }
         }
         assert!(job.accept_worker_response(&bad.to_string()).is_err(), "case {case}");
         assert!(v.completed_zone_fill().is_none());
     }
     assert_eq!(job.accept_worker_response(&response).unwrap().unwrap().connectivity, compute(v).unwrap().connectivity);
+
+    // Valid curved-coordinate fills round-trip through the digest without floating-point drift,
+    // and still reject a display-mesh swap or perturbation.
+    let mut curved = two_islands(false);
+    round_outline_corners(&mut curved);
+    let cv = view(&curved);
+    let mut cjob = curved.prepare_zone_fill(cv.target, true).unwrap();
+    let cresponse = worker::execute(&cjob.worker_request().unwrap());
+    let mut cbad: serde_json::Value = serde_json::from_str(&cresponse).unwrap();
+    let cislands = cbad["result"]["Ok"]["zones"][0]["islands"].as_array_mut().unwrap();
+    assert!(cislands.len() >= 2);
+    let m0 = cislands[0]["mesh"].clone();
+    let m1 = cislands[1]["mesh"].clone();
+    cislands[0]["mesh"] = m1;
+    cislands[1]["mesh"] = m0;
+    assert!(cjob.accept_worker_response(&cbad.to_string()).is_err());
+    assert!(cv.completed_zone_fill().is_none());
+    assert_eq!(cjob.accept_worker_response(&cresponse).unwrap().unwrap().connectivity, compute(cv).unwrap().connectivity);
 }
