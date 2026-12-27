@@ -2283,7 +2283,7 @@ impl EditorView {
         let pi_opening = session.history_root_revision();
         let pi_revision = session.revision();
         let pi_board = self.board.target.and_then(|target| session.project()?.board_view(target));
-        changed |= self.discard_stale_pour_inspector_deferred_frame(pi_opening, pi_revision, pi_board);
+        self.discard_stale_pour_inspector_deferred_frame(pi_opening, pi_revision, pi_board);
         self.board.drc.refresh_hidden_layers_hint(session, self.board.target, &self.board.hidden_layers);
         changed
     }
