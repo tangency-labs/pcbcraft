@@ -3937,6 +3937,220 @@ fn drc_short_panel_keeps_revealed_row_visible_after_focus_cues_and_rerun() {
     assert!(h.query_by_label(&last_text).is_none(), "manual fold must stay closed after rerun");
 }
 
+/// Folding with keyboard focus on a group disclosure or bulk fold button must allow
+/// configured finding-stepping shortcuts (desktop F3/Shift+F3 and browser/remapped
+/// F8/Shift+F8) in both directions without any intervening click or focus release, while
+/// retaining Enter/Space activation and all text-entry, popup, modal, view, non-finding
+/// shortcut, and pending-work guards.
+#[test]
+fn drc_keyboard_fold_focus_allows_only_finding_shortcuts_and_keeps_guards() {
+    use egui::accesskit::Role;
+
+    let mut h = routable();
+    let layer = layer_named(&h, "Top");
+    for x_nm in [20_000_000, 30_000_000, 40_000_000] {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000,"points":points,"expected_revision":revision}));
+        assert_eq!(h.state().message, None);
+    }
+    h.run();
+    h.state_mut().views.active.board.drc.page_limit = Some(2);
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+
+    let first_heading = "Track width · Error · 2 on this page of 3 matches";
+    let row_text = |h: &Harness<'_, PcbApp>, index: usize| {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        let row = &report.violations[index - report.offset];
+        format!("{} · {}", crate::board_drc::label(row.kind), row.message)
+    };
+    let row0 = row_text(&h, 0);
+
+    // 1. Focus the group disclosure with the keyboard and fold it with Space, then step
+    //    forward with F3 without any pointer click or focus release.
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.query_by_label(&row0).is_none(), "Space folds the focused group");
+    assert!(h.get_by_label(first_heading).is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+
+    h.key_press(Key::F3);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert!(h.query_by_label(&row0).is_some(), "F3 unfolds and reveals target row");
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    // 2. Enter still activates the focused disclosure to fold it again, then Shift+F3 steps
+    //    backwards (wrapping across pages) without any intervening click or focus release.
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(h.query_by_label(&row0).is_none(), "Enter folds the focused group");
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert!(h.get_by_label(first_heading).is_focused());
+
+    h.key_press_modifiers(egui::Modifiers::SHIFT, Key::F3);
+    h.run();
+    for _ in 0..2 {
+        finish_drc(&mut h);
+    }
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(4));
+    assert!(h.query_by_label_contains("No outline · The board").is_some());
+
+    // Step forward from Page 3 to wrap back to Page 1 (vanished Page-1 heading focus must not block F3).
+    h.key_press(Key::F3);
+    h.run();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(0));
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    assert!(h.query_by_label(&row0).is_some());
+
+    // 3. Keyboard focus on bulk Collapse all / Expand all works with remapped browser chords
+    //    (F8 / Shift+F8) in both directions across pages and wrap, without any pointer click.
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+    h.state_mut().keymap.bind(crate::keymap::BOARD_PREVIOUS_FINDING, "Shift+F8", true).unwrap();
+    h.get_by_label("Collapse all").focus();
+    h.run();
+    assert!(h.get_by_label("Collapse all").is_focused());
+    assert!(h.ctx.egui_wants_keyboard_input());
+    for (back, expected) in [(false, [1, 2, 3, 4, 0]), (true, [4, 3, 2, 1, 0])] {
+        for index in expected {
+            // Alternate Space and Enter to fold via the still-focused Collapse all button.
+            h.key_press(if index % 2 == 0 { Key::Space } else { Key::Enter });
+            h.run();
+            assert!(h.get_by_label("Collapse all").is_focused());
+            assert!(h.ctx.egui_wants_keyboard_input());
+            h.key_press_modifiers(if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE }, Key::F8);
+            h.run();
+            for _ in 0..2 {
+                finish_drc(&mut h);
+            }
+            assert_eq!(h.state().views.active.board.drc.focused(), Some(index), "back={back}");
+            let target_text = row_text(&h, index);
+            assert!(h.query_all_by_label(&target_text).next().is_some(), "missing revealed row {index}");
+        }
+    }
+
+    // Expand all focused with Space also allows immediate F8 stepping.
+    h.get_by_label("Expand all").focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label("Expand all").is_focused());
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), Some(1));
+
+    // 4. Only configured finding commands bypass fold-control focus: unrelated board shortcuts
+    //    (Delete, Escape) stay blocked while the heading owns keyboard focus.
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    let revision = h.state().session.revision();
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision, "Delete must not run while a DRC heading has focus");
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.selected.len(), 1, "Escape must not clear selection while a DRC heading has focus");
+
+    // 5. Even if Next finding is rebound to Space, native Space activation wins on the focused heading.
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "Space", true).unwrap();
+    let before_space = h.state().views.active.board.drc.focused();
+    h.key_press(Key::Space);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "Space must toggle the disclosure, not step");
+    assert!(h.query_by_label(&row0).is_none());
+    h.state_mut().keymap.bind(crate::keymap::BOARD_NEXT_FINDING, "F8", true).unwrap();
+
+    // 6. Popup, modal/dialog, text-entry, inactive-view, and pending-work guards stay enforced.
+    let popup = egui::Id::unique("drc_fold_focus_popup_guard");
+    egui::Popup::open_id(&h.ctx, popup);
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "open popup blocks F8");
+    egui::Popup::close_id(&h.ctx, popup);
+    h.run();
+
+    // Modal dialog (Waive) blocks F8 even if a DRC control was focused beforehand.
+    h.state_mut().open_waive(1);
+    h.run();
+    assert!(!matches!(h.state().dialog, Dialog::None));
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "modal dialog blocks F8");
+    click(&mut h, "Cancel");
+    assert!(matches!(h.state().dialog, Dialog::None));
+
+    // Text-entry guard: Net field keeps F8 blocked.
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::TextInput, "Net").focus();
+    h.run();
+    assert!(h.ctx.text_edit_focused());
+    h.key_press(Key::F8);
+    h.run();
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "text entry blocks F8");
+    click(&mut h, "Finding filters");
+
+    // Inactive view guard: a second board view cannot step via the first view's focused
+    // heading or via an inactive-view shortcut call.
+    let owner = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout beside current view");
+    let peer = h.state().views.hosts[&h.state().views.host].layout.visible_views().into_iter().find(|&id| id != owner).unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, peer);
+    h.run();
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), None);
+
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.get_by_role_and_label(Role::DisclosureTriangle, first_heading).focus();
+    h.run();
+    assert!(h.get_by_label(first_heading).is_focused());
+    let owner_heading_id = ctx.memory(|memory| memory.focused()).expect("owner heading focused");
+
+    h.state_mut().activate_editor(&ctx, peer);
+    assert!(!h.state().views.active.board.drc.has_fold_control_focus(&ctx), "peer must not accept owner's focused heading");
+    let _ = ctx.run_ui(
+        egui::RawInput {
+            focused: true,
+            events: vec![egui::Event::Key { key: Key::F8, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        },
+        |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.memory_mut(|memory| memory.request_focus(owner_heading_id));
+            h.state_mut().shortcuts(&ctx, false, peer);
+            h.state_mut().shortcuts(&ctx, false, owner);
+        },
+    );
+    assert_eq!(h.state().views.active.board.drc.focused(), None, "peer must not step while owner's heading owns focus");
+
+    // Pending-work guard: while a DRC check is running, F8 does not step or clear
+    // restoration even with fold focus.
+    h.state_mut().activate_editor(&ctx, owner);
+    h.run();
+    h.get_by_label("Collapse all").focus();
+    h.run();
+    h.state_mut().run_drc();
+    assert!(h.state().views.active.board.drc.pending());
+    h.key_press(Key::F8);
+    h.step();
+    assert_eq!(h.state().views.active.board.drc.focused(), None, "pending DRC blocks F8");
+    finish_drc(&mut h);
+    assert_eq!(h.state().views.active.board.drc.focused(), before_space, "pending F8 must not override rerun restore");
+}
+
 #[test]
 fn drc_groups_absent_on_clean_board() {
     let mut h = routable_connected("resistor-0402", 10_160_000, &[], 2);

@@ -211,6 +211,11 @@ pub(super) struct Drc {
     /// Presentation only: neither the checker filter nor the navigation cursor sees folds.
     folded: BTreeSet<Kind>,
     fold_board: Option<BoardTarget>,
+    /// Fold control widget IDs rendered by this view's active DRC card in its last frame
+    /// (at most 2 bulk buttons plus the rendered kind headings, at most 39).
+    fold_controls: Vec<egui::Id>,
+    /// Viewport that rendered `fold_controls`, preventing cross-window focus spoofing.
+    fold_viewport: Option<egui::ViewportId>,
     focus: Option<usize>,
     draft: Filter,
     net: String,
@@ -249,6 +254,8 @@ impl Default for Drc {
             result: None,
             folded: BTreeSet::new(),
             fold_board: None,
+            fold_controls: Vec::new(),
+            fold_viewport: None,
             focus: None,
             draft: Filter::default(),
             net: String::new(),
@@ -369,29 +376,57 @@ fn group_title(kind: Kind, listed: usize, matches: usize) -> String {
 }
 
 /// Use all matching kinds, including those not listed here. Leave filtered-out choices alone.
-fn group_controls(ui: &mut Ui, report: &Report, view: crate::ViewId, folded: &mut BTreeSet<Kind>) -> bool {
+fn group_controls(
+    ui: &mut Ui,
+    report: &Report,
+    view: crate::ViewId,
+    folded: &mut BTreeSet<Kind>,
+    fold_controls: &mut Vec<egui::Id>,
+) -> bool {
     if report.total == 0 {
         return false;
     }
     let mut changed = false;
-    ui.horizontal_wrapped(|ui| {
-        for (title, id, collapse) in [("Expand all", "expand_all", false), ("Collapse all", "collapse_all", true)] {
-            let handle = format!("board_drc:{}:{id}", view.0);
-            if ui.push_id(&handle, |ui| controls::named_button(ui, true, title, &handle)).inner.clicked() {
-                changed = true;
-                for (&kind, &count) in &report.counts {
-                    if count > 0 {
-                        if collapse {
-                            folded.insert(kind);
-                        } else {
-                            folded.remove(&kind);
+    ui.push_id(("board_drc_group_controls", view.0), |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for (title, id, collapse) in [("Expand all", "expand_all", false), ("Collapse all", "collapse_all", true)] {
+                let handle = format!("board_drc:{}:{id}", view.0);
+                let response = ui.push_id(&handle, |ui| controls::named_button(ui, true, title, &handle)).inner;
+                fold_controls.push(response.id);
+                if response.clicked() {
+                    changed = true;
+                    for (&kind, &count) in &report.counts {
+                        if count > 0 {
+                            if collapse {
+                                folded.insert(kind);
+                            } else {
+                                folded.remove(&kind);
+                            }
                         }
                     }
                 }
             }
-        }
+        });
     });
     changed
+}
+
+/// Release keyboard focus from a fold control that stopped rendering (for example, after
+/// stepping to a page without that kind or collapsing/closing the card) so invisible focus
+/// cannot block subsequent shortcuts.
+fn surrender_vanished_fold_focus(
+    ctx: &egui::Context,
+    previous_viewport: Option<egui::ViewportId>,
+    previous: &[egui::Id],
+    current: &[egui::Id],
+) {
+    if previous_viewport == Some(ctx.viewport_id())
+        && let Some(focused) = ctx.memory(|memory| memory.focused())
+        && previous.contains(&focused)
+        && !current.contains(&focused)
+    {
+        ctx.memory_mut(|memory| memory.surrender_focus(focused));
+    }
 }
 
 /// Whether `target` fits vertically inside `bounds`, or aligns its top edge when taller.
@@ -541,6 +576,35 @@ impl Drc {
             self.reveal = None;
             self.destination = step_index(self.focus, report.offset, report.violations.len(), report.total, !back);
         }
+    }
+
+    /// Whether keyboard focus rests on one of this view's active DRC fold controls (a group
+    /// disclosure heading or `Expand all` / `Collapse all`) in `ctx`'s viewport.
+    pub(super) fn has_fold_control_focus(&self, ctx: &egui::Context) -> bool {
+        self.open
+            && !self.collapsed
+            && self.fold_viewport == Some(ctx.viewport_id())
+            && ctx.memory(|memory| memory.focused()).is_some_and(|focused| self.fold_controls.contains(&focused))
+    }
+
+    /// Dispatch only configured finding-stepping shortcuts while a DRC fold control owns
+    /// keyboard focus, leaving native Enter/Space activation for the focused control.
+    pub(super) fn shortcuts_from_fold_focus(&mut self, ctx: &egui::Context, keymap: &crate::keymap::Keymap) {
+        if !self.has_fold_control_focus(ctx) || ctx.text_edit_focused() {
+            return;
+        }
+        if ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, modifiers, .. }
+                        if !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.mac_cmd
+                )
+            })
+        }) {
+            return;
+        }
+        self.shortcuts(ctx, keymap);
     }
 
     /// Capture read-only checker work for the first page without preparing geometry on the
@@ -1014,7 +1078,10 @@ impl Drc {
         unit: units::Unit,
         view: crate::ViewId,
     ) -> Action {
+        let previous_fold_controls = std::mem::take(&mut self.fold_controls);
+        let previous_fold_viewport = self.fold_viewport.take();
         if !self.open {
+            surrender_vanished_fold_focus(ui.ctx(), previous_fold_viewport, &previous_fold_controls, &self.fold_controls);
             let cancel_deferred_frame = self.deferred_frame_hint;
             self.panel.cancel_drag();
             self.rect = Rect::NOTHING;
@@ -1222,7 +1289,7 @@ impl Drc {
                 }
                 // In very short columns put bulk actions below the list so the heading and
                 // first row can still be used without scrolling the containing card.
-                if !compact && group_controls(ui, report, view, &mut self.folded) {
+                if !compact && group_controls(ui, report, view, &mut self.folded, &mut self.fold_controls) {
                     self.reveal = None;
                 }
                 // Manual page turns and new filters start at the first row, even after
@@ -1256,7 +1323,9 @@ impl Drc {
                         let title = group_title(kind, group.len(), report.counts[&kind]);
                         let handle = format!("board_drc:{}:group:{kind:?}", view.0);
                         let open = !self.folded.contains(&kind);
-                        if controls::disclosure_heading(ui, handle, &title, open).clicked() {
+                        let heading = controls::disclosure_heading(ui, handle, &title, open);
+                        self.fold_controls.push(heading.id);
+                        if heading.clicked() {
                             self.reveal = None;
                             if !self.folded.remove(&kind) {
                                 self.folded.insert(kind);
@@ -1359,7 +1428,7 @@ impl Drc {
                         self.reveal = None;
                     }
                 }
-                if compact && group_controls(ui, report, view, &mut self.folded) {
+                if compact && group_controls(ui, report, view, &mut self.folded, &mut self.fold_controls) {
                     self.reveal = None;
                 }
                 if short {
@@ -1376,6 +1445,12 @@ impl Drc {
             self.collapsed = !self.collapsed;
             self.reveal = None;
         }
+        if close || header_close || self.collapsed {
+            self.fold_controls.clear();
+        } else if !self.fold_controls.is_empty() {
+            self.fold_viewport = Some(ui.ctx().viewport_id());
+        }
+        surrender_vanished_fold_focus(ui.ctx(), previous_fold_viewport, &previous_fold_controls, &self.fold_controls);
         if close || header_close {
             self.panel.cancel_drag();
             if !self.valid_net() {
