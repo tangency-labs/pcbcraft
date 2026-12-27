@@ -17,7 +17,7 @@ concurrency:
 jobs:
   version:
     name: Read workspace version
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -54,7 +54,7 @@ jobs:
   tests:
     name: Test ${{ matrix.platform }}
     needs: version
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || matrix.hosted }}
     timeout-minutes: 150
     permissions:
       contents: read
@@ -64,16 +64,19 @@ jobs:
         include:
           - platform: linux
             runner: blacksmith-8vcpu-ubuntu-2404
+            hosted: ubuntu-24.04
             jobs: '8'
           - platform: windows
             runner: blacksmith-8vcpu-windows-2025
+            hosted: windows-2025
             jobs: '8'
           - platform: macos
             runner: blacksmith-6vcpu-macos-15
+            hosted: macos-15
             jobs: '6'
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: ${{ matrix.jobs }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.jobs || '2' }}
       CI_MODE: full
     steps:
       - name: Use Git for Windows checkout line endings
@@ -134,7 +137,7 @@ jobs:
   draft:
     name: Stage draft release
     needs: [version, tests, packages]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: write
@@ -186,7 +189,7 @@ jobs:
     name: Publish release and version tag
     needs: [version, draft]
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: write
