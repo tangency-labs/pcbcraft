@@ -941,8 +941,7 @@ fn long_list_300_entries_scrolls_focuses_and_wraps_in_real_inspector() {
             location: Some(Point { x_nm: 500_000, y_nm: 750_000 }),
         })
         .collect();
-    let mut counts = IslandCounts::default();
-    counts.floating = 300;
+    let counts = IslandCounts { floating: 300, ..Default::default() };
 
     let row = crate::board_panels::pour_inspector::PourRow {
         key: PourKey { zone: zone_id, layer: front },
@@ -1074,8 +1073,7 @@ fn entry_without_verified_copper_point_discloses_unavailable_and_omits_marker() 
     assert!(entry.accessible_label(pcbcraft_chrome::units::Unit::Mm).contains("location unavailable"));
     assert!(entry.drc_row_text(pcbcraft_chrome::units::Unit::Mm).contains("location unavailable"));
 
-    let mut counts = IslandCounts::default();
-    counts.floating = 1;
+    let counts = IslandCounts { floating: 1, ..Default::default() };
     let mut state = State {
         open: true,
         islands_expanded: true,

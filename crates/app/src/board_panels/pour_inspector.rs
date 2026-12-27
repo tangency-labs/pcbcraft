@@ -440,6 +440,7 @@ impl State {
     }
 
     /// Whether Pour Inspector currently displays a deferred narrow-view frame cue.
+    #[cfg(test)]
     pub(crate) fn has_deferred_frame_hint(&self) -> bool {
         self.deferred_frame_hint
     }

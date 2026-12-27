@@ -689,11 +689,11 @@ impl Drc {
                                         ));
                                     }
                                 }
-                                if incomplete > 0 {
-                                    if let Some(first) = pour_islands.incomplete_zones.first() {
-                                        let more = if incomplete > 1 { format!(" (+{} more)", incomplete - 1) } else { String::new() };
-                                        ui.label(shell::dim(format!("Unavailable fill — {}: {}{more}", first.net, first.message)));
-                                    }
+                                if incomplete > 0
+                                    && let Some(first) = pour_islands.incomplete_zones.first()
+                                {
+                                    let more = if incomplete > 1 { format!(" (+{} more)", incomplete - 1) } else { String::new() };
+                                    ui.label(shell::dim(format!("Unavailable fill — {}: {}{more}", first.net, first.message)));
                                 }
                                 if pour_islands.counts.indirect_connected > 0 {
                                     ui.label(shell::dim(format!(
