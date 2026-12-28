@@ -557,9 +557,7 @@ fn encode_window_ack_frame(mut response: Value, limit: usize) -> io::Result<Vec<
     if bytes.len() <= budget {
         return Ok(bytes);
     }
-    let had_inspection = response["result"]
-        .as_object()
-        .is_some_and(|fields| fields.keys().any(|key| key != "revision" && key != "step_reference"));
+    let had_inspection = response["result"].as_object().is_some_and(|fields| fields.keys().any(|key| key != "revision" && key != "step_reference"));
     let revision = response["result"]["revision"].take();
     let step_reference = response["result"]["step_reference"].take();
     let mut compact = json!({"revision": revision, "step_reference": step_reference});
@@ -1162,8 +1160,7 @@ pub(crate) fn call_editor_with_commit_limit(
             }
             check_window_version(editor, id, &params["version"])?;
             let ack = editor.run_window_command_result(id, &params["params"])?;
-            let reply =
-                if params["inspect"].as_bool() == Some(false) { json!({"revision": editor.session().revision()}) } else { editor.inspect() };
+            let reply = if params["inspect"].as_bool() == Some(false) { json!({"revision": editor.session().revision()}) } else { editor.inspect() };
             Ok(merge_window_ack(reply, ack))
         }
         _ => Err(Failure::new(ErrorCode::InvalidRequest, format!("Unknown live control method `{method}`"))),
@@ -2564,11 +2561,14 @@ mod reply_size_tests {
             let bytes = inspected_edit_frame("engine.execute", Some("app.preview_step"), &mut oversized).unwrap().unwrap();
             assert!(bytes.len() <= MAX_REPLY_BYTES);
             let decoded: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(decoded["result"], json!({
-                "revision": rev,
-                "step_reference": {"view": 3, "request_id": 42, "pending": true},
-                "inspection_omitted": true,
-            }));
+            assert_eq!(
+                decoded["result"],
+                json!({
+                    "revision": rev,
+                    "step_reference": {"view": 3, "request_id": 42, "pending": true},
+                    "inspection_omitted": true,
+                })
+            );
             assert_eq!(decoded["warnings"], json!([{"message": "notice"}]));
 
             // If warnings alone also exceed the limit, drop warnings and flag warnings_omitted.
@@ -2583,12 +2583,15 @@ mod reply_size_tests {
             let bytes = inspected_edit_frame("engine.execute", Some("app.preview_step"), &mut oversized_warnings).unwrap().unwrap();
             assert!(bytes.len() <= MAX_REPLY_BYTES);
             let decoded: Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(decoded["result"], json!({
-                "revision": rev,
-                "step_reference": {"view": 3, "request_id": 42, "pending": true},
-                "inspection_omitted": true,
-                "warnings_omitted": true,
-            }));
+            assert_eq!(
+                decoded["result"],
+                json!({
+                    "revision": rev,
+                    "step_reference": {"view": 3, "request_id": 42, "pending": true},
+                    "inspection_omitted": true,
+                    "warnings_omitted": true,
+                })
+            );
             assert!(decoded.get("warnings").is_none());
         }
     }

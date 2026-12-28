@@ -1672,8 +1672,7 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(action) = enclosure_action {
-            let result =
-                if action == 2 { self.clear_step(ui.ctx(), id) } else { self.preview_step(ui.ctx(), id, None, action == 1).map(|_| ()) };
+            let result = if action == 2 { self.clear_step(ui.ctx(), id) } else { self.preview_step(ui.ctx(), id, None, action == 1).map(|_| ()) };
             if let Err(error) = result
                 && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
             {

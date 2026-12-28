@@ -217,9 +217,7 @@ fn run_read_then_decode(
     let Some(bytes) = read(cancel)? else {
         return Ok(None);
     };
-    if cancel.load(Ordering::SeqCst)
-        || phase.compare_exchange(PHASE_READING, PHASE_DECODING, Ordering::SeqCst, Ordering::SeqCst).is_err()
-    {
+    if cancel.load(Ordering::SeqCst) || phase.compare_exchange(PHASE_READING, PHASE_DECODING, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return Ok(None);
     }
     background.report(DECODING_MESSAGE);
