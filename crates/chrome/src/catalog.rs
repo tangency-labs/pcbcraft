@@ -532,7 +532,7 @@ pub fn part_table<T>(
         })
         .collect();
     kit::table_custom(ui, id, &columns, "No matching parts", |ui, table| {
-        table.headers_resizable(ui, widths, |_, _| false);
+        crate::automation::resizable_headers(ui, table, id, widths);
         let mut scroll = egui::ScrollArea::vertical().id_salt("catalog_part_rows").auto_shrink([false, false]);
         ui.spacing_mut().scroll.floating = false;
         if let Some(index) = reveal.filter(|i| *i < items.len()) {
@@ -651,6 +651,7 @@ mod tests {
         let frame = |compare: bool, events: Vec<egui::Event>| {
             let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 600.))), events, ..Default::default() };
             let mut output = ctx.run_ui(input, |ui| {
+                crate::automation::begin(ui.ctx(), true);
                 ui.set_width(900.);
                 let add = |ui: &mut Ui, table: &mut kit::Table<'_>, n: &usize| {
                     let _ = part_row(ui, table, &format!("Part {n}"), "10k", "demo", None, false);
@@ -666,7 +667,10 @@ mod tests {
         let button =
             |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         let width = |table: &str| registry::rect_of(&format!("dialog:column:{table}:Part")).map_or(0., |rect| rect.width());
-        let divider = || registry::rect_of("dialog:column_divider:catalog_parts:0").map(|rect| rect.center());
+        let divider = || {
+            let targets = crate::automation::targets(&ctx);
+            targets.iter().find(|target| target.name == "dialog:column_divider:catalog_parts:0").map(|target| target.rect.center())
+        };
 
         frame(true, vec![]);
         let compare_before = width("catalog_compare");
