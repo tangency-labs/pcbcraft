@@ -1005,7 +1005,7 @@ impl PcbApp {
         let mut submit = false;
         let mut cancel = false;
         // An existing child sheet supplies its own name; otherwise the field must not be empty.
-        let named = |edit: &Edit| edit.child.is_some() || !edit.name.is_empty();
+        let named = |edit: &Edit| edit.child.is_some() || !edit.name.trim().is_empty();
         let closing =
             shell::dialog(ctx, "hierarchy_dialog", if edit.kind == Kind::Sheet { "Hierarchical Sheet" } else { "Hierarchical Label" }, |ui| {
                 if edit.kind == Kind::Sheet {

@@ -92,13 +92,13 @@ impl PcbApp {
                 ui.label(shell::error(error.as_str()));
             }
             ui.horizontal(|ui| {
-                let named = deletion || !edit.text.is_empty();
+                let named = deletion || !edit.text.trim().is_empty();
                 submit |=
                     pcbcraft_chrome::controls::named_button(ui, named, if deletion { "Delete Sheet" } else { "OK" }, format!("{scope}:ok")).clicked();
                 cancel = pcbcraft_chrome::controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
             });
         });
-        submit &= deletion || !edit.text.is_empty();
+        submit &= deletion || !edit.text.trim().is_empty();
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the sheet action to continue.".into());
