@@ -606,8 +606,7 @@ impl Validation {
                                 && right.layers.contains(&layer)
                                 && left.contour.touches(&point)
                                 && right.contour.touches(&point)
-                                && (!self.endpoint_contacts
-                                    || local_endpoint_contact(&new.contour, old, at, clearance))
+                                && (!self.endpoint_contacts || local_endpoint_contact(&new.contour, old, at, clearance))
                         }),
                 )
             }

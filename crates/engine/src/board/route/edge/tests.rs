@@ -887,7 +887,9 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
         }],
         ..PadStack::default()
     }));
-    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()})).unwrap();
+    session
+        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+        .unwrap();
 
     // Full 10 mm track meets the pad at x=0 and crosses its second arm at x=-4 mm.
     let before = session.snapshot().unwrap();
