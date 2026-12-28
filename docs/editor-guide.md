@@ -438,6 +438,9 @@ form, the catalog closes and leaves a preview on the canvas; click to place it,
 the sheet, including Power entries with their chosen net name. **Cancel**, **Esc** or the header's **×** closes the large form without
 changing the project. On narrower hosts, a Library selector replaces its
 navigation pane; the smallest forms have Parts and Preview tabs.
+Drag a divider in the results table's header to widen a column and
+double-click it to restore the automatic width; the catalog remembers the
+widths, and each divider is the live target `dialog:column_divider:catalog_parts:{index}`.
 
 **Repeat placement**, enabled by default for new settings, keeps the chosen part or power symbol
 active after each placement, preserving its rotation until **Esc**. With it off,
