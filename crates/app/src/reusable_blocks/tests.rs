@@ -606,6 +606,53 @@ fn block_dialog_issued_cancel_holds_across_deadline_boundary() {
     }
 }
 
+/// A physical Escape or Cancel click in the same frame as a ready insertion must hold
+/// `poll_reusable_block_job` until the dialog paints and dismisses the pending job.
+#[test]
+fn block_dialog_physical_cancel_holds_ready_result() {
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+    for escape in [true, false] {
+        let mut h = harness_with_snapshot(colliding_destination_snapshot("Physical cancel"));
+        let view = h.state().views.active.id();
+        let sheet = h.state().session.project().unwrap().sheet_target();
+        let revision = h.state().session.revision();
+        let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Cancel","expected_revision":revision})).unwrap();
+        let params = json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0,"dry_run":true});
+        search_block(&mut h, format!("schematic.insert_block {params}"));
+        wait_for_block_job(&mut h);
+        click_handle_step(&mut h, &format!("insert_block:{}:{}:ok", view.0, sheet.id()));
+        let release = hold_block_result(h.state_mut());
+        for _ in 0..4 {
+            h.step();
+        }
+        if escape {
+            h.key_press(egui::Key::Escape);
+        } else {
+            let cancel_handle = format!("insert_block:{}:{}:cancel", view.0, sheet.id());
+            let target = h.state().automation.targets(h.state().views.host).into_iter().find(|(name, _, _)| name == &cancel_handle).unwrap().2;
+            h.input_mut().events.push(egui::Event::PointerMoved(target));
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.input_mut().events.push(egui::Event::PointerButton {
+                pos: target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        release();
+        h.step();
+        assert!(matches!(h.state().dialog, Dialog::None), "escape={escape}");
+        assert!(!h.state().reusable_block_busy(), "escape={escape}");
+        assert_eq!(h.state().session.revision(), revision, "escape={escape}");
+    }
+}
+
 /// A clean project's pending Quit must not swallow write or post-publish sync errors.
 #[test]
 fn failed_block_export_cancels_queued_quit() {

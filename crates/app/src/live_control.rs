@@ -1268,20 +1268,27 @@ struct PendingBlock {
 #[derive(Default)]
 pub(super) struct RemoteBlock {
     pending: Option<PendingBlock>,
+    // Cancellation drops the request before the worker reaches its next checkpoint.
+    worker: Option<thread::JoinHandle<()>>,
     #[cfg(test)]
     reply_limit: Option<usize>,
 }
 
 impl std::fmt::Debug for RemoteBlock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteBlock").field("busy", &self.pending.is_some()).finish()
+        f.debug_struct("RemoteBlock").field("busy", &self.busy()).finish()
     }
 }
 
 impl RemoteBlock {
+    /// Whether the background reusable-block worker thread is still executing.
+    fn worker_running(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| !worker.is_finished())
+    }
+
     /// Whether a live MCP or Assistant reusable-block worker is currently preparing a result.
     fn busy(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.worker_running()
     }
 
     /// Maximum JSON reply size allowed for this worker (overridable in tests).
@@ -2347,7 +2354,8 @@ impl PcbApp {
                     let _ = tx.try_send(outcome);
                     worker_ctx.request_repaint();
                 }) {
-                    Ok(_) => {
+                    Ok(worker) => {
+                        self.remote_block.worker = Some(worker);
                         let port = self.live_control.as_ref().map_or(0, LiveControl::port);
                         self.remote_block.pending =
                             Some(PendingBlock { source, command, _cancel: CancelOnDrop(cancel), result, request, chat, port });
@@ -2384,6 +2392,11 @@ impl PcbApp {
             }
             return;
         }
+        // The worker sends before it repaints and exits. Deliver normal replies with the slot free.
+        if self.remote_block.worker_running() {
+            ctx.request_repaint_after(Duration::from_millis(8));
+            return;
+        }
         let received = match self.remote_block.pending.as_ref().map(|pending| pending.result.try_recv()) {
             Some(Ok(result)) => Ok(result),
             Some(Err(mpsc::TryRecvError::Empty)) => {
@@ -2398,6 +2411,7 @@ impl PcbApp {
         let Some(PendingBlock { source, command, mut request, chat, .. }) = self.remote_block.pending.take() else {
             return;
         };
+        self.remote_block.worker = None;
         let revision = self.session.revision();
         let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
         let reply_limit = self.remote_block.reply_limit();
@@ -6153,6 +6167,46 @@ mod package_completion_tests {
         }
     }
 
+    /// Wait until the deferred reusable-block worker thread has exited and freed its slot.
+    fn wait_for_block_idle(app: &PcbApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while app.remote_block.busy() {
+            assert!(Instant::now() < deadline, "reusable block slot stayed busy");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Retiring a cancelled or stale ordinary-frame block request must keep the live block slot
+    /// busy until the running worker thread exits.
+    #[test]
+    fn cancelled_block_keeps_slot_until_worker_exits() {
+        use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+        let (mut app, ctx) = fixture();
+        let sheet = app.session.project().unwrap().sheet_target().id();
+        let rev = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":CAPTURE,"inspect":false,"params":{
+            "name":"Busy guard","sheet":sheet,"expected_revision":rev}}});
+        let (req, reply, authority) = request(&app, body.clone());
+        app.start_remote_block(&ctx, req, false);
+        // Hold the worker lifetime open deterministically, even if the tiny capture finished.
+        let worker = app.remote_block.worker.take().unwrap();
+        let (release, wait) = mpsc::channel();
+        app.remote_block.worker = Some(thread::spawn(move || {
+            worker.join().unwrap();
+            let _ = wait.recv();
+        }));
+        authority.cancel();
+        app.poll_remote_block(&ctx);
+        assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+        assert!(app.remote_block.pending.is_none());
+        let (retry, refused, _) = request(&app, body);
+        app.start_remote_block(&ctx, retry, false);
+        assert_eq!(refused.try_recv().unwrap()["code"], "busy");
+        release.send(()).unwrap();
+        wait_for_block_idle(&app);
+    }
+
     /// Live `schematic.capture_block` and `schematic.insert_block` prepare off the editor thread,
     /// recheck revision/lease/cancel/deadline/modal policy before publication, and refuse replies
     /// exceeding the wire byte limit without mutating revision or Undo history.
@@ -6238,7 +6292,7 @@ mod package_completion_tests {
                     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
                 }
             }
-            assert!(!app.remote_block.busy());
+            wait_for_block_idle(&app);
         }
 
         // Oversized reply refusal before publication leaves revision and Undo history untouched.

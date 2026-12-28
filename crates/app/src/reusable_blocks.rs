@@ -955,6 +955,26 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
+    /// Whether the current frame carries a physical Escape or pointer click/release that could
+    /// dismiss an open block dialog before `poll_reusable_block_job` commits a ready result.
+    fn pending_physical_block_cancel(&self, ctx: &Context) -> bool {
+        let Some(job) = self.reusable_block_files.job.as_ref() else {
+            return false;
+        };
+        let generation = Some(job.generation);
+        let owns_dialog = match (&self.dialog, &job.kind) {
+            (Dialog::SaveBlock(draft), PendingJobKind::SaveCapture { .. }) => draft.pending_job == generation,
+            (Dialog::InsertBlock(draft), PendingJobKind::InsertPreview) => draft.preview_job == generation,
+            (Dialog::InsertBlock(draft), PendingJobKind::InsertCommit(_)) => draft.insert_job == generation,
+            (Dialog::CommandSearch(search), PendingJobKind::Search { .. }) => search.block_generation == generation,
+            _ => false,
+        };
+        owns_dialog
+            && ctx.input(|input| {
+                input.key_pressed(Key::Escape) || input.pointer.primary_released() || input.pointer.any_click()
+            })
+    }
+
     /// Adopt completed off-thread GUI capture, preview, or insert-commit `BlockJob`s through
     /// `Session::commit_block`, rejecting stale snapshots and read-only changes before mutation.
     fn poll_reusable_block_job(&mut self, ctx: &Context) {
@@ -963,6 +983,10 @@ impl PcbApp {
         #[cfg(not(target_arch = "wasm32"))]
         if self.reusable_block_files.job.as_ref().is_some_and(|job| self.automation.cancelling_block(job.generation)) {
             ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            return;
+        }
+        if self.pending_physical_block_cancel(ctx) {
+            ctx.request_repaint();
             return;
         }
         let Some((generation, kind, result)) = self.reusable_block_files.poll_job(ctx) else {

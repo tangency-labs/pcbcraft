@@ -324,6 +324,7 @@ impl Automation {
         self.job.as_ref().is_some_and(|job| job.block_cancel == Some(generation) && (job.issued || Instant::now() < job.deadline))
     }
 
+    /// Expire an existing automation job without changing its issued state; does nothing if no job exists.
     #[cfg(test)]
     pub(crate) fn expire_job_for_test(&mut self) {
         if let Some(job) = &mut self.job {
