@@ -61,10 +61,14 @@ fn assert_checked(problems: &[Problem]) {
     assert!(problems.iter().all(|problem| problem.kind != ProblemKind::Unavailable), "{problems:?}");
 }
 
-/// Board-edge findings of the zone check for `zone` under `rules`.
+/// Board-edge findings of the zone check for `zone` under `rules`. The check must have run to
+/// its end, so a count of zero always means copper that was checked.
+#[track_caller]
 fn edge_findings(s: &Session, zone: Uuid, rules: super::super::rules::Values) -> usize {
     let v = view(s);
-    diagnostics(v, &BoardGeometry::new(v), rules).iter().filter(|problem| problem.zone == zone && problem.kind == ProblemKind::BoardEdge).count()
+    let problems = diagnostics(v, &BoardGeometry::new(v), rules);
+    assert_checked(&problems);
+    edge_count(&problems, zone)
 }
 
 /// A second zone on a foreign net, above the fixture zone, with these corners in nanometres.
