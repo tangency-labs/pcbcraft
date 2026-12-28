@@ -359,9 +359,10 @@ Floating workspace cards and ribbon cards use shared container frames. Panel
 titles, grips, disclosure controls and catalog header actions use toolkit
 presentation with PCBcraft-owned placement and drag state. Editor tabs use the
 shared tab surface and close control while retaining pane focus and native
-window commands. Assistant uses the shared drawer frame, status badges,
-composer and message bubbles. Its protocol, permissions, input limits and
-save/close lifecycle remain in PCBcraft.
+window commands. A panel whose content overflows keeps the theme's floating
+scrollbar and reserves room for it beside the content. Assistant uses the shared
+drawer frame, status badges, composer and message bubbles. Its protocol,
+permissions, input limits and save/close lifecycle remain in PCBcraft.
 
 Ribbon command groups use the shared ribbon renderer and its button metrics;
 PCBcraft supplies qualified electronics glyphs, enabled/selected state and menu

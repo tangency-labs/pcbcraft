@@ -424,3 +424,151 @@ fn an_exception_needs_and_keeps_format_24() {
     definition.rule_areas[0].allow_pad_nets.clear();
     assert!(write_saved(&definition).unwrap_err().contains("requires a rule area that allows pad nets"));
 }
+
+/// One nanometre from the footprint's centre.
+fn nm(x_nm: i64, y_nm: i64) -> Point {
+    Point { x_nm, y_nm }
+}
+
+/// The pour area with another boundary.
+fn shaped(boundary: Vec<Point>) -> RuleArea {
+    RuleArea { boundary, ..area("shield", &[Restriction::Pours], &[]) }
+}
+
+/// A valid quad whose first two vertices are one nanometre apart. A 45 degree turn rounds both
+/// to the same point, on either side of the board.
+fn merging_area() -> RuleArea {
+    shaped(vec![nm(5, 0), nm(6, 0), nm(2 * MM, 2 * MM), nm(-2 * MM, 2 * MM)])
+}
+
+/// The view ID, board ID and centre of the footprint placed at `x_mm`.
+fn placed_at(s: &Session, x_mm: i64) -> (String, u64, Point) {
+    let placed = view(s).footprints().find(|footprint| footprint.position.x_nm == x_mm * MM).unwrap();
+    let number = placed.id.trim_start_matches("footprint-").parse().unwrap();
+    (placed.id, number, placed.position)
+}
+
+/// Move, turn or flip a placed footprint through the shared transform command.
+fn transform(s: &mut Session, footprint: &str, at: Point, rotation: u16, side: &str) -> Result<u64, CommandError> {
+    let params =
+        json!({"footprint": footprint, "x_nm": at.x_nm, "y_nm": at.y_nm, "rotation": rotation, "side": side, "expected_revision": s.revision()});
+    s.apply(crate::SET_FOOTPRINT_TRANSFORM, &params)
+}
+
+/// Turn a footprint in the snapshot without the edit checks, as a board saved earlier holds it.
+fn saved_turn(s: &mut Session, number: u64, rotation: u16) {
+    let mut project = (*s.snapshot().unwrap()).clone();
+    let footprint = Arc::make_mut(&mut project.board).footprints_mut().iter_mut().find(|footprint| footprint.id == number).unwrap();
+    footprint.rotation = rotation;
+    s.open_snapshot(Arc::new(project));
+}
+
+/// A zone on the front over the whole fixture board, on the net of pad 2 at 8 mm.
+fn pour(s: &mut Session) {
+    outline(s);
+    let (placed, ..) = placed_at(s, 8);
+    let target = view(s).net_class_target_for_copper(&format!("{placed}:2")).unwrap().unwrap();
+    let corners = [(-4, -4), (24, -4), (24, 34), (-4, 34)].map(|(x, y)| Point { x_nm: x * MM, y_nm: y * MM });
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    let params = json!({"target": target, "layer": copper_layers(s)[0], "points": corners, "options": options, "expected_revision": s.revision()});
+    s.apply(ADD_ZONE, &params).unwrap();
+}
+
+/// Whether the computed fill covers a board point.
+fn poured(s: &Session, at: Point) -> bool {
+    let fill = crate::board::fill::compute(view(s)).unwrap();
+    fill.zones[0].islands.iter().any(|island| island.region.contains([at.x_nm, at.y_nm]).unwrap() == Some(true))
+}
+
+/// A turn that is not a quarter turn rounds each turned vertex to a whole nanometre, so two
+/// vertices one nanometre apart become one. The turn is refused by footprint and area name on
+/// both sides and the board stays as it was. A quarter turn is exact and passes.
+#[test]
+fn a_turn_that_merges_area_vertices_is_refused_by_footprint_name() {
+    let mut s = routed_fixture();
+    set_areas(&mut s, &[merging_area()]);
+    let (id, number, at) = placed_at(&s, 8);
+    let revision = s.revision();
+    for side in ["front", "back"] {
+        let Err(CommandError::InvalidParams(why)) = transform(&mut s, &id, at, 45, side) else { panic!("45 degrees on the {side} must be refused") };
+        assert!(why.starts_with(&format!("Footprint {number} rule area SHIELD cannot be placed at 45 degrees")), "{why}");
+        assert!(why.contains("distinct"), "{why}");
+        assert_eq!(s.revision(), revision);
+    }
+    transform(&mut s, &id, at, 90, "back").unwrap();
+    assert!(crate::board::fill::compute(view(&s)).is_ok());
+}
+
+/// Three distinct vertices can also round onto one line. Dropping duplicates would not catch it.
+#[test]
+fn a_turn_that_leaves_an_area_without_area_is_refused() {
+    let mut s = routed_fixture();
+    set_areas(&mut s, &[shaped(vec![nm(0, 0), nm(3, 0), nm(6, 1)])]);
+    let (id, number, at) = placed_at(&s, 8);
+    let Err(CommandError::InvalidParams(why)) = transform(&mut s, &id, at, 30, "front") else { panic!("30 degrees must be refused") };
+    assert!(why.starts_with(&format!("Footprint {number} rule area SHIELD cannot be placed at 30 degrees")), "{why}");
+    assert!(why.contains("nonzero area"), "{why}");
+}
+
+/// A new placement has no earlier state to keep, so it is checked like a turn. So is a
+/// footprint whose rule areas change under a turn it already had.
+#[test]
+fn new_placements_and_changed_areas_are_checked() {
+    let mut s = routed_fixture();
+    set_areas(&mut s, &[area("shield", &[Restriction::Pours], &[])]);
+    let (_, number, _) = placed_at(&s, 8);
+    saved_turn(&mut s, number, 45);
+    let valid = s.snapshot().unwrap();
+    set_areas(&mut s, &[merging_area()]);
+    let merged = s.snapshot().unwrap();
+    let mut unplaced = (*merged.board).clone();
+    unplaced.footprints.retain(|footprint| footprint.id != number);
+    for before in [&unplaced, &*valid.board] {
+        let why = super::refuse_collapsed_placements(before, &merged.board).unwrap_err();
+        assert!(why.starts_with(&format!("Footprint {number} rule area SHIELD cannot be placed at 45 degrees")), "{why}");
+    }
+    assert_eq!(super::refuse_collapsed_placements(&merged.board, &merged.board), Ok(()));
+}
+
+/// A valid area follows its footprint through a 45 degree turn: the board still fills, the
+/// pour stays out of the turned area and returns to where the area was.
+#[test]
+fn a_valid_turned_area_still_keeps_the_pour_out() {
+    let mut s = routed_fixture();
+    pour(&mut s);
+    set_areas(&mut s, &[area("shield", &[Restriction::Pours], &[])]);
+    let (id, _, at) = placed_at(&s, 8);
+    // The area's centre is 2.5 mm below the footprint: straight down, then turned by 45 degrees.
+    let below = Point { x_nm: at.x_nm, y_nm: at.y_nm + 2_500_000 };
+    let turned = Point { x_nm: at.x_nm + 1_767_767, y_nm: at.y_nm + 1_767_767 };
+    assert_eq!([poured(&s, below), poured(&s, turned)], [false, true]);
+    transform(&mut s, &id, at, 45, "front").unwrap();
+    assert_eq!([poured(&s, below), poured(&s, turned)], [true, false]);
+}
+
+/// A board saved before the check can hold a collapsed placement. It still opens, the fill
+/// error names the footprint, other edits and a plain move stay possible, and a turn to a
+/// valid angle repairs it so that the board fills again.
+#[test]
+fn a_saved_collapsed_placement_still_opens_and_can_be_repaired() {
+    let mut s = routed_fixture();
+    pour(&mut s);
+    set_areas(&mut s, &[merging_area()]);
+    let (id, number, at) = placed_at(&s, 8);
+    saved_turn(&mut s, number, 45);
+    let saved = s.snapshot().unwrap();
+    let reopened = decode_documents(&encode_documents(saved.clone()).unwrap()).unwrap();
+    assert!(reopened.board.footprints().iter().any(|footprint| footprint.id == number && footprint.rotation == 45));
+    let why = crate::board::fill::compute(view(&s)).unwrap_err();
+    assert!(why.contains(&format!("Footprint {number} rule area SHIELD: ")), "{why}");
+
+    let (other, _, other_at) = placed_at(&s, 16);
+    transform(&mut s, &other, Point { x_nm: other_at.x_nm, y_nm: other_at.y_nm + MM }, 0, "front").unwrap();
+    transform(&mut s, &id, Point { x_nm: at.x_nm, y_nm: at.y_nm + MM }, 45, "front").unwrap();
+    assert!(crate::board::fill::compute(view(&s)).is_err());
+    transform(&mut s, &id, at, 30, "front").unwrap();
+    assert!(poured(&s, Point { x_nm: at.x_nm, y_nm: at.y_nm - 3 * MM }));
+    // Undo returns to the saved placement; it is history, not a new placement.
+    s.execute("edit.undo", &serde_json::Value::Null).unwrap();
+    assert!(crate::board::fill::compute(view(&s)).is_err());
+}

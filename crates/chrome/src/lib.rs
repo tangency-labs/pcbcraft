@@ -50,6 +50,7 @@ pub mod selection_filters;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
+pub mod supply_tree;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;
@@ -91,7 +92,6 @@ pub fn install(ctx: &egui::Context) {
     install_text();
     theme::install_themes();
     ribbon_icons::install();
-    #[cfg(not(target_arch = "wasm32"))]
     solidcraft_look::glyphs::install();
     fonts::install(ctx);
 }
