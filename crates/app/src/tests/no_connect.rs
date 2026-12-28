@@ -1330,8 +1330,8 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again, Voltage ratings and Close; Escape closes the
-/// dialog and keeps the session's report.
+/// Tab moves through the finding rows in order, then the severity choice, Run again, Voltage
+/// ratings and Close; Escape closes the dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     let mut h = marked_editor();
@@ -1341,8 +1341,15 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
     let waive = "Waive…";
-    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"]
-    {
+    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker"] {
+        h.key_press(Key::Tab);
+        h.run();
+        assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
+    }
+    h.key_press(Key::Tab);
+    h.run();
+    assert!(h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Lone global label").is_focused());
+    for next in ["Run again", "Voltage ratings…", "Close"] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");
