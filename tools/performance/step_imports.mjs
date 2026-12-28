@@ -9,7 +9,7 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
 import {createServer} from 'node:http';
-import {lstat, mkdtemp, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {lstat, mkdtemp, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -695,12 +695,58 @@ async function place(file, entry = false) {
     return path.join(at, last);
 }
 
+/// Every entry the file system reads to reach `file`, which `place` accepted: each link on
+/// the way, a link at a folder's name included, and the place they lead to. An output at any
+/// of them changes what `file` names on the next run.
+async function reached(file) {
+    const absolute = path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
+    const split = text => text.slice(path.parse(text).root.length).split(path.sep === '/' ? '/' : /[\\/]/);
+    const entries = [], pending = split(absolute);
+    let at = path.parse(absolute).root;
+    while (pending.length) {
+        const name = pending.shift();
+        if (!name || name === '.') continue;
+        if (name === '..') {
+            at = path.dirname(at);
+            continue;
+        }
+        const next = path.join(at, name);
+        const target = await readlink(next).catch(error => {
+            if (error.code !== 'EINVAL' && error.code !== 'ENOENT') throw error;
+            return null;
+        });
+        if (target === null) {
+            at = next;
+            continue;
+        }
+        // `place` followed these links to an end, so they do not loop.
+        entries.push(next);
+        if (path.isAbsolute(target)) at = path.parse(target).root;
+        pending.unshift(...split(target));
+    }
+    return [...entries, at];
+}
+
+/// What makes two names one entry: the name without its letter case and Unicode form, which
+/// some file systems ignore, and the entry on disk when there is one (a hard link is one too).
+/// shortcut: names that differ only in case are refused on every file system, upgrade when a
+/// run needs two such names on a case-sensitive one.
+async function entry(file) {
+    const info = await lstat(file, {bigint: true}).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+    });
+    return {name: file.normalize('NFC').toLowerCase(), disk: info && `${info.dev}:${info.ino}`};
+}
+const same = (a, b) => a.name === b.name || (a.disk !== null && a.disk === b.disk);
+
 /// The options with every path replaced by the place the file system will use, so what is
 /// checked here is what the run reads and writes. Refused: a fixture or an output inside the
 /// served folder, which the loopback server gives to any local client whatever the file's
-/// permissions; the two reports at one place; a report or a picture at the place of a
-/// fixture, which is both the name it is given by and the file that name leads to; a report
-/// at the place of a picture; and any path that cannot be examined. A report and a picture
+/// permissions; the two reports at one place; a report or a picture at the place of an
+/// input (a fixture, the `--clicks` file, the browser), which is the name it is given by,
+/// each link on the way and the file they lead to; a report at the place of a picture; and
+/// any path that cannot be examined. Two names are one place as `entry` defines it. A report and a picture
 /// are checked as the entry they replace, the screenshot folder as what its path leads to.
 export async function locate(options) {
     const dist = await realpath(options.dist);
@@ -714,24 +760,35 @@ export async function locate(options) {
         if (error.code) throw error;
         fail(`${flag}: ${error.message}`);
     });
-    const boards = [], fixtures = new Map();
+    // The names must survive too: they are what the next run with these arguments reads.
+    const inputs = [];
+    const reserve = async (flag, given, what) => {
+        await placed(flag, given);
+        for (const file of await reached(given)) inputs.push({...await entry(file), given: `${flag} ${given}`, what});
+    };
+    const boards = [];
     for (const board of options.boards) {
-        const file = refuse('--board', board.file, await placed('--board', board.file));
-        boards.push({...board, file});
-        // The name must survive too: it is what the next run with these arguments reads.
-        for (const place of [file, refuse('--board', board.file, await placed('--board', board.file, true))]) fixtures.set(place, board.file);
+        boards.push({...board, file: refuse('--board', board.file, await placed('--board', board.file))});
+        refuse('--board', board.file, await placed('--board', board.file, true));
+        await reserve('--board', board.file, 'a --board artifact');
     }
+    if (options.clicks) await reserve('--clicks', options.clicks, 'the --clicks file');
+    if (options.chrome) await reserve('--chrome', options.chrome, 'the --chrome program');
     const located = {...options, dist, boards, out: refuse('--out', options.out, await placed('--out', options.out, true))};
     if (options.markdown) located.markdown = refuse('--markdown', options.markdown, await placed('--markdown', options.markdown, true));
     if (options.screenshots) located.screenshots = refuse('--screenshots', options.screenshots, await placed('--screenshots', options.screenshots));
-    if (located.markdown === located.out) fail('--out and --markdown name the same file');
-    const written = new Set(located.screenshots ? pictures(options).map(name => path.join(located.screenshots, name)) : []);
-    for (const flag of ['out', 'markdown']) {
-        if (fixtures.has(located[flag])) fail(`--${flag} ${options[flag]} is also a --board artifact`);
-        if (written.has(located[flag])) fail(`--${flag} ${options[flag]} is also a picture this run writes`);
+    const reports = {};
+    for (const flag of ['out', 'markdown']) if (located[flag]) reports[flag] = await entry(located[flag]);
+    if (reports.markdown && same(reports.out, reports.markdown)) fail('--out and --markdown name the same file');
+    const written = [];
+    if (located.screenshots) for (const name of pictures(options)) written.push(await entry(path.join(located.screenshots, name)));
+    for (const [flag, report] of Object.entries(reports)) {
+        const input = inputs.find(input => same(input, report));
+        if (input) fail(`--${flag} ${options[flag]} is also ${input.what}`);
+        if (written.some(picture => same(picture, report))) fail(`--${flag} ${options[flag]} is also a picture this run writes`);
     }
-    for (const [place, given] of fixtures) {
-        if (written.has(place)) fail(`--board ${given} is also a picture this run writes`);
+    for (const input of inputs) {
+        if (written.some(picture => same(picture, input))) fail(`${input.given} is also a picture this run writes`);
     }
     return located;
 }

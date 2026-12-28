@@ -1103,11 +1103,13 @@ public build. The script refuses a `--board` artifact, `--out`, `--markdown` or
 system puts each path (links followed, then `..`), checks that place and uses
 only that place. A report is checked as the entry it replaces, so a link at a
 report's name is replaced and never followed. `--out` and `--markdown` must be
-two different files. Neither may be a `--board` artifact (the name you give or
-the file that name leads to) or one of the pictures the run can write in the
+two different files. Neither may be an input of the run: a `--board` artifact,
+the `--clicks` file or the `--chrome` program, each as the name you give, every
+link on the way and the file they lead to. Neither may be one of the pictures the run can write in the
 `--screenshots` folder (`<board>-limit<N>-cold.png`, `-layer-off.png`,
 `-warm.png` and `failed-<board>-limit<N>-trial<T>.png`), and no picture may be
-a `--board` artifact. `..` after a name that is not a folder is refused. A path
+an input. Two names are one file here when they differ only in letter case or
+Unicode form, on every file system, or are the same entry on disk (a hard link). `..` after a name that is not a folder is refused. A path
 that cannot be examined stops the run before Chrome starts. It starts Chrome
 headless with an empty profile and drives the editor with real input events at
 1280 × 800. `--timeout-ms` (1000 to 2147483647) also bounds Chrome's startup, the DevTools connection and each
@@ -1142,9 +1144,11 @@ so that drift in the machine's load reaches all of them.
 | `layer_off`, `layer_on` | Hides the top copper layer in the **Layers** card, then shows it again; the worker reuses its snapshot and meshes |
 | `warm` | Waits until IndexedDB holds a mesh for every model, reloads the page, opens the board again and chooses **3D render**; the meshes come from IndexedDB |
 
-For each phase the report keeps the probe's values and adds the time from the
-key press that opens the pane to the viewer's request, the intervals between
-animation frames during the build, and Chrome's memory. Memory is the
+For each phase the report keeps the probe's values and adds the intervals between
+animation frames during the build and Chrome's memory. `click_to_request_ms`,
+the time from the key press that opens the pane to the viewer's request, is
+measured for `cold` and `warm` only: `layer_off` and `layer_on` start with a
+click that is not timed, and report `null` there. Memory is the
 proportional set size of the browser and all its child processes, read from
 `/proc` every 100 ms from before the click or key press that starts the phase
 until its report arrives (readings that ended later are left out): the lowest value up to the page's request for the

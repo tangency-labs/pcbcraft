@@ -469,6 +469,53 @@ test('a report or picture cannot take the place of a fixture, by its name or its
     assert.deepEqual(await readdir(shots), ['a-limit2-layer-off.png']);
 });
 
+test('no output takes the place of an input, a link on the way to it, or another spelling of its name', async t => {
+    const top = await realpath(await scratch(t));
+    const dist = path.join(top, 'web'), shots = path.join(top, 'shots'), kept = path.join(top, 'kept');
+    for (const folder of [dist, shots, kept]) await mkdir(folder);
+    await writeFile(path.join(kept, 'a.json'), 'fixture');
+    await writeFile(path.join(kept, 'clicks.json'), '{}');
+    await writeFile(path.join(kept, 'chrome'), 'program');
+    // alias.json -> middle.json -> folder/a.json, and `folder` is a link too.
+    await symlink(kept, path.join(top, 'folder'));
+    await symlink(path.join('folder', 'a.json'), path.join(top, 'middle.json'));
+    await symlink('middle.json', path.join(top, 'alias.json'));
+    await symlink(path.join(kept, 'clicks.json'), path.join(top, 'clicks-link.json'));
+    await link(path.join(kept, 'a.json'), path.join(top, 'hard.json'));
+    await symlink(path.join(kept, 'a.json'), path.join(shots, 'b-limit2-cold.png'));
+    const options = (extra = {}) => ({dist, out: path.join(top, 'r.json'), imports: [2], trials: 1, screenshots: shots, clicks: path.join(top, 'clicks-link.json'),
+        chrome: path.join(kept, 'chrome'), boards: [{name: 'A', file: path.join(top, 'alias.json')}], ...extra});
+    const located = await locate(options({markdown: path.join(top, 'r.md')}));
+    assert.deepEqual([located.boards[0].file, located.out, located.markdown], [path.join(kept, 'a.json'), path.join(top, 'r.json'), path.join(top, 'r.md')]);
+    const refused = [
+        // Every link the file system reads on the way to a fixture, a folder link included.
+        [{out: path.join(top, 'middle.json')}, /--out .* is also a --board artifact/],
+        [{markdown: path.join(top, 'middle.json')}, /--markdown .* is also a --board artifact/],
+        [{out: path.join(top, 'folder')}, /--out .* is also a --board artifact/],
+        [{boards: [{name: 'A', file: path.join(top, 'alias.json')}, {name: 'b', file: path.join(shots, 'b-limit2-cold.png')}]}, /--board .*b-limit2-cold\.png is also a picture this run writes/],
+        // The saved click places and the browser are inputs like a fixture.
+        [{out: path.join(top, 'clicks-link.json')}, /--out .* is also the --clicks file/],
+        [{markdown: path.join(kept, 'clicks.json')}, /--markdown .* is also the --clicks file/],
+        [{clicks: path.join(shots, 'A-limit2-warm.png')}, /--clicks .* is also a picture this run writes/],
+        [{out: path.join(kept, 'chrome')}, /--out .* is also the --chrome program/],
+        // Names that a file system can treat as one name are one name here.
+        [{out: path.join(top, 'ALIAS.json')}, /--out .* is also a --board artifact/],
+        [{out: path.join(shots, 'a-LIMIT2-cold.png')}, /--out .* is also a picture this run writes/],
+        [{markdown: path.join(shots, 'FAILED-a-limit2-trial1.png')}, /--markdown .* is also a picture this run writes/],
+        [{out: path.join(top, 'R.JSON'), markdown: path.join(top, 'r.json')}, /--out and --markdown name the same file/],
+        [{clicks: path.join(shots, 'a-limit2-layer-off.png')}, /--clicks .* is also a picture this run writes/],
+        [{out: path.join(top, 'cafe\u0301.json'), markdown: path.join(top, 'caf\u00e9.json')}, /same file/],
+        // Another name of the same entry on disk.
+        [{out: path.join(top, 'hard.json')}, /--out .* is also a --board artifact/],
+    ];
+    for (const [extra, message] of refused) await assert.rejects(locate(options(extra)), message, JSON.stringify(extra));
+    // The same arguments still lead to the same inputs.
+    assert.equal(await readFile(path.join(top, 'alias.json'), 'utf8'), 'fixture');
+    assert.deepEqual([await readlink(path.join(top, 'alias.json')), await readlink(path.join(top, 'middle.json')), await readlink(path.join(top, 'folder'))],
+        ['middle.json', path.join('folder', 'a.json'), kept]);
+    assert.equal(await readFile(path.join(top, 'clicks-link.json'), 'utf8'), '{}');
+});
+
 test('a failed cleanup is the error only when the work itself succeeded', async t => {
     const warnings = t.mock.method(console, 'error', () => {});
     const broken = async () => {
