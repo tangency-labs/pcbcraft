@@ -1343,10 +1343,10 @@ fn check_outline_layers(joined: bool) {
         .unwrap();
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
     let all = view(&s).layers();
-    let primary = all.iter().find(|l| l.name == "Board Outline").unwrap().id;
-    let extra = all.iter().find(|l| l.name == "Inner outline").unwrap().id;
+    let outlines: Vec<_> = all.iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
+    assert_eq!(outlines.len(), 3);
+    let (primary, extra, outline_empty) = (outlines[0], outlines[1], outlines[2]);
     let (outline_a, outline_b) = if joined { (extra, primary) } else { (primary, extra) };
-    let outline_empty = all.iter().find(|l| l.name == "Empty outline").unwrap().id;
     let [front, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
     // Outer contour on A is 280 x 40 mm (too wide for A4 landscape at 1:1); inner loop on B is 20 x 20 mm (fits 1:1).
