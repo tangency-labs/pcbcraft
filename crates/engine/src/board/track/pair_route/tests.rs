@@ -87,33 +87,35 @@ fn fixture_on(layer_count: usize) -> Fixture {
     let pad = |s: &Session, at: (i64, i64), number: &str| json!({"footprint":footprint_at(s, at),"pad":number});
     let start = [pad(&s, places[0], "2"), pad(&s, places[1], "2")];
     let end = [pad(&s, places[2], "1"), pad(&s, places[3], "1")];
-    let net_of = |s: &Session, address: &Value| {
-        let board = view(s);
-        let membership = board
-            .footprints()
-            .find(|footprint| footprint.id == address["footprint"])
-            .and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == address["pad"]))
-            .and_then(|pad| pad.net_membership)
-            .unwrap();
-        let project = s.project().unwrap();
-        project
-            .net_registry
-            .records
-            .iter()
-            .filter(|record| matches!(record.state, State::Active {}))
-            .find(|record| {
-                let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
-                matches!(resolve_net_membership(project, board, &target), Ok((resolved, _)) if resolved == membership)
-            })
-            .unwrap()
-            .id
-    };
     let (positive, negative) = (net_of(&s, &start[0]), net_of(&s, &start[1]));
     let pair = new_pair_id().unwrap();
     apply(&mut s, CREATE_PAIR, json!({"pair":pair,"name":"USB_D","positive":positive,"negative":negative}));
     let layer = copper_layers(&s)[0];
     let spare = footprint_at(&s, places[4]);
     Fixture { s, pair, layer, start, end, spare }
+}
+
+/// The active net record of the pad at `address`.
+fn net_of(s: &Session, address: &Value) -> Uuid {
+    let board = view(s);
+    let membership = board
+        .footprints()
+        .find(|footprint| footprint.id == address["footprint"])
+        .and_then(|footprint| footprint.pads.into_iter().find(|pad| pad.number == address["pad"]))
+        .and_then(|pad| pad.net_membership)
+        .unwrap();
+    let project = s.project().unwrap();
+    project
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, State::Active {}))
+        .find(|record| {
+            let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
+            matches!(resolve_net_membership(project, board, &target), Ok((resolved, _)) if resolved == membership)
+        })
+        .unwrap()
+        .id
 }
 
 /// A route request along `centerline` at 0.2 mm width and 0.2 mm gap, from the start pads.
@@ -1622,17 +1624,15 @@ fn a_fan_never_joins_the_coupled_run_through_a_stub() {
     let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
     apply(&mut s, "pcb.delete_tracks", json!({"tracks":tracks,"vias":vias}));
     let pair = new_pair_id().unwrap();
-    // The example's +3V3 and GND nets.
-    apply(
-        &mut s,
-        CREATE_PAIR,
-        json!({"pair":pair,"name":"TP","positive":"55a65a18-d024-4d25-9329-cc3bf6eb9d78","negative":"13d8ea93-042d-4fc7-a973-02a2733f8467"}),
-    );
+    // J1's pads are on the example's +3V3 and GND nets.
+    let (start_positive, start_negative) = (json!({"footprint":"footprint-142","pad":"1"}), json!({"footprint":"footprint-142","pad":"2"}));
+    let (positive, negative) = (net_of(&s, &start_positive), net_of(&s, &start_negative));
+    apply(&mut s, CREATE_PAIR, json!({"pair":pair,"name":"TP","positive":positive,"negative":negative}));
     apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":"footprint-142","x_nm":-17 * MM,"y_nm":9 * MM,"rotation":180}));
     let layer = copper_layers(&s)[0];
     let request = json!({"pair":pair,"layer":layer,"width_nm":150_000,"gap_nm":300_000,
         "centerline":[p(-17 * MM, 9 * MM), p(-15 * MM, 11 * MM), p(-9_500_000, 5_500_000)],
-        "start_positive":{"footprint":"footprint-142","pad":"1"},"start_negative":{"footprint":"footprint-142","pad":"2"},"dry_run":true});
+        "start_positive":start_positive,"start_negative":start_negative,"dry_run":true});
     match route(&mut s, request) {
         Err(error) => assert!(error.contains("turn back"), "{error}"),
         Ok(reply) => {
