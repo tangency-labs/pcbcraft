@@ -675,6 +675,73 @@ fn unplaced_bodies_count_in_pre_decode_placement_budget() {
     assert_eq!((read.bodies.len(), read.placements.len(), read.refused.len()), (1, 128, 1));
 }
 
+/// When two surface models with different unit contexts share a closed shell that has no context
+/// of its own, `read_step_bounded` keeps the last parent in ascending entity order to match
+/// `read_step_preview` (dimensions and reported length units).
+#[test]
+fn a_shared_closed_shell_takes_its_last_parents_unit_context_in_bounded_read() {
+    use pcbcraft_geometry::{StepReadLimits, read_step_bounded, read_step_preview};
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/step");
+    let text = std::fs::read_to_string(dir.join("assembly.step")).unwrap();
+    // #198 stays in mm (#9) with shared closed shell #197 and open shell #901; #360 moves to
+    // inches (#914) with shared closed shell #197, its own closed shell #359, and open shell
+    // #902 so both surface models are mixed (splitting out their closed shells) and no loose
+    // shell remains for the bounded reader's unsupported-geometry scan.
+    let models = text
+        .replacen("#198=MANIFOLD_SOLID_BREP('board',#197);", "#198=SHELL_BASED_SURFACE_MODEL('board',(#197,#901));", 1)
+        .replacen("#360=MANIFOLD_SOLID_BREP('part',#359);", "#360=SHELL_BASED_SURFACE_MODEL('part',(#197,#359,#902));", 1)
+        .replacen(
+            "#369=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#360,#368),#9);",
+            "#369=ADVANCED_BREP_SHAPE_REPRESENTATION('part',(#360,#368),#914);",
+            1,
+        )
+        .replacen("#370=SHAPE_REPRESENTATION('part',(#368),#9);", "#370=SHAPE_REPRESENTATION('part',(#368),#914);", 1);
+    let inch_context = [
+        "#914=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#913))",
+        "GLOBAL_UNIT_ASSIGNED_CONTEXT((#912,#6,#7))REPRESENTATION_CONTEXT('',''));",
+    ]
+    .concat();
+    let shared = append_entities(
+        &models,
+        &[
+            "#901=OPEN_SHELL('',(#196));".into(),
+            "#902=OPEN_SHELL('',(#358));".into(),
+            "#910=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#5);".into(),
+            "#911=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);".into(),
+            "#912=(CONVERSION_BASED_UNIT('INCH',#910)LENGTH_UNIT()NAMED_UNIT(#911));".into(),
+            "#913=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(3.937007874015748E-08),#912,'distance_accuracy_value','confusion accuracy');".into(),
+            inch_context,
+        ],
+    );
+    assert_eq!(shared.matches("SHELL_BASED_SURFACE_MODEL").count(), 2);
+
+    let preview = read_step_preview(shared.as_bytes()).unwrap();
+    let bounded = read_step_bounded(shared.as_bytes(), StepReadLimits::default(), &|| false).unwrap().unwrap();
+    assert!(preview.refused.is_empty(), "{:?}", preview.refused);
+    assert!(bounded.refused.is_empty(), "{:?}", bounded.refused);
+    assert_eq!((preview.bodies.len(), bounded.bodies.len()), (4, 4));
+    assert_eq!(bounded.length_units_mm.len(), 4);
+    for (unit, expected) in bounded.length_units_mm.iter().zip([25.4, 1.0, 25.4, 25.4]) {
+        assert!((unit - expected).abs() < 1e-9, "bounded units {:?} vs preview {:?}", bounded.length_units_mm, preview.length_units_mm);
+    }
+    for (b, p) in bounded.length_units_mm.iter().zip(&preview.length_units_mm) {
+        assert!((b - p).abs() < 1e-9, "bounded units {:?} vs preview {:?}", bounded.length_units_mm, preview.length_units_mm);
+    }
+    for (idx, (b, p)) in bounded.bodies.iter().zip(&preview.bodies).enumerate() {
+        let bb = b.bounding_box().unwrap();
+        let pb = p.bounding_box().unwrap();
+        assert!(bb.max_deviation_nm(&pb) <= 1_000, "body {idx}: bounded {bb:?} vs preview {pb:?}");
+    }
+    // Body 0 is the shared closed shell (#197, 60 x 40 x 1.6 raw units); with inch parent #360 its
+    // X span is 1,524 mm rather than 60 mm.
+    let shared_box = bounded.bodies[0].bounding_box().unwrap();
+    assert!(shared_box.max_nm[0].abs_diff(1_524_000_000) <= 1_000, "shared shell box {shared_box:?}");
+    let preview_box = preview.bounding_box().unwrap().unwrap();
+    let bounded_box = bounded.bounding_box().unwrap().unwrap();
+    assert!(bounded_box.max_deviation_nm(&preview_box) <= 1_000, "bounded {bounded_box:?} vs preview {preview_box:?}");
+}
+
 /// A file whose context states no length unit is read as millimetres, and the read says 1.0 for
 /// it: the reported unit is what the reader applied, not proof that the file named one.
 #[test]

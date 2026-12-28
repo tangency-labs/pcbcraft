@@ -151,7 +151,10 @@ Open a project in the desktop app and choose **Help (?) → Connect AI assistant
 → Enable local connection**. In a narrow window, use the same row on **Home**. Copy the configuration into your MCP client. If `pcbcraft-cli`
 isn't on your PATH, set its command to the full path of the binary in
 `target/debug`. Close the setup dialog before editing. The copied configuration
-grants access to this window until you disable the connection or close the app.
+grants access to this window—including project edits, editor window control, and
+local file commands run under the desktop app's identity (such as opening
+projects, importing files, comparing boards, opening fabrication packages, and
+previewing host STEP files)—until you disable the connection or close the app.
 
 The editor answers most requests within two seconds. Work it runs on a background
 worker while the window keeps responding gets up to ten minutes: `pcb.check_design`,
@@ -221,7 +224,8 @@ If opening the project or creating the private file fails, the connection stays
 off. PCBcraft never replaces an existing connection file.
 
 The file contains the ephemeral loopback port and a credential that allows local
-clients to inspect and edit the project and control editor windows. The flag
+clients to inspect and edit the project, open local files through editor
+commands under the desktop app's identity, and control editor windows. The flag
 applies only to the current launch. **Help (?) → Connect AI assistants… →
 Disable connection** revokes the credential and removes the file. Closing the
 editor normally does the same. If a crash leaves a stale file, remove it before

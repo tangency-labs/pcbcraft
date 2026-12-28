@@ -455,7 +455,8 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
                 return Ok(None);
             }
             for piece in solidcore_step::topology::items(&exchange, solid) {
-                item_parent.entry(piece).or_insert(solid);
+                // Keep the last parent in ascending entity order to match `read_solids_in`.
+                item_parent.insert(piece, solid);
                 if let Some(max_bodies) = limits.max_bodies
                     && item_parent.len() > max_bodies
                 {

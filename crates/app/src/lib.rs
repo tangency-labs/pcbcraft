@@ -4601,7 +4601,7 @@ impl PcbApp {
         let mut close = false;
         let dismissed = shell::dialog(ctx, "local_mcp", "Connect AI assistants", |ui| {
             if let Some(control) = &self.live_control {
-                ui.label("Clients with this configuration can inspect and edit this project and control its editor windows.");
+                ui.label("Clients with this configuration can inspect and edit this project, open local files, and control its editor windows.");
                 let disable = ui
                     .horizontal(|ui| {
                         if pcbcraft_chrome::controls::enabled_button(
@@ -4623,7 +4623,7 @@ impl PcbApp {
                     copied = false;
                 }
             } else {
-                ui.label("Let a local MCP client inspect and edit this project and control its editor windows.");
+                ui.label("Let a local MCP client inspect and edit this project, open local files, and control its editor windows.");
                 if pcbcraft_chrome::controls::enabled_button(ui, pcbcraft_chrome::automation::human_input(ctx), "Enable local connection").clicked()
                     && pcbcraft_chrome::automation::human_input(ctx)
                 {

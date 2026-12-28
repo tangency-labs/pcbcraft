@@ -2537,19 +2537,7 @@ impl PcbApp {
         let verdict = crate::assistant::gate(mode, method, command.as_deref(), params, |scope| self.assistant.always_allowed(scope));
         match (verdict, command, scope) {
             (crate::assistant::Verdict::Ask, Some(command), Some(scope)) if !request.expired() => {
-                let detail = if request.authority.has_setup_upload() {
-                    let params = &request.body()["params"]["params"];
-                    let board = params["board"]
-                        .as_str()
-                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
-                        .map_or_else(|| "the active board".into(), |id| id.to_string());
-                    let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
-                    let action = if command == pcbcraft_engine::SET_BOARD_SETUP { "Apply as one edit" } else { "Preview without editing" };
-                    format!("{action}: complete Board Setup for {board}, revision {revision}.")
-                } else {
-                    let params = request.body()["params"]["params"].to_string();
-                    if params == "null" { String::new() } else { params.chars().take(300).collect() }
-                };
+                let detail = approval_detail(&command, &request.body()["params"]["params"], request.authority.has_setup_upload());
                 self.assistant.hold(request, command, scope, detail);
                 self.repaint_editors(ctx);
             }
@@ -2606,6 +2594,51 @@ impl PcbApp {
         self.answer_or_hold(request, result, true);
         self.repaint_editors(ctx);
     }
+}
+
+/// Format the approval card detail for a held Assistant tool request.
+/// Complete `app.preview_step` paths up to `Kind::Path`'s 4,096-character limit are preserved
+/// without truncation so the person sees the exact file PCBCraft will read.
+fn approval_detail(command: &str, params: &Value, has_setup_upload: bool) -> String {
+    const MAX_STEP_PATH_CHARS: usize = 4096;
+    if has_setup_upload {
+        let board =
+            params["board"].as_str().and_then(|id| uuid::Uuid::parse_str(id).ok()).map_or_else(|| "the active board".into(), |id| id.to_string());
+        let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
+        let action = if command == pcbcraft_engine::SET_BOARD_SETUP { "Apply as one edit" } else { "Preview without editing" };
+        return format!("{action}: complete Board Setup for {board}, revision {revision}.");
+    }
+    if command == "app.preview_step"
+        && let Some(path) = params["path"].as_str()
+    {
+        let char_count = path.chars().count();
+        let mut detail = if char_count > MAX_STEP_PATH_CHARS {
+            format!("Invalid STEP path ({char_count} characters; exceeds the {MAX_STEP_PATH_CHARS}-character limit)")
+        } else if path.chars().any(char::is_control) {
+            let mut escaped = String::with_capacity(path.len());
+            for ch in path.chars() {
+                if ch.is_control() {
+                    escaped.extend(ch.escape_default());
+                } else {
+                    escaped.push(ch);
+                }
+            }
+            format!("STEP file: {escaped}")
+        } else {
+            format!("STEP file: {path}")
+        };
+        if let Some(view) = params["view"].as_u64() {
+            detail.push_str(&format!("\nView {view}"));
+            if params["y_up"].as_bool() == Some(true) {
+                detail.push_str(", Y-up");
+            }
+        } else if params["y_up"].as_bool() == Some(true) {
+            detail.push_str("\nY-up");
+        }
+        return detail;
+    }
+    let params = params.to_string();
+    if params == "null" { String::new() } else { params.chars().take(300).collect() }
 }
 
 impl Drop for LiveControl {
@@ -3741,6 +3774,32 @@ mod copper_tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+    }
+
+    #[test]
+    fn preview_step_approval_detail_preserves_full_paths_up_to_4096_chars() {
+        let prefix = format!("/{}", "segment/".repeat(510));
+        let suffix_a = "case_a.step";
+        let suffix_b = "case_b.step";
+        let pad = 4096 - prefix.chars().count() - suffix_a.chars().count();
+        let path_a = format!("{prefix}{}{suffix_a}", "x".repeat(pad));
+        let path_b = format!("{prefix}{}{suffix_b}", "x".repeat(pad));
+        assert_eq!(path_a.chars().count(), 4096);
+        assert_eq!(path_b.chars().count(), 4096);
+
+        let detail_a = approval_detail("app.preview_step", &json!({"view": 3, "path": path_a, "y_up": true}), false);
+        let detail_b = approval_detail("app.preview_step", &json!({"view": 3, "path": path_b, "y_up": true}), false);
+        assert_eq!(detail_a, format!("STEP file: {path_a}\nView 3, Y-up"));
+        assert_eq!(detail_b, format!("STEP file: {path_b}\nView 3, Y-up"));
+        assert_ne!(detail_a, detail_b);
+
+        let too_long = format!("{path_a}z");
+        let over_limit = approval_detail("app.preview_step", &json!({"view": 3, "path": too_long}), false);
+        assert!(over_limit.contains("4097 characters"), "{over_limit}");
+        assert!(over_limit.contains("4096-character limit"), "{over_limit}");
+
+        let with_control = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/a\nb.step"}), false);
+        assert_eq!(with_control, "STEP file: /tmp/a\\nb.step\nView 3");
     }
 
     /// Existing commands provide a board and front copper for top-side pads. The layer

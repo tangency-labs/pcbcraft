@@ -677,7 +677,26 @@ impl Assistant {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong(&approval.title);
                 if !approval.detail.is_empty() {
-                    ui.label(dim(&approval.detail));
+                    const MAX_APPROVAL_DETAIL_HEIGHT: f32 = 140.0;
+                    let detail = dim(&approval.detail);
+                    let height = egui::WidgetText::from(detail.clone())
+                        .into_galley(ui, Some(egui::TextWrapMode::Wrap), ui.available_width().max(1.0), egui::TextStyle::Body)
+                        .size()
+                        .y;
+                    if height > MAX_APPROVAL_DETAIL_HEIGHT {
+                        ScrollArea::vertical()
+                            .id_salt(("assistant_approval_detail", approval.id))
+                            .max_height(MAX_APPROVAL_DETAIL_HEIGHT)
+                            .min_scrolled_height(MAX_APPROVAL_DETAIL_HEIGHT)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.add(egui::Label::new(detail).wrap());
+                                });
+                            });
+                    } else {
+                        ui.add(egui::Label::new(detail).wrap());
+                    }
                 }
                 ui.horizontal_wrapped(|ui| match &approval.source {
                     chat::Source::Tool { command, scope, .. } => {
@@ -2352,9 +2371,18 @@ mod chat_tests {
         assert!(initial["step_reference"]["request_id"].is_null());
 
         // Under default Edits mode, `app.preview_step` waits for approval; Deny refuses before
-        // any file access or worker launch.
+        // any file access or worker launch. A >300-character path stays complete in the card so
+        // the person sees the exact file PCBCraft will read, not a truncated prefix.
+        let mut long_step_path = dir.path().to_path_buf();
+        for i in 0..16 {
+            long_step_path.push(format!("mechanical_enclosure_segment_{i:02}_0123456789abcdef0123456789abcdef"));
+        }
+        long_step_path.push("distinct_enclosure_tail.step");
+        let long_step_str = long_step_path.to_string_lossy().into_owned();
+        assert!(long_step_str.chars().count() > 1000, "path should exceed both 300-char cap and scroll threshold: {long_step_str}");
+
         let denied = thread::scope(|scope| {
-            let request = json!({"command": "app.preview_step", "params": {"view": view, "path": &step_path}, "inspect": false});
+            let request = json!({"command": "app.preview_step", "params": {"view": view, "path": &long_step_str, "y_up": true}, "inspect": false});
             let endpoint = &endpoint;
             let worker = scope.spawn(move || {
                 let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
@@ -2367,6 +2395,13 @@ mod chat_tests {
             }
             harness.run_steps(2);
             harness.get_by_label("Allow `app.preview_step`?");
+            let expected_detail = format!("STEP file: {long_step_str}\nView {view}, Y-up");
+            assert_eq!(harness.state().assistant.chat.approvals[0].detail, expected_detail);
+            harness.get_by_label(&expected_detail);
+            if let Some(panel) = harness.state().assistant.panel_rect {
+                let deny_rect = harness.get_by_label("Deny").rect();
+                assert!(panel.contains_rect(deny_rect), "Deny button {deny_rect:?} must stay inside panel {panel:?}");
+            }
             click(&mut harness, "Deny");
             while !worker.is_finished() && Instant::now() < deadline {
                 harness.run_steps(1);
