@@ -985,6 +985,63 @@ fn filterable_pin_map_fixture() -> (PcbApp, u64, Vec<String>) {
     (app, id, pads)
 }
 
+/// The filter field stays in view while the arrows scroll the rows, the row Enter would pick is
+/// reported as selected, and the menu regains its height when a filter is cleared.
+#[test]
+fn a_long_pad_menu_keeps_its_filter_in_view_and_regains_its_height() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (app, _, pads) = filterable_pin_map_fixture();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1300.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label(&format!("Terminal for pad {}", pads[0])).click();
+    h.run();
+    let field = |h: &Harness<'_, PcbApp>| h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").rect();
+    let height = |h: &Harness<'_, PcbApp>| {
+        let popup = h.ctx.layer_id_at(field(h).center()).expect("the filter field is on the popup");
+        egui::containers::AreaState::load(&h.ctx, popup.id).and_then(|area| area.size).expect("the popup has a size").y
+    };
+    let (top, full) = (field(&h).top(), height(&h));
+
+    for _ in 0..pads.len() {
+        h.key_press(egui::Key::ArrowDown);
+        h.run();
+    }
+    assert!((field(&h).top() - top).abs() < 1., "the filter field must not scroll away: {top} -> {}", field(&h).top());
+    let selected = |h: &Harness<'_, PcbApp>, index: usize| {
+        let name = if index == 10 { "VDDIO".to_owned() } else { format!("IO{index}") };
+        h.get_by_role_and_label(egui::Role::RadioButton, &format!("{} · {name}", pads[index])).accesskit_node().is_selected()
+    };
+    assert_eq!(selected(&h, pads.len() - 1), Some(true), "the highlighted row is reported as selected");
+    assert_ne!(selected(&h, 0), Some(true), "the current terminal is checked, not selected");
+
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").type_text("zz");
+    h.run();
+    assert!(height(&h) < full - 100., "no matches shrink the popup: {full} -> {}", height(&h));
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!((height(&h) - full).abs() < 1., "clearing the filter restores the popup's height: {full} -> {}", height(&h));
+}
+
+/// With the filter field's right-click menu open, Escape closes that menu and keeps the text.
+#[test]
+fn escape_closes_the_filter_fields_own_menu_before_it_clears_the_text() {
+    use egui_kittest::{Harness, kittest::Queryable};
+    let (app, _, pads) = filterable_pin_map_fixture();
+    let mut h = Harness::builder().with_max_steps(64).with_size(egui::vec2(1800., 1300.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    h.get_by_label(&format!("Terminal for pad {}", pads[0])).click();
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").type_text("vdd");
+    h.run();
+    h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").click_secondary();
+    h.run();
+    assert!(h.query_by_label_contains("Paste").is_some(), "the field's own menu is open");
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label_contains("Paste").is_none(), "the first Escape closes the field's own menu");
+    assert_eq!(h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals").value().as_deref(), Some("vdd"));
+}
+
 /// A long pad menu filters as the user types: Escape clears typed text before it closes the
 /// menu, and Enter assigns the pad to the first matching terminal.
 #[test]
@@ -998,7 +1055,10 @@ fn typing_in_a_long_pad_menu_filters_terminals_and_enter_assigns_the_match() {
     h.run();
     assert!(egui::Popup::is_any_open(&h.ctx), "pad menu did not open");
     let filter = h.get_by_role_and_label(egui::Role::TextInput, "Filter terminals");
-    assert!(filter.is_focused(), "the filter field must take the keyboard when the menu opens");
+    assert!(h.ctx.text_edit_focused(), "the filter field must take the keyboard when the menu opens");
+    let current = format!("{pad} · IO0");
+    let current = h.get_by_role_and_label(egui::Role::RadioButton, &current);
+    assert!(current.is_focused(), "assistive technology must be led to the row Enter would pick");
     filter.type_text("zz");
     h.run();
     assert!(h.query_by_label("No matches").is_some(), "an unmatched filter must say so");

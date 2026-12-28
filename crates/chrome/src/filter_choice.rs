@@ -13,6 +13,12 @@ use solidcraft_ui_kit as kit;
 /// Lists with more options than this get the filter field; shorter ones stay plain menus.
 pub const FILTER_THRESHOLD: usize = 12;
 
+/// The tallest the toolkit lets a dropdown's contents grow before it scrolls all of them. The
+/// rows scroll within what the filter field leaves of it, so the field always stays in view.
+fn popup_height() -> f32 {
+    crate::Tokens::get().space_24 * 14.0
+}
+
 /// One option of a [`FilterChoice`]: a stable key, its display label and the words it matches.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterOption {
@@ -65,6 +71,16 @@ pub fn rank(options: &[FilterOption], query: &str) -> Vec<usize> {
     prefix
 }
 
+/// Give the open popup its full height for one frame. egui otherwise lays the contents out within
+/// the last frame's size, so a list shortened by a filter could not get longer again.
+fn let_popup_grow(ui: &Ui, popup: egui::Id) {
+    let Some(mut area) = egui::containers::AreaState::load(ui.ctx(), popup) else { return };
+    if let Some(size) = &mut area.size {
+        size.y = size.y.max(popup_height() + 2.0 * crate::Tokens::get().space_24);
+    }
+    ui.memory_mut(|memory| memory.areas_mut().set_state(egui::LayerId::new(egui::Order::Foreground, popup), area));
+}
+
 /// What the open popup remembers between frames; it is dropped when the popup closes.
 #[derive(Clone, Debug, Default)]
 struct FilterState {
@@ -75,6 +91,10 @@ struct FilterState {
     focused: bool,
     /// Up or Down moved the highlight since the text last changed.
     navigated: bool,
+    /// How many rows the last frame showed.
+    rows: usize,
+    /// The popup to enlarge on the next frame, because its list just got longer.
+    grow: Option<egui::Id>,
 }
 
 /// The result of drawing a [`FilterChoice`].
@@ -150,6 +170,9 @@ impl<'a> FilterChoice<'a> {
         let mut by_keyboard = false;
         let mut shown = false;
         let height = ui.spacing().interact_size.y;
+        if let Some(popup) = ui.data(|data| data.get_temp::<FilterState>(state_id)).and_then(|state| state.grow) {
+            let_popup_grow(ui, popup);
+        }
         let response = ui
             .allocate_ui_with_layout(vec2(width, height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_width(width);
@@ -228,13 +251,13 @@ impl<'a> FilterChoice<'a> {
         } else {
             (false, false, false)
         };
-        if !state.query.is_empty() && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-            state.query.clear();
-            state.highlight = 0;
-            state.navigated = false;
-        }
         let before = state.query.clone();
         let field = kit::search_field(ui, field_id, &mut state.query, self.hint).accessible_name(self.hint);
+        // After the field, whose own right-click menu takes Escape first when it is open.
+        if !state.query.is_empty() && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+            state.query.clear();
+            ui.ctx().request_repaint();
+        }
         // Asked until granted: egui can drop the request made on the opening's first frame.
         if !state.focused {
             if field.has_focus() {
@@ -277,20 +300,35 @@ impl<'a> FilterChoice<'a> {
             by_keyboard = true;
             ui.close();
         }
-        if ranked.is_empty() {
-            ui.label(crate::shell::dim("No matches"));
+        state.grow = (state.rows > 0 && ranked.len() > state.rows).then(|| ui.layer_id().id);
+        // "No matches" takes a row too, and zero means that no frame was drawn yet.
+        state.rows = ranked.len().max(1);
+        if state.grow.is_some() {
+            ui.ctx().request_repaint();
         }
-        for (position, &index) in ranked.iter().enumerate() {
-            let Some(option) = self.options.get(index) else { continue };
-            let highlighted = position == state.highlight;
-            let response = self.row(ui, option, highlighted);
-            if highlighted && (up || down) {
-                response.scroll_to_me(Some(egui::Align::Center));
+        let room = (popup_height() - ui.min_rect().height() - ui.spacing().item_spacing.y).max(0.0);
+        egui::ScrollArea::vertical().id_salt("filter_rows").max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            if ranked.is_empty() {
+                ui.label(crate::shell::dim("No matches"));
             }
-            if response.clicked() {
-                picked = Some(index);
+            for (position, &index) in ranked.iter().enumerate() {
+                let Some(option) = self.options.get(index) else { continue };
+                let highlighted = position == state.highlight;
+                let response = self.row(ui, option, highlighted);
+                // The row's checked state is the current choice; selection tells assistive
+                // technology which row Enter picks while the keyboard stays in the field.
+                ui.ctx().accesskit_node_builder(response.id, |node| node.set_selected(highlighted));
+                if highlighted {
+                    ui.ctx().accesskit_node_builder(field_id, |node| node.set_active_descendant(response.id.accesskit_id()));
+                }
+                if highlighted && (up || down) {
+                    response.scroll_to_me(Some(egui::Align::Center));
+                }
+                if response.clicked() {
+                    picked = Some(index);
+                }
             }
-        }
+        });
         ui.data_mut(|data| data.insert_temp(state_id, state));
         (picked, by_keyboard)
     }
