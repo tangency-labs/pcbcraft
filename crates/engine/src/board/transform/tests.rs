@@ -1684,3 +1684,69 @@ fn footprint_placements_report_courtyard_overlaps_like_the_design_check() {
     assert!(!added.is_empty() && added.len() < all.as_array().unwrap().len());
     assert_eq!(reported, overlaps(json!(added)));
 }
+
+/// `drag_tracks: false` leaves every track as drawn and names the ends that lose their pad. The
+/// dry run reports the same, a small move that keeps contact detaches nothing, moving back
+/// reconnects, and a pad may still not land on another net.
+#[test]
+fn a_move_can_leave_tracks_in_place() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (pad, owner) = (line.from.position, line.from.footprint.clone());
+    let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 2_000_000 };
+    route(&mut s, front, &[pad, free]).unwrap();
+    let stub = view(&s).tracks()[0].id;
+    let (origin, rotation) = view(&s).footprints().find(|f| f.id == owner).map(|f| (f.position, f.rotation)).unwrap();
+    let tracks = |s: &Session| view(s).tracks().to_vec();
+    let before = (tracks(&s), s.snapshot().unwrap());
+    let request = |s: &Session, dx: i64, dy: i64| json!({"footprint":owner,"x_nm":origin.x_nm + dx,"y_nm":origin.y_nm + dy,"rotation":rotation,"drag_tracks":false,"expected_revision":s.revision()});
+    let left = json!({"board":board,"count":1,"truncated":false,
+        "ends":[{"track":stub,"end":"start","at":pad,"footprint":owner,"pad":number}]});
+    let none = json!({"board":board,"count":0,"truncated":false,"ends":[]});
+
+    let mut plan = request(&s, 1_000_000, -5_000_000);
+    plan["dry_run"] = json!(true);
+    let planned = s.execute(SET_FOOTPRINT_TRANSFORM, &plan).unwrap();
+    assert_eq!((&planned["detached_tracks"], &planned["dragged_tracks"]["count"]), (&left, &json!(0)));
+    assert!(std::sync::Arc::ptr_eq(&before.1, &s.snapshot().unwrap()));
+
+    let moved = request(&s, 1_000_000, -5_000_000);
+    let moved = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &moved).unwrap();
+    assert_eq!((&moved["detached_tracks"], &moved["dragged_tracks"]["count"]), (&left, &json!(0)));
+    assert_eq!(tracks(&s), before.0, "the copper stays as drawn");
+    let back = request(&s, 0, 0);
+    let back = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &back).unwrap();
+    assert_eq!(back["detached_tracks"], none);
+    let repeated = request(&s, 0, 0);
+    let revision = s.revision();
+    assert_eq!(s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &repeated).unwrap()["detached_tracks"], none);
+    assert_eq!(s.revision(), revision, "an unchanged transform is no edit");
+    let nudge = request(&s, 1_000, 0);
+    assert_eq!(s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &nudge).unwrap()["detached_tracks"], none);
+    assert_eq!(tracks(&s), before.0);
+    for _ in 0..3 {
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+
+    // Dragging stays the default, and its reply has no list of detached ends.
+    let mut drag = request(&s, 1_000_000, -5_000_000);
+    drag.as_object_mut().unwrap().remove("drag_tracks");
+    let dragged = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &drag).unwrap();
+    assert_eq!(dragged["dragged_tracks"]["count"], 1);
+    assert!(dragged.get("detached_tracks").is_none());
+    s.apply("edit.undo", &json!({})).unwrap();
+
+    // Routed on to the other part, the copper keeps its net when this part leaves, so the pad on
+    // the other net may not land on it.
+    route(&mut s, front, &[free, Point { x_nm: line.to.position.x_nm, y_nm: free.y_nm }, line.to.position]).unwrap();
+    let routed = tracks(&s);
+    let other = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.number != number).unwrap().center;
+    let short = request(&s, free.x_nm - other.x_nm, free.y_nm - other.y_nm);
+    let error = s.execute(SET_FOOTPRINT_TRANSFORM, &short).unwrap_err().to_string();
+    assert!(error.contains("this move would connect nets"), "{error}");
+    assert_eq!(tracks(&s), routed);
+}
