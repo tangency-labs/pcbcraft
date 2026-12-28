@@ -21,15 +21,30 @@ pub(super) fn ink(color: Color32, marked: bool, emphasised: bool) -> Color32 {
     if marked && !emphasised { color.gamma_multiply(theme::SCHEMATIC_DNP_OPACITY) } else { color }
 }
 
-/// The screen rectangle the cross spans: the drawn part of the symbol's grabbable body, at least
-/// two grid steps each way. A small part's grabbable area is larger than its drawing and reaches
-/// into the reference and value beside it, where a cross would strike through the text.
+/// How far, in grid steps per side, the cross of a small part may reach past its drawing. Kept
+/// under the 0.4 step gap that automatic placement leaves between a drawing and its fields.
+const CROSS_GROWTH: f32 = 0.3;
+
+/// The screen rectangle the cross spans: the drawn part of the symbol's grabbable body, grown a
+/// little when it is small (see [`cross_area`]).
 pub(super) fn cross_rect(symbol: &SymbolPlacement, center: Pos2, step: f32) -> Rect {
     let (definition, turns, mirrored) = (symbol.unit_definition(), symbol.turns(), symbol.is_mirrored());
-    let body = body(definition, turns, mirrored);
-    let drawn = turn_rect(drawing_bounds(definition), turns, mirrored).intersect(body);
-    let area = if drawn.is_positive() { Rect::from_center_size(drawn.center(), drawn.size().max(vec2(2., 2.))) } else { body };
+    let area = cross_area(turn_rect(drawing_bounds(definition), turns, mirrored), body(definition, turns, mirrored));
     Rect::from_min_max(center + area.min.to_vec2() * step, center + area.max.to_vec2() * step)
+}
+
+/// The cross's area in grid steps around the symbol's center: `drawing` within the grabbable
+/// `body`, whose larger area reaches into the reference and value beside a small part. A side
+/// under two steps grows toward two by at most [`CROSS_GROWTH`] at each end, so a low or flat
+/// drawing still gets a visible cross that stays off the text. A symbol without strokes in its
+/// body takes the whole body.
+fn cross_area(drawing: Rect, body: Rect) -> Rect {
+    let drawn = drawing.intersect(body);
+    if drawn.is_negative() {
+        return body;
+    }
+    let grown = |side: f32| if side < 2. { (side + 2. * CROSS_GROWTH).min(2.) } else { side };
+    Rect::from_center_size(drawn.center(), vec2(grown(drawn.width()), grown(drawn.height())))
 }
 
 /// Draw a thin cross corner to corner over the drawn symbol in `color`.
@@ -74,5 +89,26 @@ pub(super) fn tag(
             let corner = cross_rect(symbol, center, step).right_top() + vec2(size * 0.3, -size * 0.2);
             TextShape::new(Align2::LEFT_BOTTOM.anchor_size(corner, galley.size()).min, galley, color)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cross of a small part stays within the 0.4 step gap to its automatic fields on every
+    /// side, a flat drawing included, and a larger drawing is crossed corner to corner.
+    #[test]
+    fn small_parts_get_a_cross_that_stays_off_their_text() {
+        let body = Rect::from_center_size(Pos2::ZERO, vec2(5., 4.));
+        for size in [vec2(4., 0.), vec2(0., 4.), vec2(4., 0.5), vec2(1., 1.), vec2(1.8, 1.8)] {
+            let drawing = Rect::from_center_size(Pos2::ZERO, size);
+            let area = cross_area(drawing, body);
+            assert!(area.is_positive() && area.contains_rect(drawing), "{size:?}: {area:?}");
+            assert!(drawing.expand(0.4).contains_rect(area), "{size:?}: {area:?}");
+        }
+        let large = Rect::from_center_size(Pos2::ZERO, vec2(4., 2.));
+        assert_eq!(cross_area(large, body), large);
+        assert_eq!(cross_area(Rect::NOTHING, body), body, "no strokes");
     }
 }
