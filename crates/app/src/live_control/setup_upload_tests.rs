@@ -130,7 +130,7 @@ fn refused_ready_block_drops_payload_before_slot_release(app: &mut PcbApp, ctx: 
         port,
     });
     assert!(matches!(SetupUploadPermit::acquire(), Err(error) if error.code() == ErrorCode::Busy.as_str()));
-    app.dialog = crate::Dialog::CommandSearch(crate::command_search::CommandSearchState::default());
+    app.dialog = crate::Dialog::CommandSearch(Box::new(crate::command_search::Search::default()));
     app.poll_remote_block(ctx);
     app.dialog = crate::Dialog::None;
     assert_eq!(reply.try_recv().unwrap()["code"], ErrorCode::Busy.as_str());
