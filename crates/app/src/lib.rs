@@ -3088,7 +3088,9 @@ impl PcbApp {
                         && (self.views.active.schematic.selection.len() > 1
                             || self.views.active.schematic.selection.single_wire().is_some()
                             || self.views.active.schematic.selection.single_graphic().is_some()
-                            || !self.views.active.schematic.selection.sheets.is_empty())
+                            || !self.views.active.schematic.selection.sheets.is_empty()
+                            || !self.views.active.schematic.selection.hierarchical_labels.is_empty()
+                            || !self.views.active.schematic.selection.sheet_pins.is_empty())
                     {
                         moving = false;
                         let rect = ui.available_rect_before_wrap();
@@ -3586,7 +3588,8 @@ impl PcbApp {
         }
     }
 
-    /// Select supported items on the focused sheet, buses, bus entries and sheet symbols included, respecting
+    /// Select supported items on the focused sheet, buses, bus entries, sheet symbols and
+    /// hierarchical labels included, respecting
     /// its category filters. No model data or revision changes; cross-probe highlights never
     /// supply editing targets.
     fn select_all_schematic(&mut self) {
@@ -3601,6 +3604,9 @@ impl PcbApp {
             buses: project.buses().iter().map(|bus| bus.object_id()).collect(),
             bus_entries: project.bus_entries().iter().map(|entry| entry.object_id()).collect(),
             sheets: project.sheet_symbols().iter().map(|block| format!("sheet-symbol-{}", block.id)).collect(),
+            hierarchical_labels: project.hierarchical_labels().iter().map(|label| format!("label-{}", label.id)).collect(),
+            // Sheet pins come with their sheet symbols.
+            sheet_pins: std::collections::BTreeSet::new(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);

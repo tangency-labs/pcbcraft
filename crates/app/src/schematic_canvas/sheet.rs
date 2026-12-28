@@ -183,7 +183,7 @@ impl Sheet<'_> {
             tool,
             overlay.pointer,
             overlay.selected_hierarchy,
-            &overlay.selected.sheets,
+            overlay.selected,
             overlay.moving_selection(),
             hatch,
             overlay.preview_selection,

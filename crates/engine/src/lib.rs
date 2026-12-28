@@ -1355,7 +1355,9 @@ impl ParamKind {
                 "no_connects": {"type":"array", "maxItems":no_connect::MAX_MARKERS, "uniqueItems":true, "items":Self::PartTerminal.schema()},
                 "buses": {"type":"array", "maxItems":buses::MAX_BUSES, "uniqueItems":true, "items":Self::BusId.schema()},
                 "bus_entries": {"type":"array", "maxItems":buses::MAX_ENTRIES, "uniqueItems":true, "items":Self::BusEntryId.schema()},
-                "sheets": {"type":"array", "maxItems":sheets::MAX_SHEETS, "uniqueItems":true, "items":{"type":"string","pattern":"^sheet-symbol-[1-9][0-9]*$"}}
+                "sheets": {"type":"array", "maxItems":sheets::MAX_SHEETS, "uniqueItems":true, "items":{"type":"string","pattern":"^sheet-symbol-[1-9][0-9]*$"}},
+                "hierarchical_labels": {"type":"array", "maxItems":hierarchy::MAX_LABELS, "uniqueItems":true, "items":Self::SheetPinId.schema()},
+                "sheet_pins": {"type":"array", "maxItems":selection::MAX_SHEET_PINS, "uniqueItems":true, "items":Self::SheetPinId.schema()}
             }, "required":["symbols","wires"], "additionalProperties":false}),
             Self::TransformSelection => {
                 let mut schema = Self::Selection.schema();
@@ -2713,7 +2715,9 @@ impl ParamKind {
             Self::MirrorAxis if value.as_str().and_then(schematic::MirrorAxis::parse).is_some() => Ok(()),
             Self::Terminal if Terminal::parse(value).is_some() => Ok(()),
             Self::Selection => Err("must contain bounded unique symbol and wire ID lists"),
-            Self::TransformSelection => Err("must contain bounded unique symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol and no-connect ID lists"),
+            Self::TransformSelection => Err(
+                "must contain bounded unique symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol, hierarchical label, sheet pin and no-connect ID lists",
+            ),
             Self::HierarchyId => Err("must identify a sheet symbol or hierarchical label"),
             Self::SheetPinId if value.as_str().and_then(|s| schematic::wiring::parse_id(s, "label-")).is_some() => Ok(()),
             Self::SheetPinId => Err("must identify a sheet pin by its label ID"),
@@ -3324,13 +3328,13 @@ const KEEP_WIRES: Param = Param {
 const ITEMS: Param = Param {
     required: true,
     name: "items",
-    summary: "Symbol and wire IDs from project inspection, with optional named-anchor, no-connect, text, drawing, bus, bus entry and sheet symbol lists",
+    summary: "Symbol and wire IDs from project inspection, with optional named-anchor, no-connect, text, drawing, bus, bus entry, sheet symbol, hierarchical label and sheet pin lists",
     kind: ParamKind::Selection,
 };
 const TRANSFORMED_ITEMS: Param = Param {
     required: true,
     name: "items",
-    summary: "Symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol and no-connect IDs from project inspection; omitted lists are empty",
+    summary: "Symbol, wire, net label, text, drawing, bus, bus entry, sheet symbol, hierarchical label, sheet pin and no-connect IDs from project inspection; omitted lists are empty",
     kind: ParamKind::TransformSelection,
 };
 /// `dry_run` of the schematic moves and transforms that report `net_changes`.
@@ -5027,7 +5031,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: MOVE_ITEMS,
         title: "Move Selected Items",
-        summary: "Translate symbols, named-net anchors, wire routes, buses, bus entries and sheet symbols with their pins together. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
+        summary: "Translate symbols, named-net anchors, wire routes, buses, bus entries, hierarchical labels and sheet symbols with their pins together; selected sheet pins slide to the nearest grid point on their sheet outline. Retain connections by default; disconnect cuts contacts outside the selection and leaves unselected routes fixed. Nets the move splits, joins or renames are reported. One undoable edit.",
         params: &[
             TRANSFORMED_ITEMS,
             Param { required: true, name: "dx_nm", summary: "Horizontal displacement in nanometers", kind: ParamKind::Displacement },
@@ -5204,7 +5208,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: DELETE_ITEMS,
         title: "Delete Selected Items",
-        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, buses, bus entries, sheet symbols (their child sheets stay as root sheets), selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
+        summary: "Remove selected no-connect markers (keeping their owners), or symbols, named-net anchors, buses, bus entries, sheet symbols (their child sheets stay as root sheets), hierarchical labels (with their parent sheet pins), selected and incident wires and unused components. With keep_wires, wires attached to deleted symbols stay as free-ended routes unless selected. With an accepted baseline, retain their footprints pending review; otherwise remove them. One undoable edit.",
         params: &[ITEMS, EXPECTED_REVISION, KEEP_WIRES],
     },
     Command {

@@ -15,6 +15,9 @@ use std::{collections::BTreeSet, sync::Arc};
 /// (`None` for a wire-end mark).
 type MarkAppearances = BTreeSet<(crate::no_connect::Attachment, Option<u64>)>;
 
+/// The most sheet pins one sheet can hold: every label of every child it places.
+pub const MAX_SHEET_PINS: usize = crate::hierarchy::MAX_LABELS * crate::sheets::MAX_SHEETS;
+
 /// A disposable set of schematic identities; never stored in the native project.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Selection {
@@ -42,6 +45,15 @@ pub struct Selection {
     /// and wires attached to those pins follow as they follow symbol pins.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub sheets: BTreeSet<String>,
+    /// Hierarchical labels on this sheet, `label-N`. They carry their wire ends along as
+    /// named-net anchors do; deleting one also removes its pin on the parent sheet symbol.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub hierarchical_labels: BTreeSet<String>,
+    /// Parent-side pins on this sheet's sheet symbols, by their child label IDs `label-N`.
+    /// A pin moves along its sheet symbol's outline; one whose sheet symbol is also selected
+    /// moves with that symbol instead.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub sheet_pins: BTreeSet<String>,
 }
 
 impl Selection {
@@ -93,6 +105,49 @@ impl Selection {
     /// Select exactly one sheet symbol.
     pub fn one_sheet(id: u64) -> Self {
         Self { sheets: [format!("sheet-symbol-{id}")].into(), ..Self::default() }
+    }
+
+    /// Select exactly one hierarchical label on this sheet.
+    pub fn one_hierarchical_label(id: u64) -> Self {
+        Self { hierarchical_labels: [format!("label-{id}")].into(), ..Self::default() }
+    }
+
+    /// Select exactly one sheet pin, by its child label's ID.
+    pub fn one_sheet_pin(id: u64) -> Self {
+        Self { sheet_pins: [format!("label-{id}")].into(), ..Self::default() }
+    }
+
+    /// The sole hierarchical label, only when no other object is selected.
+    pub fn single_hierarchical_label(&self) -> Option<u64> {
+        if self.len() == 1 { self.hierarchical_labels.first().and_then(|id| parse_id(id, "label-")) } else { None }
+    }
+
+    /// The sole sheet pin, by its child label's ID, only when no other object is selected.
+    pub fn single_sheet_pin(&self) -> Option<u64> {
+        if self.len() == 1 { self.sheet_pins.first().and_then(|id| parse_id(id, "label-")) } else { None }
+    }
+
+    /// The selected hierarchical labels by numeric ID.
+    pub(crate) fn hierarchical_label_ids(&self) -> BTreeSet<u64> {
+        self.hierarchical_labels.iter().filter_map(|id| parse_id(id, "label-")).collect()
+    }
+
+    /// Selected sheet pins whose sheet symbol is not selected, by child label ID: the pins that
+    /// move along their outline on their own. Pins of selected sheet symbols move with them.
+    pub(crate) fn loose_sheet_pins(&self, project: &Project) -> BTreeSet<u64> {
+        if self.sheet_pins.is_empty() {
+            return BTreeSet::new();
+        }
+        let carried = self.sheet_pin_labels(project);
+        self.sheet_pins.iter().filter_map(|id| parse_id(id, "label-")).filter(|id| !carried.contains(id)).collect()
+    }
+
+    /// Every `WireEndpoint::SheetPin` contact that moves with the selection: the pins of selected
+    /// sheet symbols and the selected pins themselves.
+    pub(crate) fn moving_sheet_pins(&self, project: &Project) -> BTreeSet<u64> {
+        let mut pins = self.sheet_pin_labels(project);
+        pins.extend(self.sheet_pins.iter().filter_map(|id| parse_id(id, "label-")));
+        pins
     }
 
     /// The parent-side pins of the selected sheet symbols, by their child label IDs: the
@@ -150,10 +205,12 @@ impl Selection {
             && self.buses.is_subset(&other.buses)
             && self.bus_entries.is_subset(&other.bus_entries)
             && self.sheets.is_subset(&other.sheets)
+            && self.hierarchical_labels.is_subset(&other.hierarchical_labels)
+            && self.sheet_pins.is_subset(&other.sheet_pins)
     }
 
     /// Total number of selected symbols, wires, named-net anchors, no-connect markers, texts,
-    /// drawings, buses, bus entries and sheet symbols.
+    /// drawings, buses, bus entries, sheet symbols, hierarchical labels and sheet pins.
     pub fn len(&self) -> usize {
         self.symbols.len()
             + self.wires.len()
@@ -164,6 +221,8 @@ impl Selection {
             + self.buses.len()
             + self.bus_entries.len()
             + self.sheets.len()
+            + self.hierarchical_labels.len()
+            + self.sheet_pins.len()
     }
 
     /// Whether no item is selected.
@@ -196,6 +255,8 @@ impl Selection {
             (&mut result.buses, &hits.buses),
             (&mut result.bus_entries, &hits.bus_entries),
             (&mut result.sheets, &hits.sheets),
+            (&mut result.hierarchical_labels, &hits.hierarchical_labels),
+            (&mut result.sheet_pins, &hits.sheet_pins),
         ] {
             for id in incoming {
                 if toggle && out.contains(id) {
@@ -230,6 +291,13 @@ impl Selection {
         self.buses.retain(|id| parse_id(id, "bus-").is_some_and(|id| project.buses().iter().any(|bus| bus.id == id)));
         self.bus_entries.retain(|id| parse_id(id, "bus-entry-").is_some_and(|id| project.bus_entries().iter().any(|entry| entry.id == id)));
         self.sheets.retain(|id| parse_id(id, "sheet-symbol-").is_some_and(|id| project.sheet_symbols().iter().any(|block| block.id == id)));
+        self.hierarchical_labels
+            .retain(|id| parse_id(id, "label-").is_some_and(|id| project.hierarchical_labels().iter().any(|label| label.id == id)));
+        if !self.sheet_pins.is_empty() {
+            let pins: BTreeSet<u64> =
+                project.sheet_symbols().iter().flat_map(|block| project.sheet_pins(block).map(|pin| pin.label.id).collect::<Vec<_>>()).collect();
+            self.sheet_pins.retain(|id| parse_id(id, "label-").is_some_and(|id| pins.contains(&id)));
+        }
     }
 
     /// Parse as [`Self::parse`] does, with the `symbols` and `wires` lists optional as well: a
@@ -248,13 +316,27 @@ impl Selection {
     }
 
     /// Parse bounded canonical ID lists, rejecting extra fields and duplicate identities.
-    /// Optional `net_labels`, `no_connects`, `texts`, `graphics`, `buses`, `bus_entries` and
-    /// `sheets` lists extend the original symbol/wire contract.
+    /// Optional `net_labels`, `no_connects`, `texts`, `graphics`, `buses`, `bus_entries`,
+    /// `sheets`, `hierarchical_labels` and `sheet_pins` lists extend the original symbol/wire
+    /// contract.
     /// Identities are checked for form only; [`Self::retain`] drops those absent from a project.
     pub fn parse(value: &Value) -> Option<Self> {
         let object = value.as_object()?;
         if object.keys().any(|key| {
-            !matches!(key.as_str(), "symbols" | "wires" | "net_labels" | "no_connects" | "texts" | "graphics" | "buses" | "bus_entries" | "sheets")
+            !matches!(
+                key.as_str(),
+                "symbols"
+                    | "wires"
+                    | "net_labels"
+                    | "no_connects"
+                    | "texts"
+                    | "graphics"
+                    | "buses"
+                    | "bus_entries"
+                    | "sheets"
+                    | "hierarchical_labels"
+                    | "sheet_pins"
+            )
         }) {
             return None;
         }
@@ -290,6 +372,8 @@ impl Selection {
             buses: optional("buses", "bus-", crate::buses::MAX_BUSES)?,
             bus_entries: optional("bus_entries", "bus-entry-", crate::buses::MAX_ENTRIES)?,
             sheets: optional("sheets", "sheet-symbol-", crate::sheets::MAX_SHEETS)?,
+            hierarchical_labels: optional("hierarchical_labels", "label-", crate::hierarchy::MAX_LABELS)?,
+            sheet_pins: optional("sheet_pins", "label-", MAX_SHEET_PINS)?,
             no_connects,
             symbols: read("symbols", "symbol-", MAX_SYMBOLS)?,
             wires: read("wires", "wire-", MAX_WIRES)?,
@@ -313,7 +397,7 @@ impl Selection {
         found.retain(project);
         if self.is_empty() || &found != self {
             Err(CommandError::InvalidParams(
-                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts, drawings, buses, bus entries or sheet symbols"
+                "selection must contain existing symbols, wires, named-net anchors, no-connect markers, texts, drawings, buses, bus entries, sheet symbols, hierarchical labels or sheet pins"
                     .to_owned(),
             ))
         } else {
@@ -350,7 +434,9 @@ impl Selection {
     /// labels stay where they are. An entry whose wire end would land on a no-connect mark is
     /// refused, as Set Bus Entry refuses it. Selected sheet symbols translate with their pins,
     /// as Move Sheet moves one, so wires attached to those pins follow; a sheet that would leave
-    /// the schematic bounds refuses the move. Any invalid item rejects all.
+    /// the schematic bounds refuses the move. Selected hierarchical labels translate as named-net
+    /// anchors do. Selected sheet pins slide along their outline as described in
+    /// [`Self::slide_sheet_pins`]. Any invalid item rejects all.
     pub fn moved(&self, project: &Project, delta: Point) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
@@ -371,6 +457,16 @@ impl Selection {
             }
             next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         }
+        if !self.hierarchical_labels.is_empty() {
+            let ids = self.hierarchical_label_ids();
+            for label in Arc::make_mut(&mut next.sheet_mut().labels) {
+                if ids.contains(&label.id) {
+                    label.at = translated(label.at, delta)?;
+                }
+            }
+            next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
+        }
+        self.slide_sheet_pins(project, &mut next, delta)?;
         for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
             if self.net_labels.contains(&label.object_id()) {
                 label.at = translated(label.at, delta)?;
@@ -422,8 +518,9 @@ impl Selection {
     /// a candidate whose unselected wires would follow their pins over another net's label is refused.
     /// A followed wire keeps the fixed labels and power pins it passed through, and a connected
     /// grab that would pull a selected label off a wire left behind is refused.
-    /// Moved sheet pins that would land on other established nets are refused unless the
-    /// landing accepts joined nets, as Move Sheet refuses them.
+    /// Moved sheet pins, of selected sheet symbols or selected on their own, that would land on
+    /// other established nets are refused unless the landing accepts joined nets, as Move Sheet
+    /// and Move Sheet Pin refuse them.
     /// This disposable geometric candidate retains source identity records; publication through
     /// the shared session command reconciles net identities and numbers as one transaction.
     pub fn transformed(
@@ -447,10 +544,74 @@ impl Selection {
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
         next.check_followed_wires(project, &self.wires, healing.landing)?;
-        if !self.sheets.is_empty() {
+        if !self.sheets.is_empty() || !self.sheet_pins.is_empty() {
             next.review_sheet_pins(project, healing.landing)?;
         }
         Ok(next)
+    }
+
+    /// Move each loose selected sheet pin (one whose sheet symbol is not selected) to the grid
+    /// point on its outline nearest its translated position, as a direct pin drag places it
+    /// ([`Project::sheet_pin_target`]): it slides along its edge, or jumps to another edge when
+    /// that edge is nearer, and never lands on a corner. A pin moved straight away from its sheet
+    /// therefore stays where it is. Attached wires keep the pin's endpoint and follow it. As in
+    /// Move Sheet Pin, the pin becomes an explicit parent pin, and a sheet symbol whose size the
+    /// moved pins would change keeps its old size so no other pin moves. Two pins of one symbol
+    /// landing on one point refuse the move.
+    fn slide_sheet_pins(&self, project: &Project, next: &mut Project, delta: Point) -> Result<(), CommandError> {
+        let loose = self.loose_sheet_pins(project);
+        if loose.is_empty() {
+            return Ok(());
+        }
+        for (index, block) in project.sheet_symbols().iter().enumerate() {
+            let size = project.sheet_symbol_size(block);
+            let mut layouts = Vec::new();
+            let mut occupied = BTreeSet::new();
+            for pin in project.sheet_pins(block) {
+                let mut at = pin.at;
+                if loose.contains(&pin.label.id) {
+                    let target = project.sheet_pin_target(block, translated(pin.at, delta)?).ok_or_else(|| {
+                        CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into())
+                    })?;
+                    if target != pin.at {
+                        let layout = crate::hierarchy::ParentPin::from_border(block.at, size, target)
+                            .ok_or_else(|| CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline".into()))?;
+                        layouts.push((pin.label.id, layout));
+                        at = target;
+                    }
+                }
+                if !occupied.insert((at.x_nm, at.y_nm)) {
+                    return Err(CommandError::InvalidParams(format!(
+                        "Moving would put sheet pin {} on another pin of the same sheet symbol.",
+                        pin.label.name
+                    )));
+                }
+            }
+            if layouts.is_empty() {
+                continue;
+            }
+            let child = next
+                .sheets
+                .iter()
+                .position(|sheet| sheet.sheet_id == block.child)
+                .ok_or_else(|| CommandError::NotFound("missing child sheet".into()))?;
+            let labels = Arc::make_mut(&mut Arc::make_mut(&mut next.sheets)[child].labels);
+            for (id, layout) in layouts {
+                if let Some(record) = labels.iter_mut().find(|label| label.id == id) {
+                    record.parent_pin = Some(layout);
+                }
+            }
+            // If a moved pin was what grew a box without a large enough authored size, keep that
+            // size so no other pin moves, as Move Sheet Pin does.
+            let shrunk = next.subsheets.get(index).is_some_and(|moved| next.sheet_symbol_size(moved) != size);
+            // The pins' contacts on this sheet changed: `sheet_mut` drops the cached connectivity.
+            let sheet = next.sheet_mut();
+            if shrunk && let Some(moved) = Arc::make_mut(&mut sheet.subsheets).get_mut(index) {
+                moved.size = Some(size);
+            }
+            next.named_graph = Arc::default();
+        }
+        next.validate_hierarchy().map_err(CommandError::InvalidParams)
     }
 
     /// Refuse a connected grab that would pull a selected label off a wire it sat on partway
@@ -631,12 +792,17 @@ impl Selection {
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
     /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol,
     /// and refuse when a wire following its pins would run over a label, power pin or pin of
-    /// another net, or along another net's wire. Sheet symbols have no mirrored form, so a
-    /// selection holding one is refused.
+    /// another net, or along another net's wire. Sheet symbols, hierarchical labels and sheet
+    /// pins have no group mirror, so a selection holding one is refused.
     pub fn mirrored(&self, project: &Project, axis: MirrorAxis, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         self.validate(project)?;
         if !self.sheets.is_empty() {
             return Err(CommandError::InvalidParams("Sheet symbols cannot be mirrored. Deselect them and mirror the rest.".into()));
+        }
+        if !self.hierarchical_labels.is_empty() || !self.sheet_pins.is_empty() {
+            return Err(CommandError::InvalidParams(
+                "Hierarchical labels and sheet pins cannot be mirrored. Deselect them and mirror the rest.".into(),
+            ));
         }
         self.validate_marker_owners(project)?;
         let doubled = self.doubled_pivot(project, axis)?;
@@ -790,7 +956,8 @@ fn reflected(point: Point, axis: MirrorAxis, doubled: i64) -> Result<Point, Comm
     next.filter(crate::wire::valid_point).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))
 }
 
-/// Whether a group candidate changed any authored schematic geometry.
+/// Whether a group candidate changed any authored schematic geometry, including hierarchical
+/// labels and the parent pins recorded on child sheet labels.
 fn group_changed(project: &Project, next: &Project) -> bool {
     next.symbols != project.symbols
         || next.wires != project.wires
@@ -801,6 +968,9 @@ fn group_changed(project: &Project, next: &Project) -> bool {
         || next.buses != project.buses
         || next.bus_entries != project.bus_entries
         || next.subsheets != project.subsheets
+        || next.labels != project.labels
+        // A moved sheet pin changes its child sheet's label record.
+        || (!Arc::ptr_eq(&next.sheets, &project.sheets) && next.sheets.iter().zip(project.sheets.iter()).any(|(a, b)| a.labels != b.labels))
 }
 
 impl Session {
@@ -863,7 +1033,11 @@ impl Session {
     /// wires attached to a deleted symbol stay and end at the former pin as a free endpoint;
     /// wires attached to a deleted named anchor are still removed. Selected sheet symbols are
     /// removed as Remove Sheet Symbol removes one: wires attached to their pins go with them,
-    /// whatever `keep_wires` says, and each child sheet stays in the project as a root sheet. Accepted footprints
+    /// whatever `keep_wires` says, and each child sheet stays in the project as a root sheet.
+    /// Selected hierarchical labels are removed as Delete Hierarchical Label removes one, with
+    /// their pins on the parent sheet symbol and the wires on either. Sheet pins whose sheet
+    /// symbol stays are kept: a pin goes with its child label, so a group of only such pins is
+    /// refused. Accepted footprints
     /// remain pending removal when a board baseline is enabled. A failure leaves
     /// every item and history entry unchanged.
     pub(crate) fn delete_items(&mut self, params: &Value) -> Result<(), CommandError> {
@@ -871,6 +1045,15 @@ impl Session {
         let items = Selection::parse(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
         let project = self.open_project()?;
         items.validate(project)?;
+        // A sheet pin is its child sheet's label: it goes with that label or with its sheet
+        // symbol, never on its own, so a loose pin stays. A group of nothing else is refused.
+        let loose_pins = items.loose_sheet_pins(project);
+        if loose_pins.len() == items.len() {
+            return Err(CommandError::InvalidParams(
+                "Sheet pins are removed with their hierarchical label. Delete the label on the child sheet.".into(),
+            ));
+        }
+        let labels = items.hierarchical_label_ids();
         let mut next = project.clone();
         for target in &items.no_connects {
             next.remove_no_connect_attachment(target);
@@ -882,6 +1065,7 @@ impl Session {
                 && wire.endpoints().iter().all(|end| match end {
                     WireEndpoint::NetLabel(id) => !items.net_labels.contains(&format!("net-label-{id}")),
                     WireEndpoint::SheetPin(id) => !sheet_pins.contains(id),
+                    WireEndpoint::Label(id) => !labels.contains(id),
                     _ => true,
                 })
         });
@@ -900,6 +1084,9 @@ impl Session {
         }
         if !items.sheets.is_empty() {
             Arc::make_mut(&mut next.sheet_mut().subsheets).retain(|block| !items.sheets.contains(&format!("sheet-symbol-{}", block.id)));
+        }
+        if !labels.is_empty() {
+            next.remove_hierarchical_labels(&labels);
         }
         Arc::make_mut(&mut next.sheet_mut().wires).retain(|wire| wire.terminals().iter().all(|pin| !deleted.contains(&pin.symbol)));
         Arc::make_mut(&mut next.units).retain(|_, symbol| !deleted.contains(symbol));

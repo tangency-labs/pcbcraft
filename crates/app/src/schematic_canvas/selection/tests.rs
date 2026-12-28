@@ -459,3 +459,199 @@ fn a_mixed_selection_moves_and_deletes_with_its_sheet_symbol() {
     click(&mut h, "Undo");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// The two-resistor fixture with a default 16 x 10 grid sheet symbol below them, its top-left
+/// corner at (-8, 10) grid. The child's `OUT ENABLE` output label sits at the child's origin
+/// beside a resistor at (20, 0) grid, and puts a pin on the parent's right edge at (8, 14) grid.
+/// Returns the harness on the parent sheet, the child's address and the label's ID.
+fn label_harness() -> (Harness<'static, PcbApp>, pcbcraft_engine::SheetTarget, u64) {
+    use pcbcraft_engine::hierarchy::{ADD_LABEL, CREATE_CHILD};
+    let mut h = harness();
+    let app = h.state_mut();
+    let parent = app.session.project().unwrap().sheet_target();
+    let revision = app.session.revision();
+    app.session
+        .apply(CREATE_CHILD, &json!({"sheet":parent.id(),"name":"Child","x_nm":-8*GRID_NM,"y_nm":10*GRID_NM,"expected_revision":revision}))
+        .unwrap();
+    let child = app.session.project().unwrap().sheets().nth(1).unwrap().target;
+    let revision = app.session.revision();
+    app.session
+        .apply(ADD_LABEL, &json!({"sheet":child.id(),"name":"OUT ENABLE","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision}))
+        .unwrap();
+    let revision = app.session.revision();
+    app.session
+        .apply(PLACE_SYMBOL, &json!({"sheet":child.id(),"definition":"resistor","x_nm":20*GRID_NM,"y_nm":0,"expected_revision":revision}))
+        .unwrap();
+    let out = app.session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[0].id;
+    h.run();
+    (h, child, out)
+}
+
+/// Show the child sheet in the active view.
+fn show_child(h: &mut Harness<'_, PcbApp>, child: pcbcraft_engine::SheetTarget) {
+    let app = h.state_mut();
+    app.views.active.open_document(crate::editor_view::DocumentTarget::Sheet(child), &app.session);
+    h.run();
+    h.run();
+}
+
+/// The screen position of a model point given in tenths of a grid step.
+fn tenths(h: &Harness<'_, PcbApp>, x: i64, y: i64) -> Pos2 {
+    h.state().views.active.camera.screen(Point { x_nm: x * GRID_NM / 10, y_nm: y * GRID_NM / 10 }, h.get_by_label("Schematic canvas").rect())
+}
+
+/// A window box that holds a sheet pin's stub and name but not its sheet selects the pin alone,
+/// under the Sheets filter. Ctrl+click adds and removes the pin, and a pin picked alone by a
+/// plain click joins a Ctrl box (#2123).
+#[test]
+fn boxes_and_ctrl_click_select_sheet_pins() {
+    let (mut h, _, out) = label_harness();
+    let pin = format!("label-{out}");
+    let before = h.state().session.inspect();
+    // The box starts inside the sheet body, where a primary drag would move the sheet.
+    let (from, to) = (point(&h, 0, 12), point(&h, 12, 16));
+    start(&mut h, from, to, PointerButton::Secondary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Secondary, Modifiers::NONE);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.sheet_pins.clone()), (1, std::collections::BTreeSet::from([pin.clone()])));
+    // Its name, left of the pin on the right edge.
+    let name = tenths(&h, 65, 140);
+    let (a, b) = (point(&h, -14, 5), point(&h, -16, -5));
+    start(&mut h, a, b, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, b, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+    click_with(&mut h, name, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.sheet_pins.clone()), (2, std::collections::BTreeSet::from([pin.clone()])));
+    click_with(&mut h, name, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some("symbol-2"));
+    click_with(&mut h, name, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, out)));
+    start(&mut h, a, b, PointerButton::Primary, Modifiers::CTRL);
+    release(&mut h, b, PointerButton::Primary, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.sheet_pins.clone()), (2, std::collections::BTreeSet::from([pin])));
+    // The Sheets filter leaves the pin out of boxes.
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"sheets":false})).unwrap();
+    assert!(h.state().views.active.schematic.selection.sheet_pins.is_empty());
+    start(&mut h, from, to, PointerButton::Secondary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Secondary, Modifiers::NONE);
+    assert!(h.state().views.active.schematic.selection.is_empty());
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Dragging a group by its sheet pin moves the rest of the group and slides the pin along its
+/// sheet edge in one undo step.
+#[test]
+fn a_group_drag_slides_its_sheet_pin_along_the_edge() {
+    use pcbcraft_engine::schematic::WireEndpoint;
+    let (mut h, _, out) = label_harness();
+    let name = tenths(&h, 65, 140);
+    let (a, b) = (point(&h, -14, 5), point(&h, -16, -5));
+    start(&mut h, a, b, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, b, PointerButton::Primary, Modifiers::NONE);
+    click_with(&mut h, name, Modifiers::CTRL);
+    assert_eq!(h.state().views.active.schematic.selection.len(), 2);
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let to = tenths(&h, 65, 160);
+    start(&mut h, name, to, PointerButton::Primary, Modifiers::NONE);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { .. })));
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    let p = h.state().session.project().unwrap();
+    assert_eq!(p.endpoint_position(WireEndpoint::SheetPin(out)), Some(Point { x_nm: 8 * GRID_NM, y_nm: 16 * GRID_NM }));
+    assert_eq!(p.symbols()[0].position, Point { x_nm: before.symbols()[0].position.x_nm, y_nm: before.symbols()[0].position.y_nm + 2 * GRID_NM });
+    assert_eq!(p.sheet_symbols()[0].at, before.sheet_symbols()[0].at);
+    click(&mut h, "Undo");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}
+
+/// On the child sheet, window boxes take whole hierarchical labels and crossing boxes the ones
+/// they touch, under the Labels filter; Ctrl+click toggles a label, and a label picked alone by
+/// a plain click joins a Ctrl box (#2123).
+#[test]
+fn boxes_and_ctrl_click_select_hierarchical_labels() {
+    let (mut h, child, out) = label_harness();
+    show_child(&mut h, child);
+    let label = format!("label-{out}");
+    let before = h.state().session.inspect();
+    let (from, to) = (point(&h, -4, -8), point(&h, 28, 8));
+    start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.hierarchical_labels.clone()), (2, std::collections::BTreeSet::from([label.clone()])));
+    // A crossing box over the label's name touches the label alone.
+    let text = point(&h, 3, 0);
+    let (a, b) = (text + vec2(8., 8.), text - vec2(8., 8.));
+    start(&mut h, a, b, PointerButton::Secondary, Modifiers::NONE);
+    release(&mut h, b, PointerButton::Secondary, Modifiers::NONE);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.hierarchical_labels.clone()), (1, std::collections::BTreeSet::from([label.clone()])));
+    // A crossing box over the resistor selects it alone; Ctrl+click adds and removes the label.
+    let (c, d) = (point(&h, 21, 5), point(&h, 19, -5));
+    start(&mut h, c, d, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, d, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
+    click_with(&mut h, text, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.hierarchical_labels.clone()), (2, std::collections::BTreeSet::from([label.clone()])));
+    click_with(&mut h, text, Modifiers::CTRL);
+    assert!(h.state().views.active.schematic.selection.hierarchical_labels.is_empty());
+    assert_eq!(h.state().views.active.schematic.selection.len(), 1);
+    // A label picked alone by a plain click joins a Ctrl box.
+    click_with(&mut h, text, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, out)));
+    start(&mut h, c, d, PointerButton::Primary, Modifiers::CTRL);
+    release(&mut h, d, PointerButton::Primary, Modifiers::CTRL);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.hierarchical_labels.clone()), (2, std::collections::BTreeSet::from([label])));
+    let view = h.state().views.active.id();
+    h.state_mut().set_selection_filters(view, &json!({"labels":false})).unwrap();
+    assert!(h.state().views.active.schematic.selection.hierarchical_labels.is_empty());
+    start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    assert!(h.state().views.active.schematic.selection.hierarchical_labels.is_empty());
+    assert_eq!(h.state().session.inspect(), before);
+}
+
+/// Dragging a box-selected label and symbol by the label moves both in one undo step. Delete
+/// over the selected label then removes the group, the label's pin on the parent sheet symbol
+/// with it, in one step.
+#[test]
+fn a_group_with_a_hierarchical_label_moves_and_deletes() {
+    let (mut h, child, out) = label_harness();
+    let parent = h.state().session.project().unwrap().sheet_target();
+    show_child(&mut h, child);
+    let (from, to) = (point(&h, -4, -8), point(&h, 28, 8));
+    start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().views.active.schematic.selection.len(), 2);
+    let before = h.state().session.snapshot().unwrap();
+    let revision = h.state().session.revision();
+    let (text, moved) = (point(&h, 3, 0), point(&h, 8, 3));
+    start(&mut h, text, moved, PointerButton::Primary, Modifiers::NONE);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { .. })));
+    release(&mut h, moved, PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    let c = h.state().session.project().unwrap().for_sheet(child).unwrap();
+    assert_eq!(c.hierarchical_labels()[0].at, Point { x_nm: 5 * GRID_NM, y_nm: 3 * GRID_NM });
+    assert_eq!(c.symbols()[0].position, Point { x_nm: 25 * GRID_NM, y_nm: 3 * GRID_NM });
+    click(&mut h, "Undo");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert_eq!(h.state().views.active.schematic.selection.len(), 2);
+    let revision = h.state().session.revision();
+    h.hover_at(text);
+    h.run();
+    h.key_press(Key::Delete);
+    h.run();
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    let project = h.state().session.project().unwrap();
+    let c = project.for_sheet(child).unwrap();
+    assert!(c.hierarchical_labels().is_empty() && c.symbols().is_empty());
+    let p = project.for_sheet(parent).unwrap();
+    assert!(p.endpoint_position(pcbcraft_engine::schematic::WireEndpoint::SheetPin(out)).is_none());
+    click(&mut h, "Undo");
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

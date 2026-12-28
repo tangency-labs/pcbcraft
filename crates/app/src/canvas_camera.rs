@@ -500,7 +500,8 @@ impl Camera {
     }
 
     /// Canvas-relative bounds of the selected symbols, wire paths, named-net anchors, no-connect
-    /// markers, text notes, drawings, buses, bus entries and sheet symbol outlines at the current zoom. Nothing for an empty selection or stale IDs.
+    /// markers, text notes, drawings, buses, bus entries, sheet symbol outlines, hierarchical label
+    /// anchors and sheet pin anchors at the current zoom. Nothing for an empty selection or stale IDs.
     /// Label names need a painter to measure, so callers that frame them add those bounds.
     pub(crate) fn selection_bounds(&self, project: &Project, selection: &Selection) -> Rect {
         let mut bounds = Rect::NOTHING;
@@ -550,6 +551,16 @@ impl Camera {
             let corner =
                 pcbcraft_engine::schematic::Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) };
             bounds = bounds.union(Rect::from_two_pos(self.screen(block.at, rect), self.screen(corner, rect)));
+        }
+        for label in project.hierarchical_labels().iter().filter(|label| selection.hierarchical_labels.contains(&format!("label-{}", label.id))) {
+            bounds = bounds.union(Rect::from_pos(self.screen(label.at, rect)));
+        }
+        if !selection.sheet_pins.is_empty() {
+            for pin in project.sheet_symbols().iter().flat_map(|block| project.sheet_pins(block)) {
+                if selection.sheet_pins.contains(&format!("label-{}", pin.label.id)) {
+                    bounds = bounds.union(Rect::from_pos(self.screen(pin.at, rect)));
+                }
+            }
         }
         bounds
     }

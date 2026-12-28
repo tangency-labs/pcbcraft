@@ -187,8 +187,9 @@ fn show_text(step: f32) -> bool {
 }
 
 /// Paint native hierarchy geometry with shared chrome colors, metrics and typography.
-/// Sheet symbols in `group_sheets`, the multi-object selection, take the selection accent as a
-/// lone selected sheet does, and are hatched while `moving_group` previews that selection.
+/// Sheet symbols, hierarchical labels and sheet pins in `group`, the multi-object selection,
+/// take the selection accent as a lone selected one does, and are hatched while `moving_group`
+/// previews that selection.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
     painter: &Painter,
@@ -198,7 +199,7 @@ pub(super) fn paint(
     tool: Option<&Tool>,
     pointer: Option<Pos2>,
     selected: Option<(Kind, u64)>,
-    group_sheets: &std::collections::BTreeSet<String>,
+    group: &pcbcraft_engine::selection::Selection,
     moving_group: bool,
     hatch_unconfirmed_previews: bool,
     preview_selection: bool,
@@ -223,7 +224,7 @@ pub(super) fn paint(
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Sheet && *id == Some(block.id)).and_then(|(_, _, at)| at).unwrap_or(block.at);
         let size = project.sheet_symbol_size(block);
         let bounds = Rect::from_min_max(camera.screen(at, rect), camera.screen(Point { x_nm: at.x_nm + size.x_nm, y_nm: at.y_nm + size.y_nm }, rect));
-        let in_group = !group_sheets.is_empty() && group_sheets.contains(&Kind::Sheet.object_id(block.id));
+        let in_group = !group.sheets.is_empty() && group.sheets.contains(&Kind::Sheet.object_id(block.id));
         let color = if selected == Some((Kind::Sheet, block.id)) || in_group { tokens.accent } else { tokens.text };
         let stroke = Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, color);
         let hatched = hatch_unconfirmed_previews
@@ -240,7 +241,8 @@ pub(super) fn paint(
         paint_title(painter, bounds, project.child_name(block), step, color);
         for pin in project.sheet_pins(block) {
             let point = Point { x_nm: pin.at.x_nm + at.x_nm - block.at.x_nm, y_nm: pin.at.y_nm + at.y_nm - block.at.y_nm };
-            let chosen = selected == Some((Kind::SheetPin, pin.label.id));
+            let pin_in_group = !group.sheet_pins.is_empty() && group.sheet_pins.contains(&Kind::SheetPin.object_id(pin.label.id));
+            let chosen = selected == Some((Kind::SheetPin, pin.label.id)) || pin_in_group;
             let (stroke, text_color) =
                 if chosen { (Stroke::new(theme::SCHEMATIC_SYMBOL_STROKE, tokens.accent), tokens.accent) } else { (stroke, tokens.text) };
             let ink = pin_ink(
@@ -252,7 +254,8 @@ pub(super) fn paint(
                 step,
                 text_color,
             );
-            let pin_hatched = hatched || (hatch_unconfirmed_previews && moving_pin == Some((block.id, pin.label.id)));
+            let pin_hatched =
+                hatched || (hatch_unconfirmed_previews && (moving_pin == Some((block.id, pin.label.id)) || (moving_group && pin_in_group)));
             if pin_hatched {
                 pcbcraft_chrome::preview_style::hatched_segment(painter, ink.stub, stroke.width, stroke.color);
             } else {
@@ -282,9 +285,13 @@ pub(super) fn paint(
     for label in project.hierarchical_labels() {
         let moving_this = moving.is_some_and(|(kind, id, _)| kind == Kind::Label && id == Some(label.id));
         let at = moving.filter(|(kind, id, _)| *kind == Kind::Label && *id == Some(label.id)).and_then(|(_, _, at)| at).unwrap_or(label.at);
-        let color = if selected == Some((Kind::Label, label.id)) { tokens.accent } else { tokens.schematic_wire };
+        let in_group = !group.hierarchical_labels.is_empty() && group.hierarchical_labels.contains(&Kind::Label.object_id(label.id));
+        let color = if selected == Some((Kind::Label, label.id)) || in_group { tokens.accent } else { tokens.schematic_wire };
         let hatched = hatch_unconfirmed_previews
-            && (moving_this || preview_items.contains(&(Kind::Label, label.id)) || (preview_selection && selected == Some((Kind::Label, label.id))));
+            && (moving_this
+                || preview_items.contains(&(Kind::Label, label.id))
+                || (moving_group && in_group)
+                || (preview_selection && selected == Some((Kind::Label, label.id))));
         let (pos, name, orientation) = (camera.screen(at, rect), project.resolved_net_name(&label.name), label.orientation());
         paint_label_with_state(painter, pos, &name, label.direction, orientation, step, color, hatched);
         if let Some(references) = &references {
@@ -626,10 +633,10 @@ pub(super) fn hovered(project: &Project, camera: &Camera, ctx: &egui::Context, p
 
 /// Consume hierarchy placement, body/corner drags, shortcuts and menus before component selection.
 /// A nested result distinguishes an owned menu with no action from unrelated canvas input.
-/// A sheet symbol that belongs to the multi-object selection `group` leaves body drags, menus
-/// and shortcuts to that selection, so the whole group moves or is deleted. Shift, Ctrl or
-/// Command with a click or drag on a sheet body is left to ordinary selection, which adds or
-/// toggles the sheet or starts a box.
+/// A sheet symbol, hierarchical label or sheet pin that belongs to the multi-object selection
+/// `group` leaves drags, menus and shortcuts to that selection, so the whole group moves or is
+/// deleted. Shift, Ctrl or Command with a click or drag on any of them is left to ordinary
+/// selection, which adds or toggles the object or starts a box.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn input(
     ui: &mut Ui,
@@ -694,13 +701,23 @@ pub(super) fn input(
     if tool.is_some() {
         return None;
     }
-    let grouped = |kind: Kind, id: u64| kind == Kind::Sheet && group.len() > 1 && group.sheets.contains(&kind.object_id(id));
+    let grouped = |kind: Kind, id: u64| {
+        group.len() > 1
+            && match kind {
+                Kind::Sheet => group.sheets.contains(&kind.object_id(id)),
+                Kind::Label => group.hierarchical_labels.contains(&kind.object_id(id)),
+                Kind::SheetPin => group.sheet_pins.contains(&kind.object_id(id)),
+            }
+    };
     let modified = ui.input(|i| i.modifiers.shift || i.modifiers.ctrl || i.modifiers.command);
-    // A drag on a hierarchical label moves it, as a drag on a net label does.
+    // A drag on a hierarchical label moves it, as a drag on a net label does; the selection's
+    // group move takes a drag on a label it holds.
     if enabled
+        && !modified
         && response.drag_started_by(egui::PointerButton::Primary)
         && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         && let Some((Kind::Label, id, at)) = hit(project, camera, ui.ctx(), rect, origin, filters)
+        && !grouped(Kind::Label, id)
         && camera.screen(at, rect).distance_sq(origin) > theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2)
     {
         return Some(Some(Click::HierarchyLabelDrag(id, camera.screen(at, rect) - origin)));
@@ -718,9 +735,15 @@ pub(super) fn input(
                 .find(|(pos, _)| pos.distance_sq(origin) <= theme::SCHEMATIC_HANDLE_HIT_RADIUS.powi(2))
                 .map(|(_, corner)| corner);
             if corner.is_none()
-                && let Some(drag) = pin_drag(ui.painter(), project, camera, rect, origin, false)
+                && let Some((_, pin)) = pin_at(ui.painter(), project, camera, rect, origin)
             {
-                return Some(Some(drag));
+                // The selection's group move takes a drag on a pin it holds.
+                if grouped(Kind::SheetPin, pin.label.id) {
+                    break;
+                }
+                if let Some(drag) = pin_drag(ui.painter(), project, camera, rect, origin, false) {
+                    return Some(Some(drag));
+                }
             }
             let body = hits_sheet(ui.painter(), bounds, project.child_name(block), camera.unit_step(), origin, Tokens::drawing().text);
             // The selection's group move takes a drag on the body of a sheet it holds.
@@ -846,7 +869,7 @@ pub(super) fn input(
     // follow a sheet pin, so both keys act alike.
     if filters.sheets
         && let Some(pointer) = response.hover_pos()
-        && pin_at(ui.painter(), project, camera, rect, pointer).is_some()
+        && pin_at(ui.painter(), project, camera, rect, pointer).is_some_and(|(_, pin)| !grouped(Kind::SheetPin, pin.label.id))
         && (keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE) || keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB))
     {
         return Some(pin_drag(ui.painter(), project, camera, rect, pointer, true));
@@ -873,10 +896,11 @@ pub(super) fn input(
             return Some(Some(Click::HierarchyAction(kind, id, action)));
         }
     }
-    // Shift, Ctrl or Command with a click on a sheet body adds or toggles it in the selection.
+    // Shift, Ctrl or Command with a click on a sheet body, hierarchical label or sheet pin adds
+    // or toggles it in the selection.
     if let Some((kind, id, _)) = hovered
         && response.clicked()
-        && !(kind == Kind::Sheet && modified)
+        && !modified
         && let Some(pointer) = response.hover_pos()
     {
         let hits_anchor = |at| camera.screen(at, rect).distance_sq(pointer) <= theme::SCHEMATIC_PIN_HIT_RADIUS.powi(2);

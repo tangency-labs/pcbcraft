@@ -321,6 +321,27 @@ impl Project {
         Ok(next)
     }
 
+    /// Remove this sheet's hierarchical labels `ids`, and with them their pins on the parent
+    /// sheet symbol: every wire on any sheet that ends on one of the labels or on one of those
+    /// pins goes too, and junctions that leaves orphaned are pruned. The active sheet stays
+    /// active and every sheet's cached connectivity is dropped.
+    pub(crate) fn remove_hierarchical_labels(&mut self, ids: &BTreeSet<u64>) {
+        Arc::make_mut(&mut self.sheet_mut().labels).retain(|label| !ids.contains(&label.id));
+        let active = self.sheet_index;
+        for index in 0..self.sheets.len() {
+            self.sheet_index = index;
+            Arc::make_mut(&mut self.sheet_mut().wires).retain(|wire| {
+                !wire.endpoints.iter().any(|end| matches!(end, WireEndpoint::Label(id) | WireEndpoint::SheetPin(id) if ids.contains(id)))
+            });
+            self.prune_junctions();
+        }
+        self.sheet_index = active;
+        self.named_graph = Arc::default();
+        for sheet in Arc::make_mut(&mut self.sheets) {
+            sheet.connectivity = Arc::default();
+        }
+    }
+
     /// Placed child sheet symbols on this projection.
     pub fn sheet_symbols(&self) -> &[SheetSymbol] {
         &self.subsheets
@@ -658,15 +679,7 @@ impl Session {
                     .find(|l| Some(l.id) == object)
                     .ok_or_else(|| CommandError::NotFound("unknown hierarchical label on this sheet".into()))?
                     .id;
-                Arc::make_mut(&mut project.sheet_mut().labels).retain(|l| l.id != label);
-                let active = project.sheet_index;
-                for index in 0..project.sheets.len() {
-                    project.sheet_index = index;
-                    Arc::make_mut(&mut project.sheet_mut().wires)
-                        .retain(|w| !w.endpoints.contains(&WireEndpoint::Label(label)) && !w.endpoints.contains(&WireEndpoint::SheetPin(label)));
-                    project.prune_junctions();
-                }
-                project.sheet_index = active;
+                project.remove_hierarchical_labels(&BTreeSet::from([label]));
             }
             _ => return Err(CommandError::Unknown(id.into())),
         }

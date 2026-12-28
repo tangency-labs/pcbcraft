@@ -862,12 +862,16 @@ impl Session {
     /// Cut only selected objects. Unselected incident routes remain at their old coordinates with
     /// shared free endpoints, so moving a component through the clipboard cannot delete other wiring.
     /// Removed part instances lose their memberships before the candidate's native-codec validation.
-    /// Selected sheet symbols in `items` are cut as `objects` would cut them.
+    /// Selected sheet symbols and hierarchical labels in `items` are cut as `objects` would cut
+    /// them. Selected sheet pins go with their selected sheet symbol; any other sheet pin
+    /// refuses the cut.
     pub(crate) fn cut_schematic(&mut self, params: &Value) -> Result<(), CommandError> {
         let objects = hierarchy_objects(params.get("objects")).ok_or_else(|| invalid("invalid hierarchy object selection"))?;
-        let sheets = Selection::parse(&params["items"]).map(|items| items.sheets).unwrap_or_default();
-        let objects: BTreeSet<String> = objects.into_iter().chain(sheets).collect();
-        if !objects.is_empty() {
+        let parsed = Selection::parse(&params["items"]).unwrap_or_default();
+        let pins = !parsed.sheet_pins.is_empty();
+        let objects: BTreeSet<String> = objects.into_iter().chain(parsed.sheets).chain(parsed.hierarchical_labels).collect();
+        // Sheet pins take the hierarchy path, which refuses those without their sheet symbol.
+        if !objects.is_empty() || pins {
             return self.cut_schematic_hierarchy(params, &objects);
         }
 

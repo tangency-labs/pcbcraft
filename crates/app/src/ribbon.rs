@@ -451,6 +451,8 @@ impl Action {
                         || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
                         || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_hierarchical_label().is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_sheet_pin().is_some())
                         || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
@@ -459,8 +461,11 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
-                        // Sheet symbols have no mirrored form.
-                        || (app.views.active.schematic.selection.len() > 1 && app.views.active.schematic.selection.sheets.is_empty())
+                        // Sheet symbols, hierarchical labels and sheet pins have no group mirror.
+                        || (app.views.active.schematic.selection.len() > 1
+                            && app.views.active.schematic.selection.sheets.is_empty()
+                            && app.views.active.schematic.selection.hierarchical_labels.is_empty()
+                            && app.views.active.schematic.selection.sheet_pins.is_empty())
                         || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_))))
             }
             Self::Delete => {
@@ -717,10 +722,10 @@ impl PcbApp {
                         self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
                     }
                 } else if action == Action::Move
-                    && let Some(id) = self.views.active.schematic.selection.single_sheet()
+                    && let Some((kind, id)) = self.views.active.schematic.lone_hierarchy_selection()
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
-                        self.hierarchy_action(source, crate::hierarchy::Kind::Sheet, id, crate::hierarchy::Action::Move);
+                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
                     }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });

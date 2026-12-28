@@ -87,6 +87,36 @@ which removes each listed sheet as **Remove Sheet Symbol** does. A drag on a sel
 sheet's corner or pin still resizes that sheet or moves that pin alone.
 `schematic.mirror_items` and the split-sheet commands refuse a selection with sheets.
 
+Hierarchical labels on a child sheet and sheet pins on a parent sheet join the same
+selection. A Window box selects a label or pin whose marker and name are wholly inside
+it, a Crossing box one it touches, and Shift or Ctrl/Command click adds or toggles
+one; a label or pin picked alone by a plain click joins the next Shift or Ctrl click
+or box. Labels follow the **Labels** selection filter and pins the **Sheets** filter.
+A box that selects a sheet symbol takes its pins with it rather than listing them,
+and **Select All** lists labels but not pins. `schematic.move_items`,
+`schematic.delete_items` and `view.select` take them as `items.hierarchical_labels`
+and `items.sheet_pins`, both lists of `label-N` IDs (a pin is addressed by its child
+label's ID).
+
+- **Move.** Dragging a selected label, pin or other member moves the group in one
+  undo step. Labels translate and their wires follow. A pin stays on its sheet edge:
+  it goes to the grid point on the outline nearest its moved position, as a direct
+  pin drag places it, so it slides along its edge, jumps to another edge when that
+  edge is nearer, never lands on a corner, and stays put when the group moves
+  straight away from the sheet. The pin becomes an explicitly placed pin, as after
+  **Move Sheet Pin**. A pin whose sheet symbol is also selected moves with the
+  sheet instead. A move that puts two pins of one sheet on the same point is
+  refused, and so is one that lands a pin on another net unless `join_nets` is true.
+- **Delete.** A selected label is removed as **Delete Hierarchical Label** removes
+  it: its pin on the parent sheet symbol and the wires on either end go too. A sheet
+  pin is never deleted on its own, because it is its child label; the rest of the
+  group is deleted and the pin stays, and a selection of nothing but pins is
+  refused.
+- **Copy, Cut and Mirror.** `schematic.copy` and `schematic.cut` take selected
+  labels as if listed in `objects`. They refuse a sheet pin unless its sheet symbol is
+  selected too, and then the pin travels with the sheet. `schematic.mirror_items`
+  and the split-sheet commands refuse a selection with labels or pins.
+
 Moving or resizing a sheet symbol, or moving one of its pins, asks before a pin joins
 another net, as [moving a part does](../editor-guide.md#wires): a pin that lands on a net label
 or on a wire through one, for instance, lists the pair of nets and offers **Join Nets** or

@@ -788,7 +788,11 @@ mod live {
                     bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
                     let mut sheets = ids.clone();
                     sheets["maxItems"] = json!(pcbcraft_engine::sheets::MAX_SHEETS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "sheets": sheets, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut hierarchical_labels = ids.clone();
+                    hierarchical_labels["maxItems"] = json!(pcbcraft_engine::hierarchy::MAX_LABELS);
+                    let mut sheet_pins = ids.clone();
+                    sheet_pins["maxItems"] = json!(pcbcraft_engine::selection::MAX_SHEET_PINS);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "sheets": sheets, "hierarchical_labels": hierarchical_labels, "sheet_pins": sheet_pins, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -2193,7 +2197,7 @@ mod live {
         WindowCommand {
             id: "view.select",
             title: "Select",
-            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors, sheet symbols and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
+            summary: "Replace a schematic view's selection with these symbols, wires, named-net anchors, sheet symbols, hierarchical labels, sheet pins and no-connect markers, as clicking does. Empty lists clear it. Other views highlight it under the Follow selection setting. PCB views take view.select_footprints.",
             params: &[VIEW, Param { name: "items", summary: "IDs from inspect_project", required: true, kind: Kind::Selection }],
         },
         WindowCommand {
@@ -4658,6 +4662,20 @@ mod live {
             assert_eq!(schema["properties"]["sheets"]["maxItems"], json!(pcbcraft_engine::sheets::MAX_SHEETS));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             let items = json!({"symbols":[],"wires":[],"sheets":["sheet-symbol-3"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
+        }
+
+        /// The published selection schema lists hierarchical labels and sheet pins with the limits
+        /// `Selection::parse` enforces, so a client can select them for group moves and deletes
+        /// (#2123).
+        #[test]
+        fn selection_schema_lists_hierarchical_labels_and_sheet_pins() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["hierarchical_labels"]["maxItems"], json!(pcbcraft_engine::hierarchy::MAX_LABELS));
+            assert_eq!(schema["properties"]["sheet_pins"]["maxItems"], json!(pcbcraft_engine::selection::MAX_SHEET_PINS));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"hierarchical_labels":["label-3"],"sheet_pins":["label-4"]});
             assert!(select.check(&json!({"view":0,"items":items})).is_ok());
             assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }

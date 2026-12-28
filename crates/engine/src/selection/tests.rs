@@ -3,6 +3,7 @@ use crate::{CONNECT_PINS, DELETE_ITEMS, DRAW_WIRE, MOVE_ITEMS, PLACE_FOOTPRINT, 
 use serde_json::json;
 
 mod disconnected;
+mod hierarchy_items;
 mod keep_wires;
 mod sheets;
 

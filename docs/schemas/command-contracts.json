@@ -21674,6 +21674,15 @@
                             "type": "array",
                             "uniqueItems": true
                           },
+                          "hierarchical_labels": {
+                            "items": {
+                              "pattern": "^label-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 64,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "net_labels": {
                             "items": {
                               "pattern": "^net-label-[1-9][0-9]*$",
@@ -21718,6 +21727,15 @@
                                   "type": "object"
                                 }
                               ]
+                            },
+                            "maxItems": 4096,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "sheet_pins": {
+                            "items": {
+                              "pattern": "^label-[1-9][0-9]*$",
+                              "type": "string"
                             },
                             "maxItems": 4096,
                             "type": "array",
@@ -21831,6 +21849,15 @@
                             "type": "array",
                             "uniqueItems": true
                           },
+                          "hierarchical_labels": {
+                            "items": {
+                              "pattern": "^label-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 64,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "net_labels": {
                             "items": {
                               "pattern": "^net-label-[1-9][0-9]*$",
@@ -21875,6 +21902,15 @@
                                   "type": "object"
                                 }
                               ]
+                            },
+                            "maxItems": 4096,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "sheet_pins": {
+                            "items": {
+                              "pattern": "^label-[1-9][0-9]*$",
+                              "type": "string"
                             },
                             "maxItems": 4096,
                             "type": "array",
@@ -36844,6 +36880,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -36888,6 +36933,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -37014,6 +37068,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -37058,6 +37121,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -37244,6 +37316,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -37288,6 +37369,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -37430,6 +37520,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -37474,6 +37573,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -37686,6 +37794,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -37730,6 +37847,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -38554,6 +38680,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -38598,6 +38733,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -39075,6 +39219,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -39119,6 +39272,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -39284,6 +39446,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -39328,6 +39499,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -40829,6 +41009,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -40873,6 +41062,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -40974,6 +41172,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -41018,6 +41225,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -42340,6 +42556,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -42384,6 +42609,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -42539,6 +42773,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "pattern": "^net-label-[1-9][0-9]*$",
@@ -42583,6 +42826,15 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "pattern": "^label-[1-9][0-9]*$",
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",
@@ -46399,6 +46651,14 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "hierarchical_labels": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "net_labels": {
                 "items": {
                   "type": "string"
@@ -46442,6 +46702,14 @@
                       "type": "object"
                     }
                   ]
+                },
+                "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheet_pins": {
+                "items": {
+                  "type": "string"
                 },
                 "maxItems": 4096,
                 "type": "array",

@@ -66,7 +66,8 @@ impl Edit {
 
 impl Project {
     /// Partition electrical contacts at a validated selection boundary without moving geometry.
-    /// Pins of selected sheet symbols belong to the moving side, as symbol pins do.
+    /// Pins of selected sheet symbols, selected sheet pins and selected hierarchical labels
+    /// belong to the moving side, as symbol pins do.
     /// Each cut creates one free junction shared by the wires on its detached side. A cut
     /// zero-length contact between touching pins is removed unless other wires meet there. Moving
     /// junctions keep their IDs (and attached intent); stationary routes retain their exact paths.
@@ -86,15 +87,16 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         let mut cuts = BTreeMap::new();
-        let sheet_pins = items.sheet_pin_labels(self);
+        let sheet_pins = items.moving_sheet_pins(self);
+        let labels = items.hierarchical_label_ids();
         for (end, (moving_wires, fixed_wires)) in incident {
             let moving_owner = match end {
                 WireEndpoint::Terminal(pin) => items.symbols.contains(&format!("symbol-{}", pin.symbol)),
                 WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
                 WireEndpoint::Junction(_) => moving_wires,
-                // A pin of a selected sheet symbol moves with it.
+                // A pin of a selected sheet symbol moves with it, as does a selected pin.
                 WireEndpoint::SheetPin(id) => sheet_pins.contains(&id),
-                WireEndpoint::Label(_) => false,
+                WireEndpoint::Label(id) => labels.contains(&id),
             };
             if (moving_owner && fixed_wires) || (!moving_owner && moving_wires) {
                 let at = self.endpoint_position(end).ok_or_else(|| CommandError::InvalidParams("selection contact no longer exists".into()))?;

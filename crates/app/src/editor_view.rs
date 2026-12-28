@@ -585,6 +585,17 @@ impl SchematicState {
     pub(super) fn selected_bus(&self) -> Option<crate::bus::Item> {
         self.selection.single_bus().map(crate::bus::Item::Bus).or_else(|| self.selection.single_bus_entry().map(crate::bus::Item::Entry))
     }
+
+    /// The sheet symbol, hierarchical label or sheet pin that is the whole item selection, if
+    /// one is, so the ribbon's Move picks it up as its own Move does.
+    pub(super) fn lone_hierarchy_selection(&self) -> Option<(crate::hierarchy::Kind, u64)> {
+        use crate::hierarchy::Kind;
+        self.selection
+            .single_sheet()
+            .map(|id| (Kind::Sheet, id))
+            .or_else(|| self.selection.single_hierarchical_label().map(|id| (Kind::Label, id)))
+            .or_else(|| self.selection.single_sheet_pin().map(|id| (Kind::SheetPin, id)))
+    }
 }
 
 /// An offer raised by hiding or showing an outer copper layer in the Layers panel: hide the

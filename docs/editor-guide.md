@@ -965,21 +965,29 @@ project migrates it on the next save. Authored wire routes use format 3. Footpri
 
 With no placement or wiring tool active, **left-drag empty canvas** or **right-drag**
 to select a group. Left-to-right draws a solid **Window** box and selects fully
-enclosed symbol bodies, wire paths, named-net anchors (including power and ground)
-and hierarchical sheet symbols whose whole outline is inside; right-to-left draws a dashed **Crossing**
+enclosed symbol bodies, wire paths, named-net anchors (including power and ground),
+hierarchical labels, sheet pins and hierarchical sheet symbols whose whole outline is inside; right-to-left draws a dashed **Crossing**
 box and selects touched objects. The box shows the hit count. **Shift** adds to
 selection and **Ctrl** toggles items, with either boxes or individual clicks;
-this includes sheet symbols, and a sheet picked alone by a plain click joins the
-next Shift or Ctrl click or box. The **Sheets** selection filter governs sheet
-symbols in boxes, clicks and **Select All**.
+this includes sheet symbols, hierarchical labels and sheet pins, and one of them
+picked alone by a plain click joins the next Shift or Ctrl click or box. The
+**Sheets** selection filter governs sheet symbols and sheet pins in boxes, clicks
+and **Select All**, and the **Labels** filter governs hierarchical labels. A box
+that selects a sheet symbol takes its pins with it.
 Drag a selected member to move the group, or press **Delete** to remove it;
 each operation is one undo step. Connected pins on unselected components stay
 attached. A selected sheet symbol moves with its pins, and wires on those pins
 follow as they follow symbol pins; **M** cuts them free instead, as it does for
 symbols. Deleting it removes the wires on its pins and keeps its child as a
 root sheet, as **Remove Sheet Symbol** does, and **Copy** or **Cut** takes it with its
-child sheet. Mirroring and **Move to New Sheet** refuse a selection that holds a
-sheet symbol. **Esc** cancels a drag or clears selection, and a stationary right-click
+child sheet. A selected sheet pin moves to the grid point on its sheet outline
+nearest where the group takes it, as a pin drag does, and stays on the outline;
+**Delete** keeps it, since it belongs to its child label. A selected hierarchical
+label moves like a net label, and **Delete** removes it with its pin on the parent
+sheet, as **Delete Hierarchical Label** does; see
+[hierarchical sheets](schematic/hierarchical-sheets.md). Mirroring and **Move to
+New Sheet** refuse a selection that holds a sheet symbol, hierarchical label or
+sheet pin. **Esc** cancels a drag or clears selection, and a stationary right-click
 still opens the context menu. Selection alone does not modify the project.
 
 Scroll to zoom or drag with the middle mouse button to pan. Use **Fit** to bring

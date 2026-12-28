@@ -2393,9 +2393,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
 }
 
-/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901) and `sheets` (#2113)
-/// lists from every schematic selection schema in a contract, so selecting drawings, buses and
-/// sheet symbols shows as no drift
+/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901), `sheets` (#2113) and
+/// `hierarchical_labels` and `sheet_pins` (#2123) lists from every schematic selection schema in
+/// a contract, so selecting drawings, buses, sheet symbols, hierarchical labels and sheet pins
+/// shows as no drift
 /// while any other selection change still does.
 fn without_graphics(value: &mut Value) {
     match value {
@@ -2410,6 +2411,9 @@ fn without_graphics(value: &mut Value) {
                 selection.remove("bus_entries");
                 // Optional sheet symbol list of the shared selection (#2113).
                 selection.remove("sheets");
+                // Optional hierarchical label and sheet pin lists of the shared selection (#2123).
+                selection.remove("hierarchical_labels");
+                selection.remove("sheet_pins");
             }
             map.values_mut().for_each(without_graphics);
         }
