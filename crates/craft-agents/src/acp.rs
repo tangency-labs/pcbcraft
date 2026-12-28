@@ -545,11 +545,15 @@ pub enum Incoming {
     },
     /// Text the agent streams (`thought`: its reasoning, shown dimmed).
     Text {
+        /// The session the text belongs to.
+        session: String,
         thought: bool,
         text: String,
     },
     /// A new tool call, or news about one (`title`/`status` when they changed).
     Tool {
+        /// The session the tool call belongs to.
+        session: String,
         id: String,
         title: Option<String>,
         kind: Option<String>,
@@ -673,11 +677,12 @@ fn update(u: &Value, session: &str) -> Incoming {
     let s = |k: &str| u.get(k).and_then(Value::as_str).map(str::to_string);
     match u.get("sessionUpdate").and_then(Value::as_str) {
         Some(kind @ ("agent_message_chunk" | "agent_thought_chunk")) => match u.get("content").and_then(content_text) {
-            Some(text) => Incoming::Text { thought: kind == "agent_thought_chunk", text },
+            Some(text) => Incoming::Text { session: session.into(), thought: kind == "agent_thought_chunk", text },
             None => Incoming::Ignored,
         },
         Some("tool_call" | "tool_call_update") => match s("toolCallId") {
             Some(id) => Incoming::Tool {
+                session: session.into(),
                 id,
                 title: s("title"),
                 kind: s("kind"),
@@ -972,11 +977,12 @@ mod tests {
     #[test]
     fn updates_permissions_and_replies_are_told_apart() {
         let text = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hi"}}}}"#;
-        assert_eq!(parse(text), Some(Incoming::Text { thought: false, text: "Hi".into() }));
+        assert_eq!(parse(text), Some(Incoming::Text { session: "s".into(), thought: false, text: "Hi".into() }));
         let tool = r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ok"}}]}}}"#;
         assert_eq!(
             parse(tool),
             Some(Incoming::Tool {
+                session: "s".into(),
                 id: "t1".into(),
                 title: None,
                 kind: None,

@@ -65,7 +65,8 @@ impl BoardSolid {
         let (thickness, outline, drills) = board_profile(board, Profile::Exact)?;
         // The substrate is built from Z = 0 up; lower it so the finished top lies at Z = 0.
         let depths = depth_drills(board, thickness.nm());
-        let body = substrate::build_with_depth_drills(&outline, &drills, &slot_drills(board), &recesses(board), &depths, thickness.nm())?
+        let body = substrate::build_with_depth_drills(&outline, &drills, &slot_drills(board), &recesses(board), &depths, thickness.nm())
+            .map_err(name_holes)?
             .transformed(&Transform::translation([0, 0, -thickness.nm()]))?;
         Ok(Self { target: board.target, thickness, body })
     }
@@ -80,9 +81,9 @@ pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::
     let slots = slot_drills(board);
     let depths = depth_drills(board, thickness.nm());
     let mesh = if recesses.is_empty() {
-        substrate::display_board_with_depth_drills(&outline, &drills, &slots, &depths, thickness.nm(), chord_nm)?
+        substrate::display_board_with_depth_drills(&outline, &drills, &slots, &depths, thickness.nm(), chord_nm).map_err(name_holes)?
     } else {
-        let body = substrate::build_with_depth_drills(&outline, &drills, &slots, &recesses, &depths, thickness.nm())?;
+        let body = substrate::build_with_depth_drills(&outline, &drills, &slots, &recesses, &depths, thickness.nm()).map_err(name_holes)?;
         let mut mesh = substrate::tessellate(&body, chord_nm)?;
         for point in &mut mesh.positions_nm {
             point[2] -= thickness.nm();
@@ -90,6 +91,31 @@ pub fn display_board(board: BoardView<'_>, chord_nm: i64) -> Result<(substrate::
         mesh
     };
     Ok((mesh, thickness))
+}
+
+/// Add the overlapping holes behind a refused substrate to its message. An error with another
+/// cause is returned unchanged.
+fn name_holes(error: GeometryError) -> GeometryError {
+    match hole_list(error.openings()) {
+        Some(holes) => {
+            GeometryError::new(error.code(), format!("{}; these overlapping holes cannot be cut from the board: {holes}", error.message()))
+        }
+        None => error,
+    }
+}
+
+/// The centres of refused holes in the editor's coordinates, in millimetres, naming at most
+/// eight. `None` when there are none.
+fn hole_list(holes: &[BoardPoint]) -> Option<String> {
+    const NAMED: usize = 8;
+    if holes.is_empty() {
+        return None;
+    }
+    let mm = |nm: i64| nm as f64 / 1e6;
+    let named: Vec<_> = holes.iter().take(NAMED).map(|&BoardPoint([x, y])| format!("({:.6}, {:.6}) mm", mm(x), mm(y.saturating_neg()))).collect();
+    let more = holes.len() - named.len();
+    let rest = if more == 0 { String::new() } else { format!(" and {more} more") };
+    Some(format!("{}{rest}", named.join(", ")))
 }
 
 /// Return planar board stock for surface artwork in the same frame as the display mesh.

@@ -25,7 +25,7 @@ use super::{
     assembly_profile::AssemblyProfile,
     assignment::Assignment,
     fabrication::{Archive, Manifest, Output, file_part, mm},
-    origin::Resolved,
+    origin::{BottomSide, Resolved},
     output_recipe::{Keyed, RECIPE_NAME_PATTERN, is_edge_whitespace},
     view::BoardView,
 };
@@ -243,6 +243,24 @@ struct ResolvedAssembly<'a> {
 }
 
 impl<'a> ResolvedAssembly<'a> {
+    /// Generate the BOM, grouped BOM and placement files alongside their manifest from the same
+    /// resolved inputs, recording the selected assembly profile's bottom-side convention or the
+    /// default convention. Refuses an origin record outside the board coordinate range.
+    fn files_with_manifest(&self) -> Result<(Vec<Output>, Manifest), String> {
+        let origin = self.origin.record()?;
+        let files = self.tables.files(&self.stem, self.origin, self.profile, &self.columns);
+        let mut manifest = Manifest::from_outputs(&files, false);
+        let bottom = self.profile.map_or_else(BottomSide::default, |profile| profile.content.bottom_side);
+        manifest.origin_record = Some(origin.with_bottom(bottom));
+        Ok((files, manifest))
+    }
+
+    /// Pack the files and their manifest into the one deterministic ZIP the desktop export saves.
+    fn archive(&self) -> Result<Archive, CommandError> {
+        let (files, manifest) = self.files_with_manifest().map_err(CommandError::Unavailable)?;
+        Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
+    }
+
     fn preview_json(&self) -> Value {
         let limit = Some(DEFAULT_PLACEMENT_PREVIEW_ROWS);
         let (contents, shown_rows, total_rows) = self.tables.placement_csv(self.origin, self.profile, &self.columns, limit);
@@ -298,19 +316,30 @@ impl Session {
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
     pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        Archive::new(&self.export_assembly(params)?).map_err(CommandError::Unavailable)
+        self.resolve_assembly(params)?.archive()
     }
 
     /// Return the file text, resolved placement origin, ZIP manifest member records and
     /// placement preview. With `dry_run: true`, returns only the file names, findings, origin
-    /// and placement preview without generating full file contents.
+    /// and placement preview without generating full file contents. With `format: "zip"`,
+    /// return instead the archive [`Self::export_assembly_archive`] builds, under the name the
+    /// desktop export suggests; it is refused together with `dry_run: true`, and an archive
+    /// over the reply limit is refused as `cap_exceeded`.
     pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
         let dry_run = match params.get("dry_run") {
             None => false,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(CommandError::InvalidParams("`dry_run` must be a boolean.".into())),
         };
+        let archive = super::fabrication::wants_archive(params);
+        if archive && dry_run {
+            return Err(CommandError::InvalidParams("`format` returns the generated archive; omit it for a `dry_run`.".into()));
+        }
         let resolved = self.resolve_assembly(params)?;
+        if archive {
+            let name = format!("{}-assembly.zip", resolved.stem);
+            return super::fabrication::archive_reply(name, &resolved.archive()?, super::fabrication::MAX_ARCHIVE_REPLY_BYTES);
+        }
         let placement_preview = resolved.preview_json();
         if dry_run {
             let files = [
@@ -326,8 +355,7 @@ impl Session {
                 "placement_preview": placement_preview,
             }));
         }
-        let files = resolved.tables.files(&resolved.stem, resolved.origin, resolved.profile, &resolved.columns);
-        let manifest = Manifest::from_outputs(&files, false);
+        let (files, manifest) = resolved.files_with_manifest().map_err(CommandError::Unavailable)?;
         Ok(json!({
             "files": files,
             "origin": resolved.origin,
@@ -514,6 +542,22 @@ pub(super) fn refuse_duplicate_references_with<'a>(
     )))
 }
 
+/// The parts of `project` that `keep` accepts, in natural reference order (the BOM's order), with
+/// the component ordinal breaking ties between equal references.
+pub(super) fn board_parts(project: &Project, keep: impl Fn(&PartInstance) -> bool) -> Vec<&PartInstance> {
+    let mut parts: Vec<_> = project.components.values().filter(|part| keep(part)).collect();
+    parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+    parts
+}
+
+/// Whether an assembly output can list `part`: it is on the board ([`Tables`] lists it) and it
+/// belongs in the BOM or in the placement file. A variant's population choice changes nothing
+/// for any other part, so power symbols, which start excluded from all three, are left out.
+pub(super) fn in_assembly_outputs(part: &PartInstance) -> bool {
+    let attributes = &part.metadata.attributes;
+    !attributes.exclude_from_board && (!attributes.exclude_from_bom || !attributes.exclude_from_position_files)
+}
+
 /// One BOM part: its row cells after the reference, and how it is populated.
 struct Part<'s> {
     part: &'s PartInstance,
@@ -583,8 +627,7 @@ impl<'a> Tables<'a> {
     /// the table budget.
     pub(crate) fn new(project: &'a Project, variant: Option<&'a Variant>) -> Result<Self, CommandError> {
         let duplicated = duplicated_references(project);
-        let mut parts: Vec<_> = project.components.values().filter(|part| !part.metadata.attributes.exclude_from_board).collect();
-        parts.sort_by(|a, b| reference_order(a.reference(), b.reference()).then(a.ordinal.cmp(&b.ordinal)));
+        let parts = board_parts(project, |part| !part.metadata.attributes.exclude_from_board);
         let parts = parts
             .into_iter()
             .map(|part| variant.map_or(Ok(Cow::Borrowed(part)), |variant| variant.effective(part)))

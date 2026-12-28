@@ -775,3 +775,408 @@ fn only_scoped_rules_that_limit_something_are_kept() {
         assert!(session.project().unwrap().design_rules().is_empty());
     }
 }
+
+/// Unsupported scope selectors and non-portable rule kinds fail decoding by name and never
+/// broaden a rule or appear as ordinary unresolved IDs. Mismatched version labels are refused in
+/// every combination, while a valid `/3` net-aware file reports an unknown net under `unresolved`.
+#[test]
+fn unsupported_selectors_and_mismatched_versions_are_distinguished_from_unresolved_ids() {
+    let mut session = empty();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let base = export(&mut source());
+    let hole_source = {
+        let mut s = source();
+        set_board(&mut s, Values { min_non_plated_drill_nm: 500_000, ..Values::default() }, json!({}));
+        export(&mut s)
+    };
+    assert_eq!(hole_source["format"], HOLE_FORMAT);
+
+    // Unsupported selectors are rejected at decode time across /1, /2 and /3.
+    let unknown_net = Uuid::from_u128(999);
+    let mut net_doc = base.clone();
+    net_doc["format"] = json!(NET_FORMAT);
+    net_doc["scoped_rules"][0]["scope"] = json!({"nets":[unknown_net]});
+    for template in [&base, &hole_source, &net_doc] {
+        for (selector, value) in [
+            ("layers", json!(["F.Cu"])),
+            ("layer_group", json!("outer")),
+            ("area", json!("keepout-1")),
+            ("class_pair", json!([Uuid::from_u128(1), Uuid::from_u128(2)])),
+        ] {
+            let mut bad = template.clone();
+            bad["scoped_rules"][0]["scope"][selector] = value;
+            let error = session.execute(PREVIEW, &json!({"document":bad})).unwrap_err();
+            assert!(matches!(&error, CommandError::InvalidParams(msg) if msg.contains(selector)), "{selector}: {error}");
+            assert!(edit(&mut session, IMPORT, json!({"document":bad,"acceptance":"0".repeat(64)})).is_err());
+        }
+    }
+
+    // Per-net electrical length bounds are not portable scoped rule kinds.
+    for non_portable_kind in ["max_length_nm", "max_delay_ps", "working_voltage"] {
+        let bad = with(&net_doc, "/scoped_rules/0/kind", json!(non_portable_kind));
+        assert!(RuleSet::from_value(&bad).is_err(), "{non_portable_kind}");
+        assert!(matches!(session.execute(PREVIEW, &json!({"document":bad})), Err(CommandError::InvalidParams(_))));
+    }
+
+    // Mismatched version labels are refused across all three formats plus unknown labels.
+    for (bad, expected) in [
+        (with(&net_doc, "/format", json!(FORMAT)), NET_FORMAT),
+        (with(&net_doc, "/format", json!(HOLE_FORMAT)), NET_FORMAT),
+        (with(&base, "/format", json!(NET_FORMAT)), FORMAT),
+        (with(&hole_source, "/format", json!(NET_FORMAT)), HOLE_FORMAT),
+        (with(&base, "/format", json!("pcbcraft-rule-set/99")), FORMAT),
+    ] {
+        let error = session.execute(PREVIEW, &json!({"document":bad})).unwrap_err();
+        assert!(matches!(&error, CommandError::InvalidParams(msg) if msg.contains(expected)), "{expected}: {error}");
+    }
+
+    // By contrast, a valid `/3` file with an unknown net decodes cleanly and flags the specific
+    // net UUID under `unresolved` with no acceptance and no project change.
+    let review = refused(&mut session, &net_doc, json!({}));
+    assert_eq!(review["unresolved"].as_array().unwrap().len(), 1, "{review}");
+    assert_eq!(review["unresolved"][0]["field"], "scope.nets");
+    assert_eq!(review["unresolved"][0]["reference"], json!(unknown_net));
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+}
+
+/// Importing a rule set (even with `apply_looser_limits` and `remove_missing`) leaves board
+/// stackup setup, fabrication profile capability findings, and per-net electrical intent intact,
+/// and never exports those design- or fab-owned records into the portable rule set.
+#[test]
+fn rule_set_import_leaves_fabrication_constraints_and_net_intent_unchanged() {
+    use crate::{
+        ADD_TRACKS, ADD_VIA,
+        board::{
+            drc::{capability::CHECK_CAPABILITY, tests::outline},
+            fabrication_profile::CURRENT_FORMAT,
+            track::tests::copper_layers,
+        },
+        net_labels,
+        nets::{NetAddress, intent},
+    };
+
+    let mut session = routed_fixture();
+    outline(&mut session);
+    let front = copper_layers(&session)[0];
+    let points = json!([{"x_nm":0,"y_nm":30_000_000},{"x_nm":8_000_000,"y_nm":30_000_000}]);
+    edit(&mut session, ADD_TRACKS, json!({"layer":front,"width_nm":100_000,"points":points})).unwrap();
+    edit(&mut session, ADD_VIA, json!({"at":{"x_nm":15_000_000,"y_nm":30_000_000},"via_diameter_nm":500_000,"via_drill_nm":200_000})).unwrap();
+
+    // Attach per-net electrical intent to a promoted net.
+    edit(&mut session, net_labels::ADD, json!({"name":"HV_NET","style":"local","x_nm":0,"y_nm":50_800_000})).unwrap();
+    let records = &session.project().unwrap().net_registry.records;
+    let hv_net = records.iter().find(|record| matches!(record.state, nets::State::Active {})).unwrap().id;
+    let project = session.project().unwrap();
+    let net_target = json!({"kind":"net","address":NetAddress { project: project.id(), scope: project.net_scope(), net: hv_net }});
+    let voltage = json!({"working_voltage":{"magnitude":{"value":"60","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}});
+    edit(&mut session, intent::SET, json!({"version":1,"target":net_target,"intent":voltage})).unwrap();
+
+    let strict_profile = json!({
+        "format":CURRENT_FORMAT,"id":Uuid::from_u128(70),"revision":1,"name":"Fab Standard",
+        "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},
+        "units":{"length":"nm","ratio":"1"},
+        "constraints":{"copper":{"min_trace_width_nm":127_000},"holes":{"min_finished_plated_hole_nm":250_000}}
+    });
+    let capability_before = session.execute(CHECK_CAPABILITY, &json!({"profile":strict_profile})).unwrap()["capability_check"].clone();
+    assert_eq!((&capability_before["passed"], &capability_before["total"]), (&json!(false), &json!(2)));
+    let setup_before = session.project().unwrap().board_setup().cloned().expect("routed fixture has board setup");
+    let intent_before = session.execute(intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+
+    // Exporting never includes stackup setup, fabrication profile, or per-net electrical intent.
+    let exported_text = export(&mut session).to_string();
+    assert!(!exported_text.contains("HV_NET") && !exported_text.contains("authored_intent") && !exported_text.contains("working_voltage"));
+
+    // Import a looser rule set with both switches enabled.
+    let mut loose_source = empty();
+    let loose_values = Values { min_track_width_nm: 80_000, preferred_track_width_nm: 100_000, min_via_drill_nm: 150_000, ..Values::default() };
+    set_board(&mut loose_source, loose_values, json!({}));
+    let document = export(&mut loose_source);
+    let before_import = session.snapshot().unwrap();
+    import(&mut session, &document, json!({"apply_looser_limits":true,"remove_missing":true}));
+    assert_eq!(saved(&session).values.min_track_width_nm, 80_000);
+    assert_eq!(saved(&session).values.min_via_drill_nm, 150_000);
+
+    // Stackup setup, fabrication profile findings, and per-net electrical intent are all unchanged.
+    assert_eq!(session.project().unwrap().board_setup(), Some(&setup_before));
+    let capability_after = session.execute(CHECK_CAPABILITY, &json!({"profile":strict_profile})).unwrap()["capability_check"].clone();
+    assert_eq!(capability_after, capability_before);
+    let intent_after = session.execute(intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(intent_after["intent"], intent_before["intent"]);
+
+    session.apply("edit.undo", &Value::Null).unwrap();
+    crate::assert_same_content(&before_import, &session.snapshot().unwrap());
+}
+
+/// Comparing a rule set with itself, or with a copy imported into another board and re-exported
+/// (including classes matched by unique name across different IDs and reordered parallel runs),
+/// produces an empty diff. Works without an open project and in read-only sessions.
+#[test]
+fn diff_of_identical_and_reexported_documents_is_empty() {
+    let mut first = source();
+    let doc_a = export(&mut first);
+
+    let mut bare = Session::default();
+    assert!(bare.available(DIFF));
+    let same = bare.execute(DIFF, &json!({"before":doc_a,"after":doc_a})).unwrap();
+    assert_eq!(same["entries"], json!([]));
+    assert_eq!(same["summary"], json!({"added":0,"changed":0,"removed":0}));
+    assert_eq!(bare.apply(DIFF, &json!({"before":doc_a,"after":doc_a})).unwrap(), 0);
+
+    let mut readonly = Session::with_scope(crate::SessionScope::ReadOnly);
+    let ro = readonly.execute(DIFF, &json!({"before":doc_a,"after":doc_a})).unwrap();
+    assert_eq!(ro["entries"], json!([]));
+
+    // Export from source, import into a target that already has a "Power" class with a different
+    // UUID (matched by unique name), and re-export: diff must still be empty.
+    let mut second = empty();
+    let _existing_power = class(&mut second, "Power", json!({"clearance_nm":100_000}));
+    import(&mut second, &doc_a, json!({"apply_looser_limits":true}));
+    let mut doc_b = export(&mut second);
+    // Swap the class pair order on the parallel run; equivalent limits must not produce a diff.
+    if let Some(runs) = doc_b["board"]["parallel_runs"].as_array_mut() {
+        for run in runs {
+            if let Some(pair) = run["classes"].as_array_mut() {
+                pair.reverse();
+            }
+        }
+    }
+
+    let compared = bare.execute(DIFF, &json!({"before":doc_a,"after":doc_b})).unwrap();
+    assert_eq!(compared["entries"], json!([]), "{compared}");
+    assert_eq!(compared["summary"], json!({"added":0,"changed":0,"removed":0}));
+    assert_eq!(compared["mapping"]["board"]["by"], json!("board"));
+    assert!(
+        compared["mapping"]["net_classes"].as_array().unwrap().iter().any(|entry| entry["name"] == "Power" && entry["by"] == "name"),
+        "{}",
+        compared["mapping"]
+    );
+}
+
+/// Every modified board section, net class, and scoped design rule appears exactly once in
+/// `entries`, even when multiple fields change on the same record, alongside added and removed
+/// records across /1, /2 and /3 formats.
+#[test]
+fn diff_lists_each_changed_rule_once_across_all_sections() {
+    let mut first = source();
+    let doc_a = export(&mut first);
+    let mut doc_b = doc_a.clone();
+
+    // Change multiple board fields at once: clearance, hole_spacing, solder_mask, and parallel_runs.
+    doc_b["board"]["values"]["clearance_nm"] = json!(180_000);
+    doc_b["board"]["values"]["min_track_width_nm"] = json!(140_000);
+    doc_b["board"]["hole_spacing"]["hole_to_hole_nm"] = json!(300_000);
+    doc_b["board"]["hole_spacing"]["hole_to_copper_nm"] = json!(220_000);
+    doc_b["board"].as_object_mut().unwrap().remove("solder_mask");
+    doc_b["board"]["parallel_runs"][0]["gap_nm"] = json!(350_000);
+    doc_b["board"]["parallel_runs"].as_array_mut().unwrap().pop();
+    doc_b["board"]["parallel_runs"].as_array_mut().unwrap().push(json!({
+        "classes": [null, null],
+        "layers": "same",
+        "gap_nm": 400_000,
+        "length_nm": 10_000_000
+    }));
+
+    // Modify multiple fields on the first net class, remove the second, and add a third.
+    let classes_b = doc_b["net_classes"].as_array_mut().unwrap();
+    let power_id = classes_b[0]["id"].as_str().unwrap().to_owned();
+    let signal_id = classes_b[1]["id"].as_str().unwrap().to_owned();
+    classes_b[0]["name"] = json!("Main Power");
+    classes_b[0]["rules"]["clearance_nm"] = json!(350_000);
+    classes_b[0]["rules"]["min_track_width_nm"] = json!(400_000);
+    classes_b[0]["thermal"] = json!({"connection":"thermal","thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    classes_b.remove(1);
+    let added_class_id = Uuid::from_u128(0x9001).to_string();
+    classes_b.push(json!({
+        "id": added_class_id,
+        "name": "Analog",
+        "rules": {"clearance_nm": 250_000}
+    }));
+
+    // Modify multiple fields on the first scoped rule, remove the second, and add a /3 net-scoped rule.
+    let rules_b = doc_b["scoped_rules"].as_array_mut().unwrap();
+    let first_rule_id = rules_b[0]["id"].as_str().unwrap().to_owned();
+    let removed_rule_id = rules_b[1]["id"].as_str().unwrap().to_owned();
+    rules_b[0]["name"] = json!("Everywhere strict");
+    rules_b[0]["value_nm"] = json!(320_000);
+    rules_b[0]["priority"] = json!(5);
+    rules_b[0]["enabled"] = json!({"live":true,"full":true});
+    rules_b.remove(1);
+    let added_rule_id = Uuid::from_u128(0x9002).to_string();
+    rules_b.push(json!({
+        "id": added_rule_id,
+        "name": "Clock net",
+        "kind": "clearance_nm",
+        "scope": {"nets": [Uuid::from_u128(0x9003).to_string()]},
+        "value_nm": 300_000,
+        "priority": 4,
+        "enabled": {"live": true, "full": true}
+    }));
+    doc_b["format"] = json!(NET_FORMAT);
+
+    let mut session = Session::default();
+    let reply = session.execute(DIFF, &json!({"before":doc_a,"after":doc_b})).unwrap();
+    let entries = reply["entries"].as_array().unwrap();
+    // 1 board (changed) + 3 net_classes (changed, removed, added) + 3 scoped_rules (changed, removed, added) = 7 entries.
+    assert_eq!(entries.len(), 7, "{reply}");
+    assert_eq!(reply["summary"], json!({"added":2,"changed":3,"removed":2}));
+
+    // Every (section, id) pair appears at most once.
+    let keys: BTreeSet<(&str, &str)> = entries.iter().map(|e| (e["section"].as_str().unwrap(), e["id"].as_str().unwrap())).collect();
+    assert_eq!(keys.len(), entries.len(), "duplicate entries in diff: {reply}");
+
+    let board_entry = &entries[0];
+    assert_eq!((board_entry["section"].as_str(), board_entry["change"].as_str()), (Some("board"), Some("changed")));
+    let board_fields: Vec<&str> = board_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
+    assert!(board_fields.contains(&"clearance_nm") && board_fields.contains(&"min_track_width_nm"));
+    assert!(board_fields.contains(&"hole_to_hole_nm") && board_fields.contains(&"hole_to_copper_nm"));
+    assert!(board_fields.contains(&"min_mask_sliver_nm"));
+    assert_eq!(board_fields.iter().filter(|&&f| f == "parallel_runs").count(), 3);
+
+    let class_entry = entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == power_id).unwrap();
+    assert_eq!(class_entry["change"], json!("changed"));
+    let class_fields: BTreeSet<&str> = class_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
+    assert!(
+        class_fields.contains("name")
+            && class_fields.contains("clearance_nm")
+            && class_fields.contains("min_track_width_nm")
+            && class_fields.contains("thermal")
+    );
+
+    assert_eq!(entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == signal_id).unwrap()["change"], json!("removed"));
+    assert_eq!(entries.iter().find(|e| e["section"] == "net_classes" && e["id"] == added_class_id).unwrap()["change"], json!("added"));
+
+    let rule_entry = entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == first_rule_id).unwrap();
+    assert_eq!(rule_entry["change"], json!("changed"));
+    let rule_fields: BTreeSet<&str> = rule_entry["fields"].as_array().unwrap().iter().map(|f| f["field"].as_str().unwrap()).collect();
+    assert_eq!(rule_fields, BTreeSet::from(["name", "value_nm", "priority", "enabled"]));
+    assert_eq!(entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == removed_rule_id).unwrap()["change"], json!("removed"));
+    assert_eq!(entries.iter().find(|e| e["section"] == "scoped_rules" && e["id"] == added_rule_id).unwrap()["change"], json!("added"));
+
+    // Board section added / removed cases.
+    let mut without_board = doc_a.clone();
+    without_board.as_object_mut().unwrap().remove("board");
+    let added_board = session.execute(DIFF, &json!({"before":without_board,"after":doc_a})).unwrap();
+    assert_eq!(added_board["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(added_board["entries"][0]["change"], json!("added"));
+    let removed_board = session.execute(DIFF, &json!({"before":doc_a,"after":without_board})).unwrap();
+    assert_eq!(removed_board["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(removed_board["entries"][0]["change"], json!("removed"));
+}
+
+/// Invalid or mismatched-version documents are refused cleanly by `rules.diff`.
+#[test]
+fn diff_refuses_invalid_documents() {
+    let mut first = source();
+    let valid = export(&mut first);
+    let mut bad = valid.clone();
+    bad["format"] = json!("pcbcraft-rule-set/99");
+
+    let mut session = Session::default();
+    for invalid in [Value::Null, json!(false), json!(1), json!("text"), json!([]), bad] {
+        for side in ["before", "after"] {
+            let mut params = json!({"before":valid,"after":valid});
+            params[side] = invalid.clone();
+            let prefix = format!("{side}:");
+            for err in [session.execute(DIFF, &params).unwrap_err(), session.apply(DIFF, &params).unwrap_err()] {
+                assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.starts_with(&prefix)), "{err}");
+            }
+        }
+    }
+
+    let mut wrong_version = valid.clone();
+    wrong_version["board"]["values"]["min_plated_drill_nm"] = json!(300_000);
+    let err_ver = session.execute(DIFF, &json!({"before":valid,"after":wrong_version})).unwrap_err();
+    assert!(matches!(err_ver, CommandError::InvalidParams(ref msg) if msg.starts_with("after:")), "{err_ver}");
+}
+
+/// Missing and unknown parameters remain catalog errors, not document errors.
+#[test]
+fn diff_preserves_parameter_checks() {
+    let valid = export(&mut source());
+    let mut session = Session::default();
+    for (params, expected) in [
+        (json!({"after":valid}), "`rules.diff` needs `before`"),
+        (json!({"before":valid}), "`rules.diff` needs `after`"),
+        (json!({"before":valid,"after":valid,"extra":true}), "`rules.diff` has no parameter `extra`"),
+    ] {
+        for err in [session.execute(DIFF, &params).unwrap_err(), session.apply(DIFF, &params).unwrap_err()] {
+            assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg == expected), "{err}");
+        }
+    }
+}
+
+/// A class paired by name has another ID in each document. A reference in one document to the ID
+/// the class has only in the other names no class there, so it is a difference in either direction,
+/// alone or next to a reference to the class itself.
+#[test]
+fn diff_keeps_unlisted_class_references_apart_from_classes_paired_by_name() {
+    let [power, high_before, high_after] = [0xa001, 0xb002, 0xa002].map(|id| Uuid::from_u128(id).to_string());
+    let rule_id = Uuid::from_u128(0xc001).to_string();
+    // A document whose "High voltage" class has the ID `high`. The clearances of "Power", one
+    // parallel run limit for each of `runs`, and one rule scope refer to classes.
+    let document = |high: &str, clearances: Value, runs: &[&str], scope: &[&str]| {
+        let runs: Vec<Value> =
+            runs.iter().map(|class| json!({"classes":[class,null],"layers":"same","gap_nm":300_000,"length_nm":20_000_000})).collect();
+        json!({
+            "format":FORMAT, "name":"Shared rules", "source_board":Uuid::from_u128(0xd001),
+            "board":{"values":Values::default(),"parallel_runs":runs},
+            "net_classes":[
+                {"id":power,"name":"Power","rules":{},"clearance_to":clearances},
+                {"id":high,"name":"High voltage","rules":{}}
+            ],
+            "scoped_rules":[{"id":rule_id,"name":"Spacing","kind":"clearance_nm","scope":{"net_classes":scope},
+                "value_nm":250_000,"priority":2,"enabled":{"live":true,"full":true}}]
+        })
+    };
+    // The changed fields, as `(section, field, before, after)`, after checking that the opposite
+    // comparison finds the same number of them.
+    let compare = |before: &Value, after: &Value| {
+        let mut session = Session::default();
+        let mut fields = |before: &Value, after: &Value| {
+            let reply = session.execute(DIFF, &json!({"before":before,"after":after})).unwrap();
+            let paired = reply["mapping"]["net_classes"].as_array().unwrap().iter().any(|entry| entry["by"] == "name");
+            assert!(paired, "{reply}");
+            let mut listed = Vec::new();
+            for entry in reply["entries"].as_array().unwrap() {
+                assert_eq!(entry["change"], "changed", "{reply}");
+                for field in entry["fields"].as_array().unwrap() {
+                    let section = entry["section"].as_str().unwrap().to_owned();
+                    listed.push((section, field["field"].as_str().unwrap().to_owned(), field["before"].clone(), field["after"].clone()));
+                }
+            }
+            listed
+        };
+        let found = fields(before, after);
+        assert_eq!(found.len(), fields(after, before).len(), "{found:?}");
+        found
+    };
+    let (old, new) = (high_before.as_str(), high_after.as_str());
+    let before = document(old, json!({old:400_000}), &[old], &[old]);
+    let field = format!("clearance_to.{old}");
+    let clearance = |from: Value, to: Value| ("net_classes".to_owned(), field.clone(), from, to);
+
+    // References that follow the class to its other ID are no difference.
+    let followed = compare(&before, &document(new, json!({new:400_000}), &[new], &[new]));
+    assert!(followed.is_empty(), "{followed:?}");
+
+    // Only the other document's ID: the reference to the class is gone, and an unlisted one is new.
+    let stale = document(new, json!({old:400_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &stale), [clearance(json!(400_000), Value::Null), clearance(Value::Null, json!(400_000))]);
+    let found = compare(&before, &document(new, json!({new:400_000}), &[old], &[new]));
+    let run = &before["board"]["parallel_runs"][0];
+    let row = |from: &Value, to: &Value| ("board".to_owned(), "parallel_runs".to_owned(), from.clone(), to.clone());
+    assert_eq!(found, [row(run, &Value::Null), row(&Value::Null, run)]);
+    let scope = |ids: &[&str]| ("scoped_rules".to_owned(), "scope".to_owned(), json!({"net_classes":[old]}), json!({"net_classes":ids}));
+    assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[old])), [scope(&[old])]);
+
+    // Both IDs: each reference is compared on its own, so a lower clearance is not hidden.
+    let both = document(new, json!({new:300_000,old:500_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &both), [clearance(json!(400_000), json!(300_000)), clearance(Value::Null, json!(500_000))]);
+    let both = document(new, json!({new:400_000,old:200_000}), &[new], &[new]);
+    assert_eq!(compare(&before, &both), [clearance(Value::Null, json!(200_000))]);
+    let found = compare(&before, &document(new, json!({new:400_000}), &[new, old], &[new]));
+    assert_eq!(found, [row(&Value::Null, run)]);
+    assert_eq!(compare(&before, &document(new, json!({new:400_000}), &[new], &[new, old])), [scope(&[new, old])]);
+}

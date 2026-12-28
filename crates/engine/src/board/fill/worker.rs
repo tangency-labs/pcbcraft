@@ -34,6 +34,7 @@ struct WireFill {
     #[serde(default)]
     arcs: BTreeMap<Uuid, usize>,
     members: Vec<Vec<usize>>,
+    partition_digest: String,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -52,6 +53,7 @@ struct WireIsland {
     region: Vec<u8>,
     mesh: DisplayMesh,
     contacts: Vec<usize>,
+    component: IslandComponent,
 }
 
 /// Bind a request to the full canonical native source bundle and explicit physical board.
@@ -83,6 +85,51 @@ fn check_request_size(request: &str) -> Result<(), String> {
     #[cfg(not(test))]
     let limit = MAX_REQUEST_BYTES;
     if request.len() > limit { Err("Fill worker request exceeds its bound.".into()) } else { Ok(()) }
+}
+
+/// Encode a one-shot worker request for an immutable snapshot without touching any live slot.
+/// Returns `(source_hash, json_payload)` so callers validate the matching response.
+pub(in crate::board) fn encode_snapshot_request(
+    snapshot: &Arc<crate::Project>,
+    target: BoardTarget,
+    diagnostics: Option<super::super::rules::Values>,
+) -> Result<(String, String), String> {
+    let documents = encode_documents(snapshot.clone())?
+        .into_iter()
+        .map(|(path, bytes)| String::from_utf8(bytes).map(|text| (path, text)).map_err(|e| e.to_string()))
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let source = digest(target, &documents, diagnostics)?;
+    let payload =
+        serde_json::to_string(&Request { version: 1, target, documents, source: source.clone(), diagnostics }).map_err(|e| e.to_string())?;
+    check_request_size(&payload)?;
+    Ok((source, payload))
+}
+
+/// Validate and decode a one-shot worker response against its snapshot and source digest.
+pub(in crate::board) fn decode_snapshot_response(
+    snapshot: &crate::Project,
+    target: BoardTarget,
+    expected_source: &str,
+    response: &str,
+    canceled: Option<&AtomicBool>,
+) -> Result<(Option<Arc<Fill>>, Vec<Problem>), String> {
+    if response.len() > 128 * 1024 * 1024 {
+        return Err("Fill worker response exceeds its bound.".into());
+    }
+    super::check_cancel(canceled)?;
+    let response: Response = serde_json::from_str(response).map_err(|e| e.to_string())?;
+    if response.version != 1 || response.source != expected_source {
+        return Err("Obsolete or foreign fill worker response.".into());
+    }
+    let view = snapshot.board_view(target).ok_or("Missing fill source board.")?;
+    match response.result {
+        Ok(wire) => {
+            let diagnostics = response.diagnostics.ok_or("Fill worker omitted checker diagnostics.")?;
+            let fill = Arc::new(decode_fill(wire, view, expected_source)?);
+            Ok((Some(fill), diagnostics))
+        }
+        Err(message) => Ok((None, super::unavailable(view, message))),
+    }
 }
 
 impl FillJob {
@@ -155,11 +202,19 @@ impl FillJob {
             return Err("Obsolete or foreign fill worker response.".into());
         }
         let result = match response.result {
-            Ok(wire) => Ok(Arc::new(decode_fill(wire, self.source.snapshot.board_view(self.source.target).ok_or("Missing fill source board.")?)?)),
+            Ok(wire) => Ok(Arc::new(decode_fill(
+                wire,
+                self.source.snapshot.board_view(self.source.target).ok_or("Missing fill source board.")?,
+                &response.source,
+            )?)),
             Err(message) => Err(message),
         };
         if needs_diagnostics && result.is_ok() && response.diagnostics.is_none() {
             return Err("Fill worker omitted checker diagnostics.".into());
+        }
+        super::check_cancel(Some(&self.cancellation()))?;
+        if !self.source.fill_current() {
+            return Err("Obsolete pour response.".into());
         }
         let canonical = self.slot.get_or_init(|| result.clone());
         if needs_diagnostics && let Ok(fill) = canonical {
@@ -173,12 +228,13 @@ impl FillJob {
 }
 
 /// Compare the exact profiles, zone reports and connectivity used by v1 diagnostics, not display
-/// tessellation or the native-only island partition. A losing checker's diagnostics can only be
+/// tessellation. A losing checker's diagnostics can only be
 /// used with the winner if all compared material agrees.
 fn same_material(a: &Fill, b: &Fill) -> bool {
     a.board == b.board
         && a.copper == b.copper
         && a.members == b.members
+        && a.connectivity == b.connectivity
         && a.problems == b.problems
         && a.zones.len() == b.zones.len()
         && a.zones.iter().zip(&b.zones).all(|(x, y)| {
@@ -211,7 +267,7 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
             if let Some(rules) = request.diagnostics {
                 diagnostics = Some(super::diagnostics(view, &BoardGeometry::try_with_arcs(view)?, rules));
             }
-            encode_fill(filled.as_ref())
+            encode_fill(filled.as_ref(), &request.source)
         });
         Ok(Response { version: 1, source: request.source, result, diagnostics })
     };
@@ -220,19 +276,36 @@ pub fn execute_reporting(request: &str, report: &mut dyn FnMut(usize)) -> String
         .unwrap_or_else(|_| "{\"version\":1,\"source\":\"\",\"result\":{\"Err\":\"Fill response encoding failed\"}}".into())
 }
 
+/// Round display-mesh coordinates to whole nanometres (matching the canvas) so every value is
+/// an exact integer in `f64` and survives JSON transport without floating-point drift or `-0.0`.
+fn canonical_mesh(mesh: &DisplayMesh) -> Result<DisplayMesh, String> {
+    let round = |v: f64| {
+        if v.is_finite() && v.abs() <= pcbcraft_units::MAX_LENGTH_NM as f64 {
+            Ok((v.round() as i64) as f64)
+        } else {
+            Err("Invalid fill worker display mesh.".to_owned())
+        }
+    };
+    let vertices_nm = mesh.vertices_nm.iter().map(|&[x, y]| Ok([round(x)?, round(y)?])).collect::<Result<Vec<_>, String>>()?;
+    Ok(DisplayMesh { vertices_nm, triangles: mesh.triangles.clone() })
+}
+
 /// Keep transport independent of JSON's object-key limitations for tuple-addressed pads.
-fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
+fn encode_fill(fill: &Fill, source: &str) -> Result<WireFill, String> {
     let zones = fill
         .zones
         .iter()
-        .map(|zone| {
+        .enumerate()
+        .map(|(z, zone)| {
             let islands = zone
                 .islands
                 .iter()
-                .map(|island| {
+                .enumerate()
+                .map(|(i, island)| {
                     Ok(WireIsland {
+                        component: fill.island_component(z, i).ok_or("Missing fill partition.")?,
                         region: island.region.worker_bytes().map_err(|e| e.to_string())?,
-                        mesh: island.mesh.clone(),
+                        mesh: canonical_mesh(&island.mesh)?,
                         contacts: island.contacts.clone(),
                     })
                 })
@@ -248,7 +321,8 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(WireFill {
+    let mut wire = WireFill {
+        partition_digest: String::new(),
         board: fill.board,
         zones,
         problems: fill.problems.clone(),
@@ -257,18 +331,101 @@ fn encode_fill(fill: &Fill) -> Result<WireFill, String> {
         vias: fill.copper.vias.clone(),
         arcs: fill.copper.arcs.clone(),
         members: fill.members.clone(),
-    })
+    };
+    wire.partition_digest = partition_digest(&wire, source)?;
+    Ok(wire)
+}
+
+/// Detect accidental substitution even between two otherwise valid, contact-free islands,
+/// including display-mesh swaps within a zone. This is an integrity check for the same-build
+/// worker, not authentication of another host.
+fn partition_digest(wire: &WireFill, source: &str) -> Result<String, String> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &(source, &wire.pads, &wire.tracks, &wire.vias, &wire.arcs, &wire.members)).map_err(|e| e.to_string())?;
+    for zone in &wire.zones {
+        serde_json::to_writer(&mut hash, &(zone.id, zone.net, zone.layer, zone.islands.len())).map_err(|e| e.to_string())?;
+        for island in &zone.islands {
+            serde_json::to_writer(
+                &mut hash,
+                &(island.component, &island.contacts, island.region.len(), island.mesh.vertices_nm.len(), island.mesh.triangles.len()),
+            )
+            .map_err(|e| e.to_string())?;
+            hash.update(&island.region);
+            for &[x, y] in &island.mesh.vertices_nm {
+                hash.update(x.to_bits().to_le_bytes());
+                hash.update(y.to_bits().to_le_bytes());
+            }
+            for &[a, b, c] in &island.mesh.triangles {
+                hash.update(a.to_le_bytes());
+                hash.update(b.to_le_bytes());
+                hash.update(c.to_le_bytes());
+            }
+        }
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+/// Each island has one required tag. Copper groups need at least one contact somewhere,
+/// not necessarily here; zone-only groups are densely numbered and cannot cross a layer.
+/// All collection sizes are bounded by the response byte gate before parsing, then by these
+/// aggregate limits before indexing. Never size a table by a received component or node ID.
+fn validate_partition(wire: &WireFill, source: &str) -> Result<(), String> {
+    const MAX: usize = 1_000_000;
+    if wire.members.iter().map(Vec::len).sum::<usize>() > MAX
+        || wire.zones.iter().map(|zone| zone.islands.len()).sum::<usize>() > MAX
+        || wire.zones.iter().flat_map(|zone| &zone.islands).map(|island| island.contacts.len()).sum::<usize>() > MAX
+    {
+        return Err("Fill worker partition exceeds its bound.".into());
+    }
+    let mut floating = Vec::new();
+    let mut backed = BTreeMap::new();
+    for zone in &wire.zones {
+        for island in &zone.islands {
+            if island.mesh.vertices_nm.len() > MAX
+                || island.mesh.triangles.len() > MAX
+                || island.mesh.vertices_nm.iter().flatten().any(|v| !v.is_finite() || v.abs() > pcbcraft_units::MAX_LENGTH_NM as f64)
+                || island.mesh.triangles.iter().flatten().any(|i| *i as usize >= island.mesh.vertices_nm.len())
+            {
+                return Err("Invalid fill worker display mesh.".into());
+            }
+            match island.component {
+                IslandComponent::Floating(id) => {
+                    if id == floating.len() {
+                        floating.push(zone.layer);
+                    }
+                    if !island.contacts.is_empty() || floating.get(id) != Some(&zone.layer) {
+                        return Err("Invalid fill worker floating component.".into());
+                    }
+                }
+                IslandComponent::Copper(id) => {
+                    let members = wire.members.get(id).ok_or("Invalid fill worker component.")?;
+                    if island.contacts.windows(2).any(|pair| pair[0] >= pair[1])
+                        || island.contacts.iter().any(|node| members.binary_search(node).is_err())
+                    {
+                        return Err("Invalid fill worker component contact.".into());
+                    }
+                    *backed.entry(id).or_insert(false) |= !island.contacts.is_empty();
+                }
+            }
+        }
+    }
+    if backed.values().any(|present| !present) || wire.partition_digest != partition_digest(wire, source)? {
+        return Err("Inconsistent fill worker island partition.".into());
+    }
+    Ok(())
 }
 
 /// Refuse malformed geometry or connectivity indices before they reach a canvas/query caller.
 /// Each `(zone, layer)` entry must name a layer of an active authored zone with the same net,
 /// at most once, and every layer of every active zone must be present.
-fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
+fn decode_fill(wire: WireFill, view: BoardView<'_>, source: &str) -> Result<Fill, String> {
     if wire.board != view.target || wire.zones.len() > super::super::zones::MAX_FILLED_LAYERS || wire.members.len() > 1_000_000 {
         return Err("Invalid fill worker result owner or resource bound.".into());
     }
+    validate_partition(&wire, source)?;
     let mut seen = BTreeSet::new();
     let mut zones = Vec::new();
+    let mut island_components = Vec::new();
     for zone in wire.zones {
         if !seen.insert((zone.id, zone.layer))
             || !view.zones().iter().any(|authored| {
@@ -286,15 +443,9 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
         {
             return Err("Invalid fill worker island removal report.".into());
         }
+        island_components.push(zone.islands.iter().map(|island| island.component).collect());
         let mut islands = Vec::new();
         for island in zone.islands {
-            if island.mesh.vertices_nm.len() > 1_000_000
-                || island.mesh.triangles.len() > 1_000_000
-                || island.mesh.vertices_nm.iter().flatten().any(|v| !v.is_finite() || v.abs() > pcbcraft_units::MAX_LENGTH_NM as f64)
-                || island.mesh.triangles.iter().flatten().any(|i| *i as usize >= island.mesh.vertices_nm.len())
-            {
-                return Err("Invalid fill worker display mesh.".into());
-            }
             islands.push(Island {
                 region: Regions::from_worker_bytes(&island.region).map_err(|e| e.to_string())?,
                 mesh: island.mesh,
@@ -321,7 +472,11 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper addresses.".into());
     }
+    let pad_count = wire.pads.len();
     let copper = Copper { pads: wire.pads.into_iter().collect(), tracks: wire.tracks, vias: wire.vias, arcs: wire.arcs };
+    if copper.pads.len() != pad_count {
+        return Err("Duplicate fill worker pad address.".into());
+    }
     if copper
         .pads
         .values()
@@ -332,7 +487,11 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>) -> Result<Fill, String> {
     {
         return Err("Invalid fill worker copper membership.".into());
     }
-    // v1 carries canonical copper membership and direct contacts, not the retained-island
-    // partition. Do not infer groups from zone IDs, contact emptiness or wire order.
-    Ok(Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components: Vec::new() })
+    let mut fill =
+        Fill { board: wire.board, zones, problems: wire.problems, copper, members: wire.members, island_components, connectivity: Vec::new() };
+    connectivity::classify(&mut fill, view, &super::super::track::lands(view), true)?;
+    // The display records retain the partition. Do not change the evidence used by existing
+    // browser ratsnest previews or reference checks, which did not consume worker components.
+    fill.island_components = Vec::new();
+    Ok(fill)
 }

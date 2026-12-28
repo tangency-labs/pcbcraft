@@ -408,6 +408,41 @@ count, compiler/profile, and exact revision. This is command service time, not
 file-open, MCP transport, or rendered latency. CI checks correctness without a
 wall-clock cutoff.
 
+## Voltage reference chain diagnostic
+
+To measure the voltage rating check on long chains of declarations, run this
+focused Engine test on the revision under review:
+
+```sh
+cargo test --locked --release -p pcbcraft-engine --lib \
+  erc::voltage_rating::tests::chain_timing -- --nocapture
+```
+
+The test builds synthetic, in-memory ladders of 15, 30, 60 and 120 steps. `N0` is
+declared 0 V DC against Earth and each `N<k>` 1 V DC against `N<k-1>`. One rated
+part spans each step and one spans the whole ladder, so every pair of chains
+meets at its first shared reference. Each length is timed five times after one
+warm-up, without fixture building. The test checks the report in every build:
+each step within its limit and one finding at the ladder's full voltage. Keep
+the printed `voltage_rating_ladder` lines, CPU model and core count,
+compiler/profile, and exact revision. CI checks correctness without a
+wall-clock cutoff.
+
+Release samples (`rustc 1.99.1`, `--release`, Intel Xeon Gold 6248, 80 logical
+CPUs, a shared and loaded build host), medians of five:
+
+| Nets | Before (ns) | After (ns) |
+| ---: | ---: | ---: |
+| 16 | 155,357 | 104,457 |
+| 31 | 484,917 | 227,367 |
+| 61 | 1,688,324 | 435,791 |
+| 121 | 7,031,790 | 921,353 |
+
+Before, every net followed its whole chain on its own and each pair searched one
+chain for every step of the other. Each step now resolves once and pairs meet by
+chain depth, so doubling the ladder about doubles the time instead of
+quadrupling it.
+
 ## Record browser evidence
 
 The browser diagnostic is a separate opt-in WebAssembly example, without changing
@@ -601,6 +636,7 @@ The following original command-generated recipes extend the existing artifacts:
 | `schematic-limits-v1` | The current 4,096-symbol / 64-sheet limits; eight physical footprints and explicit board exclusions for the other schematic parts |
 | `bga-v1` | The `reference-v1` board plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits, loaded as a native library and placed with all eight symbol units and the full terminal map. After all fixed-artifact samples, a separate pass times library load, part, unit and footprint placement, baseline capture, packed encode and decode, and the design check of a fresh project holding only the array (`bga.*` metrics). The fresh BGA-only subcase has no routing; the retained reference-plus-BGA artifact has the reference tracks and standard replay |
 | `envelope-v1` | Board at the current 65,536-track, 16,384-via and 1,024-pad BGA limits built through shared commands: 65,536 tracks, 16,384 vias, 512 footprints (chosen to match `board-limits-v1`, not a limit: 511 discrete resistors plus one 32 x 32 ball grid array at the 1,024-pad, 256-artwork and 1,024-terminal limits) and a closed board outline, staying within the engine limits of 18 MiB per split document and 512 MiB per packed archive; these are caps, not measured fixture sizes. Uses `route-reverse-capacity-cancel-edit-v1`, seeded geometry and counts, generated on demand rather than checked in |
+| `curved-outline-v1` | The `reference-v1` board plus a 194 x 66 mm Board Outline of 256 arcs (endpoints on a 192 x 64 mm rectangle) and eight curved cut-outs with 136 more arcs |
 
 Generate with `board_perf generate RECIPE REVISION ARTIFACT`, retain the exact
 artifact, then reuse it across runs. The `bga.*` diagnostics are generated from
@@ -790,6 +826,45 @@ waits for the displayed validated shove, cancels once, then releases and verifie
 one edit. The final check compares the moved joint and displaced rail against the
 source, checks clearance, and exercises exact Undo/Redo and native reopen.
 
+## Curved Board Outline diagnostics
+
+`board_perf curved_outline ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures
+a long curved Board Outline on a `curved-outline-v1` artifact and writes a
+`pcbcraft-curved-outline-performance/1` report:
+
+```sh
+target/release/examples/board_perf generate curved-outline-v1 "$(git rev-parse HEAD)" curved-outline-v1.json
+target/release/examples/board_perf curved_outline curved-outline-v1.json native-env.json 100 curved-outline-report.json
+```
+
+- `outline.bounds` finds the bounds of the whole Board Outline.
+- `outline.select_edge` finds the drawing and arc under the pointer, as a canvas
+  click does. Each iteration picks four arcs: three on the outer loop and one on
+  a cut-out.
+- `outline.local_edit` moves one smooth joint 0.2 mm and refits its two arcs with
+  the shared `pcb.set_drawing` command.
+
+Every generation gives the same geometry, and `geometry_sha256` identifies it
+without the random drawing IDs. An artifact with other geometry is refused. The
+outer loop has 190 smooth joints, 62 joints that fold back and four right angles.
+Outside the timers, the harness picks the middle and start of every arc, checks
+that the middle of each chord is not picked, compares the bounds, and checks that
+the edit changed only one joint and its two arcs and that Undo restores them.
+There is no pass limit. Painting, input latency, design checks and zone fill are
+not measured.
+
+One recorded run: 100 iterations on an Intel Xeon at 2.20 GHz (8 logical CPUs
+available, Linux 6.6), `rustc 1.100.1`, the repository's `ci` Cargo profile
+(`opt-level = 1` for PCBCraft crates, debug assertions on). This was before the
+cut-out probe was pinned to the same scalloped loop across generations. These
+are reference numbers, not release-build timings.
+
+| Metric (ms) | p50 | p95 | p99 | max |
+| --- | ---: | ---: | ---: | ---: |
+| `outline.bounds` | 0.174 | 0.982 | 1.050 | 1.100 |
+| `outline.select_edge` | 0.096 | 0.153 | 0.171 | 0.223 |
+| `outline.local_edit` | 1.491 | 1.600 | 1.723 | 1.833 |
+
 ## Electrical rule checking diagnostics
 
 `board_perf erc ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures read-only
@@ -878,3 +953,101 @@ three decimals. First and repeat refer to ERC calls on the same decoded snapshot
 
 Interactive ERC navigator rendering, compositor presentation and per-operation
 allocator counts remain unmeasured by this CPU diagnostic.
+
+## 3D board view diagnostics
+
+`board_perf render3d ARTIFACT ENVIRONMENT_JSON ITERATIONS REPORT` measures the CPU
+work behind the desktop 3D view on a saved, populated board, and emits a
+`pcbcraft-performance-3d/1` report with raw samples and nearest-rank quantiles.
+It runs the view's own substrate, scene, component, cache and ray-trace code on the
+decoded project, without a window or GPU device. The run accepts 1–200 iterations.
+It refuses an artifact without placed component models embedded in the project,
+because it draws with an empty library catalog, as a project opened offline would.
+
+Generate the board once and keep its bytes. `populated-3d-v1` creates an eight-layer
+300 × 250 mm board with a 1.6 mm declared finished thickness, an outline slot,
+four plated 3 mm holes, 1,530 inner-layer tracks and 1,500 parts. The parts
+are placed in pairs on alternate sides. The first 16 alternate between a STEP
+box and cylinder. The remaining 1,484 use the box to keep the entire scene
+within the viewer's triangle budget. The bodies are larger than the
+footprint pitch, so neighboring solids overlap. The recipe embeds both models and
+removes the library before saving. `populated-3d-small-v1` builds the same board
+with 16 parts for tests.
+
+```sh
+cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
+target/release/examples/board_perf generate populated-3d-v1 "$(git rev-parse HEAD)" populated-3d-v1.json
+target/release/examples/board_perf render3d populated-3d-v1.json native-env.json 20 render3d-populated.json
+```
+
+Each iteration times these boundaries in order:
+
+| Metric | Boundary |
+| --- | --- |
+| `render3d.substrate` | The display substrate, with holes and slots, at the desktop chord tolerance |
+| `render3d.first_frame.cold_tessellation` | A new preview cache with an empty tessellation directory: substrate, board passes, STEP import of every model, placement and the packed scene |
+| `render3d.first_frame.cached_tessellation` | The same on a new preview cache whose directory an earlier build filled, as when a project is reopened |
+| `render3d.scene.cached` | A rebuild on the warm preview cache after a color change; board passes and bodies are reused |
+| `render3d.bodies.reuse` | Component bodies rebuilt from the previous build's model triangles, as after a move and undo |
+| `render3d.trace_scene` | The ray tracer's product scene, with the bodies of the first frame |
+| `render3d.snapshot.iso` | A headless isometric snapshot at the default 800 × 600 size; snapshots draw the bare board |
+| `render3d.measure.drills` | Exact drill centers for indexed measurements |
+| `render3d.section.z_mid` | A section at mid-thickness through the substrate and each placed body |
+
+Outside the timers, the harness checks that the cold, cached and rebuilt scenes pack
+identical vertex bytes. It also checks that every build and the reused bodies have
+the same component triangle counts above and below the board, that the ray-traced
+scene contains components, that the snapshot has board pixels and that the section
+cuts the substrate. `geometry.observed` records the packed scene size, component
+triangles by side, placements skipped at the viewer's triangle cap, ray-traced and
+substrate triangle counts, drills, section segments and cut bodies, and the number
+of stored tessellations.
+
+Tessellated models go to a temporary directory, and neither `render3d` nor
+`render3d_probe` opens or prunes the user's `step-meshes` cache.
+
+The `render3d` report stops before GPU upload. It does not measure orbit frame rate,
+intermediate progressive frames, ray-trace convergence or process memory.
+
+### First rendered frame and camera orbit
+
+Run the release example on the machine you want to measure. Supply a machine
+label including the OS and CPU; the probe reads adapter and driver details from
+wgpu and writes a single JSON line to stdout.
+
+```sh
+target/release/examples/board_perf render3d_probe 'machine, OS, CPU'
+```
+
+The probe generates `populated-3d-v1`, warms both STEP tessellations and creates
+the device and a 1280 × 720 offscreen target before starting the clock. The first
+frame includes a new preview cache, the complete populated scene, viewport
+renderer creation, isometric camera fit, upload, drawing and compositing into
+that target. The timer stops when wgpu confirms the submission has completed.
+This measures opening a pane in a running editor, not application startup or
+presentation by the window system.
+
+The orbit reuses the uploaded scene, moving the camera eight horizontal drag
+units per frame. It waits for each submission and divides 60 completed frames
+by the elapsed seconds. This is serialized offscreen throughput without vsync,
+not the refresh rate of a display. Compare runs only on matching configurations.
+
+#### Software Vulkan reference
+
+One optimized release run on `windows-wsl WSL2 Intel Core i9-11900F` used
+Vulkan with **CPU rendering**, not a hardware GPU: `llvmpipe (LLVM 20.1.2, 256 bits)`,
+Mesa `25.2.8-0ubuntu0.24.04.5`. It drew 30,896 component triangles. To reproduce
+on that machine, set `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` and
+use the machine label above with `render3d_probe` (the run used `nice -n 10`).
+
+| Cached tessellation, 1280 × 720 | Measured | Reference pass |
+| --- | ---: | ---: |
+| First completed frame | 46,339.431736 ms | ≤ 58,000 ms |
+| Orbit, 60 frames in 105.757368959 s | 0.567336 FPS | ≥ 0.45 FPS |
+
+The limits allow 25% more elapsed time than this single sample, rounding the
+first-frame ceiling up to whole seconds and the FPS floor down to hundredths.
+They are initial regression checks, not estimates of hardware GPU performance
+or portable CI requirements. `reference_check.pass` requires both limits. The
+field `reference_check` is null when the machine label, adapter, device type,
+backend or driver information differs, or when debug assertions are enabled.

@@ -4,7 +4,12 @@ use cad_values::Vec2;
 use pcbcraft_engine::{
     board::{
         arc::Direction,
-        drawing::{Drawing, dimensions::MAX_DIMENSION_NM},
+        drawing::{
+            Drawing,
+            dimensions::{MAX_DIMENSION_NM, segment_length_nm},
+        },
+        setup::LayerPurpose,
+        view::BoardView,
     },
     schematic::Point,
 };
@@ -46,8 +51,27 @@ pub(crate) fn arc(center: Point, start: Point, end: Point) -> Option<(Point, Dir
     (projected != start).then_some((projected, direction))
 }
 
+/// Rounding both sketch coordinates can move a diagonal endpoint more than half a
+/// nanometre off its circle. Correct the larger component by one grid unit if needed.
+fn fit_radius(center: Point, mut point: Point, nm: i64) -> Result<Point, String> {
+    let measured = segment_length_nm(center, point);
+    if measured != nm {
+        let (dx, dy) = (point.x_nm - center.x_nm, point.y_nm - center.y_nm);
+        let step = (nm - measured).signum();
+        if dx.abs() >= dy.abs() {
+            point.x_nm += step * dx.signum();
+        } else {
+            point.y_nm += step * dy.signum();
+        }
+        if segment_length_nm(center, point) != nm {
+            return Err("The arc cannot represent this radius to the nearest nanometre.".into());
+        }
+    }
+    Ok(point)
+}
+
 /// A standalone line keeps its first point. A standalone arc keeps its centre and sweep.
-pub(crate) fn resize(d: &Drawing, edge: usize, nm: i64) -> Result<Drawing, String> {
+pub(crate) fn resize(view: BoardView<'_>, d: &Drawing, edge: usize, nm: i64) -> Result<Drawing, String> {
     if !(1..=MAX_DIMENSION_NM).contains(&nm) {
         return Err("Enter a positive size within the board coordinate range.".into());
     }
@@ -63,7 +87,16 @@ pub(crate) fn resize(d: &Drawing, edge: usize, nm: i64) -> Result<Drawing, Strin
         spoke(&mut sk, a, Some(i))?;
         spoke(&mut sk, b, Some(j))?;
         drive(&mut sk, C::Radius { c, value })?;
-        d.with_segment_ends(0, [board(center, &sk, i)?, board(center, &sk, j)?])
+        let ends = [board(center, &sk, i)?, board(center, &sk, j)?];
+        if view.layers().iter().any(|layer| layer.id == d.layer && layer.purpose == LayerPurpose::Outline) {
+            return d.with_segment_ends(0, ends);
+        }
+        let next = d.with_segment_ends(0, [fit_radius(center, ends[0], nm)?, fit_radius(center, ends[1], nm)?])?;
+        // At very small separations quantisation must not flip a short arc to a near-full turn.
+        if (next.arc_geometry(edge)?.sweep() - d.arc_geometry(edge)?.sweep()).abs() > std::f64::consts::PI {
+            return Err("The arc cannot keep its sweep at this radius.".into());
+        }
+        Ok(next)
     } else {
         let l = spoke(&mut sk, relative(start, end), None)?;
         let (_, i) = sk.curves[l].kind.ends().ok_or("Missing line endpoint.")?;

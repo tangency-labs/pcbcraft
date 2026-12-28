@@ -18,10 +18,13 @@ pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
 mod swap_groups;
+pub mod swap_units;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 pub use swap_groups::{GateMember, SwapGroups};
 #[cfg(test)]
 mod swap_groups_tests;
+#[cfg(test)]
+mod swap_units_tests;
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
 
@@ -276,6 +279,7 @@ impl SymbolDefinition {
     /// Native schema retained when pinning or exporting an unchanged definition.
     pub fn format(&self) -> &'static str {
         match self.format_version {
+            13 => crate::library::SYMBOL_FORMAT_V13,
             crate::library::SWAP_GROUP_FORMAT_VERSION => crate::library::SWAP_GROUP_FORMAT,
             11 => crate::library::SYMBOL_FORMAT_V11,
             10 => crate::library::SYMBOL_FORMAT_V10,
@@ -324,6 +328,11 @@ impl SymbolDefinition {
     /// This qualifies only the symbol definition, not any particular placement or package mapping.
     pub fn gate_swap_pair(&self, from: &str, to: &str) -> Result<(&GateMember, &GateMember), String> {
         self.swap_groups.gate_pair(from, to)
+    }
+
+    /// Only this exact bundled symbol revision has a built-in capacitor terminal contract.
+    pub fn bundled_polarized_capacitor(&self) -> bool {
+        self.library == "basic-components" && self.id == "capacitor-polarized" && self.revision == 1
     }
 
     /// Return the definition revision pinned by a component.
