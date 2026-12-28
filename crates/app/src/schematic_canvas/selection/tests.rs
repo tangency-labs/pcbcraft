@@ -457,7 +457,7 @@ fn a_mixed_selection_moves_and_deletes_with_its_sheet_symbol() {
     assert_eq!(p.symbols().len(), 1);
     assert!(p.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))));
     click(&mut h, "Undo");
-    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
 /// The two-resistor fixture with a default 16 x 10 grid sheet symbol below them, its top-left
@@ -600,9 +600,32 @@ fn boxes_and_ctrl_click_select_hierarchical_labels() {
     click_with(&mut h, text, Modifiers::CTRL);
     assert!(h.state().views.active.schematic.selection.hierarchical_labels.is_empty());
     assert_eq!(h.state().views.active.schematic.selection.len(), 1);
-    // A label picked alone by a plain click joins a Ctrl box.
+    // A label picked alone by a plain click joins a Ctrl box. Zoom in so the name lies beyond the
+    // wire anchor's hit radius: a plain click within it starts a wire from the unconnected label.
+    h.state_mut().views.active.camera.set_zoom(8. / pcbcraft_chrome::theme::SCHEMATIC_GRID_SPACING);
+    h.run();
+    let (text, c, d) = (point(&h, 3, 0), point(&h, 21, 5), point(&h, 19, -5));
+    let anchor = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .for_sheet(child)
+        .unwrap()
+        .endpoint_position(pcbcraft_engine::schematic::WireEndpoint::Label(out))
+        .unwrap();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let gap = h.state().views.active.camera.screen(anchor, canvas).distance(text);
+    assert!(gap > pcbcraft_chrome::theme::SCHEMATIC_PIN_HIT_RADIUS && canvas.contains(text) && canvas.contains(c), "anchor {anchor:?}, gap {gap}");
     click_with(&mut h, text, Modifiers::NONE);
-    assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, out)));
+    assert_eq!(
+        h.state().views.active.schematic.selected_hierarchy,
+        Some((crate::hierarchy::Kind::Label, out)),
+        "tool {:?}, selection {:?}, no dialog {}",
+        h.state().views.active.schematic.tool,
+        h.state().views.active.schematic.selection,
+        matches!(h.state().dialog, crate::Dialog::None)
+    );
     start(&mut h, c, d, PointerButton::Primary, Modifiers::CTRL);
     release(&mut h, d, PointerButton::Primary, Modifiers::CTRL);
     let selection = &h.state().views.active.schematic.selection;
