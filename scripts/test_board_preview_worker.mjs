@@ -236,3 +236,35 @@ test('a probe chooses the import limit and receives timings and import counts', 
         assert.deepEqual(await unreadable, ['unreadable']);
     }
 });
+
+test('a probe keeps a blocked worker readable and reports only the board that completes', async t => {
+    const {buildBoard, hasSnapshot} = await import('../crates/app/src/render_workspace/browser.mjs?blocked-probe');
+    const base = 'https://pcbcraft.invalid/app';
+    globalThis.document = {querySelectorAll: selector => [
+        {href: base + (selector.includes('application/wasm') ? '_bg.wasm' : '.js')},
+    ]};
+    t.after(() => { delete globalThis.document; delete globalThis.Worker; delete globalThis.pcbcraftBoardProbe; });
+    const reports = [];
+    globalThis.pcbcraftBoardProbe = {imports: 4, report: report => reports.push(report)};
+    globalThis.Worker = class { constructor() { throw new Error('Workers are blocked'); } };
+    const blocked = await buildBoard(null, new Uint8Array([1]), '{}', () => {}).catch(reason => reason);
+    assert.equal(blocked, 'Workers are blocked');
+    assert.deepEqual(reports, []);
+    assert.equal(hasSnapshot(), false);
+
+    // The next request starts a worker with the probe's limit and reports once.
+    let current;
+    globalThis.Worker = class {
+        constructor() { current = this; }
+        postMessage(data) { this.posted = data; }
+        terminate() {}
+    };
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const retry = buildBoard(null, new Uint8Array([2, 3]), '{}', () => {});
+    assert.equal(current.posted.imports, 4);
+    const scene = [new Float64Array(9), Uint8Array.of(1), new Uint8Array(0), new Uint8Array(0)];
+    current.onmessage({data: {mesh: scene, steps: {cached: 0, started: 0, peak: 0, active: 0}}});
+    assert.equal(await retry, scene);
+    assert.deepEqual(reports.map(report => [report.imports, report.project_bytes]), [[4, 2]]);
+    t.mock.timers.tick(60000);
+});
