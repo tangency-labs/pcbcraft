@@ -363,3 +363,84 @@ fn incremental_drc_accepts_an_older_pour_that_already_keeps_the_class_edge_rule(
     assert_checked(&stale);
     assert_eq!(edge_count(&stale, inner), 0, "{stale:?}");
 }
+
+/// Under a board-edge rule below 1 µm a curved board keeps a 500 nm stock guard. Both fills
+/// still pour around a circular cut-out there: the classed zone keeps its class rule from the
+/// original arc, the other zone the board rule, and every zone check accepts the copper.
+#[test]
+fn class_edge_clearance_holds_at_a_curved_cutout_under_a_submicron_board_rule() {
+    for board_rule_nm in [0, 999] {
+        let mut s = fixture(Connection::Solid, 0);
+        add_closed_curved_drawing(&mut s, LayerPurpose::Outline);
+        let rules = super::super::rules::Values { edge_clearance_nm: board_rule_nm, ..view(&s).effective_rules().values };
+        s.apply(crate::SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+        let classed = view(&s).zones()[0].id;
+        let plain = add_inner_zone(&mut s);
+        let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+        assign(&mut s, classed, &[class]);
+        let v = view(&s);
+        let outline = v.outline_edges();
+        for (path, fill) in [("full", compute(v).unwrap()), ("incremental", incremental(&s))] {
+            for (zone, rule_nm) in [(classed, CLASS_EDGE_NM), (plain, board_rule_nm)] {
+                let poured = fill.zones.iter().find(|candidate| candidate.id == zone).unwrap();
+                assert_eq!(poured.edge_clearance_nm, rule_nm, "board rule {board_rule_nm} {path}");
+                assert!(!poured.islands.is_empty(), "board rule {board_rule_nm} {path}: rule {rule_nm}");
+                for island in &poured.islands {
+                    // At a zero rule the check keeps 1 nm, as the fill's own check does.
+                    assert!(outline.clears_copper(&island.region, rule_nm.max(1)).unwrap(), "board rule {board_rule_nm} {path}: rule {rule_nm}");
+                }
+            }
+            let problems = incremental_check(&s, &fill);
+            assert_checked(&problems);
+            assert_eq!(edge_count(&problems, classed) + edge_count(&problems, plain), 0, "board rule {board_rule_nm} {path}: {problems:?}");
+        }
+        assert_eq!((edge_findings(&s, classed, rules), edge_findings(&s, plain, rules)), (0, 0), "board rule {board_rule_nm}");
+    }
+}
+
+/// A synthetic fabrication profile whose copper-to-edge minimum is `edge_nm`.
+fn edge_profile(edge_nm: i64) -> serde_json::Value {
+    json!({"format":crate::board::fabrication_profile::CURRENT_FORMAT,"id":Uuid::from_u128(7),"revision":1,"name":"Standard",
+        "version_date":"2026-12-13","provenance":{"document":"Synthetic capability table"},"units":{"length":"nm","ratio":"1"},
+        "constraints":{"copper":{"min_copper_spacing_nm":150_000,"min_trace_width_nm":180_000,"copper_to_edge_clearance_nm":edge_nm},
+                       "holes":{"min_via_land_diameter_nm":600_000,"min_annular_ring_nm":120_000}}})
+}
+
+/// A fabrication profile on one design check raises the board rule for every zone, and each
+/// zone is still held to the larger of that rule and its own net's class rule. Copper poured at
+/// a smaller board rule is reported, the classed zone that already keeps more is accepted, and
+/// a profile above the class rule reports both zones. The direct and the resumable check agree.
+#[test]
+fn design_check_profile_holds_each_zone_to_the_larger_of_profile_and_class_rule() {
+    let mut s = fixture(Connection::Solid, 0);
+    let classed = view(&s).zones()[0].id;
+    // Reaches the top and right board edges.
+    let plain = add_foreign_zone(&mut s, [[8_000_000, -5_000_000], [25_000_000, -5_000_000], [25_000_000, 15_000_000], [8_000_000, 15_000_000]]);
+    let class = edge_class(&mut s, "Edge", CLASS_EDGE_NM);
+    assign(&mut s, classed, &[class]);
+    let board = view(&s).target.board;
+    let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+    assert_eq!(ready["zone_fill"]["result"]["state"], "ready");
+    // Board-edge findings of the classed and the plain zone, with this profile minimum if any.
+    let findings = |s: &Session, profile_edge_nm: Option<i64>| {
+        let mut params = json!({"board":board});
+        if let Some(edge_nm) = profile_edge_nm {
+            params["fabrication_profile"] = edge_profile(edge_nm);
+        }
+        let report = s.check_design(&params).unwrap();
+        let mut job = s.design_check_job(&params).unwrap();
+        while !job.step(7) {}
+        assert_eq!(json!(job.take_report().unwrap()), report, "profile {profile_edge_nm:?}");
+        let listed = report["violations"].as_array().unwrap();
+        assert_eq!(report["total"], listed.len(), "profile {profile_edge_nm:?}: every finding is listed");
+        assert!(report["counts"].get("zone_fill_unavailable").is_none(), "profile {profile_edge_nm:?}: {:?}", report["counts"]);
+        [classed, plain].map(|zone| listed.iter().filter(|v| v["kind"] == "edge_clearance" && v["items"][0] == json!(zone.to_string())).count())
+    };
+    assert_eq!(findings(&s, None), [0, 0]);
+    assert_eq!(findings(&s, Some(200_000)), [0, 0], "a profile below the 0.3 mm board rule changes nothing");
+    let [classed_found, plain_found] = findings(&s, Some(600_000));
+    assert_eq!(classed_found, 0, "the classed zone already keeps 1 mm");
+    assert!(plain_found > 0, "the plain zone was poured at the 0.3 mm board rule");
+    let [classed_found, plain_found] = findings(&s, Some(2_000_000));
+    assert!(classed_found > 0 && plain_found > 0, "a profile above the class rule holds both zones to it");
+}
