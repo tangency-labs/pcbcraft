@@ -596,6 +596,13 @@ impl SchematicState {
             .or_else(|| self.selection.single_hierarchical_label().map(|id| (Kind::Label, id)))
             .or_else(|| self.selection.single_sheet_pin().map(|id| (Kind::SheetPin, id)))
     }
+
+    /// The sheet symbol, hierarchical label or sheet pin that Rotate and Mirror act on: the one
+    /// picked by a plain click, otherwise the one that is the whole item selection after a box or
+    /// a Ctrl/Shift click, if either.
+    pub(super) fn hierarchy_target(&self) -> Option<(crate::hierarchy::Kind, u64)> {
+        self.selected_hierarchy.or_else(|| self.lone_hierarchy_selection())
+    }
 }
 
 /// An offer raised by hiding or showing an outer copper layer in the Layers panel: hide the

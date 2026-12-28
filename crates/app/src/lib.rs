@@ -3132,6 +3132,21 @@ impl PcbApp {
                             self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
                         }
                     }
+                    // A label or sheet pin selected alone by a box or a modified click takes R, X
+                    // and Y as one picked by a plain click does.
+                    let (rotating, mirroring) = if input_enabled
+                        && self.views.active.schematic.tool.is_none()
+                        && (rotating || mirroring.is_some())
+                        && let Some((kind, id)) =
+                            self.views.active.schematic.lone_hierarchy_selection().filter(|(kind, _)| *kind != hierarchy::Kind::Sheet)
+                    {
+                        if let Some(source) = source {
+                            self.hierarchy_action(source, kind, id, mirroring.map_or(hierarchy::Action::Rotate, hierarchy::Action::Mirror));
+                        }
+                        (false, None)
+                    } else {
+                        (rotating, mirroring)
+                    };
                     // R on a group turns it about its center; a lone item keeps its own path.
                     let rotating =
                         if rotating && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1

@@ -453,8 +453,10 @@ impl Action {
                         || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
                         || (self == Self::Move && app.views.active.schematic.selection.single_hierarchical_label().is_some())
                         || (self == Self::Move && app.views.active.schematic.selection.single_sheet_pin().is_some())
+                        // A lone hierarchical label turns, whether picked by a plain click or
+                        // selected alone by a box or a modified click.
                         || (self == Self::Rotate
-                            && matches!(app.views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, _))))
+                            && matches!(app.views.active.schematic.hierarchy_target(), Some((crate::hierarchy::Kind::Label, _))))
                         // A group moves as M moves it; it turns unless it holds a sheet symbol,
                         // which has no turned form.
                         || (app.views.active.schematic.selection.len() > 1
@@ -476,7 +478,7 @@ impl Action {
                             .views
                             .active
                             .schematic
-                            .selected_hierarchy
+                            .hierarchy_target()
                             .is_some_and(|(kind, _)| matches!(kind, crate::hierarchy::Kind::Label | crate::hierarchy::Kind::SheetPin)))
             }
             Self::Delete => {
@@ -697,7 +699,13 @@ impl PcbApp {
                     && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus()
                 {
                     self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);
-                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                } else if let Some((kind, id)) = self
+                    .views
+                    .active
+                    .schematic
+                    .selected_hierarchy
+                    // Rotate also takes a label selected alone by a box or a modified click.
+                    .or_else(|| self.views.active.schematic.lone_hierarchy_selection().filter(|_| action == Action::Rotate))
                     && (action == Action::Move || kind == crate::hierarchy::Kind::Label)
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
@@ -761,7 +769,7 @@ impl PcbApp {
                     self.mirror_selected(axis);
                 } else if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus() {
                     self.turn_bus_entry(id, move |direction| direction.mirrored(axis));
-                } else if let Some((kind, id)) = self.views.active.schematic.selected_hierarchy
+                } else if let Some((kind, id)) = self.views.active.schematic.hierarchy_target()
                     && kind != crate::hierarchy::Kind::Sheet
                 {
                     if let Some(source) = self.views.active.input(&self.session) {

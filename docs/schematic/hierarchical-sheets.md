@@ -56,9 +56,10 @@ and the ribbon's **Rotate** and **Mirror** buttons do the same. A label facing u
 or down is unchanged by **X**, and one facing left or right by **Y**. The anchor,
 its wire, the name, the direction and the parent pin stay put. Each change is one
 `schematic.edit_hierarchical_label` with the new `orientation`, so it undoes in one
-step and agents make it the same way. When the label is one member of a multi-item
-selection, the same keys and buttons turn or mirror the whole group instead, as
-described under **Rotate and Mirror** below.
+step and agents make it the same way. A label selected alone by a box or a
+Ctrl/Command click takes the same keys and buttons. When the label is one member of
+a multi-item selection, the same keys and buttons turn or mirror the whole group
+instead, as described under **Rotate and Mirror** below.
 
 **Analyze → ERC**
 (`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol
@@ -96,9 +97,10 @@ edge at the same height, and **Y** moves a pin on the top or bottom edge to the
 opposite edge at the same position along it, each as one
 `schematic.move_sheet_pin` that wires follow, as in a drag; the pin's context menu
 offers the mirror that applies, and the ribbon's **Mirror** buttons act on a selected
-pin. The other mirror leaves the pin in place and names the one to use, **R** leaves
-it in place and says to move it to another edge, and a point held by another pin is
-refused as for any move.
+pin, including one selected alone by a box or a Ctrl/Command click. The other
+mirror leaves the pin in place and names the one to use, **R** leaves it in place
+and says to move it to another edge, and a point held by another pin is refused as
+for any move.
 
 The sheet name sits above its outline. Drag either the body or name to move the
 sheet, preserving the initial grab offset. Click to select it, then drag any of
