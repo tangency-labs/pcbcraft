@@ -1705,13 +1705,12 @@ fn click_wire_start(
     {
         return None;
     }
-    // Clicking a label's ink away from its anchor selects the label (`net_labels::pick`).
-    let on_label_ink = project.net_labels().iter().any(|label| {
-        filters.allows_net_label(label.style)
-            && crate::net_labels::bounds(project, ui.painter(), camera, rect, label).contains(pointer)
-            && camera.screen(label.at, rect).distance(pointer) > 6.
+    // Clicking a label's ink away from its anchor selects the label (`net_labels::pick`). As there,
+    // only the topmost label under the pointer counts: at its own anchor, a click starts a wire.
+    let top_label = project.net_labels().iter().rev().find(|label| {
+        filters.allows_net_label(label.style) && crate::net_labels::bounds(project, ui.painter(), camera, rect, label).contains(pointer)
     });
-    if on_label_ink {
+    if top_label.is_some_and(|label| camera.screen(label.at, rect).distance(pointer) > 6.) {
         return None;
     }
     let anchor = wires::node_at(project, camera, rect, pointer, draft, revision)?;

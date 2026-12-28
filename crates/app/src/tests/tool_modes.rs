@@ -357,6 +357,52 @@ fn w_draws_a_whole_route_like_clicks_and_starts_the_next_one() {
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
+/// Only the topmost label under the pointer decides whether W selects or wires, as for a click:
+/// over the anchor of a newer label placed on an older label's ink, W starts a wire there.
+#[test]
+fn w_over_a_newer_label_anchor_on_older_label_ink_starts_a_wire() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point};
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    let older = json!({"name":"A_LONG_LOCAL_NET_NAME","style":"local","x_nm":0,"y_nm":0,"expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::net_labels::ADD, &older);
+    h.run();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let at = {
+        let project = h.state().session.snapshot().unwrap();
+        let camera = &h.state().views.active.camera;
+        let painter = egui::Painter::new(h.ctx.clone(), egui::LayerId::background(), canvas);
+        let label = &project.net_labels()[0];
+        let ink = crate::net_labels::bounds(&project, &painter, camera, canvas, label);
+        let anchor = camera.screen(label.at, canvas);
+        (-40..=40)
+            .flat_map(|x| (-2..=2).map(move |y| Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM }))
+            .find(|point| {
+                let screen = camera.screen(*point, canvas);
+                ink.contains(screen) && screen.distance(anchor) > 12.
+            })
+            .expect("a grid point on the older label's ink away from its anchor")
+    };
+    let revision = h.state().session.revision();
+    let newer = json!({"name":"B","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision});
+    h.state_mut().run(pcbcraft_engine::net_labels::ADD, &newer);
+    h.run();
+    let project = h.state().session.snapshot().unwrap();
+    assert_eq!(project.net_labels().len(), 2);
+
+    let screen = h.state().views.active.camera.screen(at, canvas);
+    h.hover_at(screen);
+    h.run();
+    h.key_press(Key::W);
+    h.run();
+    assert!(
+        matches!(&h.state().views.active.schematic.tool,
+            Some(Tool::Wire { start: Some(anchor), .. }) if anchor.position(&project) == Some(at)),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
+}
+
 /// A Draw wire press the pane has not consumed is dropped when the pane loses input, so it cannot
 /// start or advance a wire after focus returns.
 #[test]
