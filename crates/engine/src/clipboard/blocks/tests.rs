@@ -2238,7 +2238,7 @@ fn prepared_block_jobs_match_sync_handle_hierarchy_cancel_and_stale_revision() {
 
     // Worker deltas must carry both terminal-to-label and terminal-to-port wires,
     // and preserve the first copy while appending a second child and its fresh IDs.
-    let params = json!({"text":block_text,"x_nm":50*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":prep_dest.revision()});
+    let params = json!({"sheet":prep_root.id(),"text":block_text,"x_nm":50*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":prep_dest.revision()});
     let browser_insert = prep_dest.prepare_insert_block(&params).unwrap().browser_transfer(|| true).unwrap();
     prep_dest.commit_block(browser_insert, false).unwrap();
     let saved = crate::persistence::encode_documents(prep_dest.snapshot().unwrap()).unwrap();

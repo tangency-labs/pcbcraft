@@ -211,6 +211,11 @@ allocating IDs or modifying project state:
   with the cursor, then click to insert or press Esc to cancel. Alternatively,
   **Insert at X/Y** uses the displayed coordinates. Both paths validate the
   final position and insert in one undo step via `schematic.insert_block`.
+- **Command search**: `schematic.capture_block` opens the same save picker or
+  starts a browser download. `schematic.insert_block` with `dry_run: true`
+  opens the editable preview; without it the command inserts directly.
+  Press Esc to cancel preparation. Closing the originating editor window
+  while another remains open discards its pending block search.
 - **Live MCP and Assistant**: open desktop editors expose
   `schematic.capture_block` and `schematic.insert_block` with headless parity.
   Capture, dry-run preview and insert preparation run off the editor thread;
