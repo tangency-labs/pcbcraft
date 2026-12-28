@@ -222,6 +222,8 @@ pub(super) struct Drc {
     result: Option<Ran>,
     /// Presentation only: neither the checker filter nor the navigation cursor sees folds.
     folded: BTreeSet<Kind>,
+    /// Manual disclosure changes are not requests to reframe the selected finding.
+    pub(super) manual_fold: bool,
     fold_board: Option<BoardTarget>,
     /// Fold control widget IDs rendered by this view's active DRC card in its last frame
     /// (two bulk buttons and at most one heading per kind on the page).
@@ -265,6 +267,7 @@ impl Default for Drc {
             page_limit: None,
             result: None,
             folded: BTreeSet::new(),
+            manual_fold: false,
             fold_board: None,
             fold_controls: Vec::new(),
             fold_viewport: None,
@@ -1084,6 +1087,7 @@ impl Drc {
         unit: units::Unit,
         view: crate::ViewId,
     ) -> Action {
+        self.manual_fold = false;
         let previous_fold_controls = std::mem::take(&mut self.fold_controls);
         let previous_fold_viewport = self.fold_viewport.take();
         if !self.open {
@@ -1296,6 +1300,7 @@ impl Drc {
                 // In very short columns put bulk actions below the list so the heading and
                 // first row can still be used without scrolling the containing card.
                 if !compact && group_controls(ui, report, view, &mut self.folded, &mut self.fold_controls) {
+                    self.manual_fold = true;
                     self.reveal = None;
                 }
                 // Manual page turns and new filters start at the first row, even after
@@ -1332,6 +1337,7 @@ impl Drc {
                         let heading = controls::disclosure_heading(ui, handle, &title, open);
                         self.fold_controls.push(heading.id);
                         if heading.clicked() {
+                            self.manual_fold = true;
                             self.reveal = None;
                             if !self.folded.remove(&kind) {
                                 self.folded.insert(kind);
@@ -1353,14 +1359,16 @@ impl Drc {
                                 .inner;
                             automation::publish(ui, &row, handle);
                             if scroll_to == Some(index) {
-                                row.scroll_to_me(Some(egui::Align::Center));
+                                // Settle both nested viewports without spending the correction
+                                // passes waiting for time-based scroll animations.
+                                row.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
                                 target_row = Some(row.rect);
                             } else if let Some(reveal) = post_reveal
                                 && reveal.index == index
                                 && self.reveal.is_some()
                             {
                                 if reveal.scroll_inner {
-                                    row.scroll_to_me(Some(egui::Align::Center));
+                                    row.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
                                 }
                                 target_row = Some(row.rect);
                             }
@@ -1403,7 +1411,7 @@ impl Drc {
                         let inner_fits = shown.inner_rect.height() <= outer_clip.height() + 0.5;
                         let target = if inner_fits || !vertically_visible(row_rect, shown.inner_rect) { shown.inner_rect } else { row_rect };
                         if !vertically_visible(target, outer_clip) {
-                            ui.scroll_to_rect(target, Some(egui::Align::Center));
+                            ui.scroll_to_rect_animation(target, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
                         }
                     }
                 } else if let Some(mut reveal) = self.reveal {
@@ -1420,7 +1428,7 @@ impl Drc {
                             reveal.scroll_inner = !inner_ok && outer_aligned;
                             let target = if inner_fits || !inner_ok { shown.inner_rect } else { row_rect };
                             if !vertically_visible(target, outer_clip) {
-                                ui.scroll_to_rect(target, Some(egui::Align::Center));
+                                ui.scroll_to_rect_animation(target, Some(egui::Align::Center), egui::style::ScrollAnimation::none());
                             }
                             if reveal.remaining > 1 {
                                 reveal.remaining -= 1;
@@ -1435,6 +1443,7 @@ impl Drc {
                     }
                 }
                 if compact && group_controls(ui, report, view, &mut self.folded, &mut self.fold_controls) {
+                    self.manual_fold = true;
                     self.reveal = None;
                 }
                 if short {

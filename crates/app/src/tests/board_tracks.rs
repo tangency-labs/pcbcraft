@@ -3735,6 +3735,23 @@ fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
     assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
     assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_none());
     click(&mut h, "Expand all");
+    // A disclosure on the continuation page folds the same kind back on page one,
+    // without folding the other kind here or changing the off-page bulk choice.
+    click(&mut h, second);
+    let assert_mixed = |h: &Harness<'_, PcbApp>| {
+        assert!(h.query_by_label(second).is_some());
+        assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+        assert!(h.query_by_label_contains("Unconnected · Unrouted connection").is_some());
+    };
+    assert_mixed(&h);
+    click(&mut h, "Previous page");
+    finish_drc(&mut h);
+    assert!(h.query_by_label(first).is_some());
+    assert_eq!(h.get_all_by_label_contains("Track width ·").count(), 1);
+    click(&mut h, "Next page");
+    finish_drc(&mut h);
+    assert_mixed(&h);
+    click(&mut h, second);
     click(&mut h, "Next page");
     finish_drc(&mut h);
     assert!(h.query_by_label_contains("No outline · The board").is_some());
@@ -3770,6 +3787,93 @@ fn drc_groups_split_pages_bulk_folds_and_bidirectional_navigation() {
                 }
             }
         }
+    }
+}
+
+/// The largest clear area extends below this short right dock. Its moving bottom edge
+/// must change the area available to Fit without undoing the user's pan or zoom.
+#[test]
+fn drc_groups_keep_the_board_camera_when_the_dock_shrinks() {
+    let mut h = routable();
+    h.set_size(egui::vec2(700., 1160.));
+    let app = h.state_mut();
+    app.browser.open = false;
+    app.views.active.board.layers_panel_hidden = true;
+    app.views.active.board.properties_panel_hidden = true;
+    app.views.active.board.drc.panel.set_position(pcbcraft_chrome::workspace::panels::Position::Right, None);
+    app.run_drc();
+    finish_drc(&mut h);
+    h.key_press(Key::F3);
+    h.run();
+    let camera = &mut h.state_mut().views.active.camera;
+    camera.zoom_step(-2);
+    camera.center_on(Point { x_nm: 60_000_000, y_nm: 60_000_000 });
+    h.run();
+    let panned = h.state().views.active.camera.saved_state();
+    let heading = "Unconnected · Error · 1 match";
+    for control in [heading, heading, "Collapse all", "Expand all"] {
+        let previous = h.state().views.active.board.drc.uncovered;
+        click(&mut h, control);
+        let view = &h.state().views.active;
+        assert_eq!(view.board.drc.focused(), Some(0));
+        assert_ne!(view.board.drc.uncovered, previous, "{control}: expected a change in clear area");
+        assert_eq!(view.camera.saved_state(), panned, "{control}");
+    }
+}
+
+/// A 60 Hz frame is shorter than either scroll animation. Start with the card at its
+/// bottom and check the complete row against both the list and the containing card.
+#[test]
+fn drc_groups_reveal_from_the_bottom_of_a_short_strip_at_60_hz() {
+    let mut h = Harness::builder()
+        .with_step_dt(1. / 60.)
+        .with_max_steps(64)
+        .with_size(egui::vec2(1400., 900.))
+        .build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), PcbApp::default());
+    h.run();
+    h.state_mut().preferences.panel_style = pcbcraft_chrome::workspace::PanelStyle::Compact;
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let layer = layer_named(&h, "Top");
+    for i in 0..6 {
+        let points = [20_000_000, 25_000_000].map(|y_nm| Point { x_nm: 10_000_000 + i * 2_000_000, y_nm });
+        let revision = h.state().session.revision();
+        h.state_mut().run(engine::ADD_TRACKS, &json!({"layer":layer,"width_nm":50_000+i*1000,"points":points,"expected_revision":revision}));
+    }
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.set_size(egui::vec2(620., 580.));
+    h.state_mut().run_drc();
+    finish_drc(&mut h);
+    h.run();
+    let height = h.state().views.active.board.drc.canvas.height();
+    h.set_size(egui::vec2(620., 580. + 380. - height));
+    h.run();
+    let card = h.state().views.active.board.drc.rect;
+    assert!((card.height() - 228.).abs() < 2., "{card:?}");
+    let next_top = h.get_by_label("Next").rect().top();
+    click(&mut h, "Finding filters");
+    for (modifiers, index) in [(Modifiers::NONE, 0), (Modifiers::SHIFT, 6), (Modifiers::SHIFT, 5)] {
+        click(&mut h, "Collapse all");
+        h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Kind").scroll_to_me();
+        h.run();
+        assert!(h.get_by_label("Next").rect().top() < next_top - 10., "expected scrolled-down card");
+        h.key_press_modifiers(modifiers, Key::F3);
+        h.run();
+        let drc = &h.state().views.active.board.drc;
+        assert_eq!(drc.focused(), Some(index));
+        let row = &drc.report().unwrap().violations[index];
+        let text = format!("{} · {}", crate::board_drc::label(row.kind), row.message);
+        let rect = h.get_by_label(&text).rect();
+        assert!(card.contains_rect(rect), "{text}: {rect:?} outside {card:?}");
+        assert!(
+            h.output().shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(label) if label.galley.text() == text && shape.clip_rect.contains_rect(rect))
+            }),
+            "{text}: {rect:?} clipped inside the list"
+        );
     }
 }
 
