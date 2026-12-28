@@ -12,6 +12,7 @@
   - [Hierarchical sheets](../schematic/hierarchical-sheets.md)
   - [Reusable schematic blocks](../schematic/reusable-blocks.md)
   - [No-connect markers](../schematic/no-connect-markers.md)
+  - [Power tree](../schematic/power-tree.md)
   - [Text notes](../schematic/sheet-text.md)
   - [Lines and rectangles](../schematic/sheet-graphics.md)
   - [Simulation](../schematic/simulation.md)

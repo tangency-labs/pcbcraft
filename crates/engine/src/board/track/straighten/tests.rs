@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     board::{
+        arc::{Direction, SET_ARCS},
         power::tests::command::drop_command::net_pads,
         track::tests::{copper_layers, routed_fixture, view},
     },
@@ -649,5 +650,84 @@ fn a_route_holding_back_an_unprojected_zone_stays() {
         assert_eq!((&report["changed"], segments(&s)), (&json!(false), before), "{report}");
         assert_eq!(report["skipped"][0]["reason"], "divides_zone", "{report}");
         assert!(joined(&s), "refill still joins the lower-priority vias (pair={use_pair_rule})");
+    }
+}
+
+/// A quarter circle on front copper around `center`, straight below its start. It leaves
+/// (20, 40) mm to the right and turns down to `end`.
+fn quarter_arc(s: &mut Session, center: Point, end: Point) -> ArcTrack {
+    let arc = ArcTrack {
+        id: Uuid::from_u128(0xa1),
+        layer: copper_layers(s)[0],
+        width_nm: DEFAULT_WIDTH_NM,
+        center,
+        start: p(20, 40),
+        end,
+        direction: Direction::Clockwise,
+    };
+    let board = view(s).target.board;
+    run(s, SET_ARCS, json!({"board":board,"arcs":[arc]}));
+    arc
+}
+
+/// Whether every straight track is in the copper island of the circular track.
+fn joined_to_arc(s: &Session, arc: &ArcTrack) -> bool {
+    let copper = view(s).copper().unwrap();
+    view(s).tracks().iter().all(|track| copper.tracks[&track.id] == copper.arcs[&arc.id])
+}
+
+/// A route that ends on the end of a circular track loses its detour like one that ends on a
+/// straight track: the new segment ends on the same point, the arc stays as it is, and a second
+/// run finds nothing more.
+#[test]
+fn a_detour_that_ends_on_a_circular_track_keeps_that_contact() {
+    for (points, straight) in [
+        (vec![p(14, 34), p(20, 34), p(20, 40)], [(14 * MM, 34 * MM), (20 * MM, 40 * MM)]),
+        (vec![p(0, 40), p(0, 46), p(20, 46), p(20, 40)], [(0, 40 * MM), (20 * MM, 40 * MM)]),
+    ] {
+        let mut s = routed_fixture();
+        let tracks = route(&mut s, &points);
+        let arc = quarter_arc(&mut s, p(20, 45), p(25, 45));
+        assert!(joined_to_arc(&s, &arc));
+        let clear = conflicts(&s);
+        let report = straighten(&mut s, &tracks);
+        assert_eq!((&report["changed"], &report["skipped"]), (&json!(true), &json!([])), "{report}");
+        assert_eq!(segments(&s), [straight].into(), "{report}");
+        assert_eq!(view(&s).arc_tracks(), std::slice::from_ref(&arc));
+        assert!(joined_to_arc(&s, &arc));
+        assert_eq!(conflicts(&s), clear);
+        let left = [view(&s).tracks()[0].id];
+        assert_eq!(straighten(&mut s, &left)["changed"], false);
+    }
+}
+
+/// A shortcut may meet a circular track only on the end that the route already held, and only
+/// when it leaves that end openly and meets the arc nowhere else. Each of these routes has one
+/// shorter path, which would make a contact that was not there, so the route stays as it is.
+#[test]
+fn a_shortcut_adds_no_contact_to_a_circular_track() {
+    // The point of the arc's centerline halfway along, to the nanometre.
+    let halfway = Point { x_nm: 23_535_534, y_nm: 41_464_466 };
+    let from = |at: Point, x_nm: i64, y_nm: i64| Point { x_nm: at.x_nm + x_nm, y_nm: at.y_nm + y_nm };
+    let wide = (p(20, 45), p(25, 45));
+    // An arc smaller than its own width: a track along its start covers it from end to end.
+    let tight = (from(p(20, 40), 0, MM / 10), from(p(20, 40), MM / 10, MM / 10));
+    // An arc narrower than a track: a track straight down from its start passes its other end.
+    let small = (from(p(20, 40), 0, MM / 5), from(p(20, 40), MM / 5, MM / 5));
+    for (why, points, (center, end)) in [
+        ("the straight line would run along the start of the arc", vec![p(20, 40), p(24, 36), p(28, 40)], wide),
+        ("the straight line would cover the whole arc", vec![p(20, 40), p(24, 36), p(28, 40)], tight),
+        ("the diagonal would cross the other end of the arc", vec![p(20, 40), p(20, 50), p(30, 50)], wide),
+        ("the straight line would touch the other end of a small arc", vec![p(20, 40), p(17, 43), p(20, 46)], small),
+        ("a contact partway along the arc has no end to hold it", vec![halfway, from(halfway, 0, -3 * MM), from(halfway, 6 * MM, -3 * MM)], wide),
+    ] {
+        let mut s = routed_fixture();
+        let tracks = route(&mut s, &points);
+        let arc = quarter_arc(&mut s, center, end);
+        assert!(joined_to_arc(&s, &arc), "{why}");
+        let before = (segments(&s), encode_documents(s.snapshot().unwrap()).unwrap());
+        let report = straighten(&mut s, &tracks);
+        assert_eq!(report["changed"], false, "{why}: {report}");
+        assert_eq!((segments(&s), encode_documents(s.snapshot().unwrap()).unwrap()), before, "{why}");
     }
 }
