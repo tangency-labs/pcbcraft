@@ -969,10 +969,7 @@ impl PcbApp {
             (Dialog::CommandSearch(search), PendingJobKind::Search { .. }) => search.block_generation == generation,
             _ => false,
         };
-        owns_dialog
-            && ctx.input(|input| {
-                input.key_pressed(Key::Escape) || input.pointer.primary_released() || input.pointer.any_click()
-            })
+        owns_dialog && ctx.input(|input| input.key_pressed(Key::Escape) || input.pointer.primary_released() || input.pointer.any_click())
     }
 
     /// Adopt completed off-thread GUI capture, preview, or insert-commit `BlockJob`s through
