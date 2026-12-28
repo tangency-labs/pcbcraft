@@ -8,7 +8,8 @@ export function hasSnapshot() {
 }
 
 // STEP imports in flight: two unless a diagnostic page sets
-// `globalThis.pcbcraftBoardProbe = {imports, report}` with a limit from 1 to 8.
+// `globalThis.pcbcraftBoardProbe = {imports, report, failed}` with a limit from 1 to 8.
+// `report` gets each populated board, `failed` the reason when a preview stops without one.
 // The editor's look-ahead and the import lanes follow the same number.
 export function stepImports(value) {
     const limit = Math.trunc(Number(value));
@@ -96,7 +97,10 @@ export async function buildBoard(module, project, options, publish) {
         // A kernel trap must never poison another request or discard a usable board.
         stop();
         // The pane shows text. An Error object from a blocked worker has no text form there.
-        if (!bare) throw typeof error === 'string' ? error : String(error?.message ?? error);
+        const reason = typeof error === 'string' ? error : String(error?.message ?? error);
+        // A diagnostic must never cost the user the board.
+        try { probe?.failed?.(reason); } catch {}
+        if (!bare) throw reason;
         console.warn('Component preview unavailable', error);
         bare[0][7] = 1;
         return bare;

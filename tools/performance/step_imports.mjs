@@ -9,7 +9,7 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
 import {createServer} from 'node:http';
-import {lstat, mkdtemp, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile} from 'node:fs/promises';
+import {access, constants, lstat, mkdtemp, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -354,10 +354,11 @@ export async function treePssMb(root, proc = '/proc') {
 // Installed before the page's own scripts. Reading `imports` is how the viewer starts a
 // build, so the getter records when each request begins.
 export const PAGE_PROBE = limit => `(() => {
-    const state = globalThis.__stepImports = {requests: [], reports: [], frames: []};
+    const state = globalThis.__stepImports = {requests: [], reports: [], failures: [], frames: []};
     globalThis.pcbcraftBoardProbe = {
         get imports() { state.requests.push(performance.now()); return ${limit}; },
         report(report) { state.reports.push({...report, at: performance.now()}); },
+        failed(reason) { state.failures.push(String(reason)); },
     };
     const frame = at => { state.frames.push(at); if (state.frames.length > 100000) state.frames.shift(); requestAnimationFrame(frame); };
     requestAnimationFrame(frame);
@@ -520,7 +521,11 @@ export class Editor {
                 pressed = [x, y];
                 await this.mouse('mousePressed', pressed, 1);
             }
-            for (let step = 0; !(await this.evaluate(`__stepImports.reports.length > ${index}`)); step++) {
+            for (let step = 0; ; step++) {
+                // The viewer can keep a bare board and give up on the populated one: no report follows.
+                const state = await this.evaluate(`__stepImports.failures[0] ?? __stepImports.reports.length > ${index}`);
+                if (state === true) break;
+                if (typeof state === 'string') throw new Error(`the viewer stopped the preview: ${state}`);
                 if (Date.now() > deadline) throw new Error('timed out waiting for the populated board');
                 if (pressed) await this.mouse('mouseMoved', [pressed[0] + 120 * Math.sin(step / 10), pressed[1] + 40 * Math.cos(step / 10)], 1);
                 await sleep(16);
@@ -727,6 +732,17 @@ async function reached(file) {
     return [...entries, at];
 }
 
+/// The program a bare `name` starts: the first file of that name that can be run in the
+/// folders of `lookup`, as the system looks it up. An empty folder name is the current folder.
+/// shortcut: no Windows extension list, add it when the benchmark runs there.
+async function onPath(name, lookup) {
+    for (const folder of (lookup ?? '').split(path.delimiter)) {
+        const file = path.join(folder || '.', name);
+        if (await access(file, constants.X_OK).then(() => stat(file)).then(info => info.isFile(), () => false)) return file;
+    }
+    fail(`--chrome ${name} is not on PATH`);
+}
+
 /// What makes two names one entry: the name without its letter case and Unicode form, which
 /// some file systems ignore, and the entry on disk when there is one (a hard link is one too).
 /// shortcut: names that differ only in case are refused on every file system, upgrade when a
@@ -744,11 +760,11 @@ const same = (a, b) => a.name === b.name || (a.disk !== null && a.disk === b.dis
 /// checked here is what the run reads and writes. Refused: a fixture or an output inside the
 /// served folder, which the loopback server gives to any local client whatever the file's
 /// permissions; the two reports at one place; a report or a picture at the place of an
-/// input (a fixture, the `--clicks` file, the browser), which is the name it is given by,
+/// input (a fixture, the `--clicks` file, the browser, the two folders), which is the name it is given by,
 /// each link on the way and the file they lead to; a report at the place of a picture; and
 /// any path that cannot be examined. Two names are one place as `entry` defines it. A report and a picture
 /// are checked as the entry they replace, the screenshot folder as what its path leads to.
-export async function locate(options) {
+export async function locate(options, lookup = process.env.PATH) {
     const dist = await realpath(options.dist);
     const inside = file => file === dist || file.startsWith(dist + path.sep);
     const refuse = (flag, given, file) => {
@@ -773,8 +789,13 @@ export async function locate(options) {
         await reserve('--board', board.file, 'a --board artifact');
     }
     if (options.clicks) await reserve('--clicks', options.clicks, 'the --clicks file');
-    if (options.chrome) await reserve('--chrome', options.chrome, 'the --chrome program');
-    const located = {...options, dist, boards, out: refuse('--out', options.out, await placed('--out', options.out, true))};
+    // A bare name is looked up once, here: the program that is reserved is the one that starts.
+    const chrome = options.chrome && !/[\\/]/.test(options.chrome) ? await onPath(options.chrome, lookup) : options.chrome;
+    if (chrome) await reserve('--chrome', chrome, 'the --chrome program');
+    // A report at a link that stands for a folder leaves a file where the next run needs the folder.
+    await reserve('--dist', options.dist, 'the --dist folder');
+    if (options.screenshots) await reserve('--screenshots', options.screenshots, 'the --screenshots folder');
+    const located = {...options, dist, boards, chrome, out: refuse('--out', options.out, await placed('--out', options.out, true))};
     if (options.markdown) located.markdown = refuse('--markdown', options.markdown, await placed('--markdown', options.markdown, true));
     if (options.screenshots) located.screenshots = refuse('--screenshots', options.screenshots, await placed('--screenshots', options.screenshots));
     const reports = {};

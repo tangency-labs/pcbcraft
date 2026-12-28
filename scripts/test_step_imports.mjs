@@ -7,8 +7,9 @@ import {connect, createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import vm from 'node:vm';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, cleaned, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
+import {CLICKS, Devtools, Editor, PAGE_PROBE, boards, check, cleaned, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -233,6 +234,31 @@ test('memory sampling covers the action that starts a build and always stops', a
     reports = 1;
     await assert.rejects(editor.build(0, 1, async () => null, {orbit: true}), /release refused/);
     await stopped();
+});
+
+test('a preview the viewer gives up on ends the phase at once with the viewer\'s reason', async () => {
+    // The page's probe keeps what the viewer reports.
+    const page = {performance, requestAnimationFrame() {}};
+    vm.runInNewContext(PAGE_PROBE(4), page);
+    assert.equal(page.pcbcraftBoardProbe.imports, 4);
+    page.pcbcraftBoardProbe.failed('Board preview timed out.');
+    assert.deepEqual([page.__stepImports.requests.length, [...page.__stepImports.failures], page.__stepImports.reports.length], [1, ['Board preview timed out.'], 0]);
+
+    const editor = new Editor(null, 'session', {timeoutMs: 5000}, {...CLICKS});
+    const events = [];
+    editor.memory = async () => 100;
+    editor.mouse = async type => { events.push(type); };
+    let polls = 0;
+    editor.evaluate = async expression => {
+        assert.match(expression, /failures\[0\]/);
+        return ++polls > 3 ? vm.runInNewContext(expression.replaceAll('__stepImports', 'state'), {state: page.__stepImports}) : false;
+    };
+    const started = Date.now();
+    await assert.rejects(editor.build(0, 1, async () => 4, {orbit: true}), /^Error: the viewer stopped the preview: Board preview timed out\.$/);
+    assert.ok(Date.now() - started < 2500, 'the phase must not wait for its own timeout');
+    assert.equal(events.at(-1), 'mouseReleased');
+    // A report still ends the phase when no failure was recorded.
+    assert.equal(vm.runInNewContext('state.failures[0] ?? state.reports.length > 0', {state: {failures: [], reports: [{}]}}), true);
 });
 
 test('memory read only after the request gives a peak but no baseline', async () => {
@@ -514,6 +540,40 @@ test('no output takes the place of an input, a link on the way to it, or another
     assert.deepEqual([await readlink(path.join(top, 'alias.json')), await readlink(path.join(top, 'middle.json')), await readlink(path.join(top, 'folder'))],
         ['middle.json', path.join('folder', 'a.json'), kept]);
     assert.equal(await readFile(path.join(top, 'clicks-link.json'), 'utf8'), '{}');
+});
+
+test('the browser is found once the way it is started, and the links to the folders are inputs', async t => {
+    const top = await realpath(await scratch(t));
+    const dist = path.join(top, 'web'), shots = path.join(top, 'shots'), bin = path.join(top, 'bin'), plain = path.join(top, 'plain');
+    for (const folder of [dist, shots, bin, plain, path.join(top, 'kept')]) await mkdir(folder);
+    await writeFile(path.join(top, 'a.json'), 'fixture');
+    await writeFile(path.join(top, 'kept', 'chrome'), 'program', {mode: 0o755});
+    await symlink(path.join(top, 'kept', 'chrome'), path.join(bin, 'chromium'));
+    // Earlier on the search path: a file of that name that cannot be run, and a folder.
+    await writeFile(path.join(plain, 'chromium'), 'notes', {mode: 0o644});
+    await mkdir(path.join(top, 'folders', 'chromium'), {recursive: true});
+    await symlink(dist, path.join(top, 'served'));
+    await symlink(shots, path.join(top, 'pictures'));
+    const search = [plain, path.join(top, 'folders'), path.join(top, 'missing'), bin].join(path.delimiter);
+    const options = (extra = {}) => ({dist: path.join(top, 'served'), out: path.join(top, 'r.json'), imports: [2], trials: 1, screenshots: path.join(top, 'pictures'),
+        chrome: 'chromium', boards: [{name: 'a', file: path.join(top, 'a.json')}], ...extra});
+    // A bare name is the first program of that name on the search path, and that is what starts.
+    assert.equal((await locate(options(), search)).chrome, path.join(bin, 'chromium'));
+    assert.equal((await locate(options({chrome: path.join(top, 'kept', 'chrome')}), search)).chrome, path.join(top, 'kept', 'chrome'));
+    assert.equal((await locate(options({chrome: path.join(top, 'not', 'there')}), search)).chrome, path.join(top, 'not', 'there'));
+    const refused = [
+        [{out: path.join(bin, 'chromium')}, /--out .* is also the --chrome program/],
+        [{markdown: path.join(top, 'kept', 'chrome')}, /--markdown .* is also the --chrome program/],
+        [{chrome: 'chromium-nowhere'}, /--chrome chromium-nowhere is not on PATH/],
+        // A report at a link that stands for a folder would leave a file where the next run needs the folder.
+        [{out: path.join(top, 'served')}, /--out .* is also the --dist folder/],
+        [{markdown: path.join(top, 'pictures')}, /--markdown .* is also the --screenshots folder/],
+        [{out: path.join(top, 'PICTURES')}, /--out .* is also the --screenshots folder/],
+        [{screenshots: path.join(top, 'new'), out: path.join(top, 'new')}, /--out .* is also the --screenshots folder/],
+    ];
+    for (const [extra, message] of refused) await assert.rejects(locate(options(extra), search), message, JSON.stringify(extra));
+    assert.deepEqual([await readlink(path.join(top, 'served')), await readlink(path.join(top, 'pictures')), await readlink(path.join(bin, 'chromium'))],
+        [dist, shots, path.join(top, 'kept', 'chrome')]);
 });
 
 test('a failed cleanup is the error only when the work itself succeeded', async t => {

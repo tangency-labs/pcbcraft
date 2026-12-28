@@ -268,3 +268,50 @@ test('a probe keeps a blocked worker readable and reports only the board that co
     assert.deepEqual(reports.map(report => [report.imports, report.project_bytes]), [[4, 2]]);
     t.mock.timers.tick(60000);
 });
+
+test('a probe is told why a preview stopped, and the viewer answers as it does without one', async t => {
+    const {buildBoard} = await import('../crates/app/src/render_workspace/browser.mjs?failed-probe');
+    const base = 'https://pcbcraft.invalid/app';
+    globalThis.document = {querySelectorAll: selector => [
+        {href: base + (selector.includes('application/wasm') ? '_bg.wasm' : '.js')},
+    ]};
+    let current;
+    globalThis.Worker = class {
+        constructor() { current = this; }
+        postMessage() {}
+        terminate() {}
+    };
+    t.after(() => { delete globalThis.document; delete globalThis.Worker; delete globalThis.pcbcraftBoardProbe; });
+    t.mock.method(console, 'warn', () => {});
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const reports = [], failures = [];
+    globalThis.pcbcraftBoardProbe = {imports: 2, report: report => reports.push(report), failed: reason => failures.push(reason)};
+    const start = () => buildBoard(null, new Uint8Array([1]), '{}', () => {});
+
+    // The bare board arrived, the populated one did not: the pane keeps the bare board.
+    const slow = start();
+    const bare = [new Float64Array(9), new Uint8Array([42])];
+    current.onmessage({data: {partial: bare}});
+    t.mock.timers.tick(60000);
+    assert.equal(await slow, bare);
+    assert.equal(bare[0][7], 1);
+    assert.deepEqual([reports, failures], [[], ['Board preview timed out.']]);
+
+    // No board at all: the pane shows the reason, and the probe has it too.
+    const trapped = start();
+    current.onerror({message: 'kernel trap'});
+    assert.equal(await trapped.catch(reason => reason), 'kernel trap');
+    assert.deepEqual(failures, ['Board preview timed out.', 'kernel trap']);
+
+    // A probe that throws costs nothing.
+    globalThis.pcbcraftBoardProbe = {imports: 2, failed() { throw new Error('probe failed'); }};
+    const again = start();
+    const second = [new Float64Array(9), new Uint8Array([7])];
+    current.onmessage({data: {partial: second}});
+    current.onerror({message: 'kernel trap'});
+    assert.equal(await again, second);
+    const none = start();
+    current.onerror({message: 'kernel trap'});
+    assert.equal(await none.catch(reason => reason), 'kernel trap');
+    t.mock.timers.tick(60000);
+});

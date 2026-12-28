@@ -1078,6 +1078,10 @@ triangle budget, and the import counts: mesh cache hits, imports run, the most
 running at once and those still running. Without the probe the viewer does
 none of this.
 
+When a preview stops without a populated board (the 60 second limit, or a
+worker that fails), the viewer calls the optional `failed` of the probe with
+the reason as text. What the pane shows does not change.
+
 Build the web package and the harness, then generate both boards once and keep
 their files. `distinct-3d-v1` is the populated eight-layer board with twelve
 parts, each bound to its own generated STEP model of 128 solids, so a first
@@ -1105,7 +1109,10 @@ only that place. A report is checked as the entry it replaces, so a link at a
 report's name is replaced and never followed. `--out` and `--markdown` must be
 two different files. Neither may be an input of the run: a `--board` artifact,
 the `--clicks` file or the `--chrome` program, each as the name you give, every
-link on the way and the file they lead to. Neither may be one of the pictures the run can write in the
+link on the way and the file they lead to. A `--chrome` name without a folder
+is looked up on `PATH` once, and that program is the one checked and started.
+The same holds for the names and links that lead to the `--dist` and
+`--screenshots` folders. Neither may be one of the pictures the run can write in the
 `--screenshots` folder (`<board>-limit<N>-cold.png`, `-layer-off.png`,
 `-warm.png` and `failed-<board>-limit<N>-trial<T>.png`), and no picture may be
 an input. Two names are one file here when they differ only in letter case or
@@ -1196,7 +1203,9 @@ Read the results with these limits in mind:
 - Process memory includes the browser itself. Compare the difference a phase
   adds between limits, on the same machine.
 - The viewer stops a preview after 60 seconds. A machine that cannot build
-  `populated-3d-v1` in that time shows the viewer's own failure message and the
-  run stops with a screenshot. Record that as the result, and measure repeated
+  `populated-3d-v1` in that time keeps the board without components, and the
+  pane shows no message. The viewer tells the probe why it stopped, and the run
+  stops at once with that reason (`the viewer stopped the preview: Board preview
+  timed out.`) and a screenshot of the bare board. Record that as the result, and measure repeated
   placements there with `populated-3d-small-v1` (16 placements of the same two
   models).
