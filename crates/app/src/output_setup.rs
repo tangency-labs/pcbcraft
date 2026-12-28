@@ -671,12 +671,24 @@ impl PcbApp {
         }
         self.file_notice = None;
         let saved = draft.saved_recipe(content);
-        let params = match saved {
-            _ if draft.neutral_net_names => json!({"board": draft.board.board, "configuration": content, "neutral_net_names": true}),
-            Some(recipe) => json!({"board": draft.board.board, "recipe": recipe}),
-            None => json!({"board": draft.board.board, "configuration": content}),
+        let archive = match saved {
+            Some(recipe) if draft.neutral_net_names => self
+                .session
+                .export_fabrication_recipe_archive(&json!({"board": draft.board.board, "recipe": recipe}), true)
+                .map_err(|error| error.to_string())?,
+            Some(recipe) => self
+                .session
+                .export_fabrication_archive(&json!({"board": draft.board.board, "recipe": recipe}))
+                .map_err(|error| error.to_string())?,
+            None => {
+                let params = if draft.neutral_net_names {
+                    json!({"board": draft.board.board, "configuration": content, "neutral_net_names": true})
+                } else {
+                    json!({"board": draft.board.board, "configuration": content})
+                };
+                self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?
+            }
         };
-        let archive = self.session.export_fabrication_archive(&params).map_err(|error| error.to_string())?;
         let source = board_outputs::Source { board: draft.board, opening: draft.opening, kind: board_outputs::Kind::Fabrication };
         let directory = self.files.project_directory(&self.session).map(std::path::Path::to_owned);
         self.fabrication_exports.start(ctx, source, archive_name(&content.file_stem), archive, directory, draft.open_in_viewer)?;

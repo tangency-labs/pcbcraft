@@ -2197,6 +2197,17 @@ impl Session {
         captured.into_archive()
     }
 
+    /// Capture and run one saved output recipe as a ZIP archive with an optional non-persisted
+    /// one-off net-name replacement for interactive Output Setup exports. Preserves the captured
+    /// recipe's snapshot headers and provenance without altering public recipe command validation.
+    pub fn export_fabrication_recipe_archive(&self, params: &Value, neutral_net_names: bool) -> Result<Archive, CommandError> {
+        let recipe =
+            requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
+        self.generate_fabrication_recipe_with_neutral(params, recipe, false, neutral_net_names)?
+            .into_archive()
+            .map_err(CommandError::Unavailable)
+    }
+
     /// Capture and run one saved output recipe for the addressed board without editing or pouring
     /// missing copper zones. Interactive hosts call this from the UI, so a pending zone fill is
     /// refused and left to the host's Pour copper job.
@@ -2210,6 +2221,16 @@ impl Session {
     /// read-only session, a zone fill not yet calculated is poured in memory before the capture,
     /// as [`Self::fabrication`] does for a supplied configuration.
     fn generate_fabrication_recipe(&self, params: &Value, recipe: Uuid, pour_missing: bool) -> Result<GeneratedRun, CommandError> {
+        self.generate_fabrication_recipe_with_neutral(params, recipe, pour_missing, false)
+    }
+
+    fn generate_fabrication_recipe_with_neutral(
+        &self,
+        params: &Value,
+        recipe: Uuid,
+        pour_missing: bool,
+        neutral_net_names: bool,
+    ) -> Result<GeneratedRun, CommandError> {
         let project = self.open_project()?;
         let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         if pour_missing {
@@ -2222,7 +2243,7 @@ impl Session {
         if capture.target() != target {
             return Err(CommandError::InvalidParams("The output recipe belongs to a different board.".into()));
         }
-        capture.generate_for_variant(project.selected_variant(params)?).map_err(CommandError::Unavailable)
+        capture.generate_for_variant(project.selected_variant(params)?, neutral_net_names).map_err(CommandError::Unavailable)
     }
 
     /// An inline output configuration can select the board, but cannot override an explicit board ID.
