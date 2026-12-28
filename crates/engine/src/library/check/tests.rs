@@ -2039,6 +2039,8 @@ fn paste_coverage_skips_contacting_mounting_paste_text_and_keeps_controls() {
     // Placement-dependent mounting paste text cannot prove separation at library check time.
     doc["layer_artwork"] = json!([text(LocalSide::Mounting, 4_000_000, Content::Reference)]);
     assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 0);
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 5_000_000, Content::Literal { value: "${P}".into() })]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 0);
 }
 
 #[test]

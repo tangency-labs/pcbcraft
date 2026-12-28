@@ -105,6 +105,10 @@ fn separate_paste(footprint: &FootprintCapture, work: &mut Budget) -> Result<Sep
             match &text.content {
                 user_artwork::Content::Literal { value } => {
                     work.charge(64usize.saturating_add(16usize.saturating_mul(value.len())))?;
+                    if crate::parameters::needs_resolution(value) {
+                        unresolved = true;
+                        continue;
+                    }
                 }
                 user_artwork::Content::Reference | user_artwork::Content::Value | user_artwork::Content::Field { .. } => {
                     // Placement or field text resolves after library capture, so it cannot prove separation.
