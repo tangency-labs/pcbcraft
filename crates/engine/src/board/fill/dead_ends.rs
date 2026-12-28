@@ -124,13 +124,16 @@ fn examine(
     if !thermal.gap().covers_box(bounds).map_err(|e| e.to_string())? && !clip(&root, thermal.gap(), Operation::Difference)?.is_empty() {
         return Ok(None);
     }
-    let window = part(EDGE_RESERVE_NM - reach.window, reach.window, reach.window)?;
-    let bounds = window.bounds_nm().ok_or("A thermal spoke has no surroundings.")?;
-    let window = if stock.covers_box(bounds).map_err(|e| e.to_string())? { window } else { clip(stock, &window, Operation::Intersection)? };
-    // Only the cuts that meet the window, so a retry never works on the whole board.
-    let cuts = Cuts::new(meets(cuts, bounds).map(|index| cuts.shapes[index].clone()).collect());
-    let copper = cuts.subtract_zone_clearances(window, canceled)?;
-    let (copper, _) = open_to_width(&copper, rules.min_width_nm, canceled)?;
+    // The copper that the pour leaves in a window, right only `reach.window` inside its edges.
+    let poured = |window: Regions| -> Result<Vec<Regions>, String> {
+        let bounds = window.bounds_nm().ok_or("A thermal spoke has no surroundings.")?;
+        let window = if stock.covers_box(bounds).map_err(|e| e.to_string())? { window } else { clip(stock, &window, Operation::Intersection)? };
+        // Only the cuts that meet the window, so a retry never works on the whole board.
+        let cuts = Cuts::new(meets(cuts, bounds).map(|index| cuts.shapes[index].clone()).collect());
+        let copper = cuts.subtract_zone_clearances(window, canceled)?;
+        Ok(open_to_width(&copper, rules.min_width_nm, canceled)?.0)
+    };
+    let copper = poured(part(EDGE_RESERVE_NM - reach.window, reach.window, reach.window)?)?;
     let probe = part(EDGE_RESERVE_NM, reach.probe, reach.probe)?;
     let own = part(0, reach.fill, reach.fill)?;
     let mut stubs = Vec::new();
@@ -149,11 +152,26 @@ fn examine(
     if stubs.is_empty() {
         return Ok(Some(false));
     }
-    // Without any spoke, the copper where they cross goes too.
-    stubs.push(thermal.crossing()?);
-    for stub in &stubs {
+    let joins_other = |stub: &Regions| -> Result<bool, String> {
         for object in rules.own {
             if island_contacts_copper(stub, object)? && !intersects_copper(thermal.body(), &object.contour, 0)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    for stub in &stubs {
+        if joins_other(stub)? {
+            return Ok(Some(false));
+        }
+    }
+    // Without any spoke, the copper where they cross goes too. What the pour leaves of it is
+    // worked out only if other copper lies there.
+    let crossing = thermal.crossing(0)?;
+    if joins_other(&crossing)? {
+        for island in poured(thermal.crossing(reach.window)?)? {
+            check_cancel(canceled)?;
+            if joins_other(&clip(&island, &crossing, Operation::Intersection)?)? {
                 return Ok(Some(false));
             }
         }

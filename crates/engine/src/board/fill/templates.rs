@@ -256,9 +256,10 @@ impl Thermal {
         &self.gap
     }
 
-    /// The square in which the pad's four spokes cross. A wide spoke makes it larger than the pad.
-    pub(super) fn crossing(&self) -> Result<Regions, String> {
-        let half = self.pad.spokes.half();
+    /// The square in which the pad's four spokes cross, `beyond` larger on every side. A wide
+    /// spoke makes it larger than the pad.
+    pub(super) fn crossing(&self, beyond: i64) -> Result<Regions, String> {
+        let half = self.pad.spokes.half() + beyond;
         self.pad.spokes.along(0, [-half, half], half)
     }
 
@@ -950,15 +951,21 @@ mod tests {
     fn copper_that_only_the_crossing_of_dead_spokes_joins_keeps_it() {
         let memo = Memo::default();
         let pad = rectangle([5_000_000, 5_000_000], [200_000, 200_000]);
-        let stock = Regions::polygon(&[[3_850_000, 3_850_000], [6_150_000, 3_850_000], [6_150_000, 6_150_000], [3_850_000, 6_150_000]]).unwrap();
+        let square = |from: i64, to: i64| Regions::polygon(&[[from, from], [to, from], [to, to], [from, to]]).unwrap();
+        let solid = square(3_850_000, 6_150_000);
+        // The other copper lies in a hole of the pour, or half in a smaller one.
+        let hollow = clip(&solid, &square(5_250_000, 5_450_000), Operation::Difference).unwrap();
+        let nicked = clip(&solid, &square(5_350_000, 5_450_000), Operation::Difference).unwrap();
         let near = rectangle([5_350_000, 5_350_000], [100_000, 100_000]);
-        for (own, kept) in [(vec![&pad, &near], true), (vec![&pad], false)] {
+        for (stock, own, kept) in
+            [(&solid, vec![&pad, &near], true), (&solid, vec![&pad], false), (&hollow, vec![&pad, &near], false), (&nicked, vec![&pad, &near], true)]
+        {
             let thermals = [Thermal::new(&pad, 1_000_000, 1_000_000, 0, &memo).unwrap()];
             let rules = dead_ends::Rules { min_width_nm: 250_000, own: &own };
-            let (cuts, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &rules, &memo, None).unwrap();
+            let (cuts, joined) = thermal_cuts(stock, Vec::new(), &thermals, &rules, &memo, None).unwrap();
             let copper = cuts.subtract(stock.clone(), None).unwrap();
-            assert_eq!(copper.contains([5_250_000, 5_250_000]).unwrap(), Some(kept), "other copper near: {kept}");
-            assert_eq!(joined.counts, [0], "other copper near: {kept}");
+            assert_eq!(copper.contains([5_200_000, 5_200_000]).unwrap(), Some(kept), "other copper joined: {kept}");
+            assert_eq!(joined.counts, [0], "other copper joined: {kept}");
         }
     }
 
