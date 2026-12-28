@@ -285,6 +285,29 @@ fn template_omits_default_drill_and_slot_limits_and_preserves_overrides() {
 }
 
 #[test]
+fn template_enum_fields_require_strings() {
+    let mut template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    template["net_classes"][0]["thermal"] = json!({"thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    let decode = |document: &Value| RuleTemplate::decode(document.to_string().as_bytes());
+    assert_eq!(serde_json::to_value(decode(&template).unwrap()).unwrap(), template);
+    template["net_classes"][0]["thermal"]["connection"] = json!("solid");
+    let layers = "/board/parallel_runs/0/layers";
+    let connection = "/net_classes/0/thermal/connection";
+    for (path, name) in [(layers, "same"), (layers, "neighboring"), (connection, "solid"), (connection, "thermal"), (connection, "none")] {
+        let valid = with(&template, path, json!(name));
+        assert_eq!(serde_json::to_value(decode(&valid).unwrap()).unwrap(), valid);
+        let object = with(&template, path, json!({(name):null}));
+        let error = decode(&object).unwrap_err();
+        assert!(error.contains("string"), "{path}: {error}");
+    }
+    for path in [layers, connection] {
+        for value in [json!(null), json!("unknown"), json!(0), json!(false), json!([])] {
+            assert!(decode(&with(&template, path, value)).is_err(), "{path}");
+        }
+    }
+}
+
+#[test]
 fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     let mut session = source();
     let template = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
@@ -293,6 +316,10 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/board/values/clearance_nm", json!(-1)),
         ("/board/parallel_runs/0/classes", json!([2, null])),
         ("/net_classes/0", json!({"rules":{},"name":"Power"})),
+        ("/net_classes/0", json!({"rules":{},"thermal":["solid"]})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"unknown":1}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"thermal_gap_nm":null}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
         ("/board/hole_spacing", json!({})),
         ("/board/solder_mask", json!({})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
@@ -322,6 +349,37 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     assert!(RuleTemplate::decode(&vec![b' '; MAX_BYTES + 1]).unwrap_err().contains("1 MiB"));
     let bare = empty().execute(EXPORT_TEMPLATE, &json!({})).unwrap();
     assert_eq!(bare["template"], json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]}));
+}
+
+/// A project whose full rule set exceeds 1 MiB (due to UUIDs and names) can still export a
+/// template when the template itself fits within 1 MiB, while ordinary export still refuses it.
+#[test]
+fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
+    let mut session = empty();
+    for index in 0..256 {
+        let name = format!("Net{index}");
+        edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0})).unwrap();
+    }
+    let nets: Vec<Uuid> = session
+        .project()
+        .unwrap()
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, nets::State::Active {}))
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(nets.len(), 256);
+    for index in 0..81 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let export_err = session.execute(EXPORT, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(export_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{export_err}");
+    let reply = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap();
+    let template_bytes = serde_json::to_vec(&reply["template"]).unwrap();
+    let decoded = RuleTemplate::decode(&template_bytes).unwrap();
+    assert!(decoded.encode().unwrap().len() <= MAX_BYTES);
+    assert_eq!(reply["template"]["scoped_rules"].as_array().unwrap().len(), 81);
 }
 
 /// Importing the same file again matches every record and adds no undo step.
