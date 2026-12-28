@@ -368,6 +368,31 @@ impl Outline {
     }
 }
 
+impl crate::board::view::BoardView<'_> {
+    /// The exact planar board material of a Board Outline made of closed drawings, in editor
+    /// nanometres. A circular arc stays an arc, a contour inside board is a cut-out and a contour
+    /// inside a cut-out is board again. Nothing is flattened and the document does not change.
+    ///
+    /// # Errors
+    /// Refuses a board without a closed Board Outline drawing, footprint cut-outs that do not
+    /// fit the outline, an open Board Outline path, contours that cross or touch themselves or
+    /// one another, and contours the planar kernel cannot build.
+    pub fn exact_outline_material(self) -> Result<Regions, String> {
+        let outline = self.outline_edges();
+        outline.check_cutouts()?;
+        if outline.has_open_edges() {
+            return Err("An exact curved board needs closed Board Outline drawings. Join the open paths into closed drawings.".into());
+        }
+        if outline.polygons.is_empty() {
+            return Err("Draw a closed Board Outline before building the exact board material.".into());
+        }
+        if outline.has_ambiguous_contours() || outline.polygons.iter().any(|contour| !contour.is_simple()) {
+            return Err("Board Outline contours cross or touch.".into());
+        }
+        outline.exact_material()
+    }
+}
+
 /// Whether a straight edge penetrates `copper` (at zero clearance) or comes closer than
 /// `clearance_nm` (within [`crate::board::arc::geometry::CONTACT_TOLERANCE_NM`]).
 ///

@@ -272,6 +272,54 @@ fn a_union_holds_both_boxes() {
     assert_eq!(a.union(&b), BoundingBox { min_nm: [-1, -5, 2], max_nm: [10, 7, 9] });
 }
 
+/// Board material is extruded as it is: a 10 mm disc with a 2 mm round opening becomes a body
+/// whose only walls are cylinders of those two radii between two flat caps, and its box is the
+/// true circle's, which no inscribed polygon reaches on every side. A round drill adds its own
+/// cylinder. Empty material and a bad thickness are refused.
+#[test]
+fn board_material_is_extruded_with_its_exact_arcs() {
+    use crate::planar::{Operation, Regions};
+    let disc = Regions::circle([0, 0], 10_000_000).unwrap();
+    let material = disc.boolean(&Regions::circle([1_000_000, 0], 2_000_000).unwrap(), Operation::Difference).unwrap();
+    let body = substrate::build_from_material(&material, &[], &[], &[], &[], 1_600_000).unwrap();
+    let expected = BoundingBox { min_nm: [-5_000_000, -5_000_000, 0], max_nm: [5_000_000, 5_000_000, 1_600_000] };
+    assert!(body.bounding_box().unwrap().max_deviation_nm(&expected) <= 1);
+    /// The radius of every cylindrical surface of a STEP text, in millimetres.
+    fn cylinder_radii_mm(text: &str) -> Vec<f64> {
+        text.lines()
+            .filter(|line| line.contains("=CYLINDRICAL_SURFACE("))
+            .filter_map(|line| line.rsplit(',').next()?.trim_end_matches(");").parse().ok())
+            .collect()
+    }
+    let text = String::from_utf8(write_step("Disc", &[body]).unwrap()).unwrap();
+    let radii = cylinder_radii_mm(&text);
+    assert_eq!(radii.len(), text.matches("=CYLINDRICAL_SURFACE(").count(), "{text}");
+    for expected in [1.0, 5.0] {
+        assert!(radii.iter().any(|radius| (radius - expected).abs() < 1e-9), "{radii:?}");
+    }
+    assert!(radii.len() <= 4 && radii.iter().all(|radius| (radius - 1.0).abs() < 1e-9 || (radius - 5.0).abs() < 1e-9), "{radii:?}");
+    assert_eq!(text.matches("=PLANE(").count(), 2, "{text}");
+    let drilled = substrate::build_from_material(
+        &material,
+        &[substrate::RoundDrill { center: substrate::BoardPoint([-2_000_000, 0]), diameter_nm: 1_000_000 }],
+        &[],
+        &[],
+        &[],
+        1_600_000,
+    )
+    .unwrap();
+    let text = String::from_utf8(write_step("Drilled disc", &[drilled]).unwrap()).unwrap();
+    let drilled_radii = cylinder_radii_mm(&text);
+    assert!(drilled_radii.iter().any(|radius| (radius - 0.5).abs() < 1e-9), "{drilled_radii:?}");
+    assert_eq!(text.matches("=PLANE(").count(), 2, "{text}");
+
+    let empty = disc.boolean(&disc, Operation::Difference).unwrap();
+    let error = substrate::build_from_material(&empty, &[], &[], &[], &[], 1_600_000).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.message().contains("no board material"), "{error}");
+    assert_eq!(substrate::build_from_material(&material, &[], &[], &[], &[], 0).unwrap_err().code(), ErrorCode::InvalidParams);
+}
+
 /// Blocks touching either end of the coordinate range are made with exact boxes, and a point at
 /// either end converts exactly; one nanometre past either end is refused.
 #[test]

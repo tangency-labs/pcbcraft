@@ -42,15 +42,61 @@ pub(crate) fn cuboid(origin: [f64; 3], size: [f64; 3]) -> Result<KernelBody> {
     guard("cuboid", || solidcore_ops::make_box(origin, size).map(|b| KernelBody(b, Default::default())).map_err(|e| ops_error("cuboid", e)))
 }
 
+/// A board point in the kernel's millimetres.
+fn xy(BoardPoint([x, y]): BoardPoint) -> solidcore_record::Vec2 {
+    solidcore_record::Vec2 { x: x as f64 / NM_PER_MM as f64, y: y as f64 / NM_PER_MM as f64 }
+}
+
+/// Extrude planar board material whose boundaries are already exact, after the same drill and
+/// slot subtraction as [`substrate`]. A line becomes a plane and a circular arc a cylinder.
+pub(crate) fn material_substrate(
+    material: &crate::planar::Regions,
+    drills: BTreeSet<RoundDrill>,
+    slots: &[SlotDrill],
+    thickness_nm: i64,
+) -> Result<KernelBody> {
+    guard("build board substrate", || drilled_prism(material.clone().into_profiles(), drills, slots, thickness_nm))
+}
+
+/// Subtract the union of the round drill and slot profiles from `regions` in the XY plane, then
+/// extrude what remains from Z = 0 to the thickness. Material that the openings remove
+/// completely is refused.
+fn drilled_prism(
+    regions: Vec<solidcore_record::Region2>,
+    drills: BTreeSet<RoundDrill>,
+    slots: &[SlotDrill],
+    thickness_nm: i64,
+) -> Result<KernelBody> {
+    use solidcore_ops::{BooleanOp, prism};
+    use solidcore_record::{Loop2, Plane, Region2};
+
+    let mut drills: Vec<_> = drills
+        .into_iter()
+        .map(|d| Region2 { outer: Loop2::circle(xy(d.center), d.diameter_nm as f64 / (2.0 * NM_PER_MM as f64)), holes: Vec::new() })
+        .collect();
+    let slots: BTreeSet<_> = slots.iter().copied().collect();
+    for slot in slots {
+        drills.extend(slot.profile()?.into_profiles());
+    }
+    let remaining = if drills.is_empty() {
+        regions
+    } else {
+        prism::planar_regions_boolean(&regions, &drills, BooleanOp::Subtract, prism::EXTRUDE_TOLERANCE)
+            .map_err(|e| ops_error("subtract board drills", e))?
+    };
+    if remaining.is_empty() {
+        return Err(GeometryError::new(ErrorCode::InvalidParams, "through drills remove all board material"));
+    }
+    prism::extrude_planar_regions(&Plane::XY, &remaining, 0.0, thickness_nm as f64 / NM_PER_MM as f64)
+        .map(|b| KernelBody(b, Default::default()))
+        .map_err(|e| ops_error("extrude board substrate", e))
+}
+
 /// Extrude the resolved material regions after subtracting the union of round drill profiles
 /// in the same XY plane. Keep the circular boundaries analytic until tessellation.
 pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots: &[SlotDrill], thickness_nm: i64) -> Result<KernelBody> {
-    use solidcore_ops::{BooleanOp, prism};
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    use solidcore_record::{Loop2, Region2};
 
-    fn xy(BoardPoint([x, y]): BoardPoint) -> Vec2 {
-        Vec2 { x: x as f64 / NM_PER_MM as f64, y: y as f64 / NM_PER_MM as f64 }
-    }
     /// The kernel's region convention: outer loops counter-clockwise, holes clockwise. Callers
     /// may supply either winding, for example after mirroring Y, so orient each loop exactly.
     fn polygon(points: &[BoardPoint], counter_clockwise: bool) -> Loop2 {
@@ -68,26 +114,7 @@ pub(crate) fn substrate(regions: &[Region], drills: BTreeSet<RoundDrill>, slots:
     guard("build board substrate", || {
         let regions: Vec<_> =
             regions.iter().map(|r| Region2 { outer: polygon(&r.outer, true), holes: r.holes.iter().map(|h| polygon(h, false)).collect() }).collect();
-        let mut drills: Vec<_> = drills
-            .into_iter()
-            .map(|d| Region2 { outer: Loop2::circle(xy(d.center), d.diameter_nm as f64 / (2.0 * NM_PER_MM as f64)), holes: Vec::new() })
-            .collect();
-        let slots: BTreeSet<_> = slots.iter().copied().collect();
-        for slot in slots {
-            drills.extend(slot.profile()?.into_profiles());
-        }
-        let remaining = if drills.is_empty() {
-            regions
-        } else {
-            prism::planar_regions_boolean(&regions, &drills, BooleanOp::Subtract, prism::EXTRUDE_TOLERANCE)
-                .map_err(|e| ops_error("subtract board drills", e))?
-        };
-        if remaining.is_empty() {
-            return Err(GeometryError::new(ErrorCode::InvalidParams, "through drills remove all board material"));
-        }
-        prism::extrude_planar_regions(&Plane::XY, &remaining, 0.0, thickness_nm as f64 / NM_PER_MM as f64)
-            .map(|b| KernelBody(b, Default::default()))
-            .map_err(|e| ops_error("extrude board substrate", e))
+        drilled_prism(regions, drills, slots, thickness_nm)
     })
 }
 
