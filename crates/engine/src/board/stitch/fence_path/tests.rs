@@ -317,16 +317,44 @@ fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), Com
     Ok(())
 }
 
+fn make_arc(center: (i64, i64), start: (i64, i64), end: (i64, i64), direction: Direction) -> Result<Leg, CommandError> {
+    let geometry = ArcGeometry::from_stroke(point(center.0, center.1), point(start.0, start.1), point(end.0, end.1), direction, 150_000)
+        .map_err(CommandError::InvalidParams)?;
+    Ok(Leg::Arc { geometry, reverse: false })
+}
+
+#[test]
+fn pair_accepts_exact_shared_joints_near_tangency() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
+    let r = 300_000_000;
+    let h = 12_000;
+    let joint = (r, h);
+    // Both supporting lines/circles meet at (r, ±h). Reconstructing +h from hypot(r, h)
+    // shifts it into the strip by more than JOIN_EPSILON_NM, but only the joint is shared.
+    let arc = make_arc((0, 0), joint, (h, r), Direction::Clockwise)?;
+    let link = line((r, h + 40_000_000), joint);
+    assert!(!adjacent_touches(link, arc));
+    assert!(!adjacent_touches(arc.reversed(), link.reversed()));
+    let straight = line((r, h + 40_000_000), (260_000_000, h + 340_000_000));
+    assert_eq!(run(outer_sides(&[arc], &[straight], &canceled))?, (1.0, -1.0));
+    assert_eq!(run(outer_sides(&[arc.reversed()], &[straight.reversed()], &canceled))?, (-1.0, 1.0));
+
+    let first = make_arc((0, 0), (h, r), joint, Direction::Counterclockwise)?;
+    let second = make_arc((2 * r, 0), joint, (2 * r - h, r), Direction::Counterclockwise)?;
+    assert!(!adjacent_touches(first, second));
+    assert!(!adjacent_touches(second.reversed(), first.reversed()));
+    let a = [first, second];
+    let b = [line((h, 340_000_000), (2 * r - h, 340_000_000))];
+    assert_eq!(run(outer_sides(&a, &b, &canceled))?, (-1.0, 1.0));
+    assert_eq!(run(outer_sides(&reverse_chain(&a), &reverse_chain(&b), &canceled))?, (1.0, -1.0));
+    Ok(())
+}
+
 /// Adjacent pair-boundary curves may share only their joint; additional intersections between
 /// line-arc, arc-arc, closing-link, or folded-back curves are rejected while valid corners pass.
 #[test]
 fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<(), CommandError> {
     let canceled = AtomicBool::new(false);
-    let make_arc = |center: (i64, i64), start: (i64, i64), end: (i64, i64), direction: Direction| -> Result<Leg, CommandError> {
-        let geometry = ArcGeometry::from_stroke(point(center.0, center.1), point(start.0, start.1), point(end.0, end.1), direction, 150_000)
-            .map_err(CommandError::InvalidParams)?;
-        Ok(Leg::Arc { geometry, reverse: false })
-    };
 
     // Adjacent line-arc recrossing on member A: line (-10, 4) -> (3, 4) meets CW arc centered at
     // (0, 0) from (3, 4) to (0, -5) at their joint (3, 4) and again at (-3, 4).
@@ -343,7 +371,10 @@ fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<
         make_arc((0, 0), (-3_000_000, 4_000_000), (5_000_000, 0), Direction::Counterclockwise)?,
     ];
     let vertical_b = [line((10_000_000, 8_000_000), (10_000_000, 0))];
+    assert!(adjacent_touches(arc_arc_a[0], arc_arc_a[1]));
+    assert!(adjacent_touches(arc_arc_a[1].reversed(), arc_arc_a[0].reversed()));
     assert!(run(outer_sides(&arc_arc_a, &vertical_b, &canceled)).is_err());
+    assert!(run(outer_sides(&reverse_chain(&arc_arc_a), &reverse_chain(&vertical_b), &canceled)).is_err());
     assert!(run(align_pair_legs(&arc_arc_a, &vertical_b, &canceled)).is_err());
 
     // Rounded off-circle joint (1 nm inside the circle): an outward line still crosses the arc

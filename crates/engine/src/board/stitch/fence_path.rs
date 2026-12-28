@@ -287,6 +287,19 @@ fn adjacent_line_line_touches(joint: Point, p: Point, q: Point) -> bool {
     crate::board::geometry::point_distance(p, joint, q) <= JOIN_EPSILON_NM || crate::board::geometry::point_distance(q, joint, p) <= JOIN_EPSILON_NM
 }
 
+/// The start defines the circle; a rounded authored end can be up to 1 nm off it.
+fn joint_on_circle(joint: Point, arc: ArcGeometry) -> bool {
+    joint == arc.start_point() || !arc.has_off_circle_end()
+}
+
+/// For a known point on the circle, factor out t = 0 from |radial + t * direction|² = |radial|².
+/// Reconstructing that root from a rounded radius can move it past the joint tolerance near
+/// tangency. Both vectors are differences of integer board coordinates, so keep the dot exact.
+fn other_chord_parameter(radial: XY, direction: XY) -> f64 {
+    let dot = radial.0 as i128 * direction.0 as i128 + radial.1 as i128 * direction.1 as i128;
+    -2.0 * dot as f64 / direction.dot(direction)
+}
+
 /// Return whether a straight leg (`joint..line_other`) and an adjacent circular arc sharing
 /// `joint` have any intersection or contact beyond that shared endpoint.
 fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) -> bool {
@@ -316,6 +329,20 @@ fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) 
     if len2 == 0.0 {
         return true;
     }
+    let intersects = |t: f64| {
+        if t <= 0.0 || t > 1.0 {
+            return false;
+        }
+        let q = joint_xy.plus(d.times(t));
+        if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM || q.minus(shared_circ).norm() <= JOIN_EPSILON_NM {
+            return false;
+        }
+        let rel = q.minus(center);
+        (rel.norm() - radius).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle())
+    };
+    if joint_on_circle(joint, arc) {
+        return intersects(other_chord_parameter(p0, d));
+    }
     let t_closest = -p0.dot(d) / len2;
     let closest = p0.plus(d.times(t_closest));
     let h = closest.norm();
@@ -323,20 +350,7 @@ fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) 
         return false;
     }
     let half_chord = ((radius - h).max(0.0) * (radius + h)).sqrt() / len2.sqrt();
-    for t in [t_closest - half_chord, t_closest + half_chord] {
-        if t <= 0.0 || t > 1.0 {
-            continue;
-        }
-        let q = joint_xy.plus(d.times(t));
-        if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM || q.minus(shared_circ).norm() <= JOIN_EPSILON_NM {
-            continue;
-        }
-        let rel = q.minus(center);
-        if (rel.norm() - radius).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle()) {
-            return true;
-        }
-    }
-    false
+    intersects(t_closest - half_chord) || intersects(t_closest + half_chord)
 }
 
 /// Return whether two consecutive circular arcs sharing `joint` (`a -> joint -> b`) overlap,
@@ -398,6 +412,14 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
             && a.contains_angle(ra_vec.angle())
             && b.contains_angle(rb_vec.angle())
     };
+
+    if joint_on_circle(joint, a) && joint_on_circle(joint, b) {
+        // The common chord is perpendicular to the line of centers. Its other endpoint
+        // is the reflection of the joint across that line (the joint itself at tangency).
+        let chord = delta.right();
+        let other = joint_xy.plus(chord.times(other_chord_parameter(joint_xy.minus(ca), chord)));
+        return away_from_joint(other) && on_both(other);
+    }
 
     let (c_small, r_small, r_large, delta_small) = if ra <= rb { (ca, ra, rb, delta) } else { (cb, rb, ra, XY(-delta.0, -delta.1)) };
     let x = if dist_c >= r_small {
