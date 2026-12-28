@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod technical;
-pub(crate) use technical::{lettering, stroke_glyph};
+pub(crate) use technical::{has_stroke_glyph, lettering, stroke_glyph};
 
 /// Keeps footprint designator text readable when parts are rotated, without changing stored
 /// placement rotations. Horizontal text reads from the bottom; vertical text reads from the

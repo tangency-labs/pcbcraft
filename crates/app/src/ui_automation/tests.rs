@@ -130,7 +130,7 @@ fn named_bus_tools_draw_buses_and_place_entries() {
     assert!(h.state().views.active.schematic.tool.is_none());
 
     // The Modify ribbon turns and reflects a selected entry through the same command.
-    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    h.state_mut().views.active.schematic.selection = crate::bus::Item::Entry(entries[0].id).selection();
     // Repaint so the ribbon publishes Rotate and Mirror as enabled for the selection.
     h.run();
     for (handle, direction) in [

@@ -93,7 +93,7 @@ impl Walker<'_> {
 }
 
 /// Nearest whole-nanometre lattice point on a posture-aligned grown-hull edge.
-fn project(point: Point, a: Point, b: Point) -> Point {
+pub(super) fn project(point: Point, a: Point, b: Point) -> Point {
     let (steps, unit) = lattice(a, b);
     if steps == 0 {
         return a;
@@ -105,13 +105,13 @@ fn project(point: Point, a: Point, b: Point) -> Point {
 }
 
 /// Stable squared distance for ranking bounded board coordinates without square roots.
-fn distance(a: Point, b: Point) -> i128 {
+pub(super) fn distance(a: Point, b: Point) -> i128 {
     i128::from(a.x_nm - b.x_nm).pow(2) + i128::from(a.y_nm - b.y_nm).pow(2)
 }
 
 /// Intersect two finite posture edges on the whole-nanometre lattice. Unit directions
 /// bound the determinant to two, avoiding large-coordinate cross-product multiplication.
-fn intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
+pub(super) fn intersection(a: Point, b: Point, c: Point, d: Point) -> Option<Point> {
     let (steps, u) = lattice(a, b);
     let (other_steps, v) = lattice(c, d);
     let cross = |x: Point, y: Point| i128::from(x.x_nm) * i128::from(y.y_nm) - i128::from(x.y_nm) * i128::from(y.x_nm);

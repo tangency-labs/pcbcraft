@@ -123,6 +123,28 @@ impl Page {
         self.text_run(at, height, angle, align, text, true)
     }
 
+    /// Emit real text as [`Self::text`] inside a marked-content span whose `/ActualText` is
+    /// `actual`, so that readers search and copy `actual` in place of the printed characters, as
+    /// for a value printed shortened.
+    pub(crate) fn text_standing_for(
+        &mut self,
+        at: [f64; 2],
+        height: f64,
+        angle: f64,
+        align: TextAlign,
+        text: &str,
+        actual: &str,
+    ) -> Result<(), PdfError> {
+        self.ink.push_str("/Span << /ActualText <FEFF");
+        for unit in actual.encode_utf16() {
+            let _ = write!(self.ink, "{unit:04X}");
+        }
+        self.ink.push_str("> >> BDC\n");
+        let result = self.text_run(at, height, angle, align, text, true);
+        self.ink.push_str("EMC\n");
+        result
+    }
+
     /// Emit selectable characters with the usual advances and Unicode map but no glyph ink.
     pub(crate) fn searchable_text(&mut self, at: [f64; 2], height: f64, angle: f64, align: TextAlign, text: &str) -> Result<(), PdfError> {
         self.text_run(at, height, angle, align, text, false)
