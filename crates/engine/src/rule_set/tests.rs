@@ -285,6 +285,29 @@ fn template_omits_default_drill_and_slot_limits_and_preserves_overrides() {
 }
 
 #[test]
+fn template_enum_fields_require_strings() {
+    let mut template = source().execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
+    template["net_classes"][0]["thermal"] = json!({"thermal_gap_nm":200_000,"spoke_width_nm":300_000});
+    let decode = |document: &Value| RuleTemplate::decode(document.to_string().as_bytes());
+    assert_eq!(serde_json::to_value(decode(&template).unwrap()).unwrap(), template);
+    template["net_classes"][0]["thermal"]["connection"] = json!("solid");
+    let layers = "/board/parallel_runs/0/layers";
+    let connection = "/net_classes/0/thermal/connection";
+    for (path, name) in [(layers, "same"), (layers, "neighboring"), (connection, "solid"), (connection, "thermal"), (connection, "none")] {
+        let valid = with(&template, path, json!(name));
+        assert_eq!(serde_json::to_value(decode(&valid).unwrap()).unwrap(), valid);
+        let object = with(&template, path, json!({(name):null}));
+        let error = decode(&object).unwrap_err();
+        assert!(error.contains("string"), "{path}: {error}");
+    }
+    for path in [layers, connection] {
+        for value in [json!(null), json!("unknown"), json!(0), json!(false), json!([])] {
+            assert!(decode(&with(&template, path, value)).is_err(), "{path}");
+        }
+    }
+}
+
+#[test]
 fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     let mut session = source();
     let template = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap()["template"].clone();
@@ -293,6 +316,10 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
         ("/board/values/clearance_nm", json!(-1)),
         ("/board/parallel_runs/0/classes", json!([2, null])),
         ("/net_classes/0", json!({"rules":{},"name":"Power"})),
+        ("/net_classes/0", json!({"rules":{},"thermal":["solid"]})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"unknown":1}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"thermal_gap_nm":null}})),
+        ("/net_classes/0", json!({"rules":{},"thermal":{"spoke_width_nm":null}})),
         ("/board/hole_spacing", json!({})),
         ("/board/solder_mask", json!({})),
         ("/net_classes/0", json!({"rules":{},"clearance_to":{"0":1}})),
