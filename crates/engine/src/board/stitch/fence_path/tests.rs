@@ -371,6 +371,21 @@ fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<
     assert!(run(outer_sides(&off_circle_arc_a, &off_circle_arc_b, &canceled)).is_err());
     assert!(run(align_pair_legs(&off_circle_arc_a, &off_circle_arc_b, &canceled)).is_err());
 
+    // Unequal-radius adjacent CW arcs (~300 mm and ~0.2 mm) sharing (300_000_000, 5_000) and
+    // recrossing 10_000 nm away at (300_000_000, -5_000) in both traversal orders.
+    let large_arc = make_arc((0, 0), (-5_000, -300_000_000), (300_000_000, 5_000), Direction::Clockwise)?;
+    let small_arc = make_arc((300_200_000, 0), (300_000_000, 5_000), (300_205_000, -200_000), Direction::Clockwise)?;
+    assert!(adjacent_touches(large_arc, small_arc));
+    assert!(adjacent_touches(small_arc.reversed(), large_arc.reversed()));
+    let unequal_a = [large_arc, small_arc];
+    let unequal_b = [line((-5_000, 10_000_000), (300_205_000, 10_000_000))];
+    assert!(run(outer_sides(&unequal_a, &unequal_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&unequal_a, &unequal_b, &canceled)).is_err());
+    let rev_unequal_a = reverse_chain(&unequal_a);
+    let rev_unequal_b = reverse_chain(&unequal_b);
+    assert!(run(outer_sides(&rev_unequal_a, &rev_unequal_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&rev_unequal_a, &rev_unequal_b, &canceled)).is_err());
+
     // Closing link recrossing an adjacent arc at the end joint (`j == i + 1`).
     let end_link_a = [
         line((10_000_000, 4_000_000), (3_000_000, 4_000_000)),

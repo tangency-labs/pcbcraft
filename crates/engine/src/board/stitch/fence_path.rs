@@ -399,9 +399,14 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
             && b.contains_angle(rb_vec.angle())
     };
 
-    let x = (dist_c + (ra - rb) * r_sum / dist_c) / 2.0;
-    let y = ((ra - x).max(0.0) * (ra + x).max(0.0)).sqrt();
-    let unit = delta.times(1.0 / dist_c);
+    let (c_small, r_small, r_large, delta_small) = if ra <= rb { (ca, ra, rb, delta) } else { (cb, rb, ra, XY(-delta.0, -delta.1)) };
+    let x = if dist_c >= r_small {
+        ((dist_c - r_large) * (dist_c + r_large) + r_small * r_small) / (2.0 * dist_c)
+    } else {
+        (dist_c + (r_small - r_large) * r_sum / dist_c) / 2.0
+    };
+    let y = ((r_small - x).max(0.0) * (r_small + x).max(0.0)).sqrt();
+    let unit = delta_small.times(1.0 / dist_c);
     if y <= JOIN_EPSILON_NM {
         let theta_ab = delta.angle();
         let theta_ba = XY(-delta.0, -delta.1).angle();
@@ -422,7 +427,7 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
     }
 
     let perp = unit.right().times(y);
-    let mid = ca.plus(unit.times(x));
+    let mid = c_small.plus(unit.times(x));
     let p1 = mid.plus(perp);
     let p2 = mid.minus(perp);
     (on_both(p1) && away_from_joint(p1)) || (on_both(p2) && away_from_joint(p2))
