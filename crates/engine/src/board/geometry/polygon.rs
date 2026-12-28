@@ -13,6 +13,31 @@ pub(crate) fn strictly_convex(points: &[Point]) -> bool {
         })
 }
 
+/// Corners of the convex hull, in the order that gives a positive area. Repeated and collinear
+/// points are left out, so fewer than three corners remain when the points have no area.
+pub(crate) fn convex_hull(points: &[Point]) -> Vec<Point> {
+    let mut sorted = points.to_vec();
+    sorted.sort_unstable_by_key(|point| (point.x_nm, point.y_nm));
+    sorted.dedup();
+    if sorted.len() < 3 {
+        return sorted;
+    }
+    let mut hull: Vec<Point> = Vec::with_capacity(sorted.len() + 1);
+    // One pass builds the chain from the first point to the last, the other the chain back.
+    for _ in 0..2 {
+        let start = hull.len();
+        for &point in &sorted {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2], hull[hull.len() - 1], point) <= 0 {
+                hull.pop();
+            }
+            hull.push(point);
+        }
+        hull.pop();
+        sorted.reverse();
+    }
+    hull
+}
+
 /// Require a nonzero area and a single ring whose nonadjacent edges are disjoint.
 pub(crate) fn simple(points: &[Point]) -> bool {
     let count = points.len();

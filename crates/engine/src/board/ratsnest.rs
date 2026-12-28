@@ -119,11 +119,11 @@ impl RoutePreview {
 }
 
 /// Exact 129-bit squared Euclidean distance `(carry, low)` for arbitrary `i64` coordinates.
-type DistSq = (u8, u128);
+pub(super) type DistSq = (u8, u128);
 
 /// Overflow-free squared Euclidean distance between two board points in nanometres squared.
 #[inline]
-fn dist_sq(a: Point, b: Point) -> DistSq {
+pub(super) fn dist_sq(a: Point, b: Point) -> DistSq {
     let dx = a.x_nm.abs_diff(b.x_nm) as u128;
     let dy = a.y_nm.abs_diff(b.y_nm) as u128;
     let (lo, carry) = (dx * dx).overflowing_add(dy * dy);

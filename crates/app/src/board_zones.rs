@@ -52,16 +52,18 @@ impl PcbApp {
     /// Arm one existing polygon/rectangle gesture after a valid captured net selection.
     pub(super) fn zone_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         let (mut submit, mut cancel) = (false, false);
-        let closing = shell::dialog(ctx, "zone_setup", "New Zone", |ui| {
+        let body = |ui: &mut egui::Ui, edit: &mut Edit| {
             let refs: Vec<_> = edit.choices.iter().map(|choice| (choice.key(), choice.label.clone())).collect();
             properties::named_choice(ui, "Net", egui::Id::unique("zone_net"), &mut edit.selected, &refs, "new_zone:net");
             ui.horizontal(|ui| {
                 let rectangle = controls::checkbox(ui, &mut edit.rectangle, "Rectangle");
                 automation::publish(ui, &rectangle, "new_zone:rectangle");
             });
-            ui.horizontal(|ui| {
-                submit = controls::button(ui, "Draw").clicked();
-                cancel = controls::named_button(ui, true, "Cancel", crate::dialog_target!("zone", "cancel")).clicked();
+        };
+        let closing = shell::form_dialog_width(ctx, "zone_setup", "New Zone", 340.0, &mut edit, body, |ui, _| {
+            controls::footer_row(ui, |ui| {
+                submit = controls::footer_action(ui, true, "Draw", true, "new_zone:draw").clicked();
+                cancel = controls::footer_action(ui, true, "Cancel", false, crate::dialog_target!("zone", "cancel")).clicked();
             });
         });
         if closing || cancel {
