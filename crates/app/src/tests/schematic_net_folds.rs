@@ -443,6 +443,31 @@ fn a_displayed_name_longer_than_an_authored_name_folds() {
     assert!(h.query_all_by_label(&format!("Expand {}", long.1)).next().is_some(), "the card shows it folded");
 }
 
+/// The search text that `window.set_net_inspector_query` sets decides the folding rows as typed
+/// text does, also before the card draws it: `inspect_editor` lists only the net the search
+/// matches and shows it open, the fold command refuses a net the search hides and folds the
+/// listed one, and that fold shows once the command clears the search.
+#[test]
+fn the_search_command_decides_the_rows_the_fold_command_reaches() {
+    const SEARCH: &str = "window.set_net_inspector_query";
+    let mut h = bus();
+    live_undrawn(&mut h, SEARCH, json!({"window": 0, "query": "r3.1"})).unwrap();
+    let listed = rows(&h);
+    assert_eq!(listed.len(), 1, "the search lists the one net with R3.1 before the card draws it: {listed:?}");
+    let net = listed[0].1.clone();
+    assert_eq!(listed[0], row("connected", &net, true, false));
+
+    let refused = live_undrawn(&mut h, COMMAND, json!({"window": 0, "section": "connected", "net": "CAN_H", "open": false})).unwrap_err();
+    assert!(refused.contains("shows no folding row"), "the search hides CAN_H: {refused}");
+    live_undrawn(&mut h, COMMAND, json!({"window": 0, "section": "connected", "net": net, "open": false})).unwrap();
+    assert_eq!(rows(&h), [row("connected", &net, true, true)], "a search shows the folded net open");
+
+    live(&mut h, SEARCH, json!({"window": 0, "query": ""})).unwrap();
+    let cleared = rows(&h);
+    assert!(cleared.contains(&row("connected", &net, false, true)) && cleared.contains(&row("connected", "CAN_H", true, false)), "{cleared:?}");
+    assert!(h.query_all_by_label(&format!("Expand {net}")).next().is_some(), "the card shows the net folded");
+}
+
 /// Inspection lists at most 64 folding rows of a window and counts the rest, so a sheet with
 /// many nets cannot make the reply grow without bound. The command still reaches a shown row
 /// past that limit.
