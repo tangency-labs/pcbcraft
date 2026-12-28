@@ -438,7 +438,11 @@ can authorize placement.
 **Merge same-net copper** defaults off. Displaced source tracks that were
 originally separated must retain clearance, even if they already belong to one
 net or are joined through another branch. Existing direct contacts retain a
-local exemption around their junctions. Enabling the option also permits new
+local exemption around their junctions. The shove search holds each displaced
+leg to that same exemption: a push that would bring a track into new contact
+with copper of its own net, or inside its clearance away from their original
+junction, is blocked and names that copper instead of returning a plan that
+placement refuses. Enabling the option also permits new
 contact within the original resolved net or physical island. With merging off,
 a displaced track entering a neighbor’s clearance queues that neighbor immediately,
 even on the same net; the incoming route need not reach it first. It never permits
