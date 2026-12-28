@@ -6,7 +6,7 @@
 //! authored pad in its authored order without deduplication, and reports each defect with its
 //! measured value, limit and basis. Geometry and footprint rules measure pads, courtyards,
 //! silkscreen and orientation marks that the native format accepts and cite the standard clause
-//! their limit comes from. It writes no file, changes no project and records no history step.
+//! or project rule behind their limit. It writes no file, changes no project and records no history step.
 mod assignments;
 mod budget;
 mod curves;
@@ -139,6 +139,9 @@ pub struct FootprintCapture {
     /// Mounting-side copper outlines by owner pad, in footprint coordinates.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub mounting_copper: BTreeMap<String, Vec<Vec<Point>>>,
+    /// Independent mounting-face paste shapes may cover a land with no pad-owned paste.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mounting_paste_artwork: Vec<user_artwork::Artwork>,
     /// Silkscreen centreline paths in authored order.
     pub silkscreen: Vec<SilkPath>,
     /// Footprint-level process defaults inherited by pads without per-pad overrides.
@@ -309,7 +312,7 @@ pub enum RuleId {
     /// A multi-pad footprint has neither a distinct pin-1 land nor an orientation mark near pin 1.
     #[serde(rename = "footprint.pin1.missing")]
     FootprintPin1Missing,
-    /// An exposed component-side pad has total paste coverage outside the configured band.
+    /// An exposed surface pad's mounting-side paste coverage is outside the configured band.
     #[serde(rename = "paste.pad.coverage")]
     PastePadCoverage,
 }
@@ -337,7 +340,8 @@ impl RuleId {
 
     /// Repetition rules allow at most one, presence rules require at least one, ring and
     /// clearance limits are inclusive, and the paste ratio must exceed its limit. Configurable
-    /// paste rules supply per-finding limits from [`PasteOptions`] through [`Finding::with_limit`].
+    /// paste rules supply limits from [`PasteOptions`] through [`Finding::with_limit`] (coverage)
+    /// or [`Finding::with_limit_and_basis`] (area ratio).
     fn limit(self) -> Limit {
         let (value, unit, comparator) = match self {
             Self::PadNumberRepeated | Self::PackagePadRepeated | Self::SymbolContactMixed => (1, Unit::Count, Comparator::Max),
@@ -502,9 +506,9 @@ pub(crate) const MAX_EXPOSED_PADS_PER_FOOTPRINT: usize = 64;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PasteOptions {
-    /// Minimum allowed total paste coverage for an exposed pad, in ppm (default 500,000 = 50%).
+    /// Minimum allowed mounting-side paste coverage for an exposed pad, in ppm (default 500,000 = 50%).
     pub coverage_min_ppm: u32,
-    /// Maximum allowed total paste coverage for an exposed pad, in ppm (default 800,000 = 80%).
+    /// Maximum allowed mounting-side paste coverage for an exposed pad, in ppm (default 800,000 = 80%).
     pub coverage_max_ppm: u32,
     /// Stencil thickness used for aperture area-ratio checks, in nm (default 125,000 = 0.125 mm).
     pub stencil_thickness_nm: u32,
@@ -1214,6 +1218,7 @@ fn capture_footprint<'a>(
         graphics: captured_graphics,
         artwork: captured_artwork,
         mounting_copper: paste::capture_copper(graphic_input.layer_artwork, work)?,
+        mounting_paste_artwork: paste::capture_paste_artwork(graphic_input.layer_artwork, work)?,
         silkscreen: captured_silkscreen,
         courtyard_required: graphic_input.courtyard_required,
         has_courtyard: graphic_input.has_courtyard,
@@ -1608,7 +1613,7 @@ fn undersized_land_area_ratio_per_mille(geometry: &LandGeometry, stencil_thickne
     }
 }
 
-/// Resolved paste apertures of one captured pad: explicit windowed paste openings (formats 15/21),
+/// Resolved paste apertures of one captured pad: explicit windowed paste openings,
 /// per-side paste overrides (format 9+), process-derived paste offsets (format 14+), or the
 /// default mounting copper land on a surface pad.
 fn paste_apertures(pad: &RectPad, footprint_process: Option<Process>) -> Vec<LandGeometry> {

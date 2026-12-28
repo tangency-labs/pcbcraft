@@ -686,7 +686,8 @@ module records.
 the editors and publication refuse, and checks footprint lands, courtyards,
 silkscreen overlaps and pin-1 markers against the published standards
 (annular-ring, paste area-ratio, courtyard enclosure, silkscreen clearance and
-pin-1 identification limits). It also warns when terminals that do not
+pin-1 identification limits by default). It also checks exposed-pad paste coverage
+against a configurable project band and warns when terminals that do not
 belong together share a symbol pin position, which loads and publishes. It takes transported `documents` (the same
 relative-path map as `library.load_source`), an optional footprint authoring
 `item` and an optional generic part draft `record`. It needs no open project,
@@ -844,7 +845,7 @@ applies to.
 | `footprint.courtyard.enclosure` | A nominal external copper land or fabrication outline protrudes beyond the courtyard. One finding lists the affected pads and fabrication items with their worst signed margin (IPC-7351 2005, 3.1.5.4). |
 | `pad.silkscreen.overlap` | Exposed mounting-side copper overlaps footprint silkscreen ink (IPC-2221A 2003, 4.6). |
 | `footprint.pin1.missing` | A footprint with at least three pads and a unique pin `1` or `A1` has neither a distinct land shape nor an unambiguous orientation mark (IPC-2221A 2003, 10.2.4). |
-| `paste.pad.coverage` | An exposed component-side pad's total paste coverage is outside the configured band (project default 50–80%, `500_000`–`800_000` ppm; raw unclipped coverage). Through-hole and `all_copper` pads are skipped. |
+| `paste.pad.coverage` | An exposed surface pad's mounting-side paste coverage, rounded to whole ppm, is outside the configured band (project default 50–80%, `500_000`–`800_000` ppm). Automatic selection ignores through-hole and `all_copper` pads; naming one in `paste.exposed_pads` returns `invalid_params`. |
 
 The checker compares before rounding down reported rings to whole nanometres
 and ratios to thousandths. An annular ring exactly at its minimum passes;
@@ -862,16 +863,23 @@ radius it uses that native floating-point contour without a tolerance. Paste
 area ratio uses the pad's resolved paste apertures on a 0.125 mm foil by
 default (a thickness inside the IPC-7525 Table 1 ranges for 0.5 mm pitch QFP,
 0402, 0201 and fine-pitch BGA apertures): windowed paste openings
-(`pcbcraft-footprint/15` and `/21`), per-side paste overrides
+(`pcbcraft-footprint/15` and `/21` through `/26`), per-side paste overrides
 (`pcbcraft-footprint/9` and later), process paste margins and ratios
 (`pcbcraft-footprint/14` and later, inherited from footprint process defaults),
 or the mounting land on an ordinary surface pad. Explicitly omitted or closed
-paste apertures produce no area-ratio finding, but the absence of mounting paste
-counts as zero coverage on selected exposed pads. For both exposed-pad selection
-and the coverage denominator, the checker unites the mounting land with its
-pad-owned mounting-side copper artwork. Overlaps count once. Default and
-process-derived paste still use the base land. Lands without the positive size
-the format requires are not measured; strict loading reports them.
+paste apertures produce no area-ratio finding.
+
+[Exposed-pad coverage](footprint-schema.md#paste-coverage) uses the pad's own
+mounting-side openings (zero if omitted). The checker rounds the percentage
+in ppm to the nearest integer, ties up, before comparison, without capping it
+at 100%. If separate mounting-side paste artwork or a paste-only pad touches
+that copper, the checker skips coverage for that land. For selection and the
+coverage denominator it unites the mounting land with its pad-owned mounting-side
+copper artwork. Overlaps count once. If that union fails or is disconnected,
+the base land counts only for ranking. The checker does not substitute the
+runner-up if the largest pad cannot be measured. Default and process-derived
+paste still use the base land. Lands without the positive size the format
+requires are not measured; strict loading reports them.
 
 The courtyard check uses the union of positive-area technical rectangles,
 artwork rectangles, circles and closed polylines, and measures all native land

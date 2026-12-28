@@ -1,6 +1,7 @@
 //! Analytic areas and perimeters for pad copper lands and resolved mask/paste openings.
 use crate::board::{
-    definition::{CopperBinding, PadShape, RectPad},
+    definition::{PadShape, RectPad},
+    geometry::Contour,
     pad_process::Process,
     padstack::{LandGeometry, LayerFeature},
     view::PadLand,
@@ -248,62 +249,43 @@ pub(crate) fn undersized_basic_area_ratio_per_mille(geometry: &LandGeometry, ste
     undersized_area_ratio_per_mille(area, perimeter, stencil_thickness_nm, min_per_mille).ok()?
 }
 
-/// Resolved mounting-face copper area and total paste area for one authored definition pad.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DefinitionPaste {
-    pub(crate) copper: Area,
-    /// Total paste area across all resolved openings, summed at full fixed-point precision.
-    pub(crate) total_paste: Area,
-    /// Number of explicit split paste windows (`mounting_paste_openings`) summed into `total_paste`.
-    pub(crate) explicit_window_count: usize,
+/// Rank copper independently of paste. A failed or disconnected union leaves the base
+/// land in the ranking, but no trustworthy contour for a coverage measurement.
+pub(crate) struct DefinitionCopper {
+    pub(crate) area: Area,
+    pub(crate) base: Area,
+    pub(crate) contour: Option<Contour>,
 }
 
-/// Resolve a footprint definition pad's mounting-face copper area and paste openings using the
-/// same precedence as fabrication and `pcb.inspect_pad_openings`:
-/// 1. Through-hole / `AllCopper` pads receive no default paste (`Ok(None)`).
-/// 2. Invalid surface pads, unmeasurable projected contours, or invalid inherited footprint
-///    processes are skipped (`Ok(None)`) so structural library checks still run on unpublished drafts.
-/// 3. Explicit `pad_stack.mounting_paste_openings` (windowed stencil).
-/// 4. Explicit `pad_stack.mounting_paste` (`Shape` or `Omitted`).
-/// 5. Inherited process paste margin / ratio (`pad.process` over `footprint_process`).
-/// 6. Default 1:1 paste matching the base land, without pad-owned copper artwork.
-pub(crate) fn definition_paste(
-    pad: &RectPad,
-    footprint_process: Option<Process>,
-    outlines: &[Vec<Point>],
-) -> Result<Option<DefinitionPaste>, String> {
-    if pad.copper != CopperBinding::ComponentSide || pad.drill_nm.is_some() || pad.plated_slot.is_some() {
-        return Ok(None);
+pub(crate) fn definition_copper(pad: &RectPad, land: &crate::board::padstack::OffsetLand, outlines: &[Vec<Point>]) -> Option<DefinitionCopper> {
+    if !land.valid(pad.center, None) {
+        return None;
     }
-    // Library checks also accept structurally decoded, unpublished documents. Skip invalid
-    // pad geometry rather than aborting structural rules or counting overlapping windows.
+    let placed = land.place(pad.center, &|point| point)?;
+    let base = Area::of(&placed).ok().filter(|area| *area > Area::ZERO)?;
+    if outlines.is_empty() {
+        return Some(DefinitionCopper { area: base, base, contour: Some(placed.contour()) });
+    }
+    if let Ok(united) = placed.copper_union(outlines.iter().map(Vec::as_slice))
+        && united.region_count() == 1
+        && let Ok(area) = Area::of_regions(&united)
+        && area > Area::ZERO
+    {
+        let contour = Contour::from_regions(united.into(), placed.center);
+        return Some(DefinitionCopper { area, base, contour: Some(contour) });
+    }
+    Some(DefinitionCopper { area: base, base, contour: None })
+}
+
+/// Resolve mounting paste only for selected surface lands. Explicit windows or a single
+/// explicit feature win; an invalid footprint process skips only inherited paste. Default
+/// paste follows the base land, without pad-owned copper artwork. Unmeasurable draft
+/// geometry skips this measurement without aborting structural checks.
+pub(crate) fn definition_paste(pad: &RectPad, footprint_process: Option<Process>, base: Area) -> Result<Option<Area>, String> {
     if !pad.valid() {
         return Ok(None);
     }
-    let Some(copper_offset) = pad.mounting_land() else {
-        return Ok(None);
-    };
     let identity = |point| point;
-    let Some(copper_placed) = copper_offset.place(pad.center, &identity) else {
-        return Ok(None);
-    };
-    let Ok(base) = Area::of(&copper_placed) else {
-        return Ok(None);
-    };
-    let copper = if outlines.is_empty() {
-        base
-    } else {
-        let Ok(united) = copper_placed.copper_union(outlines.iter().map(Vec::as_slice)) else {
-            return Ok(None);
-        };
-        if united.region_count() != 1 {
-            return Ok(None);
-        }
-        let Ok(area) = Area::of_regions(&united) else {
-            return Ok(None);
-        };
-        area
-    };
 
     if let Some(stack) = &pad.pad_stack {
         let authored_windows = stack.paste_openings(true);
@@ -318,20 +300,12 @@ pub(crate) fn definition_paste(
                 };
                 total_paste = total_paste.checked_add(area)?;
             }
-            return Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: authored_windows.len() }));
+            return Ok(Some(total_paste));
         }
         if let Some(feature) = &stack.mounting_paste {
             return match feature {
-                LayerFeature::Omitted => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, explicit_window_count: 0 })),
-                LayerFeature::Shape { land } => {
-                    let Some(placed) = land.place(pad.center, &identity) else {
-                        return Ok(None);
-                    };
-                    let Ok(total_paste) = Area::of(&placed) else {
-                        return Ok(None);
-                    };
-                    Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: 0 }))
-                }
+                LayerFeature::Omitted => Ok(Some(Area::ZERO)),
+                LayerFeature::Shape { land } => Ok(land.place(pad.center, &identity).and_then(|placed| Area::of(&placed).ok())),
             };
         }
     }
@@ -345,20 +319,12 @@ pub(crate) fn definition_paste(
     };
     if let Some(derived) = derived {
         return match derived {
-            None => Ok(Some(DefinitionPaste { copper, total_paste: Area::ZERO, explicit_window_count: 0 })),
-            Some(land) => {
-                let Some(placed) = land.place(pad.center, &identity) else {
-                    return Ok(None);
-                };
-                let Ok(total_paste) = Area::of(&placed) else {
-                    return Ok(None);
-                };
-                Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: 0 }))
-            }
+            None => Ok(Some(Area::ZERO)),
+            Some(land) => Ok(land.place(pad.center, &identity).and_then(|placed| Area::of(&placed).ok())),
         };
     }
 
-    Ok(Some(DefinitionPaste { copper, total_paste: base, explicit_window_count: 0 }))
+    Ok(Some(base))
 }
 
 #[cfg(test)]

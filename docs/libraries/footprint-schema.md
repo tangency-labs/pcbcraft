@@ -529,8 +529,9 @@ other fields or project state.
   remaining margin. Loading accepts any positive ring around a circular drill;
   `library.check` warns about plated drill or slot rings below 0.050 mm, rings
   around non-plated holes below 0.150 mm, resolved paste apertures with an area
-  ratio of 0.66 or less, missing or non-enclosing courtyards, silkscreen over
-  mounting lands and missing pin-1 markers. Through-hole pads have no default
+  ratio of 0.66 or less by default, exposed-pad [paste coverage](#paste-coverage)
+  outside the configured band, missing or non-enclosing courtyards, silkscreen
+  over mounting lands and missing pin-1 markers. Through-hole pads have no default
   paste aperture; explicit paste shapes or windowed paste openings on either
   side are measured. These checks do not change the saved format.
 - Drawing extents after tessellation stay within definition bounds. Lines have
@@ -680,18 +681,26 @@ boxes. It uses fixed-point formulas for rectangles, rounded rectangles,
 circles and ovals, and floating-point geometry for more complex shapes.
 
 - **Exposed-pad coverage (`paste.pad.coverage`):** By default, the checker
-  flags an exposed pad when its total mounting-side paste coverage falls
-  outside **50% to 80%** (`500_000` to `800_000` ppm). That band is a project
-  default, not a published standard value. Coverage is reported raw without
-  capping at 100%, and through-hole or `all_copper` pads (which receive no
-  default paste) are skipped. When `paste.exposed_pads` is omitted, the
-  checker identifies a footprint's exposed pad with a largest-pad heuristic
-  (the single largest component-side pad with copper area at least `1 mm²` and
-  at least twice the next largest pad) and records `exposed_pad_basis` as
-  `"largest_pad_heuristic"` (or `"explicit"` when supplied). Both selection
-  and coverage use the union of the mounting land and its pad-owned copper
-  artwork, counting overlaps once. The extra copper does not enlarge the
-  default paste opening or the land used for process-derived paste.
+  flags coverage outside **50% to 80%** (`500_000` to `800_000` ppm).
+  This is a project default, not a standard. The checker divides the sum of
+  the pad's own mounting-side paste opening areas by its copper area, rounds
+  to the nearest whole ppm (ties up), then compares. It does not cap the
+  result at 100%. Omitted paste counts as zero. If separate mounting-side
+  paste artwork or a paste-only pad touches the copper, the checker skips
+  this measurement rather than reporting a partial percentage.
+
+  Without `paste.exposed_pads`, the checker selects the largest surface land
+  only if its copper area is at least `1 mm²` and at least twice the next
+  largest. Automatic selection ignores through-hole and `all_copper` pads;
+  naming one explicitly returns `invalid_params`. The report records
+  `exposed_pad_basis` as `"largest_pad_heuristic"` or `"explicit"`.
+
+  Selection and coverage use the union of the mounting land and its pad-owned
+  copper artwork, counting overlaps once. The extra copper does not enlarge
+  default or process-derived paste. If the union fails or is disconnected,
+  the base land still counts for ranking but the checker skips its coverage.
+  If a base area cannot be measured, automatic selection stops for that
+  footprint. Unmeasurable paste never promotes a smaller land.
 - **Aperture area ratio (`pad.paste.area_ratio`):** The checker measures
   `area / (perimeter × thickness)` for resolved apertures on both faces,
   including split paste windows. It compares before rounding and reports
