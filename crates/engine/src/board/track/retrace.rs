@@ -1930,14 +1930,14 @@ async fn recover_growth(
 async fn recover_exact(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
-    (rows, holds): (&mut [Row], &mut [Hold]),
+    (rows, holds, gate_capped): (&mut [Row], &mut [Hold], &mut [bool]),
     targets: &[Option<Target>],
     policy: &Policy<'_>,
     (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
     mut best: Option<Arc<Project>>,
 ) -> Result<Option<Arc<Project>>, CommandError> {
     for i in ordered_rows(rows, |row| row.cap.is_some()) {
-        if holds[i] == Hold::Permanent {
+        if !gate_capped[i] || holds[i] == Hold::Permanent {
             continue;
         }
         let Some(target) = &targets[i] else { continue };
@@ -1975,6 +1975,7 @@ async fn recover_exact(
             row.cap = None;
             row.narrowed = None;
             row.stop = None;
+            gate_capped[i] = false;
             best = Some(next);
         }
     }
@@ -2063,6 +2064,7 @@ async fn plan(
 ) -> Result<Option<Arc<Project>>, CommandError> {
     let mut holds: Vec<Hold> = rows.iter().map(|row| if row.protected || row.fixed.is_some() { Hold::Permanent } else { Hold::Initial }).collect();
     let mut floors = vec![0_i64; rows.len()];
+    let mut gate_capped = vec![false; rows.len()];
     let mut limit_passes = 0;
     loop {
         for row in rows.iter_mut() {
@@ -2170,7 +2172,7 @@ async fn plan(
                 }
             } else {
                 let recovered = if limit_passes > 1 {
-                    recover_exact(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?
+                    recover_exact(overlay, around, (rows, &mut holds, &mut gate_capped), targets, policy, (guard, gate), next).await?
                 } else {
                     next
                 };
@@ -2190,6 +2192,7 @@ async fn plan(
         for (i, width_nm, stop) in limits {
             let hold = last || width_nm == rows[i].track.width_nm;
             rows[i].limit(width_nm, stop, targets[i].as_ref(), hold);
+            gate_capped[i] = true;
             if rows[i].fixed.is_some() {
                 holds[i] = match holds[i] {
                     Hold::Initial | Hold::Released => Hold::Fixed,
