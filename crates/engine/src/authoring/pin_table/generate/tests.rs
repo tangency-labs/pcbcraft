@@ -621,8 +621,8 @@ fn long_pin_names_never_overlap_their_neighbours_in_any_layout() {
     }
 }
 
-/// Drawn extents of every pin name of a unit, as `(name, side, min, max)`, taken from the same
-/// graphics the editors paint.
+/// Drawn extents of every pin name of a unit, stroke width included, as `(name, side, min, max)`,
+/// taken from the same graphics the editors paint.
 fn drawn_names(unit: &GeneratedUnit) -> Vec<(String, PinSide, Point, Point)> {
     use crate::library_graphics::Geometry;
 
@@ -633,13 +633,14 @@ fn drawn_names(unit: &GeneratedUnit) -> Vec<(String, PinSide, Point, Point)> {
         let label = graphics.iter().rfind(|graphic| matches!(graphic.geometry, Geometry::Text { .. })).unwrap();
         assert!(matches!(&label.geometry, Geometry::Text { text, .. } if text == name));
         let ink: Vec<Point> = label.paths().into_iter().flatten().collect();
+        let pen = label.stroke_nm / 2;
         let xs = || ink.iter().map(|p| p.x_nm);
         let ys = || ink.iter().map(|p| p.y_nm);
         names.push((
             name.clone(),
             pin.side,
-            Point { x_nm: xs().min().unwrap(), y_nm: ys().min().unwrap() },
-            Point { x_nm: xs().max().unwrap(), y_nm: ys().max().unwrap() },
+            Point { x_nm: xs().min().unwrap() - pen, y_nm: ys().min().unwrap() - pen },
+            Point { x_nm: xs().max().unwrap() + pen, y_nm: ys().max().unwrap() + pen },
         ));
     }
     names
@@ -703,8 +704,9 @@ fn body_grows_until_pin_names_of_different_sides_are_clear() {
             assert!(min.x_nm > unit.body_min.x_nm && max.x_nm < unit.body_max.x_nm, "{label}: {name} leaves the body");
             assert!(min.y_nm > unit.body_min.y_nm && max.y_nm < unit.body_max.y_nm, "{label}: {name} leaves the body");
             for (other, other_side, other_min, other_max) in &drawn[index + 1..] {
-                let apart = max.x_nm < other_min.x_nm || other_max.x_nm < min.x_nm || max.y_nm < other_min.y_nm || other_max.y_nm < min.y_nm;
-                assert!(side == other_side || apart, "{label}: {name} overlaps {other}");
+                // The widest gap on either axis; stated here so a smaller clearance in the code fails.
+                let gap = [other_min.x_nm - max.x_nm, min.x_nm - other_max.x_nm, other_min.y_nm - max.y_nm, min.y_nm - other_max.y_nm];
+                assert!(side == other_side || gap.iter().any(|gap| *gap >= 400_000), "{label}: {name} is too close to {other}");
             }
         }
         sizes.push((label, body_size(&unit), expected));

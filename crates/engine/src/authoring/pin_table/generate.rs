@@ -188,7 +188,13 @@ struct Sides<'a> {
     bottom: Vec<(usize, &'a PlannedPin)>,
 }
 
-/// Place one unit's pins on the roomiest layout that fits them.
+/// Place one unit's pins on the roomiest layout that fits their counts, in a body sized for their
+/// names.
+///
+/// The body grows from the smallest one that holds the pins, at most until the connection points
+/// reach [`REACH`], and stops once every name is inside it and clear of the other sides' names.
+/// If no size achieves that, [`body_for_names`] picks the one with the fewest conflicts. Names
+/// never cause an error; only a side with too many pins does.
 fn layout_unit<'a>(unit: &str, pins: impl Iterator<Item = (usize, &'a PlannedPin)>) -> Result<GeneratedUnit, String> {
     let mut sides = Sides::default();
     for (index, pin) in pins {
