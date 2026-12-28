@@ -119,6 +119,26 @@ fn align_face_rejects_degenerate_normal_and_out_of_range_offset_and_supports_tar
 }
 
 #[test]
+fn align_face_rejects_conflicting_points_and_normals() {
+    let mut session = Session::default();
+    let point = json!({"x_nm": 2_000_000, "y_nm": 1_000_000, "z_nm": 0});
+    let target = json!({"x_nm": 5_000_000, "y_nm": -3_000_000, "z_nm": 0});
+    let bounds = json!({"min_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "max_nm": {"x_nm": 3_000_000, "y_nm": 2_000_000, "z_nm": 500_000}});
+    for face in [json!("model_min_z"), json!("model_max_z"), json!({"pick": [0, 0, -1]})] {
+        let mut params = json!({"face": face, "model_bounds": bounds, "target_point_nm": target, "dry_run": true, "normal": [1, 0, 0]});
+        assert_eq!(session.execute(ALIGN_FACE, &params).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams);
+        params.as_object_mut().unwrap().remove("normal");
+        params["point_nm"] = point.clone();
+        if face.is_string() {
+            assert_eq!(session.execute(ALIGN_FACE, &params).unwrap_err().code(), crate::error_codes::ErrorCode::InvalidParams);
+        } else {
+            let result = session.execute(ALIGN_FACE, &params).unwrap();
+            assert_eq!(parse_alignment(&result).unwrap().to_transform().apply_point_nm([2_000_000, 1_000_000, 0]), [5_000_000, -3_000_000, 0]);
+        }
+    }
+}
+
+#[test]
 fn align_face_preserves_direction_for_large_finite_normals() {
     let mut session = Session::default();
     let mut params = json!({"point_nm": {"x_nm": 0, "y_nm": 0, "z_nm": 0}, "normal": [1.0, 0.0, 0.0], "dry_run": true});
@@ -192,6 +212,24 @@ fn align_two_points_registers_pins_to_pads_for_quarter_arbitrary_and_source_fram
     assert_eq!(composed.apply_point_nm([0, 500_000, 0]), [0, 0, 0]);
     assert_eq!(composed.apply_point_nm([0, 500_000, -2_000_000]), [2_000_000, 0, 0]);
     assert_eq!(with_sf["max_residual_nm"], 0);
+}
+
+#[test]
+fn align_two_points_keeps_up_when_swapping_pads_with_a_small_height_difference() {
+    let (mut session, fp_id) = bound_resistor_0603();
+    let result = session
+        .execute(
+            ALIGN_TWO_POINTS,
+            &json!({
+                "footprint": fp_id, "pads": ["2", "1"], "dry_run": true,
+                "model_points": [{"x_nm": -750_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 750_000, "y_nm": 0, "z_nm": 1_000}]
+            }),
+        )
+        .unwrap();
+    let tf = parse_alignment(&result).unwrap().to_transform();
+    assert!(tf.apply_vector([0., 0., 1.])[2] > 0.999_999, "{result}");
+    assert!(tf.apply_vector([1., 0., 0.])[0] < -0.999_999, "{result}");
+    assert!(result["max_residual_nm"].as_i64().unwrap() <= 7, "{result}");
 }
 
 #[test]
@@ -2745,6 +2783,48 @@ fn align_two_points_pads_uses_mounting_land_for_smd_and_hole_anchor_for_through_
         .unwrap();
     assert_eq!(slot_draft["applied"], true);
     assert_eq!(slot_draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"], slot_preview["alignment"]);
+}
+
+/// Both registration and pin-one selection must use the centre of the rotated copper,
+/// including the mounting offset, even when the electrical anchor is off centre.
+#[test]
+fn alignment_landmarks_follow_rotated_polygon_and_compound_copper_bounds() {
+    use crate::board::{
+        compound_pad::{Anchor, CompoundPad, Primitive},
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+    };
+    let (session, fp_id) = bound_resistor_0603();
+    let project = session.project().unwrap();
+    let placed = &project.board.footprints()[0];
+    let mut def = (**project.board.definitions.get(&placed.key().unwrap()).unwrap()).clone();
+    let point = |x_nm, y_nm| Point { x_nm, y_nm };
+    let outline = vec![point(-200_000, -200_000), point(800_000, -200_000), point(800_000, 200_000), point(-200_000, 200_000)];
+    let compound =
+        CompoundPad { anchor: Anchor::Rectangle, primitives: vec![Primitive::Polygon { points: outline.clone(), stroke_nm: 0, filled: true }] };
+    for shape in [
+        PadShape::Polygon { points: outline.into(), stroke_nm: 0 },
+        PadShape::Compound { geometry: Arc::new(compound), offset_nm: 0, paste_anchor_height_nm: None },
+    ] {
+        let pad = def.pads.iter_mut().find(|pad| pad.number == "1").unwrap();
+        pad.center = point(-750_000, 100_000);
+        let mut geometry = pad.land();
+        geometry.width_nm = 400_000;
+        geometry.height_nm = 400_000;
+        geometry.corner_radius_nm = 0;
+        geometry.rotation = 90;
+        geometry.shape = shape;
+        let land = OffsetLand { geometry, offset: point(50_000, 25_000) };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+            ..PadStack::default()
+        }));
+        // +300 µm along local X rotates to -300 µm in layout Y, before model Y inversion.
+        let target = pad_registration_target(pad, &fp_id).unwrap();
+        assert_eq!(target, PointNm { x_nm: -700_000, y_nm: 175_000, z_nm: 0 });
+        let pin = placed_pin1(&def, placed).unwrap();
+        assert_eq!([pin.x_nm, pin.y_nm], [target.x_nm, target.y_nm]);
+    }
 }
 
 #[test]

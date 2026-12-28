@@ -32,15 +32,20 @@ project and work offline. The renderer never opens the source locator.
 
 ### World-pose inspection and alignment helpers
 
-Selecting a placed footprint shows its 3D model binding, provenance, binding
-alignment, `source_frame`, and composed world pose read-only in **Properties**
-and in MCP footprint inspection (`model` field), covering native package
-bindings, catalog-resolved linked footprint defaults, and visible imported STEP
-bodies (`bodies`, with per-body pose and scale). Properties shows the composed
-origin and axes in the current display unit. MCP footprint inspection carries
-the exact pose in `model.world_pose`: `translation_nm`, `axes` and `matrix_mm`.
-Both use the same shared pose composition as the 3D view without reading STEP
-geometry bytes during ordinary inspection.
+Select one placed footprint to see its model binding and, when available,
+source frame, alignment and world pose in **Properties**. The origin uses the
+current display unit; the X and Z axis vectors are unitless. MCP footprint
+inspection also reports the model record’s `source` and `license`. Neither
+inspection path reads STEP geometry bytes.
+
+The pose maps file coordinates into the 3D view’s `board/1` frame: X follows
+layout X, Y runs opposite layout Y, and Z is zero at the finished top surface.
+For a package model, a linked footprint default or a single visible resolved
+imported body, read `model.world_pose` (`translation_nm`, `axes`, `matrix_mm`).
+With multiple imported bodies, read `model.bodies[].world_pose` instead; each
+body has its own transform, including any scale. Bottom-side poses require a
+finished thickness in Board Setup. Without it, inspection omits the poses and
+reports `model.pose_unavailable_reason`.
 
 Because inspection does not read the model, `model.binding` (the **Model
 binding** row in Properties) is not the verified [model state](../design/3d-model-records.md#model-states).
@@ -54,9 +59,10 @@ not read. Run `pcb.inspect_model_states` for the verified state, including
 `bound`.
 
 Visible imported (KiCad) STEP bodies are reported as `imported`, which is not a
-model state. Inspection lists each body whose bytes the project carries; when a
-visible imported STEP asset is unavailable, inspection records that `reason`
-(and reports `geometry_unavailable` when no carried body remains).
+model state. Inspection lists visible STEP bodies with embedded bytes or linked
+bytes verified in the current session. Linked bytes are not saved in the project.
+An unavailable visible STEP asset gives a `reason` and, if no body remains
+available, a `geometry_unavailable` binding.
 `pcb.inspect_model_states` checks only package bindings and linked footprint
 defaults, so it lists such a footprint as `unbound`.
 
@@ -65,13 +71,18 @@ and, unless `dry_run: true`, apply it to a **returned editor draft**:
 
 - `model.align_face`: seats a chosen model face (`model_min_z`, `model_max_z`,
   `{pick: [nx, ny, nz]}`, or explicit `point_nm` and `normal`) onto the board
-  plane or target point. `in_plane_rotation_mdeg` spins about the axis opposite
+  plane or target point. Supply `normal` only without `face`. Use `point_nm`
+  with `normal` or `{pick: ...}`, not with either Z extremum. Without
+  `target_point_nm` the alignment’s X and Y offsets are zero.
+  `in_plane_rotation_mdeg` spins about the axis opposite
   the outward `target_normal` (positive Z for the default downward normal),
   preserving the chosen face direction. For oblique `{pick: [nx, ny, nz]}` without `point_nm`,
   the supporting plane is derived from bound STEP geometry; when only
   axis-aligned `model_bounds` are supplied, provide `point_nm`.
 - `model.align_two_points`: registers two model points onto two target points
-  or footprint pads, refusing span mismatches beyond `tolerance_nm`.
+  or footprint pads. Supply either `target_points` or `pads`, not both. The
+  command refuses span mismatches beyond `tolerance_nm`. For spans with an XY
+  heading it turns about Z before correcting the difference in elevation.
 - `model.align_auto`: centres and seats a model on its footprint bounds,
   choosing the quarter turn that best matches the footprint aspect ratio.
   Supply `model_pin1_nm` to break ties between equally good orientations.
@@ -80,9 +91,9 @@ and, unless `dry_run: true`, apply it to a **returned editor draft**:
   Without a target the first matching quarter turn wins.
 
 Pad targets use the selected placement’s Pad Properties overrides in local
-footprint coordinates. Named pads and the pin-one landmark use the mounting
-land centre for surface-mount pads and the drill or slot centre for through-hole
-pads. Automatic bounds use mounting copper contours, or the hole extents when
+footprint coordinates. Named pads and the pin-one landmark use the centre of
+the rotated mounting copper bounds for surface-mount pads and the drill or slot
+centre for through-hole pads. Automatic bounds use mounting copper contours, or the hole extents when
 through-hole mounting copper is omitted. A surface-mount pad without mounting
 copper supplies neither bounds nor a landmark and is refused as a named target.
 Pad overrides are not copied into the library draft.
@@ -98,7 +109,7 @@ Editor item with its default STEP alignment updated. Review and publish the
 draft as a new library revision, then adopt it explicitly. Neither operation
 is automatic: the project revision, undo history and pinned definitions are
 unchanged. A dry run returns only the preview, without a draft.
-All three commands are refused in read-only sessions (`OutOfScope`). In live
+All three commands are refused in read-only sessions (`out_of_scope`). In live
 desktop sessions, `model.align_face` and `model.align_auto` run on the
 background worker so reading, verifying and parsing STEP geometry never blocks
 the editor frame.

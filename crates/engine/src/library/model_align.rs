@@ -709,6 +709,8 @@ fn alignment_draft(
     Err(CommandError::InvalidParams(format!("footprint {fp_id} has no bound 3D model to align")))
 }
 
+/// Seat an extremal face, a picked face, or a point with its own normal. Reject
+/// conflicting selectors rather than silently dropping a caller's point or normal.
 fn align_face(
     params: &Value,
     project: Option<&Project>,
@@ -718,6 +720,12 @@ fn align_face(
     let face: Option<FaceSelector> = params.get("face").filter(|v| !v.is_null()).map(parse_face_selector).transpose()?;
     let explicit_point: Option<PointNm> = parse_optional(params, "point_nm")?;
     let explicit_normal: Option<[f64; 3]> = parse_optional(params, "normal")?;
+    if face.is_some() && explicit_normal.is_some() {
+        return Err(CommandError::InvalidParams("`face` already specifies the normal; omit `normal`.".into()));
+    }
+    if matches!(face, Some(FaceSelector::MinZ | FaceSelector::MaxZ)) && explicit_point.is_some() {
+        return Err(CommandError::InvalidParams("use `point_nm` with `normal` or `face.pick`, not with `model_min_z` or `model_max_z`.".into()));
+    }
     let explicit_bounds: Option<Bounds3d> = parse_optional(params, "model_bounds")?;
     let mut source_frame: Option<SourceFrame> = parse_optional(params, "source_frame")?;
     let target_normal_raw: [f64; 3] = parse_optional(params, "target_normal")?.unwrap_or([0.0, 0.0, -1.0]);
@@ -863,6 +871,8 @@ fn resolve_bounds_for_face(
     Ok((min, max, record.source_frame))
 }
 
+/// Match the span headings, then their inclinations, preserving the model's up
+/// direction for reversed planar pins. A vertical span has no preferred heading.
 fn align_two_points(
     params: &Value,
     project: Option<&Project>,
@@ -942,12 +952,13 @@ fn align_two_points(
 
     let dm_xy = dm[0].hypot(dm[1]);
     let dt_xy = dt[0].hypot(dt[1]);
-    // Yaw preserves elevation, not just Z displacement when the spans differ in length.
-    let elevation_delta = dm[2].atan2(dm_xy) - dt[2].atan2(dt_xy);
-    let rotation_mdeg = if elevation_delta.abs() <= f64::EPSILON && dm_xy >= 1.0 && dt_xy >= 1.0 {
+    let rotation_mdeg = if dm_xy >= 1.0 && dt_xy >= 1.0 {
+        // The shortest 3D turn can roll the model upside down for nearly opposite spans.
+        // Turn around Z first, then tilt about the horizontal axis across the target heading.
         let yaw = dt[1].atan2(dt[0]) - dm[1].atan2(dm[0]);
-        let z = radians_to_mdeg(yaw);
-        RotationMdeg { x: 0, y: 0, z }
+        let tilt = dm[2].atan2(dm_xy) - dt[2].atan2(dt_xy);
+        let across = [-dt[1] / dt_xy, dt[0] / dt_xy, 0.0];
+        rotation_axes_to_mdeg(mat_mul(axis_angle_axes(across, tilt), axis_angle_axes([0.0, 0.0, 1.0], yaw)))
     } else {
         let n_m = normalize(dm).ok_or_else(|| CommandError::InvalidParams("`model_points` must be distinct.".into()))?;
         let n_t = normalize(dt).ok_or_else(|| CommandError::InvalidParams("`target_points` must be distinct.".into()))?;
@@ -1228,30 +1239,28 @@ fn effective_pad<'a>(placed: &'a Footprint, default: &'a RectPad) -> &'a RectPad
     placed.pad_overrides.get(&default.number).unwrap_or(default)
 }
 
+/// Named targets require a landmark, whereas automatic pin-one selection may omit it.
 fn pad_registration_target(pad: &RectPad, fp_id: &str) -> Result<PointNm, CommandError> {
-    let center = match pad.copper {
-        CopperBinding::ComponentSide => {
-            let mounting = pad.mounting_land().ok_or_else(|| {
-                CommandError::InvalidParams(format!("pad `{}` on {fp_id} has no mounting copper land to align against", pad.number))
-            })?;
-            mounting
-                .center(pad.center)
-                .ok_or_else(|| CommandError::InvalidParams(format!("pad `{}` on {fp_id} has an invalid mounting copper land offset", pad.number)))?
-        }
-        // Through-hole pins pass through the physical drill or plated slot, which stays anchored
-        // at `pad.center` even when a pad stack offsets or omits mounting copper.
-        CopperBinding::AllCopper => pad.center,
-    };
-    // Model frame has +X = footprint +X, +Y = footprint -Y, Z = 0 on board surface.
-    Ok(PointNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg(), z_nm: 0 })
+    let center = pad_model_center(pad)
+        .ok_or_else(|| CommandError::InvalidParams(format!("pad `{}` on {fp_id} has no usable mounting copper land to align against", pad.number)))?;
+    Ok(PointNm { x_nm: center.x_nm, y_nm: center.y_nm, z_nm: 0 })
 }
 
+/// Use the rotated mounting copper bounds, not the electrical anchor of an asymmetric
+/// land. Drilled and slotted pins instead follow the hole, even with omitted copper.
 fn pad_model_center(pad: &RectPad) -> Option<Point2dNm> {
-    let center = match pad.copper {
-        CopperBinding::ComponentSide => pad.mounting_land()?.center(pad.center)?,
-        CopperBinding::AllCopper => pad.center,
+    let (x_nm, y_nm) = match pad.copper {
+        CopperBinding::ComponentSide => {
+            let land = pad.mounting_land()?.place(pad.center, &|point| point)?;
+            let [left, top, right, bottom] = land.contour().bounds();
+            if ![left, top, right, bottom].into_iter().all(f64::is_finite) || left > right || top > bottom {
+                return None;
+            }
+            (left.midpoint(right).round() as i64, top.midpoint(bottom).round() as i64)
+        }
+        CopperBinding::AllCopper => (pad.center.x_nm, pad.center.y_nm),
     };
-    Some(Point2dNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg() })
+    Some(Point2dNm { x_nm, y_nm: y_nm.saturating_neg() })
 }
 
 fn placed_pin1(def: &FootprintDefinition, placed: &Footprint) -> Option<Point2dNm> {
