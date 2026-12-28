@@ -2111,6 +2111,8 @@ impl EditorView {
         // A filter, workspace or document change makes the last gesture's hint stale.
         self.schematic.filter_hint = None;
         self.board.filter_hint = None;
+        // A Draw wire press this pane has not consumed must not fire when it regains focus.
+        self.schematic.wire_draft.click_requested = None;
         self.input_epoch += 1;
     }
 

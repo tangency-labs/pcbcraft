@@ -1439,7 +1439,7 @@ pub(crate) fn show(
         && !ui.ctx().egui_wants_keyboard_input()
         && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
         && let Some(pointer) = response.hover_pos()
-        && let Some((anchor, _)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected)
+        && let Some((anchor, _)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected, &appearances)
     {
         return Some(Click::StartWire(anchor));
     }
@@ -1448,7 +1448,7 @@ pub(crate) fn show(
         && !ui.ctx().egui_wants_keyboard_input()
         && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
         && let Some(pointer) = response.hover_pos()
-        && let Some((_, point)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected)
+        && let Some((_, point)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected, &appearances)
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::wire(&painter, pointer, screen(point), true);
@@ -1679,8 +1679,11 @@ fn join_row(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, join: w
 ///
 /// Returns `None` where a click would do something else first: inspect a pin (when pins are
 /// selectable), select a no-connect marker or a symbol field, or select a sheet pin. It also
-/// returns `None` when no pin lead, open wire end or label anchor is under the pointer, or when the
-/// anchor lies inside a selectable symbol body but farther than the pin radius from the pointer.
+/// returns `None` over selectable net-label ink more than 6 px from that label's anchor, which a
+/// click selects, and when no pin lead, open wire end or label anchor is under the pointer. Inside
+/// a selectable symbol body the anchor must lie within the pin radius of the pointer, unless a
+/// selectable wire is under the pointer: a click picks that wire before the body, as
+/// `selection::at` does.
 #[allow(clippy::too_many_arguments)]
 fn click_wire_start(
     ui: &Ui,
@@ -1693,6 +1696,7 @@ fn click_wire_start(
     draft: &Draft,
     revision: u64,
     selected: &Selection,
+    appearances: &wires::Appearances,
 ) -> Option<(Anchor, Point)> {
     if (filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
         || (filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
@@ -1701,10 +1705,20 @@ fn click_wire_start(
     {
         return None;
     }
+    // Clicking a label's ink away from its anchor selects the label (`net_labels::pick`).
+    let on_label_ink = project.net_labels().iter().any(|label| {
+        filters.allows_net_label(label.style)
+            && crate::net_labels::bounds(project, ui.painter(), camera, rect, label).contains(pointer)
+            && camera.screen(label.at, rect).distance(pointer) > 6.
+    });
+    if on_label_ink {
+        return None;
+    }
     let anchor = wires::node_at(project, camera, rect, pointer, draft, revision)?;
     let point = anchor.position(project)?;
     let near_anchor = camera.screen(point, rect).distance(pointer) <= theme::SCHEMATIC_PIN_RADIUS.min(camera.unit_step() / 2.);
-    (!filters.symbols || symbol_at(project, camera, rect, pointer).is_none() || near_anchor).then_some((anchor, point))
+    let on_wire = || filters.wires && wires::at(project, camera, rect, pointer, appearances).is_some();
+    (!filters.symbols || near_anchor || symbol_at(project, camera, rect, pointer).is_none() || on_wire()).then_some((anchor, point))
 }
 
 /// Preserve the chosen stacked symbol under the press, otherwise pick the nearest body.

@@ -357,6 +357,18 @@ fn w_draws_a_whole_route_like_clicks_and_starts_the_next_one() {
     assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
+/// A Draw wire press the pane has not consumed is dropped when the pane loses input, so it cannot
+/// start or advance a wire after focus returns.
+#[test]
+fn a_pending_w_press_is_dropped_when_the_pane_loses_input() {
+    let mut h = editor();
+    for click in [crate::schematic_canvas::KeyClick::Idle, crate::schematic_canvas::KeyClick::Wire] {
+        h.state_mut().views.active.schematic.wire_draft.click_requested = Some(click);
+        h.state_mut().views.suspend();
+        assert_eq!(h.state().views.active.schematic.wire_draft.click_requested, None);
+    }
+}
+
 /// The model position of pin `index` on the first placed symbol.
 fn symbol_pin(h: &Harness<'_, PcbApp>, index: usize) -> pcbcraft_engine::schematic::Point {
     h.state().session.project().unwrap().symbols()[0].pins()[index]
