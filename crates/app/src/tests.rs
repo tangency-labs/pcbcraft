@@ -64,6 +64,7 @@ mod copy_layout;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
+mod dialog_footers;
 mod display_units;
 #[cfg(not(target_arch = "wasm32"))]
 mod easyeda_import;

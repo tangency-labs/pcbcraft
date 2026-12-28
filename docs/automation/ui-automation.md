@@ -201,7 +201,7 @@ A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
-`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`new_zone:rectangle`, and `new_zone:draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`,
 `clearance_override`, `remove_unconnected_islands`, and
