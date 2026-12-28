@@ -662,6 +662,100 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
+/// A reader that predates panels can identify the newer envelope even when it cannot decode the recipe.
+#[test]
+fn panel_recipe_signals_a_newer_project_to_a_reader_up_to_86() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(1),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let refused = refuse_newer_format(ENTRY_POINT, entry["format"].as_str().unwrap(), SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+}
+
+/// A project with sizing targets stays readable in project/86, advances to project/87 when a
+/// panel recipe is added, round-trips both through save and reopen, and returns to project/86
+/// when the panel recipe is removed.
+#[test]
+fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let (board, class_target, net_target) = {
+        use crate::nets::{AnchorKind, NetAddress};
+        let project = s.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let class_id = project.net_classes().definitions[0].id;
+        let label = project.net_labels().iter().find(|label| label.name == "VIN").unwrap();
+        let net_id = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+        let net_address = NetAddress { project: project.id(), scope: project.net_scope(), net: net_id };
+        (board, json!({"kind":"net_class","project":project.id(),"class":class_id}), json!({"kind":"net","address":net_address}))
+    };
+    let class_intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let net_intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":class_intent}));
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":net_intent}));
+    let sizing_only = documents(&s);
+    assert_eq!(document_format(&sizing_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    let reopened_86 = decode_documents(&sizing_only).unwrap();
+    assert_eq!(reopened_86.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened_86.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(encode_documents(reopened_86).unwrap(), sizing_only);
+
+    let recipe = Uuid::from_u128(0x87);
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":recipe,"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90]}
+        }}),
+    );
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let class_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":class_target})).unwrap();
+    let net_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(class_report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
+    assert_eq!(net_report["intent"]["maximum_continuous_current"], json!({"value":"3","unit":"A"}));
+
+    let refused_reader = refuse_newer_format(ENTRY_POINT, "pcbcraft-project/87", SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused_reader, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+
+    let mut downgraded = combined.clone();
+    edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/86"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    let mut missing_panel = combined.clone();
+    edit(&mut missing_panel, ENTRY_POINT, |v| {
+        v["output_recipes"][0]["content"].as_object_mut().unwrap().remove("panel");
+    });
+    assert!(decode_documents(&missing_panel).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let without_panel = documents(&s);
+    assert_eq!(document_format(&without_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    assert_eq!(without_panel, sizing_only);
+}
+
 /// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
 /// stops at `pcbcraft-project/82` refuses it as saved by a newer PCBCraft before inspecting the
 /// unknown `placement_columns` recipe field.
@@ -844,11 +938,11 @@ pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str)
     (s, sub_path, component, variant)
 }
 
-/// An embedded 3D model retained only by a variant substitution writes `pcbcraft-project/87` so
-/// readers up to project/86 refuse it instead of dropping the STEP bytes on resave.
+/// An embedded 3D model retained only by a variant substitution writes `pcbcraft-project/88` so
+/// readers up to project/87 refuse it instead of dropping the STEP bytes on resave.
 #[test]
-fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_format_86_reader() {
-    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+fn a_format_88_project_with_a_substitute_only_embedded_model_is_refused_by_earlier_readers() {
+    use super::documents::{PANEL_PROJECT_FORMAT, SIZING_PROJECT_FORMAT, refuse_newer_format};
 
     let (mut s, sub_path, component, variant) = embedded_substitution();
     let saved = documents(&s);
@@ -861,12 +955,14 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     let reopened = decode_documents(&saved).unwrap();
     assert!(has_current_write_formats(&saved, &reopened));
     assert_eq!(encode_documents(reopened).unwrap(), saved);
-    let refused = refuse_newer_format(ENTRY_POINT, &format, SIZING_PROJECT_FORMAT).unwrap_err();
-    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+    for earlier in [SIZING_PROJECT_FORMAT, PANEL_PROJECT_FORMAT] {
+        let refused = refuse_newer_format(ENTRY_POINT, &format, earlier).unwrap_err();
+        assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/88", earlier));
+    }
 
     let mut downgraded = saved.clone();
     edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/72"));
-    assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/87"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("require pcbcraft-project/88"));
 
     // An older project/72 without substitution-only asset bytes remains readable and keeps /72.
     let mut legacy_72 = saved.clone();
@@ -879,7 +975,7 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     assert!(!legacy_resaved.contains_key(&sub_path));
     assert_eq!(encode_documents(decode_documents(&legacy_resaved).unwrap()).unwrap(), legacy_resaved);
 
-    // Missing or tampered substitution-only bytes never block opening a project/87 file.
+    // Missing or tampered substitution-only bytes never block opening a project/88 file.
     let mut missing = saved.clone();
     missing.remove(&sub_path);
     assert!(decode_documents(&missing).unwrap().asset_payload(&sub_path).is_none());
@@ -887,7 +983,7 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     tampered.get_mut(&sub_path).unwrap()[0] ^= 1;
     assert!(decode_documents(&tampered).unwrap().asset_payload(&sub_path).is_none());
 
-    // Optional project/80..86 records and ownership flags coexist with project/87.
+    // Optional project/80..86 records and ownership flags coexist with project/88.
     let sheet = s.project().unwrap().sheet_target().id();
     apply(&mut s, crate::simulation_setup::SET_SETUP, json!({"sheet": sheet, "configuration": {"playback_speed": 2.0}}));
     let comment = json!({"expected_revision": s.revision(), "at": {"x_nm": 0, "y_nm": 0}, "text": "Check substitute body", "author": "Ada"});
@@ -899,7 +995,7 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     apply(&mut s, crate::nets::intent::SET, json!({"version": 1, "target": target, "intent": intent}));
     let combined = documents(&s);
     let entry: Value = serde_json::from_slice(&combined[ENTRY_POINT]).unwrap();
-    assert_eq!(entry["format"], "pcbcraft-project/87");
+    assert_eq!(entry["format"], "pcbcraft-project/88");
     assert_eq!(entry["comments"], json!(true));
     assert_eq!(entry["simulation_setup"], json!(true));
     assert!(project_owns_comments(&combined[ENTRY_POINT]));
@@ -909,7 +1005,29 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
     assert_eq!(encode_documents(combined_open).unwrap(), combined);
     let mut downgraded_86 = combined.clone();
     edit(&mut downgraded_86, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/86"));
-    assert!(decode_documents(&downgraded_86).unwrap_err().contains("require pcbcraft-project/87"));
+    assert!(decode_documents(&downgraded_86).unwrap_err().contains("require pcbcraft-project/88"));
+
+    // A panel can coexist with the embedded substitute, but /87 alone cannot protect its bytes.
+    let mut panel = Session::default();
+    panel.open_snapshot(s.snapshot().unwrap());
+    let board = panel.project().unwrap().board_target().unwrap().board;
+    apply(
+        &mut panel,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(1),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let mut both = documents(&panel);
+    assert_eq!(document_format(&both[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/88"));
+    assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
+    edit(&mut both, ENTRY_POINT, |v| v["format"] = json!(PANEL_PROJECT_FORMAT));
+    assert!(decode_documents(&both).unwrap_err().contains("require pcbcraft-project/88"));
+    apply(&mut panel, "project.set_variant_substitution", json!({"variant": variant, "component": component, "substitute": null}));
+    let panel_only = documents(&panel);
+    assert_eq!(document_format(&panel_only[ENTRY_POINT]).as_deref(), Some(PANEL_PROJECT_FORMAT));
+    assert_eq!(encode_documents(decode_documents(&panel_only).unwrap()).unwrap(), panel_only);
 
     // Clearing the substitution removes the asset and steps the header back to project/86 (sizing target remains).
     apply(&mut s, "project.set_variant_substitution", json!({"variant": variant, "component": component, "substitute": null}));
@@ -919,9 +1037,9 @@ fn a_format_87_project_with_a_substitute_only_embedded_model_is_refused_by_a_for
 }
 
 /// Losing the substitute record must not block electrical editing. Its package binding survives
-/// recovery, but without a record to verify the bytes they no longer select project/87.
+/// recovery, but without a record to verify the bytes they no longer select project/88.
 #[test]
-fn a_format_87_project_recovers_when_the_only_substitute_record_is_lost() {
+fn a_format_88_project_recovers_when_the_only_substitute_record_is_lost() {
     let (s, path, _, _) = embedded_substitution();
     let saved = documents(&s);
     let record = "library/models/parts-demo/sub-body.r1.json";
@@ -945,9 +1063,9 @@ fn a_format_87_project_recovers_when_the_only_substitute_record_is_lost() {
 }
 
 /// A substitute cannot invalidate a Base asset with the same hash and a different declared size,
-/// and losing the Base record on a shared `/72` body recovers and upgrades to `/87` on save.
+/// and losing the Base record on a shared `/72` body recovers and upgrades to `/88` on save.
 #[test]
-fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
+fn a_format_88_project_needs_bytes_not_already_retained_by_base() {
     let (s, path, _, _) = embedded_substitution();
     let mut shared = documents(&s);
     shared.remove(&path);
@@ -968,13 +1086,13 @@ fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
     }
     let shared = encode_documents(decode_documents(&shared).unwrap()).unwrap();
 
-    // An intact non-embeddable Base record still enforces the clean /87 downgrade refusal.
+    // An intact non-embeddable Base record still enforces the clean /88 downgrade refusal.
     let mut restricted_base = shared.clone();
     edit(&mut restricted_base, base_record, |v| v["redistribution"] = json!("not_allowed"));
-    assert!(decode_documents(&restricted_base).unwrap_err().contains("require pcbcraft-project/87"));
+    assert!(decode_documents(&restricted_base).unwrap_err().contains("require pcbcraft-project/88"));
 
     // Losing or corrupting the Base record on a shared /72 body opens editable, retains only bytes
-    // independently verified by the surviving substitute record, upgrades to /87 on save, and reopens stably.
+    // independently verified by the surviving substitute record, upgrades to /88 on save, and reopens stably.
     let base_part = "library/parts/parts-demo/resistor.r1.json";
     let check_editable = |project: Arc<Project>| {
         let mut editable = Session::default();
@@ -1021,7 +1139,7 @@ fn a_format_87_project_needs_bytes_not_already_retained_by_base() {
     assert!(!resaved.contains_key(&base_path));
 
     // Container/4 drops a damaged listed Base record before decoding; the archive still opens
-    // editable with the substitute's verified bytes and upgrades to /87 on resave.
+    // editable with the substitute's verified bytes and upgrades to /88 on resave.
     let packed = encode_packed_documents(shared.clone()).unwrap();
     let mut zip = zip::ZipArchive::new(Cursor::new(&packed)).unwrap();
     let mut entries = Documents::new();

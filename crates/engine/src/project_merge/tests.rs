@@ -848,7 +848,7 @@ fn removing_packaged_owners_upgrades_variant_storage() {
         assert_eq!(first[ENTRY_POINT], second[ENTRY_POINT]);
         assert_eq!(parse(&first).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");
         let expected = edited(&second, |s| apply(s, crate::DELETE_FOOTPRINTS, json!({"footprints":[ids[0]]})));
-        assert_eq!(parse(&expected).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/87");
+        assert_eq!(parse(&expected).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/88");
         for (ours, theirs) in [(&first, &second), (&second, &first)] {
             let merged = merge(&base, ours, theirs, None).unwrap().documents;
             assert_eq!(merged, expected);
@@ -876,7 +876,7 @@ fn clearing_the_last_substitutions_steps_variant_storage_back() {
     };
     let (left, right) = (clear(first), clear(second));
     assert_eq!(left[ENTRY_POINT], right[ENTRY_POINT]);
-    assert_eq!(parse(&left).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/87");
+    assert_eq!(parse(&left).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/88");
     for (ours, theirs) in [(&left, &right), (&right, &left)] {
         let merged = merge(&base, ours, theirs, None).unwrap().documents;
         assert_eq!(parse(&merged).unwrap()[ENTRY_POINT]["format"], "pcbcraft-project/72");

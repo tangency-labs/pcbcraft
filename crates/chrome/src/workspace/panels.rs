@@ -582,7 +582,8 @@ impl Panel {
         } else {
             [width, DEFAULT_FLOATING_HEIGHT]
         };
-        let room = (canvas.size() - vec2(2.0 * gap, 2.0 * gap)).max(vec2(1.0, 1.0));
+        // A dock can be narrower than the canvas. Fit this frame without changing the saved size.
+        let room = (area.size().min(canvas.size()) - vec2(2.0 * gap, 2.0 * gap)).max(vec2(1.0, 1.0));
         let width = if own_width { requested[0].clamp(240.0_f32.min(room.x), room.x) } else { requested[0].min(room.x) };
         let height = if resizable && floating {
             requested[1].clamp(180.0_f32.min(room.y), room.y)
@@ -823,6 +824,35 @@ mod tests {
             assert!(rect.is_positive(), "{rect:?}");
             assert!(rect.top() >= dock.top() - 0.5 && rect.bottom() <= dock.bottom() + 0.5, "{rect:?} must stay in {dock:?}");
             assert_eq!(panel.saved_state(), before);
+        }
+    }
+
+    #[test]
+    fn power_tree_width_fits_the_dock_without_losing_the_floating_size() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let canvas = Rect::from_min_size(pos2(0., 0.), vec2(1200., 900.));
+        let dock = Rect::from_min_size(pos2(400., 100.), vec2(320., 700.));
+        for style in [PanelStyle::Compact, PanelStyle::Floating] {
+            let mut panel = Panel::new(Position::Left);
+            panel.state.size = Some([560., 520.]);
+            for position in [Position::Left, Position::Right, Position::Floating] {
+                panel.set_position(position, None);
+                let mut rect = Rect::NOTHING;
+                for _ in 0..3 {
+                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        style.publish(ui.ctx());
+                        rect = panel.show_resizable(ui, Id::unique("tree"), "Power Tree", canvas, dock, false, 560., |_| {}).0;
+                    });
+                    output.drop_without_applying_deltas();
+                }
+                assert_eq!(panel.saved_state().size, Some([560., 520.]));
+                if position == Position::Floating {
+                    assert!((rect.width() - 560.).abs() <= 1., "{rect:?}");
+                } else {
+                    assert!(rect.is_positive() && dock.expand(0.5).contains_rect(rect), "{style:?} {position:?} {rect:?}");
+                }
+            }
         }
     }
 

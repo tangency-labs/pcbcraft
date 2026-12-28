@@ -159,6 +159,14 @@ impl Variant {
         Ok(Cow::Owned(effective))
     }
 
+    /// A stored value override of `part` as this build's BOM shows it: a quantity of the listed
+    /// selection (the substitute, else Base's) in its display form, any other text as stored.
+    /// Reads the selection only, so a table can call it for every cell it draws.
+    pub(crate) fn shown_value<'v>(&self, part: &PartInstance, value: &'v str) -> Cow<'v, str> {
+        let selection = self.substitutions.get(&part.ordinal).or(part.part.as_ref());
+        selection.and_then(|selection| selection.display_primary_input(value)).map_or(Cow::Borrowed(value), Cow::Owned)
+    }
+
     /// `project` with every part as this build lists it ([`Self::effective`]), so that text which
     /// refers to a part, such as `${VALUE}` or `${R1:VALUE}`, resolves to this build's values.
     /// Only the part table differs; the authored project is not changed. The copy shares the

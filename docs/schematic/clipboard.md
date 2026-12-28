@@ -7,7 +7,7 @@ the receiving project does not need the source library or source project open.
 The clipboard contains only the selected design fragment, with no source-folder
 paths or unrelated project objects.
 
-Select symbols, whole wire routes, net labels or text notes, then use **Ctrl+C**, **Ctrl+X**
+Select symbols, whole wire routes, net labels, text notes, buses or bus entries, then use **Ctrl+C**, **Ctrl+X**
 or **Ctrl+V** (**⌘** on macOS). These actions also appear in the canvas context menu and Capture → Modify.
 **Ctrl+D** duplicates the selection through the same placement path without
 changing the system clipboard. In text fields, these keys retain ordinary text
@@ -379,7 +379,10 @@ Ordinary PCB paste duplicates logical and physical objects together. It takes
 map keyed by every source sheet UUID. Each value explicitly supplies a destination
 `sheet` UUID and `at: {x_nm, y_nm}` anchor. Schematic placement is independent of
 board coordinates. `rotation`, `references` and `net_name_suffix` follow the
-schematic policies, with rotation applying only to physical geometry. Copied
+schematic policies, with rotation applying only to physical geometry. Pasted
+pins that land on pins already on the destination sheet connect as they do with
+`schematic.paste` by default: a landing that would join two nets refuses the
+paste with the `joins_nets` merges listed, so choose another anchor. Copied
 power annotations stay excluded from the board. A destination with an accepted
 PCB baseline must have no unrelated pending update; paste accepts only its own
 new component/package additions. Legacy two-pad markers require native package
