@@ -938,6 +938,12 @@ impl PcbApp {
                 if let Dialog::CommandSearch(search) = &mut self.dialog
                     && search.block_generation == Some(generation)
                 {
+                    // Views can also disappear without the native window-close callback.
+                    if search.view.and_then(|view| self.views.owner(view)).is_none() {
+                        self.dialog = Dialog::None;
+                        self.stop_block_quit();
+                        return;
+                    }
                     search.block_generation = None;
                     let result = result.map_err(|e| e.to_string()).and_then(|prepared| {
                         let prepared = prepared.ok_or("Block operation canceled.")?;

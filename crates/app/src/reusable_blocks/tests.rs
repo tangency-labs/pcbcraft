@@ -431,6 +431,46 @@ fn command_search_delivers_block_and_defers_insert() {
     assert!(h.state().session.revision() > revision);
 }
 
+/// A pending search belongs to its initiating view, not the window polling the result.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn detached_search_retires_only_the_owning_block_job() {
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+    let mut h = harness_with_snapshot(colliding_destination_snapshot("Detached search"));
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    let capture = r#"schematic.capture_block {"name":"Saved block"}"#;
+    let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Saved block","expected_revision":revision})).unwrap();
+    let insert = format!("schematic.insert_block {}", json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0}));
+    let main = h.state().views.main;
+    let view = h.state().views.active.id();
+    for query in [capture, &insert] {
+        for close_callback in [true, false] {
+            let origin = h.state_mut().views.open_window(view).unwrap();
+            let other = h.state_mut().views.open_window(view).unwrap();
+            h.state_mut().bind_editor_host(origin);
+            search_block(&mut h, query.into());
+            let generation = h.state().reusable_block_files.search_generation().unwrap();
+            h.state_mut().close_editor_host(other, &ctx);
+            assert_eq!(h.state().reusable_block_files.search_generation(), Some(generation));
+            if close_callback {
+                h.state_mut().close_editor_host(origin, &ctx);
+                assert!(!h.state().reusable_block_files.job_busy());
+            } else {
+                // Simulate an independently removed view before polling a ready result.
+                h.state_mut().bind_editor_host(main);
+                h.state_mut().views.close_host(origin);
+            }
+            wait_for_block_job(&mut h);
+            assert!(matches!(h.state().dialog, Dialog::None));
+            assert!(!h.state().reusable_block_files.busy());
+            assert!(h.state().reusable_block_files.captured_save.is_none());
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// A clean project's pending Quit must not swallow write or post-publish sync errors.
 #[test]
 fn failed_block_export_cancels_queued_quit() {

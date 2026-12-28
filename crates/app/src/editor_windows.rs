@@ -856,6 +856,7 @@ impl PcbApp {
             Dialog::FabricationCheck(edit) => Some(edit.view),
             Dialog::OutlinePreview { view, .. } => Some(*view),
             Dialog::InsertBlock(draft) => Some(draft.source.view()),
+            Dialog::CommandSearch(search) if search.block_generation.is_some() => search.view,
             _ => None,
         };
         let owned = dialog_view.is_some_and(|view| self.views.owner(view) == Some(host));
@@ -871,7 +872,9 @@ impl PcbApp {
             draft.host = self.views.main;
         }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
-            if matches!(self.dialog, Dialog::InsertBlock(_)) {
+            let closing_search = matches!(&self.dialog, Dialog::CommandSearch(search)
+                if search.block_generation.is_some() && search.block_generation == self.reusable_block_files.search_generation());
+            if matches!(self.dialog, Dialog::InsertBlock(_)) || closing_search {
                 self.reusable_block_files.cancel_job();
             }
             self.dialog = Dialog::None;
