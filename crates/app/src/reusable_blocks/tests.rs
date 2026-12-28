@@ -726,8 +726,7 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
                 events.borrow_mut().push(button(false));
             }
             "closed" => h.state_mut().views.close_host(child),
-            "commit" => {}
-            _ => unreachable!(),
+            _ => assert_eq!(action, "commit"),
         }
         release();
         h.step();
