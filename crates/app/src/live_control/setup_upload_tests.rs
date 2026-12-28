@@ -133,7 +133,7 @@ fn refused_ready_block_drops_payload_before_slot_release(app: &mut PcbApp, ctx: 
     app.dialog = crate::Dialog::CommandSearch(Box::default());
     app.poll_remote_block(ctx);
     app.dialog = crate::Dialog::None;
-    assert_eq!(reply.try_recv().unwrap()["code"], ErrorCode::Busy.as_str());
+    assert_eq!(reply.try_recv().unwrap()["code"], ErrorCode::Unavailable.as_str());
     drop(SetupUploadPermit::acquire().unwrap());
 }
 
