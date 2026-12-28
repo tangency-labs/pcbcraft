@@ -1051,7 +1051,7 @@ pub(crate) fn call_editor_with_commit_limit(
                     editor.session().prepare_insert_block(&params["params"])?.finish()?
                 };
                 let candidate_reply = prepared.reply(editor.session(), inspect);
-                check_block_reply_size_limit(request, &candidate_reply, id, prepared.is_effectful(), reply_limit)?;
+                check_block_reply_with_warnings(request, &candidate_reply, id, prepared.is_effectful(), &prepared.model_notices(), reply_limit)?;
                 if prepared.is_effectful() {
                     authorize()?;
                 }
@@ -1309,7 +1309,7 @@ pub(crate) fn call_editor_with_commit_limit_timed(
 
                 let size_start = Instant::now();
                 let candidate_reply = prepared.reply(editor.session(), inspect);
-                check_block_reply_size_limit(request, &candidate_reply, id, prepared.is_effectful(), reply_limit)?;
+                check_block_reply_with_warnings(request, &candidate_reply, id, prepared.is_effectful(), &prepared.model_notices(), reply_limit)?;
                 timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(elapsed_ns(size_start));
 
                 let commit_start = Instant::now();

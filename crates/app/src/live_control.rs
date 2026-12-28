@@ -2678,7 +2678,15 @@ impl PcbApp {
         let verdict = crate::assistant::gate(mode, method, command.as_deref(), params, |scope| self.assistant.always_allowed(scope));
         match (verdict, command, scope) {
             (crate::assistant::Verdict::Ask, Some(command), Some(scope)) if !request.expired() => {
-                let detail = if request.authority.has_setup_upload() {
+                let detail = if command == pcbcraft_engine::clipboard::blocks::INSERT {
+                    let sheet = params["sheet"]
+                        .as_str()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                        .map_or_else(|| "the default sheet".into(), |id| id.to_string());
+                    let action = if params["dry_run"] == true { "Preview without editing" } else { "Insert as one edit" };
+                    let revision = params["expected_revision"].as_u64().map_or_else(|| "invalid revision".into(), |n| n.to_string());
+                    format!("{action}: reusable block on {sheet}, revision {revision}.")
+                } else if request.authority.has_setup_upload() {
                     let params = &request.body()["params"]["params"];
                     let board = params["board"]
                         .as_str()
@@ -3965,6 +3973,54 @@ mod copper_tests {
         });
         app.session.execute(LOAD, &json!({"source":"demo","documents":documents})).unwrap();
         (app, ctx)
+    }
+
+    /// A block model refusal counts toward the wire limit even for a compact reply.
+    #[test]
+    fn deferred_block_budgets_and_delivers_model_warning() {
+        use pcbcraft_engine::{
+            clipboard::blocks::{CAPTURE, INSERT},
+            library::{parts::Reference, sources::part_digest},
+            part_instances::PLACE_PART,
+        };
+        let (mut app, ctx) = restricted_model_app();
+        let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 2 };
+        let digest = part_digest(app.session.libraries().resolve_part(&reference).unwrap());
+        app.session
+            .apply(
+                PLACE_PART,
+                &json!({"library":"parts-demo","definition":"resistor","definition_revision":2,
+            "definition_digest":digest,"package":"0603","x_nm":0,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
+        let capture = app.session.execute(CAPTURE, &json!({"name":"Model","expected_revision":app.session.revision()})).unwrap();
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        app.session.apply("project.set_model_storage", &json!({"default":"embed","expected_revision":app.session.revision()})).unwrap();
+        let revision = app.session.revision();
+        let body = json!({"method":"engine.execute","params":{"command":INSERT,"inspect":false,"params":{
+            "text":capture["block"],"x_nm":0,"y_nm":0,"expected_revision":revision}}});
+        for limit in [Some(64), None] {
+            app.remote_block.reply_limit = limit;
+            let (r, reply, _) = request(&app, body.clone());
+            app.start_remote_block(&ctx, r, false);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let answer = loop {
+                app.poll_remote_block(&ctx);
+                if let Ok(answer) = reply.try_recv() {
+                    break answer;
+                }
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            };
+            if limit.is_some() {
+                assert_eq!(answer["code"], "cap_exceeded", "{answer}");
+                assert_eq!(app.session.revision(), revision);
+            } else {
+                assert!(app.session.revision() > revision, "{answer}");
+                assert_eq!(answer["warnings"][0]["code"], "model_not_embedded");
+                assert_eq!(answer["warnings"][0]["reason"], "redistribution: not_allowed");
+            }
+        }
     }
 
     /// A deferred footprint revision that pins a model it cannot embed answers with the same

@@ -972,7 +972,9 @@ and retains `block_preview` even when `inspect: false`; committing inserts an
 independent copy with fresh references and isolated local nets in one undo
 step. In live editors, both commands prepare off the editor thread and recheck
 revision, cancellation, modal state and the 16 MiB reply-size cap before
-publication.
+publication. Large insertions use one [authenticated upload](../mcp.md) rather
+than splitting the block. Embed mode copies available redistributable models;
+check `warnings` for `model_not_embedded` if a new pin could not be embedded.
 
 `schematic.align_symbols` and `schematic.distribute_symbols` move `symbols` along one
 `axis` so their origins line up or are evenly spaced, with attached wiring kept

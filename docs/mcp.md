@@ -186,11 +186,16 @@ Large Board Setup Preview and Apply requests work with an updated native editor 
 CLI. The CLI switches automatically when the complete request does not fit the
 legacy 64 KiB first frame. For these requests, pass `inspect: false` and inspect
 separately after Apply. The editor authenticates the small first frame before
-accepting a body of at most 16 MiB, with one large Setup request in progress per
+accepting a body of at most 16 MiB, with one expanded upload in progress per
 app. Preview and Apply still use their ordinary revision and review-token
 checks, and Apply is one Undo step. Older editors refuse this transfer; use an
 updated editor or a headless session. The CLI never retries an edit after a lost
 reply.
+
+`schematic.insert_block` (including `dry_run`) uses the same expanded upload
+when necessary. Submit the entire `.pcblock` as `text` in one call. The file
+limit is 8 MiB and the encoded request limit is 16 MiB. Inspection is optional;
+the editor checks the reply size, including model warnings, before committing.
 
 Every other live request, token included, must fit that 64 KiB (65,536-byte) first
 frame. A larger request is refused before it reaches the editor with
