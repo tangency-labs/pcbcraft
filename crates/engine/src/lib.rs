@@ -95,8 +95,8 @@ pub use board::test_point_report::{EXPORT_TEST_POINT_PLOT, EXPORT_TEST_POINTS};
 pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
-    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH, TUNE_TRACK_LENGTH,
-    UNROUTE_CONNECTION,
+    ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH,
+    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -534,6 +534,10 @@ enum ParamKind {
     TrackSegmentWidths,
     TrackId,
     TrackIds,
+    /// The property `pcb.set_property` changes.
+    BoardProperty,
+    /// The value `pcb.set_property` sets: nanometers or a boolean.
+    BoardPropertyValue,
     LayerChanges,
     /// Centerline segments of a pair route that step sideways.
     SidewaysSteps,
@@ -1299,6 +1303,8 @@ impl ParamKind {
             Self::TrackIds => {
                 json!({"type":"array","minItems":1,"maxItems":board::track::MAX_TRACKS,"uniqueItems":true,"items":{"type":"string","format":"uuid"}})
             }
+            Self::BoardProperty => json!({"type":"string","enum":board::track::property::NAMES}),
+            Self::BoardPropertyValue => board::track::property::value_schema(),
             Self::Closed | Self::Locked => json!({"type":"boolean"}),
             Self::RoutePosture => board::route::posture_schema(),
             Self::DragMode => json!({"type":"string","enum":["shove","shove_vias","walkaround","highlight"]}),
@@ -1951,6 +1957,8 @@ impl ParamKind {
             {
                 Ok(())
             }
+            Self::BoardProperty if value.as_str().is_some_and(|name| board::track::property::NAMES.contains(&name)) => Ok(()),
+            Self::BoardPropertyValue if board::track::property::valid_value(value) => Ok(()),
             Self::LayerChanges
                 if serde_json::from_value::<Vec<board::track::LayerChange>>(value.clone())
                     .is_ok_and(|changes| changes.len() <= board::track::MAX_PATH_POINTS) =>
@@ -2494,6 +2502,8 @@ impl ParamKind {
             Self::TrackSegmentWidths => Err("must contain 1–255 track widths from 10000 to 10000000 nanometers"),
             Self::TrackIds if value.as_array().is_some_and(|ids| ids.len() > board::track::MAX_TRACKS) => Err("must list at most 65536 IDs"),
             Self::TrackIds => Err("must contain unique non-nil track UUIDs"),
+            Self::BoardProperty => Err("must be width_nm, diameter_nm, drill_nm or locked"),
+            Self::BoardPropertyValue => Err("must be a size from 10000 to 10000000 nanometers, or true or false"),
             Self::DrawingPoints => Err("must contain 1–2048 bounded vertices"),
             Self::SplitLine => Err("must contain 2–64 bounded vertices"),
             Self::BoardDrawingText => {
@@ -6689,6 +6699,29 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: SET_PROPERTY,
+        title: "Set Object Property",
+        summary: "Set one property on listed tracks and vias in one undo step. Tracks take width_nm; vias take diameter_nm and drill_nm; both take locked. Every listed object must have the property, or nothing changes. Refused if resized copper would join two different nets or a resized object is locked. Returns the old and new value of each changed object; dry_run runs the same checks and changes nothing.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param { name: "ids", required: true, summary: "Unique track segment and via UUIDs from board inspection", kind: ParamKind::TrackIds },
+            Param { name: "property", required: true, summary: "Property to set on every listed object", kind: ParamKind::BoardProperty },
+            Param {
+                name: "value",
+                required: true,
+                summary: "New value: integer nanometers for a size, true or false for locked",
+                kind: ParamKind::BoardPropertyValue,
+            },
+            Param {
+                name: "dry_run",
+                required: false,
+                summary: "Check and report the edit without changing revision or history",
+                kind: ParamKind::Flag,
+            },
+        ],
+    },
+    Command {
         id: SET_VIA_NET,
         title: "Assign Via Net",
         summary: "Set explicit via net intent, or clear it with automatic:true. Conflicting contact is refused atomically.",
@@ -10601,6 +10634,7 @@ impl Session {
             | board::circular_guide::ROUTE_GUIDE
             | MERGE_TRACKS
             | SET_TRACK_WIDTH
+            | SET_PROPERTY
             | SET_VIA_NET
             | SET_VIA_SIZE
             | SET_VIA_SPAN
@@ -11460,6 +11494,9 @@ impl Session {
         if id == REPLACE_TRACK_PATH {
             return self.replace_track_path(params);
         }
+        if id == SET_PROPERTY {
+            return self.set_property(params);
+        }
         if matches!(id, board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE) {
             return self.route_radius(
                 if id == board::circular_guide::ROUTE_GUIDE { board::circular_guide::ROUTE_GUIDE } else { board::radius_route::ROUTE_RADIUS },
@@ -11612,6 +11649,7 @@ impl Session {
     /// publishes nothing and returns no created IDs. A dry run of `project.set_variant_overrides` or
     /// `project.set_variant_substitution` returns its preview as `execute` does, which carries no
     /// project inspection. `pcb.apply_update` adds `board_update_result` as `execute` does.
+    /// `pcb.set_property` returns `{revision, set_property}` for both preview and apply.
     /// `pcb.place_footprint_array` returns `placement` and `courtyard_overlaps` alongside the
     /// revision; its dry run returns the preview without publishing any changes.
     /// Every other command returns the revision from [`Self::apply`].
@@ -11630,6 +11668,9 @@ impl Session {
 
     /// Route a command for [`Self::execute_without_inspection`], which adds `net_names_lost`.
     fn route_without_inspection(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if id == SET_PROPERTY {
+            return self.set_property(params);
+        }
         if matches!(id, SET_VARIANT_OVERRIDES | SET_VARIANT_SUBSTITUTION) && params["dry_run"].as_bool() == Some(true) {
             return self.execute(id, params);
         }
@@ -12344,6 +12385,7 @@ impl Session {
                 | board::circular_guide::ROUTE_GUIDE
                 | MERGE_TRACKS
                 | SET_TRACK_WIDTH
+                | SET_PROPERTY
                 | SET_VIA_NET
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
@@ -13128,6 +13170,9 @@ impl Session {
             }
             REPLACE_TRACK_PATH => {
                 self.replace_track_path(params)?;
+            }
+            SET_PROPERTY => {
+                self.set_property(params)?;
             }
             board::radius_route::ROUTE_RADIUS | board::circular_guide::ROUTE_GUIDE => {
                 self.route_radius(

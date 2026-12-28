@@ -1281,6 +1281,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
+                | pcbcraft_engine::SET_PROPERTY
                 | pcbcraft_engine::STRAIGHTEN_TRACKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::TUNE_PAIR_LENGTH

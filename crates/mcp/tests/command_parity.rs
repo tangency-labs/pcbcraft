@@ -1130,6 +1130,11 @@ fn board_cases(coverage: &mut Coverage) {
                 Edit,
                 json!({"board":board,"origin":{"kind":"point","x_nm":1_000_000,"y_nm":1_000_000},"expected_revision":null}),
             ),
+            (
+                "pcb.set_property",
+                Payload("set_property"),
+                json!({"ids":[track],"property":"width_nm","value":300_000,"dry_run":true,"expected_revision":null}),
+            ),
             ("pcb.set_rules", Edit, json!({"board":board,"rules":null,"expected_revision":null})),
             (
                 "pcb.set_silkscreen",

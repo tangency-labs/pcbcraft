@@ -101,6 +101,8 @@ pub(in crate::board) mod profile_connectivity;
 mod profile_connectivity_tests;
 pub(in crate::board) mod profile_material;
 pub(in crate::board) mod profile_pieces;
+pub(crate) mod property;
+pub use property::SET_PROPERTY;
 mod replace_path;
 pub use replace_path::REPLACE_TRACK_PATH;
 pub mod meander;
@@ -2605,6 +2607,8 @@ fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Opt
             track.width_nm = width_nm;
         }
         added.extend(changed);
+    } else if command == SET_PROPERTY {
+        report = Some(property::set(project, &mut tracks, &mut vias, params, &mut added)?);
     } else if command == SET_VIA_SIZE {
         let changed = ids(params, "vias", |id| vias.binary_search_by_key(id, |via| via.id).is_ok())?;
         if changed.is_empty() {

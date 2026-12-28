@@ -4881,6 +4881,81 @@ mod copper_tests {
         assert!(!app.remote_copper.queue.busy());
     }
 
+    /// A live `pcb.set_property` runs on the copper worker with the headless preview and result,
+    /// is one undo step, and leaves the board unchanged on cancellation or a stale revision.
+    #[test]
+    fn deferred_set_property_matches_headless_and_rejects_stale_and_cancelled() {
+        use pcbcraft_engine as engine;
+        let (mut app, ctx, body) = fixture();
+        let board = body["params"]["params"]["board"].clone();
+        let layer = body["params"]["params"]["layer"].clone();
+        let rev = app.session.revision();
+        app.session
+            .apply(
+                engine::ADD_TRACKS,
+                &json!({"board":board,"layer":layer,"width_nm":250_000,
+                    "points":[{"x_nm":0,"y_nm":0},{"x_nm":2_000_000,"y_nm":0},{"x_nm":5_000_000,"y_nm":0}],
+                    "expected_revision":rev}),
+            )
+            .unwrap();
+        let widths = |app: &PcbApp| -> Vec<i64> {
+            app.session.project().unwrap().boards().next().unwrap().tracks().iter().map(|track| track.width_nm).collect()
+        };
+        let ids: Vec<_> = app.session.project().unwrap().boards().next().unwrap().tracks().iter().map(|t| t.id).collect();
+        let revision = app.session.revision();
+        let snapshot = app.session.snapshot().unwrap();
+        let call = |dry_run: bool, revision: u64| {
+            json!({"method":"engine.execute","params":{"command":engine::SET_PROPERTY,"inspect":false,"params":{
+                "board":board,"ids":ids,"property":"width_nm","value":400_000,"dry_run":dry_run,"expected_revision":revision}}})
+        };
+
+        let preview = call(true, revision);
+        let expected = app.session.execute(engine::SET_PROPERTY, &preview["params"]["params"]).unwrap();
+        assert!(app.defer_copper(&preview));
+        let (req, reply, _) = request(&app, preview);
+        app.start_remote_copper(&ctx, req, false);
+        assert!(app.remote_copper.queue.busy());
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(reply.try_recv().unwrap()["result"], expected);
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+
+        let (req, cancelled, _) = request(&app, call(false, revision));
+        app.start_remote_copper(&ctx, req, false);
+        app.remote_copper.request.as_mut().unwrap().0.deadline = Instant::now();
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(cancelled.try_recv().unwrap()["code"], "cancelled");
+        assert!(Arc::ptr_eq(&snapshot, &app.session.snapshot().unwrap()));
+        assert_eq!(app.session.revision(), revision);
+
+        let (req, stale, _) = request(&app, call(false, revision));
+        app.start_remote_copper(&ctx, req, false);
+        app.session.apply("project.rename", &json!({"name":"Concurrent edit"})).unwrap();
+        let renamed = app.session.revision();
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        assert_eq!(stale.try_recv().unwrap()["code"], "stale_revision");
+        assert_eq!((app.session.revision(), widths(&app)), (renamed, vec![250_000, 250_000]));
+
+        let before = app.session.snapshot().unwrap();
+        let (req, reply, _) = request(&app, call(false, renamed));
+        app.start_remote_copper(&ctx, req, false);
+        for _ in 0..100 {
+            app.poll_remote_copper(&ctx);
+        }
+        let applied = reply.try_recv().unwrap()["result"].clone();
+        assert_eq!(applied["revision"], json!(renamed + 1));
+        assert_eq!(applied["set_property"]["changes"], expected["set_property"]["changes"]);
+        assert_eq!((app.session.revision(), widths(&app)), (renamed + 1, vec![400_000, 400_000]));
+        app.session.apply("edit.undo", &Value::Null).unwrap();
+        assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
+        assert!(!app.remote_copper.queue.busy());
+    }
+
     /// On a large multi-batch board, live `pcb.merge_tracks` yields across batches, leaves the
     /// board unchanged when cancelled or stale mid-flight, and publishes the full merge in one
     /// undo step when current.

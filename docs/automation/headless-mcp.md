@@ -493,7 +493,8 @@ keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width`
 `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`, and
 `pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias). Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
-changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
+changes. To change one property on a list of tracks and vias, use
+[`pcb.set_property`](#set-one-property-on-many-objects). Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
 neighbors repeat, the layer is not copper in the board setup, or its copper would
 join pads on two different nets (the error names both, and its `details` locate the
@@ -606,6 +607,38 @@ read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
+
+### Set one property on many objects
+
+`pcb.set_property` sets one `property` to one `value` on every track and via in `ids`,
+in one undo step. `ids` lists 1 to 65536 unique UUIDs from
+`project.boards[].tracks` and `.vias`.
+
+| `property` | Applies to | `value` |
+| --- | --- | --- |
+| `width_nm` | Straight tracks | Integer nanometers |
+| `diameter_nm` | Vias; the drill stays as it is | Integer nanometers |
+| `drill_nm` | Vias; the diameter stays as it is | Integer nanometers |
+| `locked` | Straight tracks and vias | `true` or `false` |
+
+```json
+{"command": "pcb.set_property", "params": {"ids": ["<track>", "<track>"],
+  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+```
+
+The result is `revision` plus `set_property`: `board`, `property`, `dry_run` and
+`changes`, with the `id`, `old` and `new` value of each object that changes. Objects
+that already have the value are left out, and an edit that changes nothing adds no
+revision or undo step.
+
+The edit is refused whole, with nothing changed, if an ID is unknown or repeated, an
+object does not have the property, a via's drill would not be smaller than its diameter,
+resized copper would join two different nets, or a resized object is locked. With
+`dry_run` true the same checks run and nothing changes. Circular arc tracks are not
+accepted. On boards with active teardrops, the browser can change `locked` without
+regenerating copper, but cannot change widths, diameters or drills. An open editor
+prepares the edit off the editor thread, and headless [ordered batches](#ordered-batches)
+accept it as a step.
 
 ### Blind and buried vias
 
@@ -1224,7 +1257,8 @@ this release; live editor sessions do not list it and return `unavailable`).
   The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
   counts for `project` (name), `component` (logical part), `symbol` (placed
   unit), `wire`, `junction` (including free ends), `no_connect_end`, `net`
-  (persistent registry record) and `pair` (differential pair). Counts compare
+  (persistent registry record), `pair` (differential pair), `track` (straight
+  board track) and `via`. Counts compare
   the final scratch state with the starting snapshot by stable ID, including
   wire healing and net reconciliation during placement. A retained net that
   becomes retired or a pair flagged for review counts as changed, not deleted.

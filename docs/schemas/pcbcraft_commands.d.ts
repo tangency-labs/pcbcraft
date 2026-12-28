@@ -5310,6 +5310,14 @@ export interface CommandSignatures {
       "y_nm": number;
     });
   }): unknown;
+  "pcb.set_property"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "ids": Array<string>;
+    "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
+    "value": (number | boolean);
+  }): unknown;
   "pcb.set_rules"(options: {
     "board": string;
     "expected_revision": number;
