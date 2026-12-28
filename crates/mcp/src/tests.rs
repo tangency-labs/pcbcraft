@@ -3425,10 +3425,14 @@ fn schematic_creation_returns_ids_live_and_headless() {
             schematic[key].as_array().into_iter().flatten().find(|item| item["id"] == *id).cloned().unwrap_or(Value::Null)
         };
         for inspect in [false, true] {
-            let (sheet, after) = execute(hierarchy::CREATE_CHILD, json!({"sheet":root,"name":format!("Child {inspect}"),"x_nm":0,"y_nm":0}), inspect);
+            let name = format!("Child {inspect}");
+            let (sheet, after) = execute(hierarchy::CREATE_CHILD, json!({"sheet":root,"name":name,"x_nm":0,"y_nm":0}), inspect);
             assert_eq!(added(&sheet, &after), ["sheet_id", "sheet_symbol_id"], "create_sheet, inspect: {inspect}");
             let block = item(&sheet_of(&after, &root), "sheet_symbols", &sheet["sheet_symbol_id"]);
             assert_eq!(block["child"], sheet["sheet_id"], "inspect: {inspect}");
+            // The child of the earlier pass still exists, so the name tells this pass's pair from it.
+            let created = after["project"]["sheets"].as_array().unwrap().iter().find(|record| record["id"] == sheet["sheet_id"]).unwrap();
+            assert_eq!((&created["name"], &block["name"]), (&json!(name), &json!(name)), "inspect: {inspect}");
 
             let (label, after) =
                 execute(hierarchy::ADD_LABEL, json!({"sheet":sheet["sheet_id"],"name":"IN","direction":"input","x_nm":0,"y_nm":0}), inspect);
