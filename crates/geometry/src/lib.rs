@@ -86,17 +86,24 @@ pub struct GeometryError {
     code: ErrorCode,
     message: String,
     size_limit: bool,
+    openings: Vec<substrate::BoardPoint>,
 }
 
 impl GeometryError {
     /// An error with its code and a message that names the reason.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), size_limit: false }
+        Self { code, message: message.into(), size_limit: false, openings: Vec::new() }
     }
 
     /// An error caused by exceeding an internal planar segment or comparison limit.
     pub(crate) fn size_limit(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), size_limit: true }
+        Self { code, message: message.into(), size_limit: true, openings: Vec::new() }
+    }
+
+    /// The same error, naming the overlapping openings that caused it.
+    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-kernel"))]
+    pub(crate) fn with_openings(self, openings: Vec<substrate::BoardPoint>) -> Self {
+        Self { openings, ..self }
     }
 
     /// The stable code clients branch on.
@@ -112,6 +119,12 @@ impl GeometryError {
     /// Whether the operation stopped because an internal size or work limit was reached.
     pub fn is_size_limit(&self) -> bool {
         self.size_limit
+    }
+
+    /// The centres of overlapping drills and slots that the kernel cannot cut from a board, in
+    /// the frame of the substrate's inputs. Empty when the refusal has another cause.
+    pub fn openings(&self) -> &[substrate::BoardPoint] {
+        &self.openings
     }
 }
 

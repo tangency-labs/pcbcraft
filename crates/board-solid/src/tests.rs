@@ -413,6 +413,43 @@ fn display_board_keeps_edge_and_overlapping_drill_cuts() {
     assert_eq!(frame_hits(&mesh, [1_800_000, 5_000_000]), [true; 2]);
 }
 
+/// Two vias whose drills overlap on a diagonal, where the kernel's own union of the circles left
+/// an invalid solid (#1962), keep both the exact solid and the 3D view.
+#[test]
+fn overlapping_via_drills_keep_the_board_available() {
+    let mut session = board(Some(1_600_000));
+    // The outline of the dual-led example, which the report used.
+    let (x, y, cut) = (20_000_000, 15_000_000, 2_000_000);
+    let outline = [[-x, cut - y], [cut - x, -y], [x - cut, -y], [x, cut - y], [x, y - cut], [x - cut, y], [cut - x, y], [-x, y - cut]];
+    draw(&mut session, &outline, true);
+    let vias = [[14_811_095, -11_438_905], [14_705_030, -11_544_970]];
+    for [x_nm, y_nm] in vias {
+        apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":x_nm,"y_nm":y_nm},"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    }
+    let solid = BoardSolid::build(view(&session));
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(solid.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let exact = substrate::tessellate(&solid.unwrap().body, 1_000).unwrap();
+    let display = display_board(view(&session), 1_000).unwrap().0;
+    for mesh in [&exact, &display] {
+        for [x, y] in vias {
+            assert_eq!(frame_hits(mesh, [x, -y]), [false; 2], "the drill at ({x}, {y}) is open");
+        }
+        assert_eq!(frame_hits(mesh, [14_900_000, 11_600_000]), [true; 2], "the board beside the drills is solid");
+    }
+}
+
+/// Refused holes are named where the editor shows them, with Y down, and a long list is cut short.
+#[test]
+fn refused_holes_are_named_in_editor_coordinates() {
+    assert_eq!(hole_list(&[]), None);
+    let pair = [BoardPoint([14_811_095, 11_438_905]), BoardPoint([14_705_030, 0])];
+    assert_eq!(hole_list(&pair).unwrap(), "(14.811095, -11.438905) mm, (14.705030, 0.000000) mm");
+    assert!(hole_list(&[pair[0]; 10]).unwrap().ends_with(" and 2 more"));
+}
+
 /// A dense board keeps its drill mouths open without a large solid Boolean.
 #[test]
 fn display_board_keeps_dense_interior_drills_open() {
