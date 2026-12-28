@@ -10,6 +10,8 @@ use crate::{
     schematic_pdf::tests::{kids, objects, text_runs, vector_ink},
 };
 
+mod render;
+
 const ID: Uuid = Uuid::from_u128(0x51);
 const FORMAT: &str = "pcbcraft-project/90";
 /// PDF points per board millimetre at 1:1.
@@ -269,8 +271,7 @@ fn two_page_set_draws_chosen_layers_at_their_scale_and_mirrors_the_bottom() {
     assert!(!bottom_text.iter().any(|line| line.starts_with("Notes:") || line.contains("Revision:")), "{bottom_text:?}");
 }
 
-/// Rasterize the outline strokes from the PDF onto a 254 dpi grid (10 pixels/mm),
-/// including the PDF drawing clip. The title band must remain outside the clip.
+/// Check stroke extents at the outline vertices and operators for the layer order and title band.
 #[test]
 fn actual_size_survives_the_printable_clip_and_layer_order_is_visible() {
     let (mut s, layers) = fixture();
@@ -1101,6 +1102,57 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
 /// layer order, while pages omitting Outline still draw the full board profile last.
 #[test]
 fn explicit_outline_layers_draw_and_measure_only_chosen_contours() {
+    check_outline_layers(false);
+}
+
+/// Even when the footprint causes the entire profile to be reassembled, its two open
+/// half-rings belong to the primary layer and the separate outer rectangle to the second.
+#[test]
+fn joined_footprint_profile_preserves_outline_layer_identity() {
+    check_outline_layers(true);
+}
+
+/// The open footprint and board paths run in the same direction between their endpoints.
+/// Joining reverses one of them. Neither layer may close its own run with a diagonal.
+#[test]
+fn joined_edges_keep_their_layers_without_closing_partial_paths() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Joined","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let setup = view(&s).setup().unwrap().with_added_technical_layer("Board edges".into(), LayerPurpose::Outline, None).unwrap();
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
+    let layers: Vec<_> = view(&s).layers().into_iter().filter(|l| l.purpose == LayerPurpose::Outline).map(|l| l.id).collect();
+    let p = |x, y| Point { x_nm: x, y_nm: y };
+    add_resistor(&mut s, 0, p(0, 0), "front");
+    apply(&mut s, crate::ADD_DRAWING, json!({"layer":layers[1],"closed":false,"points":[p(0,0),p(0,10_000_000),p(20_000_000,10_000_000)]}));
+    let mut snapshot = s.snapshot().unwrap();
+    let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let definition = Arc::make_mut(board.definitions.values_mut().next().unwrap());
+    definition.format = crate::board::definition::CURRENT_FORMAT.into();
+    definition.outline_segments = vec![vec![p(0, 0), p(20_000_000, 0), p(20_000_000, 10_000_000)]];
+    s.open_snapshot(snapshot);
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let content = json!({"name":"Edges","pages":[
+        {"id":Uuid::from_u128(1),"board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+        "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[layers[0]],"side":"top","scale":"1:1","title_block":{"title":"Footprint"}},
+        {"id":Uuid::from_u128(2),"board":board,"mirrored":false,"paper":"a4","orientation":"landscape",
+        "presentation":{"mode":"colour","line_weight_nm":180000},"layers":[layers[1]],"side":"top","scale":"1:1","title_block":{"title":"Board"}}
+    ]});
+    set(&mut s, ID, &content).unwrap();
+    let (_, bytes) = export(&mut s, ID).unwrap();
+    let parts = objects(&bytes);
+    for (i, page) in kids(&parts).into_iter().enumerate() {
+        let paths = painted(&parts, page);
+        assert_eq!(paths.len(), 2, "one run and the title frame");
+        let points = &paths[0].points;
+        assert_eq!(points.len(), 3);
+        assert_eq!(points[1][0] > 841.89 / 2., i == 0, "only the footprint has the right corner");
+        assert_eq!(vector_ink(&parts, page).concat().lines().filter(|&line| line == "h").count(), 1, "only the frame closes");
+    }
+}
+
+/// Check both sources alone, around copper and in the implicit full-profile fallback.
+fn check_outline_layers(joined: bool) {
     let mut s = Session::default();
     s.apply("project.new", &json!({"name":"Outlines","create_board":true})).unwrap();
     apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
@@ -1113,8 +1165,9 @@ fn explicit_outline_layers_draw_and_measure_only_chosen_contours() {
         .unwrap();
     apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup}));
     let all = view(&s).layers();
-    let outline_a = all.iter().find(|l| l.name == "Board Outline").unwrap().id;
-    let outline_b = all.iter().find(|l| l.name == "Inner outline").unwrap().id;
+    let primary = all.iter().find(|l| l.name == "Board Outline").unwrap().id;
+    let extra = all.iter().find(|l| l.name == "Inner outline").unwrap().id;
+    let (outline_a, outline_b) = if joined { (extra, primary) } else { (primary, extra) };
     let outline_empty = all.iter().find(|l| l.name == "Empty outline").unwrap().id;
     let [front, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
     let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
@@ -1124,12 +1177,25 @@ fn explicit_outline_layers_draw_and_measure_only_chosen_contours() {
         crate::ADD_DRAWING,
         json!({"layer":outline_a,"closed":true,"points":[p(0,0),p(280_000_000,0),p(280_000_000,40_000_000),p(0,40_000_000)]}),
     );
-    apply(
-        &mut s,
-        crate::ADD_DRAWING,
-        json!({"layer":outline_b,"closed":true,"points":[p(10_000_000,10_000_000),p(30_000_000,10_000_000),p(30_000_000,30_000_000),p(10_000_000,30_000_000)]}),
-    );
     add_resistor(&mut s, 0, Point { x_nm: 20_000_000, y_nm: 20_000_000 }, "front");
+    if joined {
+        let mut snapshot = s.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+        let definition = Arc::make_mut(board.definitions.values_mut().next().unwrap());
+        definition.format = crate::board::definition::CURRENT_FORMAT.into();
+        let ring = |step: usize| {
+            let (sin, cos) = (std::f64::consts::TAU * (step % 260) as f64 / 260.).sin_cos();
+            Point { x_nm: (10e6 * cos).round() as i64, y_nm: (10e6 * sin).round() as i64 }
+        };
+        definition.outline_segments = vec![(0..=130).map(ring).collect(), (130..=260).map(ring).collect()];
+        s.open_snapshot(snapshot);
+    } else {
+        apply(
+            &mut s,
+            crate::ADD_DRAWING,
+            json!({"layer":outline_b,"closed":true,"points":[p(10_000_000,10_000_000),p(30_000_000,10_000_000),p(30_000_000,30_000_000),p(10_000_000,30_000_000)]}),
+        );
+    }
 
     let board = s.project().unwrap().board_target().unwrap().board;
     let content = json!({"name":"Outline split","pages":[
@@ -1155,6 +1221,7 @@ fn explicit_outline_layers_draw_and_measure_only_chosen_contours() {
     let p1 = painted(&parts, pages[0]);
     let p1_outlines: Vec<_> = p1[..p1.len() - 1].iter().filter(|p| p.ink == black && (p.width - outline_w).abs() < 1e-3).collect();
     assert_eq!(p1_outlines.len(), 1, "only contour B drawn: {p1_outlines:?}");
+    assert_eq!(p1_outlines[0].points.len(), if joined { 260 } else { 4 });
     let [w1, h1] = extent(&p1_outlines[0].points);
     close(w1, 20. * POINTS_PER_MM, "contour B width");
     close(h1, 20. * POINTS_PER_MM, "contour B height");

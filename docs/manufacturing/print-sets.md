@@ -101,7 +101,10 @@ edge. An explicit ratio is never reduced to make them fit. Production layers use
 shapes as its Gerber file: tracks, arcs, pads, zone fills, drawings and text on
 copper; openings on solder mask and paste; silkscreen and adhesive artwork. A Fabrication
 layer uses the assembly drawing's outlines and searchable references on that side.
-The closed Board Outline is drawn in black in its listed position, or last if omitted. Each page has a bookmark with its title.
+The closed Board Outline is drawn in black. If you list Outline layers, each draws
+only its own edges in its listed position, even when board and footprint paths
+join to form one contour. If you omit Outline layers, the full profile is drawn
+last. Each page has a bookmark with its title.
 
 Monochrome uses black ink. Colour uses fixed opaque inks: top copper red, bottom copper blue, inner copper green,
 top silkscreen and the outline black, bottom silkscreen grey, solder mask purple,

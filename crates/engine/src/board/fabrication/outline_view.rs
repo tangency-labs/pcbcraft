@@ -35,7 +35,8 @@ pub struct OutlineView {
     pub width_mm: String,
     /// The overall height in millimeters, rounded to 0.01 mm.
     pub height_mm: String,
-    /// Source Board Outline layer UUID for each contour in `contours`.
+    /// Profile drawing layer for each contour. After a footprint join this may be
+    /// synthetic; print sets resolve the original layers by edge before filtering.
     #[serde(skip)]
     pub(super) contour_layers: Vec<Uuid>,
     /// Output-frame bounding box `[min, max]` for each contour in `contours`.

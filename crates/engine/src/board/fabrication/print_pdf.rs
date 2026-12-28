@@ -222,12 +222,63 @@ struct PlotBounds {
     by_layer: BTreeMap<Uuid, Bounds>,
 }
 
-/// One flattened Board Outline contour with its source Outline layer UUID and exact bounds.
+/// A complete contour or one layer's open run of a joined contour.
 struct OutlineContour {
     layer: Uuid,
     points: Vec<[f64; 2]>,
+    closed: bool,
     low: [f64; 2],
     high: [f64; 2],
+}
+
+/// Joining can reverse paths, but preserves their exact integer edges.
+fn edge_key(a: Point, b: Point) -> [[i64; 2]; 2] {
+    let mut key = [[a.x_nm, a.y_nm], [b.x_nm, b.y_nm]];
+    key.sort_unstable();
+    key
+}
+
+/// A footprint join rebuilds even unrelated closed drawings on a synthetic layer. Recover
+/// attribution from the original paths, not that layer. The join rejects arcs and touching
+/// contours, so each joined straight edge has one owner. If open paths could not be joined
+/// beside a cutout, only closed paths survived; give them precedence over unused open edges.
+fn outline_owners(view: BoardView<'_>, frame: Frame) -> BTreeMap<[[i64; 2]; 2], Uuid> {
+    let mut owners = BTreeMap::new();
+    if view.footprint_outline().next().is_none() {
+        return owners;
+    }
+    for drawing in view.authored_outline().into_iter().chain(view.footprint_outline()) {
+        let points = &drawing.points;
+        let count = if drawing.closed { points.len() } else { points.len().saturating_sub(1) };
+        for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)).take(count) {
+            let key = edge_key(frame.to_output(a), frame.to_output(b));
+            if drawing.closed {
+                owners.insert(key, drawing.layer);
+            } else {
+                owners.entry(key).or_insert(drawing.layer);
+            }
+        }
+    }
+    owners
+}
+
+/// Split at ownership changes only. Closing a partial run would add a spurious chord;
+/// measuring it against the whole loop would shrink pages selecting just that run.
+fn split_outline(contour: &[Point], layers: &[Uuid], out: &mut Vec<OutlineContour>) {
+    let mut start = 0;
+    for run in layers.chunk_by(|a, b| a == b) {
+        let end = start + run.len();
+        let points: Vec<_> = (start..=end).map(|i| at(contour[i % contour.len()])).collect();
+        let (mut low, mut high) = (points[0], points[0]);
+        for point in &points {
+            for axis in 0..2 {
+                low[axis] = low[axis].min(point[axis]);
+                high[axis] = high[axis].max(point[axis]);
+            }
+        }
+        out.push(OutlineContour { layer: run[0], points, closed: false, low, high });
+        start = end;
+    }
 }
 
 /// One aperture flashed at `center`.
@@ -428,26 +479,36 @@ impl BoardView<'_> {
 
         let frame = fabrication.origin.frame();
         // Flatten each outline contour once with its source Outline layer UUID and exact bounds.
-        let outline_contours: Vec<OutlineContour> = outline
-            .contours
-            .iter()
-            .enumerate()
-            .map(|(contour_index, contour)| {
-                let arcs = outline.arcs.get(&contour_index);
-                let mut points = Vec::new();
-                for (edge, &start) in contour.iter().enumerate() {
-                    points.push(at(start));
-                    if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
-                        let end = contour[(edge + 1) % contour.len()];
-                        let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
-                        curve.pop();
-                        points.extend(curve);
-                    }
+        let owners = outline_owners(self, frame);
+        let mut outline_contours = Vec::with_capacity(outline.contours.len());
+        for (contour_index, contour) in outline.contours.iter().enumerate() {
+            let mut layer = outline.contour_layers[contour_index];
+            if !owners.is_empty() {
+                let edges = contour.iter().zip(contour.iter().cycle().skip(1));
+                let layers = edges
+                    .map(|(&a, &b)| owners.get(&edge_key(a, b)).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| CommandError::Unavailable("Cannot identify the source of a joined Board Outline edge.".into()))?;
+                layer = layers[0];
+                if layers.iter().any(|&id| id != layer) {
+                    split_outline(contour, &layers, &mut outline_contours);
+                    continue;
                 }
-                let [c_min, c_max] = outline.contour_bounds[contour_index];
-                OutlineContour { layer: outline.contour_layers[contour_index], points, low: at(c_min), high: at(c_max) }
-            })
-            .collect();
+            }
+            let arcs = outline.arcs.get(&contour_index);
+            let mut points = Vec::new();
+            for (edge, &start) in contour.iter().enumerate() {
+                points.push(at(start));
+                if let Some(arc) = arcs.and_then(|arcs| arcs.iter().find(|arc| arc.edge == edge)) {
+                    let end = contour[(edge + 1) % contour.len()];
+                    let mut curve = arc_points(at(start), at(end), at(arc.center), arc.direction == Direction::Clockwise);
+                    curve.pop();
+                    points.extend(curve);
+                }
+            }
+            let [c_min, c_max] = outline.contour_bounds[contour_index];
+            outline_contours.push(OutlineContour { layer, points, closed: true, low: at(c_min), high: at(c_max) });
+        }
         // Measure once per plot, keeping shared process artwork distinct from layer-keyed items.
         let plot_bounds: Vec<PlotBounds> = plots
             .iter()
@@ -627,7 +688,7 @@ impl BoardView<'_> {
             let draw_contours = |page: &mut Page, filter: Option<Uuid>| {
                 page.set_ink(BLACK);
                 for contour in outline_contours.iter().filter(|contour| filter.is_none_or(|id| contour.layer == id)) {
-                    page.path(contour.points.iter().map(|&point| view.map(point)), weight, true, Fill::None);
+                    page.path(contour.points.iter().map(|&point| view.map(point)), weight, contour.closed, Fill::None);
                 }
             };
             let mut shared_plot_painted: Vec<Surface> = Vec::new();
