@@ -558,6 +558,14 @@ fn adoption_note_pages_share_one_review_across_targets() {
         assert_eq!(combined.len(), 513);
         assert_eq!(Value::Array(combined), pane.report()["publisher_notes"][slot]);
     }
+    // A paged Apply summarizes the adopted targets in their original slots, not page one.
+    params.as_object_mut().unwrap().remove("note_offset");
+    let apply = session.prepare_library_adoption(APPLY_ADOPTION, params.clone()).unwrap().run(&AtomicBool::new(false)).unwrap();
+    assert_eq!(apply.report()["target_note_count"], 2);
+    assert_eq!(apply.report()["note_count"], 1026);
+    for slot in 0..2 {
+        assert_eq!(apply.report()["publisher_notes"][slot], json!([pane.report()["publisher_notes"][slot][512]]));
+    }
     params["note_offset"] = json!(1026);
     assert!(session.execute(PREVIEW_ADOPTION, &params).unwrap_err().to_string().contains("outside"));
     params["note_offset"] = json!(1024);

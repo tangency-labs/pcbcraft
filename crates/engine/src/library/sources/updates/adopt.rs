@@ -33,6 +33,18 @@ const NOTES_PER_PAGE: usize = 1_024;
 struct PublisherNotes {
     histories: Vec<Value>,
     total: usize,
+    targets: usize,
+}
+
+/// One borrowed publisher statement per distinct noted target, not per placement.
+struct TargetNote<'a> {
+    slot: usize,
+    key: &'a Key,
+    change: &'a crate::library::revision_change::Change,
+}
+
+fn note_entry(key: &Key, change: &crate::library::revision_change::Change) -> Value {
+    json!({"revision":key.revision,"reason":change.reason,"note":change.note})
 }
 
 /// A generic part keeps its exact dependency closure, and also replaces the drawing pin when its
@@ -342,14 +354,15 @@ impl AdoptionJob {
         };
         let start = offset.unwrap_or(0);
         let end = start.saturating_add(self.note_limit);
+        let applying = self.kind == JobKind::Apply;
         let (candidate, changes, notes, content, refused) =
-            prepare_project(project, &self.catalog, &ids, start..end, &meter).await.map_err(CommandError::InvalidParams)?;
+            prepare_project(project, &self.catalog, &ids, start..end, applying, &meter).await.map_err(CommandError::InvalidParams)?;
         meter.charge(1).await;
         let (token, update, revision) = if let Some(preview) = reviewed {
             if preview.content != content {
                 return Err(stale("candidate content changed after review"));
             }
-            if self.kind == JobKind::Apply {
+            if applying {
                 (preview.token.clone(), Update::Edit(candidate, refused), self.revision + 1)
             } else {
                 if start >= notes.total {
@@ -369,15 +382,19 @@ impl AdoptionJob {
             "revision": revision,
             "catalog_generation": generation,
             "preview": token,
-            "applied": self.kind == JobKind::Apply
+            "applied": applying
         });
         report["changes"] = Value::Array(changes);
         report["publisher_notes"] = Value::Array(notes.histories);
         if start != 0 || end < notes.total {
-            report["note_offset"] = json!(start);
             report["note_count"] = json!(notes.total);
-            if self.kind == JobKind::Preview && end < notes.total {
-                report["next_note_offset"] = json!(end);
+            if applying {
+                report["target_note_count"] = json!(notes.targets);
+            } else {
+                report["note_offset"] = json!(start);
+                if end < notes.total {
+                    report["next_note_offset"] = json!(end);
+                }
             }
         }
         Ok(PreparedAdoption { job: self, update, report })
@@ -392,6 +409,7 @@ async fn prepare_project(
     registered: &Catalog,
     ids: &[u64],
     note_page: std::ops::Range<usize>,
+    applying: bool,
     meter: &WorkMeter,
 ) -> Result<(Arc<Project>, Vec<Value>, PublisherNotes, String, Vec<(Reference, String)>), String> {
     let (inventory, overlay) = project.review_inputs(registered, meter).await?;
@@ -537,7 +555,7 @@ async fn prepare_project(
     digest.update(b"]");
     // Share each history across instances, including those pinned at different revisions.
     // Only traverse loaded addresses, never the numeric gaps between revision numbers.
-    let mut notes = PublisherNotes { histories: vec![Value::Null; histories.len()], total: 0 };
+    let mut notes = PublisherNotes { histories: vec![Value::Null; histories.len()], total: 0, targets: 0 };
     let mut target_notes = Vec::new();
     let index = catalog.registered_index.as_ref().unwrap_or(&catalog.index);
     for (target, (slot, mut first)) in histories {
@@ -549,9 +567,9 @@ async fn prepare_project(
                 if let Some(change) = catalog.publisher_change(key) {
                     meter.charge(1 + change.note.len() / 64).await;
                     if key == target {
-                        target_notes.push((key, change));
+                        target_notes.push(TargetNote { slot, key, change });
                     }
-                    let entry = json!({"revision":key.revision,"reason":change.reason,"note":change.note});
+                    let entry = note_entry(key, change);
                     // Always bind the entire history, even when only one page goes on the wire.
                     digest.update(entry.to_string());
                     if note_page.contains(&notes.total) {
@@ -636,14 +654,27 @@ async fn prepare_project(
     if let Err(reason) = validate_candidate(&candidate, meter).await {
         return Err(append_target_notes(reason, target_notes, meter).await);
     }
+    // Apply spends the review token. If the full history does not fit, show the adopted
+    // revisions instead of repeating page one (which may contain only skipped revisions).
+    if applying && notes.total > note_page.end {
+        notes.targets = target_notes.len();
+        for history in &mut notes.histories {
+            meter.charge(1).await;
+            *history = Value::Array(Vec::new());
+        }
+        for target in target_notes.into_iter().take(note_page.end) {
+            meter.charge(1 + target.change.note.len() / 64).await;
+            notes.histories[target.slot] = Value::Array(vec![note_entry(target.key, target.change)]);
+        }
+    }
     Ok((candidate, changes, notes, content, refused))
 }
 
 /// Append one formatted publisher-note line per distinct noted target to a selection-wide refusal
 /// message, charging `meter` cooperatively so large refusal batches stay interruptible.
-async fn append_target_notes(mut reason: String, target_notes: Vec<(&Key, &crate::library::revision_change::Change)>, meter: &WorkMeter) -> String {
+async fn append_target_notes(mut reason: String, target_notes: Vec<TargetNote<'_>>, meter: &WorkMeter) -> String {
     // The entire selection failed, not one instance. Identify each distinct noted target once.
-    for (key, change) in target_notes {
+    for TargetNote { key, change, .. } in target_notes {
         meter.charge(1 + (key.library.len() + key.id.len() + change.note.len()) / 64).await;
         reason.push_str(&format!(
             "\n{:?} {}/{}: Publisher note r{} — {}: {}",

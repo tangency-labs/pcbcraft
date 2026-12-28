@@ -625,11 +625,15 @@ per reply, including target notes. For a longer review, **before applying**, rep
 returned `preview` token and `note_offset` set to `next_note_offset`. Append entries to the
 corresponding history by index, including when a page has an empty array for that history. Stop
 when `next_note_offset` is absent. Pages keep the same review token and check the complete
-history, not just the visible entries. Start over if the review becomes stale. Apply takes the
-original selection, revision and token without `note_offset`. It returns the first page of
-`publisher_notes`, not a new review. Paged replies include `note_offset` and `note_count` (total
-shared entries); keep the preview pages if you need later pages after Apply. The usual live reply
-limit still applies to the complete frame, including change rows and warnings.
+history, not just the visible entries. Paged previews include `note_offset` and `note_count`
+(total shared entries). Start over if the review becomes stale.
+
+Apply takes the original selection, revision and token without `note_offset`. If the history fits
+in one page, Apply returns it in full. Otherwise, Apply reports `note_count` and `target_note_count`
+(distinct adopted revisions with a note) and returns only the first 1,024 target notes in preview
+traversal order, in their original history slots. Keep the preview pages for skipped revisions
+and any remaining targets: Apply consumes the token. The usual live reply limit still applies to
+the complete frame, including change rows and warnings.
 
 The notes are the publisher's statements, not evidence that the checker was run. The
 checker-gated authoring path and reporting are not part of this source slice.

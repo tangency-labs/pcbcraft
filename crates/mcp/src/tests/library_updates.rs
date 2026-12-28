@@ -553,7 +553,9 @@ fn live_adoption_pages_one_history_larger_than_the_reply_limit() {
     let result = call_editor(&mut editor, &apply).unwrap();
     assert_eq!(result["applied"], true);
     assert_eq!(result["note_count"], count);
-    assert_eq!(result["publisher_notes"][0].as_array().unwrap().len(), 1024);
+    assert_eq!(result["target_note_count"], 1);
+    assert!(result.get("note_offset").is_none());
+    assert_eq!(result["publisher_notes"], json!([[{"revision":count + 1,"reason":"error_fix","note":change.note}]]));
     assert_eq!(result["changes"][0]["to"]["revision"], count + 1);
     assert!(result["changes"][0].get("change").is_none());
     assert!(result.get("next_note_offset").is_none());
