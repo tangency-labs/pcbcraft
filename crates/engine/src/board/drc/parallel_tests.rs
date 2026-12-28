@@ -831,6 +831,61 @@ fn partial_retrace_fits_preferred_widths_before_optional_widening_steps() {
     }
 }
 
+/// Many rejected optional widening steps on one track must not exhaust a shared retry budget and
+/// discard already-safe preferred widths on other tracks.
+#[test]
+fn exact_retrace_step_rollbacks_preserve_safe_preferred_widths() {
+    let mut s = fixture(2);
+    width_limits(&mut s, 300_000);
+    route(
+        &mut s,
+        5,
+        &[(8 * MM, 9_800_000), (38 * MM, 9_800_000), (38 * MM, 8 * MM), (42 * MM, 8 * MM), (42 * MM, 9_790_000), (72 * MM, 9_790_000)],
+    );
+    route(
+        &mut s,
+        15,
+        &[(8 * MM, 10_250_000), (38 * MM, 10_250_000), (38 * MM, 12 * MM), (42 * MM, 12 * MM), (42 * MM, 10_250_000), (72 * MM, 10_250_000)],
+    );
+    let track_at = |s: &Session, x0: i64, y: i64| {
+        view(s)
+            .tracks()
+            .iter()
+            .find(|t| t.start.y_nm == y && t.end.y_nm == y && t.start.x_nm.min(t.end.x_nm) == x0)
+            .unwrap()
+            .id
+    };
+    let a = track_at(&s, 8 * MM, 9_800_000);
+    let c = track_at(&s, 8 * MM, 10_250_000);
+    let b = track_at(&s, 42 * MM, 9_790_000);
+    let d = track_at(&s, 42 * MM, 10_250_000);
+    set_width(&mut s, c, 300_000);
+    for id in [a, b, d] {
+        set_width(&mut s, id, 250_000);
+    }
+    assert!(findings(&s).is_empty());
+
+    let layer = copper_layers(&s)[0];
+    let steps: Vec<i64> = (0..16).map(|i| 311_000 + 500 * i).collect();
+    let params = json!({
+        "tracks": [a, b, d],
+        "widen": {"steps_nm": {(layer.to_string()): steps}},
+    });
+    let shown = retrace(&mut s, params.clone(), None).unwrap();
+    for id in [a, b, d] {
+        let row = shown["segments"].as_array().unwrap().iter().find(|r| r["track"] == json!(id)).unwrap();
+        assert_eq!(row["new_width_nm"], 300_000, "{shown}");
+        assert_eq!(row["steps_taken_nm"], json!([]), "{shown}");
+        assert_eq!(row["stop"]["reason"], "parallel_run", "{shown}");
+    }
+    assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+    assert_eq!([width(&s, a), width(&s, b), width(&s, d)], [300_000, 300_000, 300_000]);
+    assert!(findings(&s).is_empty());
+    assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+    s.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!([width(&s, a), width(&s, b), width(&s, d)], [250_000, 250_000, 250_000]);
+}
+
 /// When a mandatory shrink is blocked by an attachment, a growth that depended on that shrink
 /// becomes impossible under the parallel run limit and must not veto a viable local neighbour.
 #[test]

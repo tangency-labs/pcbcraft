@@ -1621,6 +1621,8 @@ struct Culprits<'p, 'g> {
     rows: &'p [Row],
     /// Changed rows by place, so the result does not depend on selection or UUID order.
     order: Vec<usize>,
+    /// Safe baseline width for each row (original width during rule fitting, retraced width during steps).
+    baseline: Vec<i64>,
     /// The width under test for each row.
     widths: Vec<i64>,
     /// The findings of the whole plan. Others only show while part of it is in place.
@@ -1631,30 +1633,31 @@ impl Culprits<'_, '_> {
     /// The first of the plan's findings that remains with only the first `count` rows changed.
     async fn finding(&mut self, count: usize) -> Result<Option<NewFinding>, CommandError> {
         let changed: BTreeSet<_> = self.order[..count].iter().copied().collect();
-        let width = |i: usize| if changed.contains(&i) { self.widths[i] } else { self.rows[i].track.width_nm };
+        let width = |i: usize| if changed.contains(&i) { self.widths[i] } else { self.baseline[i] };
         let Some(next) = candidate(self.snapshot, self.rows, width)? else { return Ok(None) };
         Ok(self.gate.new_findings(&next).await?.into_iter().find(|finding| self.keys.contains(&finding.key)))
     }
 
     /// The width for the last of the first `count` rows, which causes `finding` at its planned
-    /// width while the rows before it cause none. Explicit steps are undone one by one, then the
-    /// retrace itself. A partial fit takes the largest width that causes no finding.
+    /// width while the rows before it cause none. Explicit steps are undone one by one down to the
+    /// safe retraced width; during rule fitting, a partial fit takes the largest width that causes
+    /// no finding.
     async fn fit(&mut self, count: usize, mut finding: NewFinding, minimum: i64, partial: bool) -> Result<(i64, NewFinding), CommandError> {
         let i = self.order[count - 1];
         let row = &self.rows[i];
-        let original = row.track.width_nm;
+        let base = self.baseline[i];
         let mut fails = self.widths[i];
         let taken = &row.steps_taken_nm;
         let earlier = taken.iter().rev().skip(1).copied().chain((!taken.is_empty()).then_some(row.retraced_nm));
-        for width in earlier.take_while(|&width| width != original) {
+        for width in earlier.take_while(|&width| width != base) {
             self.widths[i] = width;
             match self.finding(count).await? {
                 Some(found) => (fails, finding) = (width, found),
                 None => return Ok((width, finding)),
             }
         }
-        let mut fits = original;
-        if partial && fails == row.retraced_nm {
+        let mut fits = base;
+        if partial && taken.is_empty() && fails == row.retraced_nm {
             while fails - fits > 1 {
                 let middle = fits + (fails - fits) / 2;
                 self.widths[i] = middle;
@@ -1664,7 +1667,7 @@ impl Culprits<'_, '_> {
                 }
             }
             if fits < minimum {
-                fits = original;
+                fits = base;
             }
         }
         self.widths[i] = fits;
@@ -1697,17 +1700,19 @@ async fn gate_limits(
     rows: &[Row],
     targets: &[Option<Target>],
     policy: &Policy<'_>,
+    steps: bool,
 ) -> Result<Vec<(usize, i64, Stop)>, CommandError> {
     let findings = gate.new_findings(next).await?;
     if findings.is_empty() {
         return Ok(Vec::new());
     }
     let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-    let order = ordered_rows(rows, |row| row.width_nm != row.track.width_nm);
+    let baseline: Vec<_> = rows.iter().map(|row| if steps { row.retraced_nm } else { row.track.width_nm }).collect();
+    let order = ordered_rows(rows, |row| row.width_nm != if steps { row.retraced_nm } else { row.track.width_nm });
     let total = order.len();
     let keys = findings.iter().map(|finding| finding.key.clone()).collect();
     let widths = rows.iter().map(|row| row.width_nm).collect();
-    let mut culprits = Culprits { gate, snapshot: policy.snapshot, rows, order, widths, keys };
+    let mut culprits = Culprits { gate, snapshot: policy.snapshot, rows, order, baseline, widths, keys };
     let mut next_finding = findings.into_iter().next();
     let mut limits = Vec::new();
     let mut clean = 0;
@@ -2008,18 +2013,13 @@ async fn plan(
                 row.retraced_nm = row.width_nm;
             }
         }
-        if let Some(spec) = policy.widen {
-            widen(overlay, around, rows, spec, policy.whole).await?;
-        }
         let last = limit_passes >= MAX_LIMIT_PASSES;
         limit_passes += 1;
         if let Some(guard) = guard {
             let limits = if policy.partial {
-                let retraced = guard.partial_limits(rows).await?;
-                if retraced.is_empty() && policy.widen.is_some() { guard.exact_limits(rows, ExactTrial::Steps).await? } else { retraced }
+                guard.partial_limits(rows).await?
             } else {
-                let preferred = guard.exact_limits(rows, ExactTrial::Preferred).await?;
-                if preferred.is_empty() && policy.widen.is_some() { guard.exact_limits(rows, ExactTrial::Steps).await? } else { preferred }
+                guard.exact_limits(rows, ExactTrial::Preferred).await?
             };
             if !limits.is_empty() {
                 for (i, width_nm, stop) in limits {
@@ -2037,18 +2037,26 @@ async fn plan(
         }
         let next = candidate(policy.snapshot, rows, |i| rows[i].width_nm)?;
         let limits = match &next {
-            Some(next) => gate_limits(gate, next, rows, targets, policy).await?,
+            Some(next) => gate_limits(gate, next, rows, targets, policy, false).await?,
             None => Vec::new(),
         };
         if limits.is_empty() {
-            if policy.partial && limit_passes > 1 {
+            let best = if policy.partial && limit_passes > 1 {
                 let recovered = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?;
-                if policy.widen.is_none() && release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
+                if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
                     continue;
                 }
-                return Ok(recovered);
+                recovered
+            } else {
+                next
+            };
+            for row in rows.iter_mut() {
+                row.retraced_nm = row.width_nm;
             }
-            return Ok(next);
+            let Some(spec) = policy.widen else {
+                return Ok(best);
+            };
+            return plan_steps(overlay, around, rows, targets, policy, spec, guard, gate, best).await;
         }
         for (i, width_nm, stop) in limits {
             let hold = last || width_nm == rows[i].track.width_nm;
@@ -2060,6 +2068,63 @@ async fn plan(
                     other => other,
                 };
             }
+        }
+    }
+}
+
+/// Try optional widening steps on top of the already whole-board-safe retraced widths.
+/// Each rejected pass strictly lowers at least one row's monotone step cap toward its safe
+/// `retraced_nm`, so this runs at most `MAX_STEPS * rows.len() + 1` passes and never sacrifices
+/// a validated retraced width.
+#[allow(clippy::too_many_arguments)]
+async fn plan_steps(
+    overlay: &mut Overlay<'_>,
+    around: &Surroundings<'_>,
+    rows: &mut [Row],
+    targets: &[Option<Target>],
+    policy: &Policy<'_>,
+    spec: &Widen,
+    guard: &mut Option<ParallelGuard<'_>>,
+    gate: &mut DesignGate<'_>,
+    best: Option<Arc<Project>>,
+) -> Result<Option<Arc<Project>>, CommandError> {
+    let retraced_stops: Vec<_> = rows.iter().map(|row| row.stop.clone()).collect();
+    let max_passes = MAX_STEPS * rows.len();
+    let mut passes = 0;
+    loop {
+        for (row, stop) in rows.iter_mut().zip(&retraced_stops) {
+            yield_unit().await;
+            row.install(overlay, row.retraced_nm)?;
+            row.steps_taken_nm.clear();
+            row.stop = stop.clone();
+        }
+        widen(overlay, around, rows, spec, policy.whole).await?;
+        if rows.iter().all(|row| row.width_nm == row.retraced_nm) {
+            return Ok(best);
+        }
+        let exhausted = passes >= max_passes;
+        passes += 1;
+        if let Some(guard) = guard {
+            let limits = guard.exact_limits(rows, ExactTrial::Steps).await?;
+            if !limits.is_empty() {
+                for (i, width_nm, stop) in limits {
+                    let cap = if exhausted { rows[i].retraced_nm } else { width_nm.max(rows[i].retraced_nm) };
+                    rows[i].cap = Some((cap, stop));
+                }
+                continue;
+            }
+        }
+        let next = candidate(policy.snapshot, rows, |i| rows[i].width_nm)?;
+        let limits = match &next {
+            Some(next) => gate_limits(gate, next, rows, targets, policy, true).await?,
+            None => Vec::new(),
+        };
+        if limits.is_empty() {
+            return Ok(next);
+        }
+        for (i, width_nm, stop) in limits {
+            let cap = if exhausted { rows[i].retraced_nm } else { width_nm.max(rows[i].retraced_nm) };
+            rows[i].cap = Some((cap, stop));
         }
     }
 }

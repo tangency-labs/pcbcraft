@@ -1511,6 +1511,69 @@ fn retrace_refuses_reviewed_subset_that_severs_zone_bridge() {
     assert!(joined(&s));
 }
 
+/// An optional widening step that severs a zone bridge must be rolled back relative to the
+/// whole-board-safe retraced widths rather than sacrificing a legal preferred growth.
+#[test]
+fn retrace_optional_step_does_not_sacrifice_preferred_width_across_zone_bridge() {
+    for reverse in [false, true] {
+        let (mut s, b, front, _back, vias) = zone_bridge_fixture(700_000);
+        let shrink = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+        let grow = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
+        let joined = |s: &Session| {
+            let fill = crate::board::fill::compute(view(s)).unwrap();
+            fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+        };
+        assert!(joined(&s));
+        let before_drc = crate::board::drc::run(view(&s)).findings.len();
+        let history = (s.revision(), s.undo.len());
+        let order = if reverse { [grow, shrink] } else { [shrink, grow] };
+        let params = json!({
+            "board": b,
+            "tracks": order,
+            "match_preferred": true,
+            "widen": {"steps_nm": {(front.to_string()): [1_000_000]}},
+        });
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changed"], true, "{shown}");
+        let grow_row = segment(&shown, grow);
+        let shrink_row = segment(&shown, shrink);
+        assert!(grow_row["new_width_nm"].as_i64().unwrap() >= 700_000, "{shown}");
+        assert!(shrink_row["new_width_nm"].as_i64().unwrap() >= 700_000, "{shown}");
+        assert!(
+            grow_row["stop"]["reason"] == "zone_connectivity" || shrink_row["stop"]["reason"] == "zone_connectivity",
+            "expected zone_connectivity stop on blocked step: {shown}"
+        );
+
+        let apply_params = json!({
+            "board": b,
+            "tracks": order,
+            "match_preferred": true,
+            "widen": {"steps_nm": {(front.to_string()): [1_000_000]}},
+            "dry_run": false,
+            "reviewed": shown["changes"],
+            "expected_revision": s.revision(),
+        });
+        let applied = s.execute(RETRACE_TRACKS, &apply_params).unwrap()["retrace_tracks"].clone();
+        assert_eq!(applied["changed"], true, "{applied}");
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert!(track(&s, grow).width_nm >= 700_000);
+        assert!(track(&s, shrink).width_nm >= 700_000);
+        assert!(joined(&s));
+        assert_eq!(crate::board::drc::run(view(&s)).findings.len(), before_drc);
+
+        // Repeat must be a no-op.
+        let repeat = preview(&mut s, &params);
+        assert_eq!(repeat["changed"], false, "{repeat}");
+        assert_eq!(repeat["changes"], json!({}));
+
+        // One Undo restores both tracks.
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(track(&s, grow).width_nm, 200_000);
+        assert_eq!(track(&s, shrink).width_nm, 1_400_000);
+        assert!(joined(&s));
+    }
+}
+
 /// A foreign track that cuts a narrow zone neck keeps its width when narrowing it would join two
 /// previously separate same-net vias, with or without partial fits and through the browser
 /// worker. Once an alternate path already connects those vias, narrowing succeeds in one Undo step.
