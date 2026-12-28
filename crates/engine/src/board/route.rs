@@ -238,7 +238,7 @@ fn validate_displaced(
 
 /// Validate prior displacements against a board view before projecting copper.
 fn validate_displaced_view(
-    view: super::BoardView<'_>,
+    view: super::view::BoardView<'_>,
     replacements: &[super::track::replacements::Replacement],
     via_moves: &[ViaMove],
 ) -> Result<(), CommandError> {
