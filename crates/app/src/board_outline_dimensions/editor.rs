@@ -319,10 +319,7 @@ impl Draft {
         automation::publish(&child, &response, format!("outline_input:{}:{}:{key}", self.source.view().0, self.drawing));
         if self.focus {
             self.focus = false;
-            response.request_focus();
-            let mut state = egui::TextEdit::load_state(ui.ctx(), response.id).unwrap_or_default();
-            state.cursor.set_char_range(Some(egui::text::CCursorRange::select_all_str(&self.text)));
-            state.store(ui.ctx(), response.id);
+            controls::focus_and_select_all(ui, &response, &self.text);
         }
         if response.has_focus() {
             ui.memory_mut(|m| {

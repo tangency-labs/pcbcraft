@@ -587,7 +587,13 @@ impl Project {
 }
 
 /// Hierarchy names are unique, case-sensitive interface names within a sheet.
-pub(crate) fn check_label_name(name: &str) -> Result<(), String> {
+/// Clients may check a typed name with this before a placement starts; the add and edit
+/// commands apply the same check.
+///
+/// # Errors
+/// Returns the reason when the name is empty, has surrounding whitespace or control
+/// characters, or is longer than 200 characters.
+pub fn check_label_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("hierarchical label name must contain 1–200 characters without surrounding whitespace or control characters".into());
     }

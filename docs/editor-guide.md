@@ -1071,6 +1071,7 @@ in the view. See
 
 A project supports up to 64 sheets, either at the project root or nested under a parent. Right-click **Sheets** or a sheet row
 to create a sheet, or use **Sheets → New sheet**; a sheet row also offers **Rename Sheet…** and **Delete Sheet…**.
+The name field opens with a free **Sheet N** suggestion or the current name selected, so typing replaces it.
 Deleting a sheet removes its symbols and wires in one undo step. Parts with
 symbols on other sheets keep their footprints. When a part loses its last
 placed symbol, its footprint is removed immediately if it is outside the
