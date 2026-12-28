@@ -104,9 +104,15 @@ async fn run(query: &ClearanceQuery, request: &Request, budget: usize, progress:
     match request.mode {
         Mode::Walkaround | Mode::Highlight => {
             if request.replacements.is_empty() && request.via_moves.is_empty() {
+                if let Some(plan) = fixed_via_gate(query.into(), request, budget, progress.clone(), &|_| false).await? {
+                    return Ok(plan);
+                }
                 walk(query.into(), request, budget, progress).await
             } else {
                 let projected = project_displaced(query, &request.replacements, &request.via_moves)?;
+                if let Some(plan) = fixed_via_gate((&projected).into(), request, budget, progress.clone(), &|_| false).await? {
+                    return Ok(plan);
+                }
                 let mut plan = walk((&projected).into(), request, budget, progress).await?;
                 if matches!(plan.outcome, Outcome::Reached | Outcome::Blocked { .. }) {
                     plan.replacements = request.replacements.clone();
@@ -129,6 +135,9 @@ async fn follow(
     budget: usize,
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
+    if let Some(plan) = fixed_via_gate(query, request, budget, progress.clone(), &|_| false).await? {
+        return Ok(plan);
+    }
     let mut walker = walkaround::Walker::new(query, request, budget, progress)?;
     let result = walker.follow(request, guide).await;
     match result {
@@ -142,6 +151,33 @@ async fn follow(
             Ok(plan)
         }
         Err(walkaround::Stop::Exhausted) => Ok(settled(vec![request.head], Outcome::Incomplete, walker.probes())),
+        Err(walkaround::Stop::Failed(error)) => Err(error),
+    }
+}
+
+/// Every mode and trace first refuses a gesture via that breaks clearance, naming what it
+/// meets, so no mode places such a via and none blames a later leg for it. The shove modes
+/// pass the copper they may displace as `may_move`, so the gate leaves it to them. `None` when
+/// the request has no fixed via or every one is legal; an exhausted budget gives an incomplete
+/// plan.
+///
+/// # Errors
+///
+/// Fails when the head cannot be captured or the query fails.
+pub(super) async fn fixed_via_gate(
+    query: crate::board::clearance::RouteObstacles<'_>,
+    request: &Request,
+    budget: usize,
+    progress: Arc<AtomicUsize>,
+    may_move: &(dyn Fn(usize) -> bool + Sync),
+) -> Result<Option<Plan>, CommandError> {
+    if !request.fixed.iter().any(|piece| matches!(piece, FixedCopper::Via { .. })) {
+        return Ok(None);
+    }
+    let mut walker = walkaround::Walker::new(query, request, budget, progress)?;
+    match walker.fixed_via_blocked(request, may_move).await {
+        Ok(plan) => Ok(plan),
+        Err(walkaround::Stop::Exhausted) => Ok(Some(settled(vec![request.head], Outcome::Incomplete, walker.probes()))),
         Err(walkaround::Stop::Failed(error)) => Err(error),
     }
 }

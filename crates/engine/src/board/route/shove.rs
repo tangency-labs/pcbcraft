@@ -7,7 +7,7 @@ use crate::board::{
     track::{
         MAX_TRACKS,
         chains::{self, Anchor, Chains},
-        replacements::Replacement,
+        replacements::{Replacement, keeps_local_contact},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -365,6 +365,31 @@ fn compare_pushes(query: &ClearanceQuery, pushes: &BTreeMap<usize, Push>, a: &us
         .then(a.cmp(b))
 }
 
+/// One final leg of a displaced run: its source member, its bounds and its contour.
+type PlacedLeg = (usize, [f64; 4], Contour);
+
+/// Earlier displaced legs compared between two yields of the planning job.
+const PLACED_BATCH: usize = 64;
+
+/// Whether two contour bounds are separated along one axis by at least `clearance`. The
+/// contours are then at least that far apart, so the exact gap need not be computed.
+fn apart(a: &[f64; 4], b: &[f64; 4], clearance: f64) -> bool {
+    b[0] - a[2] >= clearance || a[0] - b[2] >= clearance || b[1] - a[3] >= clearance || a[1] - b[3] >= clearance
+}
+
+/// Every leg of one displaced run as it will be placed, with its source member: a replaced
+/// track's new legs and an unchanged member's own segment.
+fn final_legs(chains: &Chains, chain: &chains::Chain, parts: &[Replacement]) -> Vec<PlacedLeg> {
+    let mut legs = Vec::new();
+    for &(member, _) in &chain.members {
+        let track = &chains.tracks[&member];
+        let ends = [track.start, track.end];
+        let points = parts.iter().find(|part| part.track == track.id).map_or(ends.as_slice(), |part| part.points.as_slice());
+        legs.extend(points.windows(2).map(|leg| Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.)).map(|leg| (member, leg.bounds(), leg)));
+    }
+    legs
+}
+
 /// Partition a certified chain into source-owned paths. Subdividing existing
 /// lattice legs retains every original UUID without changing copper or posture.
 /// Insufficient whole-nanometre length refuses the candidate rather than losing IDs.
@@ -518,6 +543,23 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
             Err(CommandError::CapExceeded(_)) => return Ok(incomplete_shove(request.head, &progress)),
             Err(error) => return Err(error),
         };
+        // Refuse a gesture via against copper this mode cannot move: unlocked tracks, and in
+        // Shove through vias unlocked vias, stay for the solver to displace.
+        let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+        let may_move = |index: usize| {
+            chains.tracks.get(&index).is_some_and(|track| !track.locked)
+                || (request.mode == Mode::ShoveVias
+                    && query.objects().get(index).is_some_and(|object| {
+                        object.kind == ObjectKind::Via
+                            && Uuid::parse_str(&object.name)
+                                .ok()
+                                .and_then(|id| view.vias().binary_search_by_key(&id, |via| via.id).ok())
+                                .is_some_and(|via| !view.vias()[via].locked)
+                    }))
+        };
+        if let Some(plan) = super::search::fixed_via_gate(query.into(), request, budget, progress.clone(), &may_move).await? {
+            return Ok(plan);
+        }
         let pickup = pickup(query, request)?;
         let empty = BTreeSet::new();
         let prior = PriorView::plain(&chains, &empty, &empty);
@@ -535,6 +577,24 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
     };
     let prior = project_prior(query, &chains, &request.replacements, &request.via_moves)?;
     if let Some(plan) = check_pickup(&prior.query, request, budget, progress.clone()).await? {
+        return Ok(plan);
+    }
+    let board_view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+    let may_move = |index: usize| {
+        let source = prior.source.get(index).copied().unwrap_or(index);
+        let owner = prior.owner.get(index).copied().unwrap_or(source);
+        !prior.frozen.contains(&owner)
+            && (chains.tracks.get(&source).is_some_and(|track| !track.locked)
+                || (request.mode == Mode::ShoveVias
+                    && prior.query.objects().get(index).is_some_and(|object| {
+                        object.kind == ObjectKind::Via
+                            && Uuid::parse_str(&object.name)
+                                .ok()
+                                .and_then(|id| board_view.vias().binary_search_by_key(&id, |via| via.id).ok())
+                                .is_some_and(|via| !board_view.vias()[via].locked)
+                    })))
+    };
+    if let Some(plan) = super::search::fixed_via_gate((&prior.query).into(), request, budget, progress.clone(), &may_move).await? {
         return Ok(plan);
     }
     let pickup = pickup(&prior.query, request)?;
@@ -1056,6 +1116,70 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Hold each displaced leg of one run to placement's local-contact rule before the run
+    /// joins the plan. With same-net merging off, a run's contact list exempts copper by name
+    /// along its whole new path, while placement accepts that copper within clearance only
+    /// near the contact its own source track already had. A leg is checked against stationary
+    /// copper and against `placed`, the final legs of runs displaced earlier in this plan.
+    /// Each leg probe charges the gesture budget. Earlier legs whose bounds lie a full clearance
+    /// away are skipped without an exact gap, and the job yields after every `PLACED_BATCH` of
+    /// them, so a wide cascade stays responsive. Returns `false` with `blocker` naming the
+    /// copper a leg would newly meet, or with `blocker` unchanged when the budget ran out.
+    async fn keeps_local_contacts(
+        &self,
+        chain: &chains::Chain,
+        parts: &[Replacement],
+        replaced: &BTreeSet<usize>,
+        placed: &[PlacedLeg],
+        blocker: &mut Option<String>,
+    ) -> Result<bool, CommandError> {
+        let (query, chains) = (self.query, self.chains);
+        for &(member, _) in &chain.members {
+            let track = &chains.tracks[&member];
+            let Some(part) = parts.iter().find(|part| part.track == track.id) else { continue };
+            let nets = &query.objects()[member].intended_nets;
+            for leg in part.points.windows(2) {
+                if !charge(&self.progress, self.budget).await {
+                    return Ok(false);
+                }
+                let contour = Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
+                let result = query.probe_membership_excluding(&contour, &[track.layer], nets, |i| replaced.contains(&chains.owner[i]))?;
+                for hit in result.decisions {
+                    let other = &query.objects()[hit.second];
+                    // Bridges, mechanical copper and copper off the contact list keep their own checks.
+                    if hit.gap_nm < hit.clearance_nm as f64
+                        && !other.mechanical
+                        && !query.is_tie_bridge(hit.second)
+                        && chain.contacts.contains(&other.name)
+                        && !keeps_local_contact(chains, query.objects(), member, hit.second, &contour, &other.contour, hit.clearance_nm as f64)
+                    {
+                        *blocker = Some(other.name.clone());
+                        return Ok(false);
+                    }
+                }
+                let reach = contour.bounds();
+                for (earlier, (moved, bounds, shape)) in placed.iter().enumerate() {
+                    if earlier % PLACED_BATCH == PLACED_BATCH - 1 {
+                        super::search::yield_unit().await;
+                    }
+                    let other = &query.objects()[*moved];
+                    if !other.layers.contains(&track.layer) {
+                        continue;
+                    }
+                    let clearance = query.membership_clearance(nets, &other.intended_nets) as f64;
+                    if !apart(&reach, bounds, clearance)
+                        && contour.gap(shape) < clearance
+                        && !keeps_local_contact(chains, query.objects(), member, *moved, &contour, shape, clearance)
+                    {
+                        *blocker = Some(other.name.clone());
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Displace a finite queue around one certified incoming path. Each strategy
     /// starts with a fresh overlay, and failure discards every speculative displacement.
     async fn propagate(&self, request: &Request, mut plan: Plan, strategy: Cascade) -> Result<Plan, CommandError> {
@@ -1086,6 +1210,8 @@ impl<'a> Search<'a> {
         let mut segment_count = self.chains.tracks.len() + prior_extra + fixed_segments + plan.points.len().saturating_sub(1);
         let mut refinement_remaining = self.budget / REFINEMENT_BUDGET_DIVISOR;
         let mut replacements = Vec::new();
+        // Final legs of every run displaced so far, by source member.
+        let mut placed: Vec<PlacedLeg> = Vec::new();
         let mut legal = segment_count <= MAX_TRACKS
             && Propagation {
                 chains,
@@ -1273,6 +1399,14 @@ impl<'a> Search<'a> {
                 legal = false;
                 plan.blocker = Some(object.name.clone());
                 break;
+            }
+            // A drag commits under its own joint rules; a new route commits under this one.
+            if !request.merge_same_net && self.drag_directions.is_none() {
+                if !self.keeps_local_contacts(chain, &parts, &replaced, &placed, &mut plan.blocker).await? {
+                    legal = false;
+                    break;
+                }
+                placed.extend(final_legs(chains, chain, &parts));
             }
             let pieces: Vec<_> = path.windows(2).map(|p| (Contour::capsule(p[0], p[1], track.width_nm as f64 / 2.), vec![track.layer])).collect();
             add_path(&mut overlay, &self.geometry, &pieces, Some(source), &mut stats).await?;

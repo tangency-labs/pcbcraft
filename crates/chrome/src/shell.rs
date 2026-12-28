@@ -262,7 +262,46 @@ pub fn keep_dropdown_above(ui: &Ui, button: &egui::Response) {
 /// Draw a shared modal with a preferred content width bounded by the viewport. Callers retain
 /// their field focus, validation and actions; the title stays fixed while long bodies scroll.
 pub fn dialog_width(ctx: &egui::Context, id: &str, title: &str, width: f32, add: impl FnOnce(&mut Ui)) -> bool {
-    modal_width(ctx, id, title, width, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
+    modal_width(ctx, id, title, width, None, &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
+}
+
+/// The body of a [`resizable_dialog`], in points: the size it opens at, and the smallest size
+/// its user can drag it to.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DialogSize {
+    /// Body size the first time the dialog opens in a session.
+    pub default: egui::Vec2,
+    /// Smallest body the grips allow, unless the window itself is smaller.
+    pub min: egui::Vec2,
+}
+
+/// Draw a shared modal whose user can resize it by dragging its left, right or bottom edge or
+/// a bottom corner; the title bar still moves it. The body is exactly the chosen size, never
+/// more than the window leaves, so `add` can give the room that remains to one part, such as a
+/// table sized from `Ui::available_height`. A body that needs more than its size scrolls.
+///
+/// The chosen size is kept per `id` for the session, like the dialog's position, and is not
+/// saved to disk. The grips are the live targets `dialog:{id}:resize:left`, `:right`, `:bottom`,
+/// `:bottom_left` and `:bottom_right`. Escape, the header close and outside clicks close the
+/// dialog as in [`dialog_width`].
+pub fn resizable_dialog(ctx: &egui::Context, id: &str, title: &str, size: DialogSize, add: impl FnOnce(&mut Ui)) -> bool {
+    modal_width(ctx, id, title, size.default.x, Some(size), &mut (), |ui, _| add(ui), None::<fn(&mut Ui, &mut ())>)
+}
+
+/// The body size of a resizable dialog after `growth` from its grips: the remembered size, or
+/// `limits.default` at first, kept between `limits.min` and `max`, which wins when the window is
+/// smaller than the minimum. A size the user chose is remembered even while a small window
+/// shows less of it, and dragging continues from the size that is shown.
+fn resized_body(ui: &Ui, limits: DialogSize, growth: egui::Vec2, max: egui::Vec2) -> egui::Vec2 {
+    let key = ui.make_persistent_id("dialog_body_size");
+    let chosen = ui.data(|data| data.get_temp::<egui::Vec2>(key)).unwrap_or(limits.default);
+    let shown = chosen.max(limits.min).min(max);
+    if growth == egui::Vec2::ZERO {
+        return shown;
+    }
+    let resized = (shown + growth).max(limits.min).min(max);
+    ui.data_mut(|data| data.insert_temp(key, resized));
+    resized
 }
 
 /// Where the open dialog `id` was drawn in the latest pass, so its owner can keep what the dialog
@@ -282,7 +321,7 @@ pub fn form_dialog_width<T>(
     add: impl FnOnce(&mut Ui, &mut T),
     footer: impl FnOnce(&mut Ui, &mut T),
 ) -> bool {
-    modal_width(ctx, id, title, width, state, add, Some(footer))
+    modal_width(ctx, id, title, width, None, state, add, Some(footer))
 }
 
 /// Draw the shared header and scrolling body. When present, the footer stays outside the scroll
@@ -290,11 +329,17 @@ pub fn form_dialog_width<T>(
 /// Only dialogs without a form footer close when the backdrop is clicked. The body reserves the
 /// width of its scrollbar so the bar never covers fields, and a reopened dialog starts scrolled
 /// to the top.
+///
+/// With `resize` the user sizes the body through the card's grips (see [`resizable_dialog`]):
+/// it is then exactly the size [`resized_body`] gives instead of `width` and the height of its
+/// content, still bounded by the viewport.
+#[allow(clippy::too_many_arguments)]
 fn modal_width<T>(
     ctx: &egui::Context,
     id: &str,
     title: &str,
     width: f32,
+    resize: Option<DialogSize>,
     state: &mut T,
     add: impl FnOnce(&mut Ui, &mut T),
     footer: Option<impl FnOnce(&mut Ui, &mut T)>,
@@ -304,8 +349,11 @@ fn modal_width<T>(
     let backdrop_closes = footer.is_none();
     let mut closed = false;
     let frame = kit::navigation_popup_frame().inner_margin(0);
-    let modal = crate::movable_modal::show(ctx, egui::Id::unique(id), frame, |ui| {
-        let width = (width + 2.0 * t.space_16).min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
+    let grips = resize.map(|_| format!("dialog:{id}:resize"));
+    let modal = crate::movable_modal::show_resizable(ctx, egui::Id::unique(id), frame, grips.as_deref(), |ui, growth| {
+        let room = (ctx.content_rect().size() - egui::Vec2::splat(4.0 * t.space_16) - vec2(0.0, kit::header_height())).max(egui::Vec2::ZERO);
+        let resized = resize.map(|limits| resized_body(ui, limits, growth, room));
+        let width = (resized.map_or(width, |body| body.x) + 2.0 * t.space_16).min((ctx.content_rect().width() - 2.0 * t.space_16).max(0.0));
         ui.set_width(width);
         let field_style = ui.style().clone();
         kit::scope(ui, |ui| {
@@ -320,8 +368,13 @@ fn modal_width<T>(
                 let reserved =
                     footer.as_ref().map_or(0.0, |_| ui.data(|data| data.get_temp::<f32>(footer_id)).unwrap_or(t.form_footer_height) + t.space_8);
                 let height = (ctx.content_rect().height() - header.height() - 4.0 * t.space_16 - reserved).max(0.0);
-                let mut body =
-                    egui::ScrollArea::vertical().id_salt("dialog_body").max_height(height).min_scrolled_height(height).auto_shrink([false, true]);
+                // A resized body keeps its height whatever its content needs.
+                let height = resized.map_or(height, |body| body.y.min(height));
+                let mut body = egui::ScrollArea::vertical()
+                    .id_salt("dialog_body")
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .auto_shrink([false, resized.is_none()]);
                 if opened(ui) {
                     body = body.vertical_scroll_offset(0.0);
                 }

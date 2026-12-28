@@ -59,6 +59,36 @@ test('a failed preview preserves the bare board and invalidates the retained sna
     assert.equal(hasSnapshot(), false);
 });
 
+test('a browser that cannot start the preview worker rejects with a readable reason', async t => {
+    globalThis.document = {querySelectorAll: () => []};
+    t.after(() => { delete globalThis.document; delete globalThis.Worker; });
+    // Rust formats the rejection for the pane. An Error object cannot be shown there.
+    const missing = await buildBoard(null, new Uint8Array([1]), '{}', () => {}).catch(reason => reason);
+    assert.equal(missing, 'Board preview module is unavailable.');
+    assert.equal(hasSnapshot(), false);
+
+    const base = 'https://pcbcraft.invalid/app';
+    globalThis.document = {querySelectorAll: selector => [
+        {href: base + (selector.includes('application/wasm') ? '_bg.wasm' : '.js')},
+    ]};
+    globalThis.Worker = class { constructor() { throw new Error('Workers are blocked'); } };
+    const blocked = await buildBoard(null, new Uint8Array([1]), '{}', () => {}).catch(reason => reason);
+    assert.equal(blocked, 'Workers are blocked');
+
+    // The next request starts a new worker once the browser allows one.
+    let current;
+    globalThis.Worker = class {
+        constructor() { current = this; }
+        postMessage() {}
+        terminate() {}
+    };
+    t.mock.timers.enable({apis: ['setTimeout']});
+    const retry = buildBoard(null, new Uint8Array([2]), '{}', () => {});
+    current.onmessage({data: {mesh: ['board']}});
+    assert.deepEqual(await retry, ['board']);
+    t.mock.timers.tick(60000);
+});
+
 test('overlapping STEP imports share two workers and a trapped lane can be replaced', async t => {
     const {readStep} = await import('../crates/app/src/render_workspace/browser.mjs?step-limit');
     const url = 'https://pcbcraft.invalid/pcbcraft-step.js';

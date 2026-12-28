@@ -435,6 +435,35 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
+- `multiple_net_names`: `result.multiple_net_names_check` reports once per net
+  that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
+  Each finding has `severity` (`error` when two power symbol names meet,
+  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
+  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
+  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
+  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
+- `missing_pull`: `result.missing_pull_check` warns once per wired or named net
+  with an `open_collector` or `open_emitter` pin and no pull resistor. An
+  `output` or `power_out` pin on the net exempts it, since it drives both
+  levels; `tri_state` and `bidirectional` pins do not. A net with a declared
+  supply is held by it. A pull resistor is a part with exactly two `passive`
+  pins and positive resistor identity — either an explicit `simulation` binding
+  with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. Older copies can omit source attribution. An explicit
+  non-resistor model disqualifies the part. A declared supply is a power
+  symbol's terminal or a `power_out` pin, never a net or label name.
+  Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
+  fuses and switches), custom symbols without a `resistor` simulation binding,
+  and passives with more than two pins (such as resistor arrays) are not
+  recognised, regardless of reference prefix or display name. Rail polarity and
+  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
+  sheet positions,
+  `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
+  findings with exact totals.
 
 Two runs on one revision return identical bytes.
 
@@ -671,6 +700,24 @@ number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
+To move one part and leave its tracks as drawn, add `drag_tracks: false` to
+`pcb.set_footprint_transform`. `dragged_tracks` is then empty, and `detached_tracks`
+lists the track ends that lost a pad:
+
+```json
+{"detached_tracks": {"board": "<board uuid>", "count": 1, "truncated": false,
+  "ends": [{"track": "<track uuid>", "end": "start", "at": {"x_nm": 1000000, "y_nm": 1000000},
+            "footprint": "footprint-3", "pad": "1"}]}}
+```
+
+An end that still touches its pad after the move is not listed. The list stops at 256
+ends, with `count` and `truncated` as above. Circular tracks stay in place too, so a part
+that holds one can move this way. A move whose pads would join two nets is still refused.
+The list covers track ends only. A via under the pad, or a track that crosses it, can lose
+the pad without an entry, so also check the airwires or run `pcb.check_design`. Those in
+turn show only pads that the move disconnected, not a stub that ends at no other pad.
+Add `dry_run: true` to see the list before moving.
+
 The same result lists courtyard overlaps between the moved footprints and
 their neighbours in `courtyard_overlaps`. These are warnings: the move is still
 made. Each entry is the `courtyard_overlap` finding that `pcb.check_design`
@@ -715,8 +762,13 @@ reports) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks or courtyard overlaps yet; a set-pitch `dry_run`
-does report both. `pcb.move_items` and footprint placement commands
-(`pcb.place_footprint` and the assigned-footprint placements) report neither.
+does report both. `pcb.move_items` reports neither.
+
+Placing footprints drags no tracks, so `pcb.place_footprint`,
+`pcb.place_assigned_footprint` and `pcb.place_assigned_footprints` add only
+`courtyard_overlaps`, with or without inspection. It lists the pairs that include a
+footprint the command placed, also two of one group, in the same form and with the same
+limit. The placement is still made.
 
 ## Placing a footprint next to a pad
 
