@@ -152,10 +152,7 @@ pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, params: &Val
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
-    if matches!(
-        command,
-        "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel" | "app.inspect_step"
-    ) {
+    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel" | "app.inspect_step") {
         return Verdict::Run;
     }
     let scope = approval_scope(command, params);
