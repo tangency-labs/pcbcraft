@@ -32,6 +32,29 @@ struct DielectricSpec<'a> {
     exact: Option<MaterialRef>,
 }
 
+/// Cached copper specification facts extracted in a single pass over one `Spec` element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopperSpec {
+    weight_milli_oz: Option<u32>,
+    own_finished_height_nm: Option<i64>,
+}
+
+/// Combined foil weight and single-spec own-export identity from a copper layer's `SpecRef`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopperLayerSpecs<'a> {
+    weight_milli_oz: Option<u32>,
+    single_spec: Option<(&'a str, Option<i64>)>,
+}
+
+impl CopperLayerSpecs<'_> {
+    /// Match the writer's exact exported copper specification (`copper-{position}`) and finished
+    /// height before preserving unmapped native copper fields (`base_copper.thickness_nm`,
+    /// `thickness_basis`).
+    fn own_spec_matches(self, position: usize, thickness_nm: i64) -> bool {
+        self.single_spec.is_some_and(|(key, height)| height == Some(thickness_nm) && key == format!("copper-{position}"))
+    }
+}
+
 /// Read one uniform stack into a complete validated candidate and its pruning evidence, without changing a session.
 /// Unqualified material values are reported, not stored; exactly matching existing sourced
 /// reports retain their original definitions. Only a single-spec core can add a name-only
@@ -133,7 +156,8 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     let mut reported = Vec::new();
     let mut remaining_name_bytes = MAX_REPORTED_NAME_BYTES;
     let mut strata = Vec::new();
-    let mut copper_weights = BTreeMap::new();
+    let mut copper_specs_cache = BTreeMap::new();
+    let mut all_strata_own_match = physical.len() == current.stackup().strata.len();
     // Copper identity follows the same exact name match used when constructing the new catalog.
     let same_boundary = |index: usize| {
         let Some(Stratum::Copper { layer, .. }) = current.stackup().strata.get(index) else {
@@ -184,8 +208,9 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
                 "MIXED" => Some(CopperRole::Mixed),
                 _ => None,
             };
-            let weight = copper_weight(*entry, &specs, &mut copper_weights)?;
-            let base_copper = weight.map(|weight| crate::board::setup::BaseCopper { weight_milli_oz: Some(weight), thickness_nm: None });
+            let copper_specs = copper_layer_specs(*entry, &specs, &mut copper_specs_cache)?;
+            let base_copper =
+                copper_specs.weight_milli_oz.map(|weight| crate::board::setup::BaseCopper { weight_milli_oz: Some(weight), thickness_nm: None });
             let candidate =
                 Stratum::Copper { layer: id, thickness_nm: thickness, role, base_copper, thickness_tolerance_nm: tolerance, thickness_basis: None };
             let matching = match (current.stackup().strata.get(position), &candidate) {
@@ -206,12 +231,15 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
                     && ar == br
                     && ato == bto
                     && ab.as_ref().and_then(|x| x.weight_milli_oz) == bb.as_ref().and_then(|x| x.weight_milli_oz)
-                    && own_copper_spec(*entry, position, *bt, &specs) =>
+                    && copper_specs.own_spec_matches(position, *bt) =>
                 {
                     Some(existing.clone())
                 }
                 _ => None,
             };
+            if matching.is_none() {
+                all_strata_own_match = false;
+            }
             strata.push(matching.unwrap_or(candidate));
         } else {
             let mut refs = Vec::new();
@@ -296,6 +324,7 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
             {
                 strata.push(existing.clone());
             } else {
+                all_strata_own_match = false;
                 strata.push(Stratum::Dielectric { id, material: None, construction, thickness_nm: thickness, thickness_tolerance_nm: tolerance });
             }
         }
@@ -307,13 +336,17 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     for field in ["finished_thickness_nm", "finished_thickness_tolerance_nm"] {
         candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?.remove(field);
     }
+    let mut imported_finished_thickness_nm = None;
+    let mut imported_finished_thickness_tolerance_nm = None;
     match stack.attribute("whereMeasured") {
         Some("MASK" | "OTHER") => {
             let thickness = dimension(stack, "overallThickness", units, &mut warnings)?;
             let stack_tolerance = tolerance(stack, thickness, units, &mut warnings)?;
             if let Some(thickness) = thickness {
+                imported_finished_thickness_nm = Some(thickness);
                 candidate["stackup"]["finished_thickness_nm"] = json!(thickness);
                 if let Some(tolerance) = stack_tolerance {
+                    imported_finished_thickness_tolerance_nm = Some(tolerance);
                     candidate["stackup"]["finished_thickness_tolerance_nm"] = json!(tolerance);
                 }
             } else if stack_tolerance.is_some() {
@@ -338,18 +371,15 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
         }
         Some(_) => return Err(invalid("unsupported IPC-2581 stackup whereMeasured value")),
     }
-    let finished_changed = candidate["stackup"]["finished_thickness_nm"] != json!(current.stackup().finished_thickness_nm)
-        || candidate["stackup"]["finished_thickness_tolerance_nm"] != json!(current.stackup().finished_thickness_tolerance_nm);
-    if finished_changed
-        || strata != current.stackup().strata
-        || skipped_surface_coating
-        || candidate["stackup"].get("finished_thickness_nm").is_none()
-        || candidate["stackup"].get("finished_thickness_tolerance_nm").is_none()
-    {
-        candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?.remove("declared_minimum_thickness_nm");
-    }
-    if finished_changed || strata != current.stackup().strata || skipped_surface_coating {
+    let own_export_stack = all_strata_own_match
+        && !skipped_surface_coating
+        && imported_finished_thickness_nm.is_some()
+        && imported_finished_thickness_nm == current.stackup().finished_thickness_nm
+        && imported_finished_thickness_tolerance_nm.is_some()
+        && imported_finished_thickness_tolerance_nm == current.stackup().finished_thickness_tolerance_nm;
+    if !own_export_stack {
         let stackup = candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?;
+        stackup.remove("declared_minimum_thickness_nm");
         stackup.remove("front_solder_mask");
         stackup.remove("back_solder_mask");
     }
@@ -480,73 +510,76 @@ fn tolerance(node: Node<'_, '_>, thickness: Option<i64>, units: i64, warnings: &
     }
 }
 
-/// Match the writer's exact exported copper specification (`copper-{position}`) and finished height
-/// before preserving unmapped native copper fields (`base_copper.thickness_nm`, `thickness_basis`).
-fn own_copper_spec(entry: Node<'_, '_>, position: usize, thickness_nm: i64, specs: &BTreeMap<&str, Node<'_, '_>>) -> bool {
-    let expected = format!("copper-{position}");
-    let mut refs = children(entry, "SpecRef");
-    if refs.next().and_then(|r| r.attribute("id")) != Some(expected.as_str()) || refs.next().is_some() {
-        return false;
-    }
-    let Some(spec) = specs.get(expected.as_str()) else {
-        return false;
-    };
-    let mut heights = children(*spec, "Conductor").filter(|n| n.attribute("type") == Some("FINISHED_HEIGHT")).flat_map(|n| children(n, "Property"));
-    let Some(property) = heights.next() else {
-        return false;
-    };
-    heights.next().is_none()
-        && property.attribute("unit") == Some("MM")
-        && property.attribute("value").and_then(|v| scaled(v, 1_000_000).ok()) == Some(thickness_nm)
-}
-
-/// Combine explicitly stated foil weights, caching each immutable specification across references
-/// and layers so repeated references cannot multiply scans of its properties.
-fn copper_weight<'a, 'input>(
+/// Combine explicitly stated foil weights and own-export finished height evidence, caching each
+/// immutable specification across references and layers so every copper `Spec` is scanned at most once.
+fn copper_layer_specs<'a, 'input>(
     entry: Node<'a, 'input>,
     specs: &BTreeMap<&str, Node<'a, 'input>>,
-    cache: &mut BTreeMap<&'a str, Option<u32>>,
-) -> Result<Option<u32>, CommandError> {
+    cache: &mut BTreeMap<&'a str, CopperSpec>,
+) -> Result<CopperLayerSpecs<'a>, CommandError> {
     let mut weight = None;
+    let mut ref_count = 0_usize;
+    let mut single_spec = None;
     for reference in children(entry, "SpecRef") {
         let key = reference.attribute("id").ok_or_else(|| invalid("IPC-2581 copper specification reference is missing"))?;
-        let candidate = if let Some(value) = cache.get(key) {
-            *value
+        let spec = if let Some(cached) = cache.get(key) {
+            *cached
         } else {
-            let spec = *specs.get(key).ok_or_else(|| invalid("IPC-2581 copper specification reference is unresolved"))?;
-            let value = spec_copper_weight(spec, weight)?;
-            cache.insert(key, value);
-            value
+            let node = *specs.get(key).ok_or_else(|| invalid("IPC-2581 copper specification reference is unresolved"))?;
+            let parsed = scan_copper_spec(node, weight)?;
+            cache.insert(key, parsed);
+            parsed
         };
-        if let Some(value) = candidate {
+        if let Some(value) = spec.weight_milli_oz {
             if weight.is_some_and(|w| w != value) {
                 return Err(invalid("conflicting IPC-2581 copper weights"));
             }
             weight = Some(value);
         }
+        ref_count += 1;
+        single_spec = if ref_count == 1 { Some((key, spec.own_finished_height_nm)) } else { None };
     }
-    Ok(weight)
+    Ok(CopperLayerSpecs { weight_milli_oz: weight, single_spec })
 }
 
-/// Read one specification's foil weight in ounces per square foot. Compare earlier references
-/// before later property failures, preserving refusal order without caching their weight as this spec's.
-fn spec_copper_weight(spec: Node<'_, '_>, previous: Option<u32>) -> Result<Option<u32>, CommandError> {
+/// Read one copper specification's foil weight (in ounces per square foot) and exact own-export
+/// finished height (single millimeter `FINISHED_HEIGHT` property) in one pass. Compare earlier
+/// references before later weight property failures, preserving refusal order without caching their
+/// weight as this spec's.
+fn scan_copper_spec(spec: Node<'_, '_>, previous: Option<u32>) -> Result<CopperSpec, CommandError> {
     let mut weight = None;
-    for conductor in children(spec, "Conductor").filter(|n| n.attribute("type") == Some("WEIGHT")) {
-        for property in children(conductor, "Property") {
-            if property.attribute("unit") != Some("OZ/SQ-FT") {
-                return Err(invalid("unsupported IPC-2581 copper weight unit"));
-            }
-            if let Some(value) = property.attribute("value") {
-                let value = u32::try_from(scaled(value, 1000)?).map_err(|_| invalid("IPC-2581 copper weight exceeds native range"))?;
-                if previous.is_some_and(|w| w != value) || weight.is_some_and(|w| w != value) {
-                    return Err(invalid("conflicting IPC-2581 copper weights"));
+    let mut height_count = 0_usize;
+    let mut own_finished_height_nm = None;
+    for conductor in children(spec, "Conductor") {
+        match conductor.attribute("type") {
+            Some("WEIGHT") => {
+                for property in children(conductor, "Property") {
+                    if property.attribute("unit") != Some("OZ/SQ-FT") {
+                        return Err(invalid("unsupported IPC-2581 copper weight unit"));
+                    }
+                    if let Some(value) = property.attribute("value") {
+                        let value = u32::try_from(scaled(value, 1000)?).map_err(|_| invalid("IPC-2581 copper weight exceeds native range"))?;
+                        if previous.is_some_and(|w| w != value) || weight.is_some_and(|w| w != value) {
+                            return Err(invalid("conflicting IPC-2581 copper weights"));
+                        }
+                        weight = Some(value);
+                    }
                 }
-                weight = Some(value);
             }
+            Some("FINISHED_HEIGHT") => {
+                for property in children(conductor, "Property") {
+                    height_count += 1;
+                    if height_count == 1 && property.attribute("unit") == Some("MM") {
+                        own_finished_height_nm = property.attribute("value").and_then(|v| scaled(v, 1_000_000).ok());
+                    } else {
+                        own_finished_height_nm = None;
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    Ok(weight)
+    Ok(CopperSpec { weight_milli_oz: weight, own_finished_height_nm })
 }
 
 /// Extract exact material properties without inventing their missing native report basis.
@@ -648,7 +681,8 @@ mod tests {
         assert_eq!(remaining, 0);
     }
 
-    /// Cached weights, including absence, are reused across duplicate references and layers.
+    /// Cached copper weights and finished heights, including absence, are extracted in one pass and
+    /// reused across duplicate references and layers.
     #[test]
     fn copper_specification_results_are_reused() {
         let session = super::super::tests::fixture();
@@ -661,17 +695,49 @@ mod tests {
             xml.replace(reference, &reference.repeat(512)).replace(property, &property.repeat(512)).replace("id=\"copper-2\"", "id=\"copper-0\"");
         assert!(expanded.len() < MAX_XML_BYTES);
         assert_eq!(&import(setup, &expanded, None).unwrap().0.setup, setup);
-        for (xml, expected) in [(expanded.clone(), Some(1001)), (expanded.replace("type=\"WEIGHT\"", "type=\"UNMAPPED\""), None)] {
+        for (xml, expected_weight) in [(expanded.clone(), Some(1001)), (expanded.replace("type=\"WEIGHT\"", "type=\"UNMAPPED\""), None)] {
             let doc = Document::parse(&xml).unwrap();
             let header = one(one(doc.root_element(), "Ecad").unwrap(), "CadHeader").unwrap();
             let mut specs = index(children(header, "Spec"), "name").unwrap();
             let entries: Vec<_> = doc.descendants().filter(|n| tag(*n, "StackupLayer")).collect();
             let mut cache = BTreeMap::new();
-            assert_eq!(copper_weight(entries[0], &specs, &mut cache).unwrap(), expected);
+            let expected_spec = CopperSpec { weight_milli_oz: expected_weight, own_finished_height_nm: Some(35_001) };
+            let first = copper_layer_specs(entries[0], &specs, &mut cache).unwrap();
+            assert_eq!(first, CopperLayerSpecs { weight_milli_oz: expected_weight, single_spec: None });
+            assert!(!first.own_spec_matches(0, 35_001));
             assert_eq!(cache.len(), 1);
-            assert_eq!(cache.get("copper-0"), Some(&expected));
+            assert_eq!(cache.get("copper-0"), Some(&expected_spec));
             specs.remove("copper-0").unwrap();
-            assert_eq!(copper_weight(entries[2], &specs, &mut cache).unwrap(), expected);
+            let second = copper_layer_specs(entries[2], &specs, &mut cache).unwrap();
+            assert_eq!(second, CopperLayerSpecs { weight_milli_oz: expected_weight, single_spec: Some(("copper-0", Some(35_001))) });
+            assert!(!second.own_spec_matches(2, 35_001));
+            assert!(second.own_spec_matches(0, 35_001));
+        }
+    }
+
+    /// Duplicate or non-millimeter `FINISHED_HEIGHT` properties never satisfy the own-export height
+    /// check, while leaving weight parsing intact.
+    #[test]
+    fn copper_specification_height_requires_single_millimeter_property() {
+        let duplicate = r#"<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+          <Spec name="copper-0">
+            <Conductor type="FINISHED_HEIGHT">
+              <Property value="0.035" unit="MM"/>
+              <Property value="0.035" unit="MM"/>
+            </Conductor>
+            <Conductor type="WEIGHT"><Property value="1" unit="OZ/SQ-FT"/></Conductor>
+          </Spec>
+        </IPC-2581>"#;
+        let wrong_unit = r#"<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+          <Spec name="copper-0">
+            <Conductor type="FINISHED_HEIGHT"><Property value="35" unit="MICRON"/></Conductor>
+            <Conductor type="WEIGHT"><Property value="1" unit="OZ/SQ-FT"/></Conductor>
+          </Spec>
+        </IPC-2581>"#;
+        for xml in [duplicate, wrong_unit] {
+            let doc = Document::parse(xml).unwrap();
+            let spec = one(doc.root_element(), "Spec").unwrap();
+            assert_eq!(scan_copper_spec(spec, None).unwrap(), CopperSpec { weight_milli_oz: Some(1000), own_finished_height_nm: None });
         }
     }
 
