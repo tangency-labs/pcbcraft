@@ -233,23 +233,11 @@ impl Contour {
     pub(super) fn polygon_proximity_intervals(&self, leg: [Point; 2], track_radius: f64, clearance: f64) -> Vec<(f64, f64)> {
         let mut intervals = Vec::new();
         let radius = self.radius + track_radius + clearance;
-        let squared = ((2. * radius) as i128).pow(2);
         let (ax, ay) = (leg[0].x_nm as f64, leg[0].y_nm as f64);
         let (dx, dy) = ((leg[1].x_nm - leg[0].x_nm) as f64, (leg[1].y_nm - leg[0].y_nm) as f64);
         let mut splits = vec![0.0_f64, 1.0_f64];
         for (c, d) in self.edges() {
-            // Each edge capsule is convex. Its closed span bounds a strict interval
-            // only if the leg enters it: a tangent cap or a parallel face exactly
-            // at the rule distance contributes no clearance violation.
-            // Use exact half-nm comparisons even for a rotated face. For these
-            // nearby pairs the cross product is bounded by the leg length times
-            // (radius + pad span), or pad span times (radius + leg length).
-            let [a, b] = leg;
-            if let Some(span) = proximity_interval(leg, [c, d], radius)
-                && (clearance == 0.
-                    || polygon::intersect(a, b, c, d)
-                    || [(a, c, d), (b, c, d), (c, a, b), (d, a, b)].into_iter().any(|(p, x, y)| cmp_local_segment_distance(p, x, y, squared).is_lt()))
-            {
+            if let Some(span) = polygon_edge_interval(leg, [c, d], radius, clearance == 0.) {
                 intervals.push(span);
             }
             let (cx, cy) = (c.x_nm as f64, c.y_nm as f64);
@@ -1085,6 +1073,18 @@ mod nearest_pair_tests {
     }
 
     #[test]
+    fn polygon_tip_tangency_is_a_single_station_only_for_closed_contact() {
+        // The leg follows (3, 4); the tip is 100 µm along its normal at 4.2 mm.
+        let leg = [at(0, 0), at(3_420_000, 4_560_000)];
+        let edge = [at(2_440_000, 3_420_000), at(2_440_000, 3_500_000)];
+        let t = 4_200_000. / 5_700_000.;
+        assert_eq!(polygon_edge_interval(leg, edge, 100_000., true), Some((t, t)));
+        assert_eq!(polygon_edge_interval(leg, edge, 100_000., false), None);
+        assert_eq!(polygon_edge_interval(leg, edge, 99_999.5, true), None);
+        assert!(polygon_edge_interval(leg, edge, 100_000.5, false).is_some_and(|(lo, hi)| lo < t && hi > t));
+    }
+
+    #[test]
     fn resolved_contour_respects_ring_holes_and_degenerate_capsules() {
         let profile = Arc::new(Regions::circular_ring([0, 0], 2_000_000.0, 500_000.0).unwrap());
         let ring = Contour::from_regions(profile.clone(), at(0, 0));
@@ -1190,6 +1190,43 @@ pub(super) fn closest_station([a, b]: [Point; 2], [c, d]: [Point; 2]) -> f64 {
         .into_iter()
         .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| (a.1 - tip).abs().total_cmp(&(b.1 - tip).abs())))
         .map_or(0., |(_, station)| station)
+}
+
+/// Classify a polygon edge before computing floating roots. For disjoint segments
+/// a minimum is attained at an endpoint projection. At equality those witnesses
+/// give the entire tangent set (a single station or a parallel overlap), even
+/// when rounding the disk discriminant would erase or widen the contact.
+fn polygon_edge_interval([a, b]: [Point; 2], [c, d]: [Point; 2], radius: f64, closed: bool) -> Option<(f64, f64)> {
+    let squared = ((2. * radius) as i128).pow(2);
+    let u = relative(b, a);
+    let length_sq = dot_int(u, u);
+    let project = |p| dot_int(relative(p, a), u).clamp(0, length_sq) as f64 / length_sq as f64;
+    let mut enters = polygon::intersect(a, b, c, d);
+    let (mut lo, mut hi) = (1_f64, 0_f64);
+    // The authorized endpoint lies on this pad. Cross products are at most
+    // the pad span times (leg length + pad span), so their squares fit i128.
+    for (p, x, y, t) in [(a, c, d, 0.), (b, c, d, 1.), (c, a, b, project(c)), (d, a, b, project(d))] {
+        let distance = cmp_local_segment_distance(p, x, y, squared);
+        if !distance.is_gt() {
+            enters |= distance.is_lt();
+            lo = lo.min(t);
+            hi = hi.max(t);
+        }
+    }
+    if enters {
+        // The capsule is convex. Keep the witnesses even for a penetration
+        // too shallow for the floating interval to resolve.
+        if let Some((start, end)) = proximity_interval([a, b], [c, d], radius) {
+            return Some((lo.min(start), hi.max(end)));
+        }
+        if lo > hi {
+            // A proper crossing with neither segment's endpoints in range.
+            let v = relative(d, c);
+            let t = cross_int(relative(c, a), v) as f64 / cross_int(u, v) as f64;
+            return Some((t, t));
+        }
+    }
+    ((enters || closed) && lo <= hi).then_some((lo, hi))
 }
 
 /// The parameter interval where a straight leg enters an expanded capsule.

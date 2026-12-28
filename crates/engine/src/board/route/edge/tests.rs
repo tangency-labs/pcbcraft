@@ -839,7 +839,7 @@ fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
 }
 
-fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> Result<(Session, Value), CommandError> {
+fn concave_pad_fixture(inner_y: i64, [left_y, right_y]: [i64; 2]) -> Result<(Session, Value), CommandError> {
     use crate::board::{
         definition::PadShape,
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
@@ -866,8 +866,8 @@ fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> Result<(Session, Value), Com
         p(200_000, -200_000),
         p(200_000, 1_200_000),
         p(-4_200_000, 1_200_000),
-        p(-4_200_000, arm_y),
-        p(-3_800_000, arm_y),
+        p(-4_200_000, left_y),
+        p(-3_800_000, right_y),
         p(-3_800_000, inner_y),
         p(-200_000, inner_y),
     ];
@@ -896,20 +896,28 @@ fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> Result<(Session, Value), Com
 fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave_pad() {
     for (inner_y, arm_y, extent, allowed) in [
         // The remote arm at x=-4 mm is a crossing, a clear-notch pickup, or a second authorized endpoint.
-        (800_000, -200_000, -10_000_000, false),
-        (800_000, -200_000, -2_000_000, true),
-        (800_000, -200_000, -4_000_000, true),
+        (800_000, [-200_000; 2], -10_000_000, false),
+        (800_000, [-200_000; 2], -2_000_000, true),
+        (800_000, [-200_000; 2], -4_000_000, true),
         // The 200 µm clearance envelope bridges this notch, but the 100 µm track radius does not.
-        (200_000, -200_000, -10_000_000, false),
-        (200_000, 100_000, -10_000_000, false),
+        (200_000, [-200_000; 2], -10_000_000, false),
+        (200_000, [100_000; 2], -10_000_000, false),
+        // Only the left tip of the sloping arm touches at equality. On this leg the floating
+        // disk depth rounds below zero, so the exact contact station must survive independently.
+        (200_000, [99_999, 150_000], -5_700_000, false),
+        (200_000, [100_000, 150_000], -5_700_000, false),
+        (200_000, [100_001, 150_000], -5_700_000, true),
         // A detached face at exactly the required clearance is legal, unlike actual copper tangency.
-        (800_000, 299_999, -10_000_000, false),
-        (800_000, 300_000, -10_000_000, true),
-        (800_000, 300_001, -10_000_000, true),
+        (800_000, [299_999; 2], -10_000_000, false),
+        (800_000, [300_000; 2], -10_000_000, true),
+        (800_000, [300_001; 2], -10_000_000, true),
+        (800_000, [299_999, 350_000], -5_700_000, false),
+        (800_000, [300_000, 350_000], -5_700_000, true),
+        (800_000, [300_001, 350_000], -5_700_000, true),
     ] {
         let (mut session, mut req) = concave_pad_fixture(inner_y, arm_y).unwrap();
         for reversed in [false, true] {
-            let case = format!("inner_y={inner_y} arm_y={arm_y} extent={extent} reversed={reversed}");
+            let case = format!("inner_y={inner_y} arm_y={arm_y:?} extent={extent} reversed={reversed}");
             let [from, to] = if reversed { [0, extent] } else { [extent, 0] };
             req["from"] = json!(p(from, -20_000_000));
             req["to"] = json!(p(to, -20_000_000));
