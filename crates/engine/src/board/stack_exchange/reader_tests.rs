@@ -1,6 +1,6 @@
 //! Reader edge cases use original XML produced from the shared-command synthetic fixture.
 
-use super::{export, import, step_filter::without_steps, tests::fixture, xml::MAX_XML_BYTES};
+use super::{export, import, step_filter::preflight, tests::fixture, xml::MAX_XML_BYTES};
 use crate::{
     CommandError,
     board::{
@@ -63,6 +63,56 @@ fn input_byte_budget_has_an_exact_boundary() {
     assert!(matches!(import(setup, &xml, None), Err(CommandError::InvalidParams(message)) if message.contains("XML byte budget")));
 }
 
+/// Small inputs encounter the same depth, attribute and namespace budgets as large Steps.
+#[test]
+fn xml_budgets_precede_the_first_dom_parse() {
+    let session = fixture();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+    let nested = |n| format!("{}{}", "<x>".repeat(n), "</x>".repeat(n));
+    let attrs = |n| (0..n).map(|i| format!(" a{i}='v'")).collect::<String>();
+    let prefixes = |n| (0..n).map(|i| format!(" xmlns:p{i}='urn:{i}'")).collect::<String>();
+    let insert = |content: &str| xml.replace("</IPC-2581>", &format!("{content}</IPC-2581>"));
+    for content in [nested(127), format!("<x{}/>", attrs(128)), format!("<x{}/>", prefixes(63))] {
+        assert_eq!(&import(setup, &insert(&content), None).unwrap().setup, setup);
+    }
+    for (content, reason) in [
+        (nested(128), "nesting"),
+        (nested(8000), "nesting"),
+        (format!("<x{}/>", attrs(129)), "attribute"),
+        (format!("<x{}/>", prefixes(64)), "namespace"),
+        (format!("<x xmlns:p='{}'/>", "a".repeat(4096)), "namespace"),
+    ] {
+        assert!(matches!(import(setup, &insert(&content), None), Err(CommandError::InvalidParams(msg)) if msg.contains(reason)));
+    }
+}
+
+/// The fallback cuts original byte ranges, even across encoding declarations, namespace resets,
+/// prefixed Step names, empty elements and multibyte text before the first cut.
+#[test]
+fn step_filter_preserves_utf8_and_namespace_resets_at_both_sizes() {
+    let session = fixture();
+    let current = session.project().unwrap().board_setup().unwrap();
+    let mut value = json!(current);
+    let top = value["layers"].as_array_mut().unwrap().iter_mut().find(|l| l["name"] == "Top").unwrap();
+    top["name"] = json!("Töp");
+    let setup: BoardSetup = serde_json::from_value(value).unwrap();
+    let xml = export(&setup, "2026-01-01T00:00:00Z").unwrap().xml;
+    let foreign = r#"<Step xmlns=""/><Layer xmlns="" name="Töp"/><Stackup xmlns="" name="other"/>"#;
+    let extra = r#"<i:Step xmlns:i="http://webstds.ipc.org/2581"/>"#;
+    let xml = xml.replace("<CadData>", &format!("<CadData>{foreign}{extra}"));
+    for encoding in ["ISO-8859-1", "windows-1252"] {
+        let small = xml.replace("UTF-8", encoding);
+        let large = small.replace("</Step>", &format!("{}</Step>", "<Geometry/>".repeat(250_001)));
+        let retained = preflight(&small).unwrap().without_steps(&small).unwrap();
+        assert!(retained.contains(foreign));
+        assert!(!retained.contains(extra));
+        for input in [small, large] {
+            assert_eq!(import(&setup, &input, None).unwrap().setup, setup);
+        }
+    }
+}
+
 /// An oversized same-namespace board Step is streamed instead of retained; all stack inputs survive.
 #[test]
 fn large_unrelated_step_does_not_exhaust_the_stack_node_budget() {
@@ -92,7 +142,7 @@ fn parser_node_budget_has_an_exact_boundary() {
     let session = fixture();
     let setup = session.project().unwrap().board_setup().unwrap();
     let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
-    let retained_nodes = |xml: &str| roxmltree::Document::parse(&without_steps(xml).unwrap()).unwrap().descendants().count();
+    let retained_nodes = |xml: &str| roxmltree::Document::parse(&preflight(xml).unwrap().without_steps(xml).unwrap()).unwrap().descendants().count();
     let nodes = retained_nodes(&xml);
     let mut xml = xml.replacen("</IPC-2581>", &format!("{}</IPC-2581>", "<ignored/>".repeat(250_000 - nodes)), 1);
     assert!(xml.len() < MAX_XML_BYTES);
@@ -876,6 +926,45 @@ fn foreign_equal_strata_clear_unmapped_stack_fields_while_own_export_preserves_t
     assert_eq!(copper_foreign.setup.stackup().declared_minimum_thickness_nm, None);
     assert_eq!(copper_foreign.setup.stackup().front_solder_mask, None);
     assert_eq!(copper_foreign.setup.stackup().back_solder_mask, None);
+}
+
+/// Mixed copper maps directly. Changed layers and omitted entries must make losses explicit.
+#[test]
+fn mixed_copper_round_trips_and_changed_stacks_report_cleared_fields() {
+    let session = fixture();
+    let base = session.project().unwrap().board_setup().unwrap();
+    let mut value = json!(base);
+    let stack = &mut value["stackup"];
+    stack["strata"][0]["role"] = json!("mixed");
+    stack["strata"][0]["base_copper"]["thickness_nm"] = json!(18_000);
+    stack["strata"][0]["thickness_basis"] = json!("nominal");
+    stack["declared_minimum_thickness_nm"] = json!(1_110_020);
+    for mask in ["front_solder_mask", "back_solder_mask"] {
+        stack[mask] = json!({"thickness_nm": 25_000});
+    }
+    let (setup, _) = candidate_from_setup(Some(base), value).unwrap();
+    let exported = export(&setup, "2026-01-01T00:00:00Z").unwrap();
+    assert!(!exported.unmapped_fields.iter().any(|field| field == "copper.role.mixed"));
+    let xml = exported.xml;
+    assert!(xml.contains("layerFunction=\"MIXED\""));
+    let own = import(&setup, &xml, None).unwrap();
+    assert_eq!(own.setup, setup);
+    assert!(!own.warnings.iter().any(|w| w.contains("clears")));
+    let changed = import(&setup, &xml.replace("MIXED", "CONDUCTOR"), None).unwrap();
+    for field in ["foil thickness", "thickness basis", "copper role"] {
+        assert!(changed.warnings.iter().any(|w| w.contains(field) && w.contains("Top")));
+    }
+    for function in ["SOLDERMASK", "COATINGNONCOND", "STIFFENER", "COATINGCOND"] {
+        let extra = xml
+            .replace("<Stackup ", &format!(r#"<Layer name="extra" layerFunction="{function}"/><Stackup "#))
+            .replace("</StackupGroup>", r#"<StackupLayer layerOrGroupRef="extra" sequence="12"/></StackupGroup>"#);
+        let imported = import(&setup, &extra, None).unwrap();
+        let stack = imported.setup.stackup();
+        assert!(stack.declared_minimum_thickness_nm.is_none() && stack.front_solder_mask.is_none() && stack.back_solder_mask.is_none());
+        for field in ["declared minimum", "front solder mask", "back solder mask"] {
+            assert!(imported.warnings.iter().any(|w| w.contains(field)));
+        }
+    }
 }
 
 /// `declared_minimum_thickness_nm` is retained only on an unchanged own round-trip with specified

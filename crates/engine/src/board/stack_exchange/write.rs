@@ -54,7 +54,7 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
         material_spec(&mut xml, material, &mut omitted)?;
     }
     for (index, stratum) in stack.strata.iter().enumerate() {
-        if let Stratum::Copper { thickness_nm, base_copper, thickness_basis, role, .. } = stratum {
+        if let Stratum::Copper { thickness_nm, base_copper, thickness_basis, .. } = stratum {
             xml.tag("Spec", &[("name", format!("copper-{index}"))], false)?;
             property(
                 &mut xml,
@@ -76,9 +76,6 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
             if thickness_basis.is_some() {
                 omitted.insert("copper.thickness_basis".into());
             }
-            if *role == Some(CopperRole::Mixed) {
-                omitted.insert("copper.role.mixed".into());
-            }
             xml.end("Spec")?;
         }
     }
@@ -93,7 +90,8 @@ pub(super) fn export(setup: &BoardSetup, timestamp: &str) -> Result<Export, Comm
                 let function = match role {
                     Some(CopperRole::Signal) => "SIGNAL",
                     Some(CopperRole::Plane) => "PLANE",
-                    _ => "CONDUCTOR",
+                    Some(CopperRole::Mixed) => "MIXED",
+                    None => "CONDUCTOR",
                 };
                 let side = if index == 0 {
                     "TOP"

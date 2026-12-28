@@ -58,8 +58,9 @@ impl CopperLayerSpecs<'_> {
 /// Read one uniform stack into a complete validated candidate and its pruning evidence, without changing a session.
 /// Unqualified material values are reported, not stored; exactly matching existing sourced
 /// reports retain their original definitions. Only a single-spec core can add a name-only
-/// material. DTDs, ambiguous references, unsupported units and precision loss refuse rather
-/// than supplying guessed physical context.
+/// material. Refuse DTDs, ambiguous references and unsupported units in mapped data. Omitted
+/// entries' properties are ignored; FINISHED_HEIGHT is only an identity hint. Inexact percentage
+/// conversions leave tolerance unknown with a warning.
 pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -> Result<(Import, Vec<PrunedGroupMembership>), CommandError> {
     if text.len() > MAX_XML_BYTES {
         return Err(invalid("IPC-2581 input exceeds the XML byte budget"));
@@ -67,13 +68,15 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     if selected.is_some_and(|name| name.is_empty() || name.chars().count() > super::MAX_STACKUP_NAME_CHARS) {
         return Err(invalid("IPC-2581 stackup name must be 1 to 80 characters"));
     }
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let preflight = super::step_filter::preflight(text)?;
     let options = ParsingOptions { allow_dtd: false, nodes_limit: 250_000 };
     let malformed = |_| invalid("IPC-2581 input is not bounded, well-formed XML without a DTD");
     let retained;
     let doc = match Document::parse_with_options(text, options) {
         Ok(doc) => doc,
         Err(roxmltree::Error::NodesLimitReached) => {
-            retained = super::step_filter::without_steps(text)?;
+            retained = preflight.without_steps(text)?;
             Document::parse_with_options(&retained, options).map_err(malformed)?
         }
         Err(error) => return Err(malformed(error)),
@@ -121,7 +124,7 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
     }
     let mut physical = Vec::new();
     let mut used = BTreeSet::new();
-    let mut skipped_surface_coating = false;
+    let entry_count = entries.len();
     for entry in entries {
         let name = entry.attribute("layerOrGroupRef").ok_or_else(|| invalid("IPC-2581 stack layer reference is missing"))?;
         let layer = match (catalog.get(name), groups.get(name)) {
@@ -139,7 +142,6 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
                 physical.push((entry, layer, function));
             }
             "SOLDERMASK" | "COATINGNONCOND" => {
-                skipped_surface_coating = true;
                 warnings.insert("surface coating data is not imported by IPC-2581 stackup exchange");
             }
             _ => {
@@ -372,21 +374,48 @@ pub(super) fn import(current: &BoardSetup, text: &str, selected: Option<&str>) -
         Some(_) => return Err(invalid("unsupported IPC-2581 stackup whereMeasured value")),
     }
     let own_export_stack = all_strata_own_match
-        && !skipped_surface_coating
+        && physical.len() == entry_count
         && imported_finished_thickness_nm.is_some()
         && imported_finished_thickness_nm == current.stackup().finished_thickness_nm
         && imported_finished_thickness_tolerance_nm.is_some()
         && imported_finished_thickness_tolerance_nm == current.stackup().finished_thickness_tolerance_nm;
     if !own_export_stack {
         let stackup = candidate["stackup"].as_object_mut().ok_or_else(|| invalid("missing setup stack"))?;
-        stackup.remove("declared_minimum_thickness_nm");
-        stackup.remove("front_solder_mask");
-        stackup.remove("back_solder_mask");
+        for (field, warning) in [
+            ("declared_minimum_thickness_nm", "import clears the declared minimum board thickness"),
+            ("front_solder_mask", "import clears the front solder mask"),
+            ("back_solder_mask", "import clears the back solder mask"),
+        ] {
+            if stackup.remove(field).is_some() {
+                warnings.insert(warning);
+            }
+        }
     }
     let (setup, pruned) = candidate_from_setup(Some(current), candidate)
         .map_err(|_| invalid("IPC-2581 candidate cannot be represented by the validated native stack"))?;
     warnings.insert("only uniform stack data is read; other IPC-2581 sections are ignored");
-    Ok((Import { setup, warnings: warnings.into_iter().map(str::to_owned).collect(), reported_properties: reported }, pruned))
+    let mut warnings: Vec<_> = warnings.into_iter().map(str::to_owned).collect();
+    warn_copper_losses(current, &setup, &mut warnings);
+    Ok((Import { setup, warnings, reported_properties: reported }, pruned))
+}
+
+/// Compare by identity, including moved and retired layers, not by the incoming stack ordinal.
+fn warn_copper_losses(current: &BoardSetup, incoming: &BoardSetup, warnings: &mut Vec<String>) {
+    for old in current.copper_stack() {
+        let next = incoming.copper(old.layer);
+        let name = current.layers().iter().find(|l| l.id == old.layer).map_or("unknown", |l| l.name.as_str());
+        let foil = next.and_then(|c| c.base_copper).and_then(|b| b.thickness_nm);
+        let basis = next.and_then(|c| c.finished).and_then(|f| f.basis);
+        for (lost, field) in [
+            (old.base_copper.and_then(|b| b.thickness_nm).is_some() && foil.is_none(), "foil thickness"),
+            (old.finished.and_then(|f| f.basis).is_some() && basis.is_none(), "thickness basis"),
+            (old.role.is_some() && next.and_then(|c| c.role).is_none(), "copper role"),
+        ] {
+            if lost {
+                warnings.push(format!("import clears {field} on layer ‘{name}’"));
+            }
+        }
+    }
 }
 
 /// Resolve a single foreign core material without adding reports or reusing an authored definition by name.
