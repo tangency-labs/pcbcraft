@@ -1104,7 +1104,13 @@ DevTools command; on every way out,
 ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
 its temporary folder. If Chrome still runs 5 s after `SIGKILL`, the script prints a
 warning with its PID to stderr and does not record it in the report. The JSON
-and Markdown reports replace earlier files of the same name in one step. Each `--board` needs its own name of letters,
+and Markdown reports replace earlier files of the same name in one step: each is
+written to a new file beside its destination that only you can read, never
+through a file or link already there, and then renamed. A replaced report keeps
+the permission bits of the earlier file when that file has the same owner and
+group as the new one. Otherwise it keeps only the owner's read and write bits,
+because the new file belongs to you and your group. A new report is readable
+and writable by you alone, so change its mode to share it. Each `--board` needs its own name of letters,
 digits, `-` and `_`. While it runs,
 Chrome's DevTools port is open on loopback without authentication, as with any
 DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
@@ -1138,7 +1144,10 @@ and the difference is null when the baseline or the peak is. The summary
 shows n/a for a value only when no trial of that board, limit and phase has
 it.
 A reading lists the processes once and then reads each one, so it can miss a
-child that starts in between or lives for less than a reading.
+child that starts in between, and a child that starts and exits between two
+readings is never counted. A missed process makes that reading too low: the
+peak can be too low, and the difference can be too low or, when the baseline
+reading missed it, too high. The Markdown table says so below its rows.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.
 

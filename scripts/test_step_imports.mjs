@@ -2,13 +2,13 @@
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {chmod, link, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile} from 'node:fs/promises';
 import {connect, createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, parseArgs, publish, serve, summarize, summary, treePssMb}
+import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -325,6 +325,50 @@ test('a report replaces the earlier one in one step', async t => {
     assert.deepEqual((await readdir(top)).sort(), ['earlier', 'folder', 'report.json']);
 });
 
+test('a report is staged in a private file of its own and keeps the earlier permissions', async t => {
+    const top = await scratch(t);
+    const out = path.join(top, 'report.json'), outside = path.join(top, 'outside');
+    const mode = async file => (await stat(file)).mode & 0o777;
+    // Someone else's link sits where the first staging name points. It is neither written
+    // through nor removed, and the report is staged under the next name.
+    await writeFile(outside, 'outside');
+    const planted = `${out}.${process.pid}.partial`;
+    await symlink(outside, planted);
+    const names = [String(process.pid), 'next'];
+    await publish(out, 'first', () => names.shift());
+    assert.deepEqual([await readFile(out, 'utf8'), await readFile(outside, 'utf8'), await readlink(planted)], ['first', 'outside', outside]);
+    assert.deepEqual((await readdir(top)).sort(), ['outside', 'report.json', path.basename(planted)].sort());
+    // With every staging name taken the report is refused, and nothing else changes.
+    await assert.rejects(publish(out, 'second', () => String(process.pid)), {code: 'EEXIST'});
+    assert.deepEqual([await readFile(out, 'utf8'), await readFile(outside, 'utf8')], ['first', 'outside']);
+    assert.deepEqual((await readdir(top)).sort(), ['outside', 'report.json', path.basename(planted)].sort());
+    if (process.platform === 'win32') return;
+    // A new report is private. A replaced report keeps the permissions of the earlier file.
+    assert.equal(await mode(out), 0o600);
+    for (const earlier of [0o640, 0o600, 0o644]) {
+        await chmod(out, earlier);
+        await publish(out, `as ${earlier}`);
+        assert.deepEqual([await mode(out), await readFile(out, 'utf8')], [earlier, `as ${earlier}`]);
+    }
+    // The earlier bits are kept only for the same owner and group: under another owner or
+    // group they would open the report to other people. Special bits are never kept.
+    const file = (mode, uid = 1000, gid = 1000) => ({isFile: () => true, mode: 0o100000 | mode, uid, gid});
+    const mine = file(0o600);
+    assert.deepEqual([replacementMode(null, mine), replacementMode({isFile: () => false, mode: 0o777, uid: 1000, gid: 1000}, mine)], [0o600, 0o600]);
+    assert.deepEqual([0o664, 0o640, 0o400, 0o4755].map(bits => replacementMode(file(bits), mine)), [0o664, 0o640, 0o400, 0o755]);
+    assert.deepEqual([0o664, 0o640, 0o400, 0o066].map(bits => replacementMode(file(bits, 1000, 2000), mine)), [0o600, 0o600, 0o400, 0]);
+    assert.deepEqual([0o664, 0o400].map(bits => replacementMode(file(bits, 2000, 1000), mine)), [0o600, 0o400]);
+    // A destination that cannot be examined is an error, not a new report.
+    await assert.rejects(publish(path.join(out, 'inside.json'), 'new'), {code: 'ENOTDIR'});
+    const closed = path.join(top, 'closed');
+    await mkdir(closed, {mode: 0o000});
+    try {
+        if (process.getuid() !== 0) await assert.rejects(publish(path.join(closed, 'report.json'), 'new'), {code: 'EACCES', syscall: 'lstat'});
+    } finally {
+        await chmod(closed, 0o700);
+    }
+});
+
 test('process memory is unknown when a live process cannot be read', async t => {
     const proc = path.join(await scratch(t), 'proc');
     const process_ = async (pid, parent, rollup, state = 'S') => {
@@ -367,7 +411,12 @@ test('process memory is unknown when a live process cannot be read', async t => 
     const rows = summary([trial(2, 1, {cold: load(2, {peak_pss_mb: null, added_pss_mb: null})})]);
     const cold = rows.find(row => row.phase === 'cold');
     assert.deepEqual([cold.peak_pss_mb, cold.added_pss_mb, cold.populated_ms.median], [null, null, 100]);
-    assert.match(markdown({summary: [cold]}), /\| n\/a \| n\/a \|\n$/);
+    const table = markdown({summary: [cold]});
+    assert.match(table, /\| n\/a \| n\/a \|\n/);
+    // Every table carries the limit of its memory columns: a missed process lowers the peak,
+    // and at the baseline it raises the difference, so neither is called a bound.
+    assert.match(table, /\n\nMemory is read every 100 ms[^\n]*can miss[^\n]*added memory[^\n]*too low or too high\.\n$/);
+    assert.doesNotMatch(table, /lower bound/);
 });
 
 test('the DevTools address is read only once its line is complete', async t => {

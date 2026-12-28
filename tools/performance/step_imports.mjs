@@ -7,9 +7,9 @@
 // It needs Node 22 or later and no packages. Process memory is read from /proc, so it is
 // recorded on Linux only. docs/testing/performance-testing.md has the full procedure.
 import {spawn} from 'node:child_process';
-import {createHash} from 'node:crypto';
+import {createHash, randomBytes} from 'node:crypto';
 import {createServer} from 'node:http';
-import {mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdtemp, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -139,7 +139,10 @@ export function summary(trials) {
     return rows;
 }
 
-/// The summary as a Markdown table: median, with the range in brackets.
+const MEMORY_NOTE = 'Memory is read every 100 ms from the processes listed at each reading, so it can miss a browser process that starts and exits between two readings: the peak can be too low, and added memory (peak minus baseline) can be too low or too high.';
+
+/// The summary as a Markdown table: median, with the range in brackets, and what the memory
+/// columns can miss below it.
 export function markdown(report) {
     const cell = s => s ? `${s.median.toFixed(1)} (${s.min.toFixed(1)}-${s.max.toFixed(1)})` : 'n/a';
     const lines = ['| Board | Limit | Phase | Peak imports | Request (ms) | Packing (ms) | First board (ms) | Populated (ms) | Frame p95 (ms) | Frame max (ms) | Peak PSS (MiB) | Added PSS (MiB) |',
@@ -147,7 +150,7 @@ export function markdown(report) {
     for (const row of report.summary) {
         lines.push(`| ${row.board} | ${row.imports} | ${row.phase} | ${row.peak_imports} | ${METRICS.map(metric => cell(row[metric])).join(' | ')} |`);
     }
-    return lines.join('\n') + '\n';
+    return lines.join('\n') + `\n\n${MEMORY_NOTE}\n`;
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -622,12 +625,42 @@ export async function boards(options, scratch) {
     return result;
 }
 
+/// The permission bits for a report that replaces `earlier` (its lstat, or null), given the
+/// stat of the staged file. An earlier regular file with the same owner and group passes its
+/// bits on. Under another owner or group the same bits would open the report to other people,
+/// so only the owner's read and write bits it had are kept. Anything else is private (0600).
+export function replacementMode(earlier, staged) {
+    if (!earlier?.isFile()) return 0o600;
+    const same = earlier.uid === staged.uid && earlier.gid === staged.gid;
+    return earlier.mode & (same ? 0o777 : 0o600);
+}
+
 /// Put `text` at `file` in one step, so a run that is stopped while it writes leaves the
-/// earlier file or the whole new one. A failure removes the partial file and rejects.
-export async function publish(file, text) {
-    const partial = `${file}.${process.pid}.partial`;
+/// earlier file or the whole new one. The text is staged beside `file`, on the same file
+/// system, in a file this call creates itself and only its owner can read: a file or link
+/// already at a staging name is never written through or removed. The permissions never
+/// become wider than `replacementMode` allows. A destination that cannot be examined, and
+/// any later failure, rejects; a failure after staging removes the staged file.
+/// `name` gives the staging names (for tests).
+export async function publish(file, text, name = () => randomBytes(8).toString('hex')) {
+    const earlier = await lstat(file).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+    });
+    let partial, staged;
+    for (let attempt = 1; !staged; attempt++) {
+        partial = `${file}.${name()}.partial`;
+        staged = await open(partial, 'wx', 0o600).catch(error => {
+            if (error.code !== 'EEXIST' || attempt === 5) throw error;
+        });
+    }
     try {
-        await writeFile(partial, text);
+        try {
+            await staged.writeFile(text);
+            await staged.chmod(replacementMode(earlier, await staged.stat()));
+        } finally {
+            await staged.close();
+        }
         await rename(partial, file);
     } catch (error) {
         await rm(partial, {force: true});
