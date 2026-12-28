@@ -1090,12 +1090,12 @@ fn g_picks_up_a_single_hierarchical_label_with_its_wire() {
         let label = json!({"name":"DATA","direction":"output","x_nm":0,"y_nm":0,"expected_revision":revision});
         h.state_mut().run(engine::ADD_LABEL, &label);
         let revision = h.state().session.revision();
-        let wire = json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":-8*grid,"y_nm":0},"bends":[],"expected_revision":revision});
+        let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+        let wire = json!({"from":WireEndpoint::Label(id).inspect(),"to":{"x_nm":-8*grid,"y_nm":0},"bends":[],"expected_revision":revision});
         h.state_mut().run(pcbcraft_engine::DRAW_WIRE, &wire);
         h.run();
         assert_eq!(h.state().message, None);
         let before = h.state().session.snapshot().unwrap();
-        let id = before.hierarchical_labels()[0].id;
         assert!(before.wires()[0].endpoints().contains(&WireEndpoint::Label(id)));
         let text = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
         if clicked {
