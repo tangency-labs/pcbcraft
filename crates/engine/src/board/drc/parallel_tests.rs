@@ -837,23 +837,14 @@ fn partial_retrace_fits_preferred_widths_before_optional_widening_steps() {
 fn exact_retrace_step_rollbacks_preserve_safe_preferred_widths() {
     let mut s = fixture(2);
     width_limits(&mut s, 300_000);
-    route(
-        &mut s,
-        5,
-        &[(8 * MM, 9_800_000), (38 * MM, 9_800_000), (38 * MM, 8 * MM), (42 * MM, 8 * MM), (42 * MM, 9_790_000), (72 * MM, 9_790_000)],
-    );
+    route(&mut s, 5, &[(8 * MM, 9_800_000), (38 * MM, 9_800_000), (38 * MM, 8 * MM), (42 * MM, 8 * MM), (42 * MM, 9_790_000), (72 * MM, 9_790_000)]);
     route(
         &mut s,
         15,
         &[(8 * MM, 10_250_000), (38 * MM, 10_250_000), (38 * MM, 12 * MM), (42 * MM, 12 * MM), (42 * MM, 10_250_000), (72 * MM, 10_250_000)],
     );
     let track_at = |s: &Session, x0: i64, y: i64| {
-        view(s)
-            .tracks()
-            .iter()
-            .find(|t| t.start.y_nm == y && t.end.y_nm == y && t.start.x_nm.min(t.end.x_nm) == x0)
-            .unwrap()
-            .id
+        view(s).tracks().iter().find(|t| t.start.y_nm == y && t.end.y_nm == y && t.start.x_nm.min(t.end.x_nm) == x0).unwrap().id
     };
     let a = track_at(&s, 8 * MM, 9_800_000);
     let c = track_at(&s, 8 * MM, 10_250_000);

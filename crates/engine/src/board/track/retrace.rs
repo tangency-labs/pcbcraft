@@ -2016,11 +2016,7 @@ async fn plan(
         let last = limit_passes >= MAX_LIMIT_PASSES;
         limit_passes += 1;
         if let Some(guard) = guard {
-            let limits = if policy.partial {
-                guard.partial_limits(rows).await?
-            } else {
-                guard.exact_limits(rows, ExactTrial::Preferred).await?
-            };
+            let limits = if policy.partial { guard.partial_limits(rows).await? } else { guard.exact_limits(rows, ExactTrial::Preferred).await? };
             if !limits.is_empty() {
                 for (i, width_nm, stop) in limits {
                     rows[i].limit(width_nm, stop, targets[i].as_ref(), last);
