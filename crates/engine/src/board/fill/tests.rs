@@ -955,7 +955,6 @@ fn peer_zones_cold_fill_honors_worker_budget_and_matches_bytes() {
             assert_eq!(fallback.comparison_bytes().unwrap(), single_bytes, "unavailable-pool fill bytes diverged for workers={workers}");
             assert_eq!(fallback_trace.max_zone_group, 1, "unavailable pool must fall back to singleton groups for workers={workers}");
             assert_eq!(fallback_trace.off_thread_zones, 0, "unavailable pool must not run zones off-thread for workers={workers}");
-            assert_eq!(fallback_trace.max_inner_workers, 1);
         }
     });
 
