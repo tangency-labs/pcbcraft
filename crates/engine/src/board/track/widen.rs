@@ -466,9 +466,43 @@ fn plan(project: &Project, view: BoardView<'_>, target: BoardTarget, query: &Cle
     for section in &mut sections {
         section.limit = probe_limit(query, &outline, section)?;
     }
-    mutual_limits(query, &mut sections);
-    zone_limits(project, view, target, query, &mut sections)?;
+    settle_limits(project, view, target, query, &mut sections)?;
     Ok(Plan { sections, skipped })
+}
+
+/// Decide the mutual and zone limits together. A section the zone check keeps narrow no longer
+/// limits its neighbours, so the mutual check runs again from the probe results with every
+/// zone-rejected section held narrow, and the zones are checked against that candidate. Each
+/// round either adds zone-rejected sections or ends, so this stops within one round per section.
+///
+/// # Errors
+/// The board check's error from [`zone_limits`].
+fn settle_limits(
+    project: &Project,
+    view: BoardView<'_>,
+    target: BoardTarget,
+    query: &ClearanceQuery,
+    sections: &mut [Section],
+) -> Result<(), CommandError> {
+    let probed: Vec<Option<Limit>> = sections.iter().map(|section| section.limit.clone()).collect();
+    let mut zoned = vec![false; sections.len()];
+    loop {
+        for ((section, probe), &zone) in sections.iter_mut().zip(&probed).zip(&zoned) {
+            section.limit = if zone { Some(Limit::ZoneConnectivity) } else { probe.clone() };
+        }
+        mutual_limits(query, sections);
+        zone_limits(project, view, target, query, sections)?;
+        let mut grew = false;
+        for (section, zone) in sections.iter().zip(zoned.iter_mut()) {
+            if !*zone && matches!(section.limit, Some(Limit::ZoneConnectivity)) {
+                *zone = true;
+                grew = true;
+            }
+        }
+        if !grew {
+            return Ok(());
+        }
+    }
 }
 
 impl Plan {

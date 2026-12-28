@@ -206,3 +206,66 @@ fn islands_that_merge_are_not_the_same_islands() {
     assert!(!same_islands(&before, &copper(&[("1", 4), ("2", 9)], &[(via, 5)])), "an island split");
     assert!(!same_islands(&before, &copper(&[("1", 4)], &[(via, 9)])), "a pad lost");
 }
+
+/// A section that a zone keeps narrow no longer blocks its neighbour. Along the open stretch A
+/// (0.4 mm, 1.0 mm preferred) a zone of A's own net starts 0.3 mm above A's centerline and holds a
+/// via of that net, so the zone is an island apart from A's pad. Narrow, A stays 0.1 mm short of
+/// the zone; at 1.0 mm it reaches 0.2 mm into it and would join the via to the pad, so the zone
+/// check keeps A narrow. Track B, of another net in the same class and ending on a via of that
+/// net, runs parallel 1.05 mm below A, far from the zone: at 1.0 mm it keeps 0.35 mm from narrow A
+/// but only 0.05 mm from widened A, under the 0.2 mm clearance. B is created until its ID sorts
+/// after A's, so the mutual check takes A first and would hold B back for A's sake; B must still
+/// widen once A is known to stay narrow.
+#[test]
+fn a_section_held_by_a_zone_does_not_block_its_neighbour() {
+    use crate::board::zones::{ADD_ZONE, Connection, Options};
+    let Necked { mut s, target, open, .. } = necked();
+    crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
+    let (membership, _, _) = net_pads(&s);
+    let layer = copper_layers(&s)[0];
+    let base = view(&s).tracks().iter().find(|track| track.id == open).unwrap().start;
+    let at = |dx_nm: i64, dy_nm: i64| Point { x_nm: base.x_nm + dx_nm, y_nm: base.y_nm + dy_nm };
+
+    let outline = [at(MM, 300_000), at(7 * MM, 300_000), at(7 * MM, 4 * MM), at(MM, 4 * MM)];
+    let options = Options { connection: Connection::Solid, ..Options::default() };
+    run(&mut s, ADD_ZONE, json!({"layer":layer,"target":target,"points":outline,"options":options}));
+    run(&mut s, crate::ADD_VIA, json!({"at":at(4 * MM, 2_500_000),"target":target,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+
+    let pad = view(&s)
+        .footprints()
+        .find_map(|placed| {
+            let pad = placed.pads.iter().find(|pad| pad.net_membership.is_some_and(|net| net != membership))?;
+            Some(format!("{}:{}", placed.id, pad.number))
+        })
+        .unwrap();
+    let other = json!(view(&s).net_class_target_for_copper(&pad).unwrap().unwrap());
+    let class = s.project().unwrap().net_classes().definitions[0].id;
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":other,"classes":[class]}));
+    let ends = [at(2 * MM, -1_050_000), at(11 * MM, -1_050_000)];
+    run(&mut s, crate::ADD_VIA, json!({"at":ends[1],"target":other,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
+    let mut neighbour = Uuid::nil();
+    for _ in 0..64 {
+        run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":NECK_NM,"points":ends}));
+        neighbour = track_between(&s, ends[0], ends[1]);
+        if neighbour > open {
+            break;
+        }
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+    assert!(neighbour > open, "the neighbour sorts after the stretch beside the zone");
+    let before = conflicts(&s);
+
+    let report = preview(&mut s, json!({}));
+    let sections = report["sections"].as_array().unwrap();
+    let row = |id: Uuid| sections.iter().find(|section| section["track"] == json!(id)).unwrap_or_else(|| panic!("{id} listed: {report}"));
+    let zoned = row(open);
+    assert_eq!((&zoned["widens"], &zoned["limit"]["kind"]), (&json!(false), &json!("zone_connectivity")), "{report}");
+    let freed = row(neighbour);
+    assert_eq!((&freed["widens"], &freed["limit"]), (&json!(true), &Value::Null), "{report}");
+    assert_eq!(report["widened"], json!([neighbour]), "{report}");
+
+    let applied = run(&mut s, WIDEN_NECKS, json!({"tracks":[neighbour]}))["widen_necks"].clone();
+    assert_eq!((&applied["changed"], &applied["widened"]), (&json!(true), &json!([neighbour])), "{applied}");
+    assert_eq!((width(&s, neighbour), width(&s, open)), (MM, NECK_NM));
+    assert_eq!(conflicts(&s), before, "the wider neighbour keeps every clearance");
+}
