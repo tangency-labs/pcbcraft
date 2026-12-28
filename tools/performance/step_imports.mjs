@@ -73,7 +73,8 @@ export function parseArgs(argv) {
     if (!options.boards.length) fail('at least one --board is required');
     if (!Number.isInteger(options.trials) || options.trials < 1 || options.trials > 50) fail('--trials must be 1 to 50');
     if (!options.imports.length || options.imports.some(n => !Number.isInteger(n) || n < 1 || n > 8)) fail('--imports takes limits from 1 to 8');
-    if (!(options.timeoutMs >= 1000)) fail('--timeout-ms must be at least 1000');
+    // Node runs a timer longer than 2147483647 ms after 1 ms.
+    if (!(options.timeoutMs >= 1000 && options.timeoutMs <= 2147483647)) fail('--timeout-ms must be 1000 to 2147483647');
     return options;
 }
 
@@ -292,7 +293,8 @@ export async function launch(chrome, extra, profile, timeoutMs = 30000, signal =
             timer = setTimeout(() => reject(new Error(`Chrome did not start: ${log.slice(-400)}`)), timeoutMs);
             child.stderr.on('data', chunk => {
                 log += chunk;
-                const found = log.match(/DevTools listening on (ws:\/\/\S+)/);
+                // A chunk can end inside the address: wait for the end of its line.
+                const found = log.match(/DevTools listening on (ws:\/\/\S+)\s/);
                 if (found) resolve(found[1]);
             });
             // A crash has no exit code: name the signal instead.
@@ -309,20 +311,25 @@ export async function launch(chrome, extra, profile, timeoutMs = 30000, signal =
 }
 
 /// Sum the proportional resident memory of Chrome and every process below it, in MiB.
-/// Returns null where /proc is unavailable.
-async function treePssMb(root) {
+/// Returns null where /proc is unavailable, and when a process that is still there cannot be
+/// read: a total without it would look like a measurement.
+export async function treePssMb(root, proc = '/proc') {
     try {
         const parents = new Map();
-        for (const entry of await readdir('/proc')) {
+        for (const entry of await readdir(proc)) {
             if (!/^\d+$/.test(entry)) continue;
-            const stat = await readFile(`/proc/${entry}/stat`, 'utf8').catch(() => null);
+            const stat = await readFile(`${proc}/${entry}/stat`, 'utf8').catch(() => null);
             if (stat) parents.set(Number(entry), Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]));
         }
         const tree = [root];
         for (const pid of tree) for (const [child, parent] of parents) if (parent === pid) tree.push(child);
         let kb = 0;
         for (const pid of tree) {
-            const rollup = await readFile(`/proc/${pid}/smaps_rollup`, 'utf8').catch(() => '');
+            // A process that has exited has no file, or fails the read with ESRCH.
+            const rollup = await readFile(`${proc}/${pid}/smaps_rollup`, 'utf8').catch(error => {
+                if (error.code === 'ENOENT' || error.code === 'ESRCH') return '';
+                throw error;
+            });
             kb += Number(rollup.match(/^Pss:\s+(\d+) kB/m)?.[1] ?? 0);
         }
         return kb / 1024;
@@ -477,12 +484,17 @@ export class Editor {
     /// path. Returns the report with frame and memory figures.
     async build(index, chromePid, action, {orbit = false} = {}) {
         const now = () => performance.timeOrigin + performance.now();
-        const samples = [{at: now(), pss: await this.memory(chromePid)}];
+        // A sample is stamped when its read ends: a read still running at the request can
+        // already see memory the build allocated or freed.
+        const sample = async () => {
+            const pss = await this.memory(chromePid);
+            return {at: now(), pss};
+        };
+        const samples = [await sample()];
         let sampling = true, pressed = null;
         const sampler = (async () => {
             while (sampling) {
-                const at = now();
-                samples.push({at, pss: await this.memory(chromePid)});
+                samples.push(await sample());
                 await sleep(100);
             }
         })();

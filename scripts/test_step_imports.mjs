@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, markdown, parseArgs, serve, summarize, summary}
+import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, parseArgs, serve, summarize, summary, treePssMb}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -52,6 +52,11 @@ test('arguments are checked before a run starts', () => {
     }
     assert.deepEqual(parseArgs([...base, '--board', 'repeated-small_2=b.json']).boards.at(-1).name, 'repeated-small_2');
     assert.throws(() => parseArgs([...base, '--fast']), /unknown argument/);
+    // Node runs a timer longer than 2147483647 ms after 1 ms, so such a limit would end the run at once.
+    for (const limit of ['999', 'Infinity', '2147483648', '1e12', 'soon']) {
+        assert.throws(() => parseArgs([...base, '--timeout-ms', limit]), /--timeout-ms must be 1000 to 2147483647/, limit);
+    }
+    assert.deepEqual(['1000', '2147483647'].map(limit => parseArgs([...base, '--timeout-ms', limit]).timeoutMs), [1000, 2147483647]);
 });
 
 test('samples are summarized by nearest rank and frames are cut to one build', () => {
@@ -250,6 +255,75 @@ test('memory read only after the request gives a peak but no baseline', async ()
     assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb], [null, 120, null]);
 });
 
+test('a memory read still running at the request is not part of the baseline', async () => {
+    const editor = new Editor(null, 'session', {timeoutMs: 5000}, {...CLICKS});
+    let reports = 0, pss = 80, requested = 0, slow = false;
+    // A slow read returns what the memory is when it ends.
+    editor.memory = async () => { if (slow) await sleep(300); return pss; };
+    editor.mouse = async () => {};
+    editor.evaluate = async expression => {
+        if (expression.includes('reports.length >')) return reports > 0;
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, frames: [0, 16]};
+    };
+    const result = await editor.build(0, 1, async () => {
+        await sleep(250);
+        slow = true;
+        // A read starts at about 300 ms and ends at about 600 ms: the request falls inside it.
+        await sleep(200);
+        requested = performance.timeOrigin + performance.now();
+        pss = 20;
+        await sleep(700);
+        pss = 300;
+        await sleep(800);
+        reports = 1;
+        return 4;
+    });
+    assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb], [80, 300, 220]);
+});
+
+test('process memory is unknown when a live process cannot be read', async t => {
+    const proc = path.join(await scratch(t), 'proc');
+    const process_ = async (pid, parent, rollup) => {
+        await mkdir(path.join(proc, String(pid)), {recursive: true});
+        await writeFile(path.join(proc, String(pid), 'stat'), `${pid} (chrome (x)) S ${parent} 1 1 0\n`);
+        if (rollup) await writeFile(path.join(proc, String(pid), 'smaps_rollup'), rollup);
+    };
+    await process_(10, 1, 'Rss:  9999 kB\nPss:  2048 kB\n');
+    await process_(11, 10, 'Pss:  1024 kB\n');
+    await process_(12, 11, 'Pss:  512 kB\n');
+    await process_(99, 1, 'Pss:  4096 kB\n');
+    await mkdir(path.join(proc, 'self'));
+    assert.equal(await treePssMb(10, proc), 3.5);
+    // A process that exits between the listing and the read has no file: it adds nothing.
+    await process_(13, 10, null);
+    assert.equal(await treePssMb(10, proc), 3.5);
+    // A file that is there and cannot be read belongs to a live process: no total is honest.
+    await mkdir(path.join(proc, '14'));
+    await writeFile(path.join(proc, '14', 'stat'), '14 (chrome) S 10 1 1 0\n');
+    await mkdir(path.join(proc, '14', 'smaps_rollup'));
+    assert.equal(await treePssMb(10, proc), null);
+    assert.equal(await treePssMb(10, path.join(proc, 'missing')), null);
+
+    // Trials without memory keep their timings, and the table says n/a.
+    const rows = summary([trial(2, 1, {cold: load(2, {peak_pss_mb: null, added_pss_mb: null})})]);
+    const cold = rows.find(row => row.phase === 'cold');
+    assert.deepEqual([cold.peak_pss_mb, cold.added_pss_mb, cold.populated_ms.median], [null, null, 100]);
+    assert.match(markdown({summary: [cold]}), /\| n\/a \| n\/a \|\n$/);
+});
+
+test('the DevTools address is read only once its line is complete', async t => {
+    const top = await scratch(t);
+    const chrome = path.join(top, 'chrome');
+    await writeFile(chrome, ['#!/bin/sh', 'printf "DevTools listening on ws://127.0.0.1:" >&2', 'sleep 0.5',
+        'echo "9222/devtools/browser/abc" >&2', 'exec sleep 60', ''].join('\n'), {mode: 0o755});
+    const started = await launch(chrome, [], path.join(top, 'profile'), 5000);
+    try {
+        assert.equal(started.address, 'ws://127.0.0.1:9222/devtools/browser/abc');
+    } finally {
+        await started.stop();
+    }
+});
+
 /// Run the script against a stand-in Chrome. Returns its exit, what it printed and what is
 /// left in its temporary folder.
 async function runWithChrome(t, env, extra = [], signal = null) {
@@ -266,13 +340,20 @@ async function runWithChrome(t, env, extra = [], signal = null) {
         let log = '';
         child.stderr.on('data', chunk => { log += chunk; });
         const timer = setTimeout(() => child.kill('SIGKILL'), 20000);
-        child.on('exit', (code, signal) => { clearTimeout(timer); resolve({code, signal, log}); });
-        // Signal the run once the stand-in Chrome has started and the run waits on it.
-        if (signal) (async () => {
-            while (!(await readFile(path.join(top, 'pid'), 'utf8').catch(() => ''))) await sleep(25);
-            await sleep(500);
-            child.kill(signal);
-        })();
+        // Signal the run once the stand-in Chrome has started and the run waits on it. A run
+        // that ends first, with or without a stand-in, ends the wait.
+        let ended = false;
+        const signalled = signal ? (async () => {
+            while (!ended && !(await readFile(path.join(top, 'pid'), 'utf8').catch(() => ''))) await sleep(25);
+            for (const deadline = Date.now() + 500; !ended && Date.now() < deadline;) await sleep(25);
+            if (!ended) child.kill(signal);
+        })() : Promise.resolve();
+        child.on('exit', async (code, signal) => {
+            clearTimeout(timer);
+            ended = true;
+            await signalled;
+            resolve({code, signal, log});
+        });
     });
     const pid = Number(await readFile(path.join(top, 'pid'), 'utf8'));
     let running = true;

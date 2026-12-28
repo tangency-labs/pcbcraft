@@ -1098,7 +1098,7 @@ node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web
 The script needs Node 22 or later and no packages. It serves `dist/web` on a
 loopback port (only files whose real path is inside that folder), starts Chrome
 headless with an empty profile and drives the editor with real input events at
-1280 × 800. `--timeout-ms` also bounds Chrome's startup, the DevTools connection and each
+1280 × 800. `--timeout-ms` (1000 to 2147483647) also bounds Chrome's startup, the DevTools connection and each
 DevTools command; on every way out,
 `SIGINT` and `SIGTERM` included, the script stops Chrome (with `SIGKILL` when it
 ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
@@ -1123,8 +1123,11 @@ proportional set size of the browser and all its child processes, read from
 `/proc` every 100 ms from before the click or key press that starts the phase
 until its report arrives: the lowest value up to the page's request for the
 board (memory from the previous step is still being freed), the peak and the
-difference. With no reading up to the request, the baseline and the difference
-are null.
+difference. A reading counts for the
+baseline only when it ended before that request. With no reading up to the
+request, the baseline and the difference are null. A reading is unknown, not a
+lower number, when a process of the browser is still there and its memory
+cannot be read (a sandboxed Chrome can refuse it); the summary then shows n/a.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.
 
