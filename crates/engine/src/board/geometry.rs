@@ -228,6 +228,41 @@ impl Contour {
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
 
+    /// Separate parameter intervals on `leg` where a track with `expansion` lies within
+    /// `self.radius + expansion` of this simple polygon (including its interior).
+    pub(super) fn polygon_proximity_intervals(&self, leg: [Point; 2], expansion: f64) -> Vec<(f64, f64)> {
+        let mut intervals = Vec::new();
+        let radius = self.radius + expansion;
+        let (ax, ay) = (leg[0].x_nm as f64, leg[0].y_nm as f64);
+        let (dx, dy) = ((leg[1].x_nm - leg[0].x_nm) as f64, (leg[1].y_nm - leg[0].y_nm) as f64);
+        let mut splits = vec![0.0_f64, 1.0_f64];
+        for (c, d) in self.edges() {
+            if let Some(span) = proximity_interval(leg, [c, d], radius) {
+                intervals.push(span);
+            }
+            let (cx, cy) = (c.x_nm as f64, c.y_nm as f64);
+            let (ex, ey) = ((d.x_nm - c.x_nm) as f64, (d.y_nm - c.y_nm) as f64);
+            let denom = dx * ey - dy * ex;
+            if denom.abs() > 1e-12 {
+                let t = ((cx - ax) * ey - (cy - ay) * ex) / denom;
+                let u = ((cx - ax) * dy - (cy - ay) * dx) / denom;
+                if t > 0. && t < 1. && (-1e-9..=1. + 1e-9).contains(&u) {
+                    splits.push(t);
+                }
+            }
+        }
+        splits.sort_by(f64::total_cmp);
+        for pair in splits.windows(2) {
+            if pair[1] - pair[0] > 1e-12 {
+                let mid = 0.5 * (pair[0] + pair[1]);
+                if polygon::inside_open_within(self.vertices(), ax + mid * dx, ay + mid * dy, 0.) {
+                    intervals.push((pair[0], pair[1]));
+                }
+            }
+        }
+        intervals
+    }
+
     /// Copper separation in nanometers. Zero or negative means contact; containment may return
     /// zero. Arc pairs normalize numerical tangency using the documented arc contact tolerance.
     /// If a resolved query fails, return a positive sentinel that fails clearance without proving contact.

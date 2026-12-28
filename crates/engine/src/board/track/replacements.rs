@@ -607,8 +607,7 @@ impl Validation {
                                 && left.contour.touches(&point)
                                 && right.contour.touches(&point)
                                 && (!self.endpoint_contacts
-                                    || old.kind != ObjectKind::Track
-                                    || local_track_joint(&new.contour, &old.contour, at, clearance))
+                                    || local_endpoint_contact(&new.contour, old, at, clearance))
                         }),
                 )
             }
@@ -946,8 +945,8 @@ fn collinear_overlap([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
     tc.min(td).max(0) < tc.max(td).min(len_sq)
 }
 
-/// Closed-form interval of `t in [0, 1]` where `a + t*d` lies within `radius` of `center`.
-fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
+/// Unclipped line-parameter roots where `a + t*d` lies within `radius` of `center`.
+fn line_disk_roots(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
     let (fx, fy) = (a.0 - center.0, a.1 - center.1);
     let b = fx * d.0 + fy * d.1;
     let c = fx * fx + fy * fy - radius * radius;
@@ -956,9 +955,50 @@ fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64
         return None;
     }
     let root = disc.sqrt();
-    let lo = ((-b - root) / len_sq).max(0.);
-    let hi = ((-b + root) / len_sq).min(1.);
+    Some(((-b - root) / len_sq, (-b + root) / len_sq))
+}
+
+/// Closed-form interval of `t in [0, 1]` where `a + t*d` lies within `radius` of `center`.
+fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
+    let (raw_lo, raw_hi) = line_disk_roots(a, d, len_sq, center, radius)?;
+    let (lo, hi) = (raw_lo.max(0.), raw_hi.min(1.));
     (lo <= hi).then_some((lo, hi))
+}
+
+/// Merge touching intervals and verify every connected component is attached to
+/// `t = 0` or an independently authorized `t = 1`.
+fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorized: bool) -> bool {
+    intervals.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1 + 1e-9
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged.into_iter().all(|(lo, hi)| lo <= 1e-9 || (end_authorized && hi >= 1. - 1e-9))
+}
+
+/// Verify that an authorized straight-edge endpoint contact does not excuse a
+/// disconnected mid-span crossing of a track, concave polygon pad, or compound land.
+fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance: f64) -> bool {
+    if old.kind == ObjectKind::Track {
+        return local_track_joint(shape, &old.contour, at, clearance);
+    }
+    if old.contour.rounded_core().is_some() {
+        return true;
+    }
+    if old.contour.resolved_regions().is_some() || old.contour.arc_geometry().is_some() {
+        return false;
+    }
+    let Some([a, b]) = shape.track_centerline() else { return false };
+    let end = if a == at { b } else { a };
+    let end_authorized = old.contour.touches(&PadContour::capsule(end, end, 0.));
+    let intervals = old.contour.polygon_proximity_intervals([at, end], shape.radius + clearance);
+    intervals_attached_to_endpoints(intervals, end_authorized)
 }
 
 /// Establish that actual copper contact between segment `[at, end]` and `arc`
@@ -988,12 +1028,14 @@ fn arc_contact_attached_to_endpoints(
     if let Some((o_lo, o_hi)) = segment_disk_interval(a, d, len_sq, center, radius + contact_radius) {
         let mut annulus = Vec::with_capacity(2);
         if radius > contact_radius {
-            if let Some((i_lo, i_hi)) = segment_disk_interval(a, d, len_sq, center, radius - contact_radius) {
-                if o_lo <= i_lo {
-                    annulus.push((o_lo, i_lo));
+            if let Some((raw_i_lo, raw_i_hi)) = line_disk_roots(a, d, len_sq, center, radius - contact_radius)
+                && raw_i_lo < raw_i_hi
+            {
+                if o_lo <= raw_i_lo {
+                    annulus.push((o_lo, o_hi.min(raw_i_lo)));
                 }
-                if i_hi <= o_hi {
-                    annulus.push((i_hi, o_hi));
+                if raw_i_hi <= o_hi {
+                    annulus.push((o_lo.max(raw_i_hi), o_hi));
                 }
             } else {
                 annulus.push((o_lo, o_hi));
@@ -1031,18 +1073,7 @@ fn arc_contact_attached_to_endpoints(
             }
         }
     }
-    intervals.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
-    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
-    for (lo, hi) in intervals {
-        if let Some(last) = merged.last_mut()
-            && lo <= last.1 + 1e-9
-        {
-            last.1 = last.1.max(hi);
-        } else {
-            merged.push((lo, hi));
-        }
-    }
-    merged.into_iter().all(|(lo, hi)| lo <= 1e-9 || (end_authorized && hi >= 1. - 1e-9))
+    intervals_attached_to_endpoints(intervals, end_authorized)
 }
 
 /// A legal endpoint joint must not authorize a second crossing of the same source

@@ -643,6 +643,28 @@ fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
             }
         }
     }
+    // A 1 mm inward leg on the same legal 2.5 mm radius quarter-turn ends strictly inside
+    // the inner contact circle (1.5 mm from center vs 2.3 mm inner radius) with no return.
+    let (mut session, mut params) = fixture();
+    let start = p(0, -19_400_000);
+    let arc = json!({"id":Uuid::from_u128(0xa22d),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
+        "start":start,"center":p(-2_500_000,-19_400_000),"end":p(-2_500_000,-16_900_000)});
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":params["board"],"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    for reversed in [false, true] {
+        let (from, to) = if reversed { (p(0, -20_000_000), p(-1_000_000, -20_000_000)) } else { (p(-1_000_000, -20_000_000), p(0, -20_000_000)) };
+        params["from"] = json!(from);
+        params["to"] = json!(to);
+        params["expected_revision"] = json!(session.revision());
+        let other = p(-1_000_000, -19_400_000);
+        let points = if reversed { [start, other] } else { [other, start] };
+        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+        let plan = session.execute(PLAN, &params).unwrap();
+        assert_eq!(plan["edge_route_plan"]["placement"], placement);
+        session.apply(ADD_TRACKS, &placement).unwrap();
+        session.apply("edit.undo", &json!({})).unwrap();
+    }
+
     let (mut session, mut params) = fixture();
     let overlap = json!({"layer":params["layer"],"width_nm":200_000,"points":[p(0,-19_400_000),p(-5_000_000,-19_400_000)],
         "expected_revision":session.revision()});
@@ -815,4 +837,90 @@ fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     // `endpoint_contacts` must not leak into `pcb.route_circular_guide`'s `prefix` schema.
     let guide_schema = crate::command(crate::board::circular_guide::ROUTE_GUIDE).unwrap().to_json();
     assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
+}
+
+#[test]
+fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave_pad() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let (mut session, params) = fixture();
+    session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    // Place resistor-0402 so pad 1 is anchored at (0, -19.4) mm and pad 2 is clear to the right.
+    session
+        .apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":500_000,"y_nm":-19_400_000,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let footprint = view(&session).footprints().next().unwrap().id;
+    let u_shape = [
+        p(-200_000, -200_000),
+        p(200_000, -200_000),
+        p(200_000, 1_200_000),
+        p(-4_200_000, 1_200_000),
+        p(-4_200_000, -200_000),
+        p(-3_800_000, -200_000),
+        p(-3_800_000, 800_000),
+        p(-200_000, 800_000),
+    ];
+    let mut properties = view(&session).pad_properties(&footprint, "1").unwrap().effective.clone();
+    let geometry = LandGeometry {
+        width_nm: 4_400_000,
+        height_nm: 1_400_000,
+        rotation: 0,
+        shape: PadShape::Polygon { points: u_shape.into(), stroke_nm: 0 },
+        corner_radius_nm: 0,
+    };
+    properties.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride {
+            layer: CopperSelector::Mounting,
+            feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: p(0, 0) } },
+        }],
+        ..PadStack::default()
+    }));
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()})).unwrap();
+
+    // Full 10 mm track meets the pad at x=0 and crosses its second arm at x=-4 mm.
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    for reversed in [false, true] {
+        let mut req = params.clone();
+        if reversed {
+            req["from"] = json!(p(0, -20_000_000));
+            req["to"] = json!(p(-10_000_000, -20_000_000));
+        }
+        req["expected_revision"] = json!(session.revision());
+        let points = if reversed { [p(0, -19_400_000), p(-10_000_000, -19_400_000)] } else { [p(-10_000_000, -19_400_000), p(0, -19_400_000)] };
+        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+        assert!(
+            matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "concave pad crossing reversed={reversed}"
+        );
+        assert!(
+            matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "concave pad crossing place reversed={reversed}"
+        );
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+    }
+
+    // Shortening to stop in the clear notch (x=-2 mm to 0) allows the intended pickup in both orders.
+    for reversed in [false, true] {
+        let mut req = params.clone();
+        let (from, to) = if reversed { (p(0, -20_000_000), p(-2_000_000, -20_000_000)) } else { (p(-2_000_000, -20_000_000), p(0, -20_000_000)) };
+        req["from"] = json!(from);
+        req["to"] = json!(to);
+        req["expected_revision"] = json!(session.revision());
+        let points = if reversed { [p(0, -19_400_000), p(-2_000_000, -19_400_000)] } else { [p(-2_000_000, -19_400_000), p(0, -19_400_000)] };
+        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+        let plan = session.execute(PLAN, &req).unwrap();
+        assert_eq!(plan["edge_route_plan"]["placement"], placement);
+        session.apply(ADD_TRACKS, &placement).unwrap();
+        session.apply("edit.undo", &json!({})).unwrap();
+    }
 }
