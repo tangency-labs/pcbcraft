@@ -553,7 +553,7 @@ export class Editor {
 
 /// Run one trial in a new browser context: a cold load with an empty mesh cache, the top
 /// copper layer switched off and on again, then a reload that finds the cached meshes.
-async function trial(devtools, browser, options, clicks, base, board, limit, number) {
+export async function trial(devtools, browser, options, clicks, base, board, limit, number) {
     const {browserContextId} = await devtools.send('Target.createBrowserContext');
     try {
         const {targetId} = await devtools.send('Target.createTarget', {url: 'about:blank', browserContextId});
@@ -591,9 +591,14 @@ async function trial(devtools, browser, options, clicks, base, board, limit, num
             await sleep(500);
             await shot('warm');
         } catch (error) {
+            // The picture is a help for the reader. Its own failure must not replace the cause.
             if (options.screenshots) {
-                const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
-                await publish(path.join(options.screenshots, `failed-${board.name}-limit${limit}-trial${number}.png`), Buffer.from(data, 'base64'));
+                try {
+                    const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
+                    await publish(path.join(options.screenshots, `failed-${board.name}-limit${limit}-trial${number}.png`), Buffer.from(data, 'base64'));
+                } catch (missed) {
+                    console.error(`The failure picture was not saved: ${missed?.message ?? missed}`);
+                }
             }
             throw error;
         }
@@ -633,44 +638,70 @@ export function replacementMode(earlier) {
     return earlier?.isFile() ? earlier.mode & 0o600 : 0o600;
 }
 
-/// Remove staging files that an earlier, stopped publication of `file` left behind. Only what
-/// this script can have made is touched: a regular file named `file.<16 hex digits>.partial`
-/// that belongs to this user. One newer than a minute stays, because another run may still be
-/// writing it. Links, folders and other names are left alone.
-async function reclaim(file) {
-    const folder = path.dirname(file), stem = `${path.basename(file)}.`, uid = process.getuid?.();
-    for (const name of await readdir(folder).catch(() => [])) {
-        if (!name.startsWith(stem) || !/^[0-9a-f]{16}\.partial$/.test(name.slice(stem.length))) continue;
-        const stale = path.join(folder, name);
-        const found = await lstat(stale).catch(() => null);
-        if (found?.isFile() && (uid === undefined || found.uid === uid) && Date.now() - found.mtimeMs > 60000) await rm(stale, {force: true});
+/// Where the file system puts `file`: links are followed as each name is reached, and `..`
+/// leaves the folder a link led to, not the folder the link is in. Names that do not exist yet
+/// are kept as written. With `entry`, the last name is not followed: it is the directory entry
+/// a report replaces. Anything that cannot be examined rejects.
+async function place(file, entry = false) {
+    const absolute = path.isAbsolute(file) ? file : `${process.cwd()}${path.sep}${file}`;
+    const names = absolute.slice(path.parse(absolute).root.length).split(path.sep === '/' ? '/' : /[\\/]/);
+    const last = entry ? names.pop() : null;
+    if (entry && (!last || last === '.' || last === '..')) fail(`${file} does not name a file`);
+    let at = path.parse(absolute).root;
+    for (const name of names) {
+        if (!name || name === '.') continue;
+        if (name === '..') {
+            at = path.dirname(at);
+            continue;
+        }
+        const next = path.join(at, name);
+        const real = await realpath(next).catch(error => {
+            if (error.code !== 'ENOENT') throw error;
+            return null;
+        });
+        // Nothing there is fine. A link to nothing is not: what is made through it lands elsewhere.
+        if (!real && await lstat(next).then(() => true, error => {
+            if (error.code !== 'ENOENT') throw error;
+            return false;
+        })) fail(`${next} is a link to nothing`);
+        at = real ?? next;
     }
+    if (!entry) return at;
+    // The entry may be missing. Its folder must be one where an entry can be examined.
+    await lstat(path.join(at, last)).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+    });
+    return path.join(at, last);
 }
 
-/// Refuse a fixture or an output inside the served folder: the loopback server answers any
-/// local client with any file in it, whatever the file's permissions. Links are followed in
-/// the part of each path that exists, for the served folder too, so another name for a place
-/// inside it is refused as well.
-export async function outsideBuild(options) {
-    const root = await realpath(options.dist);
-    const canonical = async file => {
-        const rest = [];
-        for (let at = path.resolve(file);; ) {
-            const real = await realpath(at).catch(() => null);
-            if (real) return path.join(real, ...rest);
-            const parent = path.dirname(at);
-            if (parent === at) return path.join(at, ...rest);
-            rest.unshift(path.basename(at));
-            at = parent;
-        }
+/// The options with every path replaced by the place the file system will use, so what is
+/// checked here is what the run reads and writes. Refused: a fixture or an output inside the
+/// served folder, which the loopback server gives to any local client whatever the file's
+/// permissions; the two reports at one place; a report at the place of a fixture; and any
+/// path that cannot be examined. A report is checked as the entry it replaces, a fixture
+/// and the screenshot folder as what their path leads to.
+export async function locate(options) {
+    const dist = await realpath(options.dist);
+    const inside = file => file === dist || file.startsWith(dist + path.sep);
+    const refuse = (flag, given, file) => {
+        if (inside(file)) fail(`${flag} ${given} is inside --dist, which the benchmark serves to local clients`);
+        return file;
     };
-    const named = [['--out', options.out], ['--markdown', options.markdown], ['--screenshots', options.screenshots],
-        ...options.boards.map(board => ['--board', board.file])];
-    for (const [flag, file] of named) {
-        if (!file) continue;
-        const real = await canonical(file);
-        if (real === root || real.startsWith(root + path.sep)) fail(`${flag} ${file} is inside --dist, which the benchmark serves to local clients`);
+    // A refusal names the option. A file system error keeps its code.
+    const placed = (flag, file, entry) => place(file, entry).catch(error => {
+        if (error.code) throw error;
+        fail(`${flag}: ${error.message}`);
+    });
+    const boards = [];
+    for (const board of options.boards) boards.push({...board, file: refuse('--board', board.file, await placed('--board', board.file))});
+    const located = {...options, dist, boards, out: refuse('--out', options.out, await placed('--out', options.out, true))};
+    if (options.markdown) located.markdown = refuse('--markdown', options.markdown, await placed('--markdown', options.markdown, true));
+    if (options.screenshots) located.screenshots = refuse('--screenshots', options.screenshots, await placed('--screenshots', options.screenshots));
+    if (located.markdown === located.out) fail('--out and --markdown name the same file');
+    for (const flag of ['out', 'markdown']) {
+        if (boards.some(board => board.file === located[flag])) fail(`--${flag} ${options[flag]} is also a --board artifact`);
     }
+    return located;
 }
 
 /// Put `text` (or bytes) at `file` in one step, so a run that is stopped while it writes leaves the
@@ -679,14 +710,14 @@ export async function outsideBuild(options) {
 /// already at a staging name is never written through or removed. The permissions never
 /// become wider than `replacementMode` allows. A destination that cannot be examined, and
 /// any later failure, rejects; a failure after staging removes the staged file. A run that
-/// is stopped in between leaves its staged file, which a later call for `file` reclaims.
+/// is stopped in between leaves its staged file. No call removes a staged file it did not
+/// create: its name and age cannot show that its writer has stopped.
 /// `name` gives the staging names (for tests).
 export async function publish(file, text, name = () => randomBytes(8).toString('hex')) {
     const earlier = await lstat(file).catch(error => {
         if (error.code !== 'ENOENT') throw error;
         return null;
     });
-    await reclaim(file);
     let partial, staged;
     for (let attempt = 1; !staged; attempt++) {
         partial = `${file}.${name()}.partial`;
@@ -736,7 +767,7 @@ async function main() {
     // A failure while setting up stops the command (exit 2) after the cleanup below; a
     // failure during the trials is recorded in the report.
     try {
-        await outsideBuild(options);
+        options = await locate(options);
         // The pictures show the board: a folder made here is for its owner only.
         if (options.screenshots) await mkdir(options.screenshots, {recursive: true, mode: 0o700});
         fixtures = await boards(options, scratch);

@@ -2,13 +2,13 @@
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {chmod, link, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, utimes, writeFile} from 'node:fs/promises';
+import {chmod, link, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile} from 'node:fs/promises';
 import {connect, createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, outsideBuild, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb}
+import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -366,32 +366,98 @@ test('a report is staged in a private file of its own and is never open beyond i
 });
 
 test('fixtures and outputs inside the served folder are refused', async t => {
-    const top = await scratch(t);
+    const top = await realpath(await scratch(t));
     const dist = path.join(top, 'web'), other = path.join(top, 'other');
     await mkdir(path.join(dist, 'reports'), {recursive: true});
+    await mkdir(path.join(top, 'elsewhere', 'deep'), {recursive: true});
     await mkdir(other);
-    // Two other names for places inside the served folder.
+    await writeFile(path.join(other, 'a.json'), '{}');
+    await writeFile(path.join(other, 'kept.json'), 'kept');
+    // Other names for places inside the served folder, and one for a place outside it.
     await symlink(dist, path.join(top, 'alias'));
     await symlink(path.join(dist, 'reports'), path.join(other, 'inside'));
+    await symlink(path.join(top, 'elsewhere', 'deep'), path.join(other, 'up'));
+    await symlink(path.join(other, 'kept.json'), path.join(dist, 'report.json'));
+    await symlink(path.join(dist, 'app.js'), path.join(other, 'link.json'));
+    await symlink(path.join(top, 'nowhere'), path.join(other, 'dangling'));
     const options = (extra = {}) => ({dist, out: path.join(other, 'r.json'), boards: [{name: 'a', file: path.join(other, 'a.json')}], ...extra});
-    await outsideBuild(options({markdown: path.join(other, 'r.md'), screenshots: path.join(other, 'shots', 'new')}));
-    await outsideBuild(options({dist: path.join(top, 'alias'), out: path.join(top, 'web-old', 'r.json')}));
+
+    // What is accepted comes back as the place the file system will use, and only that is used.
+    const located = await locate(options({dist: path.join(top, 'alias'), out: `${other}/up/../r.json`, markdown: `${other}/./r.md`,
+        screenshots: `${other}/up/../shots/new`, boards: [{name: 'a', file: `${top}/alias/../other/a.json`}]}));
+    assert.deepEqual([located.dist, located.out, located.markdown, located.screenshots, located.boards],
+        [dist, path.join(top, 'elsewhere', 'r.json'), path.join(other, 'r.md'), path.join(top, 'elsewhere', 'shots', 'new'), [{name: 'a', file: path.join(other, 'a.json')}]]);
+    // A report replaces the entry at its name: a link there that points into the served folder
+    // is itself outside it, and is replaced, not followed.
+    assert.equal((await locate(options({out: path.join(other, 'link.json')}))).out, path.join(other, 'link.json'));
+
     const refused = [
         [{out: path.join(dist, 'r.json')}, /--out .* is inside --dist/],
         [{out: path.join(top, 'alias', 'r.json')}, /--out/],
         [{out: path.join(other, 'inside', 'r.json')}, /--out/],
-        [{out: path.join(other, '..', 'web', 'not', 'made', 'yet', 'r.json')}, /--out/],
+        [{out: `${other}/../web/not/made/yet/r.json`}, /--out/],
         [{out: path.join(other, 'inside', 'not', 'made', 'r.json')}, /--out/],
         [{dist: path.join(top, 'alias'), out: path.join(dist, 'r.json')}, /--out/],
         [{markdown: path.join(dist, 'reports', 'r.md')}, /--markdown/],
         [{screenshots: dist}, /--screenshots/],
         [{screenshots: path.join(top, 'alias', 'shots')}, /--screenshots/],
         [{boards: [{name: 'a', file: path.join(other, 'a.json')}, {name: 'b', file: path.join(other, 'inside', 'b.json')}]}, /--board .*b\.json is inside --dist/],
+        // A link followed by `..` leads to the parent of the link's target, not of the link.
+        [{boards: [{name: 'a', file: `${other}/inside/../fixture.json`}]}, /--board/],
+        [{out: `${other}/inside/../app.js`}, /--out/],
+        [{screenshots: `${other}/inside/../shots`}, /--screenshots/],
+        // The entry a report replaces is inside, wherever a link at that name points.
+        [{out: path.join(dist, 'report.json')}, /--out/],
+        [{markdown: path.join(top, 'alias', 'report.json')}, /--markdown/],
+        // One file cannot be both reports, by any name, and a report cannot replace a fixture.
+        [{markdown: path.join(other, 'r.json')}, /--out and --markdown name the same file/],
+        [{out: `${other}/up/r.json`, markdown: path.join(top, 'elsewhere', 'deep', 'r.json')}, /same file/],
+        [{out: path.join(other, 'a.json')}, /--out .* is also a --board artifact/],
+        [{markdown: `${other}/up/../../other/a.json`}, /--markdown .* is also a --board artifact/],
+        [{out: `${other}/`}, /--out/],
+        [{out: `${other}/..`}, /--out/],
     ];
-    for (const [extra, message] of refused) await assert.rejects(outsideBuild(options(extra)), message, JSON.stringify(extra));
+    for (const [extra, message] of refused) await assert.rejects(locate(options(extra)), message, JSON.stringify(extra));
+    // A path that cannot be examined is refused, never guessed.
+    await assert.rejects(locate(options({out: path.join(other, 'a.json', 'r.json')})), {code: 'ENOTDIR'});
+    await assert.rejects(locate(options({out: path.join(other, 'dangling', 'r.json')})), /--out: .*dangling is a link to nothing/);
+    await assert.rejects(locate(options({screenshots: path.join(other, 'dangling')})), /is a link to nothing/);
+    await assert.rejects(locate(options({dist: path.join(top, 'missing')})), {code: 'ENOENT'});
+    assert.equal(await readFile(path.join(other, 'kept.json'), 'utf8'), 'kept');
 });
 
-test('a picture is published like a report, and stranded staging files of this user are reclaimed', async t => {
+test('a trial that fails keeps its own error when the failure picture cannot be saved', async t => {
+    const top = await scratch(t);
+    const shots = path.join(top, 'shots'), blocked = path.join(top, 'blocked');
+    await mkdir(shots);
+    await writeFile(blocked, 'a file where a folder is expected');
+    const warnings = t.mock.method(console, 'error', () => {});
+    const run = async (screenshots, capture) => {
+        const calls = [];
+        const devtools = {send: async method => {
+            calls.push(method);
+            if (method === 'Page.navigate') throw new Error('page crashed');
+            if (method === 'Page.captureScreenshot') {
+                if (!capture) throw new Error('target closed');
+                return {data: Buffer.from('picture').toString('base64')};
+            }
+            return {browserContextId: 'context', targetId: 'target', sessionId: 'session'};
+        }};
+        const error = await runTrial(devtools, {child: {pid: 1}}, {screenshots, timeoutMs: 5000}, {...CLICKS}, 'http://127.0.0.1:1/',
+            {name: 'distinct', pc: 'x.pc', models: 12}, 2, 1).then(() => null, error => error);
+        return {message: error?.message, last: calls.at(-1)};
+    };
+    assert.deepEqual(await run(shots, true), {message: 'page crashed', last: 'Target.disposeBrowserContext'});
+    assert.equal(await readFile(path.join(shots, 'failed-distinct-limit2-trial1.png'), 'utf8'), 'picture');
+    assert.equal(warnings.mock.callCount(), 0);
+    assert.deepEqual(await run(shots, false), {message: 'page crashed', last: 'Target.disposeBrowserContext'});
+    assert.match(String(warnings.mock.calls.at(-1).arguments[0]), /failure picture was not saved: target closed/);
+    assert.deepEqual(await run(blocked, true), {message: 'page crashed', last: 'Target.disposeBrowserContext'});
+    assert.match(String(warnings.mock.calls.at(-1).arguments[0]), /failure picture was not saved: ENOTDIR/);
+    assert.equal(warnings.mock.callCount(), 2);
+});
+
+test('a picture is published like a report, and no other staging file is ever removed', async t => {
     const top = await scratch(t);
     const shot = path.join(top, 'board-limit2-cold.png'), outside = path.join(top, 'outside');
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255]);
@@ -404,9 +470,10 @@ test('a picture is published like a report, and stranded staging files of this u
         await publish(shot, png);
         assert.equal((await stat(shot)).mode & 0o777, 0o600);
     }
-    // A run stopped while it published leaves a staging file. The next publication of the same
-    // file removes it once it is over a minute old. Newer ones (another run may be writing),
-    // links, folders, and names this script does not make stay.
+    // A staging file beside the destination can belong to a run that was stopped, or to one
+    // that is paused and will go on. Its name and age do not say which, so a publication
+    // removes none of them, however old: the person who runs the benchmark does, once no
+    // run is writing.
     const old = new Date(Date.now() - 5 * 60000);
     const strand = async (name, make = file => writeFile(file, 'stranded')) => {
         const file = path.join(top, name);
@@ -423,8 +490,12 @@ test('a picture is published like a report, and stranded staging files of this u
     for (const file of [stranded, other, odd, folder]) await utimes(file, old, old);
     await utimes(outside, old, old);
     await publish(shot, png);
-    assert.deepEqual((await readdir(top)).sort(), [shot, fresh, other, odd, folder, linked, outside].map(file => path.basename(file)).sort());
-    assert.equal(await readFile(outside, 'utf8'), 'outside');
+    assert.deepEqual((await readdir(top)).sort(), [shot, stranded, fresh, other, odd, folder, linked, outside].map(file => path.basename(file)).sort());
+    assert.deepEqual([await readFile(stranded, 'utf8'), await readFile(fresh, 'utf8'), await readFile(outside, 'utf8')], ['stranded', 'stranded', 'outside']);
+    // A writer that was paused for a long time still finishes: its staged file is its own.
+    const names = ['0123456789abcdef', 'aaaaaaaaaaaaaaaa'];
+    await publish(shot, 'later', () => names.shift());
+    assert.deepEqual([await readFile(shot, 'utf8'), await readFile(stranded, 'utf8')], ['later', 'stranded']);
 });
 
 test('process memory is unknown when a live process cannot be read', async t => {
