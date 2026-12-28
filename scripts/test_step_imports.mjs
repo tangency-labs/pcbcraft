@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, PAGE_PROBE, boards, check, cleaned, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
+import {CLICKS, Devtools, Editor, PAGE_PROBE, boards, check, cleaned, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, recorded, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -43,6 +43,8 @@ test('arguments are checked before a run starts', () => {
         assert.throws(() => parseArgs([...base, `--chrome-arg=${profile}`]), /--chrome-arg cannot set --user-data-dir/);
     }
     assert.deepEqual(parseArgs([...base, '--chrome-arg=--user-data-directory-like=x']).chromeArgs, ['--user-data-directory-like=x']);
+    // The report leaves out the profile folder and nothing else.
+    assert.deepEqual(recorded(['--headless=new', '--user-data-dir=/tmp/scratch/profile', '--user-data-directory-like=x']), ['--headless=new', '--user-data-directory-like=x']);
     assert.deepEqual([options.imports, options.trials, options.chromeArgs], [[2, 8], 3, ['--use-angle=swiftshader']]);
     assert.deepEqual(options.boards, [{name: 'distinct', file: 'a.json'}]);
     assert.deepEqual(parseArgs(base).imports, [2, 4, 8]);
@@ -599,8 +601,12 @@ test('the browser is found once the way it is started, and the links to the fold
         const here = process.cwd();
         process.chdir(bin);
         try {
-            assert.equal((await locate(options({chrome: 'sh'}), {})).chrome, '/usr/bin/sh');
-            await assert.rejects(locate(options(), {}), /--chrome chromium is not on PATH/);
+            // Whatever this machine has installed: `sh` is in one of the default folders, and a
+            // name made for this test is only in the current one.
+            await writeFile(path.join(bin, 'step-imports-test-only'), 'program', {mode: 0o755});
+            assert.match((await locate(options({chrome: 'sh'}), {})).chrome, /^\/(usr\/)?bin\/sh$/);
+            await assert.rejects(locate(options({chrome: 'step-imports-test-only'}), {}), /--chrome step-imports-test-only is not on PATH/);
+            assert.equal((await locate(options({chrome: 'step-imports-test-only'}), {PATH: ''})).chrome, './step-imports-test-only');
             assert.equal((await locate(options(), {PATH: ''})).chrome, './chromium');
             assert.equal((await locate(options(), {PATH: `${plain}::${top}`})).chrome, './chromium');
             await assert.rejects(locate(options({chrome: 'sh'}), {PATH: ''}), /--chrome sh is not on PATH/);

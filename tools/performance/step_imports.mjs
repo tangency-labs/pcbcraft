@@ -71,7 +71,7 @@ export function parseArgs(argv) {
     }
     for (const key of ['chrome', 'dist', 'machine', 'out']) if (!options[key]?.trim()) fail(`--${key} is required`);
     if (!options.boards.length) fail('at least one --board is required');
-    if (options.chromeArgs.some(arg => /^--?user-data-dir(=|$)/i.test(arg))) fail('--chrome-arg cannot set --user-data-dir: each run uses its own empty profile');
+    if (options.chromeArgs.some(arg => PROFILE_SWITCH.test(arg))) fail('--chrome-arg cannot set --user-data-dir: each run uses its own empty profile');
     if (!Number.isInteger(options.trials) || options.trials < 1 || options.trials > 50) fail('--trials must be 1 to 50');
     if (!options.imports.length || options.imports.some(n => !Number.isInteger(n) || n < 1 || n > 8)) fail('--imports takes limits from 1 to 8');
     // Node runs a timer longer than 2147483647 ms after 1 ms.
@@ -564,6 +564,12 @@ const pictures = options => options.boards.flatMap(board => (options.imports ?? 
     ...['cold', 'layer-off', 'warm'].map(name => picture(board.name, limit, name)),
     ...Array.from({length: options.trials ?? 0}, (_, index) => picture(`failed-${board.name}`, limit, `trial${index + 1}`))]));
 
+/// Chrome's switch for the profile folder, in every spelling it reads.
+const PROFILE_SWITCH = /^--?user-data-dir(=|$)/i;
+
+/// The Chrome arguments a report shows: all but the run's own profile folder.
+export const recorded = args => args.filter(arg => !PROFILE_SWITCH.test(arg));
+
 /// Run `work`, then `cleanup`. A cleanup that fails is the error only when the work
 /// succeeded: after failed work it is printed as `what`, and the work's own error stays.
 export async function cleaned(work, cleanup, what) {
@@ -922,7 +928,7 @@ async function main() {
         schema: SCHEMA,
         machine: options.machine,
         host: {cpu: os.cpus()[0]?.model, threads: os.cpus().length, memory_gb: Math.round(os.totalmem() / 2 ** 30), os: `${os.type()} ${os.release()} ${os.arch()}`, node: process.version},
-        chrome: {product: version?.product, revision: version?.revision, user_agent: version?.userAgent, arguments: browser.args.filter(arg => !arg.startsWith('--user-data-dir'))},
+        chrome: {product: version?.product, revision: version?.revision, user_agent: version?.userAgent, arguments: recorded(browser.args)},
         viewport: VIEWPORT,
         build,
         boards: fixtures.map(({pc, ...board}) => ({...board,
