@@ -7963,6 +7963,11 @@ export interface CommandSignatures {
     "query": string;
     "window": number;
   }): unknown;
+  "window.set_net_inspector_query"(options: {
+    "query": string;
+    "window": number;
+  }): unknown;
+  /** Window command. */
   /** Window command. */
   "window.set_panel"(options: {
     "collapsed"?: boolean;

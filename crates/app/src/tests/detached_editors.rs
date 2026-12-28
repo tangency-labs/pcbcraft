@@ -16,6 +16,7 @@ use crate::editor_layout::HostId;
 mod board_properties;
 mod browser_folds;
 mod input;
+mod net_inspector_query;
 mod pane_drag;
 mod window_size;
 
