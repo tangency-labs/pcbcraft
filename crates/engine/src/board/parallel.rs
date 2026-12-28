@@ -45,13 +45,7 @@ pub(crate) fn effective_workers(requested: usize, item_count: usize, min_items_p
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-thread_local! {
-    /// Optional cap on successful helper thread spawns in tests (`Some(0)` refuses the first
-    /// helper; `Some(k)` allows `k` helpers then refuses the next).
-    static TEST_SPAWN_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-}
-
+/// Start a scoped helper, propagating thread creation failures to the caller.
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_scoped_worker<'scope, 'env, F>(
     scope: &'scope std::thread::Scope<'scope, 'env>,
@@ -60,21 +54,15 @@ fn spawn_scoped_worker<'scope, 'env, F>(
 where
     F: FnOnce() + Send + 'scope,
 {
+    let spawn = || std::thread::Builder::new().spawn_scoped(scope, f);
     #[cfg(test)]
     {
-        let refused = TEST_SPAWN_LIMIT.with(|limit| match limit.get() {
-            Some(0) => true,
-            Some(remaining) => {
-                limit.set(Some(remaining - 1));
-                false
-            }
-            None => false,
-        });
-        if refused {
-            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "simulated thread spawn refusal"));
-        }
+        spawn_probe::observe(spawn)
     }
-    std::thread::Builder::new().spawn_scoped(scope, f)
+    #[cfg(not(test))]
+    {
+        spawn()
+    }
 }
 
 /// Process `0..total` in chunks of `chunk_size` and return one value per chunk in ascending
@@ -199,6 +187,84 @@ pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chun
     vec![acc]
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod spawn_probe {
+    use std::{cell::Cell, io};
+
+    #[derive(Clone, Copy)]
+    enum Refusal {
+        Injected,
+        Os,
+    }
+
+    #[derive(Clone, Copy)]
+    struct Probe {
+        limit: Option<usize>,
+        started: usize,
+        refusal: Option<Refusal>,
+    }
+
+    thread_local! {
+        static PROBE: Cell<Probe> = const { Cell::new(Probe { limit: None, started: 0, refusal: None }) };
+    }
+
+    /// Count only successful OS starts. A real failure can precede the injected refusal.
+    pub(super) fn observe<T>(spawn: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+        let mut probe = PROBE.get();
+        let Some(limit) = probe.limit else { return spawn() };
+        assert!(probe.refusal.is_none(), "retried after spawn refusal");
+        if probe.started == limit {
+            probe.refusal = Some(Refusal::Injected);
+            PROBE.set(probe);
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "simulated thread spawn refusal"));
+        }
+        let result = spawn();
+        if result.is_ok() {
+            probe.started += 1;
+        } else {
+            probe.refusal = Some(Refusal::Os);
+        }
+        PROBE.set(probe);
+        result
+    }
+
+    /// Require a refusal at the requested position or an earlier OS failure, returning the
+    /// observed helper count independently of the worker slots reported by the operation.
+    pub(super) fn with_spawn_limit<R>(limit: usize, f: impl FnOnce() -> R) -> (R, usize) {
+        struct Reset(Probe);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PROBE.set(self.0);
+            }
+        }
+        let _reset = Reset(PROBE.replace(Probe { limit: Some(limit), started: 0, refusal: None }));
+        let output = f();
+        let probe = PROBE.get();
+        assert!(probe.refusal.is_some(), "expected a refusal after at most {limit} helper starts");
+        if matches!(probe.refusal, Some(Refusal::Os)) {
+            assert!(probe.started < limit);
+        } else {
+            assert_eq!(probe.started, limit);
+        }
+        (output, probe.started)
+    }
+
+    /// Exercise the early failure path even on hosts that grant every real spawn request.
+    #[test]
+    fn probe_counts_only_successes_before_a_builder_error() {
+        for successes in [0, 1] {
+            let (result, started) = with_spawn_limit(2, || {
+                for _ in 0..successes {
+                    assert!(observe(|| Ok(())).is_ok());
+                }
+                observe::<()>(|| Err(io::ErrorKind::WouldBlock.into()))
+            });
+            assert!(result.is_err());
+            assert_eq!(started, successes);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,39 +319,28 @@ mod tests {
         assert!(fold_workers(8, 0, 29, |_, _, _: &mut Vec<usize>| {}).is_empty());
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn with_spawn_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
-        struct Reset(Option<usize>);
-        impl Drop for Reset {
-            fn drop(&mut self) {
-                TEST_SPAWN_LIMIT.with(|cell| cell.set(self.0));
-            }
-        }
-        let prev = TEST_SPAWN_LIMIT.with(|cell| cell.replace(Some(limit)));
-        let _reset = Reset(prev);
-        f()
-    }
-
     /// Refusal on the first or a later helper spawn must fall back cleanly without panicking,
     /// preserving chunk order and exact-once coverage for both `map_chunks` and `fold_workers`.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn spawn_refusal_falls_back_cleanly_for_map_and_fold() {
+        use spawn_probe::with_spawn_limit;
+
         let expected_map: Vec<Vec<usize>> =
             (0..500usize).collect::<Vec<_>>().chunks(17).map(|slice| slice.iter().map(|&x| x * 3 + 1).collect()).collect();
         let expected_fold: Vec<usize> = (0..1_000).collect();
 
         for spawn_limit in [0, 1, 2] {
-            let actual_map =
+            let (actual_map, _) =
                 with_spawn_limit(spawn_limit, || map_chunks(8, 500, 17, |start, end| (start..end).map(|x| x * 3 + 1).collect::<Vec<_>>()));
             assert_eq!(actual_map, expected_map, "map_chunks spawn_limit={spawn_limit}");
 
-            let buckets = with_spawn_limit(spawn_limit, || {
+            let (buckets, started) = with_spawn_limit(spawn_limit, || {
                 fold_workers(8, 1_000, 29, |start, end, acc: &mut Vec<usize>| {
                     acc.extend(start..end);
                 })
             });
-            assert_eq!(buckets.len(), 1 + spawn_limit, "fold_workers active buckets for spawn_limit={spawn_limit}");
+            assert_eq!(buckets.len(), 1 + started, "fold_workers active buckets for spawn_limit={spawn_limit}");
             let mut visited: Vec<usize> = buckets.into_iter().flatten().collect();
             visited.sort_unstable();
             assert_eq!(visited, expected_fold, "fold_workers spawn_limit={spawn_limit}");
