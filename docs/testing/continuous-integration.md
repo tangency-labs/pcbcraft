@@ -148,6 +148,8 @@ runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
 `CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
+Set `CI_BUILD_JOBS_LINUX` to override `CI_BUILD_JOBS` for the native Linux test job
+without changing parallelism for WebAssembly or the web build.
 
 ## Scheduled fuzzing
 

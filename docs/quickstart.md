@@ -962,6 +962,9 @@ The live editor also offers window commands, including
 `window.set_catalog_mode` with a window ID, `mode` of `expanded` or `compact`,
 and an optional boolean `repeat`.
 It uses the same Dock/Expand handler as the catalog and leaves the project unchanged.
+`window.set_catalog_query` with a window ID and `query` sets the catalog's search
+text as typing in **Search parts** does; an empty `query` clears it, and
+`inspect_editor` reports the text as that window's `catalog_query`.
 Call `inspect_editor` for its window/view IDs, then split the window and switch
 to the light theme:
 

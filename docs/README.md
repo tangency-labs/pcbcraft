@@ -49,6 +49,7 @@ before treating an older plan as implemented behavior.
 | Show the other pages of a signal beside its labels | [Page references](schematic/page-references.md) |
 | Review reference designators | [Schematic annotation preview](schematic/annotation.md) |
 | Selection exchange and reuse | [Copy and paste](schematic/clipboard.md) · [Reusable schematic blocks](schematic/reusable-blocks.md) |
+| Follow a supply through converters to its loads | [Power tree](schematic/power-tree.md) |
 | Part voltage ratings against net voltages | [Voltage ratings](schematic/voltage-ratings.md) |
 | Accept an ERC finding with a reason | [Waived ERC findings](schematic/erc-waivers.md) |
 | Intentional unused connections | [No-connect markers](schematic/no-connect-markers.md) · [ERC pin-type conflict table](schematic/erc-pin-conflict-table.md) |
@@ -56,6 +57,7 @@ before treating an older plan as implemented behavior.
 | Line up or space out symbols with their wiring | [Align and distribute symbols](schematic/align-distribute.md) |
 | Find and replace text across sheets | [Find and replace text](schematic/find-and-replace.md) |
 | Add a wire and a label to many pins of a part | [Label pins](schematic/label-pins.md) |
+| Swap two equivalent units of a part | [Swap units](schematic/swap-units.md) |
 | Move reference and value text clear of parts and wires | [Place symbol fields](schematic/place-fields.md) |
 | Free text on sheets | [Text notes](schematic/sheet-text.md), [document text expressions](schematic/text-expressions.md) |
 | Lines and rectangles on sheets | [Sheet drawings](schematic/sheet-graphics.md) |
@@ -90,6 +92,7 @@ before treating an older plan as implemented behavior.
 | Place a footprint by a dimension's value | [Placement dimensions](pcb/placement-dimensions.md) |
 | Find copies of a placed block | [Match repeated blocks](pcb/match-repeated-blocks.md) |
 | Move reference text off neighbouring pads | [Tidy reference text](pcb/tidy-reference-text.md) |
+| Resize, restyle or hide the reference text of several footprints | [Edit the reference text of several footprints](pcb/bulk-reference-text.md) |
 | Check retained reference copper under a track | [Reference copper check](pcb/reference-copper-check.md) · [Board reference planes](pcb/reference-planes.md) |
 | Import SVG or DXF artwork or a board outline | [Artwork import](pcb/artwork-import.md) |
 | Copper-zone outline authoring | [Zone drawing, editing and storage](pcb/copper-zone-outlines.md) |

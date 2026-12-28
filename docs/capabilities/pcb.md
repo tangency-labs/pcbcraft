@@ -140,7 +140,9 @@
   unselected track also touches the selected one; then that unselected end follows instead. The
   [dockable Router Settings](../pcb/route-planning.md#track-shove) apply Walkaround, Shove and
   Highlight collisions to new routes, D and held drags on a single track with its neighbors
-  attached (`pcb.reshape_tracks`). Properties edits track width and via size. Footprint moves,
+  attached (`pcb.reshape_tracks`). Properties edits track width and via size, and
+  [`pcb.set_property`](../automation/headless-mcp.md#set-one-property-on-many-objects) sets one
+  property on a list of tracks and vias in one undo step. Footprint moves,
   rotations, flips and alignments carry attached track ends and refuse new shorts.
 - On a board with placement dimensions, footprint moves, turns and alignments keep the driving
   and edge-to-edge dimensions: the [connected parts follow](../pcb/placement-dimensions.md#turn-and-move-that-keep-dimensions),
@@ -307,10 +309,14 @@
   `unsupported` with no `estimate`. An optional `model` input is returned separately as
   `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
-  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  per-net, per-net-class and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
+- `pcb.propose_swaps` previews pin and gate swaps within each placed part's declared
+  groups that shorten its estimated connections. It reports each saving in order and
+  the total, excluding routed pins by default. See
+  [Swap proposals](../pcb/board-ratsnest.md#swap-proposals).
 - `pcb.placement_forces` suggests, for each placed footprint, the move that makes its
   airwires shortest, read-only; **Layers → Force vectors** draws the same moves as arrows. See
   [Force vectors](../pcb/board-ratsnest.md#force-vectors).
@@ -407,7 +413,11 @@
   appear in silkscreen output. Footprints without silkscreen reference lettering show an
   editor-only label that grows with zoom up to a fixed size. Modify › Tidy Reference Text and
   `pcb.tidy_footprint_references` move default references clear of pads, other references and
-  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)).
+  the board edge ([Tidy reference text](../pcb/tidy-reference-text.md)). With several footprints
+  selected, Properties and `pcb.set_footprint_reference_settings` change or reset visibility,
+  font, height, stroke width, rotation and alignment on all of them in one undo step, keeping
+  each position and custom text
+  ([Edit the reference text of several footprints](../pcb/bulk-reference-text.md)).
 - [Preview one proposed shared reference from a placed footprint](../pcb/single-board-update.md#preview-a-reference-rename-from-the-board)
   in PCB Properties or live/headless MCP, without changing the schematic or printed text.
   Selectable Apply, positional renumbering, other fields and board-driven pin or gate swapping

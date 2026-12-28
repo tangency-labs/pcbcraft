@@ -728,22 +728,23 @@ fn browser_drags_free_and_docks_above_the_opposite_column() {
     }
 }
 
-/// Moving floating panels must leave the board count and canvas zoom controls at the same coordinates.
+/// Moving floating panels must leave the board path and canvas zoom controls at the same coordinates.
 #[test]
 fn floating_panels_do_not_reposition_board_labels_or_navigation() {
     use crate::workspace_panels::BROWSER;
     let mut h = fixture(true);
     let positions = |h: &Harness<'_, PcbApp>| {
-        let count = h
+        let path = h.state().views.active.sheet_path(&h.state().session).unwrap();
+        let heading = h
             .output()
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(t) if t.galley.text().ends_with(" footprints") => Some(t.pos),
+                egui::Shape::Text(t) if t.galley.text() == path => Some(t.pos),
                 _ => None,
             })
             .unwrap();
-        (count, h.get_by_label("Zoom in (PCB canvas)").rect())
+        (heading, h.get_by_label("Zoom in (PCB canvas)").rect())
     };
     let mut baseline = None;
     for x in [30., 820.] {

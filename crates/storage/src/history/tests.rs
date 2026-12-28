@@ -146,6 +146,16 @@ fn restore_and_export_refuse_destinations_inside_projects() {
     assert!(!legacy_output.exists());
     assert_eq!(crate::load(&folder).unwrap(), documents);
 
+    let in_store = dir.path().join("history").join("copy.pc");
+    assert_eq!(store.check_destination(&in_store).unwrap_err(), "Choose a destination outside the local history store.");
+    assert_eq!(store.restore(&id, &in_store).unwrap_err(), "Choose a destination outside the local history store.");
+    assert!(!in_store.exists());
+    assert!(store.check_destination(&folder).unwrap_err().contains("unused destination"));
+    assert_eq!(store.check_destination(&nested).unwrap_err(), refusal);
+    let unused = dir.path().join("unused");
+    assert_eq!(store.check_destination(&unused).unwrap(), fs::canonicalize(dir.path()).unwrap().join("unused"));
+    assert!(!unused.exists(), "a check writes nothing");
+
     let standalone = dir.path().join("project.pc");
     fs::write(&standalone, &archive).unwrap();
     let restored = dir.path().join("restored.pc");
