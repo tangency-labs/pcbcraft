@@ -80,6 +80,7 @@ pub fn is_read_command(id: &str) -> bool {
         no_connect::CHECK
             | erc::RUN
             | erc::REPORT
+            | erc::power_tree::POWER_TREE
             | crate::schematic::overlaps::CHECK
             | clipboard_text::LABELS
             | clipboard_text::OUTLINE
@@ -124,6 +125,7 @@ pub fn is_read_command(id: &str) -> bool {
             | board::placement_forces::PLACEMENT_FORCES
             | board::placement_report::PLACEMENT_REPORT
             | board::statistics::STATISTICS
+            | board::swap_proposal::PROPOSE_SWAPS
             | board::mass::BOARD_MASS
             | board::model_states::INSPECT_MODEL_STATES
             | board::route_length::MEASURE_ROUTES
@@ -163,6 +165,7 @@ pub fn is_read_command(id: &str) -> bool {
             | design_rules::KINDS
             | crate::rule_set::EXPORT
             | crate::rule_set::PREVIEW
+            | crate::rule_set::DIFF
             | net_classes::RESOLVE
             | nets::INSPECT_CLASSES
             | nets::FIND_CLASS_CANDIDATES
@@ -198,6 +201,8 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::GENERATE_SYMBOL_FROM_PIN_TABLE
             | sources::CHECK_LAND_PATTERN_DEVIATION
             | sources::GENERATE_LAND_PATTERN_FOOTPRINT
+            | sources::PREVIEW_BSDL
+            | sources::LAND_PATTERN_PRESETS
             | sources::PREVIEW_FOOTPRINT_REVISION
             | sources::PREVIEW_LOCAL_FOOTPRINT
             | sources::PREVIEW_LOCAL_SYMBOL

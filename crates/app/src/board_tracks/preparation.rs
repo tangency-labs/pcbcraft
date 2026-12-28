@@ -675,16 +675,17 @@ impl PcbApp {
                     if Some(input) != source {
                         return Err("route input changed before publication".into());
                     }
-                    let report = edit.loop_removal().cloned();
+                    let loop_report = edit.loop_removal().cloned();
+                    let pair_report = (command == pcbcraft_engine::board::track::ROUTE_PAIR).then(|| edit.report().cloned()).flatten();
                     let last =
                         self.session.commit_canvas_edit(edit, self.preferences.routing.post_placement_loop_removal).map_err(|e| e.to_string())?;
-                    Ok((command, report, last))
+                    Ok((command, self.session.revision(), pair_report, loop_report, last))
                 });
                 tracks.committed = None;
                 tracks.committed_paths.clear();
                 tracks.committed_move = None;
                 match result {
-                    Ok((command, report, last)) => {
+                    Ok((command, revision, pair_report, loop_report, last)) => {
                         if let Some(mut current) = source {
                             current.revision = self.session.revision();
                             let landing = route
@@ -707,7 +708,8 @@ impl PcbApp {
                         }
                         tracks.retry_route = None;
                         // A published pair or group route ends its draft; a refused one keeps it below.
-                        tracks.pair.published();
+                        let pair_report = pair_report.as_ref().and_then(|report| target.map(|board| (board, revision, report)));
+                        tracks.pair.published(pair_report);
                         tracks.bundle.published();
                         tracks.tune.published();
                         self.message = None;
@@ -715,10 +717,10 @@ impl PcbApp {
                         // with different via settings, but never carry it across edits or boards.
                         tracks.last_route = last.or_else(|| tracks.last_route.take().filter(|r| r.matches(target, self.session.revision())));
                         if matches!(command, pcbcraft_engine::ADD_TRACKS | pcbcraft_engine::RESHAPE_TRACKS) {
-                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice);
+                            self.loop_notice = loop_report.as_ref().and_then(loop_preservation_notice);
                         } else if command == "last route" {
-                            self.loop_notice = report.as_ref().and_then(loop_preservation_notice).or_else(|| {
-                                let report = report.as_ref().filter(|r| !r.changed())?;
+                            self.loop_notice = loop_report.as_ref().and_then(loop_preservation_notice).or_else(|| {
+                                let report = loop_report.as_ref().filter(|r| !r.changed())?;
                                 Some(if report.kept_vias.is_empty() {
                                     "No redundant loop found on the last route.".into()
                                 } else {

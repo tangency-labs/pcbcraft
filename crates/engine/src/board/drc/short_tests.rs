@@ -230,6 +230,7 @@ pub(crate) fn coincident_named_pads(count: usize, style: &str, opposite_side: bo
         let projection = s.project().unwrap().for_sheet(sheet).unwrap();
         let symbol = &projection.symbols()[0];
         let at = projection.terminal_position(symbol.terminals()[0]).unwrap();
+        let other = projection.terminal_position(symbol.terminals()[1]).unwrap();
         let symbol = symbol.id();
         s.apply(
             crate::PLACE_FOOTPRINT,
@@ -246,12 +247,18 @@ pub(crate) fn coincident_named_pads(count: usize, style: &str, opposite_side: bo
             )
             .unwrap();
         }
-        pins.push((sheet, at));
+        pins.push((sheet, at, other));
     }
-    for (sheet, at) in pins {
+    for (sheet, at, other) in pins {
         s.apply(
             crate::net_labels::ADD,
             &json!({"sheet":sheet.id(),"name":"LOCAL","style":style,"x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+        // The second pins overlap too; one global net keeps them from shorting pins without a net.
+        s.apply(
+            crate::net_labels::ADD,
+            &json!({"sheet":sheet.id(),"name":"COMMON","style":"global","x_nm":other.x_nm,"y_nm":other.y_nm,"expected_revision":s.revision()}),
         )
         .unwrap();
     }
@@ -282,7 +289,7 @@ fn snapshot_memberships_distinguish_equal_names_and_report_all_conflicting_nets(
 fn same_net_and_separate_copper_layers_do_not_report_shorts() {
     for (style, opposite_side) in [("global", false), ("local", true)] {
         let mut s = coincident_named_pads(2, style, opposite_side);
-        let netted: Vec<_> = view(&s).footprints().flat_map(|f| f.pads).filter(|pad| pad.net.is_some()).collect();
+        let netted: Vec<_> = view(&s).footprints().flat_map(|f| f.pads).filter(|pad| pad.net.is_some() && pad.number.as_str() == "1").collect();
         assert_eq!(netted.len(), 2);
         assert_eq!(netted[0].center, netted[1].center, "the control must test actual geometric overlap");
         assert!(shorts(&s, 0).is_empty());
@@ -290,4 +297,55 @@ fn same_net_and_separate_copper_layers_do_not_report_shorts() {
         s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
         assert!(shorts(&s, 0).is_empty());
     }
+}
+
+/// A pin without a net is apart from every net and every other such pin, as DRC sees it after an
+/// accepted schematic change left copper on its pad: a track joining it to a net, or joining
+/// two pins without a net, is a short, while a track on one such pad alone is not.
+#[test]
+fn copper_joining_a_pin_without_a_net_reports_a_short() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    for index in 0..2 {
+        let x_nm = index * 10_000_000;
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"board":board,"sheet":sheet.id(),"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+            "x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let first = s.project().unwrap().symbols()[0].terminals()[0];
+    let at = s.project().unwrap().terminal_position(first).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":"A","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()})).unwrap();
+    let mut pads: Vec<Vec<_>> = view(&s).footprints().map(|f| f.pads.iter().map(|pad| (pad.center, pad.net.is_some())).collect()).collect();
+    pads.sort_by_key(|footprint| !footprint.iter().any(|pad| pad.1));
+    let (netted, free) = (pads[0].iter().find(|pad| pad.1).unwrap().0, pads[1][0].0);
+    assert!(!pads[1][0].1 && !pads[1][1].1, "the second resistor has no nets");
+    assert!(shorts(&s, 0).is_empty());
+    let front = copper_layers(&s)[0];
+    let below = |at: Point| Point { x_nm: at.x_nm, y_nm: at.y_nm + 3_000_000 };
+    s.apply(ADD_TRACKS, &json!({"board":board,"layer":front,"width_nm":200_000,"points":[free,below(free)],"expected_revision":s.revision()}))
+        .unwrap();
+    assert!(shorts(&s, 0).is_empty(), "copper on one pin without a net joins nothing");
+    s.apply("edit.undo", &json!({})).unwrap();
+    let route = [netted, below(netted), below(free), free];
+    s.apply(ADD_TRACKS, &json!({"board":board,"layer":front,"width_nm":200_000,"points":route,"expected_revision":s.revision()})).unwrap();
+    let violations = shorts(&s, 0);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert_eq!(violations[0].nets.len(), 1);
+    assert!(violations[0].message.contains("(no net)"), "{}", violations[0].message);
+    s.apply("edit.undo", &json!({})).unwrap();
+    let (a, b) = (pads[1][0].0, pads[1][1].0);
+    let route = [a, below(a), below(b), b];
+    s.apply(ADD_TRACKS, &json!({"board":board,"layer":front,"width_nm":200_000,"points":route,"expected_revision":s.revision()})).unwrap();
+    let violations = shorts(&s, 0);
+    assert_eq!(violations.len(), 1, "{violations:#?}");
+    assert!(violations[0].nets.is_empty());
+    assert_eq!(violations[0].message.matches("(no net)").count(), 2, "{}", violations[0].message);
 }
