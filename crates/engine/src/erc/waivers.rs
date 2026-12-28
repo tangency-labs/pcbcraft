@@ -284,8 +284,9 @@ impl Session {
             ));
         }
         let mut screen = Screen { probe: Some(&finding), ..Screen::default() };
+        let severities = super::Severities { lone_global_label: super::Severity::Warning };
         for rule in super::rules() {
-            rule.screened(project, self.revision(), &mut screen);
+            rule.screened(project, self.revision(), &severities, &mut screen);
         }
         let Some(circuit) = screen.circuit else {
             let hint = if finding.sheet.is_none() && finding.key.starts_with("bus_") { " A bus finding also needs its sheet." } else { "" };
