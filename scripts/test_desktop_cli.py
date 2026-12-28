@@ -52,19 +52,28 @@ spctl() { exit 1; }
 
 
 class AppImageTests(unittest.TestCase):
-    def stage(self, tmp):
+    def stage(self, tmp, arch="x86_64"):
         """Stage the Linux AppDir with the packer and the image runs replaced by recorders."""
         package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["package_appimage"]
         work = Path(tmp)
-        resources, artifacts, portable = work / "resources", work / "artifacts", work / "pcbcraft-1-linux-x86_64"
+        resources, artifacts, portable = work / "resources", work / "artifacts", work / f"pcbcraft-1-linux-{arch}"
         for folder in (resources, artifacts, portable):
             folder.mkdir()
         for program in ("pcbcraft", "pcbcraft-cli"):
             (portable / program).touch()
-        stubs = dict(command=Mock(return_value="pcbcraft-cli 1\n"), dependency_notices=Mock(return_value=""), subprocess=Mock())
+        target = f"{arch}-unknown-linux-gnu"
+        stubs = dict(command=Mock(return_value="pcbcraft-cli 1\n"), dependency_notices=Mock(return_value=f"Notices for {target}"), subprocess=Mock())
         with patch.dict(package.__globals__, stubs):
-            package(work, artifacts, resources, portable, work / "pcbcraft-appimage", "1")
+            package(work, artifacts, resources, portable, work / "pcbcraft-appimage", "1", target)
+        stubs["dependency_notices"].assert_called_once_with(target, ("pcbcraft", "pcbcraft-cli", "pcbcraft-appimage"))
         return work / "PCBcraft.AppDir", stubs["command"]
+
+    def test_appdir_includes_notices_for_its_target(self):
+        for arch in ("x86_64", "aarch64"):
+            with self.subTest(arch=arch), tempfile.TemporaryDirectory() as tmp:
+                appdir, _ = self.stage(tmp, arch)
+                notice = appdir / "usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt"
+                self.assertEqual(notice.read_text(encoding="utf-8"), f"Notices for {arch}-unknown-linux-gnu")
 
     def test_appdir_carries_themed_icons_for_desktop_integration(self):
         with tempfile.TemporaryDirectory() as tmp:
