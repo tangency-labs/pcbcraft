@@ -38,6 +38,11 @@ const trial = (imports, number, phases = {}) => ({board: 'distinct', imports, tr
 test('arguments are checked before a run starts', () => {
     const base = ['--chrome', 'chrome', '--dist', 'dist/web', '--machine', 'desk', '--out', 'r.json', '--board', 'distinct=a.json'];
     const options = parseArgs([...base, '--imports=2,8', '--trials', '3', '--chrome-arg=--use-angle=swiftshader']);
+    // The profile is the run's own empty folder: the report could not show another one.
+    for (const profile of ['--user-data-dir=/home/me/profile', '--user-data-dir', '-user-data-dir=/home/me/profile', '--USER-DATA-DIR=x']) {
+        assert.throws(() => parseArgs([...base, `--chrome-arg=${profile}`]), /--chrome-arg cannot set --user-data-dir/);
+    }
+    assert.deepEqual(parseArgs([...base, '--chrome-arg=--user-data-directory-like=x']).chromeArgs, ['--user-data-directory-like=x']);
     assert.deepEqual([options.imports, options.trials, options.chromeArgs], [[2, 8], 3, ['--use-angle=swiftshader']]);
     assert.deepEqual(options.boards, [{name: 'distinct', file: 'a.json'}]);
     assert.deepEqual(parseArgs(base).imports, [2, 4, 8]);
@@ -136,6 +141,8 @@ test('a server that cannot listen rejects, and closing it does not wait for an u
     // A request whose body never finishes keeps its connection busy after the answer is sent.
     await writeFile(path.join(dist, 'index.html'), 'page');
     const server = await serve(dist);
+    // Closed here too, so a failure before the close below leaves nothing listening.
+    t.after(() => server.close());
     const client = connect(Number(new URL(server.url).port), '127.0.0.1');
     t.after(() => client.destroy());
     client.write('POST /index.html HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nx');
@@ -558,9 +565,9 @@ test('the browser is found once the way it is started, and the links to the fold
     const options = (extra = {}) => ({dist: path.join(top, 'served'), out: path.join(top, 'r.json'), imports: [2], trials: 1, screenshots: path.join(top, 'pictures'),
         chrome: 'chromium', boards: [{name: 'a', file: path.join(top, 'a.json')}], ...extra});
     // A bare name is the first program of that name on the search path, and that is what starts.
-    assert.equal((await locate(options(), search)).chrome, path.join(bin, 'chromium'));
-    assert.equal((await locate(options({chrome: path.join(top, 'kept', 'chrome')}), search)).chrome, path.join(top, 'kept', 'chrome'));
-    assert.equal((await locate(options({chrome: path.join(top, 'not', 'there')}), search)).chrome, path.join(top, 'not', 'there'));
+    assert.equal((await locate(options(), {PATH: search})).chrome, path.join(bin, 'chromium'));
+    assert.equal((await locate(options({chrome: path.join(top, 'kept', 'chrome')}), {PATH: search})).chrome, path.join(top, 'kept', 'chrome'));
+    assert.equal((await locate(options({chrome: path.join(top, 'not', 'there')}), {PATH: search})).chrome, path.join(top, 'not', 'there'));
     const refused = [
         [{out: path.join(bin, 'chromium')}, /--out .* is also the --chrome program/],
         [{markdown: path.join(top, 'kept', 'chrome')}, /--markdown .* is also the --chrome program/],
@@ -571,7 +578,37 @@ test('the browser is found once the way it is started, and the links to the fold
         [{out: path.join(top, 'PICTURES')}, /--out .* is also the --screenshots folder/],
         [{screenshots: path.join(top, 'new'), out: path.join(top, 'new')}, /--out .* is also the --screenshots folder/],
     ];
-    for (const [extra, message] of refused) await assert.rejects(locate(options(extra), search), message, JSON.stringify(extra));
+    for (const [extra, message] of refused) await assert.rejects(locate(options(extra), {PATH: search}), message, JSON.stringify(extra));
+    // A folder of the search path is used as written: `..` after a link leaves the link's target.
+    await mkdir(path.join(top, 'kept', 'deep'));
+    await symlink(path.join(top, 'kept', 'deep'), path.join(top, 'alias'));
+    await writeFile(path.join(top, 'chrome'), 'another program', {mode: 0o755});
+    const through = `${top}/alias/..`;
+    assert.equal((await locate(options({chrome: 'chrome'}), {PATH: through})).chrome, `${through}/chrome`);
+    await assert.rejects(locate(options({chrome: 'chrome', out: path.join(top, 'kept', 'chrome')}), {PATH: through}), /--out .* is also the --chrome program/);
+    await locate(options({chrome: 'chrome', out: path.join(top, 'chrome')}), {PATH: through});
+    // Only `/` separates folders here: a name with a backslash is still a bare name.
+    if (path.sep === '/') {
+        await writeFile(path.join(bin, 'chro\\me'), 'program', {mode: 0o755});
+        assert.equal((await locate(options({chrome: 'chro\\me'}), {PATH: search})).chrome, `${bin}/chro\\me`);
+        await assert.rejects(locate(options({chrome: 'chro\\me', out: path.join(bin, 'chro\\me')}), {PATH: search}), /--out .* is also the --chrome program/);
+    }
+    // No search path at all is the system's default one, as it is for the start. An empty one,
+    // or an empty folder name in it, is the current folder, written as `./`.
+    if (path.sep === '/') {
+        const here = process.cwd();
+        process.chdir(bin);
+        try {
+            assert.equal((await locate(options({chrome: 'sh'}), {})).chrome, '/usr/bin/sh');
+            await assert.rejects(locate(options(), {}), /--chrome chromium is not on PATH/);
+            assert.equal((await locate(options(), {PATH: ''})).chrome, './chromium');
+            assert.equal((await locate(options(), {PATH: `${plain}::${top}`})).chrome, './chromium');
+            await assert.rejects(locate(options({chrome: 'sh'}), {PATH: ''}), /--chrome sh is not on PATH/);
+            await assert.rejects(locate(options({out: path.join(bin, 'chromium')}), {PATH: ''}), /--out .* is also the --chrome program/);
+        } finally {
+            process.chdir(here);
+        }
+    }
     assert.deepEqual([await readlink(path.join(top, 'served')), await readlink(path.join(top, 'pictures')), await readlink(path.join(bin, 'chromium'))],
         [dist, shots, path.join(top, 'kept', 'chrome')]);
 });

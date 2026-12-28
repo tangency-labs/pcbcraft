@@ -1145,6 +1145,11 @@ the machine needs, and record them: they are saved in the report. Every trial
 uses a new browser context, and the limits take turns inside each repetition
 so that drift in the machine's load reaches all of them.
 
+Each run uses its own empty profile folder and removes it. `--chrome-arg`
+cannot set `--user-data-dir`, in any spelling Chrome reads (one or two dashes,
+any letter case): the script refuses it before Chrome starts, so the arguments
+in the report are all that was passed besides that folder.
+
 | Phase | What the trial does |
 | --- | --- |
 | `cold` | Opens the board from the start page and chooses **3D render** with an empty mesh cache, dragging the view in circles until the board is populated |

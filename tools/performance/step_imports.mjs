@@ -71,6 +71,7 @@ export function parseArgs(argv) {
     }
     for (const key of ['chrome', 'dist', 'machine', 'out']) if (!options[key]?.trim()) fail(`--${key} is required`);
     if (!options.boards.length) fail('at least one --board is required');
+    if (options.chromeArgs.some(arg => /^--?user-data-dir(=|$)/i.test(arg))) fail('--chrome-arg cannot set --user-data-dir: each run uses its own empty profile');
     if (!Number.isInteger(options.trials) || options.trials < 1 || options.trials > 50) fail('--trials must be 1 to 50');
     if (!options.imports.length || options.imports.some(n => !Number.isInteger(n) || n < 1 || n > 8)) fail('--imports takes limits from 1 to 8');
     // Node runs a timer longer than 2147483647 ms after 1 ms.
@@ -733,11 +734,14 @@ async function reached(file) {
 }
 
 /// The program a bare `name` starts: the first file of that name that can be run in the
-/// folders of `lookup`, as the system looks it up. An empty folder name is the current folder.
+/// folders of `lookup`, as the system looks it up. An empty folder name, or an empty
+/// `lookup`, is the current folder; no `lookup` at all is the system's default folders.
 /// shortcut: no Windows extension list, add it when the benchmark runs there.
 async function onPath(name, lookup) {
-    for (const folder of (lookup ?? '').split(path.delimiter)) {
-        const file = path.join(folder || '.', name);
+    // Node starts a program with this default when the environment has no PATH.
+    for (const folder of (lookup ?? '/usr/bin:/bin').split(path.delimiter)) {
+        // Not joined: that would apply `..` before the file system follows a link.
+        const file = `${folder || '.'}${path.sep}${name}`;
         if (await access(file, constants.X_OK).then(() => stat(file)).then(info => info.isFile(), () => false)) return file;
     }
     fail(`--chrome ${name} is not on PATH`);
@@ -764,7 +768,7 @@ const same = (a, b) => a.name === b.name || (a.disk !== null && a.disk === b.dis
 /// each link on the way and the file they lead to; a report at the place of a picture; and
 /// any path that cannot be examined. Two names are one place as `entry` defines it. A report and a picture
 /// are checked as the entry they replace, the screenshot folder as what its path leads to.
-export async function locate(options, lookup = process.env.PATH) {
+export async function locate(options, env = process.env) {
     const dist = await realpath(options.dist);
     const inside = file => file === dist || file.startsWith(dist + path.sep);
     const refuse = (flag, given, file) => {
@@ -790,7 +794,7 @@ export async function locate(options, lookup = process.env.PATH) {
     }
     if (options.clicks) await reserve('--clicks', options.clicks, 'the --clicks file');
     // A bare name is looked up once, here: the program that is reserved is the one that starts.
-    const chrome = options.chrome && !/[\\/]/.test(options.chrome) ? await onPath(options.chrome, lookup) : options.chrome;
+    const chrome = options.chrome && !(path.sep === '/' ? options.chrome.includes('/') : /[\\/]/.test(options.chrome)) ? await onPath(options.chrome, env.PATH) : options.chrome;
     if (chrome) await reserve('--chrome', chrome, 'the --chrome program');
     // A report at a link that stands for a folder leaves a file where the next run needs the folder.
     await reserve('--dist', options.dist, 'the --dist folder');
