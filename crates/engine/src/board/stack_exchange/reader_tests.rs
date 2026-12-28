@@ -940,7 +940,7 @@ fn mixed_copper_round_trips_and_changed_stacks_report_cleared_fields() {
     stack["strata"][0]["thickness_basis"] = json!("nominal");
     stack["declared_minimum_thickness_nm"] = json!(1_110_020);
     for mask in ["front_solder_mask", "back_solder_mask"] {
-        stack[mask] = json!({"thickness_nm": 25_000});
+        stack[mask] = json!({"thickness_nm": 25_000, "dk_millionths": 3_800_000});
     }
     let (setup, _) = candidate_from_setup(Some(base), value).unwrap();
     let exported = export(&setup, "2026-01-01T00:00:00Z").unwrap();
