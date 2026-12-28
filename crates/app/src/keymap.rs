@@ -52,6 +52,9 @@ pub const VIEW_SWITCH_UNITS: &str = "view.switch_units";
 pub const VIEW_GRID_FINER: &str = "view.grid_finer";
 pub const VIEW_GRID_COARSER: &str = "view.grid_coarser";
 pub const VIEW_HIGHLIGHT_NET: &str = "view.highlight_net";
+pub const VIEW_PAN_MODE: &str = "view.pan_mode";
+pub const VIEW_ORBIT_MODE: &str = "view.orbit_mode";
+pub const VIEW_ZOOM_MODE: &str = "view.zoom_mode";
 
 // Schematic
 pub const SCHEMATIC_ADD_SYMBOL: &str = "schematic.add_symbol";
@@ -93,12 +96,17 @@ pub const BOARD_ROTATE_CW: &str = "board.rotate_cw";
 pub const BOARD_FLIP: &str = "board.flip";
 pub const BOARD_SELECT_CONNECTED: &str = "board.select_connected";
 pub const BOARD_DRAG_TRACK: &str = "board.drag_track";
+pub const BOARD_TOGGLE_LOOP_REMOVAL: &str = "board.toggle_loop_removal";
 /// Switch between an angle and a step sideways while routing a differential pair.
 pub const BOARD_ROUTE_OFFSET: &str = "board.route_offset";
 /// Make the corner radius larger while routing.
 pub const BOARD_RADIUS_UP: &str = "board.corner_radius_up";
 /// Make the corner radius smaller while routing; below half the track width the corners are sharp.
 pub const BOARD_RADIUS_DOWN: &str = "board.corner_radius_down";
+/// Make the gap between the tracks of a group larger while routing.
+pub const BOARD_GAP_UP: &str = "board.group_gap_up";
+/// Make the gap between the tracks of a group smaller while routing, down to the clearance.
+pub const BOARD_GAP_DOWN: &str = "board.group_gap_down";
 /// Switch between 45° and 90° corners while routing.
 pub const BOARD_ROUTE_CORNERS: &str = "board.route_corners";
 pub const BOARD_VIEW_PRESET_ALL: &str = "board.view_preset_all";
@@ -325,12 +333,15 @@ const fn read_only(id: &'static str, section: &'static str, label: &'static str,
 /// Actions whose default shortcut came after users could save their own, with the scope it applies
 /// in. On load, a saved shortcut of another action that uses such a default keeps it, and the newer
 /// action starts unbound until the chord is free again.
-const NEWER_DEFAULTS: [(&str, Scope); 7] = [
+const NEWER_DEFAULTS: [(&str, Scope); 10] = [
+    (BOARD_TOGGLE_LOOP_REMOVAL, Scope::Board),
     (BOARD_ROUTE_PAIR, Scope::Board),
     (BOARD_ROUTE_GROUP, Scope::Board),
     (BOARD_ROUTE_OFFSET, Scope::Board),
     (BOARD_RADIUS_UP, Scope::Board),
     (BOARD_RADIUS_DOWN, Scope::Board),
+    (BOARD_GAP_UP, Scope::Board),
+    (BOARD_GAP_DOWN, Scope::Board),
     (BOARD_ROUTE_CORNERS, Scope::Board),
     (SCHEMATIC_FIND_REPLACE, Scope::Schematic),
 ];
@@ -359,6 +370,9 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(VIEW_GRID_FINER, "View", "Finer grid", &["N"], Scope::Everywhere),
     spec(VIEW_GRID_COARSER, "View", "Coarser grid", &["Shift+N"], Scope::Everywhere),
     spec(VIEW_HIGHLIGHT_NET, "View", "Highlight net", &["Backtick"], Scope::Everywhere),
+    spec(VIEW_PAN_MODE, "View", "Pan Mode", &[], Scope::Everywhere),
+    spec(VIEW_ORBIT_MODE, "View", "Orbit Mode", &[], Scope::Everywhere),
+    spec(VIEW_ZOOM_MODE, "View", "Zoom Mode", &[], Scope::Everywhere),
     // Schematic
     spec(SCHEMATIC_ADD_SYMBOL, "Schematic", "Add symbol", &["A"], Scope::Schematic),
     spec(SCHEMATIC_ADD_POWER, "Schematic", "Place power/ground", &["P"], Scope::Schematic),
@@ -396,9 +410,13 @@ pub const SHORTCUTS: &[ShortcutSpec] = &[
     spec(BOARD_FLIP, "Board", "Flip", &["F"], Scope::Board),
     spec(BOARD_SELECT_CONNECTED, "Board", "Select connected copper", &["U"], Scope::Board),
     spec(BOARD_DRAG_TRACK, "Board", "Drag track segment", &["D"], Scope::Board),
+    spec(BOARD_TOGGLE_LOOP_REMOVAL, "Board", "Toggle automatic loop removal while routing", &["Shift+D"], Scope::Board),
     spec(BOARD_ROUTE_OFFSET, "Board", "Turn or step sideways while routing", &["O"], Scope::Board),
     spec(BOARD_RADIUS_UP, "Board", "Larger corner radius while routing", &["Period"], Scope::Board),
     spec(BOARD_RADIUS_DOWN, "Board", "Smaller corner radius while routing", &["Comma"], Scope::Board),
+    // Alt keeps these on the same keys in layouts where Shift turns the period into another character.
+    spec(BOARD_GAP_UP, "Board", "Larger track gap while routing a group", &["Alt+Period"], Scope::Board),
+    spec(BOARD_GAP_DOWN, "Board", "Smaller track gap while routing a group", &["Alt+Comma"], Scope::Board),
     spec(BOARD_ROUTE_CORNERS, "Board", "Switch 45° and 90° corners while routing", &["Ctrl+Slash"], Scope::Board),
     spec(BOARD_VIEW_PRESET_ALL, "Board", "View preset: all layers", &[], Scope::Board),
     spec(BOARD_VIEW_PRESET_TOP, "Board", "View preset: top side", &[], Scope::Board),
@@ -1109,6 +1127,48 @@ impl Keymap {
         ctx.input_mut(|input| self.consume_with(input, id, ConsumeOptions::new(ignore)))
     }
 
+    /// Consume the first pressed key event matching any action in `ids`, returning
+    /// `(index_in_ids, repeat)` so toggle commands can suppress OS key repeats.
+    pub(crate) fn consume_any_with_repeat(&self, input: &mut egui::InputState, ids: &[&str]) -> Option<(usize, bool)> {
+        self.consume_any_with_repeat_on(input, ids, WINDOWS)
+    }
+
+    fn consume_any_with_repeat_on(&self, input: &mut egui::InputState, ids: &[&str], windows: bool) -> Option<(usize, bool)> {
+        let mut altgr = altgr_at_start(input);
+        let mut matched = None;
+        for (index, event) in input.events.iter().enumerate() {
+            let egui::Event::Key { key, pressed, repeat, modifiers, .. } = event else {
+                continue;
+            };
+            if *key == egui::Key::AltRight {
+                altgr = *pressed;
+            }
+            // A consumed AltRight transition stays behind as a repeat event (see below).
+            if !*pressed || (*repeat && *key == egui::Key::AltRight) {
+                continue;
+            }
+            let raw = *modifiers;
+            if suppress_altgr_key(*key, raw, altgr, windows) {
+                continue;
+            }
+            let normalized = if Modifier::of(*key).is_some() { raw } else { with_altgr(raw, altgr, windows) };
+            let chord_key = ChordKey { key: *key, pressed: true, repeat: *repeat, raw, modifiers: normalized };
+            if let Some(id_index) = ids.iter().position(|id| self.matches_chord_key(id, chord_key)) {
+                matched = Some((index, id_index, *repeat));
+                break;
+            }
+        }
+        let (event_index, id_index, repeat) = matched?;
+        // Keep an AltRight transition as a repeat event, as `consume_with` does, so later scans
+        // keep the AltGr history of earlier keys.
+        if let Some(egui::Event::Key { key: egui::Key::AltRight, repeat: kept, .. }) = input.events.get_mut(event_index) {
+            *kept = true;
+        } else {
+            input.events.remove(event_index);
+        }
+        Some((id_index, repeat))
+    }
+
     /// Consume the first pressed key event matching `id` in `input`.
     pub fn consume_in_input(&self, input: &mut egui::InputState, id: &str) -> bool {
         self.consume_with(input, id, ConsumeOptions::new(&[]))
@@ -1152,7 +1212,7 @@ impl Keymap {
     /// (so a macOS `Ctrl+Cmd` press never bypasses) is also tried with `Ctrl` stripped, always in
     /// [`MatchMode::Logical`] whatever `options.mode` is; that retry is skipped when the full
     /// chord is reserved, held exactly by a clashing action, or accepted by another clashing
-    /// action ([`Self::claimed_by_other`]). Only the matched event is touched: an
+    /// action ([`Self::claimed_by_other`]) while `id` is not bound to exactly the stripped chord. Only the matched event is touched: an
     /// `AltRight` transition is kept and marked as a repeat (so later scans keep its AltGr
     /// history) instead of being removed.
     fn consume_with(&self, input: &mut egui::InputState, id: &str, options: ConsumeOptions<'_>) -> bool {
@@ -1186,15 +1246,17 @@ impl Keymap {
             }
             if ctrl_bypass && normalized.ctrl && !normalized.mac_cmd {
                 let full_chord = key_name(*key, normalized);
+                let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
+                // Alt+Comma with Ctrl held is nearer to an Alt+Comma binding than to a Ctrl+Comma one,
+                // which would have to ignore Alt.
+                let exact = || self.matches_key_event_with(id, *key, stripped, MatchMode::Exact, ignore, mac);
                 if !is_reserved(&full_chord)
                     && !self.has_clashing_exact_binding(id, &full_chord, ignore)
-                    && !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32"))
+                    && (exact() || !self.claimed_by_other(id, *key, normalized, ignore, mac, cfg!(target_arch = "wasm32")))
+                    && self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac)
                 {
-                    let stripped = egui::Modifiers { ctrl: false, command: false, ..normalized };
-                    if self.matches_key_event_with(id, *key, stripped, MatchMode::Logical, ignore, mac) {
-                        matched_index = Some(index);
-                        break;
-                    }
+                    matched_index = Some(index);
+                    break;
                 }
             }
         }
@@ -3526,6 +3588,20 @@ mod tests {
         assert_eq!(km.keys(BOARD_PREV_LAYER), vec!["Minus"]);
     }
 
+    /// A newly introduced default must yield to saved bindings in overlapping scopes.
+    #[test]
+    fn loop_toggle_preserves_saved_shortcuts_in_overlapping_scopes() {
+        for id in [BOARD_FLIP, FILE_PREFERENCES] {
+            let saved = Keymap::load(&json!({(id): "Shift+D"}));
+            let loaded = Keymap::load(&saved.prefs());
+            assert_eq!(loaded.keys(id), ["Shift+D"]);
+            assert!(loaded.display_or_empty(BOARD_TOGGLE_LOOP_REMOVAL).is_empty());
+        }
+        for saved in [json!({}), json!({SCHEMATIC_MOVE: "Shift+D"})] {
+            assert_eq!(Keymap::load(&saved).keys(BOARD_TOGGLE_LOOP_REMOVAL), ["Shift+D"]);
+        }
+    }
+
     /// Pair shortcuts leave pre-existing board and schematic assignments intact across reloads.
     #[test]
     fn pair_defaults_preserve_saved_keys() {
@@ -3666,6 +3742,12 @@ mod tests {
         assert!(alone.consume_in_input_on(&mut input, BOARD_BACK_LAYER, false, true, &[]), "unclaimed Ctrl+Shift+J still bypasses");
         let mut input = input_with(vec![pressed(egui::Key::PageUp, CTRL)]);
         assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_FRONT_LAYER, false, true, &[]));
+        // Preferences on Ctrl+Comma would also accept extra Alt, but Alt+Comma is bound exactly.
+        let ctrl_alt = egui::Modifiers { alt: true, ..CTRL };
+        let mut input = input_with(vec![pressed(egui::Key::Comma, ctrl_alt)]);
+        assert!(Keymap::default().consume_in_input_on(&mut input, BOARD_GAP_DOWN, false, true, &[]));
+        let mut input = input_with(vec![pressed(egui::Key::Comma, CTRL)]);
+        assert!(!Keymap::default().consume_in_input_on(&mut input, BOARD_RADIUS_DOWN, false, true, &[]), "Ctrl+Comma stays with Preferences");
     }
 
     #[test]
@@ -3684,6 +3766,53 @@ mod tests {
         assert!(!keys[1].pressed);
         assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
         assert!(!km.matches_with_mode_on(SCHEMATIC_DRAW_WIRE, &input, MatchMode::Logical, true));
+    }
+
+    #[test]
+    fn nav_mode_leaves_windows_altgr_chords_unconsumed_even_with_raw_ctrl_alt() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_PAN_MODE, "Ctrl+Alt+F9", true), Ok(()));
+        let ctrl_alt = egui::Modifiers::CTRL | egui::Modifiers::ALT | egui::Modifiers::COMMAND;
+        for already_down in [true, false] {
+            let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+            if already_down {
+                input.keys_down.insert(egui::Key::AltRight);
+            } else {
+                input.events.insert(0, pressed(egui::Key::AltRight, egui::Modifiers::NONE));
+            }
+            let events = input.events.clone();
+            assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+            assert_eq!(input.events, events);
+        }
+
+        let mut input = input_with(vec![pressed(egui::Key::F9, ctrl_alt)]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((0, false)));
+        assert!(input.events.is_empty());
+    }
+
+    #[test]
+    fn nav_mode_toggle_on_altright_keeps_altgr_history_and_reports_repeats() {
+        let ids = [VIEW_PAN_MODE, VIEW_ORBIT_MODE, VIEW_ZOOM_MODE];
+        let mut km = Keymap::default();
+        assert_eq!(km.bind(VIEW_ZOOM_MODE, "Alt", true), Ok(()));
+        assert_eq!(km.bind(SCHEMATIC_ADD_TEXT, "Ctrl+Alt+Q", false), Ok(()));
+        let mut input = input_with(vec![pressed(egui::Key::Q, egui::Modifiers::NONE), pressed(egui::Key::AltRight, egui::Modifiers::NONE)]);
+        input.keys_down.insert(egui::Key::AltRight);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), Some((2, false)));
+        // The transition stays for history but can never toggle again.
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, true), None);
+        let keys = chord_keys_on(&input, true);
+        assert_eq!(keys.len(), 2);
+        assert_eq!(key_name(keys[0].key, keys[0].modifiers), "Q", "the earlier Q stays plain");
+        assert!(!km.consume_in_input_on(&mut input, SCHEMATIC_ADD_TEXT, true, false, &[]));
+
+        assert_eq!(km.bind(VIEW_PAN_MODE, "E", true), Ok(()));
+        let repeated =
+            egui::Event::Key { key: egui::Key::E, physical_key: Some(egui::Key::E), pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        let mut input = input_with(vec![repeated]);
+        assert_eq!(km.consume_any_with_repeat_on(&mut input, &ids, false), Some((0, true)));
+        assert!(input.events.is_empty(), "a matched non-modifier key is removed");
     }
 
     #[test]

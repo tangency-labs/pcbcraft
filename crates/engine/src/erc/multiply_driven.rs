@@ -35,10 +35,10 @@ pub struct Report {
 }
 
 #[derive(Clone)]
-pub(super) struct Contention {
-    pub(super) severity: ConflictSeverity,
-    pub(super) pairs: Vec<String>,
-    pub(super) involved: [bool; ConnectionKind::COUNT],
+struct Contention {
+    severity: ConflictSeverity,
+    pairs: Vec<String>,
+    involved: [bool; ConnectionKind::COUNT],
 }
 
 fn contention(table: &ConflictTable, pins: impl Iterator<Item = ElectricalType>) -> Option<Contention> {
@@ -46,10 +46,6 @@ fn contention(table: &ConflictTable, pins: impl Iterator<Item = ElectricalType>)
     for kind in pins.filter(|&kind| is_driver(kind)) {
         counts[ConnectionKind::Pin(kind).index()] += 1;
     }
-    from_counts(table, &counts)
-}
-
-pub(super) fn from_counts(table: &ConflictTable, counts: &[usize; ConnectionKind::COUNT]) -> Option<Contention> {
     let mut conflict = Contention { severity: ConflictSeverity::Ok, pairs: Vec::new(), involved: [false; ConnectionKind::COUNT] };
     for (a, &count) in counts.iter().enumerate() {
         if count == 0 {
@@ -86,11 +82,11 @@ pub(crate) fn screen(project: &Project, revision: u64, screen: &mut Screen) -> R
         net_pins::NetScope::All,
         screen,
         |pins| {
-            let conflict = contention(&table, pins.values().map(|pin| pin.electrical_type))?;
+            let conflict = contention(&table, pins.values().filter_map(net_pins::LogicalPin::component_type))?;
             let error = conflict.severity == ConflictSeverity::Error;
             Some((conflict, error))
         },
-        |conflict, kind| conflict.involved[ConnectionKind::Pin(kind).index()],
+        |conflict, pin| pin.component_type().is_some_and(|kind| conflict.involved[ConnectionKind::Pin(kind).index()]),
         |conflict, net| Finding {
             key: net.key,
             rule: RULE_ID,

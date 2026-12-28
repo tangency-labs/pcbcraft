@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+cavalier_contours = "=0.9.0"
 pcbcraft-units = { workspace = true }
 pcbcraft-text = { workspace = true }
 solidcraft-ui-kit = { workspace = true }

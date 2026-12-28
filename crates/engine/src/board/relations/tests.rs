@@ -410,6 +410,23 @@ fn a_format_relations_select_board_96_and_reopen() {
     assert_eq!(listed[0]["id"], id);
     assert_eq!(bytes(&reopened), docs);
 
+    // A drill limit takes precedence without dropping the reference dimension.
+    let target = reopened.project().unwrap().board_target().unwrap().board;
+    let limits = crate::board::rules::Values { min_non_plated_drill_nm: 300_000, ..Default::default() };
+    let params = crate::board::rules::set_rules_params(target, reopened.revision(), Some(limits));
+    reopened.apply(crate::board::rules::SET_RULES, &params).unwrap();
+    let combined = bytes(&reopened);
+    let mut mixed: Value = serde_json::from_slice(&combined[&path]).unwrap();
+    assert_eq!(mixed["format"], "pcbcraft-board/98");
+    assert_eq!(mixed["relations"], board["relations"]);
+    assert_eq!(crate::persistence::encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
+    mixed["format"] = json!(crate::persistence::RELATIONS_BOARD_FORMAT);
+    let mut mislabeled = combined;
+    mislabeled.insert(path.clone(), serde_json::to_vec(&mixed).unwrap());
+    assert!(decode_documents(&mislabeled).unwrap_err().contains("drill and slot limits require pcbcraft-board/98"));
+    reopened.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(bytes(&reopened), docs);
+
     // Isolate header dispatch from geometry and setup. Check semantic and structural witness
     // failures, including a supported-header control for each invalid payload.
     let mut out_of_bounds = board["relations"].clone();
@@ -566,7 +583,7 @@ fn a_format_early_relation_headers_follow_the_one_switch() {
         let bare = edited(&plain, &|board| board["format"] = json!(RELATIONS_BOARD_FORMAT));
         assert_eq!(decode(&bare).unwrap_err(), format!("{path}: board format 96 requires a relations record"));
         for newer in [&docs, &plain] {
-            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/98"));
+            let raised = edited(newer, &|board| board["format"] = json!("pcbcraft-board/102"));
             assert!(decode(&raised).unwrap_err().contains("newer"));
         }
         // The waiver format keeps reference dimensions, and is written ahead of format 96.
@@ -2032,7 +2049,10 @@ fn a_eco_compat_exact_base_command_contracts() {
     // Assembly is absent from the frozen base. Check both current output contracts directly.
     let assembly = &current["commands"][crate::EXPORT_ASSEMBLY]["params"]["properties"];
     let fabrication = &current["commands"][board::fabrication::EXPORT_FABRICATION]["params"]["properties"];
-    assert_eq!(assembly.get("configuration").unwrap(), fabrication.get("configuration").unwrap());
+    let mut single_board = fabrication["configuration"].clone();
+    let fields = single_board["oneOf"][1]["properties"].as_object_mut().unwrap();
+    assert_eq!(fields.remove("panel"), Some(board::panel::schema()));
+    assert_eq!(assembly["configuration"], single_board);
     for (name, prior) in base["commands"].as_object().unwrap() {
         let mut now = current["commands"][name].clone();
         without_graphics(&mut now);
@@ -2043,7 +2063,20 @@ fn a_eco_compat_exact_base_command_contracts() {
             assert!(params.remove("then").is_some());
         }
         let props = now["params"]["properties"].as_object_mut().unwrap();
+        // Optional choices for pins that land on other pins or on another net (#967).
+        if let Some(connect_pins) = props.remove("connect_pins") {
+            assert_eq!(connect_pins, json!({"type": "boolean", "default": true}), "{name}");
+            assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
+        }
         match name.as_str() {
+            crate::nets::intent::SET => {
+                let fields = props["intent"]["properties"].as_object_mut().unwrap();
+                for (field, unit) in [("maximum_continuous_current", "A"), ("allowed_temperature_rise", "K")] {
+                    let mut quantity = fields["working_voltage"]["oneOf"][0]["properties"]["magnitude"].clone();
+                    quantity["properties"]["unit"]["const"] = json!(unit);
+                    assert_eq!(fields.remove(field), Some(json!({"oneOf":[quantity,{"type":"null"}]})));
+                }
+            }
             // Final pose is optional for single assigned placement (#841).
             crate::PLACE_ASSIGNED_FOOTPRINT => {
                 assert_eq!(props.remove("rotation"), Some(json!({"type":"integer","minimum":0,"maximum":359})));
@@ -2051,6 +2084,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             }
             // Composed pin-number column list and optional separator (#916).
             crate::library::sources::PREVIEW_PIN_TABLE => {
+                // Optional captured symbol for the pin-table re-import difference preview.
+                assert_eq!(props.remove("item"), Some(json!({"type": "object"})), "{name}");
                 let mapping = props["mapping"]["properties"].as_object_mut().unwrap();
                 assert_eq!(mapping.remove("number_separator"), Some(json!({"type": "string", "maxLength": 8})));
                 let col = json!({"type": "integer", "minimum": 0, "maximum": 63});
@@ -2066,7 +2101,14 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert!(severity.remove("symbol.contact.mixed").is_some());
                 // The optional missing-courtyard warning adds one more override the same way.
                 assert!(severity.remove("footprint.courtyard.missing").is_some());
-                for rule in ["pad.annular_ring.plated", "hole.annular_ring.non_plated", "pad.paste.area_ratio"] {
+                for rule in [
+                    "pad.annular_ring.plated",
+                    "hole.annular_ring.non_plated",
+                    "pad.paste.area_ratio",
+                    "footprint.courtyard.enclosure",
+                    "footprint.pin1.missing",
+                    "pad.silkscreen.overlap",
+                ] {
                     assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
                 }
             }
@@ -2109,24 +2151,39 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
                 assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
-            // Optional report paging (#276), drill-spacing (#906) and solder mask sliver (#1217)
-            // inputs; every other check field is unchanged.
+            // Optional report paging (#276), drill-spacing (#906), solder mask sliver (#1217),
+            // per-hole-kind drill range, and fabrication profile (#1282) inputs; every other check
+            // field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
+                let profile = crate::board::drc::capability::profile_schema();
+                assert_eq!(props.remove("fabrication_profile"), Some(crate::command_api::contract_of(&profile)));
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {
                     assert!(props.remove(field).is_some(), "{field}");
+                }
+                // Each request-local drill and slot limit has the saved limit's bounds.
+                let saved = &current["commands"][crate::board::rules::SET_RULES]["params"]["properties"];
+                for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
+                    assert_eq!(props.remove(*field).as_ref(), Some(&saved[*field]), "{field}");
                 }
             }
             crate::board::rules::SET_RULES => {
                 assert!(props.remove("hole_spacing").is_some());
                 assert!(props.remove("solder_mask").is_some());
                 assert!(props.remove("parallel_runs").is_some());
+                for field in board::rules::HOLE_DRILL_LIMIT_FIELDS {
+                    let limit = props.remove(*field).unwrap();
+                    let nested = props["rules"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                    assert_eq!(nested.remove(*field), Some(limit), "{field}");
+                }
             }
             board::fabrication::EXPORT_FABRICATION => {
                 assert!(props.remove("variant").is_some());
                 assert!(props.remove("recipe").is_some());
                 // The optional bare-board test netlist (#1425) adds one switch to the export settings.
                 let configuration = props["configuration"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(configuration.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(configuration.remove("test_netlist"), Some(json!({"type": "boolean"})));
+                assert_eq!(configuration.remove("panel"), Some(board::panel::schema()));
                 let params = now["params"].as_object_mut().unwrap();
                 assert_eq!(params.remove("if"), Some(json!({"required": ["recipe"]})));
                 assert_eq!(params.remove("then"), Some(json!({"properties": {"configuration": {"type": "null"}}})));
@@ -2134,7 +2191,9 @@ fn a_eco_compat_exact_base_command_contracts() {
             // The saved export settings take the same optional test netlist switch (#1425).
             crate::SET_OUTPUT_RECIPE => {
                 let content = props["content"]["oneOf"][1]["properties"].as_object_mut().unwrap();
+                assert_eq!(content.remove("placement_columns"), Some(board::assembly::placement_columns_schema()));
                 assert_eq!(content.remove("test_netlist"), Some(json!({"type": "boolean"})));
+                assert_eq!(content.remove("panel"), Some(board::panel::schema()));
             }
             // Optional solder mask entries added to the shared stackup schema (#907) and optional
             // silkscreen text_readability added to the shared silkscreen schema (#1274). Reference
@@ -2179,6 +2238,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                 for field in ["net", "net_id", "net_status", "connected_to_pad", "geometry_error"] {
                     assert_eq!(item.remove(field), Some(json!({})), "{field}");
                 }
+            }
+            board::track::RESHAPE_TRACKS => {
+                assert!(props.remove("remove_loops").is_some());
+                assert!(props.remove("remove_vias").is_some());
             }
             crate::ADD_DRAWING | crate::SET_DRAWING => {
                 assert!(props.remove("arcs").is_some());
@@ -2234,7 +2297,8 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::SET_SYMBOL_FIELDS => {
                 assert_eq!(props.remove("simulation_source"), Some(crate::schematic::source::schema()));
             }
-            // Optional zone connection settings of a net class (#304).
+            // Optional zone connection settings of a net class (#304) and per-hole-kind plated
+            // drill/slot rules.
             crate::net_classes::CREATE | crate::net_classes::UPDATE => {
                 assert!(props.remove("clearance_to").is_some());
                 let length = json!({"type": "integer", "minimum": 10_000, "maximum": 10_000_000});
@@ -2248,6 +2312,10 @@ fn a_eco_compat_exact_base_command_contracts() {
                     },
                 });
                 assert_eq!(props.remove("thermal"), Some(thermal), "{name}");
+                let rules = props["rules"]["properties"].as_object_mut().unwrap();
+                for field in ["min_plated_drill_nm", "max_plated_drill_nm", "min_plated_slot_width_nm", "max_plated_slot_width_nm"] {
+                    assert!(rules.remove(field).is_some(), "{name}:{field}");
+                }
             }
             // Optional removal reference preview and part-group rebind; nothing else changes.
             crate::net_classes::REMOVE => {
@@ -2256,6 +2324,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::part_groups::REMOVE => {
                 assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
                 assert_eq!(props.remove("rebind"), Some(json!({"type": "string", "format": "uuid"})), "{name}");
+            }
+            // Optional dry run of a single class or group assignment; nothing else changes.
+            crate::nets::SET_CLASSES | crate::part_groups::SET_GROUPS => {
+                assert_eq!(props.remove("dry_run"), Some(json!({"type": "boolean"})), "{name}");
             }
             // Optional percent text for the standard tolerance requirement (#889).
             crate::part_instances::SET_FIELDS => {
@@ -2278,6 +2350,9 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(options.remove("min_unconnected_island_area_nm2"), Some(limit), "{name}");
                 let layers = json!({"type":"array","minItems":1,"maxItems":64,"uniqueItems":true,"items":crate::non_nil_uuid_schema()});
                 assert_eq!(props.remove("layers"), Some(layers), "{name}");
+                if name == board::zones::SET_ZONE {
+                    assert_eq!(props.remove("outline_tie"), Some(board::zones::outline_tie_schema()), "{name}");
+                }
                 let params = now["params"].as_object_mut().unwrap();
                 if name == board::zones::ADD_ZONE {
                     assert_eq!(params.remove("oneOf"), Some(json!([{"required":["layer"]}, {"required":["layers"]}])));
@@ -2288,10 +2363,18 @@ fn a_eco_compat_exact_base_command_contracts() {
                     assert_eq!(params.remove("not"), Some(json!({"required":["layer","layers"]})));
                 }
             }
+            // Optional copper layers of a blind or buried via (#254); omission keeps a through via.
+            crate::ADD_VIA | crate::ADD_VIA_ARRAY => {
+                assert_eq!(props.remove("span"), Some(board::via_span::schema(false)), "{name}");
+            }
             // Optional recorded pointer samples for trace-mode routing; shares the `previous`
             // path schema, and omission keeps ordinary walkaround/shove planning.
             board::route::PLAN_ROUTE => {
                 assert_eq!(props.remove("trace"), props.get("previous").cloned(), "{name}");
+            }
+            // Sheet pins that land on another net ask first, as part pins do (#1903).
+            crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
+                assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
             }
             _ => {}
         }
@@ -2299,8 +2382,9 @@ fn a_eco_compat_exact_base_command_contracts() {
     }
 }
 
-/// Drop the optional `graphics` list (#46) from every schematic selection schema in a contract,
-/// so selecting drawings shows as no drift while any other selection change still does.
+/// Drop the optional `graphics` (#46), `buses` and `bus_entries` (#1901) lists from every
+/// schematic selection schema in a contract, so selecting drawings and buses shows as no drift
+/// while any other selection change still does.
 fn without_graphics(value: &mut Value) {
     match value {
         Value::Object(map) => {
@@ -2309,6 +2393,9 @@ fn without_graphics(value: &mut Value) {
                 && selection.contains_key("wires")
             {
                 selection.remove("graphics");
+                // Optional bus and bus entry lists of the shared selection (#1901).
+                selection.remove("buses");
+                selection.remove("bus_entries");
             }
             map.values_mut().for_each(without_graphics);
         }

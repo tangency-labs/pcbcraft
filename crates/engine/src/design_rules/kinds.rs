@@ -1,17 +1,21 @@
 //! Discovery only. A kind identifies one authoritative record family, not a second
 //! storage location or an assertion that a particular design meets a target.
-use super::{CREATE, Property};
+use super::{CREATE, Property, RULE_KINDS};
 use crate::{board::matching_groups, nets::intent};
 use serde_json::{Value, json};
 
 /// Stable vocabulary in property order followed by specialist and reserved kinds.
 /// A null authoring command means there is no writer for that kind in this build.
+/// Only [`RULE_KINDS`] are design-rule dimensions: plated drill and slot limits are board rules
+/// and net-class overrides that `rules.create` refuses, so they are not listed as rule kinds.
 pub fn catalogue() -> Value {
-    let mut kinds: Vec<_> = Property::ALL.into_iter().map(dimension).collect();
-    kinds.push(json!({
-        "kind":"working_voltage", "owner":"electrical_intent", "targets":["net","net_class"],
-        "unit":"V", "authoring_command":intent::SET
-    }));
+    let mut kinds: Vec<_> = RULE_KINDS.into_iter().map(dimension).collect();
+    for (kind, unit) in [("working_voltage", "V"), ("maximum_continuous_current", "A"), ("allowed_temperature_rise", "K")] {
+        kinds.push(json!({
+            "kind":kind, "owner":"electrical_intent", "targets":["net","net_class"],
+            "unit":unit, "authoring_command":intent::SET
+        }));
+    }
     for (kind, maximum) in [("tolerance", matching_groups::MAX_TOLERANCE_NM), ("max_pair_skew_nm", matching_groups::MAX_PAIR_SKEW_NM)] {
         kinds.push(json!({
             "kind":kind, "owner":"matching_group", "targets":["board_matching_group"],
@@ -46,7 +50,7 @@ fn dimension(property: Property) -> Value {
         "minimum"
     };
     json!({
-        "kind":property, "owner":"design_rule", "targets":["project","board","net_class"],
+        "kind":property, "owner":"design_rule", "targets":["project","board","net_class","net"],
         "unit":"nm", "minimum":minimum, "maximum":maximum, "role":role, "authoring_command":CREATE
     })
 }

@@ -108,6 +108,7 @@ impl Filters {
     }
 
     /// Restrict components, wires, drawings and named anchors without changing geometry or connectivity.
+    /// Buses and bus entries follow the Wires row.
     /// Named-anchor styles are resolved on the addressed sheet; absent anchors are dropped.
     pub(super) fn retain(self, selection: &mut Selection, project: Option<&pcbcraft_engine::Project>) {
         selection
@@ -127,6 +128,8 @@ impl Filters {
         }
         if !self.wires {
             selection.wires.clear();
+            selection.buses.clear();
+            selection.bus_entries.clear();
         }
     }
 
@@ -285,7 +288,6 @@ impl PcbApp {
             next.retain(&mut view.schematic.selection, project.as_deref());
             if !next.wires {
                 view.schematic.selected_leg = None;
-                view.schematic.selected_bus = None;
                 view.schematic.whole_wire_drag = false;
             }
             view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));
@@ -338,7 +340,10 @@ impl PcbApp {
         let collapsed = view.filters_collapsed;
         let enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending();
         let mut changed = false;
-        let (rect, toggle) = self.views.active.panels[crate::workspace_panels::FILTERS].show(
+        let panel = &mut self.views.active.panels[crate::workspace_panels::FILTERS];
+        // The expanded dock uses its preferred height when space allows. A folded dock reports just its header.
+        panel.want_full_height();
+        let (rect, toggle, close) = panel.show_dismissible(
             ui,
             egui::Id::unique(("selection_filters", self.views.host)),
             "Selection filters",
@@ -352,12 +357,15 @@ impl PcbApp {
                 });
             },
         );
-        if changed || toggle {
+        if changed || toggle || close {
             let mut params = serde_json::Map::new();
             if changed {
                 for row in rows.into_iter().filter(|row| row.enabled) {
                     params.insert(row.key.to_owned(), Value::Bool(row.checked));
                 }
+            }
+            if close {
+                params.insert("open".into(), Value::Bool(false));
             }
             if toggle {
                 params.insert("collapsed".into(), Value::Bool(!collapsed));

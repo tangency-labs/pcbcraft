@@ -98,20 +98,6 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
-    pub(crate) fn parent_appearance(&self, origin: Point, size: Point) -> SheetPin<'_> {
-        let pin = self.parent_pin.unwrap_or(ParentPin {
-            edge: if self.direction.right() { PinEdge::Right } else { PinEdge::Left },
-            offset_nm: automatic_offset(self.slot),
-        });
-        SheetPin { at: pin.on_border(origin, size), edge: pin.edge, label: self }
-    }
-    pub(crate) fn grow_parent_size(&self, size: &mut Point) {
-        match self.parent_pin {
-            Some(ParentPin { edge: PinEdge::Top | PinEdge::Bottom, offset_nm }) => size.x_nm = size.x_nm.max(offset_nm),
-            Some(ParentPin { offset_nm, .. }) => size.y_nm = size.y_nm.max(offset_nm),
-            None => size.y_nm = size.y_nm.max((i64::from(self.slot) * 2 + 6) * schematic::GRID_NM),
-        }
-    }
     pub fn orientation(&self) -> schematic::PinOrientation {
         use schematic::PinOrientation::{Left, Right};
         self.orientation.unwrap_or(if self.direction.right() { Right } else { Left })
@@ -368,11 +354,15 @@ impl Project {
     /// Pins derive names/directions from child records while stable slots preserve other pins.
     pub fn sheet_pins<'a>(&'a self, block: &'a SheetSymbol) -> impl Iterator<Item = SheetPin<'a>> + 'a {
         let size = self.sheet_symbol_size(block);
-        self.sheets
-            .iter()
-            .find(|s| s.sheet_id == block.child)
-            .into_iter()
-            .flat_map(move |s| s.labels.iter().map(move |label| label.parent_appearance(block.at, size)))
+        self.sheets.iter().find(|s| s.sheet_id == block.child).into_iter().flat_map(move |s| {
+            s.labels.iter().map(move |label| {
+                let pin = label.parent_pin.unwrap_or(ParentPin {
+                    edge: if label.direction.right() { PinEdge::Right } else { PinEdge::Left },
+                    offset_nm: automatic_offset(label.slot),
+                });
+                SheetPin { at: pin.on_border(block.at, size), edge: pin.edge, label }
+            })
+        })
     }
 
     /// Minimum extent with clearance below all occupied automatic pin slots and up to each moved
@@ -382,7 +372,11 @@ impl Project {
         let mut size = MIN_SHEET_SYMBOL_SIZE;
         if let Some(child) = self.sheets.iter().find(|s| s.sheet_id == block.child) {
             for label in child.labels.iter() {
-                label.grow_parent_size(&mut size);
+                match label.parent_pin {
+                    Some(ParentPin { edge: PinEdge::Top | PinEdge::Bottom, offset_nm }) => size.x_nm = size.x_nm.max(offset_nm),
+                    Some(ParentPin { offset_nm, .. }) => size.y_nm = size.y_nm.max(offset_nm),
+                    None => size.y_nm = size.y_nm.max((i64::from(label.slot) * 2 + 6) * schematic::GRID_NM),
+                }
             }
         }
         size
@@ -510,6 +504,8 @@ pub(crate) fn check_label_name(name: &str) -> Result<(), String> {
 impl Session {
     /// Apply one hierarchy edit to an isolated sheet transaction. Cross-sheet pin cleanup is
     /// part of the same undo step, and validation failure never publishes partial state.
+    /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
+    /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
     pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -559,6 +555,7 @@ impl Session {
                     return Ok(());
                 }
                 project = project.resized_sheet_symbol(address, point, size)?;
+                project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
             }
             MOVE_SHEET_PIN => {
                 let next = project.moved_sheet_pin(params["id"].as_str().unwrap_or_default(), params["pin"].as_str().unwrap_or_default(), at()?)?;
@@ -566,6 +563,7 @@ impl Session {
                 if Arc::ptr_eq(&next.sheets, &project.sheets) {
                     return Ok(());
                 }
+                next.review_sheet_pins(&project, crate::wire::Landing::from_params(params))?;
                 project = next;
             }
             MOVE_SHEET | REMOVE_SHEET => {
@@ -580,6 +578,7 @@ impl Session {
                         return Ok(());
                     }
                     project = project.moved_hierarchy(params["id"].as_str().unwrap_or_default(), point)?;
+                    project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
                 } else {
                     let pins: BTreeSet<_> = project.sheet_pins(&project.subsheets[index]).map(|p| WireEndpoint::SheetPin(p.label.id)).collect();
                     Arc::make_mut(&mut project.sheet_mut().wires).retain(|w| !w.endpoints.iter().any(|end| pins.contains(end)));

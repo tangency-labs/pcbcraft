@@ -210,7 +210,7 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
     let package = crate::board::definition::basic_components("resistor-0402").unwrap();
     (0..count)
         .map(|index| {
-            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0}));
+            edit(session, PLACE_RESISTOR, json!({"x_nm":20_000_000 + index * 10_000_000,"y_nm":0,"connect_pins":false}));
             let id = *session.project().unwrap().components.last_key_value().unwrap().0;
             if assign {
                 edit(
@@ -223,6 +223,29 @@ fn stage_parts(session: &mut Session, count: u64, assign: bool) -> Vec<u64> {
             id
         })
         .collect()
+}
+
+/// Keep a deferred addition across two selective accepts, then introduce a new change.
+#[test]
+fn compare_outstanding_agrees_with_mixed_revision_update() {
+    let mut session = initialized();
+    let ids = stage_parts(&mut session, 5, true);
+    let first = plan(&mut session);
+    let choices = &first["change_choices"];
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":first["plan_token"],"exclude_changes":[choices[2]["id"],choices[4]["id"]]}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":100_000_000,"y_nm":0}));
+    let second = plan(&mut session);
+    edit(&mut session, APPLY_UPDATE, json!({"plan_token":second["plan_token"],"exclude_changes":[second["change_choices"][0]["id"]]}));
+    edit(&mut session, PLACE_RESISTOR, json!({"x_nm":120_000_000,"y_nm":0}));
+    let expected = plan(&mut session);
+    let before = session.snapshot().unwrap();
+    let comparison = crate::board::diff::design::outstanding(&before, before.board_target().unwrap()).unwrap();
+    assert_eq!(json!(comparison.changes), expected["changes"]);
+    assert_eq!(comparison.changes.components.len(), 3);
+    assert_eq!(comparison.changes.components[0].component(), ids[2]);
+    assert_eq!(comparison.changes.blockers.len(), 2);
+    assert_eq!(session.board_update_report().unwrap(), expected);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
 }
 
 /// Leave one of five independent changes pending across save/reopen, with exactly one undo step.

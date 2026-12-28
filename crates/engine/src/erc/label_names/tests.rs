@@ -1,13 +1,13 @@
 use super::*;
 use crate::{
     PLACE_RESISTOR, PLACE_SYMBOL, Session, SheetTarget,
-    erc::{self, ErcJob, RUN, batch},
+    erc::{self, RUN},
     net_labels::ADD,
     schematic::GRID_NM as G,
     sheets::CREATE_SHEET,
 };
 use serde_json::{Value, json};
-use std::sync::{Arc, atomic::AtomicBool};
+use std::sync::Arc;
 
 /// Exercise catalog validation and revision checks for every fixture edit.
 fn apply(s: &mut Session, command: &str, mut params: Value) {
@@ -40,16 +40,14 @@ fn names(finding: &Finding) -> Vec<&str> {
     finding.names.iter().map(|name| name.name.as_str()).collect()
 }
 
-/// Assert batched `ErcJob` matches synchronous `erc::run` byte-for-byte.
-fn assert_batched_parity(s: &Session, budget: usize) {
-    let mut job = s.prepare_erc(&json!({})).unwrap();
-    while !job.step(budget) {}
-    let batched = job.take_report().unwrap();
-    let sync = erc::run(s.project().unwrap(), s.revision());
-    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
+/// With no waivers and within the frame budget, the registry agrees with the direct check.
+fn assert_registry_parity(s: &Session) {
+    let project = s.project().unwrap();
+    let report = erc::run(project, s.revision());
+    assert_eq!(serde_json::to_vec(report.label_names().unwrap()).unwrap(), serde_json::to_vec(&project.check_label_names()).unwrap());
 }
 
-/// Both runners compare resolved spellings, including parameters shared across sheets.
+/// Compare resolved spellings, including parameters shared across sheets.
 #[test]
 fn label_conflicts_use_resolved_parameter_values() {
     let (mut s, main, second) = session();
@@ -61,12 +59,12 @@ fn label_conflicts_use_resolved_parameter_values() {
     assert_eq!(report.total_findings, 2);
     assert_eq!(names(&report.findings[0]), ["CLK", "clk"]);
     assert_eq!(names(&report.findings[1]), ["CLK"]);
-    assert_batched_parity(&s, 1);
+    assert_registry_parity(&s);
 }
 
 /// The done test: labels CLK and clk give one case-only warning; a local EN and a global EN
 /// on different sheets give one local/global warning. Each lists both labels and their sheets,
-/// and batched `ErcJob` matches `erc::run` byte-for-byte (including single-name local/global).
+/// and the registry agrees with the direct check (including single-name local/global).
 #[test]
 fn case_only_and_local_global_names_give_one_warning_each() {
     let (mut s, main, _) = session();
@@ -78,7 +76,7 @@ fn case_only_and_local_global_names_give_one_warning_each() {
     assert_eq!((case.rule, case.severity, case.key.as_str()), (CASE_ONLY, "warning", "case_only_names/clk"));
     assert_eq!(names(case), ["CLK", "clk"]);
     assert_eq!(case.names.iter().map(|name| name.placements[0].object.as_str()).collect::<Vec<_>>(), [upper.as_str(), lower.as_str()]);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 
     let (mut s, main, second) = session();
     let local = label(&mut s, main, "EN", "local", 0);
@@ -91,7 +89,7 @@ fn case_only_and_local_global_names_give_one_warning_each() {
     let placed = both.names[0].placements.iter().map(|at| (at.source, at.sheet, at.object.as_str())).collect::<Vec<_>>();
     assert_eq!(placed, [(Source::Local, main, local.as_str()), (Source::Global, second, global.as_str())]);
     assert!(!report.truncated);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// Repeated exact names, names that differ by more than case, and bus labels are not reported.
@@ -109,7 +107,7 @@ fn matching_different_and_bus_names_are_not_reported() {
     let report = s.project().unwrap().check_label_names();
     assert_eq!(report.total_findings, 0);
     assert!(report.findings.is_empty());
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// Three spellings of one name are one case-only finding listing all three, and a power
@@ -144,7 +142,7 @@ fn every_spelling_and_power_names_join_one_case_only_finding() {
     assert_eq!(gnd.names[0].placements[0].source, Source::Local);
     assert_eq!(power.source, Source::Power);
     assert_eq!(power.at, at);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 
     label(&mut s, second, "GND", "global", 0);
     let report = s.project().unwrap().check_label_names();
@@ -155,7 +153,7 @@ fn every_spelling_and_power_names_join_one_case_only_finding() {
     let lg = &report.findings[2].names[0];
     assert_eq!(lg.total_placements, 2);
     assert_eq!(lg.placements.iter().map(|p| p.source).collect::<Vec<_>>(), [Source::Local, Source::Global]);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// One local/global finding per name, however many sheets use it: two local EN labels on
@@ -172,7 +170,7 @@ fn one_local_global_finding_per_name_across_sheets() {
     assert_eq!(placements.total_placements, 3);
     let sources = placements.placements.iter().map(|at| at.source).collect::<Vec<_>>();
     assert_eq!(sources, [Source::Local, Source::Local, Source::Global]);
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
 /// The report retains sixteen placements at the boundary, then reports a precise omitted count.
@@ -188,13 +186,13 @@ fn erc_reports_the_placement_limit_and_preserves_total() {
             label(&mut s, main, "EN", "local", 150 * G);
         }
         let ran = s.execute(RUN, &json!({})).unwrap();
-        let report = &ran["erc_report"]["rules"][9]["result"]["label_names"];
+        let report = &ran["erc_report"]["rules"][10]["result"]["label_names"];
         assert_eq!(report["truncated"], total > 16);
         assert_eq!(report["total_findings"], 1);
         let usage = &report["findings"][0]["names"][0];
         assert_eq!(usage["total_placements"], total);
         assert_eq!(usage["placements"].as_array().unwrap().len(), 16);
-        assert_batched_parity(&s, 8);
+        assert_registry_parity(&s);
     }
 }
 
@@ -219,14 +217,13 @@ fn erc_reports_the_spelling_limit_and_preserves_total() {
         assert_eq!(finding.names.len(), MAX_NAMES);
         assert_eq!(finding.names.first().unwrap().name, spelling(0));
         assert_eq!(finding.names.last().unwrap().name, spelling(MAX_NAMES - 1));
-        assert_batched_parity(&s, 16);
+        assert_registry_parity(&s);
     }
 }
 
-/// The report keeps the first 256 findings in key order, marks truncation at 257, and bounds
-/// detail construction in `ErcJob` to the 256 retained findings.
+/// The report keeps the first 256 findings in key order and marks truncation at 257.
 #[test]
-fn erc_reports_the_finding_limit_and_bounds_batched_details() {
+fn erc_reports_the_finding_limit_and_keeps_the_first_keys() {
     let build = |total: usize| {
         let mut s = Session::default();
         s.apply("project.new", &json!({})).unwrap();
@@ -256,75 +253,36 @@ fn erc_reports_the_finding_limit_and_bounds_batched_details() {
         assert_eq!(report.findings[MAX_FINDINGS - 1].key, format!("local_global_same_name/N{:03}", MAX_FINDINGS - 1));
     }
 
-    let s = build(300);
-    let mut job = s.prepare_erc(&json!({})).unwrap();
-    while !job.step(256) {}
-    assert_eq!(job.label_details_built(), MAX_FINDINGS, "discarded label conflicts must not build detail payloads");
-    let batched = job.take_report().unwrap();
-    let sync = erc::run(s.project().unwrap(), s.revision());
-    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
+    let mut s = build(MAX_FINDINGS + 1);
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":"local_global_same_name/N256"},"reason":"Different scopes intended"}));
+    let report = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(report.waived.len(), 1);
+    let labels = report.label_names().unwrap();
+    assert_eq!(labels.total_findings, MAX_FINDINGS);
+    assert!(!labels.truncated);
 }
 
-/// Cooperative `ErcJob` evaluates `label_names` in bounded one-record steps on a cold snapshot
-/// without populating `named_graph`, retires partial working indexes incrementally on mid-run
-/// discard, and returns no report on cooperative cancellation.
+/// A long escaped key can be waived. A new spelling changes the waiver, even though the
+/// lowercased name is unchanged.
 #[test]
-fn batched_label_names_honors_one_record_steps_cold_snapshot_and_mid_run_discard() {
+fn long_label_waiver_tracks_participants() {
     let (mut s, main, second) = session();
-    label(&mut s, main, "CLK", "local", 0);
-    label(&mut s, main, "clk", "local", 10 * G);
-    label(&mut s, main, "EN", "local", 20 * G);
-    label(&mut s, second, "EN", "global", 0);
-
-    let mut source = s.prepare_erc(&json!({})).unwrap().source().clone();
-    Arc::make_mut(&mut source.snapshot).named_graph = Arc::default();
-    let mut job = ErcJob::new(source.clone());
-    let mut steps = 0usize;
-    loop {
-        batch::OBSERVED.set(0);
-        let done = job.step(1);
-        let observed = batch::OBSERVED.get();
-        assert!(observed <= 1, "one step consumed {observed} records during label_names evaluation");
-        assert!(source.snapshot.named_graph.get().is_none(), "cooperative ErcJob must not populate snapshot.named_graph");
-        steps += 1;
-        if done {
-            break;
-        }
-    }
-    assert!(steps > 10);
-    let batched = job.take_report().unwrap();
-    let sync = erc::run(s.project().unwrap(), s.revision());
-    assert_eq!(serde_json::to_vec(&batched).unwrap(), serde_json::to_vec(&sync).unwrap());
-    let labels = batched.label_names().unwrap();
-    assert_eq!(labels.total_findings, 2);
-    assert_eq!(labels.findings.iter().map(|f| f.key.as_str()).collect::<Vec<_>>(), ["case_only_names/clk", "local_global_same_name/EN"]);
-
-    // Mid-run discard inside label_names retires partial indexes incrementally in bounded steps.
-    let mut partial = ErcJob::new(source);
-    while partial.progress().stage != erc::LABEL_NAMES.title {
-        assert!(!partial.step(1));
-    }
-    assert_eq!(partial.progress().stage, erc::LABEL_NAMES.title);
-    assert!(!partial.step(6));
-    partial.discard();
-    let mut retired = 0usize;
-    loop {
-        batch::OBSERVED.set(0);
-        let done = partial.step(1);
-        assert!(batch::OBSERVED.get() <= 1, "retirement must stay bounded per step");
-        retired += batch::OBSERVED.get();
-        if done {
-            break;
-        }
-    }
-    assert!(retired > 0, "discarded label_names job retired partial indexes incrementally");
-    assert!(partial.take_report().is_none());
-
-    let cancelled = s.prepare_erc(&json!({})).unwrap().run_cancellable(&AtomicBool::new(true));
-    assert!(cancelled.is_none());
+    let suffix = "é".repeat(48);
+    label(&mut s, main, &format!("En{suffix}"), "local", 0);
+    label(&mut s, second, &format!("EN{suffix}"), "global", 0);
+    let key = s.project().unwrap().check_label_names().findings[0].key.clone();
+    assert!(key.starts_with("case_only_names/long/"));
+    apply(&mut s, waivers::WAIVE, json!({"finding":{"key":key},"reason":"Distinct nets"}));
+    let report = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    label(&mut s, main, &format!("en{suffix}"), "local", 10 * G);
+    let report = erc::run(s.project().unwrap(), s.revision());
+    assert_eq!(report.label_names().unwrap().total_findings, 1);
+    assert_eq!(report.stale_waivers[0].status, waivers::Stale::Changed);
 }
 
-/// The ERC run carries the rule fourth, with the same findings as the direct check, and a run
+/// The ERC run carries the same findings as the direct check, and a run
 /// edits nothing: the revision and every net's names stay as they were.
 #[test]
 fn the_erc_run_reports_label_names_without_editing() {
@@ -341,11 +299,11 @@ fn the_erc_run_reports_label_names_without_editing() {
     let before_nets = nets(&s);
     let ran = s.execute(RUN, &json!({})).unwrap();
     let rules = ran["erc_report"]["rules"].as_array().unwrap();
-    assert_eq!(rules[9]["rule"], erc::LABEL_NAMES.id);
-    assert_eq!(rules[9]["title"], "Label name conflicts");
-    assert_eq!(rules[9]["total_findings"], 1);
-    assert_eq!(rules[9]["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
-    assert_eq!(rules[9]["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
+    let rule = rules.iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap();
+    assert_eq!(rule["title"], "Label name conflicts");
+    assert_eq!(rule["total_findings"], 1);
+    assert_eq!(rule["result"]["label_names"], serde_json::to_value(s.project().unwrap().check_label_names()).unwrap());
+    assert_eq!(rule["result"]["label_names"]["findings"][0]["rule"], CASE_ONLY);
     assert_eq!(s.erc_report().unwrap().0.label_names().unwrap().total_findings, 1);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);
@@ -370,11 +328,10 @@ fn hierarchical_interface_labels_do_not_participate() {
     let report = s.project().unwrap().check_label_names();
     assert_eq!(report.total_findings, 0);
     assert!(report.findings.is_empty());
-    assert_batched_parity(&s, 8);
+    assert_registry_parity(&s);
 }
 
-/// `label_names` tracks edits, stale `REPORT` status, undo/redo transitions, and native document
-/// save/reopen identically across synchronous and cooperative ERC runs.
+/// `label_names` tracks edits, stale `REPORT` status, undo/redo transitions and native document reopen.
 #[test]
 fn label_names_follow_edits_stale_status_undo_redo_and_document_reopen() {
     fn rerun(s: &mut Session, expected_keys: &[&str]) -> Vec<u8> {
@@ -385,7 +342,7 @@ fn label_names_follow_edits_stale_status_undo_redo_and_document_reopen() {
         let labels = report.label_names().unwrap();
         let keys: Vec<&str> = labels.findings.iter().map(|finding| finding.key.as_str()).collect();
         assert_eq!(keys, expected_keys);
-        assert_batched_parity(s, 8);
+        assert_registry_parity(s);
         serde_json::to_vec(labels).unwrap()
     }
 

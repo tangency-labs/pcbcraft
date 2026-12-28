@@ -1,8 +1,8 @@
 //! Straighten existing routes: remove corners and detours between the points a route must keep.
 //!
 //! A route is one chain of same-width segments on one layer, as [`super::chains`] resolves it.
-//! Its fixed points are its two ends and every pad, via, branch or locked track it touches in
-//! between. Between two fixed points the planner joins two of the route's own corners with at
+//! Its fixed points are its two ends and every pad, via, branch, locked track or circular track
+//! it touches in between. Between two fixed points the planner joins two of the route's own corners with at
 //! most one straight and one 45° leg, and keeps the result when it is shorter, or as short with
 //! fewer corners, and clear of everything else. It repeats over all selected routes until none
 //! can improve, or for at most [`MAX_ROUNDS`] passes. Running the command again then changes
@@ -13,11 +13,13 @@
 //! are left alone and reported.
 use super::{
     chains::{Chain, Chains},
+    host_fill::HostFill,
     merge::PreparedMerge,
     *,
 };
 use crate::board::local_nets::LocalNets;
 use crate::board::{
+    arc::Direction,
     class_rules::{PairRules, zone_clearance_rules},
     clearance::{ClearanceQuery, ObjectKind, index::Tree},
     drc::Outline,
@@ -172,6 +174,44 @@ fn joins_openly(route: &Route, leg: [Point; 2], other: [Point; 2]) -> bool {
     })
 }
 
+/// Whether a new leg of half-width `radius` may touch a circular track of its net. As
+/// [`joins_openly`] asks for a straight track, the leg ends on a point that was already part of
+/// the route, here the start or the end of the arc, and leaves it at 45° or more from the arc.
+/// The leg stays out of reach of the arc's other end, and past the joint it stays off the arc's
+/// copper, so it cannot reach a small arc's far end, cross the arc farther along or move the
+/// contact along it.
+fn joins_arc_end(route: &Route, leg: [Point; 2], arc: &ArcGeometry, radius: f64) -> bool {
+    let (center_x, center_y) = arc.center();
+    [(leg[0], leg[1]), (leg[1], leg[0])].into_iter().filter(|&(at, _)| route.holds(at)).any(|(at, away)| {
+        let (radial_x, radial_y) = (at.x_nm as f64 - center_x, at.y_nm as f64 - center_y);
+        // The way the arc runs at this point, from its start to its end.
+        let forward = if arc.direction() == Direction::Clockwise { (-radial_y, radial_x) } else { (radial_y, -radial_x) };
+        let (into_x, into_y) = if at == arc.start_point() {
+            forward
+        } else if at == arc.end_point() {
+            (-forward.0, -forward.1)
+        } else {
+            return false;
+        };
+        let (dx, dy) = ((away.x_nm - at.x_nm) as f64, (away.y_nm - at.y_nm) as f64);
+        let span = dx.hypot(dy);
+        if dx * into_x + dy * into_y > span * into_x.hypot(into_y) * (std::f64::consts::FRAC_1_SQRT_2 + 1e-6) {
+            return false;
+        }
+        // An arc that is small against the track widths can end within reach of the leg next to
+        // the joint. That is a second contact, which the check past the joint does not see.
+        let far = if at == arc.start_point() { arc.end_point() } else { arc.start_point() };
+        if crate::board::geometry::point_distance(far, at, away) <= arc.half_width() + radius {
+            return false;
+        }
+        // Two straight tracks that part at 45° or more are clear of each other past this length.
+        // Whatever the leg touches of the arc beyond it is a second contact.
+        let past = (arc.half_width() + radius) * std::f64::consts::SQRT_2 + 1.;
+        let from = Point { x_nm: (at.x_nm as f64 + dx * past / span).round() as i64, y_nm: (at.y_nm as f64 + dy * past / span).round() as i64 };
+        span <= past || !arc.touches_segment_radius(from, away, radius)
+    })
+}
+
 /// A copper zone that its net's state lets fill.
 struct Area {
     /// Its position in [`BoardView::zones`].
@@ -286,9 +326,10 @@ impl Scene<'_> {
             if decision.conflicting_nets || (decision.clearance_violation && !joined) {
                 return Ok(false);
             }
-            let keeps = match is_track {
-                Some(other) => joined && joins_openly(route, leg, [other.start, other.end]),
-                None => object.kind != ObjectKind::Track && contacts.contains(&object.name),
+            let keeps = match (is_track, object.contour.arc_geometry()) {
+                (Some(other), _) => joined && joins_openly(route, leg, [other.start, other.end]),
+                (None, Some(arc)) if object.kind == ObjectKind::Track => joined && joins_arc_end(route, leg, arc, track.width_nm as f64 / 2.),
+                (None, _) => object.kind != ObjectKind::Track && contacts.contains(&object.name),
             };
             if decision.touches && !keeps {
                 return Ok(false);
@@ -785,22 +826,29 @@ fn still_joined(before: &Copper, after: &Copper) -> bool {
 
 /// Whether the zones, filled around the copper of `next`, join everything they join now. A board
 /// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
-/// fill for the next call.
+/// fill for the next call. `host` calculates the fills in the browser.
 ///
 /// # Errors
 /// `Unavailable` when the job is canceled, which the fill samples while it runs.
-fn zones_still_join(view: BoardView<'_>, next: &Project, before: &mut Option<Arc<Fill>>, canceled: &AtomicBool) -> Result<bool, CommandError> {
-    let fill = |view: BoardView<'_>| crate::board::fill::compute_cancellable(view, Some(canceled), &mut |_| {});
+async fn zones_still_join(
+    project: &Arc<Project>,
+    target: BoardTarget,
+    next: &Arc<Project>,
+    before: &mut Option<Arc<Fill>>,
+    canceled: &AtomicBool,
+    host: &HostFill,
+) -> Result<bool, CommandError> {
+    let fill = async |board: &Arc<Project>| match host.request(board).await {
+        Some(fill) => fill.ok(),
+        None => crate::board::fill::compute_cancellable(board.board_view(target)?, Some(canceled), &mut |_| {}).ok(),
+    };
     if before.is_none() {
-        *before = match view.filled_zones() {
+        *before = match project.board_view(target).and_then(BoardView::filled_zones) {
             Some(Ok(current)) => Some(current),
-            _ => fill(view).ok(),
+            _ => fill(project).await,
         };
     }
-    let after = match (&before, next.board_view(view.target)) {
-        (Some(_), Some(next)) => fill(next).ok(),
-        _ => None,
-    };
+    let after = if before.is_some() { fill(next).await } else { None };
     if canceled.load(Ordering::Acquire) {
         return Err(CommandError::Unavailable("Straightening was canceled.".into()));
     }
@@ -818,11 +866,12 @@ fn zones_still_join(view: BoardView<'_>, next: &Project, before: &mut Option<Arc
 /// `InvalidParams` for a selection that names no track, `Unavailable` when protected copper can't be
 /// resolved or the job is canceled, and `CapExceeded` when the report is too large.
 pub(super) async fn prepare(
-    project: &Project,
+    project: &Arc<Project>,
     target: BoardTarget,
     query: &ClearanceQuery,
     params: &Value,
     canceled: &AtomicBool,
+    host: &HostFill,
 ) -> Result<PreparedMerge, CommandError> {
     let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
     let chains = super::chains::capture(query).await?;
@@ -893,7 +942,7 @@ pub(super) async fn prepare(
         if changed.is_empty() {
             break (edit, None);
         }
-        let next = edit.applied(project).await?;
+        let next = Arc::new(edit.applied(project).await?);
         let mut cutting = BTreeSet::new();
         for &index in changed.values() {
             yield_unit().await;
@@ -901,7 +950,7 @@ pub(super) async fn prepare(
                 cutting.insert(routes[index].unit);
             }
         }
-        if cutting.is_empty() || zones_still_join(view, &next, &mut before, canceled)? {
+        if cutting.is_empty() || zones_still_join(project, target, &next, &mut before, canceled, host).await? {
             break (edit, Some(next));
         }
         let (held, left): (BTreeSet<usize>, _) = selected.into_iter().partition(|&index| cutting.contains(&chains.owner[index]));
@@ -941,6 +990,7 @@ pub(super) async fn prepare(
     envelope.insert("revision".into(), json!(query.authority().revision()));
     envelope.insert("straighten_tracks".into(), report);
     let added = if candidate.is_some() { edit.kept.keys().copied().chain(fresh).collect() } else { BTreeSet::new() };
+    let candidate = candidate.map(Arc::unwrap_or_clone);
     Ok(PreparedMerge { candidate, added, report: Value::Object(envelope) })
 }
 

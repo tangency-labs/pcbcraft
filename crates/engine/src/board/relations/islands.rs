@@ -201,7 +201,7 @@ impl<'a> Copper<'a> {
             via_nodes.push(ViaNode {
                 via,
                 contour: Contour::capsule(via.at, via.at, via.diameter_nm as f64 / 2.),
-                layers: layers.clone().unwrap_or_default(),
+                layers: via.span_layers().map_or_else(|| layers.clone().unwrap_or_default(), canonical_layers),
                 net: membership,
                 binding: Binding::Via { state, target: (state == "active").then_some(via.net_assignment).flatten() },
             });

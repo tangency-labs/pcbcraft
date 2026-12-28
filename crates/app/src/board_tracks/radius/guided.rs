@@ -230,24 +230,46 @@ impl Guide {
 
 /// Cache source candidates once per revision, then capture a visible circumference. The start
 /// and destination snap to existing copper, while the analytic solver calculates tangent joins.
-pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state: &mut State, input: Input<'_>) -> Interaction {
-    let Input { view, active, hidden, source, enabled, popup_suspended } = input;
+pub(super) fn interact(
+    ui: &mut Ui,
+    response: &Response,
+    camera: &Camera,
+    state: &mut State,
+    input: Input<'_>,
+    routing: RoutingPreferences,
+) -> Interaction {
+    enum Action {
+        Resume,
+        Edit(ShapeAction),
+    }
+    let Input { view, active, hidden, source, enabled, popup_suspended, connectivity, per_net_remove_loops } = input;
     let mut out = Interaction { consumed: true, ..Default::default() };
     if enabled && let (Some(source), Some(layer)) = (source, active) {
         let action = menu::named_context(response, format!("canvas_menu:{}:circle", source.view().0), |ui| {
             if MenuItem::new("Route normally").tool_icon(ToolIcon::Track).shortcut("X").enabled(!state.committing()).show(ui) {
-                return Some(true);
+                return Some(Action::Resume);
             }
-            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(false)
+            if state.radius.approaching() {
+                return shape_menu(ui, routing, &state.loop_toggle_key, per_net_remove_loops).map(Action::Edit);
+            }
+            MenuItem::new("Cancel").icon(MenuIcon::Close).shortcut("Esc").show(ui).then_some(Action::Edit(ShapeAction::Cancel))
         })
         .and_then(|menu| menu.inner);
-        if let Some(resume) = action {
-            if resume {
-                if let Err(error) = state.resume_route(view, source, layer) {
-                    out.error = Some(error);
+        if let Some(action) = action {
+            match action {
+                Action::Resume => {
+                    if let Err(error) = state.resume_route(view, source, layer, connectivity) {
+                        out.error = Some(error);
+                    }
                 }
-            } else {
-                state.escape();
+                Action::Edit(ShapeAction::Cancel) => {
+                    state.escape();
+                }
+                Action::Edit(toggle) => {
+                    out.toggle_auto_remove_loops = toggle == ShapeAction::ToggleAutoCleanup;
+                    out.toggle_remove_loops_with_vias = toggle == ShapeAction::ToggleRemoveLoopsWithVias;
+                    state.invalidate_preview_preparation();
+                }
             }
             return out;
         }
@@ -276,7 +298,7 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     if !enabled {
-        if popup_suspended && (state.preparation.committing() || state.planning.committing()) {
+        if (popup_suspended && (state.preparation.committing() || state.planning.committing())) || state.preparation.is_last_route_commit(source) {
             return out;
         }
         if guide.approaching {
@@ -306,7 +328,8 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
         return out;
     }
     let Some((captured, _, circle)) = guide.selected.as_ref() else { return out };
-    let (point, contact) = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true);
+    let target = route_target(pointer, camera, response.rect, view, layer, !ui.input(|i| i.modifiers.ctrl), true, None, None);
+    let (point, contact) = (target.point, target.contact);
     // Validate text here as well as in the settings panel, which may be closed.
     let clearance = if guide.offset.is_some() {
         guide.preserved_clearance(state.width_nm)
@@ -367,7 +390,9 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
             spec.to,
             state.bend(),
             (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
-            clicked.then_some(planning::Action::CircleEntry),
+            clicked.then(|| planning::Action::CircleEntry {
+                remove_loops_modifier: routing.modifier_loop_removal && routing.remove_loops_modifier.matches(primary_release_modifiers(ui)),
+            }),
         );
         return out;
     }
@@ -439,7 +464,17 @@ pub(super) fn interact(ui: &mut Ui, response: &Response, camera: &Camera, state:
 
 /// Emphasize the selected source and paint the same native arc and tangent leads the worker
 /// validates. No tessellated graphic path is used as authored routing geometry.
-pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, view: BoardView<'_>, state: &State, appearance: &Appearance) {
+/// With `hatch_unconfirmed_previews` on, the arc and its tangent leads (placed by the next
+/// click) are hatched.
+pub(super) fn paint(
+    p: &egui::Painter,
+    response: &Response,
+    camera: &Camera,
+    view: BoardView<'_>,
+    state: &State,
+    appearance: &Appearance,
+    hatch_unconfirmed_previews: bool,
+) {
     let guide = &state.radius.guide;
     let circle = guide.selected.as_ref().map(|(_, _, c)| c).or(guide.hovered.as_ref());
     let Some(circle) = circle else { return };
@@ -455,15 +490,17 @@ pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
     let (Some(plan), Some((_, layer, _))) = (&guide.preview, &guide.selected) else { return };
     let color =
         if state.preparation.refusal().is_some() { pcbcraft_chrome::canvas_scheme::active().collision } else { layer_color(view, appearance, layer) };
-    paint_arc(p, camera, response.rect, &plan.arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()));
+    let preview_state = pcbcraft_chrome::board::PreviewState::commit(hatch_unconfirmed_previews);
+    paint_arc(p, camera, response.rect, &plan.arc, color, &mut pcbcraft_chrome::board::TrackLabels::new(p.clone()), preview_state);
     for t in &plan.leads {
-        pcbcraft_chrome::board::track(
+        pcbcraft_chrome::board::track_with_state(
             p,
             [camera.screen(t.start, response.rect), camera.screen(t.end, response.rect)],
             (t.width_nm as f32 * scale).max(1.),
             color,
             false,
             true,
+            preview_state,
         );
     }
 }
@@ -472,6 +509,62 @@ pub(super) fn paint(p: &egui::Painter, response: &Response, camera: &Camera, vie
 mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
+
+    /// The guided arc and its tangent lead, both placed by the next click, are hatched with
+    /// the preference on and keep their solid copper strokes with the preference off.
+    #[test]
+    fn guided_preview_arc_and_lead_hatch_only_when_enabled() {
+        let mut s = pcbcraft_engine::Session::default();
+        s.apply("project.new", &json!({"create_board":true})).unwrap();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let mut editor = EditorView::new(ViewId(784));
+        editor.bind_opened_project(&s);
+        editor.switch(Workspace::Board, &s);
+        let source = editor.input(&s).unwrap();
+        let view = s.project().unwrap().board_view(editor.board.target.unwrap()).unwrap();
+        let layer = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+        let circle = Circle {
+            board: view.target,
+            address: circular_guide::Address::Drawing { drawing: Uuid::from_u128(1) },
+            center: Point { x_nm: 0, y_nm: 3_000_000 },
+            radius_nm: 2_000_000.,
+            physical_hole: false,
+            material_inside: None,
+            label: String::new(),
+            layer: Some(layer),
+        };
+        let arc = ArcTrack {
+            id: Uuid::from_u128(9),
+            layer,
+            width_nm: 500_000,
+            center: circle.center,
+            start: Point { x_nm: 0, y_nm: 0 },
+            end: Point { x_nm: 3_000_000, y_nm: 3_000_000 },
+            direction: Direction::Clockwise,
+        };
+        let lead = pcbcraft_engine::board::track::Track {
+            id: Uuid::from_u128(10),
+            locked: false,
+            layer,
+            width_nm: 500_000,
+            start: Point { x_nm: -3_000_000, y_nm: 0 },
+            end: Point { x_nm: 0, y_nm: 0 },
+        };
+        let mut state = State::default();
+        state.radius.active = true;
+        state.radius.guided = true;
+        state.radius.guide = Guide {
+            selected: Some((source, layer.to_string(), circle)),
+            preview: Some(Plan { arc, leads: vec![lead], radius_nm: 3_000_000., clearance_nm: 500_000. }),
+            ..Default::default()
+        };
+        let (hatches, solid) = super::super::tests::preview_strokes(&state, view, &layer.to_string(), false);
+        assert_eq!(hatches, 0, "off: the guided arc and lead are not hatched");
+        assert!(solid >= 2, "off: the guided arc and lead keep their solid copper strokes, got {solid}");
+        let (hatches, solid) = super::super::tests::preview_strokes(&state, view, &layer.to_string(), true);
+        assert!(hatches >= 8, "on: the guided arc and lead are hatched, got {hatches} strokes");
+        assert_eq!(solid, 0, "on: no solid copper stroke is left for the guided arc or lead");
+    }
 
     /// Automatic pickup skips a nearer circle with no room at the head; manual selection
     /// continues to choose by pointer distance without imposing an existing route head.
@@ -501,7 +594,16 @@ mod tests {
         let mut guide = Guide { catalog: Some((source, vec![near.clone(), feasible.clone()])), ..Default::default() };
         let layer = layer.to_string();
         let hidden = BTreeSet::new();
-        let input = Input { view, active: Some(&layer), hidden: &hidden, source: Some(source), enabled: true, popup_suspended: false };
+        let input = Input {
+            view,
+            active: Some(&layer),
+            hidden: &hidden,
+            source: Some(source),
+            enabled: true,
+            popup_suspended: false,
+            connectivity: None,
+            per_net_remove_loops: false,
+        };
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 1000.));
         let head = Point { x_nm: 1_000_000, y_nm: 0 };

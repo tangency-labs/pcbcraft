@@ -48,6 +48,9 @@ pub(super) struct Placement {
     pub(super) candidate: std::sync::Arc<pcbcraft_engine::Project>,
     /// Await the originating native host's first focused frame without starting a gesture there.
     pub(super) handoff: bool,
+    /// The anchor `candidate` was laid out at, unturned: its footprints are drawn moved from
+    /// there to `position` and turned by `rotation` about it.
+    pub(super) origin: Point,
     pub(super) position: Point,
     pub(super) rotation: u16,
 }
@@ -169,6 +172,8 @@ pub(super) struct Interaction {
     pub(super) reference_pick: Option<String>,
     pub(super) placement: Option<Placement>,
     pub(super) net_probe: Option<Option<usize>>,
+    pub(super) toggle_auto_remove_loops: bool,
+    pub(super) toggle_remove_loops_with_vias: bool,
     pub(super) dimension: Option<crate::board_dimension::Click>,
 }
 
@@ -313,7 +318,10 @@ pub(super) fn show(
     appearance: &crate::board_appearance::Appearance,
     owner_enabled: bool,
     navigation_enabled: bool,
+    nav_toggle: &mut crate::nav_mode::NavToggleState,
+    nav_mode_enabled: bool,
     navigation: Navigation,
+    routing: crate::preferences::RoutingPreferences,
     opacity: u8,
     grid_style: pcbcraft_chrome::grid::Style,
     label: &str,
@@ -323,6 +331,7 @@ pub(super) fn show(
     keymap: &crate::keymap::Keymap,
     library: Option<crate::library_editors::placed::Access<'_>>,
     outline_preview: Option<&crate::board_outline_corners::CanvasPreview<'_>>,
+    hatch_unconfirmed_previews: bool,
 ) -> Interaction {
     if !overlays.read_only
         && let Err(error) = project.require_no_teardrops()
@@ -339,7 +348,7 @@ pub(super) fn show(
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     let popup_open = egui::Popup::is_any_open(ui.ctx());
     let enabled = owner_enabled && !popup_open;
-    let route_menu_open = state.tracks.route_tool_armed() && response.context_menu_opened();
+    let route_menu_open = (state.tracks.route_tool_armed() || state.tracks.dragging()) && response.context_menu_opened();
     let routed = enabled.then(|| crate::editor_workspace::routed_secondary(ui, rect)).flatten();
     if routed.is_some() || secondary_pressed_here(&response) {
         state.context_menu_allowed = idle;
@@ -348,9 +357,17 @@ pub(super) fn show(
     // A pending commit keeps the sizes it was made with, as the ribbon fields do.
     let radius_enabled = enabled && !state.tracks.committing();
     state.tracks.pair.step_radius(&response, radius_enabled, unit, keymap);
-    state.tracks.bundle.step_radius(&response, radius_enabled, unit, keymap);
+    state.tracks.bundle.step_sizes(&response, radius_enabled, unit, keymap);
     state.tracks.step_corner_radius(&response, radius_enabled, unit, keymap);
-    camera.navigate_board(&response, rect, project, navigation_enabled && !egui::Popup::is_any_open(ui.ctx()), navigation);
+    camera.navigate_board(
+        &response,
+        rect,
+        project,
+        navigation_enabled && !egui::Popup::is_any_open(ui.ctx()),
+        navigation,
+        nav_toggle,
+        nav_mode_enabled,
+    );
     let placement_enabled = enabled;
     let enabled = enabled && state.placement.is_none();
     // The view-only ruler owns its clicks, so nothing else selects or edits while it is armed.
@@ -574,6 +591,19 @@ pub(super) fn show(
         state.move_requested = false;
         state.tracks.move_requested = true;
     }
+    // Resolve cached connectivity with net IDs ahead of routing/shaping interaction so active
+    // routes can snap mid-segment strictly onto same-net tracks and both routing and shaping
+    // honor per-net loop overrides.
+    let palette = appearance.net_palette(project.target, state.net_colors_visible());
+    let route_connectivity = (state.tracks.tool
+        || state.tracks.radius.active
+        || state.tracks.dragging()
+        || state.tracks.drag_segment_requested
+        || !state.tracks.selected.is_empty()
+        || primary_drag)
+        .then(|| state.copper_connectivity(project, source, true));
+    let route_connectivity = route_connectivity.as_ref();
+    let route_copper = route_connectivity.and_then(|result| result.as_ref().ok()).map(AsRef::as_ref);
     // An actual pad can claim its click. The footprint envelope never masks exposed copper.
     let route_eligible = state.draft.is_none()
         && state.box_drag.is_none()
@@ -583,6 +613,7 @@ pub(super) fn show(
         && state.drawing.tool.is_none()
         && state.drawing.source().is_none();
     state.tracks.corners_key = keymap.display_or_empty(crate::keymap::BOARD_ROUTE_CORNERS);
+    state.tracks.loop_toggle_key = keymap.display_or_empty(crate::keymap::BOARD_TOGGLE_LOOP_REMOVAL);
     let route = crate::board_tracks::interact(
         ui,
         &response,
@@ -596,44 +627,58 @@ pub(super) fn show(
         owner_enabled && popup_open && route_eligible,
         if primary_drag { press_on_pad } else { over_pad.is_some() },
         copper_kinds,
+        routing,
+        appearance,
+        route_copper,
     );
-    let zone = crate::board_drawing::interact(
-        ui,
-        &response,
-        camera,
-        project,
-        &mut state.zones,
-        state.tracks.width_nm,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        source,
-        enabled
-            && state.draft.is_none()
-            && state.box_drag.is_none()
-            && !footprint_drag
-            && !route.consumed
-            && !state.tracks.busy()
-            && state.drawing.tool.is_none()
-            && state.drawing.source().is_none(),
-        state.move_requested,
-        filters.zones,
-    );
+    let suspend_for_last_route = enabled && state.tracks.is_last_route_commit(source);
+    let zone = if suspend_for_last_route {
+        state.zones.clear_key_requests();
+        crate::board_drawing::Interaction::default()
+    } else {
+        crate::board_drawing::interact(
+            ui,
+            &response,
+            camera,
+            project,
+            &mut state.zones,
+            state.tracks.width_nm,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            source,
+            enabled
+                && state.draft.is_none()
+                && state.box_drag.is_none()
+                && !footprint_drag
+                && !route.consumed
+                && !state.tracks.busy()
+                && state.drawing.tool.is_none()
+                && state.drawing.source().is_none(),
+            state.move_requested,
+            filters.zones,
+        )
+    };
     let drawing_enabled =
         enabled && state.draft.is_none() && state.box_drag.is_none() && !footprint_drag && !route.consumed && !zone.consumed && !state.tracks.busy();
-    let edge = crate::board_drawing::interact(
-        ui,
-        &response,
-        camera,
-        project,
-        &mut state.drawing,
-        state.tracks.width_nm,
-        state.active_layer.as_deref(),
-        &state.hidden_layers,
-        source,
-        drawing_enabled,
-        state.move_requested,
-        filters.graphics,
-    );
+    let edge = if suspend_for_last_route {
+        state.drawing.clear_key_requests();
+        crate::board_drawing::Interaction::default()
+    } else {
+        crate::board_drawing::interact(
+            ui,
+            &response,
+            camera,
+            project,
+            &mut state.drawing,
+            state.tracks.width_nm,
+            state.active_layer.as_deref(),
+            &state.hidden_layers,
+            source,
+            drawing_enabled,
+            state.move_requested,
+            filters.graphics,
+        )
+    };
     let enabled = enabled && !edge.consumed && !route.consumed && !zone.consumed;
     if secondary_click {
         // Exposed copper is above a footprint's body, and a footprint's own pads above copper.
@@ -644,7 +689,7 @@ pub(super) fn show(
         let via = || copper.filter(|id| project.vias().iter().any(|via| via.id == *id)).map(crate::board_test_points::marks::Object::Via);
         // Like picking: a via in a pad comes first unless pads are selectable.
         state.test_point_menu = source.zip(via().or(test_pad));
-        let footprint = || properties_pointer.filter(|_| context_click).and_then(&hit).map(|footprint| footprint.id.clone());
+        let footprint = || properties_pointer.filter(|_| context_click).and_then(hit).map(|footprint| footprint.id.clone());
         state.matching_menu = source.zip(copper.map(|id| id.to_string()).or_else(footprint).or_else(|| sole_selected(state)));
     }
     let properties = if secondary_click {
@@ -667,6 +712,8 @@ pub(super) fn show(
         track_edit: route.command,
         reference_edit,
         reference_pick,
+        toggle_auto_remove_loops: route.toggle_auto_remove_loops,
+        toggle_remove_loops_with_vias: route.toggle_remove_loops_with_vias,
         dimension,
         ..Interaction::default()
     };
@@ -895,7 +942,6 @@ pub(super) fn show(
     board::canvas(&p, rect, camera.screen(Point { x_nm: 0, y_nm: 0 }, rect), camera.snap_step(), opacity, grid_style);
     let ratsnest = state.ratsnest(project, source);
     let requested = std::mem::take(&mut state.net_highlight_requested) && enabled;
-    let palette = appearance.net_palette(project.target, state.net_colors_visible());
     // Per-net and per-class ratsnest filters and class colours resolve each airwire's persistent net.
     let style_airwires = ratsnest.is_some() && (!state.ratsnest_nets.is_default() || !state.ratsnest_classes.is_default());
     let live_routing = ratsnest.is_some() && state.tracks.routing();
@@ -907,9 +953,16 @@ pub(super) fn show(
         || live_routing
         || live_moving
         || highlighted_net.is_some()
-        || state.tracks.route_contact().is_some())
-    .then(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires))
-    .transpose();
+        || state.tracks.route_contact().is_some()
+        || state.tracks.tune.tool)
+        // Routing always requests IDs, a superset of either render request. Keep errors too:
+        // transient clipboard and move previews have no revision-keyed cache.
+        .then(|| {
+            route_connectivity
+                .cloned()
+                .unwrap_or_else(|| state.copper_connectivity(project, source, palette.is_some() || style_airwires || state.tracks.tune.tool))
+        })
+        .transpose();
     let connectivity = match connectivity {
         Ok(value) => value,
         Err(error) => {
@@ -922,10 +975,22 @@ pub(super) fn show(
             net_under(pointer, camera, rect, project, footprints, (&state.hidden_layers, &colors), state.active_layer.as_deref(), connectivity)
         }));
     }
+    let active_route_connectivity = route_copper.or(connectivity.as_deref());
     state.tracks.find_end_pads(project);
     if route.consumed {
-        crate::board_tracks::prepare_preview(&response, camera, project, &mut state.tracks, state.active_layer.as_deref());
+        crate::board_tracks::prepare_preview(
+            &response,
+            camera,
+            project,
+            &mut state.tracks,
+            state.active_layer.as_deref(),
+            routing,
+            appearance,
+            active_route_connectivity,
+            hatch_unconfirmed_previews,
+        );
     }
+    state.tracks.prepare_first_shove(ui.ctx(), routing, hatch_unconfirmed_previews);
     let net_colors = palette.zip(connectivity.as_deref()).map(|(palette, connectivity)| crate::board_appearance::NetColors { palette, connectivity });
     let focus =
         connectivity.as_deref().and_then(|data| CopperFocus::new(data, state.tracks.route_contact(), out.net_probe.unwrap_or(highlighted_net)));
@@ -977,6 +1042,9 @@ pub(super) fn show(
             dim_inactive,
             pass,
             labels,
+            hatch_unconfirmed_previews,
+            state.preview_selection,
+            &state.preview_tracks,
             &mut edit_guides,
         );
     };
@@ -999,6 +1067,8 @@ pub(super) fn show(
         drag_ends: drag_ends.as_ref(),
         collisions: state.tracks.routing_collisions(),
         end_pads: state.tracks.end_pads(),
+        camera,
+        rect,
         net_names: !state.hidden_layers.contains(crate::editor_view::NET_NAMES_KEY),
     };
     if active_copper.is_some() {
@@ -1013,6 +1083,8 @@ pub(super) fn show(
             |footprint| {
                 shown.is_some_and(|draft| draft.footprint == footprint.id)
                     || state.reference_drag.as_ref().or(out.reference_edit.as_ref()).is_some_and(|draft| draft.footprint == footprint.id)
+                    || (hatch_unconfirmed_previews
+                        && ((state.preview_selection && state.selection.contains(&footprint.id)) || state.preview_footprints.contains(&footprint.id)))
             },
             |footprint| {
                 state.selection.contains(&footprint.id) || selected_reference.as_ref() == Some(&footprint.id) || highlighted.contains(&footprint.id)
@@ -1024,7 +1096,19 @@ pub(super) fn show(
         );
         crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
     }
-    crate::board_drawing::paint(&context, rect, camera, project, &mut state.zones, state.tracks.width_nm, &state.hidden_layers, appearance, palette);
+    crate::board_drawing::paint(
+        &context,
+        rect,
+        camera,
+        project,
+        &mut state.zones,
+        state.tracks.width_nm,
+        &state.hidden_layers,
+        appearance,
+        palette,
+        hatch_unconfirmed_previews,
+        state.preview_selection,
+    );
     let dimensioned = crate::board_drawing::paint(
         &context,
         rect,
@@ -1035,8 +1119,21 @@ pub(super) fn show(
         &state.hidden_layers,
         appearance,
         None,
+        hatch_unconfirmed_previews,
+        state.preview_selection,
     );
-    if let Some(hl) = pour_highlight
+    // Preview the authored boundary even when its zone has no completed pour.
+    let hovered = state.zones.browser_hover.and_then(|id| {
+        let zone = project.zones().iter().find(|zone| zone.id == id)?;
+        let layer = zone
+            .layers
+            .iter()
+            .copied()
+            .filter(|layer| !state.hidden_layers.contains(&layer.to_string()))
+            .max_by_key(|layer| Some(*layer) == active_copper)?;
+        Some(crate::board_panels::pour_inspector::PourKey { zone: id, layer })
+    });
+    if let Some(hl) = hovered.or(pour_highlight)
         && let Some(zone) = project.zones().iter().find(|zone| zone.id == hl.zone && zone.on_layer(hl.layer))
         && let Some(layer) = project.layers().into_iter().find(|layer| layer.id == hl.layer)
     {
@@ -1120,9 +1217,12 @@ pub(super) fn show(
                 }
                 None => None,
             };
-            routed_net
-                .filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache))
-                .and_then(|net_idx| state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, lines)))
+            routed_net.filter(|&net_idx| net_needs_live_build(net_idx, &state.ratsnest_nets, &state.ratsnest_classes, &mut class_cache)).and_then(
+                |net_idx| {
+                    let head = preview.tip;
+                    state.live_ratsnest_cache.route_lines(project, source, conn, net_idx, preview).map(|lines| (net_idx, head, lines))
+                },
+            )
         } else {
             state.live_ratsnest_cache.clear_route();
             None
@@ -1180,7 +1280,7 @@ pub(super) fn show(
             };
 
         for (index, line) in ratsnest.lines.iter().enumerate() {
-            if live_route_lines.as_ref().is_some_and(|(net_idx, _)| line.net == *net_idx) {
+            if live_route_lines.as_ref().is_some_and(|(net_idx, ..)| line.net == *net_idx) {
                 continue;
             }
             if live_move_lines.as_ref().is_some_and(|(nets, _)| nets.binary_search(&line.net).is_ok()) {
@@ -1189,8 +1289,15 @@ pub(super) fn show(
             let net_id = airwire_nets.as_ref().and_then(|nets| nets.get(index).copied().flatten());
             paint_line(line, net_id, live_move_lines.is_none(), false);
         }
-        if let Some((_, lines)) = &live_route_lines {
-            for line in lines.iter() {
+        if let Some((_, head, lines)) = &live_route_lines {
+            // The dashed alignment line stands in for the airwire from the route's head to the same pad, which
+            // would fill its gaps. The head can be a few frames behind the pointer the dashed line ends at.
+            let aligned = state.tracks.alignment(&response).map(|[pad, _]| pad);
+            let covered = |line: &&pcbcraft_engine::board::ratsnest::Airwire| {
+                let ends = [line.from.position, line.to.position];
+                aligned.is_some_and(|pad| ends == [pad, *head] || ends == [*head, pad])
+            };
+            for line in lines.iter().filter(|line| !covered(line)) {
                 let net_id = connectivity.as_deref().and_then(|conn| conn.airwire_net(line));
                 paint_line(line, net_id, false, true);
             }
@@ -1201,6 +1308,8 @@ pub(super) fn show(
                 paint_line(line, net_id, false, false);
             }
         }
+    } else if state.force_vectors_visible() && ratsnest.is_some() && shown.is_some() {
+        state.live_ratsnest_cache.clear_route();
     } else {
         state.live_ratsnest_cache.clear();
     }
@@ -1281,7 +1390,13 @@ pub(super) fn show(
         } else {
             None
         };
-        board::footprint_in_bounds(
+        let reference_preview = reference.is_some();
+        let preview_footprint = pose.is_some()
+            || (state.preview_selection && state.selection.contains(&footprint.id))
+            || state.preview_footprints.contains(&footprint.id);
+        let fp_state = board::PreviewState::commit(hatch_unconfirmed_previews && preview_footprint);
+        let ref_state = board::PreviewState::commit(hatch_unconfirmed_previews && (preview_footprint || reference_preview));
+        board::footprint_in_bounds_with_reference_state(
             &p,
             &pads,
             &graphics,
@@ -1294,9 +1409,21 @@ pub(super) fn show(
             bounds,
             reference_overview,
             Some(&mut slots),
+            fp_state,
+            ref_state,
         );
-        collect_openings(&mut openings, &mut slots, &footprint, camera, rect, state.selection.contains(&footprint.id));
-        if selected || reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer)) {
+        collect_openings(&mut openings, &mut slots, &footprint, camera, rect, state.selection.contains(&footprint.id), fp_state);
+        let reference_hovered =
+            reference_enabled && selectable(&footprint) && response.hover_pos().is_some_and(|pointer| reference_bounds.contains(pointer));
+        if reference_preview && hatch_unconfirmed_previews && !footprint.physical_reference {
+            board::reference_outline_with_state(
+                &p,
+                reference_bounds,
+                selected || reference_preview,
+                reference_color,
+                board::PreviewState::CommitHatched,
+            );
+        } else if selected || reference_hovered {
             board::reference_outline(&p, reference_bounds, selected, reference_color);
         }
     }
@@ -1349,12 +1476,72 @@ pub(super) fn show(
             state.box_drag = None;
         }
     }
+    crate::board_tracks::paint_loop_removal_preview(&p, rect, camera, project, &mut state.tracks);
     if route.consumed {
-        crate::board_tracks::paint_draft(&p, &response, camera, project, &mut state.tracks, state.active_layer.as_deref(), appearance);
+        crate::board_tracks::paint_draft(
+            &p,
+            &response,
+            camera,
+            project,
+            &mut state.tracks,
+            state.active_layer.as_deref(),
+            appearance,
+            active_route_connectivity,
+            hatch_unconfirmed_previews,
+        );
     }
     crate::board_tracks::paint_collisions(&p, rect, camera, project, &state.tracks, &state.hidden_layers);
     if !pad_outlines.is_empty() {
         p.extend(pad_outlines);
+    }
+    // Force vectors are advice over the placed parts, from each footprint's origin to where its
+    // airwires would be shortest. A footprint being moved shows its live airwires instead.
+    if state.force_vectors_visible()
+        && let Some(ratsnest) = &ratsnest
+    {
+        let draft_footprint = shown.map(|draft| draft.footprint.as_str());
+        let forces = state.placement_forces(project, ratsnest, footprints, draft_footprint);
+        // A single-part draft leaves the accepted ratsnest unchanged. Stationary parts on any
+        // net affected by the draft would otherwise keep stale arrows pointing at the old pose,
+        // unlike those in a group preview.
+        let mut dependents = BTreeSet::new();
+        if let Some(draft) = shown {
+            if let Some(footprint) = footprints.iter().find(|footprint| footprint.id == draft.footprint) {
+                let affected = state.live_ratsnest_cache.move_affected_nets(project, source, connectivity.as_ref(), footprint, draft, ratsnest);
+                if !affected.is_empty() {
+                    for line in &ratsnest.lines {
+                        if affected.binary_search(&line.net).is_ok() {
+                            dependents.insert(line.from.footprint.as_str());
+                            dependents.insert(line.to.footprint.as_str());
+                        }
+                    }
+                    let conn = connectivity.as_deref();
+                    for fp in footprints {
+                        if fp.pads.iter().any(|pad| {
+                            let hit = |net| affected.binary_search(&net).is_ok();
+                            pad.net_membership.is_some_and(hit) || conn.and_then(|c| c.pad_membership(&fp.id, &pad.number)).is_some_and(hit)
+                        }) {
+                            dependents.insert(fp.id.as_str());
+                        }
+                    }
+                }
+            } else {
+                state.live_ratsnest_cache.clear_move();
+                for line in &ratsnest.lines {
+                    if line.from.footprint == draft.footprint {
+                        dependents.insert(line.to.footprint.as_str());
+                    } else if line.to.footprint == draft.footprint {
+                        dependents.insert(line.from.footprint.as_str());
+                    }
+                }
+            }
+        }
+        for force in forces.iter() {
+            if force.length_nm == 0 || state.is_moving_footprint(draft_footprint, &force.footprint) || dependents.contains(force.footprint.as_str()) {
+                continue;
+            }
+            board::force_vector(&p, camera.screen(force.position, rect), camera.screen(force.target, rect));
+        }
     }
     // Dimensions follow a moved footprint's shown pose, as its airwires do.
     let moved = shown.and_then(|draft| Some((draft, footprints.iter().find(|footprint| footprint.id == draft.footprint)?)));
@@ -1393,7 +1580,20 @@ pub(super) fn show(
     {
         board::empty(&p, rect);
     }
-    out.placement = place_group(ui, &response, project, camera, state, source, appearance, placement_enabled, visible, color, rotation);
+    out.placement = place_group(
+        ui,
+        &response,
+        project,
+        camera,
+        state,
+        source,
+        appearance,
+        placement_enabled,
+        visible,
+        color,
+        rotation,
+        hatch_unconfirmed_previews,
+    );
     if let Some(source) = source.filter(|_| idle && state.context_menu_allowed && !crate::board_clipboard::busy(state)) {
         if let Some(pointer) = routed.or_else(|| response.secondary_clicked().then(|| response.interact_pointer_pos()).flatten()) {
             state.vertex_menu = {
@@ -1632,6 +1832,7 @@ fn place_group(
     visible: bool,
     color: egui::Color32,
     rotation: u16,
+    hatch_unconfirmed_previews: bool,
 ) -> Option<Placement> {
     let mut placement = state.placement.take()?;
     if Some(placement.source) != source {
@@ -1654,7 +1855,7 @@ fn place_group(
         placement.position = camera.snap(pointer, response.rect);
     }
     let transform = |point: Point| {
-        let (x, y) = rotate(point.x_nm, point.y_nm, (placement.rotation / 90) as u8);
+        let (x, y) = rotate(point.x_nm - placement.origin.x_nm, point.y_nm - placement.origin.y_nm, (placement.rotation / 90) as u8);
         Point { x_nm: placement.position.x_nm + x, y_nm: placement.position.y_nm + y }
     };
     if let Some(board) = placement.candidate.board_view(project.target) {
@@ -1704,7 +1905,8 @@ fn place_group(
             if !bounds.is_positive() {
                 continue;
             }
-            pcbcraft_chrome::board::footprint_in_bounds(
+            let preview_state = board::PreviewState::commit(hatch_unconfirmed_previews);
+            pcbcraft_chrome::board::footprint_in_bounds_with_state(
                 ui.painter(),
                 &pads,
                 &graphics,
@@ -1717,8 +1919,9 @@ fn place_group(
                 bounds,
                 None,
                 Some(&mut slots),
+                preview_state,
             );
-            collect_openings(&mut openings, &mut slots, &footprint, camera, response.rect, true);
+            collect_openings(&mut openings, &mut slots, &footprint, camera, response.rect, true, preview_state);
         }
         paint_openings(ui.painter(), ui.painter(), openings);
     }
@@ -2400,9 +2603,9 @@ fn slot_screen(slot: pcbcraft_engine::board::slot::ResolvedPlatedSlot, camera: &
 
 /// A through opening held back until every footprint in the pass has painted its copper.
 enum Opening {
-    /// Projected centre, radius and selection of a non-plated hole.
-    Hole(Pos2, f32, bool),
-    MechanicalSlot([Pos2; 2], f32, bool),
+    /// Projected centre, radius, selection and preview state of a non-plated hole.
+    Hole(Pos2, f32, bool, board::PreviewState),
+    MechanicalSlot([Pos2; 2], f32, bool, board::PreviewState),
     /// A plated slot with its pad label, styled by its own footprint's pass.
     Slot(Box<board::SlotOpening>),
 }
@@ -2416,15 +2619,16 @@ fn collect_openings(
     camera: &Camera,
     rect: Rect,
     selected: bool,
+    preview_state: board::PreviewState,
 ) {
     openings.extend(slots.drain(..).map(|slot| Opening::Slot(Box::new(slot))));
     openings.extend(footprint.non_plated_holes.iter().map(|hole| {
         let (center, radius) = hole_circle(hole, camera, rect);
-        Opening::Hole(center, radius, selected)
+        Opening::Hole(center, radius, selected, preview_state)
     }));
     openings.extend(footprint.mechanical_slots.iter().map(|&slot| {
         let (ends, radius) = slot_screen(slot, camera, rect);
-        Opening::MechanicalSlot(ends, radius, selected)
+        Opening::MechanicalSlot(ends, radius, selected, preview_state)
     }));
 }
 
@@ -2432,8 +2636,8 @@ fn collect_openings(
 fn paint_openings(painter: &egui::Painter, mechanical: &egui::Painter, openings: Vec<Opening>) {
     for opening in openings {
         match opening {
-            Opening::Hole(center, radius, selected) => board::non_plated_hole(mechanical, center, radius, selected),
-            Opening::MechanicalSlot(ends, radius, selected) => board::non_plated_slot(mechanical, ends, radius, selected),
+            Opening::Hole(center, radius, selected, state) => board::non_plated_hole_with_state(mechanical, center, radius, selected, state),
+            Opening::MechanicalSlot(ends, radius, selected, state) => board::non_plated_slot_with_state(mechanical, ends, radius, selected, state),
             Opening::Slot(slot) => board::slot_opening(painter, &slot),
         }
     }
@@ -2486,6 +2690,8 @@ struct PadInk<'a> {
     collisions: Option<&'a BTreeSet<String>>,
     /// The pads a pair or group route in progress can end on.
     end_pads: Option<&'a crate::board_tracks::EndPads>,
+    camera: &'a Camera,
+    rect: Rect,
     net_names: bool,
 }
 
@@ -2532,7 +2738,7 @@ impl PadInk<'_> {
         }
         if let Some(end_pads) = self.end_pads {
             for pad in pads.iter() {
-                if end_pads.contains(&footprint.id, &pad.number) {
+                if end_pads.contains(&footprint.id, &pad.number, |middle| self.camera.screen(middle, self.rect) == pad.center) {
                     let accent = pcbcraft_chrome::canvas_scheme::active().selection;
                     let stroke = egui::Stroke::new(2., accent);
                     if pad.copper.is_some() {
@@ -3311,6 +3517,7 @@ mod tests {
                     components: footprints.iter().map(|f| f.component.clone()).collect(),
                     candidate: s.snapshot().unwrap(),
                     handoff: false,
+                    origin: Point { x_nm: 0, y_nm: 0 },
                     position: shift,
                     rotation: 90,
                 });
@@ -3333,7 +3540,10 @@ mod tests {
                     &appearance,
                     preview,
                     preview,
+                    &mut crate::nav_mode::NavToggleState::default(),
+                    false,
                     Navigation::default(),
+                    crate::preferences::RoutingPreferences::default(),
                     0,
                     pcbcraft_chrome::grid::Style::Off,
                     "PCB canvas",
@@ -3343,6 +3553,7 @@ mod tests {
                     &crate::keymap::Keymap::default(),
                     None,
                     None,
+                    false,
                 );
                 projected = hole_circle(&opening, &camera, rect);
             });
@@ -3399,6 +3610,7 @@ mod tests {
                     components: footprints.iter().map(|f| f.component.clone()).collect(),
                     candidate: s.snapshot().unwrap(),
                     handoff: false,
+                    origin: Point { x_nm: 0, y_nm: 0 },
                     position: shift,
                     rotation: 90,
                 });
@@ -3421,7 +3633,10 @@ mod tests {
                     &appearance,
                     preview,
                     preview,
+                    &mut crate::nav_mode::NavToggleState::default(),
+                    false,
                     Navigation::default(),
+                    crate::preferences::RoutingPreferences::default(),
                     0,
                     pcbcraft_chrome::grid::Style::Off,
                     "PCB canvas",
@@ -3431,6 +3646,7 @@ mod tests {
                     &crate::keymap::Keymap::default(),
                     None,
                     None,
+                    false,
                 );
                 center = camera.screen(opening, rect);
             });
@@ -3581,7 +3797,9 @@ mod tests {
         }
     }
 
-    /// The placement painter draws the imported guide at its rotated group destination.
+    /// The placement painter draws the imported guide at its rotated group destination, moved
+    /// from the anchor the candidate was laid out at: a large Update PCB group starts centred on
+    /// the board origin rather than at it.
     #[test]
     fn footprint_user_artwork_moves_in_group_placement_preview() {
         use crate::editor_view::{EditorView, ViewId};
@@ -3594,11 +3812,13 @@ mod tests {
         let source = editor.input(&session).unwrap();
         let mut state = BoardState::default();
         let shift = Point { x_nm: 7_000_000, y_nm: -8_000_000 };
+        let origin = Point { x_nm: 2_000_000, y_nm: -3_000_000 };
         state.placement = Some(Placement {
             source,
             components: vec![footprint.component],
             candidate: session.snapshot().unwrap(),
             handoff: false,
+            origin,
             position: shift,
             rotation: 90,
         });
@@ -3623,7 +3843,10 @@ mod tests {
                 &appearance,
                 true,
                 true,
+                &mut crate::nav_mode::NavToggleState::default(),
+                false,
                 Navigation::default(),
+                crate::preferences::RoutingPreferences::default(),
                 0,
                 pcbcraft_chrome::grid::Style::Off,
                 "PCB canvas",
@@ -3633,9 +3856,10 @@ mod tests {
                 &crate::keymap::Keymap::default(),
                 None,
                 None,
+                false,
             );
             let moved = |point: Point| {
-                let (x, y) = rotate(point.x_nm, point.y_nm, 1);
+                let (x, y) = rotate(point.x_nm - origin.x_nm, point.y_nm - origin.y_nm, 1);
                 camera.screen(Point { x_nm: shift.x_nm + x, y_nm: shift.y_nm + y }, rect)
             };
             expected = GUIDE_POINTS.map(moved);

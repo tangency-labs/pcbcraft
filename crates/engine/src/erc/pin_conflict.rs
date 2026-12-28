@@ -15,8 +15,6 @@
 //! [`ConnectionKind::from_hierarchical_label`] on child sheets. A connection made only through
 //! another sheet cannot join local groups.
 
-pub(super) mod cooperative;
-
 use super::conflict_table::{ConflictPair, ConflictSeverity, ConflictTable, ConnectionKind};
 use super::waivers::{self, Screen};
 use crate::no_connect::Appearance;

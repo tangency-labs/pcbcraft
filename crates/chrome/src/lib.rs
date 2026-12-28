@@ -40,8 +40,8 @@ pub mod pcb_update;
 pub mod pour_inspector;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod preview;
+pub mod preview_style;
 pub mod properties;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod render_workspace;
 mod ribbon_icons;
 pub mod rule_form;
@@ -50,6 +50,7 @@ pub mod selection_filters;
 pub mod settings;
 pub mod shell;
 pub mod shortcuts;
+pub mod supply_tree;
 pub mod theme;
 pub mod theme_picker;
 mod titlebar;

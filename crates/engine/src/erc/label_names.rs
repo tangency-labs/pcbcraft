@@ -1,33 +1,55 @@
-//! Label name conflicts: authored names that look alike but do not connect as intended.
-//!
-//! Two project-wide rules, independent of wiring:
-//! - `case_only_names`: two or more authored names (local labels, global labels or power
-//!   symbols) that are equal after Unicode lowercasing (`str::to_lowercase`) but differ in
-//!   their bytes, such as `CLK` and `clk`. Names never connect by case, so these are usually
-//!   a typing mistake.
-//! - `local_global_same_name`: one name used by at least one local label and at least one
-//!   global label. A local label only joins its own sheet, so the two may not be the same net.
-//!
-//! Bus labels and hierarchical interface labels do not participate, matching [`super::net_names`].
-//! Both rules only report; they never change connectivity or which name a net shows.
+//! Project-wide spelling conflicts, independent of whether the labels are wired together.
+//! Compare the same resolved names as connectivity, without changing the nets they name.
 
-use super::net_names::{self, MAX_FINDINGS, MAX_NAMES, MAX_PLACEMENTS, NameUse, Placement, Source};
-use crate::Project;
+use super::waivers::{self, Screen};
+use crate::{
+    Project, SheetTarget,
+    schematic::{Point, WireEndpoint, symbol_id},
+};
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-/// Finding rule for names that differ only in letter case.
+/// Distinct names equal after Unicode lowercasing.
 pub const CASE_ONLY: &str = "case_only_names";
-/// Finding rule for one name used by both a local and a global label.
+/// The same spelling on a local and a global label.
 pub const LOCAL_GLOBAL: &str = "local_global_same_name";
 
-/// One label name conflict. Keys come from the names involved, never report ordering.
+const MAX_FINDINGS: usize = 256;
+const MAX_NAMES: usize = 64;
+const MAX_PLACEMENTS: usize = 16;
+
+/// The source of a resolved name, in report order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Local,
+    Global,
+    Power,
+}
+
+/// One drawing of an authored name, with its electrical anchor.
+#[derive(Clone, Debug, Serialize)]
+pub struct Placement {
+    pub source: Source,
+    pub sheet: SheetTarget,
+    pub object: String,
+    pub at: Point,
+}
+
+/// One spelling and the placements that use it.
+#[derive(Clone, Debug, Serialize)]
+pub struct NameUse {
+    pub name: String,
+    pub placements: Vec<Placement>,
+    pub total_placements: usize,
+}
+
+/// A warning for one group of spellings or one shared local/global spelling.
 #[derive(Clone, Debug, Serialize)]
 pub struct Finding {
     pub key: String,
     pub rule: &'static str,
     pub severity: &'static str,
-    /// Every name involved, in byte order, each with its placements.
     pub names: Vec<NameUse>,
     pub total_names: usize,
 }
@@ -41,97 +63,105 @@ pub struct Report {
     pub truncated: bool,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Candidate<'a> {
-    CaseOnly(&'a str),
-    LocalGlobal(&'a str),
-}
-
-/// Build one bounded `NameUse`, keeping at most `MAX_PLACEMENTS` in canonical placement order.
-fn bounded_name_use<'a>(name: &str, placements: impl Iterator<Item = &'a Placement>, truncated: &mut bool) -> NameUse {
-    let mut kept = Vec::new();
-    let mut total_placements = 0;
-    for placement in placements {
-        total_placements += 1;
-        net_names::push_bounded_placement(&mut kept, placement);
-    }
-    *truncated |= total_placements > MAX_PLACEMENTS;
-    NameUse { name: name.to_owned(), placements: kept.into_iter().cloned().collect(), total_placements }
-}
-
-/// Report case-only and local/global name conflicts over every sheet, sorted by key.
-pub(super) fn evaluate(project: &Project) -> Report {
-    let (anchors, _) = net_names::authored_names(project);
-    let mut by_name = BTreeMap::<&str, Vec<&Placement>>::new();
-    for (name, placement) in anchors.values() {
-        by_name.entry(name.as_str()).or_default().push(placement);
-    }
-    let mut folded = BTreeMap::<String, Vec<&str>>::new();
-    for &name in by_name.keys() {
-        folded.entry(name.to_lowercase()).or_default().push(name);
-    }
-    let mut kept = BTreeSet::new();
-    let mut total_findings = 0;
-    for (fold, names) in &folded {
-        if names.len() > 1 {
-            total_findings += 1;
-            let key = format!("{CASE_ONLY}/{}", crate::nets::display::token(fold));
-            kept.insert((key, Candidate::CaseOnly(fold.as_str())));
-            if kept.len() > MAX_FINDINGS {
-                kept.pop_last();
-            }
+/// Each placement belongs to one exact spelling. Bus labels are not electrical contacts;
+/// hierarchical labels and sheet pins are interfaces, not names of the net.
+fn authored_names(project: &Project) -> BTreeMap<String, Vec<Placement>> {
+    let mut by_name = BTreeMap::<String, Vec<Placement>>::new();
+    let mut view = project.clone();
+    for (index, info) in project.sheets().enumerate() {
+        view.sheet_index = index;
+        for (end, name, at, global) in view.wire_markers() {
+            let (source, object) = match end {
+                WireEndpoint::Terminal(pin) => (Source::Power, symbol_id(pin.symbol)),
+                WireEndpoint::NetLabel(id) => (if global { Source::Global } else { Source::Local }, format!("net-label-{id}")),
+                _ => continue,
+            };
+            let name = view.resolved_net_name(name).into_owned();
+            by_name.entry(name).or_default().push(Placement { source, sheet: info.target, object, at });
         }
     }
-    for (&name, placements) in &by_name {
-        let (mut local, mut global) = (false, false);
+    by_name
+}
+
+/// Keep even long escaped names addressable by the waiver command. A literal slash cannot
+/// occur inside a token, so the compact form cannot collide with a short spelling.
+fn finding_key(rule: &str, name: &str) -> String {
+    let key = format!("{rule}/{}", crate::nets::display::token(name));
+    if key.len() <= waivers::MAX_KEY_LEN { key } else { format!("{rule}/long/{}", waivers::fingerprint(&[name.to_owned()])) }
+}
+
+type Spelling<'a> = (&'a str, &'a [Placement]);
+
+/// Fingerprint all participants, including those beyond the detail limits, but not their positions.
+fn circuit(spellings: &[Spelling<'_>]) -> Vec<String> {
+    let mut parts = Vec::new();
+    for &(name, placements) in spellings {
         for at in placements {
-            match at.source {
-                Source::Local => local = true,
-                Source::Global => global = true,
-                Source::Power => {}
-            }
-            if local && global {
-                break;
-            }
-        }
-        if local && global {
-            total_findings += 1;
-            let key = format!("{LOCAL_GLOBAL}/{}", crate::nets::display::token(name));
-            kept.insert((key, Candidate::LocalGlobal(name)));
-            if kept.len() > MAX_FINDINGS {
-                kept.pop_last();
-            }
+            parts.push(format!("{:?}/{}/{}/{name}", at.source, at.sheet.id(), at.object));
         }
     }
-    let mut findings = Vec::with_capacity(kept.len());
-    let mut truncated = total_findings > kept.len();
-    for (key, candidate) in kept {
-        match candidate {
-            Candidate::CaseOnly(fold) => {
-                let spellings = &folded[fold];
-                let total_names = spellings.len();
-                truncated |= total_names > MAX_NAMES;
-                let mut names = Vec::with_capacity(total_names.min(MAX_NAMES));
-                for &name in spellings.iter().take(MAX_NAMES) {
-                    names.push(bounded_name_use(name, by_name[name].iter().copied(), &mut truncated));
-                }
-                findings.push(Finding { key, rule: CASE_ONLY, severity: "warning", names, total_names });
-            }
-            Candidate::LocalGlobal(name) => {
-                let labels = by_name[name].iter().copied().filter(|at| at.source != Source::Power);
-                let usage = bounded_name_use(name, labels, &mut truncated);
-                findings.push(Finding { key, rule: LOCAL_GLOBAL, severity: "warning", names: vec![usage], total_names: 1 });
-            }
+    parts.sort();
+    parts
+}
+
+/// Build details only for retained or waived findings.
+fn detail(key: String, rule: &'static str, spellings: &[Spelling<'_>]) -> Finding {
+    let mut names = Vec::new();
+    for &(name, all) in spellings.iter().take(MAX_NAMES) {
+        let placements = all.iter().take(MAX_PLACEMENTS).cloned().collect();
+        names.push(NameUse { name: name.into(), placements, total_placements: all.len() });
+    }
+    Finding { key, rule, severity: "warning", names, total_names: spellings.len() }
+}
+
+/// Group exact spellings once, and use byte-ordered spelling groups for both warnings.
+/// Local/global comparisons omit power symbols, even if they use the same spelling.
+pub(super) fn evaluate(project: &Project, screen: &mut Screen) -> Report {
+    let mut by_name = authored_names(project);
+    let mut folded = BTreeMap::<String, Vec<Spelling<'_>>>::new();
+    let mut kept = BTreeMap::new();
+    let mut total_findings = 0;
+    let mut consider = |rule, name: &str, spellings: Vec<_>| {
+        let key = finding_key(rule, name);
+        if screen.covers(&key, None, || circuit(&spellings), || waivers::Finding::LabelNames(detail(key.clone(), rule, &spellings))) {
+            return;
         }
+        total_findings += 1;
+        kept.insert(key, (rule, spellings));
+        if kept.len() > MAX_FINDINGS {
+            kept.pop_last();
+        }
+    };
+    for (name, placements) in &mut by_name {
+        // Group the three sources so the two text-label sources form one contiguous slice.
+        placements.sort_unstable_by(|a, b| {
+            (a.source, a.sheet.id(), a.at.y_nm, a.at.x_nm, &a.object).cmp(&(b.source, b.sheet.id(), b.at.y_nm, b.at.x_nm, &b.object))
+        });
+        let labels = &placements[..placements.partition_point(|at| at.source != Source::Power)];
+        if labels.first().is_some_and(|at| at.source == Source::Local) && labels.last().is_some_and(|at| at.source == Source::Global) {
+            consider(LOCAL_GLOBAL, name, vec![(name.as_str(), labels)]);
+        }
+        folded.entry(name.to_lowercase()).or_default().push((name, placements));
+    }
+    for (fold, spellings) in folded {
+        if spellings.len() > 1 {
+            consider(CASE_ONLY, &fold, spellings);
+        }
+    }
+    let mut truncated = total_findings > kept.len();
+    let mut findings = Vec::with_capacity(kept.len());
+    for (key, (rule, spellings)) in kept {
+        let finding = detail(key, rule, &spellings);
+        truncated |= finding.total_names > MAX_NAMES || finding.names.iter().any(|usage| usage.total_placements > MAX_PLACEMENTS);
+        findings.push(finding);
     }
     Report { findings, total_findings, truncated }
 }
 
 impl Project {
-    /// Report names that differ only in case, and names used by both a local and a global
-    /// label, over the whole project. Read-only.
+    /// Check label spellings across the project without applying waivers or editing the project.
     pub fn check_label_names(&self) -> Report {
-        evaluate(self)
+        evaluate(self, &mut Screen::default())
     }
 }
 

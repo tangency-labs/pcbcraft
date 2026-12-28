@@ -103,28 +103,16 @@ impl Project {
         self.resolved_net_name_on_page(name, None)
     }
 
-    /// Resolve electrical identity on an explicit sheet without projecting a new snapshot.
-    pub(crate) fn resolved_net_name_on_sheet<'a>(&self, sheet: SheetTarget, name: &'a str) -> std::borrow::Cow<'a, str> {
-        self.resolved_net_name_for(sheet, name, None)
-    }
-
     /// Resolve electrical identity with an optional source instance page for a flat clipboard.
     pub(crate) fn resolved_net_name_on_page<'a>(&self, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
-        self.resolved_net_name_for(self.sheet_target(), name, page)
-    }
-
-    fn resolved_net_name_for<'a>(&self, sheet: SheetTarget, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
         if !name.contains("${") {
             return std::borrow::Cow::Borrowed(name);
         }
+        let sheet = self.sheet_target();
         let resolved = match page {
             Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
             None => self.resolve_text(Some(sheet), name),
         };
-        Self::validated_net_name(name, resolved)
-    }
-
-    pub(crate) fn validated_net_name(name: &str, resolved: crate::parameters::Resolved) -> std::borrow::Cow<'_, str> {
         if !resolved.unknown.is_empty()
             || resolved.text.trim().is_empty()
             || resolved.text.trim() != resolved.text
@@ -401,10 +389,9 @@ impl Project {
             }
             let coord = (at.x_nm, at.y_nm);
             if let (Some(include), Some(routes)) = (filter.as_mut(), &routes) {
-                if !matches!(end, WireEndpoint::Label(_))
-                    && let Some(ends) = contacts.get(&coord)
-                {
-                    links.extend(ends.iter().copied().filter(|other| *other != end && include(end, *other)).map(|other| [end, other]));
+                if let Some(ends) = contacts.get(&coord) {
+                    let reached = ends.iter().copied().filter(|other| *other != end && port_contact(end, *other));
+                    links.extend(reached.filter(|other| include(end, *other)).map(|other| [end, other]));
                 }
                 for (target, path) in routes {
                     if wire::path_contains_point(path, at) && include(end, *target) {
@@ -417,8 +404,8 @@ impl Project {
                 by_yx.insert((at.y_nm, at.x_nm), end);
                 end
             });
-            // A child port contacts wires, but placing it over a bare pin or a
-            // different port does not create a new pin-to-pin connection.
+            // A child port connects the pins it sits on, as a text label does, but placing it
+            // on a different port or sheet pin does not join the two interfaces.
             if !matches!(end, WireEndpoint::Label(_)) {
                 if contacts_joined.insert(coord) {
                     unjoined.remove(&representative);
@@ -426,8 +413,13 @@ impl Project {
                         links.extend(ends.iter().copied().filter(|other| *other != end).map(|other| [end, other]));
                     }
                 }
-            } else if representative != end && !contacts_joined.contains(&coord) {
-                unjoined.entry(representative).or_default().push(end);
+            } else {
+                if let Some(ends) = contacts.get(&coord) {
+                    links.extend(ends.iter().copied().filter(|other| port_contact(end, *other)).map(|other| [end, other]));
+                }
+                if representative != end && !contacts_joined.contains(&coord) {
+                    unjoined.entry(representative).or_default().push(end);
+                }
             }
         }
         if by_xy.is_empty() {
@@ -463,6 +455,14 @@ impl Project {
         }
     }
 }
+
+/// Whether `marker` contacts `other`, an endpoint at its exact point. Text labels and power
+/// terminals contact every coincident endpoint; a hierarchical label only contacts pins, so a
+/// port placed on another port or sheet pin does not join the two interfaces.
+fn port_contact(marker: WireEndpoint, other: WireEndpoint) -> bool {
+    !matches!(marker, WireEndpoint::Label(_)) || matches!(other, WireEndpoint::Terminal(_))
+}
+
 impl Session {
     /// Validate an isolated candidate before publishing one undoable edit. Unknown/foreign
     /// IDs and stale revisions leave state intact; unchanged properties do not advance history.

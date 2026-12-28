@@ -27,8 +27,9 @@ live component rather than waiting for that update; typed values may be formatte
 differently in the editor. Comparing the two exports in sync still requires applying
 the board's projection: excluded parts (including power ports by default) do not
 contribute board terminals, and an unnamed schematic net that projects to a single
-terminal with no multi-pad mapping is omitted. An unnamed one-pin wire stub is one
-example. The board's `package` and `pads` fields describe the accepted mapping. An
+terminal with no multi-pad mapping is omitted. The schematic export lists the terminal
+of an unnamed one-pin wire stub in `unconnected` too, rather than as a one-terminal
+net. The board's `package` and `pads` fields describe the accepted mapping. An
 unwired terminal mapped to several pads instead becomes a board-only `pad_net`,
 moving that terminal from `unconnected` into `nets`. Board copper is not consulted.
 
@@ -42,7 +43,7 @@ moving that terminal from `unconnected` into `nets`. Board copper is not consult
 | `board` | Only with `accepted`: the board's UUID, name and the `source` capture (`capture_id`, `content_digest`) stored in its accepted baseline, including a baseline initialized with **Use current state**. `source` is null if there is no accepted baseline. |
 | `components` | Every component, ordered by the number in its ID. In an `accepted` netlist, each component the board accepted, including one since deleted from the schematic. |
 | `nets` | Every net with at least one part terminal, ordered by its first terminal. |
-| `unconnected` | Terminals of placed units that are on no net. In an `accepted` netlist, the accepted terminals on no accepted net. |
+| `unconnected` | Terminals of placed units that are on no net, including a pin whose only connection is an unnamed wire stub. In an `accepted` netlist, the accepted terminals on no accepted net. |
 
 Records are JSON objects, not positional arrays. A field that may be null is
 still required; PCBcraft's reader refuses it when omitted, and refuses `board`,
@@ -107,6 +108,9 @@ the display name and sorted authored names captured in the board's accepted
 baseline. Older baselines without a stored display name derive it from the
 smallest accepted authored name or a historical reference and terminal designator.
 Pending schematic renames do not supply accepted net names.
+A display name carries its sheet path only while another net has the same name. When the last label
+with that name leaves one sheet, the net on the other sheet therefore changes from `Main/B::CLK` to
+`CLK`, with the same `id` and `names`. Match nets between exports by `id`, not by `name`.
 
 `terminals` lists the joined part terminals as `{part, terminal}`, the same
 logical address that commands such as `schematic.set_no_connect` accept. Each

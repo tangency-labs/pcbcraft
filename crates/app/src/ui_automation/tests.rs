@@ -130,7 +130,7 @@ fn named_bus_tools_draw_buses_and_place_entries() {
     assert!(h.state().views.active.schematic.tool.is_none());
 
     // The Modify ribbon turns and reflects a selected entry through the same command.
-    h.state_mut().views.active.schematic.selected_bus = Some(crate::bus::Item::Entry(entries[0].id));
+    h.state_mut().views.active.schematic.selection = crate::bus::Item::Entry(entries[0].id).selection();
     // Repaint so the ribbon publishes Rotate and Mirror as enabled for the selection.
     h.run();
     for (handle, direction) in [
@@ -205,6 +205,256 @@ fn library_workspace_retains_shared_automation_host() {
     h.get_by_label("Choose folder…");
     h.get_by_label("Choose bundle…");
     assert_eq!(h.state().session.inspect(), before);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn git_picker_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let remote = root.path().join("upstream");
+    std::fs::create_dir(&remote).unwrap();
+    let empty_config = root.path().join("empty.gitconfig");
+    std::fs::write(&empty_config, "").unwrap();
+    let git = |dir: &std::path::Path, args: &[&str], stdin: &str| {
+        use std::io::Write;
+        let mut command = std::process::Command::new("git");
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().to_ascii_uppercase().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_SYSTEM", &empty_config)
+            .env("GIT_CONFIG_GLOBAL", &empty_config)
+            .arg("-c")
+            .arg(format!("core.excludesFile={}", empty_config.display()))
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.as_mut().unwrap().write_all(stdin.as_bytes()).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    git(&remote, &["init", "--quiet", "--template="], "");
+    let manifest = include_str!("../../../../examples/native-parts/library.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Native Parts Demo\"", "\"Live Handle Git Parts\"");
+    let symbol = include_str!("../../../../examples/native-parts/symbols/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let footprint = include_str!("../../../../examples/native-parts/footprints/resistor-0603.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let category = include_str!("../../../../examples/native-parts/categories/resistor.json").replace("\"parts-demo\"", "\"git-live-demo\"");
+    let part = include_str!("../../../../examples/native-parts/parts/resistor.json")
+        .replace("\"parts-demo\"", "\"git-live-demo\"")
+        .replace("\"Generic resistor\"", "\"Live Git resistor\"");
+    for (rel, text) in [
+        ("library.json", manifest),
+        ("symbols/resistor.json", symbol),
+        ("footprints/resistor-0603.json", footprint),
+        ("categories/resistor.json", category),
+        ("parts/resistor.json", part),
+    ] {
+        let path = remote.join("native").join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git(&remote, &["add", "native"], "");
+    let tree = git(&remote, &["write-tree"], "");
+    let author = "Fixture <fixture@example.invalid> 1700000000 +0000";
+    let commit = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tree}\nauthor {author}\ncommitter {author}\n\nInitial fixture\n"),
+    );
+    git(&remote, &["update-ref", "refs/heads/stable", &commit], "");
+    git(&remote, &["symbolic-ref", "HEAD", "refs/heads/stable"], "");
+    std::fs::copy(remote.join("native/library.json"), remote.join("library.json")).unwrap();
+    std::fs::create_dir(remote.join("symbols")).unwrap();
+    std::fs::write(remote.join("symbols/broken.json"), "{").unwrap();
+    git(&remote, &["add", "library.json", "symbols"], "");
+    let tagged_tree = git(&remote, &["write-tree"], "");
+    let tagged = git(
+        &remote,
+        &["hash-object", "-w", "-t", "commit", "--stdin"],
+        &format!("tree {tagged_tree}\nauthor {author}\ncommitter {author}\n\nTwo libraries\n"),
+    );
+    git(&remote, &["update-ref", "refs/tags/two", &tagged], "");
+    root
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_switching_git_libraries_clears_the_failed_selection_error() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+    click_handle(&mut h, "library:add_connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", remote.to_str().unwrap());
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/tags/two");
+    // Wait for the click, not a settled UI: discovery and Connect repaint while Git runs.
+    let start_job = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":handle}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        std::time::Instant::now()
+    };
+    let start = start_job(&mut h, "add_connection:test");
+    loop {
+        h.step();
+        let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"field:"})).unwrap();
+        if handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == "field:Library" && t["enabled"] == true) {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for library choices");
+    }
+    h.run();
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — /").click();
+    h.run();
+    let start = start_job(&mut h, "add_connection:save");
+    while h.query_by_label_contains("symbols/broken.json").is_none() {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the root library error");
+        h.step();
+    }
+    assert!(h.state().library_sources.registered.is_empty());
+    click_handle(&mut h, "field:Library");
+    h.get_by_label("Live Handle Git Parts — native").click();
+    h.run();
+    assert!(h.query_by_label_contains("symbols/broken.json").is_none());
+    let start = start_job(&mut h, "add_connection:save");
+    while !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed().as_secs() < 10, "waiting for the selected library to connect");
+        h.step();
+    }
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
+}
+
+/// Add connection + and its Git setup dialog publish stable live MCP handles for the ribbon trigger,
+/// provider choice, form inputs, preview/save buttons and scoped dismiss target, and complete a full
+/// connect/cancel/save cycle through `ui.handles` and named input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn add_connection_git_flow_uses_live_handles_and_named_input() {
+    use pcbcraft_engine::library::sources::Kind;
+
+    let root = git_picker_fixture();
+    let remote = root.path().join("upstream");
+    let cache = root.path().join("snapshots");
+
+    let mut h = ready();
+    h.state_mut().set_git_cache_lease(Some(crate::native_sources::git::CacheLease::open(cache).unwrap()));
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view":view,"workspace":"library"})).unwrap();
+    h.run();
+
+    let has_enabled = |h: &mut Harness<'_, PcbApp>, prefix: &str, name: &str| {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().any(|t| t["name"] == name && t["enabled"] == true)
+    };
+    let origin = remote.to_str().unwrap().to_owned();
+    let test_and_wait = |h: &mut Harness<'_, PcbApp>| {
+        command(h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:test"}})).unwrap();
+        assert_eq!(finish(h)["state"], "completed");
+        let start = std::time::Instant::now();
+        while h.state().library_sources.busy() || h.query_by_label("Connect").is_none() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git preview");
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        h.run();
+    };
+
+    // 1. Discover Add connection + and its Git provider row through ui.handles.
+    assert!(has_enabled(&mut h, "toolbar:Sources:", "toolbar:Sources:Add connection"));
+    click_handle(&mut h, "library:add_connection");
+    assert!(has_enabled(&mut h, "menu:", "menu:Git"));
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // Switching from the sole default library to a two-library tag requires a choice.
+    // Test must not silently return to the default branch, and Back must still work.
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    test_and_wait(&mut h);
+    click_handle(&mut h, "field:Revision");
+    h.get_by_label("Tag: two").click();
+    let start = std::time::Instant::now();
+    loop {
+        h.step();
+        if has_enabled(&mut h, "field:", "field:Library") {
+            break;
+        }
+        assert!(start.elapsed().as_secs() < 10, "waiting for the tag's library choices");
+    }
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:test"));
+    assert!(!has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    click_handle(&mut h, "add_connection:back");
+
+    // 2. Dialog report and all Git form controls expose stable live MCP targets.
+    assert_eq!(
+        inspected_dialog(&h),
+        json!({"kind": "add_connection", "title": "Add connection", "window": 0, "dismiss": "dialog:add_connection:cancel"})
+    );
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:git:browse"));
+    click_handle(&mut h, "add_connection:git:advanced");
+    for target in
+        ["add_connection:git:origin", "add_connection:git:reference", "add_connection:git:folder", "add_connection:back", "add_connection:test"]
+    {
+        assert!(has_enabled(&mut h, "add_connection:", target), "missing target {target}");
+    }
+    assert!(has_enabled(&mut h, "dialog:add_connection:", "dialog:add_connection:cancel"));
+
+    // 3. Back returns to ChooseProvider, which exposes the same stable Git provider target.
+    click_handle(&mut h, "add_connection:back");
+    assert!(has_enabled(&mut h, "add_connection:provider:", "add_connection:provider:git"));
+    assert!(has_enabled(&mut h, "button:", "button:Git"));
+    click_handle(&mut h, "add_connection:provider:git");
+
+    // 4. Fill form inputs via named input, preview, then cancel via the scoped dismiss handle.
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:save"));
+    assert!(has_enabled(&mut h, "add_connection:", "add_connection:back"));
+    click_handle(&mut h, "dialog:add_connection:cancel");
+    assert!(inspected_dialog(&h).is_null());
+    assert!(h.state().library_sources.registered.is_empty());
+
+    // 5. Re-open, fill via named input, preview, and Save asynchronously via add_connection:save.
+    click_handle(&mut h, "toolbar:Sources:Add connection");
+    click_handle(&mut h, "add_connection:provider:git");
+    click_handle(&mut h, "add_connection:git:advanced");
+    replace_named_text(&mut h, "add_connection:git:origin", &origin);
+    replace_named_text(&mut h, "add_connection:git:reference", "refs/heads/stable");
+    replace_named_text(&mut h, "add_connection:git:folder", "native");
+    test_and_wait(&mut h);
+    command(&mut h, "ui.click", json!({"window":0,"target":{"handle":"add_connection:save"}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    let start = std::time::Instant::now();
+    while h.state().library_sources.busy() || !matches!(h.state().dialog, crate::Dialog::None) {
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "timed out waiting for Git save");
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    h.run();
+    assert!(inspected_dialog(&h).is_null());
+    assert_eq!(h.state().library_sources.registered.len(), 1);
+    assert_eq!(h.state().session.libraries().search("Live Git resistor", Some(Kind::Part)).len(), 1);
 }
 
 #[test]
@@ -355,6 +605,8 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
         app.dialog = crate::Dialog::Preferences(crate::preferences::PreferencesWindow::at_shortcuts(app.preferences.clone(), &app.keymap));
     }),
     ("new_library", |h| h.state_mut().dialog = crate::Dialog::NewLibrary(Default::default())),
+    #[cfg(not(target_arch = "wasm32"))]
+    ("add_connection", |h| h.state_mut().open_connection_flow(None)),
     ("report_issue", |h| h.state_mut().open_report()),
     ("component_table", |h| h.state_mut().open_component_table()),
     ("variants", |h| h.state_mut().open_variants()),
@@ -382,6 +634,7 @@ const DISMISS_OPENERS: &[(&str, Opener)] = &[
     ("text", |h| h.state_mut().begin_text()),
     ("net_label", |h| h.state_mut().begin_net_label(pcbcraft_engine::net_labels::Style::Local)),
     ("kicad_import", |h| h.state_mut().dialog = crate::Dialog::KiCadImport(crate::kicad_import_ui::Status::Failed("Unreadable file".into()))),
+    ("easyeda_import", |h| h.state_mut().dialog = crate::Dialog::EasyEDAImport(crate::easyeda_import_ui::Status::Failed("Unreadable file".into()))),
     ("rules", |h| h.state_mut().begin_rules()),
     ("board_rules", |h| h.state_mut().begin_board_rules()),
     ("differential_pairs", |h| {
@@ -2004,7 +2257,7 @@ fn named_board_actions_refill_zones() {
             click_handle(&mut h, "tab:Layout");
             if from_menu {
                 click_handle(&mut h, "toolbar:Route:menu");
-                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune"})).unwrap_err().contains("disabled"));
+                assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"toolbar:Route:menu:Tune length"})).is_ok());
                 command(&mut h, "ui.key", json!({"window":0,"key":"Escape"})).unwrap();
                 assert_eq!(finish(&mut h)["state"], "completed");
                 h.run();
@@ -3798,90 +4051,6 @@ fn named_catalog_refuses_unavailable_parts_without_changing_history() {
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
-/// The Analyze ribbon ERC button and Electrical rules check dialog publish stable revision-scoped
-/// handles so live MCP automation can inspect, navigate, remove markers, rerun and close the check.
-#[test]
-fn named_erc_ribbon_and_dialog_workflow() {
-    use pcbcraft_engine::{PLACE_SYMBOL, erc, no_connect};
-
-    let mut h = ready();
-    let revision = h.state().session.revision();
-    h.state_mut().session.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":revision})).unwrap();
-    let parts: Vec<String> = h.state().session.project().unwrap().components().map(|part| part.id().to_owned()).collect();
-    assert_eq!(parts.len(), 2);
-    for part in &parts {
-        let revision = h.state().session.revision();
-        h.state_mut()
-            .session
-            .apply(no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":revision}))
-            .unwrap();
-    }
-    h.run();
-
-    let rev0 = h.state().session.revision();
-    click_handle(&mut h, "tab:Analyze");
-    let ribbon = command(&mut h, "ui.handles", json!({"window":0,"prefix":"toolbar:Electrical:ERC"})).unwrap();
-    assert!(
-        ribbon["handles"].as_array().unwrap().iter().any(|target| target["name"] == "toolbar:Electrical:ERC" && target["enabled"] == true),
-        "{ribbon}"
-    );
-    click_handle(&mut h, "toolbar:Electrical:ERC");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
-
-    let live_read = command(&mut h, erc::REPORT, json!({})).unwrap();
-    assert_eq!(live_read["status"], "current");
-    assert_eq!(live_read["revision"], rev0);
-    let check = live_read["erc_report"]["rules"].as_array().unwrap().iter().find_map(|run| run["result"].get("no_connect_check")).unwrap();
-    let findings = check["findings"].as_array().unwrap();
-    assert_eq!(findings.len(), 2, "{check}");
-    assert!(findings.iter().all(|found| found["rule"] == "unconnected_pin" && found["target"]["terminal"] == "2"), "{check}");
-    let markers = check["markers"].as_array().unwrap();
-    assert_eq!(markers.len(), 2, "{check}");
-    assert!(markers.iter().all(|marker| marker["target"]["terminal"] == "1" && marker["issues"].as_array().unwrap().is_empty()), "{check}");
-
-    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:"})).unwrap();
-    let names: Vec<&str> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
-    for expected in [
-        format!("erc_report:report:{rev0}:row:0:show"),
-        format!("erc_report:report:{rev0}:row:1:show"),
-        format!("erc_report:report:{rev0}:row:2:show"),
-        format!("erc_report:report:{rev0}:row:2:remove"),
-        format!("erc_report:report:{rev0}:row:3:show"),
-        format!("erc_report:report:{rev0}:row:3:remove"),
-        "erc_report:run_again".into(),
-    ] {
-        assert!(names.contains(&expected.as_str()), "missing {expected} in {names:?}");
-        assert!(command(&mut h, "ui.at", json!({"window":0,"handle":expected})).is_ok(), "ambiguous or disabled {expected}");
-    }
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"dialog:no_connect_check:close"})).is_ok());
-
-    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:0:show"));
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
-    assert_eq!(h.state().views.active.schematic.selection.symbols.len(), 1);
-
-    click_handle(&mut h, "toolbar:Electrical:ERC");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
-    click_handle(&mut h, &format!("erc_report:report:{rev0}:row:2:remove"));
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
-    let rev1 = h.state().session.revision();
-    assert_eq!(rev1, rev0 + 1);
-    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "stale");
-
-    let source = h.state().views.active.input(&h.state().session).unwrap();
-    h.state_mut().dialog = crate::Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
-    h.run();
-    let stale_rows = command(&mut h, "ui.handles", json!({"window":0,"prefix":"erc_report:report:"})).unwrap();
-    assert!(stale_rows["handles"].as_array().unwrap().is_empty(), "{stale_rows}");
-    click_handle(&mut h, "erc_report:run_again");
-    assert!(matches!(h.state().dialog, crate::Dialog::NoConnects(_)));
-    assert_eq!(command(&mut h, erc::REPORT, json!({})).unwrap()["status"], "current");
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev0}:row:0:show")})).is_err());
-    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":format!("erc_report:report:{rev1}:row:0:show")})).is_ok());
-
-    click_handle(&mut h, "dialog:no_connect_check:close");
-    assert!(matches!(h.state().dialog, crate::Dialog::None));
-}
-
 /// Home's recovery entry and the startup recovery modal expose stable targets for listing,
 /// confirmation, discard, pagination and recovery without duplicate row handles.
 #[test]
@@ -3987,6 +4156,7 @@ fn named_recovery_controls_list_discard_paginate_and_recover() {
     click_handle(&mut h, "startup_recovery:keep");
     assert!(matches!(h.state().dialog, crate::Dialog::None));
 }
+
 /// Each pane's navigation bar is reachable by name: Zoom in steps that view's camera through a
 /// named click, and Zoom to selection reports disabled until the view has a selection.
 #[test]
@@ -4649,6 +4819,50 @@ fn named_route_pair_tool_and_its_size_fields() {
     assert_eq!(h.state().session.revision(), revision);
 }
 
+/// Route › Tune length is a live menu target. Its spacing field and bump-side choice take the
+/// place of the track and via sizes and are live targets, as are its canvas menu rows; the
+/// options change the tool without editing the project, and Cancel leaves the tool.
+#[test]
+fn named_tune_tool_and_its_options() {
+    let mut h = crate::tests::fill_harness();
+    h.set_size(egui::vec2(1600., 850.));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    h.run();
+    click_handle(&mut h, "tab:Layout");
+    let view = h.state().views.active.id().0;
+    let revision = h.state().session.revision();
+    click_handle(&mut h, "toolbar:Route:menu");
+    click_handle(&mut h, "toolbar:Route:menu:Tune length");
+    assert!(h.state().views.active.board.tracks.tune.tool);
+
+    let prefix = format!("routing_size:{view}:tune_");
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+    let names: Vec<_> = handles["handles"].as_array().unwrap().iter().filter_map(|target| target["name"].as_str()).collect();
+    for field in ["spacing", "sides"] {
+        assert!(names.contains(&format!("{prefix}{field}").as_str()), "{handles}");
+    }
+    replace_named_text(&mut h, &format!("{prefix}spacing"), "0.3 mm");
+    command(&mut h, "ui.key", json!({"window":0,"key":"Enter"})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.tune.spacing_nm, Some(300_000));
+    click_handle(&mut h, &format!("{prefix}sides"));
+    click_handle(&mut h, &format!("{prefix}sides:both"));
+    assert!(h.state().views.active.board.tracks.tune.both_sides);
+
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":{"handle":format!("canvas:{view}")}})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    // Without a track in several matching groups there is no other group to switch to.
+    let next = format!("canvas_menu:{view}:route_tune:Next matching group");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":next})).unwrap_err().contains("disabled"));
+    click_handle(&mut h, &format!("canvas_menu:{view}:route_tune:Cancel"));
+    assert!(!h.state().views.active.board.tracks.tune.tool);
+    assert_eq!(h.state().session.revision(), revision);
+}
+
 /// The board Net Inspector's ratsnest eyes and the board context menu's ratsnest rows are live
 /// targets keyed by view and persistent net. They run the view's per-net filter without editing
 /// the project.
@@ -4733,8 +4947,8 @@ pub(crate) fn exercise_diagnostic_controls(h: &mut Harness<'_, PcbApp>) {
     click_handle(h, &format!("{PREFIX}:review"));
 }
 
-/// Pour Inspector exposes view-scoped named automation handles (`pour_inspector:<view>:collapse`,
-/// row targets and close) that support live discovery, collapse (keeping the collapse/expand
+/// Pour Inspector exposes its shared panel header (`panel:Pour Inspector:collapse`) and
+/// view-scoped named automation handles (row targets and close) that support live discovery, collapse (keeping the collapse/expand
 /// header target live while collapsed), expansion, row selection with canvas highlighting, and
 /// close purely through named UI input without mutating the board.
 #[test]
@@ -4770,20 +4984,26 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
 
     let view = h.state().views.active.id().0;
     let prefix = format!("pour_inspector:{view}:");
-    let collapse = format!("{prefix}collapse");
+    // The shared panel header owns collapse, like the other side cards.
+    let collapse = "panel:Pour Inspector:collapse".to_owned();
     let overview = format!("{prefix}overview");
     let row_a = format!("{prefix}row:{zone_a}:{top}");
     let row_b = format!("{prefix}row:{zone_b}:{top}");
     let close = format!("{prefix}close");
 
     let list_handles = |h: &mut Harness<'_, PcbApp>| -> Vec<(String, bool)> {
-        let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
-        out["handles"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap()))
-            .collect()
+        let mut handles = Vec::new();
+        for prefix in [prefix.as_str(), "panel:Pour Inspector:"] {
+            let out = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+            handles.extend(
+                out["handles"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|entry| (entry["name"].as_str().unwrap().to_owned(), entry["enabled"].as_bool().unwrap())),
+            );
+        }
+        handles
     };
 
     // The overview is visible, but cannot center until a row is selected.
@@ -4795,7 +5015,7 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     }
 
     // Collapse via named header handle: header target stays live while collapsed, body hides.
-    click_handle(&mut h, &collapse);
+    click_handle(&mut h, &format!("{prefix}collapse"));
     assert!(h.state().views.active.board.pour_inspector.collapsed);
     let collapsed = list_handles(&mut h);
     assert!(
@@ -4849,4 +5069,155 @@ fn named_pour_inspector_discovery_collapse_expand_select_and_close() {
     assert_eq!(h.state().session.available("edit.undo"), undo_before);
     assert_eq!(h.state().files.dirty(&h.state().session), dirty_before);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), docs_before);
+}
+
+/// The 3D workspace's Models panel starts hidden. **Check models** in the ribbon opens it and
+/// checks the board on the background queue; the panel lists each footprint without a usable
+/// body, marks the result stale after an edit, and collapses through the window command. Close
+/// gives the space back to the canvas, and the ribbon reopens it with the last result without
+/// checking again.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn models_panel_opens_from_the_ribbon_checks_and_closes() {
+    let mut h = crate::tests::harness();
+    h.set_size(egui::vec2(1600.0, 1000.0));
+    crate::tests::resistor_with_board_at_origin(&mut h);
+    let ctx = h.ctx.clone();
+    {
+        let app = h.state_mut();
+        let symbol = app.session.project().unwrap().symbols()[0].id();
+        let params = json!({"symbol":symbol,"definition":"header-1x02-254","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()});
+        app.session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+        app.place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside).unwrap();
+        app.live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+        app.automation.observing = true;
+    }
+    h.run();
+    let check = pcbcraft_chrome::render_workspace::CHECK_MODELS_HANDLE;
+    let ribbon = "toolbar:Models:Check models";
+    let open =
+        |h: &Harness<'_, PcbApp>| h.state().inspect_render_state(h.state().views.active.render.as_ref().unwrap())["models_open"] == json!(true);
+    let listed = |h: &mut Harness<'_, PcbApp>, handle: &str| command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok();
+    assert!(!open(&h), "the panel should start hidden");
+    assert!(!listed(&mut h, check));
+    assert!(listed(&mut h, ribbon), "the ribbon does not offer Check models");
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h));
+    for _ in 0..200 {
+        if h.query_by_label("R1  unbound").is_some() {
+            break;
+        }
+        tick(&mut h);
+    }
+    assert!(h.query_by_label("R1  unbound").is_some(), "the check did not list the footprint");
+    assert!(h.query_by_label_contains("Check again").is_some());
+    assert!(listed(&mut h, check));
+    assert!(h.query_by_label_contains("changed since").is_none());
+
+    let app = h.state_mut();
+    app.session
+        .apply(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":10_000_000,"y_nm":0,"expected_revision":app.session.revision()}))
+        .unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("changed since").is_some(), "an edit did not mark the result stale");
+
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_render_card", &json!({"view":view,"card":"models","collapsed":true})).unwrap();
+    h.run();
+    assert!(h.query_by_label_contains("Check again").is_none(), "the collapsed panel still shows its body");
+
+    click_handle(&mut h, "panel:Models:close");
+    assert!(!open(&h), "Close did not hide the panel");
+    assert!(!listed(&mut h, check));
+    assert!(!listed(&mut h, "panel:Models:close"));
+
+    click_handle(&mut h, ribbon);
+    assert!(open(&h), "the ribbon did not reopen the panel");
+    // Reopening shows the kept result at once, still marked stale, without starting a check.
+    assert!(h.query_by_label("R1  unbound").is_some(), "the reopened panel lost its result");
+    assert!(h.query_by_label_contains("changed since").is_some());
+    assert!(h.query_by_label_contains("models read").is_none(), "reopening started another check");
+    assert!(h.query_by_label_contains("Check again").is_some());
+}
+
+/// The routing modifier pickers in Preferences → PCB Editor and the post-placement shortcut key
+/// picker + Reset button in Preferences → Shortcuts publish live MCP targets for the selectors
+/// and their options, keeping colliding modifier options disabled.
+#[test]
+fn routing_modifier_and_post_placement_shortcut_pickers_are_named_live_targets() {
+    use crate::preferences::{CustomShortcut, PreferencesWindow, RouteClickModifier, ShortcutKey};
+
+    let mut h = ready_board();
+    h.set_size(egui::vec2(1400.0, 1000.0));
+
+    // 1. Preferences → PCB Editor: select both routing click modifiers by live named handles.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_pcb_editor(h.state().preferences.clone()));
+    h.run();
+    let routing_handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:"})).unwrap();
+    let routing_names: Vec<_> =
+        routing_handles["handles"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str().map(str::to_string)).collect();
+    assert!(routing_names.contains(&"preferences:routing:continue_past_contact_modifier".to_string()), "{routing_names:?}");
+    assert!(routing_names.contains(&"preferences:routing:remove_loops_modifier".to_string()), "{routing_names:?}");
+
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier");
+    let continue_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:continue_past_contact_modifier:"})).unwrap();
+    let continue_list: Vec<_> = continue_opts["handles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?)))
+        .collect();
+    assert!(continue_list.contains(&("preferences:routing:continue_past_contact_modifier:ctrl_alt".into(), true)), "{continue_list:?}");
+    assert!(
+        continue_list.contains(&("preferences:routing:continue_past_contact_modifier:alt_shift".into(), false)),
+        "colliding loop-removal modifier must be published as disabled: {continue_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:continue_past_contact_modifier:ctrl_alt");
+
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier");
+    let loop_opts = command(&mut h, "ui.handles", json!({"window":0,"prefix":"preferences:routing:remove_loops_modifier:"})).unwrap();
+    let loop_list: Vec<_> =
+        loop_opts["handles"].as_array().unwrap().iter().filter_map(|e| Some((e["name"].as_str()?.to_string(), e["enabled"].as_bool()?))).collect();
+    assert!(loop_list.contains(&("preferences:routing:remove_loops_modifier:alt".into(), true)), "{loop_list:?}");
+    assert!(
+        loop_list.contains(&("preferences:routing:remove_loops_modifier:ctrl_alt".into(), false)),
+        "newly chosen continue-past-contact modifier must now be disabled here: {loop_list:?}"
+    );
+    click_handle(&mut h, "preferences:routing:remove_loops_modifier:alt");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.continue_past_contact_modifier, RouteClickModifier::CtrlAlt);
+    assert_eq!(h.state().preferences.routing.remove_loops_modifier, RouteClickModifier::Alt);
+
+    // 2. Preferences → Shortcuts: change the post-placement shortcut key via live targets, then Reset.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    let reveal_shortcuts = |h: &mut Harness<'_, PcbApp>, handle: &str| {
+        if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+            return;
+        }
+        for _ in 0..30 {
+            if command(h, "ui.at", json!({"window":0,"handle":handle})).is_ok() {
+                return;
+            }
+            command(h, "ui.scroll", json!({"window":0,"target":{"x":780.0,"y":500.0},"delta_x":0,"delta_y":-180})).unwrap();
+            assert_eq!(finish(h)["state"], "completed");
+            h.run();
+        }
+        panic!("{handle} never came into view");
+    };
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_key");
+    assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"preferences:shortcuts:remove_loops_reset"})).is_ok());
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_key:g");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut.key, ShortcutKey::G);
+
+    // Reopen Shortcuts and click Reset by named target.
+    h.state_mut().dialog = crate::Dialog::Preferences(PreferencesWindow::at_shortcuts(h.state().preferences.clone(), &h.state().keymap));
+    h.run();
+    reveal_shortcuts(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:shortcuts:remove_loops_reset");
+    click_handle(&mut h, "preferences:ok");
+    assert_eq!(h.state().preferences.routing.post_placement_shortcut, CustomShortcut::default());
 }

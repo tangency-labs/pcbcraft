@@ -28,11 +28,12 @@ pub const SET_OUTLINE_FROM_DRAWINGS: &str = "pcb.set_outline_from_drawings";
 pub(crate) const MAX_ITEMS: usize = 512;
 
 mod outline_selection;
+mod stretch;
 pub(crate) const MAX_POINTS: usize = 256;
 pub(crate) const MAX_TOTAL_POINTS: usize = 4096;
 pub(crate) const MAX_FILLED_POINTS: usize = 2048;
 pub(crate) const MAX_TOTAL_FILLED_POINTS: usize = 16_384;
-const MAX_TOTAL_TEXT_CHARS: usize = 4096;
+pub(crate) const MAX_TOTAL_TEXT_CHARS: usize = 4096;
 const MAX_TOTAL_CODE_BYTES: usize = 8192;
 
 /// One circular-arc edge on a drawing, replacing the straight segment from `points[edge]` to
@@ -187,12 +188,13 @@ impl BoardView<'_> {
                 name = format!("Board Outline {suffix}");
                 suffix += 1;
             }
-            layers.push(Layer {
-                id: compatibility_id(self.target.board, b"pcbcraft:board-edge-layer:1\0"),
-                name,
-                purpose: LayerPurpose::Outline,
-                side: None,
-            });
+            let mut id = compatibility_id(self.target.board, b"pcbcraft:board-edge-layer:1\0");
+            let mut id_suffix = 2u32;
+            while layers.iter().any(|layer| layer.id == id) {
+                id = compatibility_id(self.target.board, format!("pcbcraft:board-edge-layer:1:{id_suffix}\0").as_bytes());
+                id_suffix += 1;
+            }
+            layers.push(Layer { id, name, purpose: LayerPurpose::Outline, side: None });
         }
         layers
     }
@@ -288,7 +290,7 @@ impl BoardView<'_> {
         let layer = edge.next()?;
         // Older rectangles were not layer-addressed. A compatibility layer avoids choosing
         // an arbitrary layer when the old setup has several outline layers.
-        let id = if edge.next().is_some() { compatibility_id(self.target.board, b"pcbcraft:board-edge-layer:1\0") } else { layer.id };
+        let id = if edge.next().is_some() { layers.last().map_or(layer.id, |last| last.id) } else { layer.id };
         Some(Drawing {
             id: compatibility_id(self.target.board, b"pcbcraft:legacy-outline:1\0"),
             layer: id,
@@ -575,6 +577,9 @@ impl Drawings {
 impl Session {
     /// Create, replace or delete one layer graphic atomically. No view state, footprint placement
     /// or connectivity changes; stale/unknown addresses and invalid paths preserve undo and bytes.
+    /// `pcb.add_drawing` refuses a `layer` that isn't one of this board's layers (another board's or
+    /// a stale ID) with a message naming that ID, and a copper layer with a pointer to
+    /// `pcb.add_tracks`. Both refusals are `InvalidParams` and change nothing.
     /// Returns the new drawing's ID when `pcb.add_drawing` published one, otherwise `None`.
     /// `pcb.set_drawing` replaces the arc list as a whole: omitting `arcs` clears existing
     /// arcs, so callers that change only vertices must resend the arcs they want to keep.
@@ -588,11 +593,15 @@ impl Session {
         let before = data.clone();
         if command == ADD_DRAWING {
             let layer: Uuid = serde_json::from_value(params["layer"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
-            let record = view
-                .layers()
-                .into_iter()
-                .find(|record| record.id == layer && record.purpose != LayerPurpose::Copper)
-                .ok_or_else(|| CommandError::InvalidParams("select a non-copper layer; use pcb.add_tracks for conductive copper".into()))?;
+            // A layer ID from another board (or a stale one) is named as such, not reported as copper.
+            let record = view.layers().into_iter().find(|record| record.id == layer).ok_or_else(|| {
+                CommandError::InvalidParams(format!(
+                    "layer {layer} is not a layer of this board; use a layer ID from this board's layers in inspect_project"
+                ))
+            })?;
+            if record.purpose == LayerPurpose::Copper {
+                return Err(CommandError::InvalidParams("select a non-copper layer; use pcb.add_tracks for conductive copper".into()));
+            }
             if !view.setup().is_some_and(|setup| setup.layers().iter().any(|existing| existing.id == layer))
                 && !data.layers.iter().any(|existing| existing.id == layer)
             {

@@ -108,8 +108,8 @@ Each pane's navigation bar publishes `canvas_navigation:VIEW_ID:ACTION`, where
 `ACTION` is `zoom_out`, `zoom_in`, `fit` or `zoom_selection`; a button folded
 into **More** keeps its name and appears once **More**
 (`canvas_navigation:VIEW_ID:more`) is open. **Zoom to selection** exists only on
-schematic and PCB canvases and is reported as disabled while the view has no
-selection. A click acts on that view's camera without focusing its pane.
+schematic, PCB and 3D Render canvases and is reported as disabled while the view
+has no selection; a 3D Render pane counts the parts it outlines. A click acts on that view's camera without focusing its pane.
 
 In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 `board_layer:VIEW_ID:LAYER_ID:visibility` toggles its visibility, and
@@ -117,7 +117,8 @@ In PCB Layout, `board_layer:VIEW_ID:LAYER_ID:activate` sets the active layer,
 Use the physical layer ID from board inspection, including when two layers
 have similar display names. The Layers card also publishes
 `board_layers:VIEW_ID:setup`, `net_names`, `net_colors`, `show_all`,
-`isolate_active`, `dim_inactive`, and `ratsnest` when accepted connectivity is available.
+`isolate_active`, `dim_inactive`, and `ratsnest` and `force_vectors` when accepted
+connectivity is available.
 Groups expose `board_layers:VIEW_ID:group:KEY`, for example `group:copper`.
 
 In Board Setup, use `board_setup:page:KEY` to open a page. Open
@@ -259,8 +260,17 @@ In schematic Properties, use `properties:VIEW_ID:KIND:OBJECT_ID` to discover
 fields for a symbol, text note, net label, or sheet. Sheet parameter fields
 include `:parameter:sheet:value:NAME` or `:parameter:project:value:NAME`
 under the sheet prefix.
+Dismissible workspace cards publish `panel:TITLE:close` on the header ×, including
+when collapsed. Use the displayed title, such as `panel:Browser:close` or
+`panel:Net Inspector:close`. This leaves existing body actions available when expanded.
 Shared workspace card headers have `panel:TITLE:collapse`,
 `:position`, and `:drag` targets. Open Position to discover its docking actions.
+Browser uses these controls and retains `browser:VIEW_ID:collapse` for compatibility.
+Net Inspector, Comments and Pour Inspector use these too. Pour Inspector
+collapses through `panel:Pour Inspector:collapse` or the legacy
+`pour_inspector:VIEW_ID:collapse` handle and keeps its rows, overview
+and close under `pour_inspector:VIEW_ID:`. Resizable panels add `:expand` and
+`:reset_size` to the Position menu where they apply.
 Wire appearance and bulk class edits use `net_properties:VIEW_ID:` followed
 by the typed net selection. Discover the current prefix with `ui.handles`
 after selecting the nets. Definition editors use
@@ -268,19 +278,17 @@ after selecting the nets. Definition editors use
 `definition_properties:VIEW_ID:UNIT:OBJECT` for fields. The root
 metadata uses `definition` as the object key.
 
+In **Analyze → ERC**, `erc_report:report:REVISION:label:INDEX:show` navigates to the
+first placement of a visible, unwaived label-name warning. `INDEX` is zero-based
+within `result.label_names.findings` for that report.
+
 Review footers have `board_update:primary`, `board_update:close`,
 `annotation_review:primary`, and `annotation_review:close` targets.
 Update PCB report actions include the current report identity. Report group
 headings use `REPORT:group:errors`, `:warnings`, `:changes` and `:details`.
 Rows use `REPORT:row:INDEX:choice`, `REPORT:row:INDEX:probe` and
 `REPORT:row:INDEX:action`. The `REPORT:copy` target copies all groups.
-The
-Electrical rules check dialog opens from `toolbar:Electrical:ERC` on the
-Analyze tab and exposes `erc_report:run_again` (or `erc_report:cancel`
-while a check is running), `dialog:no_connect_check:close`, and
-revision-scoped row targets `erc_report:report:REVISION:row:INDEX:show`
-and `erc_report:report:REVISION:row:INDEX:remove`, plus label-name row targets
-`erc_report:report:REVISION:label:INDEX:show`. Output Setup
+Output Setup
 recipe fields and actions use `output_setup:VIEW_ID:BOARD_ID:RECIPE_ID`,
 with `new` for the unsaved recipe.
 Footprint assignment exposes `footprint_assignment:assign`,
@@ -344,7 +352,8 @@ name, such as `copper:mounting:mode` or `opening:mounting_mask:width`.
 Custom dimensions appear after choosing Custom. The pad modal also exposes
 `cancel`. The inline footprint inspector uses
 `footprint_transform:VIEW_ID:FOOTPRINT_ID:KEY` for pose controls and
-`silkscreen`. For one selected capacitor, its **Placement constraints** publish
+`silkscreen`. For one selected capacitor, its **Placement constraints**, in the schematic
+and in PCB Layout, publish
 `properties:decoupling:VIEW_ID:KEY` with `pin`, `limit` and `clear`. Open `pin`
 before clicking `pin:component-N:PIN` for a pin of part `component-N`; see
 [decoupling distance](../pcb/decoupling.md#in-properties).

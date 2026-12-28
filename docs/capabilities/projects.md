@@ -133,6 +133,16 @@
 
 - Desktop and CLI [KiCad project import](../schematic/kicad-import.md) open schematic
   hierarchies, projects with matching boards, and standalone routed boards.
+- [EasyEDA Pro board import](../formats/easyeda-pro-reader.md) reads `.epru` row
+  databases and `.epro2` archives through `pcbcraft-cli import-easyeda` and the desktop
+  Home and File import actions. The CLI writes to an unused destination and directs a
+  caller to verify or recover a destination left by a failed write, or choose a new path.
+  File imports accept up to 64 MiB. Headless MCP (`project.import_easyeda_board`) accepts
+  `.epru` UTF-8 text or a base64 `.epro2` archive up to 8 MiB, and the live window command
+  `file.import_easyeda` starts the desktop import. Supported
+  pads, routed copper, outline, silkscreen and process artwork import as a standalone
+  native board with explicit reporting or refusal for unsupported data. A file with only
+  schematic pages imports as one sheet per page (symbols, wires, power symbols).
 
 ### Remaining scope
 
@@ -175,8 +185,8 @@ Schematic, PCB layout, symbol and footprint editors share manual zoom up to
 102400%, with pointer-anchored wheel/pinch navigation and content-specific Fit.
 
 Home thumbnails prefer an available 3D board preview, then populated PCB layout,
-then schematic. The browser uses layout and schematic fallbacks while its 3D
-renderer remains unavailable. Preview preparation uses the existing bounded cache. Desktop 3D images are also
+then schematic. Browser Home thumbnails still use layout and schematic previews
+even when the 3D workspace is available. Preview preparation uses the existing bounded cache. Desktop 3D images are also
 cached in the user’s OS cache directory across app restarts. Changed document
 content or preview recipes regenerate the image. The disk cache keeps up to
 128 images and never writes into the project.

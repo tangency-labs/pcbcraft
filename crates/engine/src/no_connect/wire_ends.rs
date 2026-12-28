@@ -266,32 +266,6 @@ impl Project {
     }
 }
 
-impl Report {
-    pub(crate) fn wire_end(&mut self, id: u64, marked: bool, free: bool, appearance: WireAppearance) {
-        let target = WireTarget { junction: format!("junction-{id}") };
-        let rule = if marked { (!free).then_some("no_connect_not_dangling") } else { Some("dangling_wire") };
-        if marked {
-            self.total_markers += 1;
-            if self.markers.len() + self.wire_markers.len() < MAX_FINDINGS {
-                self.wire_markers.push(WireMarker { target: target.clone(), appearance: appearance.clone(), issues: rule.into_iter().collect() });
-            }
-        }
-        if let Some(rule) = rule {
-            self.total_findings += 1;
-            self.total_errors += usize::from(marked);
-            if self.findings.len() + self.wire_findings.len() < MAX_FINDINGS {
-                self.wire_findings.push(WireFinding {
-                    key: format!("{rule}/{}", target.junction),
-                    rule,
-                    severity: if marked { "error" } else { "warning" },
-                    target,
-                    appearance,
-                });
-            }
-        }
-    }
-}
-
 impl Project {
     /// Mark a live dangling endpoint or remove its existing intent in this candidate. Returns
     /// whether the candidate changed; an endpoint already in the requested state is unchanged.
