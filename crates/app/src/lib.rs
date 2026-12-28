@@ -4867,6 +4867,8 @@ impl PcbApp {
         self.poll_remote_pair(ctx);
         self.poll_remote_adoption(ctx);
         self.poll_remote_package_completion(ctx);
+        // No editor host will paint on a logic-only pass.
+        self.poll_reusable_block_job(ctx);
         self.poll_reusable_block_files(ctx);
         self.poll_remote_block(ctx);
         self.poll_remote_netlist_comparison(ctx);
@@ -5107,13 +5109,17 @@ impl PcbApp {
         }
     }
 
-    /// Draw the same editor in any visible window. Project dialogs, Home and the assistant
-    /// belong to the current main host, whose native identity can survive the original window.
+    /// Draw the same editor in any visible window. Poll block preparation only in the dialog's
+    /// host: an immediate child viewport first receives its own Escape and pointer input here.
+    /// Home and the assistant belong to the main host, which can survive the original window.
     /// Definition and project panes share the same host layout and focus routing. Arrangement forms stay in their initiating host and block edits in every window.
     /// Blocked project actions disable editor controls, while native window interactions remain
     /// enabled above project dialogs and still route Close through the shared lifecycle policy.
     fn editor_host_frame(&mut self, ui: &mut Ui, integrated_titlebar: bool) {
         let ctx = ui.ctx().clone();
+        if self.reusable_block_files.job_busy() && self.views.host == self.dialog_host() {
+            self.poll_reusable_block_job(&ctx);
+        }
         #[cfg(not(target_arch = "wasm32"))]
         let observing = self.automation.observing;
         #[cfg(target_arch = "wasm32")]

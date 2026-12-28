@@ -257,8 +257,7 @@ impl Files {
         self.job.as_ref().filter(|job| matches!(job.kind, PendingJobKind::Search { .. })).map(|job| job.generation)
     }
 
-    /// Whether an off-thread `BlockJob` is currently running for the GUI dialogs.
-    #[cfg(test)]
+    /// Whether a GUI dialog has a running or ready off-thread `BlockJob`.
     pub(crate) fn job_busy(&self) -> bool {
         self.job.is_some()
     }
@@ -921,9 +920,8 @@ impl PcbApp {
         }
     }
 
-    /// Poll background `.pcblock` file saves/picks and off-thread GUI `BlockJob` completions.
+    /// Poll background `.pcblock` file saves/picks independently of dialog input and preparation.
     pub(super) fn poll_reusable_block_files(&mut self, ctx: &Context) {
-        self.poll_reusable_block_job(ctx);
         let Some((kind, result)) = self.reusable_block_files.poll() else {
             return;
         };
@@ -974,7 +972,17 @@ impl PcbApp {
 
     /// Adopt completed off-thread GUI capture, preview, or insert-commit `BlockJob`s through
     /// `Session::commit_block`, rejecting stale snapshots and read-only changes before mutation.
-    fn poll_reusable_block_job(&mut self, ctx: &Context) {
+    /// On painted passes the caller supplies the owning viewport's current input.
+    pub(super) fn poll_reusable_block_job(&mut self, ctx: &Context) {
+        // A view can disappear without a native close callback. Do not let the fallback main
+        // host publish a result for an insertion whose original view no longer exists.
+        if let Dialog::InsertBlock(draft) = &self.dialog
+            && self.views.owner(draft.source.view()).is_none()
+        {
+            self.reusable_block_files.cancel_job();
+            self.dialog = Dialog::None;
+            return;
+        }
         // Polling precedes dialog paint. Let an admitted Cancel reach the button (including
         // its hover frame) before a ready insertion can commit or capture can open a picker.
         #[cfg(not(target_arch = "wasm32"))]

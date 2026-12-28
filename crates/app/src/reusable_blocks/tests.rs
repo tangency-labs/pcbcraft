@@ -653,6 +653,90 @@ fn block_dialog_physical_cancel_holds_ready_result() {
     }
 }
 
+/// Run the real immediate child callback with its own event stream. The root never sees the
+/// dismissal, even though it polls file transfers before the child receives its input.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn detached_block_dialog_physical_cancel_precedes_ready_result() {
+    use egui::{Event, Modifiers, PointerButton, ViewportId};
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+    use std::{cell::RefCell, rc::Rc};
+
+    for action in ["escape", "cancel", "search escape", "commit", "closed"] {
+        let mut h = harness_with_snapshot(colliding_destination_snapshot("Detached cancellation"));
+        let ctx = h.ctx.clone();
+        let main = h.state().views.main;
+        let view = h.state().views.active.id();
+        let child = h.state_mut().views.open_window(view).unwrap();
+        let id = crate::editor_windows::viewport(child);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let pending = events.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut viewport| {
+            assert_eq!(viewport.ids.this, id);
+            let mut input = egui::RawInput {
+                viewport_id: id,
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.0, 760.0))),
+                time: Some(ctx.input(|i| i.time)),
+                events: std::mem::take(&mut *pending.borrow_mut()),
+                focused: true,
+                ..Default::default()
+            };
+            input.viewports.insert(id, egui::ViewportInfo { parent: Some(ViewportId::ROOT), focused: Some(true), ..Default::default() });
+            ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        ctx.set_embed_viewports(false);
+        h.input_mut().focused = false;
+        h.run_steps(3);
+        let revision = h.state().session.revision();
+        let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Cancel","expected_revision":revision})).unwrap();
+        let preview = action != "search escape";
+        let params = json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0,"dry_run":preview});
+        h.state_mut().bind_editor_host(child);
+        search_block(&mut h, format!("schematic.insert_block {params}"));
+        h.state_mut().bind_editor_host(main);
+        if preview {
+            wait_for_block_job(&mut h);
+            let Dialog::InsertBlock(draft) = std::mem::replace(&mut h.state_mut().dialog, Dialog::None) else { panic!("missing preview") };
+            let point = draft.parsed_point().unwrap();
+            h.state_mut().commit_block_at(&ctx, draft, point);
+        }
+        assert_eq!(h.state().dialog_host(), child);
+        let release = hold_block_result(h.state_mut());
+        h.run_steps(4);
+        match action {
+            "escape" | "search escape" => {
+                events.borrow_mut().push(Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            "cancel" => {
+                let Dialog::InsertBlock(draft) = &h.state().dialog else { panic!("missing insert dialog") };
+                let target = draft.dismiss_target();
+                let pos = h.state().automation.test_targets(child).into_iter().find(|(name, _, _)| *name == target).unwrap().2;
+                let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+                events.borrow_mut().push(Event::PointerMoved(pos));
+                h.step();
+                events.borrow_mut().push(button(true));
+                h.step();
+                events.borrow_mut().push(button(false));
+            }
+            "closed" => h.state_mut().views.close_host(child),
+            "commit" => {}
+            _ => unreachable!(),
+        }
+        release();
+        h.step();
+        assert!(events.borrow().is_empty());
+        assert!(matches!(h.state().dialog, Dialog::None), "{action}");
+        assert!(!h.state().reusable_block_busy(), "{action}");
+        assert_eq!(h.state().session.revision(), revision + u64::from(action == "commit"), "{action}");
+    }
+}
+
 /// A clean project's pending Quit must not swallow write or post-publish sync errors.
 #[test]
 fn failed_block_export_cancels_queued_quit() {
@@ -1342,7 +1426,7 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
 }
 
 /// Post-insert selection from a detached window selects into the originating detached view even
-/// when `frame_inner` polls with the main view active, and closing the detached host dismisses
+/// when `frame_inner` starts with the main view active, and closing the detached host dismisses
 /// its `Dialog::InsertBlock` and cancels any in-flight block job.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -1374,7 +1458,7 @@ fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
     let block_text = capture["block"].as_str().unwrap().to_owned();
 
     // 1. Insert started from a detached window selects into that detached view even when the
-    // main window is active while `poll_reusable_block_job` finishes.
+    // main window is active before the detached editor polls the job.
     let mut dest = harness_with_project("Detached selection");
     let main_host = dest.state().views.main;
     let main_view = dest.state().views.active.id();
@@ -1392,7 +1476,7 @@ fn detached_insert_selection_targets_origin_and_close_dismisses_dialog() {
     let target = dest.state().session.project().unwrap().sheet_target();
     let ok_handle = format!("insert_block:{}:{}:ok", detached_view.0, target.id());
     click_handle_step(&mut dest, &ok_handle);
-    // Simulate `frame_inner` polling while the main window's view is bound.
+    // Start the full frame with the main window's view bound.
     dest.state_mut().bind_editor_host(main_host);
     assert_eq!(dest.state().views.active.id(), main_view);
     wait_for_block_job(&mut dest);
