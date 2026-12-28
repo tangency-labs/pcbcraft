@@ -1168,6 +1168,8 @@ async fn exact_round(overlay: &mut Overlay<'_>, around: &Surroundings<'_>, rows:
 enum Unfit {
     None,
     Mandatory(Vec<(usize, Stop)>),
+    /// Minimum widths that passed separately but failed when installed together.
+    JointMinimum(Vec<(usize, Stop)>),
     Provisional(Vec<(usize, Stop)>),
 }
 
@@ -1179,6 +1181,8 @@ enum Hold {
     Conditional,
     Released,
     Fixed,
+    /// Same depth as Fixed, but still competing with other raised minimum widths.
+    Rival,
     Recovered,
     Permanent,
 }
@@ -1298,7 +1302,7 @@ async fn retrace(
                 caps.push(cap);
             }
             if !unfit.is_empty() {
-                return Ok(Unfit::Mandatory(unfit));
+                return Ok(Unfit::JointMinimum(unfit));
             }
             caps
         }
@@ -1798,10 +1802,16 @@ async fn release_conditional(
     holds: &mut [Hold],
     floors: &mut [i64],
 ) -> Result<bool, CommandError> {
+    // A whole-board cap can make a contact loss look mandatory even at the solo ceiling.
+    // Until this pass settles, retraced_nm still records the width before growth recovery.
+    let recovered: BTreeSet<_> = rows.iter().filter(|row| row.width_nm > row.retraced_nm).map(|row| row.source).collect();
     let mut to_release = Vec::new();
     for i in 0..rows.len() {
         yield_unit().await;
-        if holds[i] != Hold::Conditional {
+        let supported = holds[i] == Hold::Fixed
+            && rows[i].fixed.as_ref().is_some_and(|stop| stop.reason == "attachment")
+            && rows[i].contacts.sources.iter().any(|source| recovered.contains(source));
+        if holds[i] != Hold::Conditional && !supported {
             continue;
         }
         let Some(mut goal) = targets[i].clone() else {
@@ -1844,16 +1854,16 @@ async fn release_conditional(
         for j in 0..rows.len() {
             if j != i
                 && rows[j].fixed.is_none()
-                && rows[j].retraced_nm > rows[j].track.width_nm
+                && rows[j].width_nm > rows[j].track.width_nm
                 && rows[i].contacts.sources.binary_search(&rows[j].source).is_ok()
             {
-                floors[j] = floors[j].max(rows[j].retraced_nm);
+                floors[j] = floors[j].max(rows[j].width_nm);
             }
         }
     }
     for (i, _) in to_release {
         rows[i].fixed = None;
-        holds[i] = Hold::Released;
+        holds[i] = if holds[i] == Hold::Fixed { Hold::Recovered } else { Hold::Released };
     }
     Ok(true)
 }
@@ -1872,7 +1882,7 @@ async fn recover_growth(
     mut best: Option<Arc<Project>>,
 ) -> Result<Option<Arc<Project>>, CommandError> {
     for i in ordered_rows(rows, |row| row.cap.is_some()) {
-        if holds[i] == Hold::Permanent {
+        if matches!(holds[i], Hold::Permanent | Hold::Rival) {
             continue;
         }
         let Some(target) = &targets[i] else { continue };
@@ -1912,7 +1922,6 @@ async fn recover_growth(
         if fits > row.width_nm {
             let row = &mut rows[i];
             row.install(overlay, fits)?;
-            row.retraced_nm = fits;
             if row.fixed.is_some() {
                 row.fixed = None;
                 holds[i] = Hold::Recovered;
@@ -1968,6 +1977,82 @@ async fn exact_with_parallel(
     }
 }
 
+/// Test a single change against the other settled widths, including waived parallel runs.
+async fn design_stop(
+    rows: &[Row],
+    i: usize,
+    trial: i64,
+    policy: &Policy<'_>,
+    guard: &mut Option<ParallelGuard<'_>>,
+    gate: &mut DesignGate<'_>,
+) -> Result<Option<Stop>, CommandError> {
+    if let Some(guard) = guard
+        && let Some(reason) = guard.trial_stop(rows, i, trial).await?
+    {
+        return Ok(Some(reason));
+    }
+    let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { rows[j].width_nm })?
+        .ok_or_else(|| CommandError::Unavailable("Missing retrace rival trial.".into()))?;
+    let Some(finding) = gate.new_findings(&next).await?.into_iter().next() else { return Ok(None) };
+    let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    Ok(Some(finding_stop(view, rows, i, &finding)))
+}
+
+/// A raised minimum that fails the design check on its own cannot veto a neighbour.
+/// Test rivals against the same safe board, then install only viable minima together
+/// to keep genuine competition symmetric. Release unopposed rows for a full replan.
+async fn reconsider_minima(
+    overlay: &mut Overlay<'_>,
+    around: &Surroundings<'_>,
+    (rows, holds): (&mut [Row], &mut [Hold]),
+    targets: &[Option<Target>],
+    policy: &Policy<'_>,
+    (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
+) -> Result<bool, CommandError> {
+    let mut viable = Vec::new();
+    for (i, hold) in holds.iter_mut().enumerate() {
+        if *hold != Hold::Rival {
+            continue;
+        }
+        yield_unit().await;
+        let Some(target) = &targets[i] else { continue };
+        let minimum = target.minimum;
+        let row = &rows[i];
+        let stop = match row.probe(overlay, around).clearance(minimum, &row.contacts)? {
+            Some(stop) => Some(stop),
+            None => design_stop(rows, i, minimum, policy, guard, gate).await?,
+        };
+        if let Some(stop) = stop {
+            // Keep the independent cause, not the clearance lost when its rival grows.
+            *hold = Hold::Permanent;
+            rows[i].fixed = Some(stop.clone());
+            rows[i].stop = Some(stop);
+        } else {
+            viable.push((i, minimum));
+        }
+    }
+    for &(i, minimum) in &viable {
+        yield_unit().await;
+        rows[i].install(overlay, minimum)?;
+    }
+    let mut released = false;
+    for &(i, minimum) in &viable {
+        yield_unit().await;
+        let row = &mut rows[i];
+        row.fixed = row.probe(overlay, around).clearance(minimum, &row.contacts)?;
+        row.stop = row.fixed.clone();
+        if row.fixed.is_none() {
+            holds[i] = Hold::Recovered;
+            released = true;
+        }
+    }
+    for (i, _) in viable {
+        yield_unit().await;
+        rows[i].install(overlay, rows[i].track.width_nm)?;
+    }
+    Ok(released)
+}
+
 /// Try each missed exact target against the same safe plan. A prefix finding can disappear
 /// with a later shrink in place. Release such holds before pruning independently blocked
 /// rivals. In either case replan the whole set: a recovered growth can support a shrink and
@@ -2000,20 +2085,7 @@ async fn reconsider_exact(
         if trial < row.track.width_nm && probe.shrink_stop(trial, &row.contacts).is_some() {
             continue;
         }
-        let stop = if let Some(guard) = guard
-            && let Some(reason) = guard.trial_stop(rows, i, trial).await?
-        {
-            Some(reason)
-        } else {
-            let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { rows[j].width_nm })?
-                .ok_or_else(|| CommandError::Unavailable("Missing exact rival trial.".into()))?;
-            if let Some(finding) = gate.new_findings(&next).await?.first() {
-                let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
-                Some(finding_stop(view, rows, i, finding))
-            } else {
-                None
-            }
-        };
+        let stop = design_stop(rows, i, trial, policy, guard, gate).await?;
         match (holds[i], stop) {
             (Hold::Fixed, None) => {
                 rows[i].fixed = None;
@@ -2081,6 +2153,19 @@ async fn plan(
                     }
                     continue;
                 }
+                Unfit::JointMinimum(unfit) => {
+                    for (i, stop) in unfit {
+                        rows[i].fixed = Some(stop);
+                        holds[i] = if holds[i] == Hold::Recovered {
+                            Hold::Permanent
+                        } else if goals[i].as_ref().is_some_and(|goal| goal.minimum > rows[i].track.width_nm) {
+                            Hold::Rival
+                        } else {
+                            Hold::Fixed
+                        };
+                    }
+                    continue;
+                }
                 Unfit::Provisional(unfit) => {
                     for (i, stop) in unfit {
                         rows[i].fixed = Some(stop);
@@ -2130,15 +2215,17 @@ async fn plan(
         };
         if limits.is_empty() {
             let best = if policy.partial {
+                let mut best = next;
                 if limit_passes > 1 {
-                    let recovered = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?;
+                    best = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), best).await?;
                     if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
                         continue;
                     }
-                    recovered
-                } else {
-                    next
                 }
+                if reconsider_minima(overlay, around, (rows, &mut holds), targets, policy, (guard, gate)).await? {
+                    continue;
+                }
+                best
             } else {
                 if reconsider_exact(overlay, around, (rows, &mut holds), targets, policy, (guard, gate)).await? {
                     continue;

@@ -1457,6 +1457,50 @@ fn retrace_largest_fit_uses_the_space_freed_by_a_later_shrink() {
     assert_eq!(view(&s).tracks(), before);
 }
 
+/// The branch can shrink to 1 mm only once its supporting track grows to at least 0.70 mm.
+/// The prefix without the upper shrink cuts the zone even at that supporting width.
+#[test]
+fn retrace_largest_fit_replans_dependent_shrink_after_zone_recovery() {
+    use crate::board::geometry::Contour;
+    let (mut s, b, front, _, vias) = zone_bridge_fixture(1_000_000);
+    let branch = add(&mut s, b, front, 1_600_000, &[(7_000_000, 36_000_000), (9_150_000, 36_000_000)])[0];
+    let grow = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
+    let shrink = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    let contact = |s: &Session| copper(track(s, branch)).touches(&copper(track(s, grow)));
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(contact(&s) && joined(&s));
+    assert!(!contact(&with_width(&s, branch, 1_000_000)));
+    assert!(!joined(&with_width(&s, grow, 700_000)));
+    let pair = preview(&mut s, &json!({"board":b,"tracks":[grow, shrink],"match_preferred":true,"largest_fit":true}));
+    let maximum = segment(&pair, grow)["new_width_nm"].as_i64().unwrap();
+    assert!((700_000..1_000_000).contains(&maximum), "{pair}");
+    let before = view(&s).tracks().to_vec();
+    let drc = counts(&mut s, b);
+    for ids in [[branch, grow, shrink], [shrink, grow, branch]] {
+        let params = json!({"board":b,"tracks":ids,"match_preferred":true,"largest_fit":true});
+        let history = (s.revision(), s.undo.len());
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 3, "{shown}");
+        assert_eq!(segment(&shown, branch)["stop"]["reason"], "last_step", "{shown}");
+        assert_eq!(segment(&shown, branch)["narrowed"], true, "{shown}");
+        assert_eq!(segment(&shown, grow)["stop"], json!({"reason":"zone_connectivity","blocker":view(&s).zones()[0].id}));
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert_eq!([branch, grow, shrink].map(|id| track(&s, id).width_nm), [1_000_000, maximum, 1_000_000]);
+        assert!(contact(&s) && joined(&s));
+        assert!(!joined(&with_width(&s, grow, maximum + 1)));
+        assert_eq!(counts(&mut s, b), drc);
+        assert_eq!(preview(&mut s, &params)["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+        assert!(contact(&s) && joined(&s));
+    }
+}
+
 /// A full preview that both shrinks one foreign track and widens another across a zone neck
 /// keeps the pour connected, so preview succeeds; submitting a reviewed subset that keeps only
 /// the widening and excludes the shrink severs the neck and must be refused without edits.

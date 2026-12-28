@@ -565,27 +565,72 @@ fn retracing_stops_before_a_run_gets_too_long() {
     assert_eq!(ids.map(|id| width(&s, id)), [WIDTH; 2]);
 }
 
-/// Either track alone meets the parallel limit. A cannot grow into B's pad opening, so
-/// the joint parallel veto must not survive as a stop on B's otherwise legal growth.
-#[test]
-fn retrace_exact_releases_parallel_rival_after_mask_bridge_exclusion() {
+/// Bring pad 1's edge to 0.280 mm above A. The opening reaches to 0.140 mm from
+/// its centerline, just beyond the original 0.125 mm radius.
+fn mask_above_first_track(s: &mut Session) -> Value {
     use crate::board::pad_process::Process;
     use std::sync::Arc;
-    let mut s = side_by_side();
-    width_limits(&mut s, 320_000);
-    let [a, b] = long_tracks(&s);
-    let far = view(&s).footprints().find(|f| f.position == Point { x_nm: 45 * MM, y_nm: 15 * MM }).unwrap().id;
-    // Pad 1's edge is 0.280 mm above A. The opening reaches to 0.140 mm from its
-    // centerline, between the original 0.125 mm radius and the requested 0.160 mm.
-    apply(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":far,"x_nm":20 * MM,"y_nm":9_220_000,"rotation":0}));
+    let far = view(s).footprints().find(|f| f.position == Point { x_nm: 45 * MM, y_nm: 15 * MM }).unwrap().id;
+    apply(s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":far,"x_nm":20 * MM,"y_nm":9_220_000,"rotation":0}));
     let mut project = s.snapshot().unwrap();
     for definition in Arc::make_mut(&mut Arc::make_mut(&mut project).board).definitions.values_mut() {
         let pad = Arc::make_mut(definition).pads.iter_mut().find(|pad| pad.number == "1").unwrap();
         pad.process = Some(Process { mask_margin_nm: Some(140_000), ..Process::default() });
     }
     s.open_snapshot(project);
+    json!({"reason":"solder_mask_bridge","blocker":format!("{far}:1")})
+}
+
+/// Both raised minima together leave 0.085 mm instead of 0.090 mm. Neither gets
+/// priority until A's mask obstruction rules out even its minimum in isolation.
+#[test]
+fn retrace_largest_fit_releases_minimum_rival_after_mask_bridge_exclusion() {
+    let mut s = side_by_side();
+    let [a, b] = long_tracks(&s);
+    let board = view(&s).target.board;
+    let rules = Values { clearance_nm: 90_000, min_track_width_nm: 365_000, preferred_track_width_nm: 370_000, ..Values::default() };
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"parallel_runs":[]}));
+    for ids in [[a, b], [b, a]] {
+        let shown = retrace(&mut s, json!({"tracks":ids,"largest_fit":true}), None).unwrap();
+        assert_eq!(shown["changes"], json!({}), "{shown}");
+        for row in shown["segments"].as_array().unwrap() {
+            assert_eq!(row["stop"]["reason"], "clearance", "{shown}");
+        }
+    }
+    let mask = mask_above_first_track(&mut s);
+    let mut expected = s.check_design(&json!({})).unwrap()["counts"].clone();
+    let errors = expected["track_width"].as_u64().unwrap();
+    assert!(errors >= 2, "{expected}");
+    expected["track_width"] = json!(errors - 1);
+    for ids in [[a, b], [b, a]] {
+        let params = json!({"tracks":ids,"largest_fit":true});
+        let history = (s.revision(), s.undo.len());
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "{shown}");
+        assert_eq!(segment(a)["stop"], mask, "{shown}");
+        assert_eq!(segment(a)["new_width_nm"], WIDTH, "{shown}");
+        assert_eq!(segment(b)["stop"]["reason"], "last_step", "{shown}");
+        assert_eq!(shown["changes"][b.to_string()]["new_width_nm"], 370_000, "{shown}");
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert_eq!([width(&s, a), width(&s, b)], [WIDTH, 370_000]);
+        assert_eq!(s.check_design(&json!({})).unwrap()["counts"], expected);
+        assert_eq!(retrace(&mut s, params, None).unwrap()["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([width(&s, a), width(&s, b)], [WIDTH; 2]);
+    }
+}
+
+/// Either track alone meets the parallel limit. A cannot grow into B's pad opening, so
+/// the joint parallel veto must not survive as a stop on B's otherwise legal growth.
+#[test]
+fn retrace_exact_releases_parallel_rival_after_mask_bridge_exclusion() {
+    let mut s = side_by_side();
+    width_limits(&mut s, 320_000);
+    let [a, b] = long_tracks(&s);
+    let mask = mask_above_first_track(&mut s);
     let before = s.check_design(&json!({})).unwrap()["counts"].clone();
-    let mask = json!({"reason":"solder_mask_bridge","blocker":format!("{far}:1")});
     let solo = retrace(&mut s, json!({"tracks":[a]}), None).unwrap();
     assert_eq!(solo["segments"][0]["stop"], mask, "{solo}");
     for ids in [[a, b], [b, a]] {
