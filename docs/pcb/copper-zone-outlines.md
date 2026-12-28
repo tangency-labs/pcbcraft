@@ -197,6 +197,41 @@ A pad that one spoke reaches still joins the zone, and DRC reports it as
 gets no copper from the zone, and its airwire stays. Retired or ambiguous
 net identities produce no conductive fill and remain explicit findings.
 
+### Reading the 2D copper warnings
+
+Desktop and browser use the same canvas legend. It lists only warnings on
+shown pours. These marks describe **retained** material, not islands in the
+removal report. They do not change the pour, airwires, design checks or Gerbers.
+
+- **Plain copper** reaches the reference group for that net.
+- **Crosshatch — Floating copper**: no same-net pad or via is reachable,
+  even through other pours, tracks or arcs. A track stub alone is not an anchor.
+- **Diagonal stripes — Split / unanchored**: a pad or via is reachable but
+  the reference group is not. A net without a pad reference has no connected
+  group; its via-bearing groups are unanchored.
+- **Dots — Unknown connection**: missing or conflicting membership prevents
+  a reliable classification.
+
+The reference is the physical group with the most distinct same-net pad
+terminals across the board, including pads outside pours. Count each
+(footprint ID, pad number) once. Equal counts favor the group with the
+lexicographically first such pair. Only unambiguous groups can be references.
+This models connectivity, not a guarantee of ground or a return path.
+
+![Two views of the same split pour: plain, crosshatched and striped copper](retained-copper.svg)
+
+To see this example in either app, put two same-net pads on opposite sides
+of a board. Extend a solid zone beyond the board outline. Cut two parallel
+slots in its interior between the pads, running past both board edges. Keep
+unconnected islands and pour. The empty middle patch is crosshatched and
+one pad's patch is striped. Add a same-net zone overlapping all three outside
+the pads: after refill the warnings disappear, even though the middle patch
+still has no direct pad or via contact. Hide the layer or remove pours to hide
+its warnings. These display patterns follow the actual copper triangles, so
+holes and openings in a hatched pour stay empty.
+
+### Minimum copper width
+
 **Minimum copper width** in zone Properties (`min_width_nm`, 0.15 mm in a new zone) removes
 every part of the fill narrower than that width. Each island is shrunk by half
 the width and grown back by the same distance. For complex islands, the

@@ -12,6 +12,8 @@ use crate::{
 };
 use serde_json::json;
 
+mod retained;
+
 #[test]
 fn pour_center_avoids_concavities_holes_and_removed_copper() {
     let session = fixture(Connection::Solid, 0);
@@ -773,7 +775,8 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
     assert!(!filled.zones[0].islands.is_empty());
-    assert_eq!(filled.island_component(0, 0), None);
+    assert_eq!(filled.island_component(0, 0), None, "legacy browser preview inputs stay unchanged");
+    assert_eq!(filled.connectivity, compute(view(&s)).unwrap().connectivity);
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
@@ -1232,7 +1235,9 @@ fn host_failure_is_explicit_and_stale_failures_cannot_poison_new_work() {
 }
 
 /// A new schematic merge does not rewrite the board's accepted net history. If current zone
-/// intent bridges those formerly distinct nets, the physical short report must see that fill.
+/// intent bridges those formerly distinct nets, the physical short report must see that fill
+/// and retained connectivity must classify the bridging island as Unknown on native and worker
+/// fills while a normal same-net bridge stays Connected.
 #[test]
 fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let mut s = fixture(Connection::Solid, 0);
@@ -1242,6 +1247,17 @@ fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let net = view(&s).zones()[0].net;
     let a = objects.iter().find(|o| o.pad && o.net == Some(net)).unwrap();
     let b = objects.iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
+    let pad_key = |object: &Obstacle| {
+        let (footprint, pad) = object.object.name.split_once(':').unwrap();
+        (footprint.to_owned(), pad.to_owned())
+    };
+    let status = |fill: &Fill, root| fill.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap().status;
+    let (pad_a, pad_b) = (pad_key(a), pad_key(b));
+    let control = compute(view(&s)).unwrap();
+    let control_root = control.copper.pads[&pad_a];
+    assert!(control.copper.pads.values().filter(|&&root| root == control_root).count() >= 2);
+    assert_ne!(control.copper.pads[&pad_b], control_root);
+    assert_eq!(status(&control, control_root), IslandStatus::Connected);
     let terminals = |object: &Obstacle| {
         let (footprint, pad) = object.object.name.split_once(':').unwrap();
         let pad = super::super::Pad::parse(footprint, pad).unwrap();
@@ -1258,6 +1274,17 @@ fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let mut job = s.design_check_job(&json!({})).unwrap();
     while !job.step(7) {}
     assert_eq!(json!(job.take_report().unwrap()), report);
+    let native = compute(view(&s)).unwrap();
+    let bridged_root = native.copper.pads[&pad_a];
+    assert_eq!(native.copper.pads[&pad_b], bridged_root);
+    assert_eq!(status(&native, bridged_root), IslandStatus::Unknown);
+    let mut fill_job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let response = worker::execute(&fill_job.worker_request().unwrap());
+    let browser = fill_job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(browser.connectivity, native.connectivity);
+    let browser_root = browser.copper.pads[&pad_a];
+    assert_eq!(browser.copper.pads[&pad_b], browser_root);
+    assert_eq!(status(&browser, browser_root), IslandStatus::Unknown);
 }
 
 /// Explicit removal persists across authored edits/checks while revoking previously captured
@@ -1611,6 +1638,9 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     );
     let index = geometry.lands.len() + v.tracks().len() + v.vias().iter().position(|v| v.id == via.id).unwrap();
     assert!(fill.zones.iter().any(|z| z.islands.iter().any(|i| i.contacts.contains(&index))));
+    let info = fill.island_connectivity(0, 0).unwrap();
+    assert_eq!(info.status, IslandStatus::Unanchored);
+    assert!(info.direct_via && !info.direct_pad);
     assert_eq!(v.copper_nets().unwrap().get(&via.id).map(String::as_str), Some("Via only fill"));
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
@@ -2539,6 +2569,7 @@ fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
     let response = super::worker::execute(&request);
     let accepted = job.accept_worker_response(&response).unwrap().unwrap();
     assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.connectivity, native.connectivity);
     assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
     let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
     corrupted["result"]["Ok"]["arcs"] = json!({});
