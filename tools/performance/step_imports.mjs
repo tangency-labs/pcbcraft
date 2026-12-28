@@ -9,7 +9,7 @@
 import {spawn} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import {createServer} from 'node:http';
-import {mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile} from 'node:fs/promises';
+import {mkdtemp, mkdir, readFile, readdir, realpath, rename, rm, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -531,12 +531,15 @@ export class Editor {
             }
         }
         const state = await this.evaluate(`({report: __stepImports.reports[${index}], request: __stepImports.requests[${index}],
-            request_epoch: performance.timeOrigin + __stepImports.requests[${index}], frames: __stepImports.frames})`);
+            request_epoch: performance.timeOrigin + __stepImports.requests[${index}],
+            report_epoch: performance.timeOrigin + __stepImports.reports[${index}].at, frames: __stepImports.frames})`);
         const {report, request} = state;
         const known = samples.filter(sample => sample.pss !== null);
         const before = samples.filter((sample, i) => (i === 0 || sample.at <= state.request_epoch) && sample.pss !== null).map(sample => sample.pss);
         const baseline = before.length ? Math.min(...before) : null;
-        const peak = known.length ? Math.max(...known.map(sample => sample.pss)) : null;
+        // The driver learns of the report a little late: readings that ended after it are not the build's.
+        const during = known.filter(sample => sample.at <= state.report_epoch).map(sample => sample.pss);
+        const peak = during.length ? Math.max(...during) : null;
         const frames = summarize(frameIntervals(state.frames, request, report.at));
         return {...report, at: undefined, click_to_request_ms: clicked == null ? null : request - clicked, orbit,
             frames: frames?.n ?? 0, frame_p95_ms: frames?.p95 ?? null, frame_max_ms: frames?.max ?? null,
@@ -619,6 +622,19 @@ export async function boards(options, scratch) {
     return result;
 }
 
+/// Put `text` at `file` in one step, so a run that is stopped while it writes leaves the
+/// earlier file or the whole new one. A failure removes the partial file and rejects.
+export async function publish(file, text) {
+    const partial = `${file}.${process.pid}.partial`;
+    try {
+        await writeFile(partial, text);
+        await rename(partial, file);
+    } catch (error) {
+        await rm(partial, {force: true});
+        throw error;
+    }
+}
+
 async function main() {
     let options;
     try {
@@ -697,8 +713,8 @@ async function main() {
         summary: summary(trials),
         trials,
     };
-    await writeFile(options.out, JSON.stringify(report, null, 1) + '\n');
-    if (options.markdown) await writeFile(options.markdown, markdown(report));
+    await publish(options.out, JSON.stringify(report, null, 1) + '\n');
+    if (options.markdown) await publish(options.markdown, markdown(report));
     process.stdout.write(markdown(report));
     for (const problem of report.problems) console.error(`FAILED CHECK: ${problem}`);
     if (failure) console.error(`RUN STOPPED: ${failure}`);

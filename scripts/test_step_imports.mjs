@@ -2,13 +2,13 @@
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
 import {connect, createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, parseArgs, serve, summarize, summary, treePssMb}
+import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, parseArgs, publish, serve, summarize, summary, treePssMb}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -192,7 +192,7 @@ test('memory sampling covers the action that starts a build and always stops', a
     editor.mouse = async type => { events.push(type); };
     editor.evaluate = async expression => {
         if (expression.includes('reports.length >')) return reports > 0;
-        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, frames: [0, 16, 32, 48]};
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, report_epoch: performance.timeOrigin + performance.now(), frames: [0, 16, 32, 48]};
     };
     // Memory left over from opening the project is freed while the action runs; the baseline is
     // the lowest value until the page asks for the board. A dip after that request, while the
@@ -242,7 +242,7 @@ test('memory read only after the request gives a peak but no baseline', async ()
     editor.mouse = async () => {};
     editor.evaluate = async expression => {
         if (expression.includes('reports.length >')) return reports > 0;
-        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, frames: [0, 16]};
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, report_epoch: performance.timeOrigin + performance.now(), frames: [0, 16]};
     };
     const result = await editor.build(0, 1, async () => {
         await sleep(100);
@@ -266,7 +266,7 @@ test('a memory read still running at the request is not part of the baseline', a
     editor.mouse = async () => {};
     editor.evaluate = async expression => {
         if (expression.includes('reports.length >')) return reports > 0;
-        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, frames: [0, 16]};
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, report_epoch: performance.timeOrigin + performance.now(), frames: [0, 16]};
     };
     const result = await editor.build(0, 1, async () => {
         await sleep(250);
@@ -282,6 +282,47 @@ test('a memory read still running at the request is not part of the baseline', a
         return 4;
     });
     assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb], [80, 300, 220]);
+});
+
+test('a memory read after the report is not part of the peak', async () => {
+    const editor = new Editor(null, 'session', {timeoutMs: 5000}, {...CLICKS});
+    const now = () => performance.timeOrigin + performance.now();
+    let reports = 0, pss = 100, requested = 0, reported = 0;
+    editor.memory = async () => pss;
+    editor.mouse = async () => {};
+    editor.evaluate = async expression => {
+        if (expression.includes('reports.length >')) {
+            // The page has reported, and the driver learns it late: memory moves meanwhile.
+            if (reports) await sleep(400);
+            return reports > 0;
+        }
+        return {report: {at: 50, populated_ms: 30}, request: 10, request_epoch: requested, report_epoch: reported, frames: [0, 16]};
+    };
+    const result = await editor.build(0, 1, async () => {
+        await sleep(150);
+        requested = now();
+        await sleep(100);
+        pss = 300;
+        await sleep(250);
+        setTimeout(() => { reported = now(); reports = 1; pss = 900; }, 300);
+        return 4;
+    });
+    assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb], [100, 300, 200]);
+});
+
+test('a report replaces the earlier one in one step', async t => {
+    const top = await scratch(t);
+    const out = path.join(top, 'report.json'), earlier = path.join(top, 'earlier');
+    await writeFile(out, 'old');
+    // A second name for the earlier file shows whether it was written over or replaced.
+    await link(out, earlier);
+    await publish(out, 'new');
+    assert.deepEqual([await readFile(out, 'utf8'), await readFile(earlier, 'utf8')], ['new', 'old']);
+    // A report that cannot be put in place leaves the earlier state and no partial file.
+    await mkdir(path.join(top, 'folder'));
+    await assert.rejects(publish(path.join(top, 'folder'), 'new'));
+    await assert.rejects(publish(path.join(top, 'missing', 'report.json'), 'new'));
+    assert.deepEqual((await readdir(top)).sort(), ['earlier', 'folder', 'report.json']);
 });
 
 test('process memory is unknown when a live process cannot be read', async t => {

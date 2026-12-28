@@ -1102,7 +1102,9 @@ headless with an empty profile and drives the editor with real input events at
 DevTools command; on every way out,
 `SIGINT` and `SIGTERM` included, the script stops Chrome (with `SIGKILL` when it
 ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
-its temporary folder. Each `--board` needs its own name of letters,
+its temporary folder. If Chrome still runs 5 s after `SIGKILL`, the script prints a
+warning with its PID to stderr and does not record it in the report. The JSON
+and Markdown reports replace earlier files of the same name in one step. Each `--board` needs its own name of letters,
 digits, `-` and `_`. While it runs,
 Chrome's DevTools port is open on loopback without authentication, as with any
 DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
@@ -1121,7 +1123,7 @@ key press that opens the pane to the viewer's request, the intervals between
 animation frames during the build, and Chrome's memory. Memory is the
 proportional set size of the browser and all its child processes, read from
 `/proc` every 100 ms from before the click or key press that starts the phase
-until its report arrives: the lowest value up to the page's request for the
+until its report arrives (readings that ended later are left out): the lowest value up to the page's request for the
 board (memory from the previous step is still being freed), the peak and the
 difference. A reading counts for the
 baseline only when it ended before that request. A reading is unknown, not a
@@ -1135,6 +1137,8 @@ when the second is zero. A value is null when no known reading applies to it,
 and the difference is null when the baseline or the peak is. The summary
 shows n/a for a value only when no trial of that board, limit and phase has
 it.
+A reading lists the processes once and then reads each one, so it can miss a
+child that starts in between or lives for less than a reading.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.
 
