@@ -625,14 +625,12 @@ export async function boards(options, scratch) {
     return result;
 }
 
-/// The permission bits for a report that replaces `earlier` (its lstat, or null), given the
-/// stat of the staged file. An earlier regular file with the same owner and group passes its
-/// bits on. Under another owner or group the same bits would open the report to other people,
-/// so only the owner's read and write bits it had are kept. Anything else is private (0600).
-export function replacementMode(earlier, staged) {
-    if (!earlier?.isFile()) return 0o600;
-    const same = earlier.uid === staged.uid && earlier.gid === staged.gid;
-    return earlier.mode & (same ? 0o777 : 0o600);
+/// The permission bits for a report that replaces `earlier` (its lstat, or null): the owner's
+/// read and write bits, less any of the two an earlier regular file had taken away. Group
+/// and other access is never passed on. The earlier bits are read once, before staging: a
+/// change of mode made while the report is written is not synchronized with it.
+export function replacementMode(earlier) {
+    return earlier?.isFile() ? earlier.mode & 0o600 : 0o600;
 }
 
 /// Put `text` at `file` in one step, so a run that is stopped while it writes leaves the
@@ -657,7 +655,7 @@ export async function publish(file, text, name = () => randomBytes(8).toString('
     try {
         try {
             await staged.writeFile(text);
-            await staged.chmod(replacementMode(earlier, await staged.stat()));
+            await staged.chmod(replacementMode(earlier));
         } finally {
             await staged.close();
         }

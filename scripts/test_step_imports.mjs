@@ -325,7 +325,7 @@ test('a report replaces the earlier one in one step', async t => {
     assert.deepEqual((await readdir(top)).sort(), ['earlier', 'folder', 'report.json']);
 });
 
-test('a report is staged in a private file of its own and keeps the earlier permissions', async t => {
+test('a report is staged in a private file of its own and is never open beyond its owner', async t => {
     const top = await scratch(t);
     const out = path.join(top, 'report.json'), outside = path.join(top, 'outside');
     const mode = async file => (await stat(file)).mode & 0o777;
@@ -343,21 +343,17 @@ test('a report is staged in a private file of its own and keeps the earlier perm
     assert.deepEqual([await readFile(out, 'utf8'), await readFile(outside, 'utf8')], ['first', 'outside']);
     assert.deepEqual((await readdir(top)).sort(), ['outside', 'report.json', path.basename(planted)].sort());
     if (process.platform === 'win32') return;
-    // A new report is private. A replaced report keeps the permissions of the earlier file.
+    // A report is for its owner only. A replacement keeps an owner bit the earlier file had
+    // taken away (a read-only report stays read-only) and never group or other access.
     assert.equal(await mode(out), 0o600);
-    for (const earlier of [0o640, 0o600, 0o644]) {
+    for (const [earlier, kept] of [[0o640, 0o600], [0o644, 0o600], [0o600, 0o600], [0o400, 0o400]]) {
         await chmod(out, earlier);
         await publish(out, `as ${earlier}`);
-        assert.deepEqual([await mode(out), await readFile(out, 'utf8')], [earlier, `as ${earlier}`]);
+        assert.deepEqual([await mode(out), await readFile(out, 'utf8')], [kept, `as ${earlier}`]);
     }
-    // The earlier bits are kept only for the same owner and group: under another owner or
-    // group they would open the report to other people. Special bits are never kept.
-    const file = (mode, uid = 1000, gid = 1000) => ({isFile: () => true, mode: 0o100000 | mode, uid, gid});
-    const mine = file(0o600);
-    assert.deepEqual([replacementMode(null, mine), replacementMode({isFile: () => false, mode: 0o777, uid: 1000, gid: 1000}, mine)], [0o600, 0o600]);
-    assert.deepEqual([0o664, 0o640, 0o400, 0o4755].map(bits => replacementMode(file(bits), mine)), [0o664, 0o640, 0o400, 0o755]);
-    assert.deepEqual([0o664, 0o640, 0o400, 0o066].map(bits => replacementMode(file(bits, 1000, 2000), mine)), [0o600, 0o600, 0o400, 0]);
-    assert.deepEqual([0o664, 0o400].map(bits => replacementMode(file(bits, 2000, 1000), mine)), [0o600, 0o400]);
+    const file = bits => ({isFile: () => true, mode: 0o100000 | bits});
+    assert.deepEqual([replacementMode(null), replacementMode({isFile: () => false, mode: 0o777})], [0o600, 0o600]);
+    assert.deepEqual([0o777, 0o664, 0o640, 0o400, 0o200, 0o066, 0o4755].map(bits => replacementMode(file(bits))), [0o600, 0o600, 0o600, 0o400, 0o200, 0, 0o600]);
     // A destination that cannot be examined is an error, not a new report.
     await assert.rejects(publish(path.join(out, 'inside.json'), 'new'), {code: 'ENOTDIR'});
     const closed = path.join(top, 'closed');

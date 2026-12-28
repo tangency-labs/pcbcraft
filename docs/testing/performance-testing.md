@@ -1106,11 +1106,12 @@ its temporary folder. If Chrome still runs 5 s after `SIGKILL`, the script print
 warning with its PID to stderr and does not record it in the report. The JSON
 and Markdown reports replace earlier files of the same name in one step: each is
 written to a new file beside its destination that only you can read, never
-through a file or link already there, and then renamed. A replaced report keeps
-the permission bits of the earlier file when that file has the same owner and
-group as the new one. Otherwise it keeps only the owner's read and write bits,
-because the new file belongs to you and your group. A new report is readable
-and writable by you alone, so change its mode to share it. Each `--board` needs its own name of letters,
+through a file or link already there, and then renamed. A report is readable
+and writable by you alone; change its mode after the run to share it. A
+replaced report keeps an owner bit the earlier file had taken away, so a
+read-only report stays read-only, and never group or other access. The script
+reads the earlier permissions once, before it writes: a change of mode made
+while it runs is not synchronized with the replacement and can be lost. Each `--board` needs its own name of letters,
 digits, `-` and `_`. While it runs,
 Chrome's DevTools port is open on loopback without authentication, as with any
 DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
