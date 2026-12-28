@@ -528,7 +528,9 @@ pub fn part_table<T>(
         .enumerate()
         .map(|(index, (header, weight))| {
             let heading = ui.painter().layout_no_wrap((*header).to_owned(), font.clone(), t.form_dim).size().x.ceil();
-            kit::Column::new(header, *weight).flex().min_content_width(heading).manual_width(dragged.get(index).copied().flatten())
+            // The toolkit holds a dragged width only to its own minimum, which is narrower than most headings.
+            let dragged = dragged.get(index).copied().flatten().map(|width| width.max(heading));
+            kit::Column::new(header, *weight).flex().min_content_width(heading).manual_width(dragged)
         })
         .collect();
     kit::table_custom(ui, id, &columns, "No matching parts", |ui, table| {
@@ -697,5 +699,20 @@ mod tests {
         frame(false, vec![button(start, false)]);
         frame(false, vec![]);
         assert!((width("catalog_parts") - before).abs() <= 1., "double-click restores the automatic width: {before} -> {}", width("catalog_parts"));
+
+        let value = || registry::rect_of("dialog:column:catalog_parts:Default value").map_or(0., |rect| rect.width());
+        let start = crate::automation::targets(&ctx)
+            .iter()
+            .find(|target| target.name == "dialog:column_divider:catalog_parts:1")
+            .map(|target| target.rect.center())
+            .expect("the Default value divider is a live target");
+        let end = start - vec2(600., 0.);
+        frame(false, vec![egui::Event::PointerMoved(start), button(start, true)]);
+        frame(false, vec![egui::Event::PointerMoved(end)]);
+        frame(false, vec![button(end, false)]);
+        frame(false, vec![]);
+        let font = fonts::semibold(solidcraft_theme::Tokens::get().font_small);
+        let heading = ctx.fonts_mut(|fonts| fonts.layout_no_wrap("Default value".to_owned(), font, egui::Color32::WHITE).size().x);
+        assert!(heading > 40. && value() >= heading, "a dragged column keeps its heading: {} < {heading}", value());
     }
 }
