@@ -2738,3 +2738,139 @@ fn align_two_points_pads_uses_mounting_land_for_smd_and_hole_anchor_for_through_
     assert_eq!(slot_draft["applied"], true);
     assert_eq!(slot_draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"], slot_preview["alignment"]);
 }
+
+#[test]
+fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
+    use crate::board::definition::{CURRENT_FORMAT, CopperBinding, PadShape, RectPad};
+    use crate::board::padstack::{CopperOverride, CopperSelector, LAYER_PADSTACK_FORMAT, LayerFeature, OffsetLand, PadStack};
+    use crate::schematic::Point as BoardPoint;
+
+    let (mut session, fp_id, _tmp) = setup_project_with_bound_model(None, None);
+    let base_pad = session.project().unwrap().board.definitions[0].pads[0].clone();
+
+    let replace_pads = |session: &mut Session, format: u32, pads: Vec<RectPad>| {
+        let def = &mut session.project_mut().unwrap().board.definitions[0];
+        def.format = format;
+        def.pads = pads;
+    };
+
+    let make_offset_smd = |number: &str, x_nm: i64| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm: 0 };
+        pad.width_nm = 400_000;
+        pad.height_nm = 400_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Rect;
+        pad.copper = CopperBinding::ComponentSide;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = None;
+        pad.plated_slot = None;
+        let offset_land = OffsetLand { geometry: pad.land(), offset: BoardPoint { x_nm: 0, y_nm: 600_000 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land: offset_land } }],
+            ..PadStack::default()
+        }));
+        pad
+    };
+
+    let make_omitted_smd = |number: &str, x_nm: i64| {
+        let mut pad = make_offset_smd(number, x_nm);
+        let mask_land = OffsetLand { geometry: pad.land(), offset: BoardPoint { x_nm: 0, y_nm: 0 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            mounting_mask: Some(LayerFeature::Shape { land: mask_land }),
+            ..PadStack::default()
+        }));
+        pad
+    };
+
+    let model_bounds = json!({
+        "min_nm": {"x_nm": -200_000, "y_nm": -200_000, "z_nm": 0},
+        "max_nm": {"x_nm": 200_000, "y_nm": 200_000, "z_nm": 500_000}
+    });
+
+    // 1. Mixed case: pad 1 at (-1, 0) mm has only mask; pad 2 has a 0.4 mm square at (1, -0.6) mm in model coordinates.
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, vec![make_omitted_smd("1", -1_000_000), make_offset_smd("2", 1_000_000)]);
+    let preview = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "model_pin1_nm": {"x_nm": 100_000, "y_nm": 0, "z_nm": 0},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(preview["footprint_bounds"], json!({"min_x_nm": 800_000, "max_x_nm": 1_200_000, "min_y_nm": -800_000, "max_y_nm": -400_000}));
+    let preview_align = parse_alignment(&preview).expect("non-identity offset expected");
+    assert_eq!(preview_align.offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
+    assert_eq!(preview_align.rotation_mdeg, None, "omitted pad 1 must not act as a fabricated landmark");
+
+    let rev = session.revision();
+    let draft = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "model_pin1_nm": {"x_nm": 100_000, "y_nm": 0, "z_nm": 0},
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    assert_eq!(draft["applied"], true);
+    assert_eq!(draft["footprint_bounds"], preview["footprint_bounds"]);
+    assert_eq!(draft["alignment"], preview["alignment"]);
+    let stored: Alignment = serde_json::from_value(draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"].clone()).unwrap();
+    assert_eq!(stored.offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
+    assert_eq!(stored.rotation_mdeg, None);
+
+    // 2. All-omitted SMD case: decline inferred bounds in both preview and draft, while explicit bounds still work.
+    replace_pads(&mut session, LAYER_PADSTACK_FORMAT, vec![make_omitted_smd("1", -1_000_000), make_omitted_smd("2", 1_000_000)]);
+    let rev = session.revision();
+    for params in [
+        json!({"footprint": fp_id, "model_bounds": model_bounds, "dry_run": true}),
+        json!({"footprint": fp_id, "model_bounds": model_bounds, "expected_revision": rev}),
+    ] {
+        let err = session.execute(ALIGN_AUTO, &params).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams, "all-omitted SMD copper must be declined: {params}");
+    }
+    let explicit_preview = session
+        .execute(
+            ALIGN_AUTO,
+            &json!({
+                "footprint": fp_id,
+                "model_bounds": model_bounds,
+                "footprint_bounds": {"min_x_nm": 800_000, "max_x_nm": 1_200_000, "min_y_nm": -800_000, "max_y_nm": -400_000},
+                "dry_run": true
+            }),
+        )
+        .unwrap();
+    assert_eq!(parse_alignment(&explicit_preview).unwrap().offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
+
+    // 3. Through-hole pads with omitted mounting copper still use their physical hole anchors.
+    let make_th_drill = |number: &str, x_nm: i64| {
+        let mut pad = base_pad.clone();
+        pad.number = number.into();
+        pad.center = BoardPoint { x_nm, y_nm: 0 };
+        pad.width_nm = 2_000_000;
+        pad.height_nm = 2_000_000;
+        pad.rotation = 0;
+        pad.shape = PadShape::Circle;
+        pad.copper = CopperBinding::AllCopper;
+        pad.corner_radius_nm = 0;
+        pad.drill_nm = Some(600_000);
+        pad.plated_slot = None;
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+            ..PadStack::default()
+        }));
+        pad
+    };
+    replace_pads(&mut session, CURRENT_FORMAT, vec![make_th_drill("1", -1_270_000), make_th_drill("2", 1_270_000)]);
+    let th_preview = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": model_bounds, "dry_run": true})).unwrap();
+    assert_eq!(th_preview["footprint_bounds"], json!({"min_x_nm": -1_570_000, "max_x_nm": 1_570_000, "min_y_nm": -300_000, "max_y_nm": 300_000}));
+    assert!(th_preview["alignment"].is_null());
+}

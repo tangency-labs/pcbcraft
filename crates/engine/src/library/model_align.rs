@@ -1245,19 +1245,18 @@ fn pad_registration_target(pad: &RectPad, fp_id: &str) -> Result<PointNm, Comman
     Ok(PointNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg(), z_nm: 0 })
 }
 
-fn pad_model_center(pad: &RectPad) -> Point2dNm {
-    let center = pad
-        .mounting_land()
-        .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
-        .and_then(|offset_land| offset_land.place(pad.center, &|point| point))
-        .map_or(pad.center, |land| land.center);
-    Point2dNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg() }
+fn pad_model_center(pad: &RectPad) -> Option<Point2dNm> {
+    let center = match pad.copper {
+        CopperBinding::ComponentSide => pad.mounting_land()?.center(pad.center)?,
+        CopperBinding::AllCopper => pad.center,
+    };
+    Some(Point2dNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg() })
 }
 
 fn footprint_definition_pad1(def: &FootprintDefinition) -> Option<Point2dNm> {
     // Match the assembly pin-one convention used by IPC-2581, even when a pad numbered 1 exists.
     let authored = def.orientation.as_ref().and_then(|orientation| orientation.pin_1.as_deref());
-    authored.into_iter().chain(["1", "A1"]).find_map(|key| def.pads.iter().find(|pad| pad.number == key)).map(pad_model_center)
+    authored.into_iter().chain(["1", "A1"]).find_map(|key| def.pads.iter().find(|pad| pad.number == key)).and_then(pad_model_center)
 }
 
 fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(FootprintBounds, Option<Point2dNm>), CommandError> {
@@ -1268,18 +1267,32 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     let mut max_x = i64::MIN;
     let mut min_y = i64::MAX;
     let mut max_y = i64::MIN;
+    let mut has_geometry = false;
+    let mut include_circle = |center: crate::schematic::Point, diameter_nm: i64| {
+        let radius = diameter_nm.max(0) / 2;
+        let cy = center.y_nm.saturating_neg();
+        min_x = min_x.min(center.x_nm.saturating_sub(radius));
+        max_x = max_x.max(center.x_nm.saturating_add(radius));
+        min_y = min_y.min(cy.saturating_sub(radius));
+        max_y = max_y.max(cy.saturating_add(radius));
+        has_geometry = true;
+    };
     for pad in &def.pads {
-        let land = pad
-            .mounting_land()
-            .or_else(|| Some(crate::board::padstack::OffsetLand { geometry: pad.land(), offset: crate::schematic::Point { x_nm: 0, y_nm: 0 } }))
-            .and_then(|offset_land| offset_land.place(pad.center, &|point| point));
-        let Some(land) = land else {
-            for corner in pad.local_corners() {
-                min_x = min_x.min(corner.x_nm);
-                max_x = max_x.max(corner.x_nm);
-                min_y = min_y.min(corner.y_nm.saturating_neg());
-                max_y = max_y.max(corner.y_nm.saturating_neg());
+        let Some(offset_land) = pad.mounting_land() else {
+            if pad.copper == CopperBinding::AllCopper {
+                if let Some(diameter_nm) = pad.drill_nm {
+                    include_circle(pad.center, diameter_nm);
+                } else if let Some(slot) = pad.plated_slot.and_then(|s| s.resolve(pad.center, 0, false)) {
+                    for end in slot.cap_centres() {
+                        include_circle(end, slot.width_nm());
+                    }
+                } else {
+                    include_circle(pad.center, 0);
+                }
             }
+            continue;
+        };
+        let Some(land) = offset_land.place(pad.center, &|point| point) else {
             continue;
         };
         let [left, top, right, bottom] = land.contour().bounds();
@@ -1289,14 +1302,11 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
             max_x = max_x.max(right.round() as i64);
             min_y = min_y.min((bottom.round() as i64).saturating_neg());
             max_y = max_y.max((top.round() as i64).saturating_neg());
-        } else {
-            for corner in pad.local_corners() {
-                min_x = min_x.min(corner.x_nm);
-                max_x = max_x.max(corner.x_nm);
-                min_y = min_y.min(corner.y_nm.saturating_neg());
-                max_y = max_y.max(corner.y_nm.saturating_neg());
-            }
+            has_geometry = true;
         }
+    }
+    if !has_geometry {
+        return Err(CommandError::InvalidParams("footprint definition has no mounting copper or hole geometry to align against".into()));
     }
     Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, footprint_definition_pad1(def)))
 }
