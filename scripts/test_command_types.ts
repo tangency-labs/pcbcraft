@@ -100,12 +100,19 @@ const fenceCommon = {
   group: waiver.board,
 };
 client["pcb.fence_route"]({ ...fenceCommon, tracks: ["track-1"] });
-client["pcb.fence_route"]({
+const fencePair = {
   ...fenceCommon,
   pair: waiver.board,
   positive_tracks: ["track-p"],
   negative_tracks: ["track-n"],
-});
+};
+client["pcb.fence_route"](fencePair);
+// @ts-expect-error both track lists still require a pair ID
+client["pcb.fence_route"]({ ...fencePair, pair: undefined });
+// @ts-expect-error the positive chain cannot be undefined
+client["pcb.fence_route"]({ ...fencePair, positive_tracks: undefined });
+// @ts-expect-error the negative chain cannot be undefined
+client["pcb.fence_route"]({ ...fencePair, negative_tracks: undefined });
 // @ts-expect-error at least one route form is required
 client["pcb.fence_route"]({ ...fenceCommon });
 // @ts-expect-error undefined cannot satisfy the required tracks branch

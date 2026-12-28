@@ -294,8 +294,17 @@ fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), Com
     assert_eq!(winding_polls, (expected_winding_checks - 1) / PAIR_WINDING_CHECKS_PER_UNIT);
     assert!(winding_polls >= 10);
 
+    // Even a single site must yield within a long boundary. The last of 66 edges is
+    // the closing link through this point, so resuming must still reject the touch.
+    let long_inner = semicircle(8_000_000.0, 32)?;
+    let long_outer = semicircle(10_000_000.0, 32)?;
+    let on_link = [point(9_000_000, 0)];
+    let (touch, pending) = poll_to_completion(validate_pair_sites(&long_inner, &long_outer, &on_link, &never_canceled));
+    assert_eq!(pending, 1);
+    assert!(matches!(touch, Err(CommandError::InvalidParams(msg)) if msg.contains("touches the pair boundary")));
+
     let cancel_winding = AtomicBool::new(false);
-    let mut winding_work = std::pin::pin!(validate_pair_sites(&inner, &outer, &sites, &cancel_winding));
+    let mut winding_work = std::pin::pin!(validate_pair_sites(&long_inner, &long_outer, &on_link, &cancel_winding));
     assert!(matches!(winding_work.as_mut().poll(&mut cx), Poll::Pending));
     cancel_winding.store(true, Ordering::Release);
     assert!(matches!(
