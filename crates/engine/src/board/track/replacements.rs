@@ -947,14 +947,15 @@ fn collinear_overlap([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
 /// Unclipped line-parameter roots where `a + t*d` lies within `radius` of `center`.
 fn line_disk_roots(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
     let (fx, fy) = (a.0 - center.0, a.1 - center.1);
-    let b = fx * d.0 + fy * d.1;
-    let c = fx * fx + fy * fy - radius * radius;
-    let disc = b * b - len_sq * c;
-    if disc < 0. {
+    // A quadratic discriminant loses the small clearance margin at a distant
+    // tangency. Use the perpendicular foot and half chord, as in ArcGeometry.
+    let foot = -(fx * d.0 + fy * d.1) / len_sq;
+    let h = d.0.mul_add(foot, fx).hypot(d.1.mul_add(foot, fy));
+    if h > radius {
         return None;
     }
-    let root = disc.sqrt();
-    Some(((-b - root) / len_sq, (-b + root) / len_sq))
+    let half = ((radius - h) * (radius + h)).sqrt() / len_sq.sqrt();
+    Some((foot - half, foot + half))
 }
 
 /// Closed-form interval of `t in [0, 1]` where `a + t*d` lies within `radius` of `center`.
@@ -1017,16 +1018,21 @@ fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance
     attached(0., IntervalKind::PolygonContact) && (clearance == 0. || attached(clearance, IntervalKind::ClearanceViolation))
 }
 
-/// Establish that actual copper contact between segment `[at, end]` and `arc`
-/// consists only of connected components attached to `at` (t = 0) or an
-/// independently authorized `end` (t = 1).
-fn arc_contact_attached_to_endpoints(
+/// Intersect the leg with the sweep's annulus and three endpoint disks.
+/// Copper contact includes tangency; a clearance violation excludes equality,
+/// using the same numerical tolerance as `Contour::clearance_gap`.
+fn arc_proximity_attached_to_endpoints(
     arc: &crate::board::arc::geometry::ArcGeometry,
     at: Point,
     end: Point,
-    contact_radius: f64,
+    track_radius: f64,
+    clearance: f64,
     end_authorized: bool,
 ) -> bool {
+    use crate::board::arc::geometry::CONTACT_TOLERANCE_NM;
+    let strict = clearance > 0.;
+    let copper = track_radius + arc.half_width();
+    let contact_radius = if strict { copper + clearance - CONTACT_TOLERANCE_NM } else { copper + CONTACT_TOLERANCE_NM };
     let a = (at.x_nm as f64, at.y_nm as f64);
     let d = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
     let len_sq = d.0 * d.0 + d.1 * d.1;
@@ -1043,18 +1049,17 @@ fn arc_contact_attached_to_endpoints(
     let radius = arc.radius();
     if let Some((o_lo, o_hi)) = segment_disk_interval(a, d, len_sq, center, radius + contact_radius) {
         let mut annulus = Vec::with_capacity(2);
-        if radius > contact_radius {
-            if let Some((raw_i_lo, raw_i_hi)) = line_disk_roots(a, d, len_sq, center, radius - contact_radius)
-                && raw_i_lo < raw_i_hi
-            {
-                if o_lo <= raw_i_lo {
-                    annulus.push((o_lo, o_hi.min(raw_i_lo)));
-                }
-                if raw_i_hi <= o_hi {
-                    annulus.push((o_lo.max(raw_i_hi), o_hi));
-                }
-            } else {
-                annulus.push((o_lo, o_hi));
+        // A tangent to the inner circle separates two strict violations at
+        // equality, but does not disconnect closed copper contact.
+        if radius >= contact_radius
+            && let Some((raw_i_lo, raw_i_hi)) = line_disk_roots(a, d, len_sq, center, radius - contact_radius)
+            && (strict || raw_i_lo < raw_i_hi)
+        {
+            if o_lo <= raw_i_lo {
+                annulus.push((o_lo, o_hi.min(raw_i_lo)));
+            }
+            if raw_i_hi <= o_hi {
+                annulus.push((o_lo.max(raw_i_hi), o_hi));
             }
         } else {
             annulus.push((o_lo, o_hi));
@@ -1080,16 +1085,30 @@ fn arc_contact_attached_to_endpoints(
                 }
             }
             splits.sort_by(f64::total_cmp);
+            let first = intervals.len();
             for pair in splits.windows(2) {
                 let mid = 0.5 * (pair[0] + pair[1]);
                 let (px, py) = (a.0 + mid * d.0 - center.0, a.1 + mid * d.1 - center.1);
                 if px.hypot(py) <= 1e-9 || arc.contains_angle(py.atan2(px)) {
-                    intervals.push((pair[0], pair[1]));
+                    // Ray and foot splits within one annulus piece are not
+                    // clearance boundaries. Rejoin them before the strict union.
+                    if let Some(last) = intervals[first..].last_mut()
+                        && last.1 == pair[0]
+                    {
+                        last.1 = pair[1];
+                    } else {
+                        intervals.push((pair[0], pair[1]));
+                    }
                 }
             }
         }
     }
-    intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ArcContact)
+    if strict {
+        intervals.retain(|(lo, hi)| lo < hi);
+        intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ClearanceViolation)
+    } else {
+        intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ArcContact)
+    }
 }
 
 /// A legal endpoint joint must not authorize a second crossing of the same source
@@ -1105,8 +1124,10 @@ fn local_track_joint(shape: &PadContour, other: &PadContour, at: Point, clearanc
     };
     let end = if a == at { b } else { a };
     let end_authorized = other.touches(&PadContour::capsule(end, end, 0.));
-    let contact_radius = shape.radius + other.radius + crate::board::arc::geometry::CONTACT_TOLERANCE_NM;
-    if !arc_contact_attached_to_endpoints(arc, at, end, contact_radius, end_authorized) {
+    // Clearance can bridge two contacts, or the arc can return within clearance
+    // without touching again. Check both before clipping either departure.
+    let attached = |gap| arc_proximity_attached_to_endpoints(arc, at, end, shape.radius, gap, end_authorized);
+    if !attached(0.) || (clearance > 0. && !attached(clearance)) {
         return false;
     }
     let (dx, dy) = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);

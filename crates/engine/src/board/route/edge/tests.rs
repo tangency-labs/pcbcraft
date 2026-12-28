@@ -612,11 +612,25 @@ fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_c
 /// A straight source track can likewise double back along the proposed centerline.
 #[test]
 fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
-    for (end, blocked) in [(p(-2_500_000, -16_900_000), false), (p(-5_000_000, -19_400_000), true)] {
+    for (center, end, length, blocked) in [
+        (p(-2_500_000, -19_400_000), p(-2_500_000, -16_900_000), 10_000_000, false),
+        (p(-2_500_000, -19_400_000), p(-5_000_000, -19_400_000), 10_000_000, true),
+        // After clearing the joint, the end cap returns to a 195 µm copper gap
+        // entirely inside the departure allowance. Exactly 200 µm stays legal.
+        (p(-406_025, -19_400_000), p(-500_000, -19_005_000), 10_000_000, true),
+        (p(-410_000, -19_400_000), p(-500_000, -19_000_000), 10_000_000, false),
+        // The sweep itself approaches again before either far cap does. The
+        // 481200 nm circle clears at 540 µm but not at 550 µm along the leg.
+        (p(-478_800, -19_448_000), p(-960_000, -19_448_000), 540_000, false),
+        (p(-478_800, -19_448_000), p(-960_000, -19_448_000), 550_000, true),
+        // A connected clearance interval is still limited to the departure length.
+        (p(-300_000, -19_400_000), p(-384_000, -19_112_000), 10_000_000, true),
+    ] {
         let (mut session, mut params) = fixture();
+        params["from"] = json!(p(-length, -20_000_000));
         let start = p(0, -19_400_000);
         let arc = json!({"id":Uuid::from_u128(0xa22c),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
-            "start":start,"center":p(-2_500_000,-19_400_000),"end":end});
+            "start":start,"center":center,"end":end});
         let request = json!({"board":params["board"],"arcs":[arc],"expected_revision":session.revision()});
         session.apply(crate::board::arc::SET_ARCS, &request).unwrap();
         for reversed in [false, true] {
@@ -626,16 +640,20 @@ fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
                 params["to"] = from;
             }
             params["expected_revision"] = json!(session.revision());
-            let other = p(-10_000_000, -19_400_000);
+            let other = p(-length, -19_400_000);
             let points = if reversed { [start, other] } else { [other, start] };
             let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
                 "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
             let before = session.snapshot().unwrap();
+            let state = (session.revision(), session.undo.len(), session.redo.len());
             let plan = session.execute(PLAN, &params);
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
             if blocked {
-                assert!(matches!(plan, Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
+                assert!(matches!(plan, Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "{center:?} {length} {reversed}");
                 assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
                 assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
             } else {
                 assert_eq!(plan.unwrap()["edge_route_plan"]["placement"], placement);
                 session.apply(ADD_TRACKS, &placement).unwrap();
