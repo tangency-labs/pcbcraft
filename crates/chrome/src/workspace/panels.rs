@@ -707,7 +707,8 @@ impl Panel {
                     if !collapsed && body_height > 0.0 {
                         ui.separator();
                         let scrolled = if body_height < toolbar_min_height {
-                            egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]).show(ui, |ui| {
+                            let area = egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]);
+                            super::show_beside_scrollbar(ui, area, |ui| {
                                 toolbar(ui);
                                 add(ui);
                             })
@@ -715,11 +716,11 @@ impl Panel {
                             let start = ui.next_widget_position().y;
                             toolbar(ui);
                             let toolbar_height = (ui.next_widget_position().y - start).max(0.0);
-                            egui::ScrollArea::vertical()
+                            let area = egui::ScrollArea::vertical()
                                 .max_height((body_height - toolbar_height).max(0.0))
                                 .min_scrolled_height(0.0)
-                                .auto_shrink([false, !fill])
-                                .show(ui, add)
+                                .auto_shrink([false, !fill]);
+                            super::show_beside_scrollbar(ui, area, add)
                         };
                         // Content that fits needs no more than the card's drawn height.
                         hidden = Some((scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0));
@@ -824,6 +825,59 @@ mod tests {
             assert!(rect.is_positive(), "{rect:?}");
             assert!(rect.top() >= dock.top() - 0.5 && rect.bottom() <= dock.bottom() + 0.5, "{rect:?} must stay in {dock:?}");
             assert_eq!(panel.saved_state(), before);
+        }
+    }
+
+    /// Content that scrolls ends before the scrollbar instead of running under it, in every card
+    /// that scrolls its own body; content that fits still gets the card's full width.
+    #[test]
+    fn a_scrolling_body_leaves_room_for_its_scrollbar() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        // The scrollbar's space opens gradually; measure it fully open.
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        let area = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
+        let id = Id::unique("scrolling card");
+        type Show = fn(&Ui, Id, Rect, &mut dyn FnMut(&mut Ui));
+        let cards: [(&str, Show); 4] = [
+            ("contextual", |ui, id, area, add| {
+                Panel::new(Position::Right).show(ui, id, "Card", area, area, false, 260., add);
+            }),
+            ("slot", |ui, id, area, add| {
+                Panel::new(Position::Right).show_in_slot(ui, id, "Card", area, area, false, add);
+            }),
+            ("short with toolbar", |ui, id, area, add| {
+                Panel::new(Position::Right).show_with_toolbar(ui, id, "Card", area, area, false, 260., 1000., |_| {}, add);
+            }),
+            ("edge", |ui, id, area, add| {
+                super::super::floating_card_width(ui, id, "Card", area, false, true, 260., add);
+            }),
+        ];
+        for panel_style in [PanelStyle::Compact, PanelStyle::Floating] {
+            for (index, (name, show)) in cards.iter().enumerate() {
+                let field_width = |content_height: f32| {
+                    let mut field = 0.;
+                    for _ in 0..4 {
+                        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                            panel_style.publish(ui.ctx());
+                            show(ui, id.with(index), area, &mut |ui| {
+                                field = ui.allocate_space(vec2(ui.available_width(), content_height)).1.intersect(ui.clip_rect()).width();
+                                let inner = ui.spacing().scroll;
+                                assert_eq!(inner, ui.ctx().global_style().spacing.scroll, "scroll areas inside the body keep the theme's style");
+                            });
+                        });
+                        output.drop_without_applying_deltas();
+                    }
+                    field
+                };
+                let (fits, scrolls) = (field_width(20.), field_width(2000.));
+                let style = ctx.global_style().spacing.scroll;
+                let bar = style.bar_width + style.bar_outer_margin;
+                assert!(
+                    bar > 0. && (fits - scrolls - bar).abs() <= 0.5,
+                    "{panel_style:?} {name}: {fits} wide, {scrolls} beside a {bar} wide scrollbar"
+                );
+            }
         }
     }
 

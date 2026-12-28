@@ -556,6 +556,15 @@ fn pour_exports_are_byte_identical() {
     assert_eq!(first.bytes(), s.export_fabrication_archive(&json!({})).unwrap().bytes());
     assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
     assert_eq!(first.bytes(), s.export_fabrication_archive(&json!({})).unwrap().bytes(), "a fresh fill writes the same bytes");
+    let mut job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let response = crate::board::fill::worker::execute(&job.worker_request().unwrap());
+    let fill = job.accept_worker_response(&response).unwrap().unwrap();
+    for (z, zone) in fill.zones.iter().enumerate() {
+        for i in 0..zone.islands.len() {
+            assert!(fill.island_connectivity(z, i).is_some());
+        }
+    }
+    assert_eq!(first.bytes(), s.export_fabrication_archive(&json!({})).unwrap().bytes(), "worker display evidence cannot change Gerbers");
 }
 
 /// Pours are Conductor regions carrying their zone's net name, the same .N as that net's pads,

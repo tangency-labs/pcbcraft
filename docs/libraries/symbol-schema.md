@@ -190,6 +190,7 @@ Eligibility uses only the authored declarations. It does not rewire nets or
 confirm package mappings. Pinned copies and clipboards carry the declarations;
 editing or forking an existing grouped symbol preserves them using
 `pcbcraft-library-item/20`. There is no group editor or board swap action.
+[Swap units](../schematic/swap-units.md) uses the gate groups to exchange two placed units on the schematic.
 
 ## Explicit category defaults
 
