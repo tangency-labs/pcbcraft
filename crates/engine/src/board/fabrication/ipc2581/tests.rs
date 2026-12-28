@@ -602,3 +602,46 @@ fn a_board_in_two_pieces_is_refused() {
     let error = s.execute(EXPORT_IPC2581, &json!({})).unwrap_err().to_string();
     assert!(error.contains("2 separate pieces"), "{error}");
 }
+
+/// The size written for pin 1 of a component's package, from its circle, oval or rectangle.
+fn pin_one_width(document: &Document<'_>, component: Node<'_, '_>) -> f64 {
+    let package = all(document, "Package").into_iter().find(|package| package.attribute("name") == component.attribute("packageRef")).unwrap();
+    let pin = package.children().find(|child| child.has_tag_name((NAMESPACE, "Pin")) && child.attribute("number") == Some("1")).unwrap();
+    let shape = pin.children().find(|child| ["Circle", "Oval", "RectCenter"].iter().any(|tag| child.has_tag_name((NAMESPACE, *tag)))).unwrap();
+    number(shape, if shape.has_tag_name((NAMESPACE, "Circle")) { "diameter" } else { "width" })
+}
+
+/// A part whose pad was changed with Pad Properties gets a package of its own, named after the
+/// part, whose pin has the changed size; the parts that share its definition keep the library pin.
+#[test]
+fn a_changed_pad_gives_its_part_its_own_package() {
+    use crate::board::padstack::SET_PAD_PROPERTIES;
+    let mut s = round_trip_fixture().unwrap();
+    let (id, edited, mut changed) = {
+        let project = s.project().unwrap();
+        let view = project.board_view(project.board_target().unwrap()).unwrap();
+        let footprint = view.footprints().last().unwrap();
+        let (id, edited) = (footprint.id.clone(), footprint.reference.to_string());
+        let changed = view.pad_properties(&id, "1").unwrap().effective.clone();
+        (id, edited, changed)
+    };
+    changed.width_nm += 400_000;
+    changed.height_nm += 400_000;
+    let width = changed.width_nm as f64 / 1e6;
+    let before = export(&mut s);
+    let document = Document::parse(text(&before)).unwrap();
+    assert!(all(&document, "Component").into_iter().all(|component| (pin_one_width(&document, component) - width).abs() > 1e-6));
+
+    s.apply(SET_PAD_PROPERTIES, &json!({"footprint":id,"pad":"1","properties":changed,"expected_revision":s.revision()})).unwrap();
+    let report = export(&mut s);
+    let document = Document::parse(text(&report)).unwrap();
+    check_references(&document);
+    let components = all(&document, "Component");
+    let widened: Vec<_> = components.iter().filter(|component| (pin_one_width(&document, **component) - width).abs() < 1e-6).collect();
+    let [component] = widened.as_slice() else { panic!("one component has the changed pin: {}", widened.len()) };
+    let reference = component.attribute("refDes").unwrap();
+    assert_eq!(reference, edited, "the widened pin belongs to the edited part");
+    assert!(component.attribute("packageRef").unwrap().ends_with(&format!("({reference})")));
+    let sharing = components.iter().filter(|other| other.attribute("packageRef") == component.attribute("packageRef")).count();
+    assert_eq!(sharing, 1);
+}

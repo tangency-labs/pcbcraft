@@ -184,6 +184,17 @@ impl Tab {
     }
 }
 
+/// How [`Local::copy`] uses the destination it is given.
+#[derive(Clone, Copy, Debug)]
+enum CopyTo {
+    /// The first unused of `destination`, `destination 2` and so on, in the stored format, so
+    /// writing the same version twice makes a second copy.
+    Numbered,
+    /// Exactly `destination`, refused when it exists. `as_folder` writes a portable project folder
+    /// even for a version stored as an archive.
+    Exact { as_folder: bool },
+}
+
 /// The Local History tab: the versions that earlier saves of the project replaced, kept in the
 /// per-user history store by project UUID. A restore writes a separate copy and never touches the
 /// open project or its files.
@@ -212,27 +223,21 @@ impl Local {
         local
     }
 
-    /// Write version `id` of `project` as a new project at `destination`. With `numbered`, the
-    /// first unused of `destination`, `destination 2` and so on is taken instead, so writing the
-    /// same version twice makes a second copy; without it an existing destination is refused.
-    /// Refused, and nothing started, while a copy is written or every worker is busy.
-    fn copy(
-        &mut self,
-        project: Uuid,
-        id: String,
-        destination: PathBuf,
-        numbered: bool,
-        workers: &Workers,
-        ctx: &egui::Context,
-    ) -> Result<(), String> {
+    /// Write version `id` of `project` as a new project at `destination`, as `to` says. Refused, and
+    /// nothing started, while a copy is written or every worker is busy.
+    fn copy(&mut self, project: Uuid, id: String, destination: PathBuf, to: CopyTo, workers: &Workers, ctx: &egui::Context) -> Result<(), String> {
         if self.copying.is_some() {
             return Err("A copy is still being written. Try again when it is done.".into());
         }
         let store = local_store(project)?;
         let (wanted, target) = (id.clone(), destination.clone());
         let pending = Pending::start(workers, ctx, move || {
-            let target = if numbered { unused(&target)? } else { target };
-            store.restore(&wanted, &target)?;
+            let target = if matches!(to, CopyTo::Numbered) { unused(&target)? } else { target };
+            if matches!(to, CopyTo::Exact { as_folder: true }) {
+                store.export(&wanted, &target)?;
+            } else {
+                store.restore(&wanted, &target)?;
+            }
             Ok(target)
         })?;
         self.error = None;
@@ -449,18 +454,18 @@ impl PcbApp {
         Ok(())
     }
 
-    /// Write local version `id` as a new project at `destination`, as Restore as Copy does; the
-    /// open project and its files stay as they are. Version History opens on its Local History
-    /// tab, or switches to it, and shows the copy's progress, result or error. Refused while a
-    /// copy is written or every worker is busy.
-    pub(super) fn restore_local_version(&mut self, id: &str, destination: PathBuf, ctx: &egui::Context) -> Result<(), String> {
+    /// Write local version `id` as a new project at `destination`, as Restore as Copy does, or as a
+    /// portable project folder with `as_folder`; the open project and its files stay as they are.
+    /// Version History opens on its Local History tab, or switches to it, and shows the copy's
+    /// progress, result or error. Refused while a copy is written or every worker is busy.
+    pub(super) fn restore_local_version(&mut self, id: &str, destination: PathBuf, as_folder: bool, ctx: &egui::Context) -> Result<(), String> {
         let project = self.versions_project()?;
         if !matches!(&self.dialog, Dialog::Versions(edit) if edit.project == project) {
             self.show_versions(ctx)?;
         }
         let Dialog::Versions(edit) = &mut self.dialog else { return Err("Version History did not open.".into()) };
         edit.tab = Tab::Local;
-        edit.local.copy(project, id.to_owned(), destination, false, &self.version_workers, ctx)
+        edit.local.copy(project, id.to_owned(), destination, CopyTo::Exact { as_folder }, &self.version_workers, ctx)
     }
 
     /// Restore `commit` as the dialog does, and open the dialog while that runs. Its ID is
@@ -629,7 +634,7 @@ impl PcbApp {
         }
         if copy
             && let (Some(id), Some(destination)) = (edit.local.selected.clone(), edit.local.destination(edit.path.as_deref()))
-            && let Err(error) = edit.local.copy(edit.project, id, destination, true, &self.version_workers, ctx)
+            && let Err(error) = edit.local.copy(edit.project, id, destination, CopyTo::Numbered, &self.version_workers, ctx)
         {
             edit.local.error = Some(error);
         }
