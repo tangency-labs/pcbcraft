@@ -14,6 +14,7 @@ use crate::{
     schematic::Point,
 };
 use serde_json::{Value, json};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// Route one 0.2 mm front track from the first connected pad 3 mm into free space. With
@@ -242,6 +243,71 @@ fn one_scan_uses_each_nets_own_current() {
     assert_eq!(detail["required_width_nm"], required(&session, layer, "1"));
 }
 
+/// An accepted split leaves a bridge with two intended owners. Neither can pass on the
+/// strength of an adequate track on another island, or claim the bridge as its own.
+#[test]
+fn conflicting_route_keeps_both_owners_unchecked() {
+    use crate::board::drc::short_tests::{Bridge, bridged_split};
+    let mut session = bridged_split(Bridge::Track);
+    set_thickness(&mut session);
+    let bridge = view(&session).tracks()[0].clone();
+    let pads: Vec<_> = view(&session).footprints().flat_map(|footprint| footprint.pads).collect();
+    let owners = [bridge.start, bridge.end].map(|at| pads.iter().find(|pad| pad.center == at).unwrap().net_membership.unwrap());
+    assert_ne!(owners[0], owners[1]);
+    let start = pads.iter().find(|pad| pad.center != bridge.start && pad.net_membership == Some(owners[0])).unwrap().center;
+    let end = Point { x_nm: start.x_nm, y_nm: start.y_nm - 3_000_000 };
+    crate::board::track::tests::route(&mut session, bridge.layer, &[start, end]).unwrap();
+    let nets = owners.map(|membership| net_of(&session, membership));
+    for net in nets {
+        let target = net_target(&session, net);
+        set_intent(&mut session, target, inputs("0.5", "10"));
+    }
+    let report = necks(&mut session);
+    for net in nets {
+        let affected = row(&report, net);
+        assert_eq!(affected["status"], "routes_unchecked");
+        assert_eq!(affected["route_conflicts"], 1);
+        assert_eq!(affected["routes_unresolved"], 0);
+    }
+    assert_eq!(row(&report, nets[0])["segments_checked"], 1);
+    assert_eq!(report["totals"]["segments_checked"], 1);
+    assert_eq!(report["totals"]["route_conflicts"], 2);
+    assert_eq!(report["findings"], json!([]));
+}
+
+/// A stale via assignment makes only its own contact group unresolved.
+#[test]
+fn unresolved_route_does_not_hide_other_nets_findings() {
+    let (mut session, first, layer) = routed(true);
+    let membership = routed_pad(&session).net_membership.unwrap();
+    let other = view(&session)
+        .footprints()
+        .flat_map(|footprint| footprint.pads)
+        .find(|pad| pad.net_membership.is_some_and(|index| index != membership))
+        .unwrap();
+    let second = net_of(&session, other.net_membership.unwrap());
+    let end = Point { x_nm: other.center.x_nm, y_nm: other.center.y_nm - 3_000_000 };
+    crate::board::track::tests::route(&mut session, layer, &[other.center, end]).unwrap();
+    let at = view(&session).tracks().iter().find(|track| track.width_nm == 200_000).unwrap().end;
+    session.apply(crate::ADD_VIA, &json!({"at":at,"expected_revision":session.revision()})).unwrap();
+    for net in [first, second] {
+        let target = net_target(&session, net);
+        set_intent(&mut session, target, inputs("1", "10"));
+    }
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let missing = crate::nets::NetAddress { project: project.id, scope: project.net_scope(), net: Uuid::from_u128(9876) };
+    Arc::make_mut(&mut project.board).vias[0].net_assignment = Some(missing);
+    session.open_snapshot(Arc::new(project));
+    let report = necks(&mut session);
+    let affected = row(&report, first);
+    assert_eq!(affected["status"], "routes_unchecked");
+    assert_eq!(affected["routes_unresolved"], 1);
+    assert_eq!(affected["segments_checked"], 0);
+    assert_eq!(report["totals"]["routes_unresolved"], 1);
+    assert_eq!(row(&report, second)["status"], "necks");
+    assert_eq!(report["findings"][0]["detail"]["net"], json!(second));
+}
+
 /// A requirement at or below the routed width passes, and so does a track exactly as wide as
 /// the requirement.
 #[test]
@@ -396,6 +462,45 @@ fn narrow_entered_pads_are_pad_entry_findings() {
     assert_eq!(entry["detail"]["required_width_nm"], need);
     assert_eq!(entry["detail"]["layer"], json!(layer));
     assert_eq!(report["totals"]["pads_unchecked"], 0);
+}
+
+/// A 1 mm diamond has only about 707 µm between opposite sides. Its envelope cannot
+/// pass an intermediate requirement or provide an actual width for a larger one.
+#[test]
+fn diamond_land_is_unchecked_not_measured_by_its_envelope() {
+    use crate::board::definition::{POLYGON_PAD_FORMAT, PadShape};
+    let (mut session, net, layer) = routed(true);
+    let target = net_target(&session, net);
+    set_intent(&mut session, target.clone(), inputs("2", "10"));
+    let need = required(&session, layer, "2");
+    assert!((707_108..1_000_000).contains(&need));
+    let number = routed_pad(&session).number;
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let board = Arc::make_mut(&mut project.board);
+    board.tracks[0].width_nm = need;
+    for definition in board.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = POLYGON_PAD_FORMAT.into();
+        let pad = definition.pads.iter_mut().find(|pad| pad.number == number).unwrap();
+        let points = [[500_000, 0], [0, 500_000], [-500_000, 0], [0, -500_000]].map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+        pad.shape = PadShape::Polygon { points: points.into(), stroke_nm: 0 };
+        pad.corner_radius_nm = 0;
+        pad.update_polygon_envelope();
+    }
+    session.open_snapshot(Arc::new(project));
+    assert_eq!(pad_min(&session, layer), 1_000_000);
+    let report = necks(&mut session);
+    let affected = row(&report, net);
+    assert_eq!(affected["status"], "pads_unchecked");
+    assert_eq!(affected["pads_checked"], 0);
+    assert_eq!(affected["pads_unchecked"], 1);
+    assert_eq!(affected["segments_checked"], 1);
+    assert_eq!(report["findings"], json!([]));
+    set_intent(&mut session, target, inputs("3", "10"));
+    assert!(required(&session, layer, "3") > 1_000_000);
+    let report = necks(&mut session);
+    assert_eq!(row(&report, net)["pad_entries"], 0);
+    assert_eq!(report["totals"]["pads_unchecked"], 1);
 }
 
 #[test]
@@ -604,6 +709,42 @@ fn add_dumbbell_zone(session: &mut Session, net: Uuid, layer: Uuid, bridge_width
         )
         .unwrap();
     view(session).zones().last().unwrap().id
+}
+
+/// A persistent label can own retained fill without any projected terminals or assigned vias.
+#[test]
+fn zone_only_net_is_checked_by_its_persistent_id() {
+    let mut session = routed_fixture();
+    set_thickness(&mut session);
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    session
+        .apply(
+            crate::net_labels::ADD,
+            &json!({"name":"POUR_ONLY","style":"global","x_nm":-50_000_000,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let registry = session.project().unwrap().inspect_net_registry().unwrap();
+    let label = registry["nets"].as_array().unwrap().iter().find(|net| net["name"] == "POUR_ONLY").unwrap();
+    let net = serde_json::from_value(label["id"].clone()).unwrap();
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    assert_eq!(row(&necks(&mut session), net)["status"], "no_board_counterpart");
+    let zone = add_dumbbell_zone(&mut session, net, layer, 200_000, 3_000_000);
+    assert!(!session.project().unwrap().board_intent_is_accepted());
+    let pending = necks(&mut session);
+    assert_eq!(pending["totals"]["nets_scanned"], 1);
+    assert_eq!(row(&pending, net)["status"], "zones_unchecked");
+    assert_eq!(row(&pending, net)["zones_unchecked"], 1);
+    session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    let ready = necks(&mut session);
+    assert_eq!(row(&ready, net)["status"], "necks");
+    assert_eq!(row(&ready, net)["zones_checked"], 1);
+    assert_eq!(ready["totals"]["segments_checked"], 0);
+    let finding = &ready["findings"][0];
+    assert_eq!(finding["kind"], "pour_neck");
+    assert_eq!(finding["detail"]["zone"], json!(zone));
+    assert_eq!(finding["detail"]["required_width_nm"], required(&session, layer, "1"));
 }
 
 /// An authored zone whose fill is unavailable never passes cleanly; once filled, a narrow

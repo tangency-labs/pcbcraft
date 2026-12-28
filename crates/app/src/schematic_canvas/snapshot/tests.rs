@@ -82,6 +82,8 @@ fn a_picture_paints_what_the_editor_paints() {
             Default::default(),
             true,
             true,
+            &mut crate::nav_mode::NavToggleState::default(),
+            false,
             Navigation::default(),
             display,
             true,

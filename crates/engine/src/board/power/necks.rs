@@ -17,7 +17,7 @@
 use super::{IPC2221_K_INNER, IPC2221_K_OUTER, MAX_LISTED, SegmentShape, StackFacts, resolve_net_membership_using, width_estimate};
 use crate::{
     CommandError, Session,
-    board::view::NetCounterpart,
+    board::{definition::PadShape, track::NetGap, view::NetCounterpart},
     nets::{ClassTarget, State},
     schematic::Point,
 };
@@ -55,6 +55,9 @@ struct NetRow {
     /// Required width per copper layer, with the estimate's report.
     layers: BTreeMap<Uuid, (Option<i64>, Value)>,
     segments_checked: usize,
+    /// Contact groups with tracks or arcs but no unique owner, counted separately from segments.
+    route_conflicts: usize,
+    routes_unresolved: usize,
     /// Segments on a layer without a usable requirement, with the first such layer's status.
     segments_unknown: usize,
     unknown_status: Option<String>,
@@ -78,6 +81,8 @@ impl NetRow {
             status.to_owned()
         } else if self.necks + self.pad_entries + self.pour_necks + self.vias.shortfalls > 0 {
             "necks".to_owned()
+        } else if self.route_conflicts + self.routes_unresolved > 0 {
+            "routes_unchecked".to_owned()
         } else if let Some(status) = &self.unknown_status {
             status.clone()
         } else if self.zones_unchecked > 0 {
@@ -93,9 +98,9 @@ impl NetRow {
         }
     }
 
-    /// Whether the net's copper is compared against its requirement.
+    /// Directly owned zones do not require a track or pad membership.
     fn scanned(&self) -> bool {
-        self.blocked.is_none() && self.membership.is_some()
+        self.blocked.is_none()
     }
 
     fn to_json(&self, facts: &StackFacts, stack: &[Uuid]) -> Value {
@@ -124,6 +129,8 @@ impl NetRow {
             "temperature_rise": self.rise.as_ref().map(|value| json!({"value": value, "unit": "K", "provenance": "authored"})),
             "layers": layers,
             "segments_checked": self.segments_checked,
+            "route_conflicts": self.route_conflicts,
+            "routes_unresolved": self.routes_unresolved,
             "segments_unknown": self.segments_unknown,
             "necks": self.necks,
             "pads_checked": self.pads_checked,
@@ -309,6 +316,7 @@ impl Session {
         let facts = StackFacts::collect(setup);
         let stack: Vec<Uuid> = setup.map(|setup| setup.copper_stack().map(|layer| layer.layer).collect()).unwrap_or_default();
         let counterparts = view.net_counterparts();
+        let zone_owners: BTreeSet<_> = view.zones().iter().map(|zone| zone.net).collect();
 
         // Collect requirements: one probe per net selects the owner, then the per-layer
         // estimate is shared by every net with the same inputs.
@@ -334,6 +342,8 @@ impl Session {
                 membership: None,
                 layers: BTreeMap::new(),
                 segments_checked: 0,
+                route_conflicts: 0,
+                routes_unresolved: 0,
                 segments_unknown: 0,
                 unknown_status: None,
                 necks: 0,
@@ -356,10 +366,10 @@ impl Session {
                 _ => row.blocked = Some(("needs_review", None)),
             }
             let target = ClassTarget::Persistent { project: project.id, scope: project.net_scope(), net: record.id };
-            let mut pending = false;
+            let mut counterpart = None;
             let resolved = resolve_net_membership_using(project, &target, |index| {
                 let found = counterparts.schematic_to_board(index);
-                pending = found == NetCounterpart::PendingUpdate;
+                counterpart = Some(found);
                 found
             });
             match resolved {
@@ -367,7 +377,11 @@ impl Session {
                     row.membership = Some(membership);
                     row.name = view.net_membership_name(membership);
                 }
+                // A label-only net may own a zone by UUID. Do not bypass a pending update,
+                // failed target validation or an existing intent review block.
+                Err(_) if counterpart == Some(NetCounterpart::Unavailable) && zone_owners.contains(&record.id) => {}
                 Err(error) if row.blocked.is_none() => {
+                    let pending = counterpart == Some(NetCounterpart::PendingUpdate);
                     row.blocked = Some((if pending { "pending_update" } else { "no_board_counterpart" }, Some(error.to_string())));
                 }
                 Err(_) => {}
@@ -401,6 +415,15 @@ impl Session {
                     rows[index].blocked = Some(("needs_review", Some(SHARED_COPPER.to_owned())));
                     rows[index].layers.clear();
                 }
+            }
+        }
+
+        // Ambiguous routes cannot be sized, but must not disappear from an otherwise clean net.
+        for &(membership, gap) in &presentation.routed_gaps {
+            let Some(&index) = by_membership.get(&membership) else { continue };
+            match gap {
+                NetGap::Conflict => rows[index].route_conflicts += 1,
+                NetGap::Unresolved => rows[index].routes_unresolved += 1,
             }
         }
 
@@ -464,9 +487,22 @@ impl Session {
                 let Some(Some(membership)) = presentation.net_memberships.get(island) else { continue };
                 let Some(&index) = by_membership.get(membership) else { continue };
                 let row = &mut rows[index];
-                row.pads_checked += 1;
+                let mut checked = false;
+                let mut unchecked = false;
                 for &layer in layers {
-                    let (Some(land), Some(&(Some(required), _))) = (pad.copper_land_on(layer), row.layers.get(&layer)) else { continue };
+                    let Some(land) = pad.copper_land_on(layer) else { continue };
+                    // Polygon sizes are envelopes; pad-owned artwork can also change material
+                    // without changing the base size. Neither is a measured land width.
+                    let ordinary = matches!(land.shape, PadShape::Rectangle | PadShape::RoundedRectangle | PadShape::Circle | PadShape::Oval);
+                    if !ordinary || land.analytic_material().is_some() {
+                        unchecked = true;
+                        continue;
+                    }
+                    let Some(&(Some(required), _)) = row.layers.get(&layer) else {
+                        unchecked = true;
+                        continue;
+                    };
+                    checked = true;
                     let smallest = land.size_nm.0.min(land.size_nm.1);
                     if !is_neck(smallest, required) {
                         continue;
@@ -494,6 +530,11 @@ impl Session {
                             "source": row.source,
                         },
                     }));
+                }
+                if unchecked {
+                    row.pads_unchecked += 1;
+                } else if checked {
+                    row.pads_checked += 1;
                 }
             }
         }
@@ -563,6 +604,8 @@ impl Session {
             "nets_with_intent": rows.len(),
             "nets_scanned": rows.iter().filter(|row| row.scanned()).count(),
             "segments_checked": rows.iter().map(|row| row.segments_checked).sum::<usize>(),
+            "route_conflicts": rows.iter().map(|row| row.route_conflicts).sum::<usize>(),
+            "routes_unresolved": rows.iter().map(|row| row.routes_unresolved).sum::<usize>(),
             "segments_unknown": rows.iter().map(|row| row.segments_unknown).sum::<usize>(),
             "necks": rows.iter().map(|row| row.necks).sum::<usize>(),
             "pads_checked": rows.iter().map(|row| row.pads_checked).sum::<usize>(),
@@ -603,6 +646,7 @@ impl Session {
                     "checked": ["tracks", "arc_tracks", "pad_entry", "filled_zones", "vias"],
                     "not_checked": ["branch_currents", "thermal_coupling"],
                     "via_barrel": vias::method(),
+                    "pad_coverage": "rectangular, rounded rectangular, circular and oval lands without added copper artwork; other entered lands count as unchecked",
                     "assumption": "each routed segment, entered pad, filled zone island and layer change carries the net's full authored current; an estimate that does not establish ampacity"
                 },
                 "via_transitions_omitted": transition_count - transitions.len(),

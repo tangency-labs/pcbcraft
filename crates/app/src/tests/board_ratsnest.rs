@@ -512,6 +512,537 @@ fn ratsnest_visibility_is_saved_per_view_and_exposed_to_live_control() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
 }
 
+/// The shafts of the force-vector arrows on the PCB canvas, from footprint origin to arrowhead.
+fn force_vectors(h: &Harness<'_, PcbApp>) -> Vec<[egui::Pos2; 2]> {
+    let canvas = h.get_by_label("PCB canvas").rect();
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if shape.clip_rect == canvas && stroke.width == 1.5 && stroke.color == pcbcraft_chrome::canvas_scheme::active().ratsnest =>
+            {
+                Some(*points)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Force vectors are a view-local overlay, off by default, shared by the Layers card, its live
+/// target, the window command and editor inspection. Each part of the accepted pair points at
+/// the other, the arrow reaching the position where their airwire is shortest, and showing the
+/// arrows never edits the design or its saved bytes.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_are_view_local_and_exposed_to_live_control() {
+    let mut h = board(true);
+    h.state_mut().automation.observing = true;
+    h.run();
+    let before = h.state().session.inspect();
+    let bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    assert!(!h.state().views.active.board.force_vectors_visible(), "force vectors are off by default");
+    assert!(force_vectors(&h).is_empty());
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let handle = format!("board_layers:{view}:force_vectors");
+    let targets = h.state_mut().automation_command(&ctx, "ui.handles", &json!({"window":0,"prefix":handle})).unwrap();
+    assert!(targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle.as_str() && target["enabled"] == true), "{targets}");
+
+    click(&mut h, "Force vectors");
+    assert!(h.state().views.active.board.force_vectors_visible());
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 2, "one arrow per connected part: {arrows:?}");
+    // The parts sit side by side with matching pads joined, so each is pulled straight along
+    // the airwire onto the other's pad: the shaft plus its 10 px head spans the airwire.
+    let wire = airwires(&h);
+    assert_eq!(wire.len(), 1);
+    let span = (wire[0][1].x - wire[0][0].x).abs();
+    assert!(span > 20., "the fitted board shows the airwire at a readable size: {span}");
+    assert!(arrows.iter().any(|[from, to]| to.x > from.x), "one part is pulled right: {arrows:?}");
+    assert!(arrows.iter().any(|[from, to]| to.x < from.x), "the other is pulled left: {arrows:?}");
+    for [from, to] in &arrows {
+        assert!((to.y - from.y).abs() < 1., "the pull is horizontal: {from:?} -> {to:?}");
+        assert!(((to.x - from.x).abs() + 10. - span).abs() < 1., "the arrow reaches the shortest position: {from:?} -> {to:?}, span {span}");
+    }
+    for action in ["Isolate active", "Show all"] {
+        click(&mut h, action);
+        assert!(h.state().views.active.board.force_vectors_visible(), "{action} keeps the force vectors");
+    }
+
+    let saved = h.state().views.active.saved_state(&h.state().session).unwrap();
+    let mut restored = crate::editor_view::EditorView::from_state(ViewId(99), &saved, &h.state().session);
+    restored.sync(&h.state().session);
+    assert!(restored.board.force_vectors_visible());
+    let inspect = crate::window_commands::inspect_editor(h.state());
+    let board = inspect["views"].as_array().unwrap().iter().find(|view| view["workspace"] == "board").unwrap();
+    assert_eq!(board["board"]["force_vectors_visible"], true);
+
+    h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":view,"visible":false})).unwrap();
+    h.run();
+    assert!(!h.state().views.active.board.force_vectors_visible());
+    assert!(force_vectors(&h).is_empty());
+    h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":view,"visible":true})).unwrap();
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 2);
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":999,"visible":true})).is_err());
+    assert_eq!(h.state().session.inspect(), before);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), bytes);
+}
+
+/// Moving footprints suppress their force vectors during both single-footprint and group-move
+/// previews, including dimension followers even when preview hatching is off, while stationary
+/// footprints keep theirs unless they depend on a single-footprint draft.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_suppress_moving_footprints_in_group_move_and_keep_stationary() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let positions = [(0, 0), (10_000_000, 15_000_000), (20_000_000, 0)];
+    let mut symbols = Vec::new();
+    for (index, (x_nm, y_nm)) in positions.into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+        );
+    }
+    for (a, b, pin) in [(0, 1, "1"), (1, 2, "2")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[a],"terminal":pin},"to":{"symbol":symbols[b],"terminal":pin},"expected_revision":revision}),
+        );
+    }
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.board.set_force_vectors_visible(true);
+    h.run();
+
+    let (ids, origins, pad1s, silk_layer) = {
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.board_view(snapshot.board_target().unwrap()).unwrap();
+        let fps: Vec<_> = board.footprints().collect();
+        assert_eq!(fps.len(), 3);
+        let silk = board.layers().into_iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Silkscreen).unwrap().id.to_string();
+        (
+            [fps[0].id.clone(), fps[1].id.clone(), fps[2].id.clone()],
+            [fps[0].position, fps[1].position, fps[2].position],
+            [
+                fps[0].pads.iter().find(|p| p.number == "1").unwrap().center,
+                fps[1].pads.iter().find(|p| p.number == "1").unwrap().center,
+                fps[2].pads.iter().find(|p| p.number == "1").unwrap().center,
+            ],
+            silk,
+        )
+    };
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        h.state().views.active.camera.screen(point, canvas)
+    };
+
+    // Idle board (including with a multi-footprint selection) shows all three force vectors.
+    assert_eq!(force_vectors(&h).len(), 3);
+    h.state_mut().views.active.board.selection = [ids[0].clone(), ids[1].clone()].into();
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // Group-moving R1 and R2 suppresses their arrows while keeping stationary R3's arrow.
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    assert_eq!(force_vectors(&h).len(), 1, "moving group members hide arrows before pointer motion");
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 1, "only the stationary footprint keeps its arrow during a group move: {arrows:?}");
+    let r3_screen = screen(&h, origins[2]);
+    assert!(arrows[0][0].distance(r3_screen) < 1.5, "remaining arrow belongs to stationary R3: {:?} vs {r3_screen:?}", arrows[0]);
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(!h.state().views.active.board.movement.active());
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // Group-moving all connected footprints suppresses every arrow.
+    h.state_mut().views.active.board.selection = ids.iter().cloned().collect();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    assert!(force_vectors(&h).is_empty(), "all moving footprints suppress their arrows");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // With the idle cache warm, moving R1 hides R2's stale target even though R2 also
+    // connects to R3 on a separate net. R3 is not on R1's net and keeps its arrow.
+    h.state_mut().views.active.board.selection = [ids[0].clone()].into();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some());
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 1);
+    assert!(arrows[0][0].distance(screen(&h, origins[2])) < 1.5, "only R3 keeps its arrow: {arrows:?}");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    // A dimension follower moving with a group also suppresses its arrow even with hatching off.
+    h.state_mut().preferences.hatch_unconfirmed_previews = false;
+    click_ribbon(&mut h, "Add a dimension between two features", "Place", "Dimension");
+    click_ribbon(&mut h, "Add dimensions as driving", "Place", "Driving");
+    let p0 = screen(&h, pad1s[0]);
+    let p2 = screen(&h, pad1s[2]);
+    click_canvas_at(&mut h, p0);
+    click_canvas_at(&mut h, p2);
+    assert_eq!(h.state().message, None, "driving dimension should succeed");
+    h.key_press(Key::Escape);
+    // Hide the dimension overlay so its 1.5 px lines are not mistaken for force-vector shafts.
+    h.state_mut().views.active.board.set_dimensions_visible(false);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+
+    let rev = h.state().session.revision();
+    let d0 = Point { x_nm: 0, y_nm: -4_000_000 };
+    let d1 = Point { x_nm: 3_000_000, y_nm: -2_000_000 };
+    let d2 = Point { x_nm: d1.x_nm, y_nm: d0.y_nm };
+    let d3 = Point { x_nm: d0.x_nm, y_nm: d1.y_nm };
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({"layer":silk_layer,"points":[d0, d2, d1, d3],"closed":true,"stroke_nm":250_000,"expected_revision":rev}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    let drawing_id = h.state().session.project().unwrap().boards().next().unwrap().drawings()[0].id;
+    {
+        let board = &mut h.state_mut().views.active.board;
+        board.selection = [ids[0].clone()].into();
+        board.drawing.select_many([drawing_id].into());
+    }
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    let arrows = force_vectors(&h);
+    assert_eq!(arrows.len(), 1, "selected R1 and follower R3 hide arrows; stationary R2 keeps its arrow: {arrows:?}");
+    let r2_screen = screen(&h, origins[1]);
+    assert!(arrows[0][0].distance(r2_screen) < 1.5, "remaining arrow belongs to stationary R2: {:?} vs {r2_screen:?}", arrows[0]);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+}
+
+/// Group-move previews reuse cached ratsnest and force vectors across unchanged preview draws,
+/// skip moving footprints before solving, and only re-solve stationary footprints whose incident
+/// airwires changed.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_cache_group_move_previews_and_skip_moving_footprints() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let positions = [(0, 0), (10_000_000, 15_000_000), (20_000_000, 0), (0, 30_000_000), (20_000_000, 30_000_000)];
+    let mut symbols = Vec::new();
+    for (index, (x_nm, y_nm)) in positions.into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+        );
+    }
+    for (a, b, pin) in [(0, 1, "1"), (1, 2, "2"), (3, 4, "1")] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[a],"terminal":pin},"to":{"symbol":symbols[b],"terminal":pin},"expected_revision":revision}),
+        );
+    }
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.board.set_force_vectors_visible(true);
+    h.run();
+
+    let (ids, origins) = {
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.board_view(snapshot.board_target().unwrap()).unwrap();
+        let fps: Vec<_> = board.footprints().collect();
+        assert_eq!(fps.len(), 5);
+        (
+            [fps[0].id.clone(), fps[1].id.clone(), fps[2].id.clone(), fps[3].id.clone(), fps[4].id.clone()],
+            [fps[0].position, fps[1].position, fps[2].position, fps[3].position, fps[4].position],
+        )
+    };
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        h.state().views.active.camera.screen(point, canvas)
+    };
+
+    assert_eq!(force_vectors(&h).len(), 5);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, 5);
+    h.run();
+    assert_eq!(h.state().views.active.board.force_vectors_solved, 5, "unchanged idle redraw reuses cached force vectors");
+
+    // Start a group move of R1 and R2; before pointer motion, the preview reuses the idle cache.
+    h.state_mut().views.active.board.selection = [ids[0].clone(), ids[1].clone()].into();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    assert_eq!(force_vectors(&h).len(), 3);
+    assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 0, "initial group preview reuses idle ratsnest");
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 0, "initial group preview reuses idle forces");
+
+    // Moving R1 and R2 updates only affected stationary R3; moving R1/R2 are skipped before solving
+    // and unrelated stationary R4/R5 reuse their cached force vectors.
+    let shifted = Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm };
+    h.hover_at(screen(&h, shifted));
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 3);
+    assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 1);
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1);
+
+    // Repeated redraws with the same preview snapshot (including sub-grid pointer motion) do no
+    // ratsnest or force-vector solver work.
+    h.run();
+    h.hover_at(screen(&h, shifted) + egui::vec2(0.1, 0.1));
+    h.run();
+    assert_eq!(h.state().views.active.board.movement.ratsnest_builds, 1, "unchanged group preview reuses cached ratsnest");
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1, "unchanged group preview reuses cached forces");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 5);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, 5, "cancelling group move keeps idle force cache");
+
+    // Moving all connected footprints on a cold cache solves zero footprints.
+    h.state_mut().views.active.board.selection = ids.iter().cloned().collect();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.state_mut().views.active.board.force_vectors_cache = None;
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.movement.active());
+    h.hover_at(screen(&h, Point { x_nm: origins[0].x_nm + 3_000_000, y_nm: origins[0].y_nm }));
+    h.run();
+    h.run();
+    assert!(force_vectors(&h).is_empty());
+    assert_eq!(h.state().views.active.board.movement.force_vectors_solved, 1, "fully moving group solves zero footprints");
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 5);
+    let solved_before_single = h.state().views.active.board.force_vectors_solved;
+
+    // A cold single-footprint move skips the moving footprint before solving, and Escape solves
+    // only that one missing footprint when returning to idle.
+    h.state_mut().views.active.board.selection = [ids[0].clone()].into();
+    h.hover_at(screen(&h, origins[0]));
+    h.run();
+    h.state_mut().views.active.board.force_vectors_cache = None;
+    h.key_press(Key::M);
+    h.run();
+    assert!(h.state().views.active.board.draft.is_some());
+    assert_eq!(force_vectors(&h).len(), 3, "R2 depends on the draft; R3, R4 and R5 remain visible");
+    assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 4);
+    h.run();
+    assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 4);
+    h.key_press(Key::Escape);
+    h.run();
+    assert_eq!(force_vectors(&h).len(), 5);
+    assert_eq!(h.state().views.active.board.force_vectors_solved, solved_before_single + 5);
+}
+
+/// During a single-footprint pointer drag, every stationary footprint on the moved footprint's
+/// affected nets hides its stale force arrow, including non-adjacent parts on a multi-pin net
+/// and parts on a routed net where the dragged footprint has no direct accepted airwire, while
+/// unrelated nets keep their arrows and Escape restores all of them.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn force_vectors_hide_all_affected_net_parts_during_single_footprint_drag() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let positions = [(0, 0), (10_000_000, 5_000_000), (20_000_000, 0), (0, 25_000_000), (20_000_000, 25_000_000)];
+    let mut symbols = Vec::new();
+    for (index, (x_nm, y_nm)) in positions.into_iter().enumerate() {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":index as i64 * 10_000_000,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        symbols.push(symbol.clone());
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":x_nm,"y_nm":y_nm,"expected_revision":revision}),
+        );
+    }
+    // Put R1, R2 and R3 on one 3-part net (MST edges R1-R2 and R2-R3, no direct R1-R3 airwire),
+    // and R4-R5 on an unrelated net.
+    for (a, b) in [(0, 1), (1, 2), (3, 4)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            CONNECT_PINS,
+            &json!({"from":{"symbol":symbols[a],"terminal":"1"},"to":{"symbol":symbols[b],"terminal":"1"},"expected_revision":revision}),
+        );
+    }
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+    h.state_mut().views.active.board.set_force_vectors_visible(true);
+    h.run();
+
+    let (ids, origins, r1_r2_pads, top_copper) = {
+        use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+        let snapshot = h.state().session.snapshot().unwrap();
+        let board = snapshot.board_view(snapshot.board_target().unwrap()).unwrap();
+        let fps: Vec<_> = board.footprints().collect();
+        assert_eq!(fps.len(), 5);
+        let top = board.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id.to_string();
+        (
+            [fps[0].id.clone(), fps[1].id.clone(), fps[2].id.clone(), fps[3].id.clone(), fps[4].id.clone()],
+            [fps[0].position, fps[1].position, fps[2].position, fps[3].position, fps[4].position],
+            [fps[0].pads.iter().find(|p| p.number == "2").unwrap().center, fps[1].pads.iter().find(|p| p.number == "2").unwrap().center],
+            top,
+        )
+    };
+    {
+        let ratsnest = h.state().views.active.board.ratsnest_cache.as_ref().expect("accepted ratsnest cached").1.clone();
+        assert!(
+            !ratsnest.lines.iter().any(|line| {
+                (line.from.footprint == ids[0] && line.to.footprint == ids[2]) || (line.from.footprint == ids[2] && line.to.footprint == ids[0])
+            }),
+            "R1 and R3 must not share a direct accepted airwire"
+        );
+    }
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| {
+        let canvas = h.get_by_label("PCB canvas").rect();
+        h.state().views.active.camera.screen(point, canvas)
+    };
+    let assert_only_r4_r5 = |h: &Harness<'_, PcbApp>, context: &str| {
+        let arrows = force_vectors(h);
+        assert_eq!(arrows.len(), 2, "{context}: only unrelated R4 and R5 should keep arrows: {arrows:?}");
+        let r4 = screen(h, origins[3]);
+        let r5 = screen(h, origins[4]);
+        assert!(arrows.iter().any(|arrow| arrow[0].distance(r4) < 1.5), "{context}: missing R4 arrow: {arrows:?}");
+        assert!(arrows.iter().any(|arrow| arrow[0].distance(r5) < 1.5), "{context}: missing R5 arrow: {arrows:?}");
+    };
+
+    assert_eq!(force_vectors(&h).len(), 5);
+
+    // 1. Multi-pin net pointer drag: dragging R1 past R3 hides both direct neighbor R2 and
+    // non-adjacent same-net R3, even when the Ratsnest overlay itself is hidden.
+    let from = screen(&h, origins[0]);
+    let to = screen(&h, Point { x_nm: 25_000_000, y_nm: 0 });
+    h.hover_at(from);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.run();
+    assert!(h.state().views.active.board.draft.as_ref().is_some_and(|draft| draft.footprint == ids[0] && draft.position != origins[0]));
+    assert_only_r4_r5(&h, "multi-pin drag with ratsnest visible");
+
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":view,"visible":false})).unwrap();
+    h.run();
+    h.run();
+    assert_only_r4_r5(&h, "multi-pin drag with ratsnest hidden");
+    assert!(
+        h.state().views.active.board.live_ratsnest_cache.movement.is_some(),
+        "affected-net move cache must stay warm while force vectors are visible with ratsnest hidden"
+    );
+
+    h.key_press(Key::Escape);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run();
+    assert!(h.state().views.active.board.draft.is_none());
+    assert!(h.state().views.active.board.live_ratsnest_cache.movement.is_none());
+    assert_eq!(force_vectors(&h).len(), 5);
+
+    // 2. Routed net with no direct accepted airwire on R1: routing R1-R2 leaves only R2-R3 as an
+    // accepted airwire on net 0, yet dragging R1 still hides both R2 and R3.
+    h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":view,"visible":true})).unwrap();
+    let revision = h.state().session.revision();
+    let corner = Point { x_nm: r1_r2_pads[0].x_nm, y_nm: r1_r2_pads[1].y_nm };
+    h.state_mut().run(
+        pcbcraft_engine::ADD_TRACKS,
+        &json!({"layer":top_copper,"width_nm":250_000,"points":[r1_r2_pads[0], corner, r1_r2_pads[1]],"expected_revision":revision}),
+    );
+    assert_eq!(h.state().message, None);
+    h.run();
+    {
+        let ratsnest = h.state().views.active.board.ratsnest_cache.as_ref().expect("accepted ratsnest cached").1.clone();
+        assert!(
+            !ratsnest.lines.iter().any(|line| line.from.footprint == ids[0] || line.to.footprint == ids[0]),
+            "routed R1 must have no direct accepted airwires"
+        );
+    }
+    assert_eq!(force_vectors(&h).len(), 4);
+
+    let from = screen(&h, origins[0]);
+    let to = screen(&h, Point { x_nm: 3_000_000, y_nm: 0 });
+    h.hover_at(from);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.run();
+    assert!(h.state().views.active.board.draft.as_ref().is_some_and(|draft| draft.footprint == ids[0] && draft.position != origins[0]));
+    assert_only_r4_r5(&h, "routed R1 drag");
+
+    h.key_press(Key::Escape);
+    h.run();
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run();
+    assert!(h.state().views.active.board.draft.is_none());
+    assert_eq!(force_vectors(&h).len(), 4);
+}
+
 /// Proposed connections are neither drawn nor counted until the board has accepted inputs.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -524,6 +1055,9 @@ fn ratsnest_controls_and_counts_are_unavailable_before_acceptance() {
     let view = h.state().views.active.id().0;
     let before = h.state().session.inspect();
     assert!(h.state_mut().run_window_command(&ctx, "view.set_ratsnest_visibility", &json!({"view":view,"visible":true})).is_err());
+    assert!(h.query_all_by_label("Force vectors").next().is_none());
+    assert!(h.state_mut().run_window_command(&ctx, "view.set_force_vectors", &json!({"view":view,"visible":true})).is_err());
+    assert!(!h.state().views.active.board.force_vectors_visible());
     assert_eq!(h.state().session.inspect(), before);
 }
 

@@ -87,7 +87,7 @@ pub(super) fn scan(
     }
     let lookup: BTreeMap<_, _> = view.vias().iter().map(|via| (via.id, via)).collect();
     let memberships = by_membership.iter().map(|(&member, &index)| (rows[index].net, member)).collect();
-    let prepared = BoardCopper::prepare_from(view, fill).and_then(|mut copper| {
+    let prepared = BoardCopper::prepare_with_fill(view, fill).and_then(|mut copper| {
         let via_nets = copper.index_via_nets(&memberships)?;
         Ok((copper, via_nets))
     });
