@@ -698,9 +698,11 @@ fn unmapped_copper_fields_do_not_leak_across_foreign_or_moved_layers() {
 
     // Foreign Spec key with equal mapped fields (UUID, ordinal, thickness, tolerance, role, weight)
     // must not inherit unmapped base_copper.thickness_nm or thickness_basis.
-    let foreign_spec = own_xml
-        .replacen("<Spec name=\"copper-0\">", "<Spec name=\"foreign-cu\">", 1)
-        .replacen("<SpecRef id=\"copper-0\"/>", "<SpecRef id=\"foreign-cu\"/>", 1);
+    let foreign_spec = own_xml.replacen("<Spec name=\"copper-0\">", "<Spec name=\"foreign-cu\">", 1).replacen(
+        "<SpecRef id=\"copper-0\"/>",
+        "<SpecRef id=\"foreign-cu\"/>",
+        1,
+    );
     assert_ne!(foreign_spec, own_xml);
     let imported = import(&setup, &foreign_spec, None).unwrap();
     let Stratum::Copper { layer, base_copper: Some(base), thickness_basis, .. } = &imported.setup.stackup().strata[0] else {
