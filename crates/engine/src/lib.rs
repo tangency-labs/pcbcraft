@@ -96,7 +96,7 @@ pub use board::test_points::{SET_TEST_POINT, choose::CHOOSE_TEST_POINTS};
 pub use board::track::{
     ADD_TRACKS, ADD_VIA, ADD_VIA_ARRAY, DELETE_TRACKS, ESCAPE_PADS, FANOUT_PADS, MERGE_TRACKS, MOVE_TRACKS, REPLACE_TRACK_PATH, RESHAPE_TRACKS,
     ROUTE_BUNDLE, ROUTE_PAIR, SET_COPPER_LOCKED, SET_PROPERTY, SET_TRACK_WIDTH, SET_VIA_SIZE, SET_VIA_SPAN, STRAIGHTEN_TRACKS, TUNE_PAIR_LENGTH,
-    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION,
+    TUNE_TRACK_LENGTH, UNROUTE_CONNECTION, WIDEN_NECKS,
 };
 pub use board::via_nets::SET_VIA_NET;
 pub use board::via_protection::SET_VIA_PROTECTION;
@@ -6694,6 +6694,28 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: WIDEN_NECKS,
+        title: "Widen Necked Tracks",
+        summary: "Return straight track segments narrower than their net's preferred width to that width where the full width fits, in one undo step. Centerlines stay; wider copper keeps every clearance, the board edge and rule areas, and touches nothing new. Sections that stay narrow name the object or rule that limits them. Locked tracks, differential pairs and length-matched nets are left alone and listed in skipped. Preview with dry_run (whole board, tracks or one target net), then apply the reviewed tracks with the preview's revision; a selection that no longer fits is refused with no edit.",
+        params: &[
+            BOARD,
+            EXPECTED_REVISION,
+            Param {
+                name: "tracks",
+                required: false,
+                summary: "Unique track segment UUIDs from board inspection; required to apply. Exclusive with target",
+                kind: ParamKind::TrackIds,
+            },
+            Param {
+                name: "target",
+                required: false,
+                summary: "One scoped net whose tracks are previewed; exclusive with tracks",
+                kind: ParamKind::ClassTarget,
+            },
+            Param { name: "dry_run", required: false, summary: "Report the sections without changing revision or history", kind: ParamKind::Flag },
+        ],
+    },
+    Command {
         id: SET_TRACK_WIDTH,
         title: "Set Track Width",
         summary: "Give addressed track segments one width, in one undo step. Refused if wider copper would join two different nets.",
@@ -10665,6 +10687,7 @@ impl Session {
             | RESHAPE_TRACKS
             | REPLACE_TRACK_PATH
             | STRAIGHTEN_TRACKS
+            | WIDEN_NECKS
             | TUNE_TRACK_LENGTH
             | TUNE_PAIR_LENGTH
             | ROUTE_PAIR
@@ -11548,6 +11571,15 @@ impl Session {
         }
         if id == STRAIGHTEN_TRACKS {
             return self.straighten_tracks(params);
+        }
+        if id == WIDEN_NECKS {
+            self.validate_project_command(id, params)?;
+            let before = self.revision;
+            let report = self.widen_necks(params)?;
+            if self.revision != before {
+                self.report_committed(id, params);
+            }
+            return Ok(report);
         }
         if id == TUNE_TRACK_LENGTH {
             self.validate_project_command(id, params)?;
@@ -12456,6 +12488,7 @@ impl Session {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | STRAIGHTEN_TRACKS
+                | WIDEN_NECKS
                 | TUNE_TRACK_LENGTH
                 | TUNE_PAIR_LENGTH
                 | ROUTE_PAIR
@@ -13264,6 +13297,9 @@ impl Session {
             }
             STRAIGHTEN_TRACKS => {
                 self.straighten_tracks(params)?;
+            }
+            WIDEN_NECKS => {
+                self.widen_necks(params)?;
             }
             TUNE_TRACK_LENGTH => {
                 self.validate_project_command(id, params)?;

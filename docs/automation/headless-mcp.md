@@ -320,6 +320,17 @@ reports. The result is `revision` plus `straighten_tracks`: `nets`, one entry pe
 `dry_run`. A dry run leaves `added` empty and gives new tracks no `id`. See
 [Straighten tracks](../pcb/straighten-tracks.md).
 
+`pcb.widen_necks` takes an optional `board`, `expected_revision`, and at most one of
+`tracks` (unique UUIDs) or `target` (a net class target); without either, a preview
+covers the whole board. With `dry_run` true it reports which straight segments
+narrower than their net's preferred width can take that width. Applying requires
+`tracks`, the reviewed sections, and refuses the whole edit with `invalid_params`
+when any of them no longer widens. The result is `revision` plus `widen_necks`:
+`sections` (each with `track`, `net`, `layer`, `start`, `end`, `length_nm`,
+`width_nm`, `preferred_width_nm`, `widens` and `limit`), `widened`, `skipped`
+tracks with a `reason`, `changed` and `dry_run`. See
+[Widen necked tracks](../pcb/widen-necks.md).
+
 `pcb.set_via_stitch_group` requires an explicit `board` UUID, `expected_revision`
 and `vias` (unique UUIDs of existing vias), plus exactly one of `group` (a non-nil
 UUID the caller chooses) or `clear: true`. It puts the vias into that stitch group,

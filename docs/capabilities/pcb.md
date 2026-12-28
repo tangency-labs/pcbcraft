@@ -222,6 +222,11 @@
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
+- `pcb.widen_necks` returns straight segments narrower than their net's preferred width to that
+  width where the full width keeps every clearance, the board edge and rule areas, without moving
+  the centerline. A preview lists each section with the object or rule that keeps it narrow;
+  applying takes the reviewed tracks and the preview's revision in one undo step. It has no menu
+  item yet. See [Widen necked tracks](../pcb/widen-necks.md).
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
