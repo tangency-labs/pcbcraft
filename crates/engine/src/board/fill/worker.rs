@@ -125,7 +125,7 @@ pub(in crate::board) fn decode_snapshot_response(
     match response.result {
         Ok(wire) => {
             let diagnostics = response.diagnostics.ok_or("Fill worker omitted checker diagnostics.")?;
-            let fill = Arc::new(decode_fill(wire, view)?);
+            let fill = Arc::new(decode_fill(wire, view, expected_source)?);
             Ok((Some(fill), diagnostics))
         }
         Err(message) => Ok((None, super::unavailable(view, message))),
