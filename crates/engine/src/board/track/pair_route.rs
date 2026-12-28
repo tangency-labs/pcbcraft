@@ -416,6 +416,56 @@ impl Section {
     }
 }
 
+/// The side of the negative pad that the positive pad lies on, looking along `d`. `None` when
+/// the two pads do not clearly sit side by side across `d`: less than `min_nm` apart sideways,
+/// or farther apart along `d` than across it, where the fans need not cross either way.
+fn lane_order(positive: Point, negative: Point, d: geometry::Vector, min_nm: f64) -> Option<Side> {
+    let step = ((positive.x_nm - negative.x_nm) as f64, (positive.y_nm - negative.y_nm) as f64);
+    let (across, along) = (geometry::dot(step, geometry::left_normal(d)), geometry::dot(step, d));
+    if across.abs() < min_nm || across.abs() < along.abs() {
+        return None;
+    }
+    Some(if across > 0. { Side::Left } else { Side::Right })
+}
+
+/// Refuse end pads in the opposite lane order to the start pads, where the two tracks would have
+/// to cross. The start pads fix the positive track's side of the first run; through the sections
+/// (reversed after a via pair that turns straight back, see [`Section::side`]) that gives its side
+/// of the last run, which the end pads must match. Passes when end pads are not given, when
+/// either pad pair is not clearly side by side (see [`lane_order`]), or when the orders agree.
+/// `members` is positive then negative.
+fn check_lane_order(members: &[Member], sections: &[Section], min_nm: f64) -> Result<(), CommandError> {
+    let ([positive, negative], Some(first), Some(last)) = (members, sections.first(), sections.last()) else {
+        return Ok(());
+    };
+    let (Some((positive_end, _)), Some((negative_end, _))) = (&positive.end, &negative.end) else {
+        return Ok(());
+    };
+    let (start_line, end_line) = (&first.centerline, &last.centerline);
+    let (Some(&[a, b]), Some(&[c, d])) = (start_line.first_chunk::<2>(), end_line.last_chunk::<2>()) else {
+        return Ok(());
+    };
+    let start = lane_order(positive.start.0, negative.start.0, geometry::direction(a, b), min_nm);
+    let end = lane_order(*positive_end, *negative_end, geometry::direction(c, d), min_nm);
+    let (Some(start), Some(end)) = (start, end) else {
+        return Ok(());
+    };
+    let arriving = last.side(start);
+    if arriving == end {
+        return Ok(());
+    }
+    Err(CommandError::InvalidParams(format!(
+        "the end pads are in the opposite lane order to the start pads: looking along the route, the {} track ({}) arrives on the {} of the {} track ({}), but its end pad lies on the {} of the {} end pad, so the two tracks would have to cross. Moving the centerline cannot fix this; check that end_positive and end_negative name the right pads, route to the pads at the other end of the pair, or leave out the end pads and add the crossover by hand, with a via on one track",
+        positive.role,
+        positive.name,
+        arriving.name(),
+        negative.role,
+        negative.name,
+        end.name(),
+        negative.role
+    )))
+}
+
 /// One via pair where the route changes copper layer.
 struct ViaPair {
     /// The centerline vertex it sits at.
@@ -566,7 +616,8 @@ fn shared_bends<'a>(planned: &[Planned], run: impl Fn(usize, usize) -> &'a Vec<P
 /// is not a copper layer; `width_nm` is below the board minimum; `gap_nm` is zero or below the
 /// clearance between the pair's nets; only one end pad is given; a pad is missing, has no
 /// copper on its layer (`layer` at the start, the last change's layer at the end), or is not on
-/// its member's net; the centerline is malformed (see [`geometry::check_turns`]) or a bend
+/// its member's net; the end pads lie in the opposite lane order to the start pads, so the
+/// tracks would cross (see [`check_lane_order`]); the centerline is malformed (see [`geometry::check_turns`]) or a bend
 /// is too tight for the pitch; a layer change is misplaced, goes to a layer no via spans (see
 /// [`through_span`]), turns off the arrival axis, or has too little straight centerline
 /// either side for its via pitch; a change at the last point is combined with end pads; a fan
@@ -750,6 +801,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
         }
         sections.push(Section { layer: section_layer, vertices, centerline: trimmed, from_via, to_via, flipped });
     }
+    check_lane_order(&members, &sections, width_nm as f64)?;
 
     // Offset both sides of every section; a bend too tight on either side refuses the pair.
     let half_pitch = pitch_nm as f64 / 2. + if corner_radius_nm.is_some() { ARC_ROUNDING_NM } else { 0. };

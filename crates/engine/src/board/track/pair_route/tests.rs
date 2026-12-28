@@ -868,6 +868,38 @@ fn turns_straight_back_at_a_via_pair() {
     assert!(refused.contains("more than 90°"), "{refused}");
 }
 
+/// End pads in the opposite lane order to the start pads would make the tracks cross. The
+/// refusal says so and names the sides instead of reporting a clearance conflict that moving the
+/// centerline cannot fix (#2107). End pads in the start pads' order still route.
+#[test]
+fn refuses_end_pads_in_the_opposite_lane_order() {
+    let mut f = fixture();
+    let positive_end = f.end[0]["footprint"].clone();
+    let centerline = [p(7 * MM, 6 * MM), p(23 * MM, 6 * MM)];
+    let ended = |f: &Fixture| {
+        let mut params = request(f, &centerline);
+        params["end_positive"] = f.end[0].clone();
+        params["end_negative"] = f.end[1].clone();
+        params["dry_run"] = json!(true);
+        params
+    };
+    // The positive end pad moves from above the negative one to below it.
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":positive_end,"x_nm":25 * MM,"y_nm":9 * MM,"rotation":0}));
+    let revision = f.s.revision();
+    let params = ended(&f);
+    let refused = route(&mut f.s, params).unwrap_err();
+    assert!(refused.contains("opposite lane order"), "{refused}");
+    assert!(refused.contains("arrives on the left") && refused.contains("lies on the right"), "{refused}");
+    assert!(!refused.contains("clearance"), "{refused}");
+    assert_eq!(f.s.revision(), revision, "a refusal changes nothing");
+
+    // Back above it, on the other side of the centerline, the order matches and the pair routes.
+    apply(&mut f.s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":positive_end,"x_nm":25 * MM,"y_nm":3 * MM,"rotation":0}));
+    let params = ended(&f);
+    let reply = route(&mut f.s, params).unwrap();
+    assert_eq!(reply["route_pair"]["positive_side"], "left");
+}
+
 /// A centerline vertex as a `layer_changes` row: the via pair at `at` takes both tracks to `layer`.
 fn change(at: usize, layer: Uuid) -> Value {
     json!({"at": at, "layer": layer})
