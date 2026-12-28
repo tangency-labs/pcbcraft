@@ -22,6 +22,7 @@ use crate::{
 };
 use base64::Engine as _;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
 /// Generate a board's fabrication drawing as one PDF, without editing it.
 pub const EXPORT_FABRICATION_DRAWING: &str = "pcb.export_fabrication_drawing";
@@ -164,34 +165,41 @@ impl Symbol {
 /// One drill tool with its holes in board coordinates.
 struct Tool {
     symbol: Symbol,
-    /// `PTH T1` or `NPTH T1`, as the drill files number their tools.
+    /// `PTH T1`, `PTH L1-L2 T1` or `NPTH T1`, as the drill files name and number their tools.
     name: String,
     size: String,
-    plating: DrillPlating,
+    /// `Plated`, `Non-plated`, or `Blind` or `Buried` for a blind or buried via file, whose
+    /// layers the name gives.
+    kind: String,
     diameter_nm: i64,
     /// The cap centres of each opening; equal centres are a round hole.
     openings: Vec<[Point; 2]>,
 }
 
 impl Tool {
-    /// The tools of both drill files in the order of their drill chart.
-    fn list(plated: &DrillHits, non_plated: &DrillHits) -> Vec<Self> {
-        let chart = DrillChart::new(plated, &std::collections::BTreeMap::new(), non_plated);
-        let hits = plated.iter().chain(non_plated);
+    /// The tools of every drill file in the order of their drill chart: the plated file, the
+    /// blind and buried via files by their layers (1-based, of `copper` copper layers), then the
+    /// non-plated file.
+    fn list(plated: &DrillHits, spans: &BTreeMap<[usize; 2], DrillHits>, non_plated: &DrillHits, copper: usize) -> Vec<Self> {
+        let chart = DrillChart::new(plated, spans, non_plated);
+        let hits = plated.iter().chain(spans.values().flatten()).chain(non_plated);
         chart
             .rows
             .into_iter()
             .zip(hits)
             .enumerate()
             .map(|(index, (row, (_, openings)))| {
-                let file = match row.plating {
-                    DrillPlating::Plated => "PTH",
-                    DrillPlating::NonPlated => "NPTH",
+                let (file, kind) = match (row.plating, row.layers) {
+                    (DrillPlating::Plated, None) => ("PTH".to_owned(), "Plated".to_owned()),
+                    (DrillPlating::Plated, Some(layers @ [first, last])) => {
+                        (format!("PTH L{first}-L{last}"), super::depth(layers, copper).to_owned())
+                    }
+                    (DrillPlating::NonPlated, _) => ("NPTH".to_owned(), "Non-plated".to_owned()),
                 };
                 let name = format!("{file} T{}", row.tool);
                 let mut openings = openings.clone();
                 openings.sort_by_key(|[a, b]| (a.x_nm, a.y_nm, b.x_nm, b.y_nm));
-                Self { symbol: Symbol::new(index, &name), name, size: row.size_mm, plating: row.plating, diameter_nm: row.diameter_nm, openings }
+                Self { symbol: Symbol::new(index, &name), name, size: row.size_mm, kind, diameter_nm: row.diameter_nm, openings }
             })
             .collect()
     }
@@ -264,11 +272,7 @@ fn drill_table(tools: &[Tool]) -> Table {
                 Cell::Symbol(tool.symbol.clone()),
                 tool.name.as_str().into(),
                 tool.size.as_str().into(),
-                match tool.plating {
-                    DrillPlating::Plated => "Plated",
-                    DrillPlating::NonPlated => "Non-plated",
-                }
-                .into(),
+                tool.kind.as_str().into(),
                 (tool.openings.len() - slots).to_string().into(),
                 slots.to_string().into(),
             ]
@@ -735,18 +739,19 @@ impl Plan {
 impl BoardView<'_> {
     /// Draw this board's fabrication drawing as one PDF, as [`EXPORT_FABRICATION_DRAWING`]
     /// describes. Refuses a board without a closed Board Outline and one whose holes the drill
-    /// files cannot hold.
+    /// files cannot hold. Blind and buried vias are listed under the tools of their own drill
+    /// files, with their layers.
     pub fn fabrication_drawing(self) -> Result<FabricationDrawing, CommandError> {
-        self.require_through_vias("The fabrication drawing").map_err(CommandError::Unavailable)?;
         let drawings = self.profile_drawings().map_err(CommandError::Unavailable)?;
         let outline: Vec<_> =
             drawings.iter().filter(|drawing| drawing.closed).map(Contour::new).collect::<Result<_, _>>().map_err(CommandError::Unavailable)?;
         if outline.is_empty() {
             return Err(CommandError::Unavailable("Draw a closed Board Outline before generating a fabrication drawing.".into()));
         }
-        let plated = self.plated_drill_hits().map_err(CommandError::Unavailable)?;
+        let order = self.setup().map(super::copper_order).unwrap_or_default();
+        let (plated, spans) = self.plated_drill_files(&order).map_err(CommandError::Unavailable)?;
         let non_plated = self.non_plated_drill_hits().map_err(CommandError::Unavailable)?;
-        let tools = Tool::list(&plated, &non_plated);
+        let tools = Tool::list(&plated, &spans, &non_plated, order.len());
         let name = &self.project().name;
         let (pages, bytes) = self.draw_fabrication(name, &outline, &tools).map_err(|error| CommandError::Unavailable(error.to_string()))?;
         Ok(FabricationDrawing { name: format!("{}-Fabrication_Drawing.pdf", file_part(name)), pages, bytes })
