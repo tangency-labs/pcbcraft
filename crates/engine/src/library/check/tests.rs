@@ -1891,11 +1891,8 @@ fn paste_coverage_skips_invalid_and_disconnected_pad_copper() {
         Point { x_nm: 500_000, y_nm: -500_000 },
         Point { x_nm: -500_000, y_nm: 500_000 },
     ]);
-    let repeated_loop = polyline(vec![
-        Point { x_nm: -500_000, y_nm: -500_000 },
-        Point { x_nm: 500_000, y_nm: 500_000 },
-        Point { x_nm: -500_000, y_nm: -500_000 },
-    ]);
+    let repeated_loop =
+        polyline(vec![Point { x_nm: -500_000, y_nm: -500_000 }, Point { x_nm: 500_000, y_nm: 500_000 }, Point { x_nm: -500_000, y_nm: -500_000 }]);
     let explicit_paste = json!({"exposed_pads":{(fixture.footprint.id.clone()):["1"]}});
     doc["layer_artwork"] = json!([bowtie, repeated_loop]);
     let invalid_report = run(&mut fixture, &doc, explicit_paste.clone());
