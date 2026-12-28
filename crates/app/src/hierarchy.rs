@@ -955,7 +955,10 @@ impl PcbApp {
     }
 
     /// Capture label properties or a new/existing child choice without mutating authored data.
-    /// New child names skip existing sheet names case-insensitively, including after deletion.
+    /// An existing label opens with its name; a new label opens with an empty name, since no
+    /// placeholder is a useful interface name. A new child sheet suggests the first unused
+    /// "Sheet N", skipping existing sheet names case-insensitively, including after deletion.
+    /// The form selects whichever name it opens with, so typing replaces it.
     fn begin_hierarchy_edit(&mut self, source: ViewInput, kind: Kind, id: Option<u64>, at: Point) {
         let Some(project) = self.views.active.snapshot(&self.session) else {
             return;
@@ -964,7 +967,7 @@ impl PcbApp {
         let name = label.map_or_else(
             || {
                 if kind != Kind::Sheet {
-                    return "SIGNAL".into();
+                    return String::new();
                 }
                 let mut number = project.sheets().len() + 1;
                 while project.sheets().any(|sheet| sheet.name.eq_ignore_ascii_case(&format!("Sheet {number}"))) {
@@ -990,6 +993,8 @@ impl PcbApp {
 
     /// Stale forms close without edits; validation errors remain editable. New child creation
     /// and placement commit through one engine command and therefore one project undo step.
+    /// The name field opens focused with its text selected. While a typed name is needed and
+    /// the field is empty, OK is disabled and Enter submits nothing.
     pub(super) fn hierarchy_dialog(&mut self, ctx: &egui::Context, mut edit: Edit) {
         use pcbcraft_chrome::{automation, controls};
 
@@ -999,6 +1004,8 @@ impl PcbApp {
         let scope = edit.scope();
         let mut submit = false;
         let mut cancel = false;
+        // An existing child sheet supplies its own name; otherwise the field must not be empty.
+        let named = |edit: &Edit| edit.child.is_some() || !edit.name.is_empty();
         let closing =
             shell::dialog(ctx, "hierarchy_dialog", if edit.kind == Kind::Sheet { "Hierarchical Sheet" } else { "Hierarchical Label" }, |ui| {
                 if edit.kind == Kind::Sheet {
@@ -1017,10 +1024,11 @@ impl PcbApp {
                 }
                 if edit.child.is_none() {
                     let label = ui.label("Name");
-                    let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY)).labelled_by(label.id);
+                    let hint = if edit.kind == Kind::Sheet { "Sheet name" } else { "Label name, e.g. ENABLE" };
+                    let field = ui.add(egui::TextEdit::singleline(&mut edit.name).desired_width(f32::INFINITY).hint_text(hint)).labelled_by(label.id);
                     automation::publish(ui, &field, format!("{scope}:name"));
                     if !edit.focused {
-                        field.request_focus();
+                        controls::focus_and_select_all(ui, &field, &edit.name);
                         edit.focused = true;
                     }
                     submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -1038,10 +1046,11 @@ impl PcbApp {
                     ui.label(shell::error(error));
                 }
                 ui.horizontal(|ui| {
-                    submit |= controls::named_button(ui, true, "OK", format!("{scope}:ok")).clicked();
+                    submit |= controls::named_button(ui, named(&edit), "OK", format!("{scope}:ok")).clicked();
                     cancel = controls::named_button(ui, true, "Cancel", edit.dismiss_target()).clicked();
                 });
             });
+        submit &= named(&edit);
         if submit {
             if !self.views.view(edit.source.view()).is_some_and(|v| v.control_input(&self.session) == Some(edit.source)) {
                 self.message = Some("View or project changed; reopen the hierarchy action to continue.".into());
