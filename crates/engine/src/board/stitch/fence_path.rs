@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 /// Maximum number of legs in one addressed fence chain.
 pub const MAX_FENCE_LEGS: usize = 1024;
-/// Maximum non-adjacent pair-boundary contact checks executed per cooperative work unit.
+/// Maximum pair-boundary contact checks executed per cooperative work unit.
 const PAIR_CONTACT_PAIRS_PER_UNIT: usize = 32;
 /// Maximum site-to-boundary winding turns evaluated per cooperative work unit.
 const PAIR_WINDING_CHECKS_PER_UNIT: usize = 64;
@@ -266,6 +266,195 @@ fn touches(a: Leg, b: Leg) -> bool {
     distance <= JOIN_EPSILON_NM
 }
 
+/// Shortest Euclidean distance from `p` to the closed floating-point segment `a..b`.
+fn point_to_segment_distance(p: XY, a: XY, b: XY) -> f64 {
+    let d = b.minus(a);
+    let len2 = d.dot(d);
+    let t = if len2 > 0.0 { (p.minus(a).dot(d) / len2).clamp(0.0, 1.0) } else { 0.0 };
+    p.minus(a.plus(d.times(t))).norm()
+}
+
+/// Return whether two straight boundary legs sharing `joint` (`p -> joint -> q`) fold back or
+/// touch anywhere beyond `joint`.
+fn adjacent_line_line_touches(joint: Point, p: Point, q: Point) -> bool {
+    let ux = i128::from(p.x_nm) - i128::from(joint.x_nm);
+    let uy = i128::from(p.y_nm) - i128::from(joint.y_nm);
+    let vx = i128::from(q.x_nm) - i128::from(joint.x_nm);
+    let vy = i128::from(q.y_nm) - i128::from(joint.y_nm);
+    if ux * vy == uy * vx && ux * vx + uy * vy > 0 {
+        return true;
+    }
+    crate::board::geometry::point_distance(p, joint, q) <= JOIN_EPSILON_NM
+        || crate::board::geometry::point_distance(q, joint, p) <= JOIN_EPSILON_NM
+}
+
+/// Return whether a straight leg (`joint..line_other`) and an adjacent circular arc sharing
+/// `joint` have any intersection or contact beyond that shared endpoint.
+fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) -> bool {
+    let joint_xy = XY::from_point(joint);
+    let other_xy = XY::from_point(line_other);
+    let (cx, cy) = arc.center();
+    let center = XY(cx, cy);
+    let radius = arc.radius();
+    let (ce_x, ce_y) = arc.circular_end();
+    let circ_end = XY(ce_x, ce_y);
+    let (shared_circ, arc_other, arc_other_circ) = if joint == arc.start_point() {
+        (XY::from_point(arc.start_point()), XY::from_point(arc.end_point()), circ_end)
+    } else {
+        (circ_end, XY::from_point(arc.start_point()), XY::from_point(arc.start_point()))
+    };
+
+    if point_to_segment_distance(arc_other, joint_xy, other_xy) <= JOIN_EPSILON_NM
+        || point_to_segment_distance(arc_other_circ, joint_xy, other_xy) <= JOIN_EPSILON_NM
+        || arc.distance_to_point((other_xy.0, other_xy.1)) <= JOIN_EPSILON_NM
+    {
+        return true;
+    }
+
+    let p0 = joint_xy.minus(center);
+    let d = other_xy.minus(joint_xy);
+    let len2 = d.dot(d);
+    if len2 == 0.0 {
+        return true;
+    }
+    let t_closest = -p0.dot(d) / len2;
+    if t_closest < 0.0 {
+        return false;
+    }
+    let closest = p0.plus(d.times(t_closest));
+    let h = closest.norm();
+    if h > radius + JOIN_EPSILON_NM {
+        return false;
+    }
+    let half_chord = ((radius - h).max(0.0) * (radius + h)).sqrt() / len2.sqrt();
+    let t_far = t_closest + half_chord;
+    if t_far <= 0.0 || t_far > 1.0 {
+        return false;
+    }
+    let q = joint_xy.plus(d.times(t_far));
+    if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM || q.minus(shared_circ).norm() <= JOIN_EPSILON_NM {
+        return false;
+    }
+    let rel = q.minus(center);
+    (rel.norm() - radius).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle())
+}
+
+/// Return whether two consecutive circular arcs sharing `joint` (`a -> joint -> b`) overlap,
+/// cross, or touch anywhere beyond that shared endpoint.
+fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeometry, b_rev: bool) -> bool {
+    let joint_xy = XY::from_point(joint);
+    let arc_endpoints = |arc: ArcGeometry| {
+        let (ce_x, ce_y) = arc.circular_end();
+        let circ_end = XY(ce_x, ce_y);
+        if joint == arc.start_point() {
+            (XY::from_point(arc.start_point()), XY::from_point(arc.end_point()), circ_end)
+        } else {
+            (circ_end, XY::from_point(arc.start_point()), XY::from_point(arc.start_point()))
+        }
+    };
+    let (a_shared_circ, a_other, a_other_circ) = arc_endpoints(a);
+    let (b_shared_circ, b_other, b_other_circ) = arc_endpoints(b);
+
+    if a.distance_to_point((b_other.0, b_other.1)) <= JOIN_EPSILON_NM
+        || a.distance_to_point((b_other_circ.0, b_other_circ.1)) <= JOIN_EPSILON_NM
+        || b.distance_to_point((a_other.0, a_other.1)) <= JOIN_EPSILON_NM
+        || b.distance_to_point((a_other_circ.0, a_other_circ.1)) <= JOIN_EPSILON_NM
+    {
+        return true;
+    }
+
+    let (acx, acy) = a.center();
+    let (bcx, bcy) = b.center();
+    let ca = XY(acx, acy);
+    let cb = XY(bcx, bcy);
+    let ra = a.radius();
+    let rb = b.radius();
+    let delta = cb.minus(ca);
+    let dist_c = delta.norm();
+
+    if dist_c <= JOIN_EPSILON_NM {
+        if arc_sign(a, a_rev) != arc_sign(b, b_rev) {
+            return true;
+        }
+        return a.sweep() + b.sweep() >= TAU - JOIN_EPSILON_NM / ra.max(rb).max(1.0);
+    }
+
+    let r_diff = (ra - rb).abs();
+    let r_sum = ra + rb;
+    if dist_c < r_diff - JOIN_EPSILON_NM || dist_c > r_sum + JOIN_EPSILON_NM {
+        return false;
+    }
+
+    let away_from_joint = |p: XY| {
+        p.minus(joint_xy).norm() > JOIN_EPSILON_NM
+            && p.minus(a_shared_circ).norm() > JOIN_EPSILON_NM
+            && p.minus(b_shared_circ).norm() > JOIN_EPSILON_NM
+    };
+    let on_both = |p: XY| {
+        let ra_vec = p.minus(ca);
+        let rb_vec = p.minus(cb);
+        (ra_vec.norm() - ra).abs() <= JOIN_EPSILON_NM
+            && (rb_vec.norm() - rb).abs() <= JOIN_EPSILON_NM
+            && a.contains_angle(ra_vec.angle())
+            && b.contains_angle(rb_vec.angle())
+    };
+
+    let x = (dist_c + (ra - rb) * r_sum / dist_c) / 2.0;
+    let y = ((ra - x).max(0.0) * (ra + x).max(0.0)).sqrt();
+    let unit = delta.times(1.0 / dist_c);
+    if y <= JOIN_EPSILON_NM {
+        let theta_ab = delta.angle();
+        let theta_ba = XY(-delta.0, -delta.1).angle();
+        for (ta, tb, gap) in [
+            (theta_ab, theta_ba, (dist_c - r_sum).abs()),
+            (theta_ab, theta_ab, (dist_c + rb - ra).abs()),
+            (theta_ba, theta_ba, (dist_c + ra - rb).abs()),
+        ] {
+            if gap <= JOIN_EPSILON_NM && a.contains_angle(ta) && b.contains_angle(tb) {
+                let (pax, pay) = a.point_at_angle(ta);
+                let (pbx, pby) = b.point_at_angle(tb);
+                if away_from_joint(XY(pax, pay)) && away_from_joint(XY(pbx, pby)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    let perp = unit.right().times(y);
+    let mid = ca.plus(unit.times(x));
+    let p1 = mid.plus(perp);
+    let p2 = mid.minus(perp);
+    let h1 = on_both(p1);
+    let h2 = on_both(p2);
+    if h1 && h2 {
+        return away_from_joint(p1) || away_from_joint(p2);
+    }
+    if !h1 && !h2 {
+        return false;
+    }
+    let (p_hit, p_other) = if h1 { (p1, p2) } else { (p2, p1) };
+    away_from_joint(p_hit) && p_hit.minus(joint_xy).norm() >= p_other.minus(joint_xy).norm() - JOIN_EPSILON_NM
+}
+
+/// Closed centerline contact between two consecutive boundary legs (`prev -> next`), permitting
+/// their shared endpoint `prev.ends().1 == next.ends().0` while rejecting any additional contact.
+fn adjacent_touches(prev: Leg, next: Leg) -> bool {
+    let (prev_other, joint) = prev.ends();
+    let (next_start, next_other) = next.ends();
+    if joint != next_start {
+        return touches(prev, next);
+    }
+    match (prev, next) {
+        (Leg::Line { .. }, Leg::Line { .. }) => adjacent_line_line_touches(joint, prev_other, next_other),
+        (Leg::Line { .. }, Leg::Arc { geometry, .. }) => adjacent_line_arc_touches(joint, prev_other, geometry),
+        (Leg::Arc { geometry, .. }, Leg::Line { .. }) => adjacent_line_arc_touches(joint, next_other, geometry),
+        (Leg::Arc { geometry: a, reverse: a_rev }, Leg::Arc { geometry: b, reverse: b_rev }) => {
+            adjacent_arc_arc_touches(joint, a, a_rev, b, b_rev)
+        }
+    }
+}
+
 /// Determine the outward side of each parallel pair member. Both paths must be oriented
 /// the same way, with their neighboring endpoints on consistent sides. The selected
 /// member geometry itself is still checked against board rules at all proposed sites.
@@ -294,21 +483,25 @@ pub(super) async fn outer_sides(a: &[Leg], b: &[Leg], canceled: &AtomicBool) -> 
         return Err(invalid("pair paths cross or switch sides"));
     }
     // The two chains and the links between corresponding ends must bound a strip.
-    // Reject crossings and tangencies anywhere, not just at fence pitch stations.
+    // Reject crossings and tangencies anywhere, including adjacent curves beyond their joint.
     let boundary = pair_boundary(a, b);
     let mut checked = 0usize;
     for (i, &leg) in boundary.iter().enumerate() {
-        for (j, &other) in boundary.iter().enumerate().skip(i + 2) {
-            if i == 0 && j == boundary.len() - 1 {
-                continue;
-            }
+        for (j, &other) in boundary.iter().enumerate().skip(i + 1) {
             if checked == PAIR_CONTACT_PAIRS_PER_UNIT {
                 checked = 0;
                 yield_unit().await;
                 check_cancel(canceled)?;
             }
             checked += 1;
-            if touches(leg, other) {
+            let contact = if j == i + 1 {
+                adjacent_touches(leg, other)
+            } else if i == 0 && j == boundary.len() - 1 {
+                adjacent_touches(other, leg)
+            } else {
+                touches(leg, other)
+            };
+            if contact {
                 return Err(invalid("pair paths cross or have ambiguous correspondence"));
             }
         }

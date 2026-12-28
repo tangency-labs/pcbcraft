@@ -1145,7 +1145,7 @@ fn pair_fence_planner_steps_and_cancels_during_geometry_validation() {
     add_track(&mut fx.session, fx.copper[1], pt(-2_000_000, 400_000), pt(0, 400_000));
 
     // 17 legs per member => 36-edge boundary. Matching start/end sides pass the endpoint check and
-    // scan >= 384 non-adjacent contact pairs (> 12 batches) before reaching the crossover near the
+    // scan >= 384 contact pairs (> 12 batches) before reaching the crossover near the
     // end, proving step(1) yields inside pair geometry validation before DRC ever starts.
     let mut pos_tracks = Vec::with_capacity(17);
     let mut neg_tracks = Vec::with_capacity(17);
@@ -1200,4 +1200,63 @@ fn pair_fence_planner_steps_and_cancels_during_geometry_validation() {
         canceling.step(1),
         Some(Err(CommandError::Unavailable(msg))) if msg.contains("canceled")
     ));
+}
+
+/// A differential pair whose member has an adjacent line-arc self-crossing beyond its shared
+/// endpoint is refused even when only the opposite member's outward side is requested.
+#[test]
+fn pair_fence_refuses_adjacent_line_arc_self_crossing_even_for_opposite_side() {
+    let mut fx = fence_fixture_with_outline(2, rect_mm(-20, -20, 30, 30));
+    let pair_id = Uuid::from_u128(0x00da_0c02);
+    fx.session
+        .apply(
+            CREATE_PAIR,
+            &json!({
+                "pair": pair_id,
+                "name": "DIFF_ADJ_CROSS",
+                "positive": fx.sig_p_net,
+                "negative": fx.sig_n_net,
+                "expected_revision": fx.session.revision(),
+            }),
+        )
+        .unwrap();
+
+    // Member A (positive): line (-10, 4) -> (3, 4), then CW arc centered at (0, 0) ending at (0, -5).
+    // The arc crosses the straight track again at (-3, 4).
+    add_net_via(&mut fx.session, pt(-10_000_000, 4_000_000), &fx.sig_p_target);
+    let pos_line = add_track(&mut fx.session, fx.copper[0], pt(-10_000_000, 4_000_000), pt(3_000_000, 4_000_000));
+    let pos_arc_id = Uuid::from_u128(0x000a_0c02);
+    let pos_arc = ArcTrack {
+        id: pos_arc_id,
+        layer: fx.copper[0],
+        width_nm: 150_000,
+        center: pt(0, 0),
+        start: pt(3_000_000, 4_000_000),
+        end: pt(0, -5_000_000),
+        direction: Direction::Clockwise,
+    };
+    fx.session
+        .apply(SET_ARCS, &json!({"board": view(&fx.session).target.board, "expected_revision": fx.session.revision(), "arcs": [pos_arc]}))
+        .unwrap();
+
+    // Member B (negative): clean line (-10, 10) -> (10, 10).
+    add_net_via(&mut fx.session, pt(-10_000_000, 10_000_000), &fx.sig_n_target);
+    let neg_line = add_track(&mut fx.session, fx.copper[0], pt(-10_000_000, 10_000_000), pt(10_000_000, 10_000_000));
+
+    reference_plane(&mut fx);
+
+    for sides in ["left", "right", "both"] {
+        let err = fence(
+            &mut fx.session,
+            json!({
+                "target": fx.gnd_target,
+                "pair": pair_id,
+                "positive_tracks": [pos_line, pos_arc_id],
+                "negative_tracks": [neg_line],
+                "sides": sides,
+            }),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("cross")), "sides={sides}: got {err:?}");
+    }
 }

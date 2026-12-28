@@ -6,6 +6,7 @@ use std::{
 };
 use uuid::Uuid;
 
+/// Poll `future` with a no-op waker until ready, returning its output and pending-poll count.
 fn poll_to_completion<F: Future>(future: F) -> (F::Output, usize) {
     let mut future = std::pin::pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
@@ -234,6 +235,8 @@ fn pair_rejects_interior_arc_crossover() -> Result<(), CommandError> {
     Ok(())
 }
 
+/// Pair contact checks (both adjacent and non-adjacent) and site-winding checks yield in bounded
+/// batches and honor cancellation across contact loops, reversed-chain retry, and winding loops.
 #[test]
 fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), CommandError> {
     let semicircle = |radius: f64, segments: usize| -> Result<Vec<Leg>, CommandError> {
@@ -250,14 +253,14 @@ fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), Com
             })
             .collect()
     };
-    // 24 arcs per member => 50-edge boundary => 1175 non-adjacent contact checks (> 36 batches).
+    // 24 arcs per member => 50-edge boundary => 1225 pair contact checks (> 38 batches).
     let inner = semicircle(8_000_000.0, 24)?;
     let outer = semicircle(10_000_000.0, 24)?;
     let never_canceled = AtomicBool::new(false);
 
     let (signs, contact_polls) = poll_to_completion(outer_sides(&inner, &outer, &never_canceled));
     let signs = signs?;
-    let expected_contact_pairs = (50 * 47) / 2;
+    let expected_contact_pairs = (50 * 49) / 2;
     assert_eq!(contact_polls, (expected_contact_pairs - 1) / PAIR_CONTACT_PAIRS_PER_UNIT);
     assert!(contact_polls >= 30);
 
@@ -311,5 +314,82 @@ fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), Com
         winding_work.as_mut().poll(&mut cx),
         Poll::Ready(Err(CommandError::Unavailable(msg))) if msg.contains("canceled")
     ));
+    Ok(())
+}
+
+/// Adjacent pair-boundary curves may share only their joint; additional intersections between
+/// line-arc, arc-arc, closing-link, or folded-back curves are rejected while valid corners pass.
+#[test]
+fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
+    let make_arc = |center: (i64, i64), start: (i64, i64), end: (i64, i64), direction: Direction| -> Result<Leg, CommandError> {
+        let geometry = ArcGeometry::from_stroke(point(center.0, center.1), point(start.0, start.1), point(end.0, end.1), direction, 150_000)
+            .map_err(CommandError::InvalidParams)?;
+        Ok(Leg::Arc { geometry, reverse: false })
+    };
+
+    // Adjacent line-arc recrossing on member A: line (-10, 4) -> (3, 4) meets CW arc centered at
+    // (0, 0) from (3, 4) to (0, -5) at their joint (3, 4) and again at (-3, 4).
+    let line_arc_a = [
+        line((-10_000_000, 4_000_000), (3_000_000, 4_000_000)),
+        make_arc((0, 0), (3_000_000, 4_000_000), (0, -5_000_000), Direction::Clockwise)?,
+    ];
+    let straight_b = [line((-10_000_000, 10_000_000), (10_000_000, 10_000_000))];
+    assert!(run(outer_sides(&line_arc_a, &straight_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&line_arc_a, &straight_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&straight_b, &line_arc_a, &canceled)).is_err());
+
+    // Adjacent arc-arc recrossing on member A: both CCW arcs share (-3, 4) and cross again at (3, 4).
+    let arc_arc_a = [
+        make_arc((0, 8_000_000), (5_000_000, 8_000_000), (-3_000_000, 4_000_000), Direction::Counterclockwise)?,
+        make_arc((0, 0), (-3_000_000, 4_000_000), (5_000_000, 0), Direction::Counterclockwise)?,
+    ];
+    let vertical_b = [line((10_000_000, 8_000_000), (10_000_000, 0))];
+    assert!(run(outer_sides(&arc_arc_a, &vertical_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&arc_arc_a, &vertical_b, &canceled)).is_err());
+
+    // Closing link recrossing an adjacent arc at the end joint (`j == i + 1`).
+    let end_link_a = [
+        line((10_000_000, 4_000_000), (3_000_000, 4_000_000)),
+        make_arc((0, 0), (3_000_000, 4_000_000), (4_000_000, 3_000_000), Direction::Clockwise)?,
+    ];
+    let end_link_b = [line((10_000_000, -10_000_000), (3_000_000, -10_000_000))];
+    assert!(run(outer_sides(&end_link_a, &end_link_b, &canceled)).is_err());
+
+    // Closing link recrossing an adjacent arc at the wrap-around start joint (`i == 0, j == last`).
+    let start_link_a = [
+        make_arc((0, 0), (4_000_000, 3_000_000), (3_000_000, 4_000_000), Direction::Counterclockwise)?,
+        line((3_000_000, 4_000_000), (10_000_000, 4_000_000)),
+    ];
+    let start_link_b = [line((3_000_000, -10_000_000), (10_000_000, -10_000_000))];
+    assert!(run(outer_sides(&start_link_a, &start_link_b, &canceled)).is_err());
+
+    // Direct adjacent contact predicates: fold-backs and concentric overlaps reject; smooth and sharp corners pass.
+    assert!(adjacent_touches(line((0, 0), (5_000_000, 0)), line((5_000_000, 0), (2_000_000, 0))));
+    assert!(!adjacent_touches(line((0, 0), (5_000_000, 0)), line((5_000_000, 0), (10_000_000, 0))));
+    assert!(!adjacent_touches(line((0, 0), (5_000_000, 0)), line((5_000_000, 0), (5_000_000, 5_000_000))));
+
+    let q1_cw = make_arc((0, 0), (5_000_000, 0), (0, 5_000_000), Direction::Clockwise)?;
+    let q1_ccw = make_arc((0, 0), (0, 5_000_000), (5_000_000, 0), Direction::Counterclockwise)?;
+    assert!(adjacent_touches(q1_cw, q1_ccw));
+    let q2_cw = make_arc((0, 0), (0, 5_000_000), (-5_000_000, 0), Direction::Clockwise)?;
+    assert!(!adjacent_touches(q1_cw, q2_cw));
+    let wrap_cw = make_arc((0, 0), (0, 5_000_000), (3_000_000, 4_000_000), Direction::Clockwise)?;
+    assert!(adjacent_touches(q1_cw, wrap_cw));
+
+    // Smooth tangent line-arc continuation and S-curve arc-arc continuation remain valid.
+    let smooth_a = [
+        line((0, 0), (4_000_000, 0)),
+        make_arc((4_000_000, 4_000_000), (4_000_000, 0), (8_000_000, 4_000_000), Direction::Clockwise)?,
+        make_arc((12_000_000, 4_000_000), (8_000_000, 4_000_000), (12_000_000, 8_000_000), Direction::Counterclockwise)?,
+        line((12_000_000, 8_000_000), (16_000_000, 8_000_000)),
+    ];
+    let smooth_b = [
+        line((0, 1_000_000), (4_000_000, 1_000_000)),
+        make_arc((4_000_000, 4_000_000), (4_000_000, 1_000_000), (7_000_000, 4_000_000), Direction::Clockwise)?,
+        make_arc((12_000_000, 4_000_000), (7_000_000, 4_000_000), (12_000_000, 9_000_000), Direction::Counterclockwise)?,
+        line((12_000_000, 9_000_000), (16_000_000, 9_000_000)),
+    ];
+    assert_eq!(run(outer_sides(&smooth_a, &smooth_b, &canceled))?, (-1.0, 1.0));
     Ok(())
 }
