@@ -580,7 +580,7 @@ impl PcbApp {
         self.views.sync(&self.session);
         self.select(Selection::default());
         self.message = None;
-        self.placement_notice = None;
+        self.clear_active_placement_notice();
         self.views.active.schematic.tool = Some(Tool::NoConnect { revision: self.session.revision() });
     }
 

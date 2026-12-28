@@ -575,7 +575,7 @@ impl PcbApp {
             }
         }
         if let Some(unit) = place_unit {
-            self.placement_notice = None;
+            self.clear_active_placement_notice();
             self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                 definition: edit.definition.clone(),
                 unit,

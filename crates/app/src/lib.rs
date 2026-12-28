@@ -1285,6 +1285,13 @@ impl PcbApp {
         }
     }
 
+    /// Clear a placement advisory only when it belongs to the currently active view.
+    pub(super) fn clear_active_placement_notice(&mut self) {
+        if self.placement_notice.as_ref().is_some_and(|(_, view, _)| *view == self.views.active.id()) {
+            self.placement_notice = None;
+        }
+    }
+
     /// Start a symbol preview at the current project revision.
     fn begin_placement(&mut self, definition: Arc<SymbolDefinition>) {
         if self.views.active.workspace != Workspace::Schematic {
@@ -1292,7 +1299,7 @@ impl PcbApp {
         }
         self.views.sync(&self.session);
         self.message = None;
-        self.placement_notice = None;
+        self.clear_active_placement_notice();
         self.views.active.schematic.tool = Some(Tool::PlaceSymbol {
             unit: definition.unit_id().to_owned(),
             component: None,
@@ -1322,7 +1329,7 @@ impl PcbApp {
         }
         self.views.sync(&self.session);
         self.message = None;
-        self.placement_notice = None;
+        self.clear_active_placement_notice();
         self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
         self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: None });
     }
@@ -1622,7 +1629,7 @@ impl PcbApp {
                 if let Some(symbol) =
                     self.views.active.snapshot(&self.session).and_then(|project| project.symbols().iter().find(|symbol| symbol.id() == id).cloned())
                 {
-                    self.placement_notice = None;
+                    self.clear_active_placement_notice();
                     self.views.active.schematic.tool = Some(Tool::Move {
                         symbol: symbol.clone(),
                         turns: 0,
@@ -2630,10 +2637,8 @@ impl PcbApp {
         // Any other schematic tool in the owning view retires a placement advisory, including
         // tools that a canvas drag starts, so ending that tool without an edit does not bring
         // the advisory back.
-        if self.placement_notice.as_ref().is_some_and(|(_, view, _)| *view == self.views.active.id())
-            && self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { component: None, .. }))
-        {
-            self.placement_notice = None;
+        if self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { component: None, .. })) {
+            self.clear_active_placement_notice();
         }
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
         // Show which local copy is open, so two folders/archives of the same project can be told
@@ -3354,7 +3359,7 @@ impl PcbApp {
             (None | Some(Tool::NoConnect { .. }), Click::NoConnect(target, marked)) => self.set_no_connect(source, target, marked),
             (Some(Tool::NoConnect { .. }), Click::CancelNoConnect) => {
                 self.views.active.schematic.tool = None;
-                self.placement_notice = None;
+                self.clear_active_placement_notice();
             }
             (Some(Tool::NoConnect { .. }), Click::InvalidNoConnect) => {
                 self.message = Some("No-connect marks attach to a pin lead or an open wire end.".into())
@@ -3384,7 +3389,7 @@ impl PcbApp {
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
             (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => {
                 self.views.active.schematic.tool = None;
-                self.placement_notice = None;
+                self.clear_active_placement_notice();
             }
             (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation)) => {
                 label.rotation = (rotation + 90) % 360;
@@ -3517,7 +3522,7 @@ impl PcbApp {
                     Some(Tool::Move { symbol, turns: 0, offset, revision: self.session.revision(), disconnect: false, pickup });
             }
             (None, Click::StartBox(drag)) => {
-                self.placement_notice = None;
+                self.clear_active_placement_notice();
                 self.views.active.schematic.tool = Some(Tool::BoxSelect { drag, revision: self.session.revision() });
             }
             (None | Some(Tool::BoxSelect { .. }), Click::SelectItems(items)) => {
@@ -3617,7 +3622,7 @@ impl PcbApp {
             (Some(Tool::Wire { .. }), Click::CancelWire) => {
                 self.views.active.schematic.tool = None;
                 self.message = None;
-                self.placement_notice = None;
+                self.clear_active_placement_notice();
             }
             _ => {}
         }
@@ -3655,7 +3660,7 @@ impl PcbApp {
                 self.views.active.schematic.wire_draft = schematic_canvas::Draft::default();
                 self.views.active.schematic.preview_cache.clear();
                 self.message = None;
-                self.placement_notice = None;
+                self.clear_active_placement_notice();
             }
         }
     }
@@ -4138,10 +4143,10 @@ impl PcbApp {
                     }
                     Some(_) => {
                         self.message = None;
-                        self.placement_notice = None;
+                        self.clear_active_placement_notice();
                     }
                     None => {
-                        self.placement_notice = None;
+                        self.clear_active_placement_notice();
                         self.select(Selection::default());
                     }
                 }

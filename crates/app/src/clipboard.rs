@@ -360,7 +360,7 @@ impl PcbApp {
                 if special || offers_reuse || placement.fragment.hierarchy_counts().1 > 0 {
                     self.dialog = Dialog::PasteOptions(Box::new(Options { placement, original: false, error: None }));
                     self.message = None;
-                    self.placement_notice = None;
+                    self.clear_active_placement_notice();
                 } else if let Err(error) = self.prepare_schematic_clipboard(&mut placement) {
                     if placement.fragment.has_hierarchy() {
                         self.dialog = Dialog::PasteOptions(Box::new(Options { placement, original: false, error: Some(error) }));
@@ -370,7 +370,7 @@ impl PcbApp {
                 } else {
                     self.views.active.schematic.clipboard.paste = Some(placement);
                     self.message = None;
-                    self.placement_notice = None;
+                    self.clear_active_placement_notice();
                 }
             }
             Err(error) => self.message = Some(error.to_string()),

@@ -1846,7 +1846,7 @@ impl PcbApp {
     /// Route explicit selection through the coordinator with the current follow policy. A new
     /// selection replaces the excluded-objects hint of an earlier click.
     pub(super) fn select(&mut self, selection: Selection) {
-        self.placement_notice = None;
+        self.clear_active_placement_notice();
         self.views.active.schematic.filter_hint = None;
         self.views.active.schematic.selected_leg = None;
         self.views.active.schematic.whole_wire_drag = false;
@@ -2846,7 +2846,7 @@ impl PcbApp {
                 }
                 crate::parts_browser::Pick::Place(placement) => self.begin_template(placement),
                 crate::parts_browser::Pick::Unit { definition, component, unit, value } => {
-                    self.placement_notice = None;
+                    self.clear_active_placement_notice();
                     self.views.active.schematic.tool = Some(crate::schematic_canvas::Tool::PlaceSymbol {
                         definition,
                         component: Some(component),

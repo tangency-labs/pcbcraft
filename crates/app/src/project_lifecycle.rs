@@ -797,7 +797,10 @@ mod tests {
             let detached_host = h.state_mut().views.open_window(main_view).unwrap();
             let detached_view = h.state().views.hosts[&detached_host].focused;
             h.state_mut().views.bind(detached_view);
-            h.state_mut().views.active.schematic.tool = Some(crate::Tool::Wire { revision: rev, start: None });
+            h.state_mut().begin_wire();
+            assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, main_view, notice.clone())));
+            h.state_mut().select(pcbcraft_engine::selection::Selection::default());
+            assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, main_view, notice.clone())));
             h.state_mut().views.bind(main_view);
             h.run();
             assert_eq!(h.state().session.revision(), rev);
