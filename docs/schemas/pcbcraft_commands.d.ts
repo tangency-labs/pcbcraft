@@ -2993,6 +2993,7 @@ export interface CommandSignatures {
       "gerber_layers"?: unknown;
     })));
     "dry_run"?: boolean;
+    "format"?: "zip";
     "placement_columns"?: Array<{
       "field": ("reference" | "value" | "footprint" | "x_mm" | "y_mm" | "rotation_deg" | "side" | "component_id");
       "title"?: string;
@@ -3076,6 +3077,7 @@ export interface CommandSignatures {
     } | {
       "gerber_layers"?: unknown;
     })));
+    "format"?: "zip";
     "recipe"?: string;
     "variant"?: (null | string);
   }): unknown;
