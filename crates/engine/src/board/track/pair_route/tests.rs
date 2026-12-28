@@ -1609,3 +1609,47 @@ fn measure_routes_with_only_a_pair_reports_a_retired_positive_side() {
     let explicit = route_length::measure_routes(&project, &json!({"pair": f.pair, "target": target}));
     assert!(matches!(explicit, Err(CommandError::Unavailable(_))), "{explicit:?}");
 }
+
+/// A fan never joins the coupled run through a stub: on the sensor-node example with its copper
+/// removed and J1 turned round, the start pads sit so close to a sharp first bend that the coupled
+/// start could only move up to a few nanometres before it. The route is either refused as turning
+/// back or has no leg under a micrometre and no turn sharper than 90° (#2106).
+#[test]
+fn a_fan_never_joins_the_coupled_run_through_a_stub() {
+    let mut s = Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../../../examples/sensor-node.pc")).unwrap().project);
+    let tracks: Vec<Uuid> = view(&s).tracks().iter().map(|track| track.id).collect();
+    let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
+    apply(&mut s, "pcb.delete_tracks", json!({"tracks":tracks,"vias":vias}));
+    let pair = new_pair_id().unwrap();
+    // The example's +3V3 and GND nets.
+    apply(
+        &mut s,
+        CREATE_PAIR,
+        json!({"pair":pair,"name":"TP","positive":"55a65a18-d024-4d25-9329-cc3bf6eb9d78","negative":"13d8ea93-042d-4fc7-a973-02a2733f8467"}),
+    );
+    apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":"footprint-142","x_nm":-17 * MM,"y_nm":9 * MM,"rotation":180}));
+    let layer = copper_layers(&s)[0];
+    let request = json!({"pair":pair,"layer":layer,"width_nm":150_000,"gap_nm":300_000,
+        "centerline":[p(-17 * MM, 9 * MM), p(-15 * MM, 11 * MM), p(-9_500_000, 5_500_000)],
+        "start_positive":{"footprint":"footprint-142","pad":"1"},"start_negative":{"footprint":"footprint-142","pad":"2"},"dry_run":true});
+    match route(&mut s, request) {
+        Err(error) => assert!(error.contains("turn back"), "{error}"),
+        Ok(reply) => {
+            for member in ["positive", "negative"] {
+                let track = points(&reply, member);
+                for leg in track.windows(2) {
+                    assert!(
+                        geometry::distance(leg[0], leg[1]) >= 1_000.,
+                        "{member}: a {:.0} nm leg in {track:?}",
+                        geometry::distance(leg[0], leg[1])
+                    );
+                }
+                for corner in track.windows(3) {
+                    let turn = geometry::dot(geometry::direction(corner[0], corner[1]), geometry::direction(corner[1], corner[2]));
+                    assert!(turn >= -1e-9, "{member}: a turn of more than 90° at {:?} in {track:?}", corner[1]);
+                }
+            }
+        }
+    }
+}

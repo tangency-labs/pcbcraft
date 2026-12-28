@@ -285,6 +285,19 @@ pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
     points
 }
 
+/// `track` without its legs shorter than `least_nm` at the ends `(start, end)` names, keeping
+/// at least one leg; the fan at that end then joins the first longer leg's end.
+fn without_stubs(track: &[Point], (start, end): (bool, bool), least_nm: f64) -> Vec<Point> {
+    let (mut first, mut last) = (0, track.len() - 1);
+    while start && last - first > 1 && geometry::distance(track[first], track[first + 1]) < least_nm {
+        first += 1;
+    }
+    while end && last - first > 1 && geometry::distance(track[last - 1], track[last]) < least_nm {
+        last -= 1;
+    }
+    track[first..=last].to_vec()
+}
+
 /// Where a fan may converge, as `start_converge` and `end_converge` name it: next to the pads, or
 /// next to the coupled run.
 pub const PAIR_CONVERGE: [&str; 2] = ["pads", "pair"];
@@ -940,7 +953,11 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
     for (member_index, (member, side)) in members.iter().zip(sides).enumerate() {
         let mut plan = Planned { sections: Vec::with_capacity(sections.len()), points: Vec::new(), coupled_nm: 0., fan_in_nm: 0., fan_out_nm: 0. };
         for (index, section) in sections.iter().enumerate() {
-            let coupled = run(index, side);
+            // Moving the coupled start or end for a pad's fan can leave a leg of a few nanometres
+            // before the next bend. The fan joins the run past it, so the turn-back check sees the
+            // run's real direction and no stub hides a corner sharper than 90°.
+            let at_pads = (index == 0 && section.from_via.is_none(), section.to_via.is_none() && member.end.is_some());
+            let coupled = &without_stubs(run(index, side), at_pads, width_nm as f64);
             let tail = coupled.len() - 1;
             let clear = |points: &[Point]| {
                 Ok(obstacle((view, &query, &outline), rules, (section.layer, member.membership, width_nm as f64 / 2.), points)?.is_none())
