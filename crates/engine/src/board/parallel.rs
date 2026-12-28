@@ -276,9 +276,8 @@ mod tests {
         let expected_fold: Vec<usize> = (0..1_000).collect();
 
         for spawn_limit in [0, 1, 2] {
-            let actual_map = with_spawn_limit(spawn_limit, || {
-                map_chunks(8, 500, 17, |start, end| (start..end).map(|x| x * 3 + 1).collect::<Vec<_>>())
-            });
+            let actual_map =
+                with_spawn_limit(spawn_limit, || map_chunks(8, 500, 17, |start, end| (start..end).map(|x| x * 3 + 1).collect::<Vec<_>>()));
             assert_eq!(actual_map, expected_map, "map_chunks spawn_limit={spawn_limit}");
 
             let buckets = with_spawn_limit(spawn_limit, || {
