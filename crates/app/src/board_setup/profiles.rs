@@ -7,6 +7,7 @@ use pcbcraft_engine::board::{
     silkscreen::Settings,
     stack_exchange::{EXPORT_STACKUP_IPC2581, PREVIEW_STACKUP_IPC2581},
 };
+use uuid::Uuid;
 
 /// File actions capture or stage a profile or IPC-2581 stackup without applying the board draft.
 #[derive(Clone, Copy)]
@@ -22,13 +23,16 @@ pub(super) enum ProfileAction {
 /// Cap per-frame reported-property widgets in the preview card so large accepted files stay responsive.
 pub(super) const MAX_DISPLAYED_REPORTED_PROPERTIES: usize = 50;
 
+/// A layer retired from two different groups accounts for two distinct memberships.
+type PrunedMemberships = BTreeSet<(Uuid, Uuid)>;
+
 /// Session-scoped IPC-2581 preview state for the reviewed setup and reference replacements.
 #[derive(Debug)]
 pub(super) struct IpcPreview {
     pub(super) plan_token: String,
     // Keep the original import baseline separate: refreshing edits must not make them replaceable.
     pub(super) staged_setup: serde_json::Value,
-    imported_pruning: usize,
+    imported_pruning: PrunedMemberships,
     imported_warning_count: usize,
     reviewed_candidate: Option<Box<Candidate>>,
     pub(super) replacement_params: serde_json::Value,
@@ -369,22 +373,37 @@ impl Edit {
     }
 }
 
-/// Return pruned membership count, affected object count, Apply permission and refusal message.
-/// Missing lists count as zero. If permission is missing, allow only when there is no refusal
+/// Return pruned (group, layer) IDs, affected object count, Apply permission and refusal message.
+/// Missing lists mean no entries. If permission is missing, allow only when there is no refusal
 /// message. A blocked review without a message gets a generic reason; otherwise it stays absent.
-pub(super) fn parse_board_setup_preview(board_preview: Option<&serde_json::Value>) -> (usize, usize, bool, Option<String>) {
+pub(super) fn parse_board_setup_preview(board_preview: Option<&serde_json::Value>) -> (PrunedMemberships, usize, bool, Option<String>) {
     let changes = board_preview.and_then(|p| p.get("changes"));
-    let pruned_membership_count = changes
-        .and_then(|c| c.get("pruned_group_memberships"))
-        .and_then(serde_json::Value::as_array)
-        .map_or(0, |groups| groups.iter().filter_map(|group| group.get("layers").and_then(serde_json::Value::as_array)).map(Vec::len).sum());
+    let mut pruned = PrunedMemberships::new();
+    let groups = changes.and_then(|c| c.get("pruned_group_memberships")).and_then(serde_json::Value::as_array);
+    for entry in groups.into_iter().flatten() {
+        let Some(group) = entry["group"].as_str().and_then(|s| Uuid::parse_str(s).ok()) else { continue };
+        for layer in entry["layers"].as_array().into_iter().flatten() {
+            if let Some(id) = layer.as_str().and_then(|s| Uuid::parse_str(s).ok()) {
+                pruned.insert((group, id));
+            }
+        }
+    }
     let affected_object_count = changes.and_then(|c| c.get("affected_objects")).and_then(serde_json::Value::as_array).map_or(0, Vec::len);
     let parsed_refusal =
         board_preview.and_then(|p| p.get("refusal")).and_then(|r| r.get("message")).and_then(serde_json::Value::as_str).map(str::to_owned);
     let can_apply = board_preview.and_then(|p| p.get("can_apply")).and_then(serde_json::Value::as_bool).unwrap_or(parsed_refusal.is_none());
     let refusal =
         if can_apply { parsed_refusal } else { parsed_refusal.or_else(|| Some("This IPC-2581 stackup cannot be applied as staged.".into())) };
-    (pruned_membership_count, affected_object_count, can_apply, refusal)
+    (pruned, affected_object_count, can_apply, refusal)
+}
+
+/// Ordinary preview sees an already normalized draft. Carry forward imported removals only
+/// for surviving groups and still-retired copper, counting overlaps with fresh evidence once.
+pub(super) fn refreshed_pruning_count(setup: &BoardSetup, imported: &PrunedMemberships, mut current: PrunedMemberships) -> usize {
+    let groups: BTreeSet<_> = setup.stackup().layer_groups.iter().map(|g| g.id).collect();
+    let copper: BTreeSet<_> = setup.copper_stack().map(|c| c.layer).collect();
+    current.extend(imported.iter().filter(|(group, layer)| groups.contains(group) && !copper.contains(layer)).copied());
+    current.len()
 }
 
 /// Invite adoption only for an applicable review; otherwise direct the user to the refusal or Discard.
@@ -445,7 +464,6 @@ impl PcbApp {
         let replacement_params = edit.ipc_replacements()?;
         let mut params = replacement_params.clone();
         params["setup"] = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
-        let unchanged = params["setup"] == preview.staged_setup;
         if setup.stackup().layer_groups.is_empty() {
             params["setup"]["stackup"]["layer_groups"] = json!([]);
         }
@@ -460,7 +478,7 @@ impl PcbApp {
         let (pruned, affected, can_apply, refusal) = parse_board_setup_preview(Some(board_preview));
         preview.reviewed_candidate = Some(Box::new(edit.candidate.clone()));
         preview.replacement_params = replacement_params;
-        preview.pruned_membership_count = if unchanged { preview.imported_pruning.max(pruned) } else { pruned };
+        preview.pruned_membership_count = refreshed_pruning_count(&setup, &preview.imported_pruning, pruned);
         preview.affected_object_count = affected;
         preview.can_apply = can_apply;
         preview.refusal = refusal;
@@ -543,7 +561,8 @@ impl PcbApp {
                                     .and_then(serde_json::Value::as_array)
                                     .map(|items| items.iter().map(format_reported_property).collect())
                                     .unwrap_or_default();
-                                let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
+                                let (imported_pruning, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
+                                let pruned_membership_count = imported_pruning.len();
                                 edit.candidate = Candidate::new(setup, edit.unit);
                                 let imported_warning_count = warnings.len();
                                 #[cfg(not(target_arch = "wasm32"))]
@@ -558,7 +577,7 @@ impl PcbApp {
                                     plan_token,
                                     staged_setup: setup_value,
                                     imported_warning_count,
-                                    imported_pruning: pruned_membership_count,
+                                    imported_pruning,
                                     reviewed_candidate: Some(Box::new(edit.candidate.clone())),
                                     replacement_params: json!({}),
                                     warnings,

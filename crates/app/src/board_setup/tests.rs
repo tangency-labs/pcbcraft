@@ -1329,6 +1329,61 @@ fn ipc2581_export_disables_until_draft_changes_are_applied_or_discarded() {
     click(&mut h, "Cancel");
 }
 
+/// Retire the first two inner copper layers and their preceding dielectrics from the six-layer export.
+fn retire_inner_pair(xml: &mut String) {
+    let start = xml.match_indices("<StackupLayer ").nth(1).unwrap().0;
+    let end = xml.match_indices("<StackupLayer ").nth(5).unwrap().0;
+    xml.replace_range(start..end, "");
+}
+
+/// The normalized draft no longer contains the retired member. A thickness edit must not
+/// hide its removal, and one Undo must restore the saved group along with the stack.
+#[test]
+fn ipc2581_refresh_keeps_group_warning_after_thickness_edit() {
+    let (mut h, mut xml) = exportable_ipc_harness(1200.);
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    let copper: Vec<_> = setup.copper_stack().map(|c| c.layer).collect();
+    let (top, inner, second_inner) = (copper[0], copper[1], copper[2]);
+    let group = UserLayerGroup::new().unwrap().id;
+    let mut grouped = json!(setup);
+    grouped["stackup"]["layer_groups"] = json!([{"id": group, "name": "Signals", "layers": [top, inner]}]);
+    let rev = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"setup": grouped, "expected_revision": rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    retire_inner_pair(&mut xml);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    h.state_mut().deliver_ipc2581_import_for_test(xml);
+    h.run();
+    let warning = "1 layer-group membership will be pruned on Apply.";
+    h.get_by_label(warning);
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    assert_eq!(edit.candidate.groups[0].layers, [top]);
+    // The same pair in both reports counts once. A new pair counts separately; a deleted
+    // group and a layer present in the draft do not carry over from an earlier report.
+    let deleted = UserLayerGroup::new().unwrap().id;
+    let imported = BTreeSet::from([(group, inner), (group, top), (deleted, inner)]);
+    let fresh = BTreeSet::from([(group, second_inner)]);
+    assert_eq!(profiles::refreshed_pruning_count(&edit.candidate.setup, &imported, fresh), 2);
+    let overlap = BTreeSet::from([(group, inner), (group, second_inner)]);
+    assert_eq!(profiles::refreshed_pruning_count(&edit.candidate.setup, &imported, overlap), 2);
+    edit.candidate.finished.text = "1.7 mm".into();
+    h.run();
+    click(&mut h, "Refresh IPC-2581 preview");
+    h.get_by_label("Group updates");
+    h.get_by_label(warning);
+    assert!(h.state().session.board_setup_preview().unwrap().can_apply);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    let stack = h.state().session.project().unwrap().board_setup().unwrap().stackup();
+    assert_eq!(stack.finished_thickness_nm, Some(1_700_000));
+    assert_eq!(stack.layer_groups[0].id, group);
+    assert_eq!(stack.layer_groups[0].layers, [top]);
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// An unapplicable IPC-2581 preview (removing an occupied copper layer) surfaces the preview
 /// refusal, affected object count and pruned layer-group membership count immediately, disables
 /// Apply while unchanged, and never tells the user to click Apply to adopt.
@@ -1357,19 +1412,7 @@ fn ipc2581_preview_surfaces_refusal_and_affected_objects_before_apply() {
         }),
     );
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    let ranges: Vec<_> = xml
-        .match_indices("<StackupLayer ")
-        .skip(1)
-        .take(4)
-        .map(|(start, _)| {
-            let close = "</StackupLayer>";
-            start..(start + xml[start..].find(close).unwrap() + close.len())
-        })
-        .collect();
-    assert_eq!(ranges.len(), 4);
-    for range in ranges.into_iter().rev() {
-        xml.replace_range(range, "");
-    }
+    retire_inner_pair(&mut xml);
     let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
     let revision = h.state().session.revision();
     click(&mut h, "Board setup");
@@ -1570,18 +1613,7 @@ fn ipc2581_preview_refreshes_across_owned_rule_saves() {
         }),
     );
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
-    let ranges: Vec<_> = xml
-        .match_indices("<StackupLayer ")
-        .skip(1)
-        .take(4)
-        .map(|(start, _)| {
-            let close = "</StackupLayer>";
-            start..(start + xml[start..].find(close).unwrap() + close.len())
-        })
-        .collect();
-    for range in ranges.into_iter().rev() {
-        xml.replace_range(range, "");
-    }
+    retire_inner_pair(&mut xml);
     click(&mut h, "Board setup");
     page(&mut h, "Profiles");
     let (ticket, send) = h.state_mut().board_profile_files.stand_in();
@@ -1619,29 +1651,29 @@ fn ipc2581_preview_refreshes_across_owned_rule_saves() {
     click(&mut h, "Cancel");
 }
 
-/// Preview parsing sums pruned copper layer memberships across all groups instead of counting
-/// affected group records.
+/// Preview parsing distinguishes memberships by group and layer UUID, not just group count.
 #[test]
 fn ipc2581_preview_counts_pruned_group_memberships_across_groups() {
+    let [g1, g2, l1, l2] = [1, 2, 3, 4].map(uuid::Uuid::from_u128);
     let none = json!({"can_apply": true, "changes": {"pruned_group_memberships": []}});
-    assert_eq!(profiles::parse_board_setup_preview(Some(&none)).0, 0);
+    assert!(profiles::parse_board_setup_preview(Some(&none)).0.is_empty());
 
-    let one = json!({"can_apply": true, "changes": {"pruned_group_memberships": [{"group": "g1", "layers": ["l1"]}]}});
-    assert_eq!(profiles::parse_board_setup_preview(Some(&one)).0, 1);
+    let one = json!({"can_apply": true, "changes": {"pruned_group_memberships": [{"group": g1, "layers": [l1]}]}});
+    assert_eq!(profiles::parse_board_setup_preview(Some(&one)).0, BTreeSet::from([(g1, l1)]));
 
-    let two_in_one = json!({"can_apply": true, "changes": {"pruned_group_memberships": [{"group": "g1", "layers": ["l1", "l2"]}]}});
-    assert_eq!(profiles::parse_board_setup_preview(Some(&two_in_one)).0, 2);
+    let two_in_one = json!({"can_apply": true, "changes": {"pruned_group_memberships": [{"group": g1, "layers": [l1, l2]}]}});
+    assert_eq!(profiles::parse_board_setup_preview(Some(&two_in_one)).0, BTreeSet::from([(g1, l1), (g1, l2)]));
 
     let multi_group = json!({
         "can_apply": true,
         "changes": {
             "pruned_group_memberships": [
-                {"group": "g1", "layers": ["l1", "l2"]},
-                {"group": "g2", "layers": ["l2"]}
+                {"group": g1, "layers": [l1, l2]},
+                {"group": g2, "layers": [l2]}
             ]
         }
     });
-    assert_eq!(profiles::parse_board_setup_preview(Some(&multi_group)).0, 3);
+    assert_eq!(profiles::parse_board_setup_preview(Some(&multi_group)).0, BTreeSet::from([(g1, l1), (g1, l2), (g2, l2)]));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
