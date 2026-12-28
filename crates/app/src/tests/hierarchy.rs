@@ -912,7 +912,8 @@ fn r_x_and_y_turn_a_hovered_or_selected_hierarchical_label() {
     assert_eq!(label_pose(&h, id), (Right, "DATA".into(), engine::Direction::Input, origin));
 
     // Selected, with the pointer away from it.
-    point_click(&mut h, screen(&h, Point { x_nm: 3 * grid, y_nm: 0 }));
+    let at = screen(&h, Point { x_nm: 3 * grid, y_nm: 0 });
+    point_click(&mut h, at);
     assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, id)));
     h.hover_at(screen(&h, Point { x_nm: 0, y_nm: 8 * grid }));
     h.run();
@@ -966,7 +967,8 @@ fn x_and_y_move_a_sheet_pin_to_the_opposite_edge_and_r_explains() {
     assert_eq!(pin_pose(&h, pin), (left, PinEdge::Left));
 
     // Selected, with the pointer away: Y and R change nothing and say why; X takes it back.
-    point_click(&mut h, screen(&h, Point { x_nm: 3 * grid / 2, y_nm: 4 * grid }));
+    let at = screen(&h, Point { x_nm: 3 * grid / 2, y_nm: 4 * grid });
+    point_click(&mut h, at);
     assert_eq!(h.state().views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::SheetPin, pin)));
     h.hover_at(screen(&h, Point { x_nm: 30 * grid, y_nm: 20 * grid }));
     h.run();
