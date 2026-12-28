@@ -143,7 +143,7 @@ fn unknown_orientation_is_refused_without_a_change() {
         (ADD_LABEL, json!({"sheet":child.id(),"name":"MORE","direction":"input","x_nm":0,"y_nm":2 * schematic::GRID_NM})),
         (EDIT_LABEL, json!({"sheet":child.id(),"id":id,"name":"DATA","direction":"input","x_nm":0,"y_nm":0})),
     ] {
-        for orientation in [json!("north"), json!("Left"), json!(90), json!(true)] {
+        for orientation in [json!("north"), json!("Left"), json!(90), json!(true), json!({"left": null})] {
             params["orientation"] = orientation.clone();
             params["expected_revision"] = json!(revision);
             let error = s.apply(command, &params).unwrap_err();

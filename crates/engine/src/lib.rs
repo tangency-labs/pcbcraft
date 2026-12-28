@@ -3420,7 +3420,7 @@ const DIRECTION: Param = Param { required: true, name: "direction", summary: "Hi
 const LABEL_ORIENTATION: Param = Param {
     required: false,
     name: "orientation",
-    summary: "Way the label extends from its wire anchor: right, down, left or up. Omitted, add faces output and tri_state labels right and others left; edit keeps the current orientation",
+    summary: "Way the label extends from its wire anchor: right, down, left or up. Omitted, add faces output and tri_state labels right and others left; edit keeps an explicitly set orientation, otherwise the facing follows the new direction",
     kind: ParamKind::LabelOrientation,
 };
 const CLIPBOARD_OBJECTS: Param = Param {

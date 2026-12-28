@@ -43,8 +43,9 @@ On the child sheet, output and tri-state labels face right from their anchor and
 other labels face left. `schematic.add_hierarchical_label` and
 `schematic.edit_hierarchical_label` take an optional `orientation` of `right`,
 `down`, `left` or `up` to choose another way, for example to keep the name off a
-wire coming from the left. Without it, add uses the direction's facing and edit
-keeps the label's current one; another value is refused with `invalid_params`.
+wire coming from the left. Without it, add uses the direction's facing; edit keeps
+a facing that was set explicitly, while a label without one follows its direction, so
+changing the direction can turn it; another value is refused with `invalid_params`.
 Each entry of `hierarchical_labels` in `inspect_project` reports its
 `orientation`. **Analyze → ERC**
 (`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol

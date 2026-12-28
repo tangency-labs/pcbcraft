@@ -114,13 +114,15 @@ pub fn default_orientation(direction: Direction) -> schematic::PinOrientation {
 /// gives `None`; any other value must be `right`, `down`, `left` or `up`.
 ///
 /// # Errors
-/// Returns `InvalidParams` for an unknown value.
+/// Returns `InvalidParams` for an unknown string or any value that isn't a string.
 fn orientation_param(params: &Value) -> Result<Option<schematic::PinOrientation>, CommandError> {
     match params.get("orientation") {
         None | Some(Value::Null) => Ok(None),
-        Some(value) => serde_json::from_value(value.clone())
+        // Only plain strings: serde would also accept the tagged form `{"left": null}`.
+        Some(value) if value.is_string() => serde_json::from_value(value.clone())
             .map(Some)
             .map_err(|_| CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
+        Some(_) => Err(CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
     }
 }
 
