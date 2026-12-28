@@ -1533,7 +1533,9 @@ impl BoardView<'_> {
     }
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
-    /// the snapshot's `board_intent_memberships`, captured once by the caller. When
+    /// the snapshot's `board_intent_memberships`, captured once by the caller. An island is a
+    /// short when it joins two of: distinct intended nets, and pads of distinct pins that have
+    /// no net (each such pin counts on its own; pads without a pin do not count). When
     /// `include_jumpers` is true (full DRC), also reports internal footprint jumper groups whose
     /// pads span distinct intended nets.
     fn collect_shorts<'a>(
@@ -1575,19 +1577,29 @@ impl BoardView<'_> {
             .collect();
         for island in members {
             let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
+            // Pads of pins without a net, by pin: each is apart from every other net and pin,
+            // so copper joining one to anything else connects what the schematic keeps apart.
+            let mut netless = BTreeMap::<TerminalKey, String>::new();
             for &node in island {
-                if let Some(net) = intrinsic[node] {
-                    let terminals = nets.entry(net).or_default();
-                    if let Some(Some(terminal)) = memberships.get(node) {
-                        terminals.push(terminal.clone());
+                match (intrinsic[node], memberships.get(node)) {
+                    (Some(net), terminal) => {
+                        let terminals = nets.entry(net).or_default();
+                        if let Some(Some(terminal)) = terminal {
+                            terminals.push(terminal.clone());
+                        }
                     }
+                    (None, Some(Some(terminal))) => {
+                        netless.entry(terminal.clone()).or_insert_with(|| item_info(node).0);
+                    }
+                    (None, _) => {}
                 }
             }
-            if nets.len() < 2 {
+            if nets.len() + netless.len() < 2 {
                 continue;
             }
             let nets = short_nets(nets);
-            let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            let mut names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            names.extend(netless.values().map(|pad| format!("pad {pad} (no net)")));
             let at = island.first().map(|&node| item_info(node).1);
             let mut names_of_items: Vec<_> = island.iter().map(|&node| item_info(node).0).collect();
             names_of_items.sort();
@@ -1595,7 +1607,11 @@ impl BoardView<'_> {
                 found.push(Violation {
                     origin: Origin::Standard,
                     kind: Kind::Short,
-                    message: format!("Copper island connects intended nets {}", names.join(", ")),
+                    message: if netless.is_empty() {
+                        format!("Copper island connects intended nets {}", names.join(", "))
+                    } else {
+                        format!("Copper island connects {}, which the schematic keeps apart", names.join(", "))
+                    },
                     at,
                     items: names_of_items,
                     clearance: None,

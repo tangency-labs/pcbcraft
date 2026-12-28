@@ -18,10 +18,13 @@ pub mod replace_text;
 pub mod sheet_inspect;
 pub mod source;
 mod swap_groups;
+pub mod swap_units;
 pub use pins::{PinAppearance, PinOrientation, PinStyle};
 pub use swap_groups::{GateMember, SwapGroups};
 #[cfg(test)]
 mod swap_groups_tests;
+#[cfg(test)]
+mod swap_units_tests;
 
 pub use wiring::{Connectivity, PinNumber, Terminal, Wire, WireEndpoint, orthogonal_path};
 

@@ -141,6 +141,24 @@ fn finding_key(rule: &str, target: &Target) -> String {
     format!("{rule}/{}/{}", target.part, target.terminal)
 }
 
+/// Move accepted open-pin findings of `part` with their drawn pins when `pins` renumbers them.
+/// The recorded circuit stays, so a waiver counts as stale if the new pin has another name or
+/// type. The list keeps its finding order.
+pub(crate) fn follow_open_pins(accepted: &mut Arc<Vec<waivers::Waiver>>, part: &str, pins: &BTreeMap<String, String>) {
+    let key = |terminal: &str| finding_key("unconnected_pin", &Target { part: part.to_owned(), terminal: terminal.to_owned() });
+    let keys: BTreeMap<_, _> = pins.iter().map(|(from, to)| (key(from), key(to))).collect();
+    if !accepted.iter().any(|waiver| waiver.finding.sheet.is_none() && keys.contains_key(&waiver.finding.key)) {
+        return;
+    }
+    let accepted = Arc::make_mut(accepted);
+    for waiver in accepted.iter_mut().filter(|waiver| waiver.finding.sheet.is_none()) {
+        if let Some(to) = keys.get(&waiver.finding.key) {
+            waiver.finding.key.clone_from(to);
+        }
+    }
+    accepted.sort_by(|a, b| a.finding.cmp(&b.finding));
+}
+
 /// Describe one rule's finding on one terminal.
 fn finding(rule: &'static str, target: &Target, appearances: Vec<Appearance>) -> Finding {
     Finding { key: finding_key(rule, target), rule, severity: severity(rule), target: target.clone(), appearances }

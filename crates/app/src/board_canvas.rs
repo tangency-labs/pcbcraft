@@ -1009,7 +1009,7 @@ pub(super) fn show(
         dim_inactive,
         highlighted: pour_highlight.map(|key| (key.zone, key.layer)),
     };
-    crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
+    let mut pour_warnings = crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(false));
     // A transform committed in this frame is painted at its new pose. The engine applies it after
     // this pass, so painting the stored pose here would make the footprint spring back for a frame.
     // Tracks on its pads are painted where the move carries them.
@@ -1094,7 +1094,7 @@ pub(super) fn show(
             &mut pad_outlines,
             &mut track_labels,
         );
-        crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true));
+        pour_warnings.extend(crate::board_fills::paint(&context, rect, camera, project, &state.hidden_layers, appearance, palette, fill_pass(true)));
     }
     crate::board_drawing::paint(
         &context,
@@ -1566,6 +1566,7 @@ pub(super) fn show(
     crate::decoupling_ties::paint(&p, rect, camera, unit, project.decoupling_shown(footprints, &state.selection, shown_at));
     crate::board_measure::paint(ui, rect, camera, project, &state.measure, unit);
     crate::board_dimension::paint(ui, rect, camera, &state.dimension);
+    crate::board_fills::legend(&p, rect, &pour_warnings);
     if footprints.is_empty()
         && project.zones().is_empty()
         && project.drawings().is_empty()

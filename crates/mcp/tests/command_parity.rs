@@ -774,10 +774,12 @@ fn rule_set_cases(coverage: &mut Coverage) {
     seed(&mut s, "rules.create", json!({"definition":definition}));
     let values = s.inspect()["project"]["boards"][0]["rules"]["effective"]["values"].clone();
     seed(&mut s, "pcb.set_rules", json!({"board":board,"rules":values}));
-    let mut document = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
+    let original = s.execute("rules.export_set", &json!({"board":board})).unwrap()["rule_set"].clone();
+    let mut document = original.clone();
     document["board"]["values"]["clearance_nm"] = json!(values["clearance_nm"].as_i64().unwrap() + 50_000);
     document["net_classes"][0]["name"] = json!("Main power");
     let request = json!({"board":board,"document":document});
+    let diff_request = json!({"before":original,"after":document});
     // The acceptance code belongs to one opening of the snapshot; every pair opens it the same way.
     let mut reviewer = Session::default();
     reviewer.open_snapshot(s.snapshot().unwrap());
@@ -791,6 +793,7 @@ fn rule_set_cases(coverage: &mut Coverage) {
             ("rules.export_set", Payload("rule_set"), json!({"board":board})),
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
+            ("rules.diff", Payload("entries"), diff_request),
         ],
     );
 }
@@ -1111,6 +1114,7 @@ fn board_cases(coverage: &mut Coverage) {
             ("pcb.set_drawing", Edit, json!({"drawing":drawing,"points":[a,b,c],"closed":true,"expected_revision":null})),
             ("pcb.set_footprint_reference_offset", Edit, json!({"footprint":footprint,"offset":{"x_nm":500_000,"y_nm":0},"expected_revision":null})),
             ("pcb.set_footprint_reference_text", Edit, json!({"footprint":footprint,"appearance":{"visible":false},"expected_revision":null})),
+            ("pcb.set_footprint_reference_settings", Edit, json!({"footprints":[footprint],"set":{"height_nm":800_000},"expected_revision":null})),
             (
                 "pcb.set_footprint_transform",
                 EditWith(&["dragged_tracks", "courtyard_overlaps"]),
@@ -1125,6 +1129,11 @@ fn board_cases(coverage: &mut Coverage) {
                 "pcb.set_placement_origin",
                 Edit,
                 json!({"board":board,"origin":{"kind":"point","x_nm":1_000_000,"y_nm":1_000_000},"expected_revision":null}),
+            ),
+            (
+                "pcb.set_property",
+                Payload("set_property"),
+                json!({"ids":[track],"property":"width_nm","value":300_000,"dry_run":true,"expected_revision":null}),
             ),
             ("pcb.set_rules", Edit, json!({"board":board,"rules":null,"expected_revision":null})),
             (
@@ -1241,7 +1250,7 @@ fn placement_cases(coverage: &mut Coverage) {
             ("pcb.assign_footprint", Edit, assignment.clone()),
             (
                 "pcb.place_footprint",
-                Edit,
+                EditWith(&["courtyard_overlaps"]),
                 json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":null}),
             ),
         ],
@@ -1253,8 +1262,16 @@ fn placement_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
-            ("pcb.place_assigned_footprint", Edit, json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":null})),
-            ("pcb.place_assigned_footprints", Edit, json!({"components":[component,other],"x_nm":0,"y_nm":0,"expected_revision":null})),
+            (
+                "pcb.place_assigned_footprint",
+                EditWith(&["courtyard_overlaps"]),
+                json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":null}),
+            ),
+            (
+                "pcb.place_assigned_footprints",
+                EditWith(&["courtyard_overlaps"]),
+                json!({"components":[component,other],"x_nm":0,"y_nm":0,"expected_revision":null}),
+            ),
         ],
     );
     seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":0,"y_nm":0}));
@@ -1698,6 +1715,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
         &["pcb.copy_zone", "pcb.delete_zones", "pcb.merge_zones", "pcb.set_zone", "pcb.split_zone", "pcb.subtract_from_zone"],
     ),
     ("no authored differential pair in the board fixture; crates/mcp/src/tests.rs compares a pair route over both dispatchers", &["pcb.route_pair"]),
+    ("no symbol with swap groups in the board fixture; board::swap_proposal::tests checks the read-only report", &["pcb.propose_swaps"]),
     (
         "no authored differential pair in the board fixture; crates/app/src/live_control.rs deferred_tune_pair_length_previews_and_applies_like_the_direct_command checks live preview and apply parity on a routed pair",
         &["pcb.tune_pair_length"],
@@ -1812,6 +1830,7 @@ const EXCLUSIONS: &[(&str, &[&str])] = &[
             "schematic.set_rating_rules",
             "schematic.set_text",
             "schematic.split_sheet",
+            "schematic.swap_units",
         ],
     ),
 ];
@@ -1879,10 +1898,9 @@ fn command_parity_stale_edit_preserves_state() {
     assert_eq!(before, pair.inspect());
 }
 
-/// Headless and live dispatchers expose the same `pcb.export_fabrication` variant contract and
-/// return identical outputs and refusals for Base, named variants, and unknown variant IDs.
-#[test]
-fn command_parity_export_fabrication_variant() {
+/// A two-layer board with a closed outline, a placement origin, one placed 0402 resistor and
+/// a variant that leaves it unfitted. Returns the session, the board ID and the variant ID.
+fn export_fixture() -> (Session, Value, &'static str) {
     let mut s = Session::default();
     s.execute("project.new", &json!({"create_board":true})).unwrap();
     let state = seed(&mut s, "pcb.initialize_board_setup", json!({"copper_layers":2}));
@@ -1908,7 +1926,60 @@ fn command_parity_export_fabrication_variant() {
     let variant = "01234567-89ab-4cde-8fab-012345678901";
     seed(&mut s, "project.create_variant", json!({"variant":variant,"name":"Unfitted"}));
     seed(&mut s, "project.set_variant_population", json!({"variant":variant,"population":{component.as_str().unwrap():false}}));
+    (s, board, variant)
+}
 
+/// `format: "zip"` gives the same reply through the headless and the live dispatcher for both
+/// export commands, for Base and for a variant: the bytes and the name of the archive the
+/// desktop app saves, as base64. A call without `format` keeps its file list, other formats
+/// and a dry run are refused alike, and no call edits the project.
+#[test]
+fn command_parity_export_zip_archives() {
+    use base64::Engine as _;
+    let (s, board, variant) = export_fixture();
+    let project = s.project().unwrap();
+    let mut pair = Pair::open(&s);
+    let before = pair.inspect();
+    for (command, key) in [("pcb.export_fabrication", "fabrication"), ("pcb.export_assembly", "assembly")] {
+        let plain = pair.same_reply("engine.execute", json!({"command":command,"params":{"board":board},"inspect":false}));
+        assert!(plain[key]["files"].is_array() && plain[key].get("file").is_none(), "{plain}");
+        for build in [Value::Null, json!(variant)] {
+            let params = json!({"board":board,"variant":build});
+            let mut zipped = params.clone();
+            zipped["format"] = json!("zip");
+            let reply = pair.same_reply("engine.execute", json!({"command":command,"params":zipped,"inspect":false}));
+            assert_eq!(reply["revision"], plain["revision"]);
+            let file = &reply[key]["file"];
+            assert_eq!(file["encoding"], "base64", "{reply}");
+            let bytes = base64::engine::general_purpose::STANDARD.decode(file["contents"].as_str().unwrap()).unwrap();
+            let chosen = project.assembly_variants().iter().find(|saved| build == json!(saved.id));
+            let (name, saved) = if key == "fabrication" {
+                (engine::board::fabrication::archive_name(&project.name), s.export_fabrication_archive(&params))
+            } else {
+                (engine::board::assembly::archive_name(project, chosen), s.export_assembly_archive(&params))
+            };
+            assert_eq!(file["name"], name);
+            assert_eq!(bytes, saved.unwrap().bytes(), "{command} {build}");
+        }
+        let mut refused = vec![json!({"board":board,"format":"tar"})];
+        if key == "assembly" {
+            refused.push(json!({"board":board,"format":"zip","dry_run":true}));
+        }
+        for params in refused {
+            let (headless, live) = pair.call("engine.execute", json!({"command":command,"params":params,"inspect":false}));
+            let headless = headless.unwrap_err();
+            assert_eq!(headless, live.unwrap_err());
+            assert_eq!(headless.code(), ErrorCode::InvalidParams.as_str());
+        }
+    }
+    assert_eq!(before, pair.inspect());
+}
+
+/// Headless and live dispatchers expose the same `pcb.export_fabrication` variant contract and
+/// return identical outputs and refusals for Base, named variants, and unknown variant IDs.
+#[test]
+fn command_parity_export_fabrication_variant() {
+    let (s, board, variant) = export_fixture();
     let mut pair = Pair::open(&s);
     let (headless_cmds, live_cmds) = pair.replies("engine.commands", &json!({}));
     let find_fab = |list: &Value| list.as_array().unwrap().iter().find(|cmd| cmd["id"] == "pcb.export_fabrication").unwrap().clone();
