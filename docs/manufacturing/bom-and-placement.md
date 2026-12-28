@@ -99,6 +99,12 @@ is listed, with the component's reference and component ID. Attached parts follo
 component's fitted state in the chosen build: when it is not fitted, their rows are marked
 `DNP` and the grouped BOM leaves them out.
 
+Projects with attached BOM-only parts save as `pcbcraft-project/88`, and desktop
+**Recovery snapshots** can record a `/88` state before Save; a `/87` or earlier build
+cannot replay that whole recovery entry (including unrelated unsaved edits). See
+[BOM-only part records](../formats/native-project-storage.md#bom-only-part-records)
+for format compatibility and recovery guidance.
+
 ## Columns
 
 The per-part BOM has `Reference`, `Value`, `Footprint`, `Manufacturer`, `MPN`,

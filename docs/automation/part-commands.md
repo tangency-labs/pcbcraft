@@ -149,6 +149,9 @@ gains one ` (custom field)` suffix. Without the marker these names are literal.
 A custom field named `BOM Only` remains ordinary metadata. Its presence adds
 an empty attachment marker column even when there are no attached parts, so
 comparison can distinguish the field from older files' plain `BOM Only` marker.
+Projects carrying BOM-only parts save under
+[`pcbcraft-project/88`](../formats/native-project-storage.md#bom-only-part-records)
+(and desktop Recovery snapshots can record a `/88` state before Save).
 `footprint` takes the `library`, `definition`, `definition_revision`, `mapping`
 and optional `unconnected_pads` of `pcb.assign_footprint` and follows its rules,
 so changing a placed package still needs a reviewed board update. Reference,

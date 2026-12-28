@@ -149,7 +149,7 @@ a plated drill or slot width limit, `pcbcraft-project/85` while it has no board
 and has [matching groups](matching-groups.md#groups-before-there-is-a-board), `pcbcraft-project/86` while a net or
 net class has a [current or temperature-rise target](#authored-electrical-intent),
 `pcbcraft-project/87` while an output recipe contains a panel, or `pcbcraft-project/88`
-while at least one component has a nonempty `bom_parts` list of BOM-only parts, each with every earlier
+while at least one component has a nonempty `bom_parts` list of [BOM-only parts](#bom-only-part-records), each with every earlier
 record optional. The `/85` `matching_groups` list is required, with one group per line; a board saves
 its groups in its own document instead. The list is optional in `/86`–`/88`, which add no top-level field),
 and `pcbcraft-sheet/10` for each schematic sheet (sheet/11, sheet/12 or sheet/14–sheet/20 for the
@@ -1421,7 +1421,7 @@ so saving a project does not advance the format of an existing pinned footprint.
 
 | File | Format | Contents |
 |---|---|---|
-| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records); `/78` with [page references](../schematic/page-references.md); `/79` with [review comments](../review-comments.md#storage); `/80` with [decoupling ties](../pcb/decoupling.md); `/81` with [voltage rating rules](../schematic/voltage-ratings.md); `/82` with [waived ERC findings](../schematic/erc-waivers.md); `/83` with custom placement columns; `/84` with class drill or slot limits; `/85` with [matching groups and no board](matching-groups.md#groups-before-there-is-a-board); `/86` with [current or temperature-rise targets](#authored-electrical-intent); `/87` with panel recipes; `/88` with BOM-only parts) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
+| `project.json` | `pcbcraft-project/68` (`/69` with assembly variants; `/70` with pinned 3D model records and optional assembly variants; `/71` with simulation source settings; `/72` with a [3D model storage](#3d-model-storage) setting; `/73` for scalar electrical names containing the reserved `${` prefix; `/74` with saved Simulation setups; `/75` with [class thermal settings](net-classes.md#class-thermal-settings); `/76` with [alternate part records](#alternate-part-records); `/78` with [page references](../schematic/page-references.md); `/79` with [review comments](../review-comments.md#storage); `/80` with [decoupling ties](../pcb/decoupling.md); `/81` with [voltage rating rules](../schematic/voltage-ratings.md); `/82` with [waived ERC findings](../schematic/erc-waivers.md); `/83` with custom placement columns; `/84` with class drill or slot limits; `/85` with [matching groups and no board](matching-groups.md#groups-before-there-is-a-board); `/86` with [current or temperature-rise targets](#authored-electrical-intent); `/87` with panel recipes; `/88` with [BOM-only part records](#bom-only-part-records)) | Project UUID, name, numeric allocation watermark, board registration, ordered sheets and components, and optional authored records. Earlier project formats /5–/7, /9, /11–/17, /19–/24, /36, /39, /45, /47, /48, /51, /52, /56, /57 and /60–/63 remain readable. |
 | `simulation.json` | `pcbcraft-project-simulation/1`, required with `pcbcraft-project/74` and with `/75`, `/76` and `/78`–`/88` when their `simulation_setup` is `true` | Authored analysis settings, playback speed and probe placements keyed by sheet UUID. |
 | `variants/<variant-uuid>.json` | `pcbcraft-variant/1` or `/2` | One named assembly variant of the project: its fitted choices, and with `/2` its field overrides and substituted parts. See [assembly variants](#assembly-variants). |
 | `comments/<comment-uuid>.json` | `pcbcraft-comment/1` (accepted only with `pcbcraft-project/79`, and with `/80`–`/88` when their `comments` is `true`) | One [review comment](../review-comments.md#storage) with its replies. `project.json` does not list them. |
@@ -1861,6 +1861,56 @@ the earlier header. Earlier headers refuse the field, and earlier releases repor
 the file as saved by a newer PCBCraft. The diagnostic single-file encoding refuses
 alternates. See [alternate parts](../automation/part-commands.md#alternate-parts)
 for the command.
+
+### BOM-only part records
+
+Project/88 stores a component's attached hardware as an optional `bom_parts` list
+on its record in the `components` array:
+
+```json
+"bom_parts": [{"value":"M3 screw","quantity":4,"manufacturer":"McMaster-Carr","mpn":"91292A113","fields":{"Cost":"$0.05"}}]
+```
+
+The list holds 1 to 32 entries in authored order. `value` and `quantity` (an integer
+from 1 to 10,000) are required; `manufacturer`, `mpn`, `datasheet`, `description`
+and `fields` are optional. Each text field is nonblank single-line text of at most
+2048 characters without surrounding spaces. `fields` holds up to 64 custom fields
+with unique, non-reserved names (`reference`, `value` and `footprint` are reserved)
+of 1 to 64 trimmed single-line characters and single-line values of at most 2048
+characters. No identical BOM-only part repeats on the same component. A component
+without BOM-only parts omits `bom_parts`; an empty list, null, blank optional text
+and unknown fields are refused.
+
+Project/88 accepts every project/87 record, including sizing targets and panel
+recipes, each optional, and requires at least one component with `bom_parts`. The
+writer selects `pcbcraft-project/88` only while a component carries BOM-only parts,
+so other projects keep their header and bytes, and clearing the last attachment
+returns to the header required by the remaining records (such as `/87` for panel
+recipes or `/86` for sizing targets). Earlier headers refuse `bom_parts`, and builds
+supporting only `/87` or earlier report a `/88` project as saved by a newer release.
+If a `/88` folder save is interrupted after journal publication, leave the journal
+intact and reopen with a `/88`-capable build to finish it; a `/87` build cannot
+complete a pending `/88` save even when the visible `project.json` still has an
+older header. The diagnostic single-file encoding refuses BOM-only parts.
+
+**Recovery before saving.** The separate
+[unsaved-work recovery store](#unsaved-work-recovery-store) uses the same split
+codec. When desktop **Recovery snapshots** is enabled, attaching a BOM-only part can
+record a `pcbcraft-project/88` snapshot or journal state before the first Save,
+without changing the saved project or its header. After a crash and a return to a
+`/87` or earlier build, that build may still open the last saved project yet be
+unable to recover any unsaved edits from that recovery entry—including unrelated
+earlier edits—because recovery replays the entry and decodes the resulting project
+as a whole instead of returning a partial prefix. Opening or downgrading the saved
+project does not convert the separate recovery entry. A failed recovery leaves the
+entry intact; choose **Keep for later** rather than **Discard**, and recover the
+entry in a `/88`-capable build (then **Save As**) or close PCBcraft and copy its
+`.pc`, `.journal` and `.lock` files outside the recovery folder before continuing on
+the older build. **Keep for later** does not protect an unlocked entry from
+automatic cleanup (more than 14 days old or outside the newest 16 entries on desktop
+when another recorder starts). See
+[BOM-only parts](../editor-guide.md#bom-only-parts) and
+[`part.set_fields`](../automation/part-commands.md).
 
 ### Parameter records
 

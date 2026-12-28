@@ -633,8 +633,9 @@ impl BoardView<'_> {
     }
 }
 
-/// BOM rows that order the same part, in row order. Rows with the same cells but different
-/// `packages` stay apart: two footprints can share a name, and each line states one pin count.
+/// BOM rows that order the same part, in row order. Component rows with the same cells but
+/// different `packages` stay apart: two footprints can share a name, and each line states one pin
+/// count. Attached `bom_only` rows ignore their owners' packages and group by cells alone.
 fn bom_lines<'r>(rows: &'r [BomRow], packages: &BTreeMap<u64, Key>) -> Vec<Vec<&'r BomRow>> {
     let mut lines: Vec<Vec<&BomRow>> = Vec::new();
     let mut index = BTreeMap::new();
@@ -662,6 +663,8 @@ struct PartNumbers<'a> {
 impl<'a> PartNumbers<'a> {
     /// Name each line by its MPN, or by its value and footprint without one. A name the format
     /// cannot hold is changed, and a taken one gets a suffix; both are added to `findings`.
+    /// Attached `bom_only` rows receive their own line IDs but are omitted from `line_of` so they
+    /// never map their owner's placement ordinal to an attachment line.
     fn new(lines: Vec<Vec<&'a BomRow>>, findings: &mut Vec<Value>) -> Self {
         let mut names = Names::default();
         let mut line_of = BTreeMap::new();
@@ -753,8 +756,11 @@ impl<'a> Sheet<'a> {
         Some((self.references.get(reference)?, pin))
     }
 
-    /// Write the bill of materials: one line per group, then the placed parts it excludes, which
-    /// the format still needs listed. Returns the number of lines.
+    /// Write the bill of materials: one line per group (summing each fitted row's stored
+    /// `quantity`), then the placed parts it excludes, which the format still needs listed.
+    /// Attached `bom_only` lines use category `MECHANICAL`, omit `pinCount`, allocate
+    /// `<reference>-BOM` references without claiming their owner's placement, and are excluded
+    /// from `unplaced_part` counts. Returns the number of lines.
     fn bom(&self, xml: &mut Xml, name: &str, step: &str, assembly: &str, numbers: &PartNumbers<'_>, findings: &mut Vec<Value>) -> usize {
         let placed: BTreeMap<_, _> = self.components.iter().map(|component| (component.placement.component, component)).collect();
         // Parts of the BOM without a placement still need a reference of their own.
