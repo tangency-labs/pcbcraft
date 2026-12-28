@@ -1135,7 +1135,7 @@ fn opposite_side_fabrication_artwork_follows_its_resolved_layer() {
         json!({"layer":outline_layer,"closed":true,"points":[p(0,0),p(30_000_000,0),p(30_000_000,143_000_000),p(0,143_000_000)]}),
     );
     add_resistor(&mut s, 0, Point { x_nm: 15_000_000, y_nm: 130_000_000 }, "front");
-    let fp_id = view(&s).footprint_ids()[0];
+    let fp_id = view(&s).footprint_ids().next().unwrap();
 
     // Add a distinct 10 x 7 mm offset rectangle and literal note on LocalSide::Opposite Fabrication.
     // With R1 at y = 130 mm, local y in [10, 17] mm reaches y = 147 mm (> 143.7 mm), overhanging
