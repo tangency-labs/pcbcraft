@@ -21,7 +21,7 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
     }
     let seed = 237_240;
     let (components, paths, vertices, via_every) = match recipe {
-        "reference-v1" | "bga-v1" => (8, 4, 16, 0),
+        "reference-v1" | "bga-v1" | super::curved_outline::RECIPE => (8, 4, 16, 0),
         "dense-v1" => (128, 16, 64, 8),
         "capacity-v1" => (512, 16, 256, 2),
         "board-limits-v1" => (512, 17, 256, 2),
@@ -31,7 +31,7 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
         "envelope-v1" => (super::envelope::DISCRETE_PARTS, 0, 0, 0),
         _ => {
             return Err(
-                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, populated-3d-v1 or populated-3d-small-v1"
+                "recipe must be reference-v1, dense-v1, capacity-v1, board-limits-v1, channels-v1, hierarchy-v1, schematic-limits-v1, bga-v1, envelope-v1, curved-outline-v1, populated-3d-v1 or populated-3d-small-v1"
                     .into(),
             );
         }
@@ -164,6 +164,9 @@ pub(super) fn generate(recipe: &str, generator_revision: &str) -> Result<Artifac
                 )?;
             }
         }
+    }
+    if recipe == super::curved_outline::RECIPE {
+        super::curved_outline::populate(&mut session, board)?;
     }
     let project = session.snapshot().ok_or("missing fixture")?;
     let bytes = encode_packed(project)?;

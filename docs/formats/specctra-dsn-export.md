@@ -61,9 +61,13 @@ relative to the pin:
 | Axis-aligned rectangle | `rect` |
 | Rotated rectangle | `polygon` with zero aperture |
 | Oval | `path` along the long axis, as wide as the short side |
-| Rounded rectangle | `polygon` of the core with the corner diameter as aperture |
-| Polygon pad | `polygon` with the pad's stroke as aperture |
+| Rounded rectangle | `polygon` around the outer edge, with zero aperture |
+| Polygon pad | `polygon` around the outer edge, including any stroke, with zero aperture |
 | Chamfered, trapezoid or compound pad with straight edges only | `polygon` with zero aperture |
+
+Every `polygon` has zero aperture, because some routers ignore the aperture width.
+Straight lines replace each round corner. The lines are outside the copper by at
+most 8.5 % of the corner radius. Coordinate rounding can move them by up to 0.1 µm.
 
 A pad whose copper has curved edges outside these shapes, an opening or several
 separate regions is not exported and is reported as `unsupported_pad_shape`.
