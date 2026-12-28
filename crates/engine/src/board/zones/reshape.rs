@@ -4,10 +4,7 @@
 //! are combined by the planar kernel and rounded back to whole nanometres; a corner that the
 //! cut creates on a slanted edge can therefore lie up to a nanometre beside that edge, and
 //! [`tidy`] removes it again when the pieces are merged. Fills are derived from the new outlines.
-use super::{
-    MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline, validate_outline_edges,
-    validate_simple_polygon,
-};
+use super::{MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline_edges, validate_simple_polygon};
 use crate::{CommandError, Project, Session, schematic::Point};
 use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use serde_json::{Value, json};
