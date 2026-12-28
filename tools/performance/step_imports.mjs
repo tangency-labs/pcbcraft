@@ -567,7 +567,7 @@ async function trial(devtools, browser, options, clicks, base, board, limit, num
         const shot = async name => {
             if (!options.screenshots || number !== 1) return;
             const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
-            await writeFile(path.join(options.screenshots, `${board.name}-limit${limit}-${name}.png`), Buffer.from(data, 'base64'));
+            await publish(path.join(options.screenshots, `${board.name}-limit${limit}-${name}.png`), Buffer.from(data, 'base64'));
         };
         try {
             await editor.load(base, limit);
@@ -593,7 +593,7 @@ async function trial(devtools, browser, options, clicks, base, board, limit, num
         } catch (error) {
             if (options.screenshots) {
                 const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
-                await writeFile(path.join(options.screenshots, `failed-${board.name}-limit${limit}-trial${number}.png`), Buffer.from(data, 'base64'));
+                await publish(path.join(options.screenshots, `failed-${board.name}-limit${limit}-trial${number}.png`), Buffer.from(data, 'base64'));
             }
             throw error;
         }
@@ -633,18 +633,60 @@ export function replacementMode(earlier) {
     return earlier?.isFile() ? earlier.mode & 0o600 : 0o600;
 }
 
-/// Put `text` at `file` in one step, so a run that is stopped while it writes leaves the
+/// Remove staging files that an earlier, stopped publication of `file` left behind. Only what
+/// this script can have made is touched: a regular file named `file.<16 hex digits>.partial`
+/// that belongs to this user. One newer than a minute stays, because another run may still be
+/// writing it. Links, folders and other names are left alone.
+async function reclaim(file) {
+    const folder = path.dirname(file), stem = `${path.basename(file)}.`, uid = process.getuid?.();
+    for (const name of await readdir(folder).catch(() => [])) {
+        if (!name.startsWith(stem) || !/^[0-9a-f]{16}\.partial$/.test(name.slice(stem.length))) continue;
+        const stale = path.join(folder, name);
+        const found = await lstat(stale).catch(() => null);
+        if (found?.isFile() && (uid === undefined || found.uid === uid) && Date.now() - found.mtimeMs > 60000) await rm(stale, {force: true});
+    }
+}
+
+/// Refuse a fixture or an output inside the served folder: the loopback server answers any
+/// local client with any file in it, whatever the file's permissions. Links are followed in
+/// the part of each path that exists, for the served folder too, so another name for a place
+/// inside it is refused as well.
+export async function outsideBuild(options) {
+    const root = await realpath(options.dist);
+    const canonical = async file => {
+        const rest = [];
+        for (let at = path.resolve(file);; ) {
+            const real = await realpath(at).catch(() => null);
+            if (real) return path.join(real, ...rest);
+            const parent = path.dirname(at);
+            if (parent === at) return path.join(at, ...rest);
+            rest.unshift(path.basename(at));
+            at = parent;
+        }
+    };
+    const named = [['--out', options.out], ['--markdown', options.markdown], ['--screenshots', options.screenshots],
+        ...options.boards.map(board => ['--board', board.file])];
+    for (const [flag, file] of named) {
+        if (!file) continue;
+        const real = await canonical(file);
+        if (real === root || real.startsWith(root + path.sep)) fail(`${flag} ${file} is inside --dist, which the benchmark serves to local clients`);
+    }
+}
+
+/// Put `text` (or bytes) at `file` in one step, so a run that is stopped while it writes leaves the
 /// earlier file or the whole new one. The text is staged beside `file`, on the same file
 /// system, in a file this call creates itself and only its owner can read: a file or link
 /// already at a staging name is never written through or removed. The permissions never
 /// become wider than `replacementMode` allows. A destination that cannot be examined, and
-/// any later failure, rejects; a failure after staging removes the staged file.
+/// any later failure, rejects; a failure after staging removes the staged file. A run that
+/// is stopped in between leaves its staged file, which a later call for `file` reclaims.
 /// `name` gives the staging names (for tests).
 export async function publish(file, text, name = () => randomBytes(8).toString('hex')) {
     const earlier = await lstat(file).catch(error => {
         if (error.code !== 'ENOENT') throw error;
         return null;
     });
+    await reclaim(file);
     let partial, staged;
     for (let attempt = 1; !staged; attempt++) {
         partial = `${file}.${name()}.partial`;
@@ -694,7 +736,9 @@ async function main() {
     // A failure while setting up stops the command (exit 2) after the cleanup below; a
     // failure during the trials is recorded in the report.
     try {
-        if (options.screenshots) await mkdir(options.screenshots, {recursive: true});
+        await outsideBuild(options);
+        // The pictures show the board: a folder made here is for its owner only.
+        if (options.screenshots) await mkdir(options.screenshots, {recursive: true, mode: 0o700});
         fixtures = await boards(options, scratch);
         server = await serve(options.dist);
         launching = launch(options.chrome, options.chromeArgs, path.join(scratch, 'profile'), options.timeoutMs, abort.signal);

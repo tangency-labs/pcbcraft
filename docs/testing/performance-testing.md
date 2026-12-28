@@ -1096,7 +1096,10 @@ node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web
 ```
 
 The script needs Node 22 or later and no packages. It serves `dist/web` on a
-loopback port (only files whose real path is inside that folder), starts Chrome
+loopback port (only files whose real path is inside that folder), to any local
+client and whatever a file's permissions, so that folder must hold only the
+public build. The script refuses a `--board` artifact, `--out`, `--markdown` or
+`--screenshots` path inside it, by any name. It starts Chrome
 headless with an empty profile and drives the editor with real input events at
 1280 × 800. `--timeout-ms` (1000 to 2147483647) also bounds Chrome's startup, the DevTools connection and each
 DevTools command; on every way out,
@@ -1104,10 +1107,15 @@ DevTools command; on every way out,
 ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
 its temporary folder. If Chrome still runs 5 s after `SIGKILL`, the script prints a
 warning with its PID to stderr and does not record it in the report. The JSON
-and Markdown reports replace earlier files of the same name in one step: each is
-written to a new file beside its destination that only you can read, never
-through a file or link already there, and then renamed. A report is readable
-and writable by you alone; change its mode after the run to share it. A
+and Markdown reports and the screenshots replace earlier files of the same name
+in one step: each is written to a new file beside its destination that only you
+can read, never through a file or link already there, and then renamed. A run
+that is stopped while it does this can leave that file, named like its
+destination with `.<16 hex digits>.partial` added. The next run that writes the
+same destination removes such files of yours that are over a minute old; it
+touches no link, folder or other name. A report or screenshot is readable
+and writable by you alone, and so is a screenshot folder the script creates;
+change the mode after the run to share them. A
 replaced report keeps an owner bit the earlier file had taken away, so a
 read-only report stays read-only, and never group or other access. The script
 reads the earlier permissions once, before it writes: a change of mode made

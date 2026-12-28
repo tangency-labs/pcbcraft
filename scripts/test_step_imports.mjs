@@ -2,13 +2,13 @@
 // benchmark concludes from its samples, so a wrong report cannot look like a clean one.
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
-import {chmod, link, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, writeFile} from 'node:fs/promises';
+import {chmod, link, mkdir, mkdtemp, readdir, readFile, readlink, rm, stat, symlink, utimes, writeFile} from 'node:fs/promises';
 import {connect, createServer} from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb}
+import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, markdown, outsideBuild, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -363,6 +363,68 @@ test('a report is staged in a private file of its own and is never open beyond i
     } finally {
         await chmod(closed, 0o700);
     }
+});
+
+test('fixtures and outputs inside the served folder are refused', async t => {
+    const top = await scratch(t);
+    const dist = path.join(top, 'web'), other = path.join(top, 'other');
+    await mkdir(path.join(dist, 'reports'), {recursive: true});
+    await mkdir(other);
+    // Two other names for places inside the served folder.
+    await symlink(dist, path.join(top, 'alias'));
+    await symlink(path.join(dist, 'reports'), path.join(other, 'inside'));
+    const options = (extra = {}) => ({dist, out: path.join(other, 'r.json'), boards: [{name: 'a', file: path.join(other, 'a.json')}], ...extra});
+    await outsideBuild(options({markdown: path.join(other, 'r.md'), screenshots: path.join(other, 'shots', 'new')}));
+    await outsideBuild(options({dist: path.join(top, 'alias'), out: path.join(top, 'web-old', 'r.json')}));
+    const refused = [
+        [{out: path.join(dist, 'r.json')}, /--out .* is inside --dist/],
+        [{out: path.join(top, 'alias', 'r.json')}, /--out/],
+        [{out: path.join(other, 'inside', 'r.json')}, /--out/],
+        [{out: path.join(other, '..', 'web', 'not', 'made', 'yet', 'r.json')}, /--out/],
+        [{out: path.join(other, 'inside', 'not', 'made', 'r.json')}, /--out/],
+        [{dist: path.join(top, 'alias'), out: path.join(dist, 'r.json')}, /--out/],
+        [{markdown: path.join(dist, 'reports', 'r.md')}, /--markdown/],
+        [{screenshots: dist}, /--screenshots/],
+        [{screenshots: path.join(top, 'alias', 'shots')}, /--screenshots/],
+        [{boards: [{name: 'a', file: path.join(other, 'a.json')}, {name: 'b', file: path.join(other, 'inside', 'b.json')}]}, /--board .*b\.json is inside --dist/],
+    ];
+    for (const [extra, message] of refused) await assert.rejects(outsideBuild(options(extra)), message, JSON.stringify(extra));
+});
+
+test('a picture is published like a report, and stranded staging files of this user are reclaimed', async t => {
+    const top = await scratch(t);
+    const shot = path.join(top, 'board-limit2-cold.png'), outside = path.join(top, 'outside');
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0, 255]);
+    await publish(shot, png);
+    assert.deepEqual(await readFile(shot), png);
+    if (process.platform !== 'win32') {
+        assert.equal((await stat(shot)).mode & 0o777, 0o600);
+        // A picture left open by an earlier version is closed when it is replaced.
+        await chmod(shot, 0o664);
+        await publish(shot, png);
+        assert.equal((await stat(shot)).mode & 0o777, 0o600);
+    }
+    // A run stopped while it published leaves a staging file. The next publication of the same
+    // file removes it once it is over a minute old. Newer ones (another run may be writing),
+    // links, folders, and names this script does not make stay.
+    const old = new Date(Date.now() - 5 * 60000);
+    const strand = async (name, make = file => writeFile(file, 'stranded')) => {
+        const file = path.join(top, name);
+        await make(file);
+        return file;
+    };
+    await writeFile(outside, 'outside');
+    const stranded = await strand('board-limit2-cold.png.0123456789abcdef.partial');
+    const fresh = await strand('board-limit2-cold.png.fedcba9876543210.partial');
+    const other = await strand('board-limit8-cold.png.0123456789abcdef.partial');
+    const odd = await strand('board-limit2-cold.png.backup.partial');
+    const folder = await strand('board-limit2-cold.png.00000000000000aa.partial', file => mkdir(file));
+    const linked = await strand('board-limit2-cold.png.00000000000000bb.partial', file => symlink(outside, file));
+    for (const file of [stranded, other, odd, folder]) await utimes(file, old, old);
+    await utimes(outside, old, old);
+    await publish(shot, png);
+    assert.deepEqual((await readdir(top)).sort(), [shot, fresh, other, odd, folder, linked, outside].map(file => path.basename(file)).sort());
+    assert.equal(await readFile(outside, 'utf8'), 'outside');
 });
 
 test('process memory is unknown when a live process cannot be read', async t => {
