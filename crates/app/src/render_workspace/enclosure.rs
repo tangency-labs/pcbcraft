@@ -131,6 +131,7 @@ impl Job {
     /// Notification can run before the thread returns. Keep the handle independently of the result.
     /// Jobs created directly through `spawn` start in `PHASE_DECODING` so their compute slot stays
     /// held until the thread exits.
+    #[cfg(test)]
     pub(super) fn spawn(
         request: EnclosureRequest,
         progress: Progress,

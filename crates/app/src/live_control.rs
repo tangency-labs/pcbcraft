@@ -3446,10 +3446,18 @@ mod copper_tests {
                     .collect::<Vec<_>>();
                 session.apply("pcb.set_board_outline", &json!({"points": points, "expected_revision": session.revision()})).unwrap();
             }
-            h.state_mut().place_render(&ctx, crate::editor_layout::Placement::Here).unwrap();
+            h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
             let view = h.state().views.active.id();
             let deadline = Instant::now() + Duration::from_secs(10);
-            while h.state().views.view(view).and_then(|v| v.render.as_ref()).is_none_or(|state| state.mesh.is_none()) {
+            loop {
+                let inspection = crate::window_commands::inspect_editor(h.state());
+                let ready = inspection["views"]
+                    .as_array()
+                    .and_then(|views| views.iter().find(|entry| entry["id"] == view.0))
+                    .is_some_and(|entry| entry["render"]["status"] == "ready");
+                if ready {
+                    break;
+                }
                 assert!(Instant::now() < deadline, "3D render preview did not become ready");
                 h.step();
                 std::thread::sleep(Duration::from_millis(5));
