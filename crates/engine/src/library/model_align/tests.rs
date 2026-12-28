@@ -2877,7 +2877,7 @@ fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
             }),
         )
         .unwrap();
-    assert_eq!(preview["footprint_bounds"], json!({"min_x_nm": 800_000, "max_x_nm": 1_200_000, "min_y_nm": -800_000, "max_y_nm": -400_000}));
+    assert_eq!(preview["footprint_bounds_nm"], json!({"min_x_nm": 800_000, "max_x_nm": 1_200_000, "min_y_nm": -800_000, "max_y_nm": -400_000}));
     let preview_align = parse_alignment(&preview).expect("non-identity offset expected");
     assert_eq!(preview_align.offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
     assert_eq!(preview_align.rotation_mdeg, None, "omitted pad 1 must not act as a fabricated landmark");
@@ -2895,7 +2895,7 @@ fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
         )
         .unwrap();
     assert_eq!(draft["applied"], true);
-    assert_eq!(draft["footprint_bounds"], preview["footprint_bounds"]);
+    assert_eq!(draft["footprint_bounds_nm"], preview["footprint_bounds_nm"]);
     assert_eq!(draft["alignment"], preview["alignment"]);
     let stored: Alignment = serde_json::from_value(draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"].clone()).unwrap();
     assert_eq!(stored.offset, Some(PointNm { x_nm: 1_000_000, y_nm: -600_000, z_nm: 0 }));
@@ -2945,6 +2945,6 @@ fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
     };
     replace_pads(&mut session, CURRENT_FORMAT, vec![make_th_drill("1", -1_270_000), make_th_drill("2", 1_270_000)]);
     let th_preview = session.execute(ALIGN_AUTO, &json!({"footprint": fp_id, "model_bounds": model_bounds, "dry_run": true})).unwrap();
-    assert_eq!(th_preview["footprint_bounds"], json!({"min_x_nm": -1_570_000, "max_x_nm": 1_570_000, "min_y_nm": -300_000, "max_y_nm": 300_000}));
+    assert_eq!(th_preview["footprint_bounds_nm"], json!({"min_x_nm": -1_570_000, "max_x_nm": 1_570_000, "min_y_nm": -300_000, "max_y_nm": 300_000}));
     assert!(th_preview["alignment"].is_null());
 }
