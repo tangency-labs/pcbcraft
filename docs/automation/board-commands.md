@@ -274,6 +274,26 @@ This covers marked test-point export and geometric probe access, not per-net
 coverage, copper exposure, or assembly variants. It does not generate a
 bare-board electrical netlist.
 
+## Test-point plot
+
+Run **Plot Test Points** in command search or execute `pcb.export_test_point_plot`
+with the board UUID and `purpose` (`assembly` or `fabrication`). It uses the
+[report](#test-point-csv-and-json-report) positions and default checks without
+editing the project. Mark at least one point for that purpose first. The same
+baseline and placement-origin requirements as the report apply.
+
+The vector PDF shows closed board outlines when available and a dot at each probe
+center. Only sides with marks get a page, top first. The bottom view mirrors X
+as seen from below. A `both` mark appears on both pages but is one report row.
+The pages share a scale fitted to the board and marks, not a 1:1 print scale.
+
+The reply includes `revision`, `file` (`name`, `encoding: "base64"`, `contents`),
+`sides` (`front` and/or `back`) and `points` (dot counts in page order). Save the
+decoded file as the suggested `…-test-points.pdf`. Live MCP replies are limited
+to 16 MiB, including base64 encoding and the JSON reply envelope; if a live call
+returns `cap_exceeded`, use **Plot Test Points** in the desktop editor or run
+`pcb.export_test_point_plot` in a headless session.
+
 ## Via protection
 
 Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
@@ -392,6 +412,8 @@ The rules, in this order, are:
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
   listing the type pairs. Sheet interfaces connect nets without adding drivers.
+  Power-symbol terminals name the net and do not count as drivers, even when
+  declared as `power_out`. Ordinary component `power_out` pins still count.
   Each finding lists up to 64 involved `drivers` with sheet positions,
   `total_drivers` and `drivers_truncated`. The report keeps up to 256 findings
   with exact `total_findings` and `total_errors`.
@@ -413,6 +435,35 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
+- `multiple_net_names`: `result.multiple_net_names_check` reports once per net
+  that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
+  Each finding has `severity` (`error` when two power symbol names meet,
+  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
+  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
+  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
+  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
+  with exact `total_findings` and `total_errors`.
+- `missing_pull`: `result.missing_pull_check` warns once per wired or named net
+  with an `open_collector` or `open_emitter` pin and no pull resistor. An
+  `output` or `power_out` pin on the net exempts it, since it drives both
+  levels; `tri_state` and `bidirectional` pins do not. A net with a declared
+  supply is held by it. A pull resistor is a part with exactly two `passive`
+  pins and positive resistor identity — either an explicit `simulation` binding
+  with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. Older copies can omit source attribution. An explicit
+  non-resistor model disqualifies the part. A declared supply is a power
+  symbol's terminal or a `power_out` pin, never a net or label name.
+  Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
+  fuses and switches), custom symbols without a `resistor` simulation binding,
+  and passives with more than two pins (such as resistor arrays) are not
+  recognised, regardless of reference prefix or display name. Rail polarity and
+  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
+  sheet positions,
+  `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
+  findings with exact totals.
 
 Two runs on one revision return identical bytes.
 

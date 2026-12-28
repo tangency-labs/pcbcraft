@@ -44,7 +44,8 @@ Showing references adds `page_references` to `project.json`, for example
 project owns review comments (`pcbcraft-project/79`), stores decoupling settings
 (`pcbcraft-project/80`), voltage rating rules (`pcbcraft-project/81`), ERC waivers
 (`pcbcraft-project/82`), custom placement columns (`pcbcraft-project/83`), class drill or slot limits
-(`pcbcraft-project/84`) or matching groups without a board (`pcbcraft-project/85`). In those cases the higher
+(`pcbcraft-project/84`), matching groups without a board (`pcbcraft-project/85`) or current or
+temperature-rise targets (`pcbcraft-project/86`). In those cases the higher
 format stays whether references are on or off. Otherwise, turning references
 off restores the earlier format.
 See [native project storage](../formats/native-project-storage.md).
