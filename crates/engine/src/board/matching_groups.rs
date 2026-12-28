@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::{fmt, marker::PhantomData, sync::Arc};
 use uuid::Uuid;
 
+pub(crate) mod findings;
 pub mod report;
 
 /// Create one matching group.

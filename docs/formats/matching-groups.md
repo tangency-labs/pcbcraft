@@ -8,7 +8,8 @@ storage and inspection, and a read-only
 [evaluation against routed lengths](#evaluating-groups).
 [Length tuning](../pcb/length-tuning.md#tuning-to-a-matching-group) can bring a
 net or path member to its group's target, and a
-[pair member](../pcb/length-tuning.md#differential-pairs) with both tracks together. DRC and the router do not read groups.
+[pair member](../pcb/length-tuning.md#differential-pairs) with both tracks together. The
+[design check](#design-check-findings) reports members out of tolerance; the router does not read groups.
 Groups are authored through the shared commands below, from headless or live MCP, or in the
 PCB editor's [Matching groups window](../pcb/net-class-editor.md#matching-groups), which issues
 the same commands.
@@ -258,8 +259,26 @@ Each member row has `member`, `reference` (whether it is the reference),
 crosses, in order; empty otherwise), `pair` (`null` unless the member is a
 pair), `deviation_nm`, `within_tolerance`, `pair_skew` (`null` unless the
 member is a pair and the group sets `max_pair_skew_nm`; see
-[pair members](#pair-members)) and `failures`, the checks the member is proven
-to fail: `length` when `within_tolerance` is `false`, and `pair_skew`.
+[pair members](#pair-members)), `failures`, the checks the member is proven
+to fail: `length` when `within_tolerance` is `false`, and `pair_skew`,
+`segments` and `tuning`. `segments` and `tuning` describe a path member; a net
+or pair member has an empty `segments` and a `null` `tuning`.
+
+**Path segments and tuning.** `segments` lists each net a path crosses, in order
+from its `from` pad, with `index`, `net_name`, `net` (the persistent net UUID,
+`null` when it has none), `from` and `to` (the pads the path enters and leaves
+the net by), `status` and `length_nm`, that net's own routed length. The path's
+`length_nm` is their sum plus the series parts' spans. `tuning` has:
+
+| Field | Meaning |
+| --- | --- |
+| `needed_nm` | The group target less the member's length, `0` when the member already reaches it, `null` while the target is not settled (an `absolute` group with an unmeasured member, or no measured reference). |
+| `track` | The straight track [`pcb.tune_track_length`](../pcb/length-tuning.md#tuning-to-a-matching-group) meanders when the request names none: the longest one on the path that is not locked, that no other member of the group uses (a track on a net where another member is not measured counts as used), and that other copper joins only at its ends; the first from the `from` pad among equals. `null` with a `reason` when none qualifies or the member is not measured. |
+| `track_length_nm` | That track's length. |
+| `segment` | The `index` of the segment the track is on. |
+| `reason` | Why there is no `track`; otherwise `null`. |
+
+A request may name another track of the path to tune instead.
 
 **Member length.** A net member is measured between the net's only two pads,
 exactly as [`pcb.measure_routes`](../pcb/route-length.md#report) measures
@@ -351,6 +370,42 @@ or one no longer stored, has an unknown skew: `skew_nm` and `within_limit` are
 `null`, and the group is `incomplete` unless another check fails. Rows of net
 and path members have `pair_skew: null`.
 
+## Design check findings
+
+**Analyze → Checks → DRC** and `pcb.check_design` report each group from the same evaluation
+as `pcb.matching_group_report`, so a member the report fails is a finding and a
+member the report cannot judge is never passed. Each message names its group
+as `Matching group "<name>" (id <group uuid>)`: names need not be unique, and the
+UUID is the `group` that `matching_groups.update` takes.
+
+- `matching_group_length`: a member outside its group's tolerance. The message
+  names the group, the member, its length, the target and what the target is
+  (the longest member or the reference), the signed deviation and the
+  tolerance. `measure.value` is the deviation's size and `measure.limit` the
+  tolerance, both in nanometres.
+- `matching_group_pair_skew`: a pair member whose `|skew_nm|` is over the
+  group's `max_pair_skew_nm`. The message gives the signed skew and the limit;
+  `measure` holds the skew's size and the limit.
+- `matching_group_unchecked`: a member that is not `measured`, with its status
+  and reasons (an unrouted net, a net without exactly two pads, an ambiguous
+  route, a removed pair), or a group without a settled target: an unmeasured
+  reference, no measured member, or a pair net also listed as a member. The
+  matching group checks count as incomplete while one is listed; a waiver of
+  another kind whose finding is gone is still reported as `resolved`.
+
+A measured member whose verdict waits for an unmeasured member, under an
+`absolute` tolerance, gives no finding of its own; the unmeasured member's
+`matching_group_unchecked` finding already keeps the group from passing.
+Findings point at the member's first pad, and list its pads and then the
+tracks, arcs and vias of its measured route as `items`, so selecting a finding
+frames that copper. A group-level finding points at the reference, or at the
+first member. Matching group findings cannot be [waived](../pcb/waivers.md):
+tune the route or change the group's tolerance instead. A board without groups
+does no extra work; with groups, one check prepares the copper once for all of
+them, with the same copper pour state as its other findings. A page's `next`
+cursor stays short when it ends on a matching group finding, however many
+tracks its route has.
+
 ## Storage
 
 A board with groups saves as `pcbcraft-board/71`, as `pcbcraft-board/72` when
@@ -387,6 +442,6 @@ makes a saved board unreadable. See
 ## Next steps
 
 Members measured between chosen pads of a branched net, path members with
-explicitly named series parts, skew limits from pair classes, DRC findings and pair
-classes are separate work. The Matching groups window does not yet add path members or
+explicitly named series parts, delay targets with package pin delays, skew limits
+from pair classes and pair classes are separate work. The Matching groups window does not yet add path members or
 highlight a member's copper on the canvas.

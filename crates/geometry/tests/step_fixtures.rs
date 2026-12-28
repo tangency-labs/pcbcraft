@@ -26,6 +26,8 @@ struct Fixture {
     file: String,
     bodies: usize,
     placements: usize,
+    /// Millimetres per length unit the file states.
+    unit_mm: f64,
     expected: BoundingBox,
 }
 
@@ -45,6 +47,13 @@ fn fixtures(dir: &Path) -> (u64, Vec<Fixture>) {
             file: f["file"].as_str().unwrap().to_string(),
             bodies: usize::try_from(f["bodies"].as_u64().unwrap()).unwrap(),
             placements: usize::try_from(f["placements"].as_u64().unwrap()).unwrap(),
+            unit_mm: match f["unit"].as_str().unwrap() {
+                "mm" => 1.0,
+                "inch" => 25.4,
+                "m" => 1000.0,
+                // An unknown unit name fails the unit assertion of its fixture.
+                _ => f64::NAN,
+            },
             expected: BoundingBox { min_nm: corner(&f["min_nm"]), max_nm: corner(&f["max_nm"]) },
         })
         .collect();
@@ -75,6 +84,8 @@ fn every_fixture_round_trips_within_one_micrometre() {
         assert!(read.refused.is_empty(), "{name}: {:?}", read.refused);
         assert_eq!(read.bodies.len(), fixture.bodies, "{name}: bodies");
         assert_eq!(read.placements.len(), fixture.placements, "{name}: placements");
+        assert_eq!(read.length_units_mm.len(), fixture.bodies, "{name}: one length unit for each body");
+        assert!(read.length_units_mm.iter().all(|unit| (unit - fixture.unit_mm).abs() < 1e-9), "{name}: {:?}", read.length_units_mm);
         let first = read.bounding_box().unwrap().unwrap();
         assert!(first.max_deviation_nm(&fixture.expected) <= tolerance, "{name}: read {first:?}, expected {:?}", fixture.expected);
 
@@ -626,4 +637,21 @@ fn composition_nested_map_rotates_target_translation() {
     assert_eq!(read.placements[0].transform.translation_nm, [20_000_000, 40_000_000, 5_000_000]);
     let expected = BoundingBox { min_nm: [17_000_000, 40_000_000, 5_000_000], max_nm: [20_000_000, 42_000_000, 9_000_000] };
     assert!(read.bounding_box().unwrap().unwrap().max_deviation_nm(&expected) <= 1000);
+}
+
+/// A file whose context states no length unit is read as millimetres, and the read says 1.0 for
+/// it: the reported unit is what the reader applied, not proof that the file named one.
+#[test]
+fn a_file_without_a_length_unit_reads_and_reports_millimetres() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/step");
+    let text = std::fs::read_to_string(dir.join("box_inch.step")).unwrap();
+    let stated = read_step(text.as_bytes()).unwrap();
+    assert!((stated.length_units_mm[0] - 25.4).abs() < 1e-9, "{:?}", stated.length_units_mm);
+    let start = text.find("GLOBAL_UNIT_ASSIGNED_CONTEXT((").unwrap();
+    let end = start + text[start..].find("))").unwrap() + 2;
+    let unitless = format!("{}{}", &text[..start], &text[end..]);
+    let read = read_step(unitless.as_bytes()).unwrap();
+    assert_eq!(read.length_units_mm, [1.0]);
+    let (lo, hi) = (stated.bounding_box().unwrap().unwrap(), read.bounding_box().unwrap().unwrap());
+    assert!(lo.max_nm[0].abs_diff(hi.max_nm[0] * 254 / 10) <= 1_000, "{lo:?} against {hi:?}");
 }

@@ -94,9 +94,15 @@ fn read(path: &std::path::Path) -> Result<String, String> {
 /// Bytes read from a picked file as theme text, refusing an oversized or non-UTF-8 file.
 fn text(bytes: Vec<u8>) -> Result<String, String> {
     if bytes.len() > MAX_BYTES {
-        return Err(format!("A theme file is at most {} KiB.", MAX_BYTES / 1024));
+        return Err(too_large());
     }
     String::from_utf8(bytes).map_err(|_| "Not a theme file.".into())
+}
+
+/// Why a theme file over [`MAX_BYTES`] is refused, in the same words on the desktop and in the
+/// browser.
+fn too_large() -> String {
+    format!("A theme file is at most {} KiB.", MAX_BYTES / 1024)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -111,7 +117,7 @@ fn native() -> Picked {
 use wasm_bindgen::prelude::*;
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen(inline_js = "
-export function pickThemeFile(limit){return new Promise((resolve,reject)=>{const input=document.createElement('input');input.type='file';input.accept='.json,application/json';input.oncancel=()=>resolve(null);input.onchange=async()=>{try{const file=input.files[0];if(!file)return resolve(null);if(file.size>limit)throw new Error('A theme file is at most '+(limit/1024)+' KiB.');resolve(await file.arrayBuffer());}catch(error){reject(error);}};input.click();});}
+export function pickThemeFile(limit){return new Promise((resolve,reject)=>{const input=document.createElement('input');input.type='file';input.accept='.json,application/json';input.oncancel=()=>resolve(null);input.onchange=async()=>{try{const file=input.files[0];if(!file)return resolve(null);if(file.size>limit)return resolve(file.size);resolve(await file.arrayBuffer());}catch(error){reject(error);}};input.click();});}
 ")]
 extern "C" {
     #[wasm_bindgen(js_name = pickThemeFile)]
@@ -123,11 +129,17 @@ fn pick_theme() -> js_sys::Promise {
     pick_theme_file(MAX_BYTES as u32)
 }
 
+/// The browser picker's answer: nothing when it was cancelled, the file's text, or why the file
+/// was refused. A file over [`MAX_BYTES`] comes back as its size, unread, and is refused in the
+/// desktop's words; a read the browser could not finish reports the browser's own message.
 #[cfg(target_arch = "wasm32")]
 async fn web(picker: js_sys::Promise) -> Picked {
-    let data = wasm_bindgen_futures::JsFuture::from(picker).await.map_err(|e| format!("Theme import failed: {e:?}"))?;
+    let data = wasm_bindgen_futures::JsFuture::from(picker).await.map_err(|e| crate::project_files::browser_error_message(&e))?;
     if data.is_null() {
         return Ok(None);
+    }
+    if data.as_f64().is_some() {
+        return Err(too_large());
     }
     text(js_sys::Uint8Array::new(&data).to_vec()).map(Some)
 }
@@ -139,7 +151,8 @@ mod tests {
     #[test]
     fn oversized_or_binary_files_are_refused_before_parsing() {
         assert_eq!(text(b"{}".to_vec()), Ok("{}".into()));
-        assert!(text(vec![b' '; MAX_BYTES + 1]).is_err());
+        assert_eq!(text(vec![b' '; MAX_BYTES + 1]), Err("A theme file is at most 256 KiB.".into()));
+        assert_eq!(text(vec![b' '; MAX_BYTES + 1]), Err(too_large()));
         assert!(text(vec![0xff, 0xfe]).is_err());
     }
 

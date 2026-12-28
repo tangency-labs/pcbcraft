@@ -504,6 +504,8 @@ pub(crate) fn check_label_name(name: &str) -> Result<(), String> {
 impl Session {
     /// Apply one hierarchy edit to an isolated sheet transaction. Cross-sheet pin cleanup is
     /// part of the same undo step, and validation failure never publishes partial state.
+    /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
+    /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
     pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -553,6 +555,7 @@ impl Session {
                     return Ok(());
                 }
                 project = project.resized_sheet_symbol(address, point, size)?;
+                project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
             }
             MOVE_SHEET_PIN => {
                 let next = project.moved_sheet_pin(params["id"].as_str().unwrap_or_default(), params["pin"].as_str().unwrap_or_default(), at()?)?;
@@ -560,6 +563,7 @@ impl Session {
                 if Arc::ptr_eq(&next.sheets, &project.sheets) {
                     return Ok(());
                 }
+                next.review_sheet_pins(&project, crate::wire::Landing::from_params(params))?;
                 project = next;
             }
             MOVE_SHEET | REMOVE_SHEET => {
@@ -574,6 +578,7 @@ impl Session {
                         return Ok(());
                     }
                     project = project.moved_hierarchy(params["id"].as_str().unwrap_or_default(), point)?;
+                    project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
                 } else {
                     let pins: BTreeSet<_> = project.sheet_pins(&project.subsheets[index]).map(|p| WireEndpoint::SheetPin(p.label.id)).collect();
                     Arc::make_mut(&mut project.sheet_mut().wires).retain(|w| !w.endpoints.iter().any(|end| pins.contains(end)));

@@ -541,6 +541,59 @@ fn annotation_apply_recovers_rename_without_recording_the_token() {
     assert_eq!(recovered.project.components().next().unwrap().reference(), "R1");
 }
 
+/// Adoption recovers the exact pinned documents, never the spent review token.
+#[test]
+fn adoption_preview_token_does_not_enter_recovery_records() {
+    use pcbcraft_engine::{
+        authoring::{
+            Item, Kind,
+            publishing::{new_library, prepare},
+        },
+        library::sources::{APPLY_ADOPTION, LOAD, PREVIEW_ADOPTION, symbol_digest},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = new_library("recover-demo", "Recover demo", "MIT OR Apache-2.0").unwrap();
+    let first = prepare(Arc::new(Item::new(Kind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
+    let mut next = first.item().as_ref().clone();
+    next.name = "Renamed for recovery".into();
+    let second = prepare(Arc::new(next), &manifest, 1, Some(1), false).unwrap();
+    let mut documents = first.documents().clone();
+    documents.extend(second.documents().clone());
+    documents.insert("library.json".into(), manifest);
+    let mut session = Session::default();
+    session.apply("project.new", &json!({})).unwrap();
+    session.execute(LOAD, &json!({"source":"recover-demo","documents":documents})).unwrap();
+    let item = first.item();
+    let symbol = session.libraries().symbol(&item.library, &item.id, item.revision).unwrap();
+    session
+        .apply(
+            PLACE_SYMBOL,
+            &json!({"library":symbol.library,"definition":symbol.id,"definition_revision":symbol.revision(),
+        "definition_digest":symbol_digest(&symbol).unwrap(),"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let id = session.project().unwrap().components().next().unwrap().id();
+    let revision = session.revision();
+    let recorder = Arc::new(JournalRecorder::start(dir.path().to_owned(), "entry".to_owned()).unwrap());
+    session.observe_edits(Some(recorder.clone()));
+    let mut params = json!({"instances":[id],"expected_revision":revision});
+    let review = session.execute(PREVIEW_ADOPTION, &params).unwrap();
+    params["preview"] = review["preview"].clone();
+    session.execute(APPLY_ADOPTION, &params).unwrap();
+    session.observe_edits(None);
+    Arc::try_unwrap(recorder).unwrap().finish().unwrap();
+    let bytes = fs::read(entry_file(dir.path(), "entry", "journal")).unwrap();
+    let mut frames = bytes.strip_prefix(MAGIC).unwrap();
+    read_frame(&mut frames).unwrap().unwrap();
+    let (record, _) = decode_record(&read_frame(&mut frames).unwrap().unwrap()).unwrap();
+    assert_eq!(record.command, APPLY_ADOPTION);
+    assert_eq!(record.params, json!({"instances":[id],"expected_revision":revision}));
+    assert!(read_frame(&mut frames).unwrap().is_none());
+    let recovered = recover(dir.path(), "entry").unwrap();
+    assert_eq!(recovered.stop, None);
+    assert_eq!(recovered.documents, encode_documents(session.snapshot().unwrap()).unwrap());
+}
+
 /// A journal with the given edits applied on top of a new project, and the documents after each.
 fn journal_with(dir: &Path, edits: usize) -> (EditJournal, Vec<Documents>) {
     let mut session = Session::default();

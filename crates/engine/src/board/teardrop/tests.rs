@@ -191,6 +191,24 @@ pub(crate) mod regeneration {
         (session, intent)
     }
 
+    /// Reference text edits are board edits that cannot account for teardrops yet: the bulk and
+    /// the single-footprint command are both refused on a board with teardrops, and nothing changes.
+    #[test]
+    fn reference_text_edits_are_unavailable_with_teardrops() {
+        let (mut session, _) = checked_site();
+        let ids: Vec<String> = view(&session).footprints().map(|footprint| footprint.id.clone()).collect();
+        let (before, revision) = (encode_documents(session.snapshot().unwrap()).unwrap(), session.revision());
+        for (command, params) in [
+            (crate::SET_FOOTPRINT_REFERENCE_SETTINGS, json!({"footprints":ids,"set":{"visible":false},"expected_revision":revision})),
+            (crate::SET_FOOTPRINT_REFERENCE_TEXT, json!({"footprint":ids[0],"appearance":{"visible":false},"expected_revision":revision})),
+        ] {
+            let error = session.apply(command, &params).unwrap_err();
+            assert!(matches!(&error, CommandError::Unavailable(text) if text == crate::board::teardrop::UNSUPPORTED), "{command}: {error:?}");
+        }
+        assert_eq!(session.revision(), revision);
+        assert_eq!(before, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
     /// Read-only guide discovery admits teardrops without weakening circular placement guards.
     #[test]
     fn circular_guides_inspect_teardrops_without_mutation() {
@@ -317,6 +335,43 @@ pub(crate) mod regeneration {
         }
     }
 
+    /// Batch refusals read as sentences naming the IDs, with a stable reason and the same IDs
+    /// in `details` for clients, and leave the board unchanged (#1953).
+    #[test]
+    fn batch_refusals_are_readable_and_carry_a_reason() {
+        let (mut session, intent) = checked_site();
+        let board = intent.board.board;
+        let other = ViaTeardrop { id: Uuid::from_u128(0x1953), ..intent };
+        let cases = [
+            (json!({"add":[Record::from(intent)],"remove":[]}), "duplicate_teardrop_id", intent.id.to_string(), json!({"teardrop":intent.id})),
+            (
+                json!({"add":[Record::from(other)],"remove":[]}),
+                "duplicate_teardrop_site",
+                format!("track {} meets via {}", intent.track, intent.via),
+                json!({"via":intent.via,"track":intent.track}),
+            ),
+            (json!({"add":[],"remove":[other.id]}), "unknown_teardrop", other.id.to_string(), json!({"teardrop":other.id})),
+            (
+                json!({"add":[Record::from(ViaTeardrop { id: Uuid::nil(), ..intent })],"remove":[]}),
+                "invalid_teardrop_id",
+                "nil".to_owned(),
+                json!({}),
+            ),
+        ];
+        let revision = session.revision();
+        for (edits, reason, named, objects) in cases {
+            let error = session.execute(EDIT_TEARDROPS, &json!({"board":board,"expected_revision":revision,"edits":edits})).unwrap_err();
+            let message = error.to_string();
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams, "{message}");
+            let mut expected = objects;
+            expected["reason"] = json!(reason);
+            assert_eq!(error.details(), expected, "{message}");
+            assert!(message.contains(&named) && !message.contains('{'), "{reason}: {message}");
+        }
+        assert_eq!(session.revision(), revision);
+        assert_eq!(view(&session).teardrops(), &[Record::from(intent)]);
+    }
+
     /// A new obstacle can hit the taper's clearance without hitting the underlying via or
     /// track. The rule block leaves both the authored snapshot and its history untouched.
     #[test]
@@ -341,7 +396,7 @@ pub(crate) mod regeneration {
                 break;
             }
         }
-        assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("CopperClearance")
+        assert!(matches!(job.take_result(), Err(CommandError::InvalidParams(message)) if message.contains("copper_clearance")
             && message.contains(&intent.id.to_string()) && message.contains(&obstacle.to_string())));
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!(session.revision(), revision);
@@ -431,7 +486,7 @@ pub(crate) mod regeneration {
         assert!(matches!(
             job.take_result(),
             Err(CommandError::InvalidParams(message))
-                if message.contains("CopperClearance")
+                if message.contains("copper_clearance")
                     && message.contains(&intent1.id.to_string())
                     && message.contains(&via2.to_string())
                     && !message.contains(&intent2.id.to_string())
@@ -1910,10 +1965,11 @@ pub(crate) mod regeneration {
         }
         let board = project.board_view(intent.board).unwrap();
         let block = super::super::command::check_edge(board, &board.outline_edges(), &shape, None).unwrap().unwrap();
+        assert_eq!(block.rule, super::super::edit::Rule::OutsideBoardOutline);
         assert_eq!(block.other_object, Uuid::from_u128(512).to_string());
         let expected = format!(
-            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
-            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+            "teardrop {} blocked by outside_board_outline at {} (gap {} nm; required {} nm)",
+            intent.id, block.other_object, block.actual_nm, block.required_nm
         );
         session.open_snapshot(Arc::new(project));
         session.apply("project.rename", &json!({"name":"Nested outlines"})).unwrap();
@@ -2295,8 +2351,8 @@ pub(crate) mod regeneration {
         assert_eq!(block.rule, super::super::edit::Rule::OutsideBoardOutline);
         assert_eq!(block.other_object, cutouts[0].id.to_string());
         let expected = format!(
-            "teardrop {} blocked by {:?} at {} (gap {} nm; required {} nm)",
-            intent.id, block.rule, block.other_object, block.actual_nm, block.required_nm
+            "teardrop {} blocked by outside_board_outline at {} (gap {} nm; required {} nm)",
+            intent.id, block.other_object, block.actual_nm, block.required_nm
         );
 
         let before = session.snapshot().unwrap();

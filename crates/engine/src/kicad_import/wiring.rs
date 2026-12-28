@@ -10,14 +10,14 @@ use pcbcraft_kicad::Point;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// A straight piece of wire between two distinct points, horizontal or vertical.
-pub(super) type Segment = (Point, Point);
+pub(crate) type Segment = (Point, Point);
 
 /// One native wire to draw: from one point to another through orthogonal bends.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Route {
-    pub(super) from: Point,
-    pub(super) to: Point,
-    pub(super) bends: Vec<Point>,
+pub(crate) struct Route {
+    pub(crate) from: Point,
+    pub(crate) to: Point,
+    pub(crate) bends: Vec<Point>,
 }
 
 /// The straight pieces of KiCad's wires, deduplicated, each ordered from its lesser end.
@@ -25,7 +25,7 @@ pub(super) struct Route {
 /// Native wires can't draw a diagonal piece, so any diagonal piece fails the whole call. The
 /// error lists both ends of every diagonal piece, in file order: wire by wire as the file lists
 /// them, and along each wire from its first point. Zero-length pieces are skipped.
-pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point, Point)>> {
+pub(crate) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point, Point)>> {
     let mut out = BTreeSet::new();
     let mut diagonal = Vec::new();
     for wire in wires {
@@ -48,7 +48,7 @@ pub(super) fn segments(wires: &[Vec<Point>]) -> Result<Vec<Segment>, Vec<(Point,
 /// end that does: the pieces connect there in KiCad. Overlapping runs on one line are merged
 /// first, since every point inside them is shared; points are indexed by line, so the work
 /// follows the number of segments and points rather than their product.
-pub(super) fn split(segments: &[Segment], cuts: &BTreeSet<Point>) -> Vec<Segment> {
+pub(crate) fn split(segments: &[Segment], cuts: &BTreeSet<Point>) -> Vec<Segment> {
     let mut on_x: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     let mut on_y: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     for p in segments.iter().flat_map(|(a, b)| [*a, *b]).chain(cuts.iter().copied()) {
@@ -82,6 +82,45 @@ pub(super) fn split(segments: &[Segment], cuts: &BTreeSet<Point>) -> Vec<Segment
     out
 }
 
+/// The points of `contacts` (wire ends and pins) that lie strictly inside a wire's middle where
+/// KiCad does not connect them: no point of `cuts` (a junction dot or label) is there and no
+/// wire on that line ends there. KiCad joins a wire's middle only at a dot or a label, while
+/// the native model joins anything that lands on a wire, so such a file can't be imported
+/// exactly. A wire end inside a run on its own line overlaps it, which KiCad joins, so only
+/// the crossing line counts. Lines are indexed, so the work follows the number of segments and
+/// points rather than their product. Returned in order, each point once.
+pub(super) fn unjoined_contacts(segments: &[Segment], contacts: &BTreeSet<Point>, cuts: &BTreeSet<Point>) -> Vec<Point> {
+    // Per line: the merged runs along it, and every point where a wire on it ends.
+    let mut vertical: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    let mut horizontal: BTreeMap<i64, Vec<(i64, i64)>> = BTreeMap::new();
+    let mut ends_x: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    let mut ends_y: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for &(a, b) in segments {
+        if a.x_nm == b.x_nm {
+            vertical.entry(a.x_nm).or_default().push((a.y_nm, b.y_nm));
+            ends_x.entry(a.x_nm).or_default().extend([a.y_nm, b.y_nm]);
+        } else {
+            horizontal.entry(a.y_nm).or_default().push((a.x_nm, b.x_nm));
+            ends_y.entry(a.y_nm).or_default().extend([a.x_nm, b.x_nm]);
+        }
+    }
+    let vertical: BTreeMap<i64, Vec<(i64, i64)>> = vertical.into_iter().map(|(line, mut runs)| (line, merged(&mut runs))).collect();
+    let horizontal: BTreeMap<i64, Vec<(i64, i64)>> = horizontal.into_iter().map(|(line, mut runs)| (line, merged(&mut runs))).collect();
+    // Whether `along` is strictly inside a run on `line` where no wire on that line ends.
+    let inside = |runs: &BTreeMap<i64, Vec<(i64, i64)>>, ends: &BTreeMap<i64, BTreeSet<i64>>, line: i64, along: i64| {
+        let ended = ends.get(&line).is_some_and(|ends| ends.contains(&along));
+        // Runs are ordered and apart, so only the last run starting before the point can hold it.
+        let holding = runs.get(&line).and_then(|runs| runs[..runs.partition_point(|&(start, _)| start < along)].last());
+        !ended && holding.is_some_and(|&(_, end)| along < end)
+    };
+    contacts
+        .iter()
+        .copied()
+        .filter(|p| !cuts.contains(p))
+        .filter(|p| inside(&vertical, &ends_x, p.x_nm, p.y_nm) || inside(&horizontal, &ends_y, p.y_nm, p.x_nm))
+        .collect()
+}
+
 /// Overlapping or touching runs on one line as single runs, in order.
 fn merged(runs: &mut [(i64, i64)]) -> Vec<(i64, i64)> {
     runs.sort_unstable();
@@ -98,7 +137,7 @@ fn merged(runs: &mut [(i64, i64)]) -> Vec<(i64, i64)> {
 /// Join pieces into routes. A route ends at every point in `stops` (pins, labels, junction dots
 /// and no-connect marks) and wherever pieces meet other than two at a time; it bends through
 /// the rest. A closed loop with no such point is broken at its least point.
-pub(super) fn plan(pieces: &[Segment], stops: &BTreeSet<Point>) -> Vec<Route> {
+pub(crate) fn plan(pieces: &[Segment], stops: &BTreeSet<Point>) -> Vec<Route> {
     let mut neighbors: BTreeMap<Point, Vec<Point>> = BTreeMap::new();
     for &(a, b) in pieces {
         neighbors.entry(a).or_default().push(b);
@@ -175,11 +214,11 @@ fn route(path: &[Point]) -> Route {
 }
 
 /// Union-find over small integer keys.
-struct Sets(Vec<usize>);
+pub(super) struct Sets(pub(super) Vec<usize>);
 
 impl Sets {
     /// The representative of `i`'s set, halving paths on the way.
-    fn find(&mut self, mut i: usize) -> usize {
+    pub(super) fn find(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
@@ -187,7 +226,7 @@ impl Sets {
         i
     }
     /// Merge the sets of `a` and `b`; nothing changes when they are one set already.
-    fn join(&mut self, a: usize, b: usize) {
+    pub(super) fn join(&mut self, a: usize, b: usize) {
         let (a, b) = (self.find(a), self.find(b));
         if a != b {
             self.0[a] = b;

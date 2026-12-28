@@ -849,6 +849,14 @@ fn a_net_locality_metadata_only_copper_edits_commit_in_shorted_relation_island()
         assert!(!ops.iter().any(|op| matches!(op, Op::Marked { .. } | Op::FinalPadWork { .. })), "{ops:?}");
     }
 
+    // The bulk property edit locks both in one step, and never as an affected short.
+    for locked in [true, false] {
+        let rev = s.revision();
+        run(&mut s, crate::SET_PROPERTY, json!({"board":board,"ids":[track_id,via_id],"property":"locked","value":locked})).unwrap();
+        assert_eq!(s.revision(), rev + 1);
+        assert_eq!((view(&s).tracks()[0].locked, view(&s).vias()[0].locked), (locked, locked));
+    }
+
     // 3. Via test-point set and clear commit via the fast path with zero island builds or markings.
     for (sides, expected) in [(json!("top"), Some(Sides::Top)), (json!(null), None)] {
         let rev = s.revision();
