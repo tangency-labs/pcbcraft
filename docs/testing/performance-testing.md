@@ -1125,8 +1125,9 @@ until its report arrives: the lowest value up to the page's request for the
 board (memory from the previous step is still being freed), the peak and the
 difference. A reading counts for the
 baseline only when it ended before that request. A reading is unknown, not a
-lower number, when a process of the browser is still there and its memory or
-its parent cannot be read (a sandboxed Chrome can refuse it). Unknown readings
+lower number, when a process of the browser gives no figure and is not confirmed
+gone or exited, or its parent cannot be read (a sandboxed Chrome can refuse
+it). Unknown readings
 are left out: the baseline and the peak come from the known readings only, so
 a peak can miss memory that an unknown reading would have shown. Each phase
 records `pss_samples` and `unknown_pss_samples`; trust its memory values only

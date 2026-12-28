@@ -286,10 +286,10 @@ test('a memory read still running at the request is not part of the baseline', a
 
 test('process memory is unknown when a live process cannot be read', async t => {
     const proc = path.join(await scratch(t), 'proc');
-    const process_ = async (pid, parent, rollup) => {
+    const process_ = async (pid, parent, rollup, state = 'S') => {
         await mkdir(path.join(proc, String(pid)), {recursive: true});
-        await writeFile(path.join(proc, String(pid), 'stat'), `${pid} (chrome (x)) S ${parent} 1 1 0\n`);
-        if (rollup) await writeFile(path.join(proc, String(pid), 'smaps_rollup'), rollup);
+        await writeFile(path.join(proc, String(pid), 'stat'), `${pid} (chrome (x)) ${state} ${parent} 1 1 0\n`);
+        if (rollup !== null) await writeFile(path.join(proc, String(pid), 'smaps_rollup'), rollup);
     };
     await process_(10, 1, 'Rss:  9999 kB\nPss:  2048 kB\n');
     await process_(11, 10, 'Pss:  1024 kB\n');
@@ -297,8 +297,18 @@ test('process memory is unknown when a live process cannot be read', async t => 
     await process_(99, 1, 'Pss:  4096 kB\n');
     await mkdir(path.join(proc, 'self'));
     assert.equal(await treePssMb(10, proc), 3.5);
-    // A process that exits between the listing and the read has no file: it adds nothing.
-    await process_(13, 10, null);
+    // A process that has exited and waits for its parent has no memory: it adds nothing,
+    // with no file or with an empty one.
+    await process_(13, 10, null, 'Z');
+    await process_(16, 10, '', 'Z');
+    assert.equal(await treePssMb(10, proc), 3.5);
+    // A process that is still there without the file, or without a Pss line in it, is not
+    // known to be gone: no total is honest.
+    for (const rollup of [null, '', 'Rss:  9999 kB\n']) {
+        await process_(17, 11, rollup);
+        assert.equal(await treePssMb(10, proc), null, String(rollup));
+        await rm(path.join(proc, '17'), {recursive: true});
+    }
     assert.equal(await treePssMb(10, proc), 3.5);
     // A file that is there and cannot be read belongs to a live process: no total is honest.
     await mkdir(path.join(proc, '14'));

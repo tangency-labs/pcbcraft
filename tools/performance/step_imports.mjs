@@ -311,30 +311,36 @@ export async function launch(chrome, extra, profile, timeoutMs = 30000, signal =
 }
 
 /// Sum the proportional resident memory of Chrome and every process below it, in MiB.
-/// Returns null where /proc is unavailable, and when a process that is still there cannot be
-/// read: a total without it would look like a measurement.
+/// Returns null where /proc is unavailable, and when a process that is not confirmed gone or
+/// exited gives no figure: a total without it would look like a measurement.
 export async function treePssMb(root, proc = '/proc') {
+    // The two errors a read gives for a process that has exited. Any other error is unknown.
+    const gone = error => {
+        if (error.code === 'ENOENT' || error.code === 'ESRCH') return null;
+        throw error;
+    };
     try {
         const parents = new Map();
         for (const entry of await readdir(proc)) {
             if (!/^\d+$/.test(entry)) continue;
             // Only a process that has exited may be left out: any other may belong to the tree.
-            const stat = await readFile(`${proc}/${entry}/stat`, 'utf8').catch(error => {
-                if (error.code === 'ENOENT' || error.code === 'ESRCH') return null;
-                throw error;
-            });
+            const stat = await readFile(`${proc}/${entry}/stat`, 'utf8').catch(gone);
             if (stat) parents.set(Number(entry), Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]));
         }
         const tree = [root];
         for (const pid of tree) for (const [child, parent] of parents) if (parent === pid) tree.push(child);
         let kb = 0;
         for (const pid of tree) {
-            // A process that has exited has no file, or fails the read with ESRCH.
-            const rollup = await readFile(`${proc}/${pid}/smaps_rollup`, 'utf8').catch(error => {
-                if (error.code === 'ENOENT' || error.code === 'ESRCH') return '';
-                throw error;
-            });
-            kb += Number(rollup.match(/^Pss:\s+(\d+) kB/m)?.[1] ?? 0);
+            const rollup = await readFile(`${proc}/${pid}/smaps_rollup`, 'utf8').catch(gone);
+            const pss = rollup?.match(/^Pss:\s+(\d+) kB/m)?.[1];
+            if (pss !== undefined) {
+                kb += Number(pss);
+                continue;
+            }
+            // No figure: the process adds nothing only when it is confirmed gone (no entry any
+            // more) or exited (state Z or X). One that is still there has memory we did not read.
+            const stat = await readFile(`${proc}/${pid}/stat`, 'utf8').catch(gone);
+            if (stat && !/^[ZX]/.test(stat.slice(stat.lastIndexOf(')') + 2))) throw new Error('unread process');
         }
         return kb / 1024;
     } catch {
