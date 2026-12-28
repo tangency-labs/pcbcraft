@@ -114,8 +114,8 @@ fn refused_ready_block_drops_payload_before_slot_release(app: &mut PcbApp, ctx: 
     let permit = SetupUploadPermit::acquire().unwrap();
     *request.authority.setup_upload.lock().unwrap() = Some(SetupUpload::Queued(body, permit));
     request.body = request.authority.admit_setup_upload().unwrap();
-    let source = pcbcraft_engine::clipboard::blocks::BlockSource::capture(&app.session);
     let job = app.session.prepare_insert_block(&request.take_command_params()).unwrap();
+    let source = job.source().clone();
     let worker = request.authority.block_worker(job);
     let ready = worker(&AtomicBool::new(false));
     let (tx, rx) = mpsc::sync_channel(1);
