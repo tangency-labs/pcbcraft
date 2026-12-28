@@ -3673,7 +3673,9 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert!(footprints.iter().all(|(_, at)| !camera_shows(&h.state().views.active.camera, *at)), "start away from the finding");
     let peer_camera = |h: &Harness<'_, PcbApp>| {
         let camera = &h.state().views.view(peer).unwrap().camera;
-        (camera.center(), camera.zoom())
+        // Where the origin is drawn, not `center()`: that follows the clear area beside the cards,
+        // which changes with the height of the Properties card while the camera stays put.
+        (camera.screen(Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO), camera.zoom())
     };
     let peer_before = peer_camera(&h);
     let state = |h: &Harness<'_, PcbApp>| {
@@ -3787,7 +3789,10 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
     assert_eq!(app.views.active.board.selection, project.board_view(board).unwrap().footprint_ids().collect());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
-    h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
+    let outline = "No outline · The board has no closed Board Outline";
+    h.get_all_by_label_contains(outline).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label_contains(outline).next().unwrap().click();
     h.run();
     let app = h.state();
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());

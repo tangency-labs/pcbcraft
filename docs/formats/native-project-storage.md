@@ -2743,7 +2743,12 @@ inspect it. Neither command overwrites a current project or adopts the copy into
 a running editor. On the desktop, the Local History tab of **File → Version
 History…** lists the same versions and restores one as a copy beside the saved
 project; live MCP clients use `file.versions` and `file.restore_local_version`
-(see [the live MCP guide](../mcp.md)). Headless MCP does not offer local history yet.
+(see [the live MCP guide](../mcp.md)). A headless MCP session started with a project
+file lists them with `file.local_versions` and copies one out with
+`file.restore_local_version` (see [the headless
+guide](../automation/headless-mcp.md#restore-a-version-from-local-history)). Over MCP,
+`as_folder` exports an archive version as a portable project folder. Listing and
+restoring use the retention limits above and never change the store.
 
 ## Unsaved-work recovery store
 

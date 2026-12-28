@@ -493,7 +493,8 @@ keeping layers and widths; a collapsed segment is refused. `pcb.set_track_width`
 `pcb.set_via_size` gives `vias` one `via_diameter_nm` and `via_drill_nm`, and
 `pcb.set_via_span` gives them one [`span`](#blind-and-buried-vias). Each is one
 undo step, checks shorts for the copper it changes, and is not an edit when nothing
-changes. Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
+changes. To change one property on a list of tracks and vias, use
+[`pcb.set_property`](#set-one-property-on-many-objects). Deleting takes `tracks` and/or `vias`, unique UUIDs from `project.boards[].tracks`
 and `.vias`; at least one item is required, and deleting a via keeps its tracks. A route is refused whole when a point is out of range,
 neighbors repeat, the layer is not copper in the board setup, or its copper would
 join pads on two different nets (the error names both, and its `details` locate the
@@ -606,6 +607,38 @@ read-only `resolve_counterparts` tool returns complete pin/pad sets and explicit
 unavailable states at a captured revision; see [pin/pad correspondence](../formats/pin-pad-correspondence.md)
 for qualified addresses and the versioned response. `cross_probe` retains its
 singular compatibility response.
+
+### Set one property on many objects
+
+`pcb.set_property` sets one `property` to one `value` on every track and via in `ids`,
+in one undo step. `ids` lists 1 to 65536 unique UUIDs from
+`project.boards[].tracks` and `.vias`.
+
+| `property` | Applies to | `value` |
+| --- | --- | --- |
+| `width_nm` | Straight tracks | Integer nanometers |
+| `diameter_nm` | Vias; the drill stays as it is | Integer nanometers |
+| `drill_nm` | Vias; the diameter stays as it is | Integer nanometers |
+| `locked` | Straight tracks and vias | `true` or `false` |
+
+```json
+{"command": "pcb.set_property", "params": {"ids": ["<track>", "<track>"],
+  "property": "width_nm", "value": 400000, "dry_run": true, "expected_revision": 12}}
+```
+
+The result is `revision` plus `set_property`: `board`, `property`, `dry_run` and
+`changes`, with the `id`, `old` and `new` value of each object that changes. Objects
+that already have the value are left out, and an edit that changes nothing adds no
+revision or undo step.
+
+The edit is refused whole, with nothing changed, if an ID is unknown or repeated, an
+object does not have the property, a via's drill would not be smaller than its diameter,
+resized copper would join two different nets, or a resized object is locked. With
+`dry_run` true the same checks run and nothing changes. Circular arc tracks are not
+accepted. On boards with active teardrops, the browser can change `locked` without
+regenerating copper, but cannot change widths, diameters or drills. An open editor
+prepares the edit off the editor thread, and headless [ordered batches](#ordered-batches)
+accept it as a step.
 
 ### Blind and buried vias
 
@@ -782,6 +815,37 @@ a disk read that the system cannot interrupt ends only when that read returns, s
 can wait longer in that case. A commit that holds a different
 project in the same place returns `invalid_params`.
 
+#### Restore a version from local history
+
+When a desktop Save replaces a project, it tries to keep the previous version on this computer,
+with or without Git. See [when history can be skipped and how long versions are kept](../formats/native-project-storage.md#local-history-of-saved-versions).
+An editable headless session started with `--project P` can list those versions of `P` and write
+one of them as a separate project:
+
+```json
+{"command":"file.local_versions","params":{}}
+{"command":"file.restore_local_version","params":{"id":"<id>","destination":"/absolute/path/earlier-board"}}
+```
+
+`file.local_versions` returns `versions`, newest first. Each has its `id`, `saved_until` (Unix
+milliseconds when a later save replaced it) and stored `format`, `folder` or `archive`. These are
+the versions and IDs that `pcbcraft-cli project.list_history` lists; the list is empty when none
+are kept. `file.versions` lists Git commits instead. Only desktop saves add versions: `file.save`
+in a headless session does not.
+
+`file.restore_local_version` works like the [live command](../mcp.md) and returns when the copy is
+written. `destination` must be absolute and unused. An archive version is written as the original
+`.pc` bytes and a folder version as a project folder. Set `as_folder` to `true` to export an archive
+version as a portable project folder instead; it is `false` by default. The reply gives the `id`,
+the written `path` and `format`, and the session `revision`. The session's project, its revision,
+its Undo history and its saved files do not change; open the copy in another session to use it.
+
+A destination that exists, is relative, or is inside a project folder or the history store returns
+`invalid_params`, as does an `id` that is not 64 lowercase hexadecimal digits. An unknown or expired
+version, a store that is busy with another save or restore (try again), a missing parent folder, a
+session started without a project file and a session whose project was replaced by `project.new`
+return `unavailable`. These refusals write nothing.
+
 #### Compare with an earlier copy
 
 To see what changed on the board since an earlier version, compare it with
@@ -794,8 +858,13 @@ another saved copy of the project:
 The copy is only read. The session's unsaved edits are part of the comparison,
 which lists added, removed and changed objects with their old and new values
 ([what is compared](../pcb/board-object-diff.md)). `limit` takes 0 to 256 changes, 256 by
-default, and `counts` is complete either way. A copy that cannot be opened returns
-`unavailable`; a project without this board returns `invalid_params`.
+default, and `counts` is complete either way. Pass `"electrical": true` to also
+include an `electrical` section with routed length and connectivity changes per
+matched net (off by default, so omitting it or passing `false` leaves the reply
+unchanged). A copy that cannot be opened returns `unavailable`; a project
+without this board returns `invalid_params`. When `electrical` is `true`, boards
+with arc tracks, via teardrops, unsupported post-machining or unresolved pad
+geometry also return `unavailable`.
 
 To compare the open board's **accepted schematic baseline** with the schematic
 and embedded footprints in a saved copy of this project, use:
@@ -826,7 +895,8 @@ Neither source measures copper connectivity or routed lengths.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
-`file.restore_version`, `file.compare_board` and `file.compare_design` with the session's scope; a `--read-only`
+`file.restore_version`, `file.local_versions`, `file.restore_local_version`,
+`file.compare_board` and `file.compare_design` with the session's scope; a `--read-only`
 session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:
@@ -991,6 +1061,8 @@ change the arrangement instead. See
 reports the nets that join or split; see [find and replace text](../schematic/find-and-replace.md).
 `schematic.label_pins` labels many pins of one symbol in one step; see
 [label pins](../schematic/label-pins.md).
+`schematic.swap_units` exchanges two equivalent units of one component; see
+[swap units](../schematic/swap-units.md).
 
 `schematic.place_fields` moves overlapping reference and value text to a clear spot; see
 [place symbol fields](../schematic/place-fields.md).
@@ -1083,6 +1155,9 @@ optional whole-degree `rotation` and `side` (`front` or `back`) with the same
 short check, in one undo step. The native
 Update PCB cursor handoff commits through this same command. Inspect and describe
 the command before supplying IDs or coordinates; spacing is not a DRC result.
+The reply of both commands and of `pcb.place_footprint` lists the
+[courtyard overlaps](board-commands.md#footprint-moves-and-dragged-tracks) of the placed
+footprints as warnings.
 
 ## Headless recovery
 
@@ -1222,7 +1297,8 @@ this release; live editor sessions do not list it and return `unavailable`).
   The reply adds `dry_run: true` and `changes` with `{created, changed, deleted}`
   counts for `project` (name), `component` (logical part), `symbol` (placed
   unit), `wire`, `junction` (including free ends), `no_connect_end`, `net`
-  (persistent registry record) and `pair` (differential pair). Counts compare
+  (persistent registry record), `pair` (differential pair), `track` (straight
+  board track) and `via`. Counts compare
   the final scratch state with the starting snapshot by stable ID, including
   wire healing and net reconciliation during placement. A retained net that
   becomes retired or a pair flagged for review counts as changed, not deleted.
