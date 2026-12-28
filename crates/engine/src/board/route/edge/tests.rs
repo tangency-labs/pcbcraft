@@ -845,7 +845,9 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
         definition::PadShape,
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
     };
-    let (mut session, params) = fixture();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
     session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
     let symbol = session.project().unwrap().symbols().last().unwrap().id();
     // Place resistor-0402 so pad 1 is anchored at (0, -19.4) mm and pad 2 is clear to the right.
@@ -855,6 +857,10 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
             &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":500_000,"y_nm":-19_400_000,"expected_revision":session.revision()}),
         )
         .unwrap();
+    let drawing = outline_square(&mut session, -20, -20, 40);
+    let params = json!({"board":view(&session).target.board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
+        "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"left","layer":copper_layers(&session)[0],
+        "width_nm":200_000,"offset_nm":500_000});
     let footprint = view(&session).footprints().next().unwrap().id;
     let u_shape = [
         p(-200_000, -200_000),
