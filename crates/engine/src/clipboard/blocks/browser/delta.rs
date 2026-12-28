@@ -60,9 +60,11 @@ enum Row {
     Entry(crate::buses::BusEntry),
     Registry,
     Net(Box<crate::nets::Record>),
+    Pairs,
+    Pair(Arc<crate::nets::Pair>),
     Ownership(Option<Vec<Registration>>),
     Zone(usize, Box<crate::board::zones::Zone>),
-    Via(usize, crate::board::track::Via),
+    ViaAssignment(usize, Uuid, Option<crate::nets::NetAddress>),
     Relations(Option<Arc<crate::board::relations::Relations>>),
     LocalLibrary(Arc<library::sources::inventory::LocalLibrary>),
     DropAsset(String),
@@ -209,6 +211,13 @@ pub(super) fn encode(old: &Project, next: &Project, refused: &[(Reference, Strin
             out.push(Row::Net(Box::new(net.clone())))?;
         }
     }
+    // A member can gain a terminal without changing its persistent net record.
+    if next.net_registry.pairs != old.net_registry.pairs {
+        out.push(Row::Pairs)?;
+        for pair in next.net_registry.pairs.iter() {
+            out.push(Row::Pair(pair.clone()))?;
+        }
+    }
     if next.board.ownership != old.board.ownership {
         out.push(Row::Ownership(next.board.ownership.records()))?;
     }
@@ -218,8 +227,9 @@ pub(super) fn encode(old: &Project, next: &Project, refused: &[(Reference, Strin
         }
     }
     for (i, via) in next.board.vias.iter().enumerate() {
-        if old.board.vias.get(i) != Some(via) {
-            out.push(Row::Via(i, via.clone()))?;
+        let previous = old.board.vias.get(i).filter(|v| v.id == via.id).ok_or("Unexpected block via.")?;
+        if previous.net_assignment != via.net_assignment {
+            out.push(Row::ViaAssignment(i, via.id, via.net_assignment))?;
         }
     }
     if next.board.relations != old.board.relations {
@@ -403,9 +413,15 @@ impl Reader {
                 Row::Entry(v) => Arc::make_mut(&mut sheet.bus_entries).push(v),
                 Row::Registry => Arc::make_mut(&mut next.net_registry).records = Arc::default(),
                 Row::Net(net) => Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).records).push(*net),
+                Row::Pairs => Arc::make_mut(&mut next.net_registry).pairs = Arc::default(),
+                Row::Pair(pair) => Arc::make_mut(&mut Arc::make_mut(&mut next.net_registry).pairs).push(pair),
                 Row::Ownership(records) => Arc::make_mut(&mut next.board).ownership = Ownership::decode(records, next)?,
                 Row::Zone(i, zone) => *Arc::make_mut(&mut next.board).zones.get_mut(i).ok_or("Missing zone.")? = *zone,
-                Row::Via(i, via) => *Arc::make_mut(&mut next.board).vias.get_mut(i).ok_or("Missing via.")? = via,
+                Row::ViaAssignment(i, id, assignment) => {
+                    // Patch only the successor address. Via serde omits the board-owned test-point marks.
+                    let via = Arc::make_mut(&mut next.board).vias.get_mut(i).filter(|v| v.id == id).ok_or("Missing via.")?;
+                    via.net_assignment = assignment;
+                }
                 Row::Relations(v) => Arc::make_mut(&mut next.board).relations = v,
                 Row::LocalLibrary(v) => next.local_library = v,
                 Row::DropAsset(path) => {
