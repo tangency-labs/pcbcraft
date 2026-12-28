@@ -358,18 +358,23 @@ pub fn capacity(spec: &Spec) -> Result<i64, String> {
 /// The most centerline length, at most `cap`, that some count of bumps on the segment of
 /// `spec` adds within its amplitude limits. `n` bumps reach from `n` bumps of the minimum
 /// amplitude to `n` of `amplitude_max_nm`, so a cap between two counts gets the top of the
-/// lower one. A cap below one bump of the minimum amplitude comes back unchanged, so that
-/// [`plan`] refuses it with its reason. Refuses as [`capacity`] does; `add_nm` is not looked at.
+/// lower one; whether a count reaches the cap is decided by [`plan`] in `spec`'s layout, at most
+/// once per count. A cap no count reaches comes back unchanged, so that [`plan`] refuses it with
+/// its reason. Refuses as [`capacity`] does; `add_nm` is not looked at.
 pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
     if spec.width_nm <= 0 || spec.spacing_nm < 0 {
         return Err("the track width must be positive and the spacing at least zero".into());
     }
     let room = room(spec)?;
-    let chamfer = room.chamfer as f64;
-    let (least, most) = (bump_gain(room.min as f64, chamfer), bump_gain(spec.amplitude_max_nm as f64, chamfer));
-    // The highest count whose lowest length, rounded up to the nanometre, fits under the cap;
-    // rounding up keeps every bump at or above the minimum.
-    Ok((1..=room.fit).rev().find(|&n| ((n as f64 * least).ceil() as i64) <= cap).map_or(cap, |n| cap.min((n as f64 * most).floor() as i64)))
+    let most = bump_gain(spec.amplitude_max_nm as f64, room.chamfer as f64);
+    // From the most bumps down, the cap or that count's full-height length, whichever is smaller,
+    // and the first of these that `plan` accepts: eligibility then follows the planner's own
+    // rounding of bump heights, in either layout.
+    Ok((1..=room.fit)
+        .rev()
+        .map(|n| cap.min((n as f64 * most).floor() as i64))
+        .find(|&add| plan(&Spec { add_nm: add, ..*spec }).is_ok())
+        .unwrap_or(cap))
 }
 
 #[cfg(test)]

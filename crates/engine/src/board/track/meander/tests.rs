@@ -291,7 +291,7 @@ fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
         let mut previous = 0;
         let mut cap = least.ceil() as i64 + 1;
         while cap <= most + 500_000 {
-            let add = at_most(&base, cap).unwrap();
+            let add = at_most(&Spec { layout, ..base }, cap).unwrap();
             assert!(add <= cap && add >= previous, "{layout:?} cap {cap}: {add} after {previous}");
             let mut at = base;
             (at.add_nm, at.layout) = (add, layout);
@@ -301,6 +301,24 @@ fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
             cap += 7_919;
         }
         assert_eq!(previous, most, "{layout:?}: a cap past the capacity gets all of it");
+    }
+}
+
+/// A cap at the lowest length of two bumps, which the planner accepts by rounding each bump's
+/// height to the nanometre, gets two bumps rather than one, in both layouts.
+#[test]
+fn at_most_keeps_a_count_the_planner_accepts_by_rounding() {
+    let mut base = spec(0);
+    (base.end.x_nm, base.width_nm, base.spacing_nm) = (30_000_000, 250_000, 750_000);
+    (base.amplitude_min_nm, base.amplitude_max_nm) = (Some(1_500_000), 1_500_000);
+    let two = 2. * bump_gain(1_500_000., 500_000.);
+    let cap = two.floor() as i64;
+    assert!(two.ceil() as i64 > cap, "the case needs a fractional two-bump length: {two}");
+    for layout in [Layout::Spread, Layout::Packed] {
+        let at = Spec { layout, ..base };
+        assert!(plan(&Spec { add_nm: cap, ..at }).is_ok(), "{layout:?}: the planner accepts {cap}");
+        assert_eq!(at_most(&at, cap).unwrap(), cap, "{layout:?}");
+        assert_eq!(plan(&Spec { add_nm: cap, ..at }).unwrap().bumps, 2, "{layout:?}");
     }
 }
 
