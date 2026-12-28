@@ -158,6 +158,14 @@ label's ID).
   **Move Sheet Pin**. A pin whose sheet symbol is also selected moves with the
   sheet instead. A move that puts two pins of one sheet on the same point is
   refused, and so is one that lands a pin on another net unless `join_nets` is true.
+  With **M**, the wires on a label or pin outside the group stay behind with a free
+  end, as a part's wires do. A label or pin that lands exactly on a wire end, after a
+  move, rotate or mirror, joins it, and one on a wire splits it there, as a part's pin
+  joins it, so moving the group back onto the ends it left reconnects them. A label
+  takes every free wire end at its anchor and leaves a crossing as it is, since it
+  names every wire through its anchor anyway; a pin that meets two different wires
+  there is refused, as a part's pin is. Moving one label by editing its position
+  (`schematic.edit_hierarchical_label`) joins the same way.
 - **Delete.** A selected label is removed as **Delete Hierarchical Label** removes
   it: its pin on the parent sheet symbol and the wires on either end go too. A sheet
   pin is never deleted on its own, because it is its child label; the rest of the

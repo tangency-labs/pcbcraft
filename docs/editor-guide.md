@@ -507,7 +507,10 @@ pins connects it to the preserved wire ends.
 With multiple items selected, **M** moves the selection while disconnecting contacts
 to unselected objects. Selected symbols, wire routes, named-net labels, buses and
 bus entries move together; connections within the selection remain intact, and
-no-connect markers follow their selected owners. Unselected wires stay in place. **G** grabs the group
+no-connect markers follow their selected owners. Unselected wires stay in place.
+Wherever a selected pin, hierarchical label or sheet pin lands exactly on a wire end
+or wire, it joins that wire, so moving a group back onto the wire ends it left
+reconnects it; see [hierarchical sheets](schematic/hierarchical-sheets.md). **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
 A wire that stretches keeps any unselected label or power pin along its route: the

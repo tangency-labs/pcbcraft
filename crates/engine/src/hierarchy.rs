@@ -605,6 +605,8 @@ impl Session {
     /// part of the same undo step, and validation failure never publishes partial state.
     /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
     /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
+    /// Editing a hierarchical label to a new anchor heals as a group move does: its wires follow
+    /// it, and it joins a wire end or wire it lands on, cleaning up the routes it touches.
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
     pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -741,6 +743,7 @@ impl Session {
                     if *old == label {
                         return Ok(());
                     }
+                    let moved = old.at != label.at;
                     if old.name != label.name && !label.imported_aliases.is_empty() {
                         let old_name = old.name.clone();
                         for alias in Arc::make_mut(&mut project.sheet_mut().net_labels) {
@@ -753,6 +756,11 @@ impl Session {
                         }
                     }
                     Arc::make_mut(&mut project.sheet_mut().labels)[index] = label;
+                    // The label's wires follow its anchor; where it lands on another wire it
+                    // joins that wire as a group move does.
+                    if moved {
+                        project = project.healed(self.open_project()?, self.revision(), crate::wire::Healing::from_params(params))?;
+                    }
                 } else {
                     Arc::make_mut(&mut project.sheet_mut().labels).push(label);
                 }
