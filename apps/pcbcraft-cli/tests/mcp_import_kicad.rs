@@ -81,14 +81,12 @@ fn inspect() -> (&'static str, Value) {
 
 /// Run one `pcbcraft-cli mcp` process on stdin and stdout and return each tool call's reply.
 fn session(options: &[&std::ffi::OsStr], calls: &[(&str, Value)]) -> Vec<Reply> {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"))
-        .arg("mcp")
-        .args(options)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    session_with(Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")), options, calls)
+}
+
+/// [`session`] for a prepared `pcbcraft-cli` command, such as one with its own environment.
+fn session_with(mut cli: Command, options: &[&std::ffi::OsStr], calls: &[(&str, Value)]) -> Vec<Reply> {
+    let mut child = cli.arg("mcp").args(options).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     {
         let mut input = child.stdin.take().unwrap();
         writeln!(input, "{}", json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2024-11-05"}})).unwrap();
@@ -520,4 +518,60 @@ fn a_repeated_import_does_not_save_over_the_opened_project() {
     replies[6].ok();
     let reopened = session(&["--project".as_ref(), opened.as_os_str()], &[inspect()]);
     assert_eq!(reopened[0].ok()["project"]["name"], "Edited");
+}
+
+/// One session offers the import beside the local saved versions. The versions belong to the
+/// project the session opened: after an import of another design both local-version commands
+/// and `file.save` refuse without writing, and Undo gives all three back.
+#[test]
+fn the_import_and_the_local_versions_share_one_session() {
+    const LIST: &str = "file.local_versions";
+    const RESTORE: &str = "file.restore_local_version";
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = project(&dir.path().join("kicad"));
+    let archive = dir.path().join("Kept.pc");
+    saved_project(&archive);
+    let copy = dir.path().join("copy");
+    let list = || execute(LIST, json!({}));
+    let restore = || execute(RESTORE, json!({"id": "0".repeat(64), "destination": copy}));
+    // A private store, so the versions of the user's own projects are never read.
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli"));
+    cli.env(pcbcraft_storage::recovery::DIR_VARIABLE, dir.path().join("store"));
+    let replies = session_with(
+        cli,
+        &["--project".as_ref(), archive.as_os_str()],
+        &[
+            ("describe_commands", json!({"commands": [IMPORT, LIST, RESTORE]})),
+            list(),
+            import(&manifest),
+            list(),
+            restore(),
+            execute("file.save", json!({})),
+            execute("edit.undo", json!({})),
+            list(),
+            restore(),
+            execute("file.save", json!({})),
+            inspect(),
+        ],
+    );
+    let described: Vec<_> = replies[0].ok().as_array().unwrap().iter().map(|command| command["id"].clone()).collect();
+    assert_eq!(described, [IMPORT, LIST, RESTORE]);
+    assert_eq!(replies[1].ok()["versions"], json!([]));
+    replies[2].ok();
+    for refused in &replies[3..5] {
+        assert_eq!(refused.code(), "unavailable", "{refused:?}");
+        assert!(refused.message().contains("not the one this session opened"), "{refused:?}");
+    }
+    assert_eq!(replies[5].code(), "unavailable", "{:?}", replies[5]);
+    assert!(replies[5].message().contains("file.save_as"), "{:?}", replies[5]);
+    replies[6].ok();
+    assert_eq!(replies[7].ok()["versions"], json!([]));
+    assert_eq!(replies[8].code(), "unavailable", "{:?}", replies[8]);
+    assert!(replies[8].message().contains("unknown or has expired"), "{:?}", replies[8]);
+    replies[9].ok();
+    assert_eq!(replies[10].ok()["project"]["name"], "Kept");
+    assert!(!copy.exists());
+    // The opened project is unedited after Undo, so the save keeps its contents.
+    let reopened = session(&["--read-only".as_ref(), "--project".as_ref(), archive.as_os_str()], &[inspect()]);
+    assert_eq!(reopened[0].ok()["project"]["name"], "Kept");
 }
