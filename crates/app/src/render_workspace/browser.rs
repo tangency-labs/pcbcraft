@@ -33,18 +33,20 @@ struct Snapshot {
 extern "C" {
     #[wasm_bindgen(js_name = hasSnapshot)]
     fn has_snapshot() -> bool;
-    #[wasm_bindgen(js_name = warmBoard)]
-    fn warm_board(callback: &Function);
     #[wasm_bindgen(catch, js_name = buildBoard)]
     fn start(module: JsValue, project: Uint8Array, options: &str, partial: &Function) -> Result<Promise, JsValue>;
 }
 
+/// Describe a rejection for the pane. A value that is neither text nor an `Error` has no
+/// readable form, and converting it would throw and leave the pane waiting.
 fn error(e: JsValue) -> String {
-    format!("Board preview failed: {}", js_sys::JsString::from(e))
+    let reason = e.as_string().or_else(|| e.dyn_ref::<js_sys::Error>().map(|e| String::from(e.message())));
+    format!("Board preview failed: {}", reason.as_deref().unwrap_or("unknown error"))
 }
 
 /// Send the current snapshot or reuse the worker copy. Forward partial frames and report
-/// serialization, worker and frame decoding failures to the pane.
+/// renderer, serialization, worker and frame decoding failures to the pane. A pane's renderer
+/// is created first, so a browser that cannot draw the preview starts no worker.
 pub(super) async fn build(
     input: SceneInput,
     request: Request,
@@ -53,37 +55,28 @@ pub(super) async fn build(
     progress: &Progress,
     first: bool,
 ) -> Built {
+    let pipeline = match &render {
+        Some(render) => Some(gpu::try_pipeline(render).await?),
+        None => None,
+    };
     let options = serde_json::to_string(&(request, input.colors.as_ref())).map_err(|e| e.to_string())?;
     let source = Arc::downgrade(&input.project);
     let reuse = has_snapshot() && SENT.with_borrow(|old| old.ptr_eq(&source));
     let bytes = if reuse { Vec::new() } else { persistence::encode_packed(input.project)? };
     let background = progress.clone();
-    let pipeline = std::rc::Rc::new(std::cell::OnceCell::new());
     let partial_pipeline = pipeline.clone();
-    let renderer = render.clone();
     let partial = Closure::<dyn FnMut(JsValue)>::new(move |value| {
         if first && let Ok(mesh) = unpack(value) {
-            let p = partial_pipeline.get_or_init(|| renderer.as_ref().map(gpu::pipeline));
-            let _ = frames.try_send((mesh, p.clone()));
+            let _ = frames.try_send((mesh, partial_pipeline.clone()));
         }
         background.report("Loading 3D components…");
     });
     let promise = start(wasm_bindgen::module(), Uint8Array::from(bytes.as_slice()), &options, partial.as_ref().unchecked_ref()).map_err(error)?;
     drop(bytes);
-    // Start compiling the pane's pipelines while the worker is building the board.
-    if let Some(rs) = render.clone() {
-        let warm = pipeline.clone();
-        warm_board(
-            &Closure::once_into_js(move || {
-                warm.get_or_init(|| Some(gpu::pipeline(&rs)));
-            })
-            .unchecked_into(),
-        );
-    }
     let result = JsFuture::from(promise).await.map_err(error)?;
     SENT.set(source);
     let mesh = unpack(result)?;
-    Ok((mesh, pipeline.get_or_init(|| render.as_ref().map(gpu::pipeline)).clone()))
+    Ok((mesh, pipeline))
 }
 
 /// Decode metadata, opaque vertices, palette and translucent vertices. Reject invalid array types or metadata.
