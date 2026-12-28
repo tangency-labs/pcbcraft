@@ -82,8 +82,9 @@
   **Across sheets**, `nets.sheet_overview`).
 - Standalone [reusable schematic blocks](../schematic/reusable-blocks.md) (`.pcblock`,
   `pcbcraft-block/1`) across the engine, headless MCP, live editor MCP and desktop UI:
-  **Save as Block…** and **Insert Block…** in **Capture → Clipboard**, schematic canvas,
-  hierarchy and Project Browser sheet context menus use `schematic.capture_block` and
+  **Save as Block…** and **Insert Block…** appear in **Capture → Clipboard**, the schematic
+  canvas menu and the Project Browser sheet menu (there, **Save Sheet as Block…**).
+  Hierarchy menus offer only **Save as Block…**. The actions use `schematic.capture_block` and
   `schematic.insert_block` with bounded off-thread atomic `.pcblock` I/O, a live `dry_run`
   preview dialog with editable X/Y placement, fresh references, isolated local nets,
   preserved ports/global/power anchors and one-step undo.

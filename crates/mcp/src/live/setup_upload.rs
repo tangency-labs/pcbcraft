@@ -1,7 +1,7 @@
-//! Native-only transport for complete Board Setup requests. The editor still sees one
+//! Native-only transport for complete Board Setup and reusable block insertion requests. The editor still sees one
 //! ordinary engine request, with no change to command API versions or project semantics.
 use craft_control::loopback::{AUTH_LIMIT, Connection};
-use pcbcraft_engine::{PREVIEW_BOARD_SETUP, SET_BOARD_SETUP, error_codes::ErrorCode};
+use pcbcraft_engine::{PREVIEW_BOARD_SETUP, SET_BOARD_SETUP, clipboard::blocks::INSERT, error_codes::ErrorCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -18,7 +18,7 @@ const ACK_LIMIT: usize = 1024;
 /// decoded heap use; the native endpoint reserves one upload through editor completion.
 pub const MAX_BODY_BYTES: usize = 16 << 20;
 
-/// A small, already authenticated request to reserve exactly one Setup body.
+/// A small, already authenticated request to reserve exactly one body.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Upload {
@@ -27,7 +27,7 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// Admit only the two commands with complete Board Setup values, ahead of body allocation.
+    /// Admit only complete setup commands and single-block insertions ahead of body allocation.
     /// A non-upload remains on the unmodified single-frame path.
     pub fn from_header(header: &mut Value) -> Result<Option<Self>, Failure> {
         if header["method"] != METHOD {
@@ -37,7 +37,7 @@ impl Upload {
             return Err(invalid_header());
         }
         let upload: Self = serde_json::from_value(header["params"].take()).map_err(|_| invalid_header())?;
-        if !is_setup(&upload.command) || upload.bytes == 0 {
+        if !uploadable(&upload.command) || upload.bytes == 0 {
             return Err(invalid_header());
         }
         if upload.bytes > MAX_BODY_BYTES {
@@ -47,11 +47,15 @@ impl Upload {
     }
 
     /// Authorize transfer, not execution, then decode exactly the declared JSON frame. The
-    /// second frame cannot substitute another command or request a large inspection reply.
+    /// second frame cannot substitute another command. Setup still requires compact replies;
+    /// block insertion checks the complete candidate reply size before publication.
     pub fn receive(self, peer: &mut Connection) -> Result<Value, Failure> {
         peer.send(&json!({"upload": READY})).map_err(|_| invalid_body())?;
         let body = peer.receive_exact(self.bytes, MAX_BODY_BYTES).map_err(|_| invalid_body())?;
-        if command(&body) != Some(self.command.as_str()) || body["params"]["inspect"] != false || body.get("token").is_some() {
+        if command(&body) != Some(self.command.as_str())
+            || (self.command != INSERT && body["params"]["inspect"] != false)
+            || body.get("token").is_some()
+        {
             return Err(invalid_body());
         }
         Ok(body)
@@ -71,7 +75,7 @@ pub(super) fn payload(body: &Value, secret_len: usize) -> Result<Option<(Value, 
     if bytes.len().saturating_add(b",\"token\":\"\"".len()).saturating_add(secret_len) <= AUTH_LIMIT {
         return Ok(None);
     }
-    if body["params"]["inspect"] != false {
+    if command != INSERT && body["params"]["inspect"] != false {
         return Err(Failure::new(
             ErrorCode::InvalidRequest,
             "A large Board Setup request requires `inspect: false`; inspect the project separately.",
@@ -107,15 +111,12 @@ pub(super) fn send_body(peer: &mut Connection, bytes: &[u8]) -> Result<(), Failu
     let answer = peer.receive(ACK_LIMIT).map_err(|_| missing_ack())?.ok_or_else(missing_ack)?;
     if answer == json!({"upload":READY}) {
         return peer.send_frame(bytes).map_err(|_| {
-            Failure::new(ErrorCode::ConnectionFailed, "Could not finish sending Board Setup. Inspect the project before retrying an edit.")
+            Failure::new(ErrorCode::ConnectionFailed, "Could not finish sending the upload. Inspect the project before retrying an edit.")
         });
     }
     if let Some(error) = answer["error"].as_str() {
         if error == format!("Unknown live control method `{METHOD}`") {
-            return Err(Failure::new(
-                ErrorCode::Unavailable,
-                "The editor does not support large Board Setup requests. Update the editor or use headless MCP.",
-            ));
+            return Err(Failure::new(ErrorCode::Unavailable, "The editor does not support expanded uploads. Update the editor or use headless MCP."));
         }
         return Err(Failure::from_reply(&answer, error));
     }
@@ -130,16 +131,13 @@ pub(super) fn send_body_timed(peer: &mut Connection, bytes: &[u8]) -> Result<(u6
     if answer == json!({"upload":READY}) {
         let send_start = Instant::now();
         peer.send_frame(bytes).map_err(|_| {
-            Failure::new(ErrorCode::ConnectionFailed, "Could not finish sending Board Setup. Inspect the project before retrying an edit.")
+            Failure::new(ErrorCode::ConnectionFailed, "Could not finish sending the upload. Inspect the project before retrying an edit.")
         })?;
         return Ok((ack_wait_ns, elapsed_ns(send_start)));
     }
     if let Some(error) = answer["error"].as_str() {
         if error == format!("Unknown live control method `{METHOD}`") {
-            return Err(Failure::new(
-                ErrorCode::Unavailable,
-                "The editor does not support large Board Setup requests. Update the editor or use headless MCP.",
-            ));
+            return Err(Failure::new(ErrorCode::Unavailable, "The editor does not support expanded uploads. Update the editor or use headless MCP."));
         }
         return Err(Failure::from_reply(&answer, error));
     }
@@ -151,25 +149,26 @@ fn command(body: &Value) -> Option<&str> {
     matches!(body["method"].as_str()?, "engine.execute" | VERSIONED_EXECUTE)
         .then(|| body["params"]["command"].as_str())
         .flatten()
-        .filter(|id| is_setup(id))
+        .filter(|id| uploadable(id))
 }
 
-fn is_setup(command: &str) -> bool {
-    matches!(command, PREVIEW_BOARD_SETUP | SET_BOARD_SETUP)
+/// Keep client selection and server header and body admission on one allowlist.
+fn uploadable(command: &str) -> bool {
+    matches!(command, PREVIEW_BOARD_SETUP | SET_BOARD_SETUP | INSERT)
 }
 
 fn invalid_header() -> Failure {
-    Failure::new(ErrorCode::InvalidRequest, "Invalid Board Setup upload request")
+    Failure::new(ErrorCode::InvalidRequest, "Invalid Board Setup or block upload request")
 }
 
 fn invalid_body() -> Failure {
-    Failure::new(ErrorCode::InvalidRequest, "The Board Setup upload did not supply the declared compact request")
+    Failure::new(ErrorCode::InvalidRequest, "The upload did not supply the declared Board Setup or block request")
 }
 
 fn over_cap() -> Failure {
-    Failure::new(ErrorCode::CapExceeded, "The Board Setup request exceeds the 16 MiB live request limit")
+    Failure::new(ErrorCode::CapExceeded, "The request exceeds the 16 MiB live request limit")
 }
 
 fn missing_ack() -> Failure {
-    Failure::new(ErrorCode::NoReply, "The editor did not acknowledge the Board Setup upload; no body was sent")
+    Failure::new(ErrorCode::NoReply, "The editor did not acknowledge the upload; no body was sent")
 }

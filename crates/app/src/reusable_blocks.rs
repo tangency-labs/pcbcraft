@@ -207,6 +207,7 @@ struct InsertCommit {
 }
 
 enum PendingJobKind {
+    Search { name: Option<String> },
     SaveCapture { name: String },
     InsertPreview,
     InsertCommit(Box<InsertCommit>),
@@ -244,6 +245,11 @@ impl Files {
     /// Whether a `.pcblock` file worker or off-thread block preparation job is currently active.
     pub(crate) fn busy(&self) -> bool {
         self.pending.is_some() || self.job.is_some()
+    }
+
+    /// Only associate search with the job it actually started, never a dialog preview.
+    pub(super) fn search_generation(&self) -> Option<u64> {
+        self.job.as_ref().filter(|job| matches!(job.kind, PendingJobKind::Search { .. })).map(|job| job.generation)
     }
 
     /// Whether an off-thread `BlockJob` is currently running for the GUI dialogs.
@@ -469,54 +475,56 @@ fn native_open_dialog() -> Result<Outcome, String> {
     Ok(Outcome::Loaded { text })
 }
 
-/// Write `.pcblock` bytes atomically into a regular file: refuse symlinks and non-regular
-/// destinations, stage and fsync a sibling temp file, persist over the target, and sync the
-/// parent directory on Unix.
+/// Publish a new `.pcblock` without replacing a pathname that may have changed since
+/// the picker returned. As with setup profiles, the final publish itself refuses collisions.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn write_block_file(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     if bytes.len() > MAX_BYTES {
         return Err(format!("Block file exceeds the {} MiB limit.", MAX_BYTES / (1024 * 1024)));
     }
-    let permissions = match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_file() => Some(metadata.permissions()),
-        Ok(_) => return Err("The block destination must be a regular file, not a symlink or directory.".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(format!("Could not inspect block destination: {error}")),
-    };
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or_else(|| std::path::Path::new("."));
-    #[cfg(unix)]
-    let mut staged = {
-        use std::{fs::Permissions, os::unix::fs::PermissionsExt};
-        if permissions.is_some() {
-            tempfile::NamedTempFile::new_in(parent)
-        } else {
-            tempfile::Builder::new().permissions(Permissions::from_mode(0o666)).tempfile_in(parent)
-        }
-    }
-    .map_err(|error| format!("Could not create staging file for block: {error}"))?;
-    #[cfg(not(unix))]
     let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|error| format!("Could not create staging file for block: {error}"))?;
     staged.write_all(bytes).map_err(|error| format!("Could not write block file: {error}"))?;
-    if let Some(permissions) = permissions {
-        staged.as_file().set_permissions(permissions).map_err(|error| format!("Could not preserve block file permissions: {error}"))?;
-    }
     staged.as_file().sync_all().map_err(|error| format!("Could not flush block file: {error}"))?;
-    staged.persist(path).map_err(|error| format!("Could not save block file: {}", error.error))?;
+    staged.persist_noclobber(path).map_err(|error| format!("Choose a new regular file; the destination was not overwritten: {}", error.error))?;
     #[cfg(unix)]
     std::fs::File::open(parent).and_then(|dir| dir.sync_all()).map_err(|error| format!("Block saved, but syncing its directory failed: {error}"))?;
     Ok(())
+}
+
+/// Open without following the final symlink or blocking on a pipe. The descriptor,
+/// not a prior pathname lookup, is the authority for type, size and content.
+#[cfg(unix)]
+fn open_block(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    Ok(open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK, Mode::empty())?.into())
+}
+
+/// Open the entry itself on Windows; reject junctions and other reparse points as well.
+#[cfg(windows)]
+fn open_block(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("reparse point"));
+    }
+    Ok(file)
+}
+
+/// Do not fall back to following the selected path on unsupported desktop targets.
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn open_block(_: &std::path::Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::other("no no-follow file support"))
 }
 
 /// Read a bounded regular `.pcblock` UTF-8 file, refusing symlinks, directories and oversized files.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_block_file(path: &std::path::Path) -> Result<String, String> {
     use std::io::Read;
-    let link_meta = std::fs::symlink_metadata(path).map_err(|error| format!("Could not open block file: {error}"))?;
-    if !link_meta.file_type().is_file() {
-        return Err("Block file must be a regular file, not a symlink or directory.".into());
-    }
-    let file = std::fs::File::open(path).map_err(|error| format!("Could not open block file: {error}"))?;
+    let file = open_block(path).map_err(|error| format!("Could not open block as a regular file: {error}"))?;
     let meta = file.metadata().map_err(|error| format!("Could not inspect block file: {error}"))?;
     if !meta.file_type().is_file() {
         return Err("Block file must be a regular file.".into());
@@ -609,6 +617,40 @@ async fn wasm_pick_block(picker: js_sys::Promise) -> Result<Outcome, String> {
 }
 
 impl PcbApp {
+    /// A failed export (including a directory-sync failure) must remain visible even
+    /// for a clean source project. A later explicit quit starts a fresh decision.
+    fn stop_block_quit(&mut self) {
+        use crate::unsaved::{Then, Waiting};
+        if matches!(self.waiting, Some(Waiting::ToDecide(Then::Close))) {
+            self.waiting = None;
+            self.file_notice = None;
+        }
+    }
+
+    /// After search has filled in revision and sheet defaults, retain the exact request
+    /// for preparation. A dry run opens the normal editable preview rather than committing.
+    pub(super) fn start_searched_block(&mut self, ctx: &Context, id: &str, params: &serde_json::Value) -> Result<(), String> {
+        use pcbcraft_engine::clipboard::blocks::CAPTURE;
+        let (job, name) = if id == CAPTURE {
+            let job = self.session.prepare_capture_block(params).map_err(|e| e.to_string())?;
+            (job, Some(params["name"].as_str().unwrap_or_default().to_owned()))
+        } else {
+            let job = self.session.prepare_insert_block(params).map_err(|e| e.to_string())?;
+            if params["dry_run"] == true {
+                let source = self.views.active.control_input(&self.session).ok_or("No active editor.")?;
+                let project = self.session.project().ok_or("No open project.")?;
+                let sheet = project.resolve_sheet(params["sheet"].as_str()).map_err(|e| e.to_string())?;
+                let at = Point { x_nm: params["x_nm"].as_i64().unwrap_or_default(), y_nm: params["y_nm"].as_i64().unwrap_or_default() };
+                let text = params["text"].as_str().ok_or("Missing block text.")?.to_owned();
+                self.open_insert_block_dialog(ctx, source, job.source().clone(), sheet, Some(at), text);
+                return Ok(());
+            }
+            (job, None)
+        };
+        self.reusable_block_files.start_job(ctx, PendingJobKind::Search { name }, job)?;
+        Ok(())
+    }
+
     /// Whether any reusable-block file operation or off-thread GUI preparation job is active.
     pub(crate) fn reusable_block_busy(&self) -> bool {
         self.reusable_block_files.busy()
@@ -862,6 +904,11 @@ impl PcbApp {
             (PendingKind::Open { source, authority, sheet, at }, Ok(Outcome::Loaded { text })) => {
                 self.open_insert_block_dialog(ctx, source, authority, sheet, at, text);
             }
+            (PendingKind::Save, Err(error)) => {
+                self.stop_block_quit();
+                self.message = Some(error);
+            }
+            (PendingKind::Save, Ok(Outcome::Cancelled)) => self.stop_block_quit(),
             (_, Ok(Outcome::Cancelled)) => {}
             (_, Ok(_)) => {}
             (_, Err(error)) => {
@@ -878,6 +925,31 @@ impl PcbApp {
             return;
         };
         match kind {
+            PendingJobKind::Search { name } => {
+                if matches!(&self.dialog, Dialog::CommandSearch(search) if search.block_generation == Some(generation)) {
+                    let Dialog::CommandSearch(mut search) = std::mem::replace(&mut self.dialog, Dialog::None) else { unreachable!() };
+                    search.block_generation = None;
+                    let result = result.map_err(|e| e.to_string()).and_then(|prepared| {
+                        let prepared = prepared.ok_or("Block operation canceled.")?;
+                        let value = self.session.commit_block(prepared, false).map_err(|e| e.to_string())?;
+                        if let Some(name) = name {
+                            let text = value["block"].as_str().ok_or("Capture returned no block text.")?;
+                            self.reusable_block_files.start_save(ctx, suggested_file_name(&name), text.as_bytes().to_vec())?;
+                        } else {
+                            self.views.sync(&self.session);
+                            self.file_notice = Some("Inserted reusable block".into());
+                        }
+                        Ok::<_, String>(())
+                    });
+                    if let Err(reason) = result {
+                        self.stop_block_quit();
+                        search.block_error(reason);
+                        self.dialog = Dialog::CommandSearch(search);
+                    } else if search.keep_after_block {
+                        self.dialog = Dialog::CommandSearch(search);
+                    }
+                }
+            }
             PendingJobKind::SaveCapture { name } => {
                 let mut close_dialog = false;
                 if let Dialog::SaveBlock(draft) = &mut self.dialog
@@ -913,6 +985,8 @@ impl PcbApp {
                 }
                 if close_dialog {
                     self.dialog = Dialog::None;
+                } else {
+                    self.stop_block_quit();
                 }
             }
             PendingJobKind::InsertPreview => {
@@ -1247,7 +1321,7 @@ impl PcbApp {
             let y_field = properties::named_text(ui, "Y", &mut draft.y, format!("{scope}:y"));
             let enter = (x_field.lost_focus() || y_field.lost_focus()) && ui.input(|input| input.key_pressed(Key::Enter));
             ui.add_space(6.0);
-            render_preview(ui, &draft.preview, preview_loading, &mut draft.preview_page);
+            render_preview(ui, &scope, &draft.preview, preview_loading, &mut draft.preview_page);
             if inserting {
                 ui.add_space(4.0);
                 ui.weak("Inserting reusable block…");
@@ -1380,7 +1454,7 @@ fn preview_page<T>(entries: &[T], page: usize) -> &[T] {
 }
 
 /// Render the dry-run block preview or its current status.
-fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>, loading: bool, page: &mut usize) {
+fn render_preview(ui: &mut Ui, scope: &str, preview: &Result<BlockPreview, String>, loading: bool, page: &mut usize) {
     if loading {
         ui.weak("Preparing block preview…");
         return;
@@ -1415,11 +1489,11 @@ fn render_preview(ui: &mut Ui, preview: &Result<BlockPreview, String>, loading: 
             *page = (*page).min(pages - 1);
             if pages > 1 {
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(*page > 0, egui::Button::new("Previous")).clicked() {
+                    if controls::named_button(ui, *page > 0, "Previous", format!("{scope}:previous")).clicked() {
                         *page -= 1;
                     }
                     ui.label(format!("Page {} of {pages}", *page + 1));
-                    if ui.add_enabled(*page + 1 < pages, egui::Button::new("Next")).clicked() {
+                    if controls::named_button(ui, *page + 1 < pages, "Next", format!("{scope}:next")).clicked() {
                         *page += 1;
                     }
                 });

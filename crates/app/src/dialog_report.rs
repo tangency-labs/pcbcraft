@@ -77,6 +77,8 @@ pub(crate) enum Blocker {
     Dialog(DialogReport),
     /// A save, open or other project file job is running.
     FileOperation,
+    /// A reusable block picker or worker, not a project file operation ID.
+    BlockOperation,
     /// The editor waits on a save decision, or is closing the project.
     ProjectAction,
 }
@@ -119,6 +121,9 @@ impl Blocker {
                 };
                 format!("The {} dialog is open in window {}; {close} or finish it before running `{command}`", report.name(), report.window)
             }
+            Self::BlockOperation => format!(
+                "A reusable block file operation is running; finish or cancel the picker, or wait for the worker to finish, before running `{command}`"
+            ),
             Self::FileOperation => format!(
                 "A file operation is running in the editor; wait for it to finish, or release it with `file.abandon`, before running `{command}`"
             ),
@@ -137,7 +142,7 @@ impl Blocker {
                 details.insert("dialog".into(), report.to_json());
                 "dialog"
             }
-            Self::FileOperation => "file_operation",
+            Self::FileOperation | Self::BlockOperation => "file_operation",
             Self::ProjectAction => "project_action",
         };
         details.insert("blocker".into(), json!(blocker));
@@ -388,7 +393,9 @@ impl PcbApp {
         if !dialog_exempt && let Some(report) = self.dialog_report() {
             return Some(Blocker::Dialog(report));
         }
-        if self.files.busy() || self.reusable_block_files.busy() {
+        if self.reusable_block_files.busy() {
+            Some(Blocker::BlockOperation)
+        } else if self.files.busy() {
             Some(Blocker::FileOperation)
         } else if self.project_action_pending() {
             Some(Blocker::ProjectAction)

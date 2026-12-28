@@ -1068,6 +1068,7 @@ fn check_copied_groups(source: &Project, source_pages: &SourcePages, destination
 pub struct BlockSource {
     snapshot: Arc<Project>,
     session: Arc<()>,
+    libraries: Arc<crate::library::sources::Catalog>,
     opening: u64,
     revision: u64,
     defer_net_reconciliation: bool,
@@ -1083,6 +1084,7 @@ impl BlockSource {
     /// Reject a different session, project reopening, or any edit/Undo/Redo since capture.
     pub fn is_current(&self, session: &Session) -> bool {
         Arc::ptr_eq(&self.session, &session.clearance_identity)
+            && Arc::ptr_eq(&self.libraries, &session.libraries)
             && self.opening == session.history_root_revision()
             && self.revision == session.revision()
             && self.defer_net_reconciliation == session.defer_net_reconciliation
@@ -1094,7 +1096,7 @@ impl BlockSource {
 enum PreparedOutcome {
     Captured(Value),
     Preview(Value, Box<super::SchematicPastePreview>),
-    Insert { candidate: Arc<Project>, highest: u64, next_revision: u64 },
+    Insert { candidate: Arc<Project>, highest: u64, next_revision: u64, refused: Vec<(crate::library::parts::Reference, String)> },
 }
 
 /// Engine-validated reusable block result ready for reply-size checks and atomic publication.
@@ -1127,6 +1129,16 @@ impl PreparedBlock {
     /// Whether committing this preparation will publish a new snapshot and Undo step.
     pub fn is_effectful(&self) -> bool {
         matches!(self.outcome, PreparedOutcome::Insert { .. })
+    }
+
+    /// Model warnings to budget in the live envelope before committing this candidate.
+    pub fn model_notices(&self) -> Vec<Value> {
+        match &self.outcome {
+            PreparedOutcome::Insert { candidate, refused, .. } => {
+                crate::part_instances::model_storage::notices(Some(&self.source.snapshot), Some(candidate), refused)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Exact JSON reply this preparation produces if accepted, allowing live hosts to check
@@ -1233,15 +1245,16 @@ impl BlockJob {
                 if is_cancelled() {
                     return Ok(None);
                 }
-                let (next, highest) = Session::prepare_change_from_snapshot(
-                    Some(&self.source.snapshot),
-                    self.source.revision,
-                    self.source.defer_net_reconciliation,
-                    self.source.relation_stage,
-                    next,
-                    Project::reconcile_nets,
-                    |disclosure| disclosure.require_no_decisions(),
-                )?;
+                // Use the same transaction as synchronous insertion, including Embed and Git
+                // pin policy, without sharing mutable warning state with the editor.
+                let mut worker = Session::empty_with_libraries(self.source.libraries.clone());
+                worker.project = Some(self.source.snapshot.clone());
+                worker.revision = self.source.revision;
+                worker.defer_net_reconciliation = self.source.defer_net_reconciliation;
+                worker.relation_stage = self.source.relation_stage;
+                let prepared = worker.prepare_change(next)?;
+                let next = prepared.snapshot;
+                let highest = prepared.highest;
                 if is_cancelled() {
                     return Ok(None);
                 }
@@ -1251,7 +1264,8 @@ impl BlockJob {
                     PreparedOutcome::Preview(preview, Box::new(super::SchematicPastePreview::block(&destination, shown, at)))
                 } else {
                     let next_revision = (self.source.revision + 1).max(highest);
-                    PreparedOutcome::Insert { candidate: Arc::new(next), highest, next_revision }
+                    let refused = worker.model_refusals.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    PreparedOutcome::Insert { candidate: next, highest, next_revision, refused }
                 }
             }
         };
@@ -1329,6 +1343,7 @@ impl Session {
         BlockSource {
             snapshot,
             session: self.clearance_identity.clone(),
+            libraries: self.libraries.clone(),
             opening: self.history_root_revision(),
             revision: self.revision(),
             defer_net_reconciliation: self.defer_net_reconciliation,
@@ -1385,8 +1400,8 @@ impl Session {
         }
         match prepared.outcome {
             PreparedOutcome::Captured(report) | PreparedOutcome::Preview(report, _) => Ok(report),
-            PreparedOutcome::Insert { candidate, highest, .. } => {
-                let candidate = self.retain_allocation_watermark(candidate);
+            PreparedOutcome::Insert { candidate, highest, refused, .. } => {
+                *self.model_refusals.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = refused;
                 self.publish_change(candidate, highest);
                 self.report_committed(INSERT, &prepared.params);
                 Ok(if inspect { self.inspect() } else { json!({"revision": self.revision()}) })

@@ -356,9 +356,9 @@ fn block_file_io_enforces_atomic_regular_bounded_utf8() {
     write_block_file(&path, b"{\"format\":\"pcbcraft-block/1\"}").unwrap();
     assert_eq!(read_block_file(&path).unwrap(), "{\"format\":\"pcbcraft-block/1\"}");
 
-    // Atomic overwrite preserves valid content.
-    write_block_file(&path, b"{\"format\":\"pcbcraft-block/1\",\"name\":\"Updated\"}").unwrap();
-    assert!(read_block_file(&path).unwrap().contains("Updated"));
+    // Publish is create-only even for an existing regular file.
+    assert!(write_block_file(&path, b"Updated").unwrap_err().contains("not overwritten"));
+    assert_eq!(read_block_file(&path).unwrap(), "{\"format\":\"pcbcraft-block/1\"}");
 
     // Refuse directories with an explicit regular-file error.
     let write_dir_err = write_block_file(dir.path(), b"{}").unwrap_err();
@@ -391,6 +391,63 @@ fn block_file_io_enforces_atomic_regular_bounded_utf8() {
     std::fs::write(&bad_utf8, [0xff, 0xfe, 0x00]).unwrap();
     let utf8_err = read_block_file(&bad_utf8).unwrap_err();
     assert!(utf8_err.contains("UTF-8"), "unexpected invalid UTF-8 error: {utf8_err}");
+}
+
+/// Dispatch the typed command exactly as Enter in the search popup would.
+fn search_block(h: &mut Harness<'_, PcbApp>, query: String) {
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.open_command_search(&ctx);
+    let Dialog::CommandSearch(mut search) = std::mem::replace(&mut app.dialog, Dialog::None) else { panic!("search not open") };
+    search.set_query(query);
+    app.pick_command(&ctx, search, 0, false);
+    assert!(app.reusable_block_files.job_busy(), "{:?}", app.message);
+}
+
+/// Search hands captures to the picker, shows dry runs and commits only after polling.
+#[test]
+fn command_search_delivers_block_and_defers_insert() {
+    let mut h = harness_with_snapshot(colliding_destination_snapshot("Search"));
+    let ctx = h.ctx.clone();
+    let revision = h.state().session.revision();
+    search_block(&mut h, r#"schematic.capture_block {"name":"Saved block"}"#.into());
+    assert!(h.state().reusable_block_files.captured_save.is_none());
+    wait_for_block_job(&mut h);
+    let (name, bytes) = h.state_mut().reusable_block_files.captured_save.take().unwrap();
+    assert_eq!(name, "Saved-block.pcblock");
+    h.state_mut().reusable_block_files.complete_save_for_test(Ok(Outcome::Cancelled)).unwrap();
+    h.state_mut().poll_reusable_block_files(&ctx);
+    let text = String::from_utf8(bytes).unwrap();
+    let params = json!({"text":text,"x_nm":25_400_000,"y_nm":0,"dry_run":true});
+    search_block(&mut h, format!("schematic.insert_block {params}"));
+    wait_for_block_job(&mut h);
+    assert!(matches!(&h.state().dialog, Dialog::InsertBlock(d) if d.can_insert()));
+    press_escape(&mut h);
+    let mut params = params;
+    params["dry_run"] = false.into();
+    search_block(&mut h, format!("schematic.insert_block {params}"));
+    assert_eq!(h.state().session.revision(), revision);
+    wait_for_block_job(&mut h);
+    assert!(h.state().session.revision() > revision);
+}
+
+/// A clean project's pending Quit must not swallow write or post-publish sync errors.
+#[test]
+fn failed_block_export_cancels_queued_quit() {
+    for reason in ["Could not write block file", "Block saved, but syncing its directory failed"] {
+        let mut h = harness_with_snapshot(colliding_destination_snapshot("Quit"));
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        app.reusable_block_files.start_save(&ctx, "test.pcblock".into(), Vec::new()).unwrap();
+        app.begin_project_close(&ctx);
+        assert!(app.waiting.is_some());
+        app.reusable_block_files.complete_save_for_test(Err(reason.into())).unwrap();
+        app.poll_reusable_block_files(&ctx);
+        app.finish_waiting(&ctx);
+        assert!(app.waiting.is_none() && !app.close_allowed && app.file_notice.is_none());
+        assert_eq!(app.message.as_deref(), Some(reason));
+        assert!(matches!(app.dialog, Dialog::None));
+    }
 }
 
 /// The same note that a lossy browser decoder would manufacture must preview only when
@@ -558,11 +615,13 @@ fn five_part_gui_save_and_insert_matches_headless_and_live_mcp() {
         draft.preview.as_mut().unwrap().references = (1..=65).map(|i| format!("R{i}")).collect();
     }
     dest.run();
-    dest.get_by_label("Next").click();
-    dest.run();
+    let previous = format!("{insert_scope}:previous");
+    let next = format!("{insert_scope}:next");
+    assert!(ui_handles(&mut dest).iter().any(|(name, enabled, _)| name == &previous && !enabled));
+    click_handle(&mut dest, &next);
     dest.get_by_label("References: R65");
-    dest.get_by_label("Previous").click();
-    dest.run();
+    assert!(ui_handles(&mut dest).iter().any(|(name, enabled, _)| name == &next && !enabled));
+    click_handle(&mut dest, &previous);
     dest.get_by_label("Page 1 of 2");
 
     // Cancel must be completely inert.
@@ -994,7 +1053,10 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     h.run();
     assert!(h.state().reusable_block_busy());
     assert!(!h.state().can_close_document(), "Close Project must be disabled while a block file op runs");
-    assert!(matches!(h.state().editor_blocker(false), Some(crate::dialog_report::Blocker::FileOperation)));
+    let blocker = h.state().editor_blocker(false).unwrap();
+    assert_eq!(blocker.details()["blocker"], "file_operation");
+    let advice = blocker.message("view.fit");
+    assert!(advice.contains("cancel the picker") && !advice.contains("file.abandon"));
 
     // editor.inspect must report file_operation = true while reusable_block_busy().
     let inspected =

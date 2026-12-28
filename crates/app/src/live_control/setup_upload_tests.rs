@@ -31,6 +31,7 @@ fn execute(app: &mut PcbApp, ctx: &egui::Context, command: &'static str, params:
         while !worker.is_finished() {
             assert!(Instant::now() < deadline, "live Setup did not answer");
             app.poll_live_control(ctx);
+            app.poll_remote_block(ctx);
             thread::yield_now();
         }
         worker.join().unwrap()
@@ -77,4 +78,23 @@ fn large_setup_uses_existing_revision_preview_and_undo() {
     app.session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(app.session.inspect()["project"]["board"]["setup"], original);
     assert_eq!(app.session.revision(), revision + 2);
+    // Exercise the same process-wide upload permit sequentially, not in competing tests.
+    large_block_preview_and_insert(&mut app, &ctx);
+}
+
+/// Even an insert larger than the authentication frame is a single revision-checked edit.
+fn large_block_preview_and_insert(app: &mut PcbApp, ctx: &egui::Context) {
+    use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+    app.session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":app.session.revision()})).unwrap();
+    let revision = app.session.revision();
+    let capture = execute(app, ctx, CAPTURE, json!({"name":"Large","expected_revision":revision})).unwrap();
+    let text = format!("{}{}", capture["block"].as_str().unwrap(), " ".repeat(craft_control::loopback::AUTH_LIMIT));
+    let mut params = json!({"text":text,"expected_revision":revision,"x_nm":25_400_000,"y_nm":0,"dry_run":true});
+    assert_eq!(execute(app, ctx, INSERT, params.clone()).unwrap()["block_preview"]["name"], "Large");
+    assert_eq!(app.session.revision(), revision);
+    params["dry_run"] = false.into();
+    execute(app, ctx, INSERT, params).unwrap();
+    assert_eq!(app.session.project().unwrap().sheet_symbols().len(), 1);
+    app.session.apply("edit.undo", &Value::Null).unwrap();
+    assert!(app.session.project().unwrap().sheet_symbols().is_empty());
 }

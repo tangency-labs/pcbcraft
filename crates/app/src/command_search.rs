@@ -79,6 +79,8 @@ pub(super) struct Search {
     /// The editor that opened the box. Its window draws the box, and commands run from it fill
     /// in that editor's view and sheet; a closed editor leaves both to the main window.
     pub(super) view: Option<ViewId>,
+    pub(super) block_generation: Option<u64>,
+    pub(super) keep_after_block: bool,
 }
 
 /// A line typed as `id {values}`: the id and the text from the first brace on, or `None` for a
@@ -89,6 +91,12 @@ fn typed(query: &str) -> Option<(&str, &str)> {
 }
 
 impl Search {
+    /// Keep the original command editable when preparation or save dispatch fails.
+    pub(super) fn block_error(&mut self, reason: String) {
+        self.error = Some(reason);
+        self.focus = true;
+    }
+
     /// The positions in `entries` of the commands the query finds, best first. A typed `id {json}`
     /// line finds the command with exactly its id; plain queries delegate to the shared engine
     /// ranked keyword and EDA-synonym search core so desktop search matches MCP `list_commands`.
@@ -187,6 +195,19 @@ impl PcbApp {
                 input.consume_key(Modifiers::NONE, Key::Escape),
             )
         });
+        if let Some(generation) = search.block_generation {
+            if self.reusable_block_files.search_generation() != Some(generation) {
+                return;
+            }
+            let mut status = "Preparing reusable block… Press Escape to cancel.".to_owned();
+            let outside = controls::command_search_popup(ctx, &mut status, false, false, false, |_, _| {});
+            if escape || outside {
+                self.reusable_block_files.cancel_job();
+            } else {
+                self.dialog = Dialog::CommandSearch(search);
+            }
+            return;
+        }
         let (enter, keep_open) =
             ctx.input(|input| (input.key_pressed(Key::Enter), input.modifiers.matches_exact(Modifiers::SHIFT) && input.key_pressed(Key::Enter)));
         let opened = !std::mem::replace(&mut search.shown, true);
@@ -279,6 +300,14 @@ impl PcbApp {
             (None, None) => Err("No command matches".to_owned()),
         };
         match outcome {
+            Ok(()) if self.reusable_block_files.search_generation().is_some() => {
+                search.block_generation = self.reusable_block_files.search_generation();
+                search.keep_after_block = keep_open;
+                search.error = None;
+                search.focus = true;
+                self.message = None;
+                self.dialog = Dialog::CommandSearch(search);
+            }
             Ok(()) if keep_open && matches!(self.dialog, Dialog::None) => {
                 self.message = None;
                 search.error = None;
@@ -310,6 +339,13 @@ impl PcbApp {
             }
         }
         self.window_defaults(&entry.id, &mut params);
+        use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
+        if matches!(entry.id.as_str(), CAPTURE | INSERT) {
+            if let Some(reason) = (LiveEditor { app: self, ctx }).refusal(&entry.id) {
+                return Err(reason);
+            }
+            return self.start_searched_block(ctx, &entry.id, &params);
+        }
         if matches!(entry.id.as_str(), EXPORT_FABRICATION | EXPORT_ASSEMBLY) {
             return self.save_searched_archive(ctx, &entry.id, &params);
         }

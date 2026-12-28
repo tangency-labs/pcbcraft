@@ -200,7 +200,7 @@ allocating IDs or modifying project state:
   between the active selection and the full addressed sheet. Capturing runs
   through `schematic.capture_block` without altering project revision, dirty
   state or undo history, then writes `.pcblock` atomically off the editor
-  thread (refusing symlinks, non-regular destinations and payloads above 8 MiB;
+  thread (choose a new filename; existing files, symlinks, directories and payloads above 8 MiB are refused;
   triggering a browser download on web).
 - **Insert Block…**: reads a bounded `.pcblock` file off the editor thread,
   runs `schematic.insert_block` with `dry_run: true` to display the engine

@@ -128,6 +128,36 @@ fn zip(entries: &Documents) -> Vec<u8> {
     writer.finish().unwrap().into_inner()
 }
 
+/// Deferred insertion saves the same STEP and reports the same refusal as synchronous insertion.
+#[test]
+fn deferred_block_embeds_new_model_pins_and_preserves_refusals() {
+    use crate::clipboard::blocks::{CAPTURE, INSERT};
+    let models = [("resistor-body", BODY, "allowed"), ("resistor-tall", TALL, "not_allowed")];
+    let mut source = fixture(&models, library(&[BODY, TALL]));
+    let capture = source.execute(CAPTURE, &json!({"expected_revision":source.revision(),"name":"Pair"})).unwrap();
+    let mut results = Vec::new();
+    for deferred in [false, true] {
+        let mut dest = unplaced(&models, library(&[BODY, TALL]), Arc::default());
+        try_set(&mut dest, json!({"default":"embed"})).unwrap();
+        let params = json!({"expected_revision":dest.revision(),"text":capture["block"],"x_nm":0,"y_nm":0});
+        if deferred {
+            let job = dest.prepare_insert_block(&params).unwrap();
+            let prepared = std::thread::spawn(move || job.finish()).join().unwrap().unwrap();
+            let notices = prepared.model_notices();
+            dest.commit_block(prepared, false).unwrap();
+            assert_eq!(notices, dest.model_notices());
+        } else {
+            dest.apply(INSERT, &params).unwrap();
+        }
+        let docs = encode_documents(dest.snapshot().unwrap()).unwrap();
+        assert_eq!(docs.get(&asset(BODY)).map(Vec::as_slice), Some(BODY));
+        assert!(!docs.contains_key(&asset(TALL)));
+        assert_eq!(dest.model_notices()[0]["reason"], "redistribution: not_allowed");
+        results.push((docs[&asset(BODY)].clone(), dest.model_notices().to_vec()));
+    }
+    assert_eq!(results[0], results[1]);
+}
+
 /// Embed saves the record and the bytes once, under project/72 and container/4; the project
 /// reopens offline from a folder or an archive, and an unchanged save changes no byte.
 #[test]

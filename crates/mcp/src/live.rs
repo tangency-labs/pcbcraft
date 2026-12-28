@@ -84,7 +84,19 @@ pub fn check_block_reply_size(request: &Value, report: &Value, command: &str, ef
 /// Same as [`check_block_reply_size`] with an explicit byte budget, counting both the
 /// `{"result":...}` envelope and any deprecation `warnings` emitted by [`success_reply`].
 pub fn check_block_reply_size_limit(request: &Value, report: &Value, command: &str, effectful: bool, max_bytes: usize) -> Result<(), Failure> {
-    check_execute_reply_size(request, report, max_bytes).map_err(|_| {
+    check_block_reply_with_warnings(request, report, command, effectful, &[], max_bytes)
+}
+
+/// Budget the full block response, including model notices the editor adds on publication.
+pub fn check_block_reply_with_warnings(
+    request: &Value,
+    report: &Value,
+    command: &str,
+    effectful: bool,
+    warnings: &[Value],
+    max_bytes: usize,
+) -> Result<(), Failure> {
+    check_execute_reply_size_with_warnings(request, report, warnings, max_bytes).map_err(|_| {
         let message = if command == pcbcraft_engine::clipboard::blocks::CAPTURE {
             "Reusable block capture exceeds the 16 MiB live reply limit; no edit was applied. Capture a smaller selection or use a headless session."
         } else if effectful {
@@ -427,7 +439,7 @@ impl Remote {
         let mut details = PhaseDetails::default();
         let method = if method == "engine.execute" && !params["version"].is_null() { VERSIONED_EXECUTE } else { method };
         let request = json!({"method": method, "params": params});
-        // Choose between the single frame and the Board Setup upload exactly as the untimed
+        // Choose between the single frame and the expanded upload exactly as the untimed
         // path does: the timing flag never moves the upload threshold or its refusals.
         let (mut first, upload) = match setup_upload::payload(&request, self.token.secret().len()) {
             Ok(Some((header, bytes))) => (header, Some(bytes)),

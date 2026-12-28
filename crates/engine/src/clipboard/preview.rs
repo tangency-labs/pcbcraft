@@ -26,6 +26,8 @@ impl Fragment {
     }
 }
 impl SchematicPastePreview {
+    /// The candidate is already placed on the addressed destination sheet. Select its
+    /// appended objects and use the placement point as the cursor anchor.
     pub(super) fn block(destination: &Project, project: Project, anchor: Point) -> Self {
         let selected = Selection {
             symbols: project.symbols.iter().skip(destination.symbols.len()).map(|s| s.id()).collect(),
@@ -38,6 +40,8 @@ impl SchematicPastePreview {
         Self::new(destination, project, anchor, selected)
     }
 
+    /// Collect introduced junctions, ports and sheet symbols by identity, retaining the
+    /// destination's attachment policy for checking motion against existing marks.
     fn new(destination: &Project, project: Project, anchor: Point, selected: Selection) -> Self {
         let junctions = project.junctions.keys().filter(|id| !destination.junctions.contains_key(id)).copied().collect();
         let labels = project.labels.iter().filter(|l| !destination.labels.iter().any(|old| old.id == l.id)).map(|l| l.id).collect();

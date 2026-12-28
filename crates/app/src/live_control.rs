@@ -136,7 +136,7 @@ impl SetupUploadPermit {
         SETUP_UPLOAD_BUSY
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map(|_| Self)
-            .map_err(|_| Failure::new(ErrorCode::Busy, "A large Board Setup request is already in progress"))
+            .map_err(|_| Failure::new(ErrorCode::Busy, "A large Board Setup or block request is already in progress"))
     }
 }
 
@@ -2379,7 +2379,7 @@ impl PcbApp {
             }
             None => return,
         };
-        let Some(PendingBlock { source, command, request, chat, .. }) = self.remote_block.pending.take() else {
+        let Some(PendingBlock { source, command, mut request, chat, .. }) = self.remote_block.pending.take() else {
             return;
         };
         let revision = self.session.revision();
@@ -2398,7 +2398,15 @@ impl PcbApp {
                 let prepared =
                     worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled"))?;
                 let candidate_reply = prepared.reply(&self.session, inspect);
-                pcbcraft_mcp::live::check_block_reply_size_limit(request.body(), &candidate_reply, command, prepared.is_effectful(), reply_limit)?;
+                request.warn(&prepared.model_notices());
+                pcbcraft_mcp::live::check_block_reply_with_warnings(
+                    request.body(),
+                    &candidate_reply,
+                    command,
+                    prepared.is_effectful(),
+                    &request.warnings,
+                    reply_limit,
+                )?;
                 if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
                     return Err(Failure::new(ErrorCode::Cancelled, "Reusable block request expired or disconnected before publication"));
                 }
