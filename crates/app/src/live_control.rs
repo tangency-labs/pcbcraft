@@ -189,17 +189,14 @@ impl RequestAuthority {
     }
 
     /// Pin an expanded insertion's slot with the payload even if cancellation retires the
-    /// request mid-decode. Drop the worker's share before handing a normal result back.
-    fn block_worker(&self, job: pcbcraft_engine::clipboard::blocks::BlockJob) -> impl FnOnce(&AtomicBool) -> BlockOutcome + use<> {
+    /// request mid-decode. A prepared result still carries parameters, so send the share
+    /// with it rather than releasing it between preparation and delivery.
+    fn block_worker(&self, job: pcbcraft_engine::clipboard::blocks::BlockJob) -> impl FnOnce(&AtomicBool) -> BlockResult + use<> {
         let permit = match &*self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
             Some(SetupUpload::Admitted(permit)) => Some(Arc::clone(permit)),
             _ => None,
         };
-        move |cancel| {
-            let outcome = job.run_cancellable(cancel);
-            drop(permit);
-            outcome
-        }
+        move |cancel| BlockResult { outcome: job.run_cancellable(cancel), _upload: permit }
     }
 
     /// Release the request's share after its body is dropped, before the final reply is visible.
@@ -1251,13 +1248,16 @@ impl RemotePackageCompletion {
 }
 
 /// Background reusable-block result: `None` when the worker observed cancellation.
-type BlockOutcome = Result<Option<pcbcraft_engine::clipboard::blocks::PreparedBlock>, pcbcraft_engine::CommandError>;
+struct BlockResult {
+    outcome: Result<Option<pcbcraft_engine::clipboard::blocks::PreparedBlock>, pcbcraft_engine::CommandError>,
+    _upload: Option<Arc<SetupUploadPermit>>,
+}
 
 struct PendingBlock {
     source: pcbcraft_engine::clipboard::blocks::BlockSource,
     command: &'static str,
     _cancel: CancelOnDrop,
-    result: Receiver<BlockOutcome>,
+    result: Receiver<BlockResult>,
     request: Request,
     chat: bool,
     port: u16,
@@ -2378,13 +2378,14 @@ impl PcbApp {
         };
         if !valid || !current {
             if let Some(pending) = self.remote_block.pending.take() {
-                let PendingBlock { request, .. } = pending;
+                let PendingBlock { request, result, _cancel, .. } = pending;
+                drop((_cancel, result));
                 request.answer(Err(obsolete(valid, "Reusable block operation canceled, disconnected or stale", self.session.revision())));
             }
             return;
         }
         let outcome = match self.remote_block.pending.as_ref().map(|pending| pending.result.try_recv()) {
-            Some(Ok(outcome)) => Ok(outcome),
+            Some(Ok(result)) => Ok(result.outcome),
             Some(Err(mpsc::TryRecvError::Empty)) => {
                 ctx.request_repaint_after(Duration::from_millis(8));
                 return;
