@@ -25,7 +25,7 @@ mod posture;
 pub(in crate::board) mod pours;
 mod preparation;
 mod search;
-pub(in crate::board) use search::Search;
+pub(in crate::board) use search::{Search, project_objects};
 mod shove;
 pub use super::track::replacements::ViaMove;
 pub use shove::{FixedCopper, Mode, ShoveStats};

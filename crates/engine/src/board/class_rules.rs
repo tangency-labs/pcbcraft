@@ -381,7 +381,7 @@ impl BoardView<'_> {
         let items = if replacements.is_empty() && via_moves.is_empty() {
             geometry.items.as_slice()
         } else {
-            projected = super::route::search::project_objects(&geometry.items, replacements, via_moves);
+            projected = super::route::project_objects(&geometry.items, replacements, via_moves);
             projected.as_slice()
         };
         points
