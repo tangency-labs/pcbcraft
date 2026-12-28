@@ -1846,6 +1846,56 @@ fn adoption_enforces_native_document_count_limit_in_preview_and_apply() {
     assert_eq!(reopened_shared.components().filter(|c| c.definition.library == key.library && c.definition.revision() == 2).count(), 2);
 }
 
+/// Replacing the distinct fillers fits, but advancing only one of the two shared instances adds
+/// a document. The refusal must survive the live frame limit without replacing the prior review.
+#[test]
+fn adoption_bounds_distinct_target_notes_on_save_refusal() {
+    use crate::library::revision_change::{Change, Reason};
+    use crate::persistence::MAX_DOCUMENTS;
+
+    let (mut session, documents, key) = fixture(2);
+    place(&mut session, &key);
+    place(&mut session, &key);
+    let mut project = (*session.snapshot().unwrap()).clone();
+    let template = project.components.values().next().unwrap().definition.clone();
+    let count = MAX_DOCUMENTS - encode_documents(Arc::new(project.clone())).unwrap().len();
+    append_filler_symbols(&mut project, &template, count);
+    session.open_snapshot(Arc::new(project));
+
+    // Match the original symbol attribution. Each filler has a distinct, compatible r2.
+    let manifest = new_library("filler-lib", "Revision demo", "MIT OR Apache-2.0").unwrap();
+    let mut fillers = Documents::from([("library.json".into(), manifest)]);
+    let mut native: Value = serde_json::from_str(&documents["symbols/later-r2.json"]).unwrap();
+    let change = Change { reason: Reason::ObsolescenceSourcing, note: "📐".repeat(1024) };
+    for index in 0..count {
+        native["id"] = json!(format!("filler-{index}"));
+        fillers.insert(format!("symbols/filler-{index}.pcrelease.json"), change.encode_record(&native.to_string()).unwrap());
+    }
+    session.install_library_source("fillers", Arc::new(NativeSource::load(&fillers).unwrap())).unwrap();
+    let ids: Vec<_> = session.snapshot().unwrap().components().skip(1).map(|component| component.id()).collect();
+    let revision = session.revision();
+    session.execute(PREVIEW_ADOPTION, &json!({"instances":[ids[1]],"expected_revision":revision})).unwrap();
+    let state = AdoptionState::capture(&session);
+    let params = json!({"instances":ids,"expected_revision":revision});
+    let job = session.prepare_library_adoption(PREVIEW_ADOPTION, params.clone()).unwrap();
+    let full = job.with_full_publisher_notes().run(&AtomicBool::new(false)).map(|_| ()).unwrap_err().to_string();
+    assert_eq!(full.matches("Publisher note r2").count(), count);
+    assert!(full.len() > 16 << 20);
+
+    let error = session.execute(PREVIEW_ADOPTION, &params).unwrap_err();
+    let message = error.to_string();
+    assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+    assert!(message.contains("document count or total size limit"));
+    let (shown, summary) = message.split_once("\nAdditional publisher notes omitted: ").unwrap();
+    assert!(full.starts_with(shown));
+    assert_eq!(shown.matches("Publisher note r2").count(), 1024);
+    assert!(shown.ends_with(&change.note));
+    assert!(summary.starts_with(&format!("{}.", count - 1024)));
+    let frame = json!({"error":message,"code":error.code().as_str(),"details":error.details()});
+    assert!(serde_json::to_vec(&frame).unwrap().len() < 16 << 20);
+    state.assert_unchanged(&session);
+}
+
 /// Build a valid native symbol document with `polylines` 64-point polylines, staying below the
 /// 1 MiB source file cap while occupying hundreds of KiB in pretty-printed native storage.
 fn large_polyline_symbol_json(id: &str, revision: u32, name: &str, polylines: usize) -> Value {

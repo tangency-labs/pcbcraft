@@ -613,6 +613,11 @@ from a registered source.
 Updates shows the publisher's notes oldest first, from just after the placed revision through
 the proposed revision. Each note names its revision. Only loaded, unambiguous records with notes
 are listed. A compatibility refusal includes the proposed revision's note beside the reason.
+If the whole selection fails a pin or save check, the refusal lists notes by target, once per
+noted revision. Live and headless commands include the first 1,024 such notes and say how many
+were omitted. Preview smaller selections to read the remaining notes, or use the desktop Updates
+pane for the full list. A refusal does not create a review to page through.
+
 Preview and Apply return a zero-based `history` index on each change row into the report's
 shared `publisher_notes` arrays (no per-row copy of the note). Instances sharing a target share
 one history; read entries with `revision` greater than that row's `from.revision`, where the

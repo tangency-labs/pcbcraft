@@ -640,11 +640,11 @@ async fn prepare_project(
     // testing save limits. Keep any warnings private until the edit is authorized.
     meter.charge(usize::MAX).await;
     if let Err(reason) = registered.pin_git(Some(project), &mut candidate, true) {
-        return Err(append_target_notes(reason, target_notes, meter).await);
+        return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await);
     }
     let encoded_local_library = match candidate.local_library.encode() {
         Ok(bytes) => bytes,
-        Err(reason) => return Err(append_target_notes(reason, target_notes, meter).await),
+        Err(reason) => return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await),
     };
     digest.update(encoded_local_library);
     let content = format!("{:x}", digest.finalize());
@@ -652,7 +652,7 @@ async fn prepare_project(
     let refused = crate::part_instances::model_storage::embed_new_pins(Some(project), &mut candidate, registered);
     let candidate = Arc::new(candidate);
     if let Err(reason) = validate_candidate(&candidate, meter).await {
-        return Err(append_target_notes(reason, target_notes, meter).await);
+        return Err(append_target_notes(reason, target_notes, note_page.len(), meter).await);
     }
     // Apply spends the review token. If the full history does not fit, show the adopted
     // revisions instead of repeating page one (which may contain only skipped revisions).
@@ -670,11 +670,13 @@ async fn prepare_project(
     Ok((candidate, changes, notes, content, refused))
 }
 
-/// Append one formatted publisher-note line per distinct noted target to a selection-wide refusal
-/// message, charging `meter` cooperatively so large refusal batches stay interruptible.
-async fn append_target_notes(mut reason: String, target_notes: Vec<TargetNote<'_>>, meter: &WorkMeter) -> String {
-    // The entire selection failed, not one instance. Identify each distinct noted target once.
-    for TargetNote { key, change, .. } in target_notes {
+/// Refusals bypass the successful report's frame check. Keep the reason first and append at most
+/// one page of distinct targets, independent of the history offset. Each escaped line fits in
+/// 4,096 note bytes plus 256 bytes for two portable IDs, revision, reason and punctuation.
+/// The in-process Updates pane requests the full list instead.
+async fn append_target_notes(mut reason: String, target_notes: Vec<TargetNote<'_>>, limit: usize, meter: &WorkMeter) -> String {
+    let omitted = target_notes.len().saturating_sub(limit);
+    for TargetNote { key, change, .. } in target_notes.into_iter().take(limit) {
         meter.charge(1 + (key.library.len() + key.id.len() + change.note.len()) / 64).await;
         reason.push_str(&format!(
             "\n{:?} {}/{}: Publisher note r{} — {}: {}",
@@ -685,6 +687,9 @@ async fn append_target_notes(mut reason: String, target_notes: Vec<TargetNote<'_
             change.reason.label(),
             change.note
         ));
+    }
+    if omitted > 0 {
+        reason.push_str(&format!("\nAdditional publisher notes omitted: {omitted}. Preview smaller selections to read them."));
     }
     reason
 }
