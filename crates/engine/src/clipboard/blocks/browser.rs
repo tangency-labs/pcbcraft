@@ -202,6 +202,7 @@ mod tests {
     fn browser_block_retargets_via_without_losing_test_points() {
         use crate::nets::State;
         let (mut session, first, second) = labelled_host();
+        session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
         let project = session.project().unwrap();
         let board = project.board_target().unwrap().board;
         let target = json!({"kind":"persistent","project":project.id,"scope":project.net_scope(),"net":first});
