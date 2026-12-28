@@ -1626,3 +1626,61 @@ fn odd_angle_rotations_keep_a_centred_track_end_on_the_pad_centre() {
     }
     assert!(turned > 30, "only {turned} rotations were accepted");
 }
+
+/// Placing a footprint reports the courtyard overlaps it causes with the design check's findings,
+/// with and without inspection, for a single, an assigned and a group placement. The placement is
+/// made anyway, in one undo step, and a clear one reports none.
+#[test]
+fn footprint_placements_report_courtyard_overlaps_like_the_design_check() {
+    use crate::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+    let (mut s, first, _) = two_0402(5_000_000, 0);
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    let overlaps = |list: Value| json!({"board":board,"count":list.as_array().unwrap().len(),"truncated":false,"overlaps":list});
+    let place = |s: &mut Session, command: &str, mut params: Value, inspect: bool| {
+        params["expected_revision"] = json!(s.revision());
+        let revision = s.revision();
+        let reply = if inspect { s.execute(command, &params) } else { s.execute_without_inspection(command, &params) }.unwrap();
+        assert!(s.revision() > revision, "an overlap warns and does not refuse the placement");
+        assert!(reply.get("dragged_tracks").is_none());
+        assert_eq!(reply.get("project").is_some(), inspect);
+        reply["courtyard_overlaps"].clone()
+    };
+    let resistor = |s: &mut Session, index: i64| {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":index * 5_080_000,"y_nm":20_320_000,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().clone();
+        (symbol.id(), symbol.component_id())
+    };
+
+    let (symbol, _) = resistor(&mut s, 0);
+    let mapping = json!({"1":"1","2":"2"});
+    let near = json!({"symbol":symbol,"definition":"resistor-0402","mapping":mapping,"x_nm":300_000,"y_nm":1_000_000});
+    let reported = place(&mut s, PLACE_FOOTPRINT, near.clone(), true);
+    let expected = design_check_courtyards(&s);
+    assert_eq!(expected.as_array().unwrap().len(), 1);
+    assert_eq!(expected[0]["items"][0], json!(first));
+    assert_eq!(reported, overlaps(expected));
+    s.apply("edit.undo", &json!({})).unwrap();
+    let mut clear = near;
+    clear["y_nm"] = json!(9_000_000);
+    assert_eq!(place(&mut s, PLACE_FOOTPRINT, clear, false), overlaps(json!([])));
+
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let parts: Vec<_> = (1..4).map(|index| resistor(&mut s, index).1).collect();
+    for part in &parts {
+        let assignment = json!({"component":part,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":mapping,"expected_revision":s.revision()});
+        s.apply(ASSIGN_FOOTPRINT, &assignment).unwrap();
+    }
+    let assigned = json!({"component":parts[0],"x_nm":-300_000,"y_nm":-1_000_000});
+    let reported = place(&mut s, PLACE_ASSIGNED_FOOTPRINT, assigned, false);
+    let single = design_check_courtyards(&s);
+    assert_eq!((reported["count"].clone(), reported["overlaps"].clone()), (json!(1), single.clone()));
+
+    // The group overlaps the second footprint. The earlier pair is not reported again.
+    let group = json!({"components":[parts[1], parts[2]],"x_nm":5_300_000,"y_nm":1_000_000});
+    let reported = place(&mut s, PLACE_ASSIGNED_FOOTPRINTS, group, true);
+    let all = design_check_courtyards(&s);
+    let added: Vec<_> = all.as_array().unwrap().iter().filter(|entry| !single.as_array().unwrap().contains(entry)).cloned().collect();
+    assert!(!added.is_empty() && added.len() < all.as_array().unwrap().len());
+    assert_eq!(reported, overlaps(json!(added)));
+}

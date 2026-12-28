@@ -1250,7 +1250,7 @@ fn placement_cases(coverage: &mut Coverage) {
             ("pcb.assign_footprint", Edit, assignment.clone()),
             (
                 "pcb.place_footprint",
-                Edit,
+                EditWith(&["courtyard_overlaps"]),
                 json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0,"expected_revision":null}),
             ),
         ],
@@ -1262,8 +1262,16 @@ fn placement_cases(coverage: &mut Coverage) {
     coverage.run(
         &s,
         &[
-            ("pcb.place_assigned_footprint", Edit, json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":null})),
-            ("pcb.place_assigned_footprints", Edit, json!({"components":[component,other],"x_nm":0,"y_nm":0,"expected_revision":null})),
+            (
+                "pcb.place_assigned_footprint",
+                EditWith(&["courtyard_overlaps"]),
+                json!({"component":component,"x_nm":0,"y_nm":0,"expected_revision":null}),
+            ),
+            (
+                "pcb.place_assigned_footprints",
+                EditWith(&["courtyard_overlaps"]),
+                json!({"components":[component,other],"x_nm":0,"y_nm":0,"expected_revision":null}),
+            ),
         ],
     );
     seed(&mut s, "pcb.place_assigned_footprint", json!({"component":component,"x_nm":0,"y_nm":0}));
