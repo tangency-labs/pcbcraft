@@ -2772,9 +2772,7 @@ impl PcbApp {
                 // before the placement (any later selection clears it through `select`).
                 let mut placement_notice = (!self.home && self.views.active.workspace == Workspace::Schematic)
                     .then(|| {
-                        self.placement_notice
-                            .as_ref()
-                            .filter(|(rev, view, _)| *rev == self.session.revision() && *view == self.views.active.id())
+                        self.placement_notice.as_ref().filter(|(rev, view, _)| *rev == self.session.revision() && *view == self.views.active.id())
                     })
                     .flatten()
                     .map(|(_, _, notice)| notice.as_str());
