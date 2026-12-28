@@ -627,7 +627,7 @@ fn do_not_populate_part_is_dimmed_crossed_and_tagged() {
         sheet::Sheet { painter: &painter, project, camera: &camera, rect, display, appearances: &appearances }.saved();
         let mut output = ctx.end_pass();
         output.textures_delta.clear();
-        let body = dnp::body_rect(&project.symbols()[0], camera.screen(project.symbols()[0].position, rect), camera.unit_step());
+        let body = dnp::cross_rect(&project.symbols()[0], camera.screen(project.symbols()[0].position, rect), camera.unit_step());
         (output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>(), body)
     };
     let text = Tokens::drawing().text;
@@ -685,5 +685,6 @@ fn do_not_populate_part_is_dimmed_crossed_and_tagged() {
     let (_, _, shown) = texts.iter().find(|(shown, color, _)| *shown == reference && *color == dimmed).expect("the reference is dimmed");
     let (_, tag_color, tag) = texts.iter().find(|(shown, ..)| shown == dnp::TAG).expect("a DNP tag");
     assert_eq!(*tag_color, text, "the tag keeps the full ink");
+    assert!(!tag.intersects(body) && !shown.intersects(body), "the cross {body:?} clears {shown:?} and {tag:?}");
     assert!(tag.left() >= shown.right() && (tag.center().y - shown.center().y).abs() < shown.height(), "{tag:?} follows {shown:?}");
 }

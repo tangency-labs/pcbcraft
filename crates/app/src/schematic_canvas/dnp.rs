@@ -21,16 +21,20 @@ pub(super) fn ink(color: Color32, marked: bool, emphasised: bool) -> Color32 {
     if marked && !emphasised { color.gamma_multiply(theme::SCHEMATIC_DNP_OPACITY) } else { color }
 }
 
-/// The symbol body's screen rectangle: the same grabbable body area used for picking and
-/// selection, without pins outside the drawing or fields.
-pub(super) fn body_rect(symbol: &SymbolPlacement, center: Pos2, step: f32) -> Rect {
-    let body = body(symbol.unit_definition(), symbol.turns(), symbol.is_mirrored());
-    Rect::from_min_max(center + body.min.to_vec2() * step, center + body.max.to_vec2() * step)
+/// The screen rectangle the cross spans: the drawn part of the symbol's grabbable body, at least
+/// two grid steps each way. A small part's grabbable area is larger than its drawing and reaches
+/// into the reference and value beside it, where a cross would strike through the text.
+pub(super) fn cross_rect(symbol: &SymbolPlacement, center: Pos2, step: f32) -> Rect {
+    let (definition, turns, mirrored) = (symbol.unit_definition(), symbol.turns(), symbol.is_mirrored());
+    let body = body(definition, turns, mirrored);
+    let drawn = turn_rect(drawing_bounds(definition), turns, mirrored).intersect(body);
+    let area = if drawn.is_positive() { Rect::from_center_size(drawn.center(), drawn.size().max(vec2(2., 2.))) } else { body };
+    Rect::from_min_max(center + area.min.to_vec2() * step, center + area.max.to_vec2() * step)
 }
 
-/// Draw a thin cross corner to corner over the symbol body in `color`.
+/// Draw a thin cross corner to corner over the drawn symbol in `color`.
 pub(super) fn paint_cross(painter: &Painter, symbol: &SymbolPlacement, center: Pos2, step: f32, color: Color32) {
-    let rect = body_rect(symbol, center, step);
+    let rect = cross_rect(symbol, center, step);
     let stroke = Stroke::new(theme::SCHEMATIC_DNP_CROSS_STROKE, color);
     painter.line_segment([rect.left_top(), rect.right_bottom()], stroke);
     painter.line_segment([rect.left_bottom(), rect.right_top()], stroke);
@@ -67,7 +71,7 @@ pub(super) fn tag(
             let height = step * pcbcraft_engine::schematic::fields::Layout::default().height_nm as f32 / GRID_NM as f32;
             let size = (height * theme::SCHEMATIC_DNP_TAG_SCALE).max(1.);
             let galley = pcbcraft_chrome::canvas_text::layout_no_wrap(painter, TAG.to_owned(), FontId::proportional(size), color);
-            let corner = body_rect(symbol, center, step).right_top() + vec2(size * 0.3, -size * 0.2);
+            let corner = cross_rect(symbol, center, step).right_top() + vec2(size * 0.3, -size * 0.2);
             TextShape::new(Align2::LEFT_BOTTOM.anchor_size(corner, galley.size()).min, galley, color)
         }
     }
