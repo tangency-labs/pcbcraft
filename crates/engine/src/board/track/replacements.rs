@@ -930,20 +930,137 @@ fn within_contact(shape: &PadContour, other: &PadContour, original: &PadContour,
     local_departure(shape, other, &PadContour::capsule(at(start), at(end), 0.), clearance)
 }
 
+/// True when two straight centerlines are collinear and share a positive-length span.
+fn collinear_overlap([a, b]: [Point; 2], [c, d]: [Point; 2]) -> bool {
+    let (vx, vy) = (b.x_nm as i128 - a.x_nm as i128, b.y_nm as i128 - a.y_nm as i128);
+    let len_sq = vx * vx + vy * vy;
+    if len_sq == 0 {
+        return false;
+    }
+    let cross = |p: Point| vx * (p.y_nm as i128 - a.y_nm as i128) - vy * (p.x_nm as i128 - a.x_nm as i128);
+    if cross(c) != 0 || cross(d) != 0 {
+        return false;
+    }
+    let proj = |p: Point| vx * (p.x_nm as i128 - a.x_nm as i128) + vy * (p.y_nm as i128 - a.y_nm as i128);
+    let (tc, td) = (proj(c), proj(d));
+    tc.min(td).max(0) < tc.max(td).min(len_sq)
+}
+
+/// Closed-form interval of `t in [0, 1]` where `a + t*d` lies within `radius` of `center`.
+fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64, f64), radius: f64) -> Option<(f64, f64)> {
+    let (fx, fy) = (a.0 - center.0, a.1 - center.1);
+    let b = fx * d.0 + fy * d.1;
+    let c = fx * fx + fy * fy - radius * radius;
+    let disc = b * b - len_sq * c;
+    if disc < 0. {
+        return None;
+    }
+    let root = disc.sqrt();
+    let lo = ((-b - root) / len_sq).max(0.);
+    let hi = ((-b + root) / len_sq).min(1.);
+    (lo <= hi).then_some((lo, hi))
+}
+
+/// Establish that actual copper contact between segment `[at, end]` and `arc`
+/// consists only of connected components attached to `at` (t = 0) or an
+/// independently authorized `end` (t = 1).
+fn arc_contact_attached_to_endpoints(arc: &crate::board::arc::ArcGeometry, at: Point, end: Point, contact_radius: f64, end_authorized: bool) -> bool {
+    let a = (at.x_nm as f64, at.y_nm as f64);
+    let d = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
+    let len_sq = d.0 * d.0 + d.1 * d.1;
+    if len_sq == 0. {
+        return true;
+    }
+    let mut intervals = Vec::with_capacity(10);
+    for cap in [arc.start(), arc.circular_end(), arc.end()] {
+        if let Some(span) = segment_disk_interval(a, d, len_sq, cap, contact_radius) {
+            intervals.push(span);
+        }
+    }
+    let center = arc.center();
+    let radius = arc.radius();
+    if let Some((o_lo, o_hi)) = segment_disk_interval(a, d, len_sq, center, radius + contact_radius) {
+        let mut annulus = Vec::with_capacity(2);
+        if radius > contact_radius {
+            if let Some((i_lo, i_hi)) = segment_disk_interval(a, d, len_sq, center, radius - contact_radius) {
+                if o_lo <= i_lo {
+                    annulus.push((o_lo, i_lo));
+                }
+                if i_hi <= o_hi {
+                    annulus.push((i_hi, o_hi));
+                }
+            } else {
+                annulus.push((o_lo, o_hi));
+            }
+        } else {
+            annulus.push((o_lo, o_hi));
+        }
+        let end_angle = (arc.circular_end().1 - center.1).atan2(arc.circular_end().0 - center.0);
+        let mut splits = Vec::with_capacity(5);
+        for (lo, hi) in annulus {
+            splits.clear();
+            splits.push(lo);
+            splits.push(hi);
+            let tc = -((a.0 - center.0) * d.0 + (a.1 - center.1) * d.1) / len_sq;
+            if lo < tc && tc < hi {
+                splits.push(tc);
+            }
+            for angle in [arc.start_angle(), end_angle] {
+                let (nx, ny) = (-angle.sin(), angle.cos());
+                let denom = d.0 * nx + d.1 * ny;
+                if denom.abs() > 1e-12 {
+                    let t = -((a.0 - center.0) * nx + (a.1 - center.1) * ny) / denom;
+                    if lo < t && t < hi {
+                        splits.push(t);
+                    }
+                }
+            }
+            splits.sort_by(f64::total_cmp);
+            for pair in splits.windows(2) {
+                let mid = 0.5 * (pair[0] + pair[1]);
+                let (px, py) = (a.0 + mid * d.0 - center.0, a.1 + mid * d.1 - center.1);
+                if px.hypot(py) <= 1e-9 || arc.contains_angle(py.atan2(px)) {
+                    intervals.push((pair[0], pair[1]));
+                }
+            }
+        }
+    }
+    intervals.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
+    let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut()
+            && lo <= last.1 + 1e-9
+        {
+            last.1 = last.1.max(hi);
+        } else {
+            merged.push((lo, hi));
+        }
+    }
+    merged.into_iter().all(|(lo, hi)| lo <= 1e-9 || (end_authorized && hi >= 1. - 1e-9))
+}
+
 /// A legal endpoint joint must not authorize a second crossing of the same source
-/// track. Allow the usual 45-degree departure envelope, then check the rest of the
-/// straight stroke against the actual sweep (not its chord or its bounding box).
+/// track or collinear backtracking. Establish that actual contact stays attached
+/// to authorized endpoints, then check clearance beyond the departure envelope.
 fn local_track_joint(shape: &PadContour, other: &PadContour, at: Point, clearance: f64) -> bool {
+    let Some([a, b]) = shape.track_centerline() else { return false };
     let Some(arc) = other.arc_geometry() else {
+        if other.track_centerline().is_some_and(|leg| collinear_overlap([a, b], leg)) {
+            return false;
+        }
         return local_departure(shape, other, &PadContour::capsule(at, at, 0.), clearance);
     };
-    let Some([a, b]) = shape.track_centerline() else { return false };
     let end = if a == at { b } else { a };
+    let end_authorized = other.touches(&PadContour::capsule(end, end, 0.));
+    let contact_radius = shape.radius + other.radius + crate::board::arc::CONTACT_TOLERANCE_NM;
+    if !arc_contact_attached_to_endpoints(arc, at, end, contact_radius, end_authorized) {
+        return false;
+    }
     let (dx, dy) = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
     let length = dx.hypot(dy);
     let reach = (shape.radius + other.radius + clearance) * std::f64::consts::SQRT_2;
     // Both ends may independently land on this arc.
-    let stop = if other.touches(&PadContour::capsule(end, end, 0.)) { length - reach } else { length };
+    let stop = if end_authorized { length - reach } else { length };
     if stop <= reach {
         return true;
     }

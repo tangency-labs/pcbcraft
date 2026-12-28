@@ -652,6 +652,92 @@ fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
 }
 
 #[test]
+fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departure_envelope() {
+    // Short 270-degree arc returning within the departure envelope on a 480 µm leg.
+    let (mut session, mut params) = fixture();
+    params["width_nm"] = json!(150_000);
+    params["from"] = json!(p(-480_000, -20_000_000));
+    params["to"] = json!(p(0, -20_000_000));
+    let arc_start = p(0, -19_425_000);
+    let arc = json!({"id":Uuid::from_u128(0xa270),"layer":params["layer"],"width_nm":150_000,"direction":"clockwise",
+        "start":arc_start,"center":p(-160_000,-19_425_000),"end":p(-160_000,-19_585_000)});
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":params["board"],"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    for reversed in [false, true] {
+        let mut req = params.clone();
+        if reversed {
+            req["from"] = json!(p(0, -20_000_000));
+            req["to"] = json!(p(-480_000, -20_000_000));
+        }
+        req["expected_revision"] = json!(session.revision());
+        let other = p(-480_000, -19_425_000);
+        let points = if reversed { [arc_start, other] } else { [other, arc_start] };
+        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+            "width_nm":150_000,"points":points,"replacements":[],"endpoint_contacts":true});
+        assert!(matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short arc reversed={reversed}");
+        assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short arc place reversed={reversed}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+    }
+
+    // Long 10 mm leg with enlarged 1.1 mm clearance hiding a 250 µm radius semicircle return.
+    let (mut session, params) = fixture();
+    let rules = crate::board::drc::Rules { clearance_nm: 1_100_000, ..crate::board::drc::Rules::default() };
+    session.apply(crate::SET_RULES, &json!({"board":params["board"],"rules":rules,"expected_revision":session.revision()})).unwrap();
+    let semi_start = p(0, -19_400_000);
+    let semi = json!({"id":Uuid::from_u128(0xa180),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
+        "start":semi_start,"center":p(-250_000,-19_400_000),"end":p(-500_000,-19_400_000)});
+    session.apply(crate::board::arc::SET_ARCS, &json!({"board":params["board"],"arcs":[semi],"expected_revision":session.revision()})).unwrap();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    for reversed in [false, true] {
+        let mut req = params.clone();
+        if reversed {
+            req["from"] = json!(p(0, -20_000_000));
+            req["to"] = json!(p(-10_000_000, -20_000_000));
+        }
+        req["expected_revision"] = json!(session.revision());
+        let other = p(-10_000_000, -19_400_000);
+        let points = if reversed { [semi_start, other] } else { [other, semi_start] };
+        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+        assert!(matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "enlarged clearance reversed={reversed}");
+        assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "enlarged clearance place reversed={reversed}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+    }
+
+    // Short 500 µm stacked straight stroke inside the 400*sqrt(2) µm departure envelope.
+    let (mut session, mut params) = fixture();
+    let existing = json!({"layer":params["layer"],"width_nm":200_000,"points":[p(-5_000_000,-19_400_000),p(0,-19_400_000)],
+        "expected_revision":session.revision()});
+    session.apply(ADD_TRACKS, &existing).unwrap();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
+    for reversed in [false, true] {
+        let (from, to) = if reversed { (p(0, -20_000_000), p(-500_000, -20_000_000)) } else { (p(-500_000, -20_000_000), p(0, -20_000_000)) };
+        params["from"] = json!(from);
+        params["to"] = json!(to);
+        params["expected_revision"] = json!(session.revision());
+        let points = if reversed { [p(0, -19_400_000), p(-500_000, -19_400_000)] } else { [p(-500_000, -19_400_000), p(0, -19_400_000)] };
+        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short stack reversed={reversed}");
+        assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short stack place reversed={reversed}");
+        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+    }
+
+    // End-to-end collinear continuation from x=0 to x=500 µm remains legal.
+    params["from"] = json!(p(0, -20_000_000));
+    params["to"] = json!(p(500_000, -20_000_000));
+    params["expected_revision"] = json!(session.revision());
+    let plan = session.execute(PLAN, &params).unwrap();
+    session.apply(ADD_TRACKS, &plan["edge_route_plan"]["placement"]).unwrap();
+}
+
+#[test]
 fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     let (mut session, params) = fixture();
     let [front, back] = copper_layers(&session)[..] else { panic!("expected front and back layers") };
