@@ -819,37 +819,37 @@ fn plan_route_command_resolves_head_class_rules_after_displacements() {
 
     // Without the prior move, the Power via at `head` rejects 250_000 and defaults to 500_000.
     assert!(s
-        .apply("pcb.plan_route", &json!({"layer": layer, "from": head, "to": goal, "width_nm": 250_000, "mode": "walkaround", "fixed": fixed}))
+        .execute("pcb.plan_route", &json!({"layer": layer, "from": head, "to": goal, "width_nm": 250_000, "mode": "walkaround", "fixed": fixed}))
         .is_err());
     let undisplaced = s
-        .apply("pcb.plan_route", &json!({"layer": layer, "from": head, "to": goal, "mode": "walkaround", "fixed": fixed}))
+        .execute("pcb.plan_route", &json!({"layer": layer, "from": head, "to": goal, "mode": "walkaround", "fixed": fixed}))
         .unwrap();
     assert_eq!(undisplaced["route_plan"]["width_nm"], 500_000);
 
     // With the prior move vacating `head`, explicit 250_000 succeeds and omitted width uses board default.
     let explicit = s
-        .apply(
+        .execute(
             "pcb.plan_route",
             &json!({"layer": layer, "from": head, "to": goal, "width_nm": 250_000, "mode": "walkaround", "fixed": fixed, "via_moves": via_moves}),
         )
         .unwrap();
-    assert_eq!(explicit["route_plan"]["outcome"], "reached");
+    assert_eq!(explicit["route_plan"]["outcome"]["kind"], "reached");
     assert_eq!(explicit["route_plan"]["width_nm"], 250_000);
     let omitted = s
-        .apply("pcb.plan_route", &json!({"layer": layer, "from": head, "to": goal, "mode": "walkaround", "fixed": fixed, "via_moves": via_moves}))
+        .execute("pcb.plan_route", &json!({"layer": layer, "from": head, "to": goal, "mode": "walkaround", "fixed": fixed, "via_moves": via_moves}))
         .unwrap();
-    assert_eq!(omitted["route_plan"]["outcome"], "reached");
+    assert_eq!(omitted["route_plan"]["outcome"]["kind"], "reached");
     assert_eq!(omitted["route_plan"]["width_nm"], board_pref);
 
     // Control: starting at the via's moved position still enforces the Power class.
     assert!(s
-        .apply(
+        .execute(
             "pcb.plan_route",
             &json!({"layer": layer, "from": moved_via_at, "to": Point { x_nm: 33_000_000, y_nm: 32_000_000 }, "width_nm": 250_000, "mode": "walkaround", "via_moves": via_moves}),
         )
         .is_err());
     let moved_contact = s
-        .apply(
+        .execute(
             "pcb.plan_route",
             &json!({"layer": layer, "from": moved_via_at, "to": Point { x_nm: 33_000_000, y_nm: 32_000_000 }, "mode": "walkaround", "via_moves": via_moves}),
         )
@@ -872,37 +872,37 @@ fn plan_route_command_resolves_head_class_rules_after_displacements() {
 
     // Without the replacement, the Power rail at `rail_head` rejects 250_000 and defaults to 500_000.
     assert!(s
-        .apply("pcb.plan_route", &json!({"layer": layer, "from": rail_head, "to": rail_goal, "width_nm": 250_000, "mode": "walkaround"}))
+        .execute("pcb.plan_route", &json!({"layer": layer, "from": rail_head, "to": rail_goal, "width_nm": 250_000, "mode": "walkaround"}))
         .is_err());
     let rail_undisplaced = s
-        .apply("pcb.plan_route", &json!({"layer": layer, "from": rail_head, "to": rail_goal, "mode": "walkaround"}))
+        .execute("pcb.plan_route", &json!({"layer": layer, "from": rail_head, "to": rail_goal, "mode": "walkaround"}))
         .unwrap();
     assert_eq!(rail_undisplaced["route_plan"]["width_nm"], 500_000);
 
     // With the replacement vacating `rail_head`, explicit 250_000 succeeds and omitted width uses board default.
     let rail_explicit = s
-        .apply(
+        .execute(
             "pcb.plan_route",
             &json!({"layer": layer, "from": rail_head, "to": rail_goal, "width_nm": 250_000, "mode": "walkaround", "replacements": replacements}),
         )
         .unwrap();
-    assert_eq!(rail_explicit["route_plan"]["outcome"], "reached");
+    assert_eq!(rail_explicit["route_plan"]["outcome"]["kind"], "reached");
     assert_eq!(rail_explicit["route_plan"]["width_nm"], 250_000);
     let rail_omitted = s
-        .apply("pcb.plan_route", &json!({"layer": layer, "from": rail_head, "to": rail_goal, "mode": "walkaround", "replacements": replacements}))
+        .execute("pcb.plan_route", &json!({"layer": layer, "from": rail_head, "to": rail_goal, "mode": "walkaround", "replacements": replacements}))
         .unwrap();
-    assert_eq!(rail_omitted["route_plan"]["outcome"], "reached");
+    assert_eq!(rail_omitted["route_plan"]["outcome"]["kind"], "reached");
     assert_eq!(rail_omitted["route_plan"]["width_nm"], board_pref);
 
     // Control: starting on the displaced rail still enforces the Power class.
     assert!(s
-        .apply(
+        .execute(
             "pcb.plan_route",
             &json!({"layer": layer, "from": rail_moved_end, "to": Point { x_nm: 43_000_000, y_nm: 32_000_000 }, "width_nm": 250_000, "mode": "walkaround", "replacements": replacements}),
         )
         .is_err());
     let rail_moved_contact = s
-        .apply(
+        .execute(
             "pcb.plan_route",
             &json!({"layer": layer, "from": rail_moved_end, "to": Point { x_nm: 43_000_000, y_nm: 32_000_000 }, "mode": "walkaround", "replacements": replacements}),
         )
