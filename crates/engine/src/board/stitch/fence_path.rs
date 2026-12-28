@@ -470,7 +470,7 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
         .and_then(|v| v.checked_mul(ea))
         .and_then(|t1| de.checked_mul(4).and_then(|v| v.checked_mul(pa_dot_d)).and_then(|t2| t1.checked_add(t2)))
         .and_then(|t12| de.checked_mul(de).and_then(|t3| t12.checked_add(t3)));
-    let c_f = c_num_i.map_or_else(|| ea as f64 + alpha * (2.0 * pa_dot_d as f64 + de as f64 / 2.0), |c_num| c_num as f64 / (4.0 * d2_f));
+    let c_f = c_num_i.map_or(ea as f64 + alpha * (2.0 * pa_dot_d as f64 + de as f64 / 2.0), |c_num| c_num as f64 / (4.0 * d2_f));
     let disc = match (b_i.checked_mul(b_i).and_then(|bb| bb.checked_mul(4)), c_num_i) {
         (Some(bb4), Some(c_num)) => bb4.checked_sub(c_num).map_or(b_f * b_f - d2_f * c_f, |v| v as f64 / 4.0),
         _ => b_f * b_f - d2_f * c_f,
