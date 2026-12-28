@@ -44,7 +44,8 @@ impl Project {
     /// reference order as the BOM sorts, not the current dialog sort order. Power symbols and
     /// other parts excluded from the board, or from both the BOM and the placement file, have no
     /// row unless they carry attached BOM-only parts; a part a build does not fit keeps its row
-    /// and reads `Not fitted`.
+    /// and reads `Not fitted`. A value override reads as the build's BOM lists it
+    /// ([`variants::Variant::shown_value`]).
     pub fn variant_matrix(&self) -> Matrix {
         let builds = self.assembly_variants();
         let mut header = vec!["Reference".into(), "Value".into(), "Base".into()];
@@ -70,7 +71,10 @@ impl Project {
                                 .or_else(|| part.metadata.fields.get(key).map(|field| field.name.as_str()))
                                 .unwrap_or(key),
                         };
-                        cell.push_str(&format!("; {name}={value}"));
+                        match id.as_str() {
+                            "value" => cell.push_str(&format!("; {name}={}", build.shown_value(part, value))),
+                            _ => cell.push_str(&format!("; {name}={value}")),
+                        }
                     }
                 }
                 if let Some(sub) = build.substitutions.get(&part.ordinal) {

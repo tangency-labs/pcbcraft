@@ -62,6 +62,26 @@ log composes the shared list frame and scroll area because the release's
 `report_list` owns table columns. Ribbon overflow adapts the shared `Item` model
 while keeping host command identities and icon painters.
 
+## Pan, Orbit & Zoom navigation modes
+
+The toggleable pointer-motion Pan, Orbit, and Zoom navigation modes in
+`crates/app/src/nav_mode.rs`, their shortcut and `Escape` dispatch in
+`crates/app/src/lib.rs`, their per-view toggle state on `EditorView`, their
+2D/3D camera integration in `crates/app/src/canvas_camera.rs` and
+`crates/app/src/render_workspace/native.rs`, their `view.pan_mode`,
+`view.orbit_mode`, and `view.zoom_mode` window commands in
+`crates/app/src/window_commands.rs`, and their headless test coverage in
+`crates/app/tests/nav_modes.rs` are ported from
+[SolidCraft](https://github.com/tangency-labs/solidcraft) PR `#17749` (merge
+`5289c54ad9c645cd8babc68cdd191de520ed05a7`, unchanged at
+`03d0ab931e0c443e036e8c33328d01dd95cb34a1`, Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0). PCBCraft adapts the modes across Schematic,
+PCB Layout, Symbol/Footprint Library Editor, Fabrication/Manufacturing preview,
+and 3D Render panes, honors PCBCraft's `Preferences::navigation` zoom
+direction, speed, and anchor settings, keeps Orbit Mode a no-op on 2D canvases,
+leaves all default shortcuts unassigned, and copies no `LICENSE-BRAND` artwork
+or SVGs.
+
 ## Centralized keyboard shortcut registry and editor UI
 
 The keymap core and interactive Preferences → Shortcuts editor in
@@ -907,6 +927,17 @@ Disconnect and Move preview and engine command. Its selected-symbol priority and
 leave-wiring-in-place behavior follow the published [KiCad 9 Schematic Editor manual](https://docs.kicad.org/9.0/en/eeschema/eeschema.html#moving-symbols).
 The shortcut routing and tests are original upstream code; no KiCad
 implementation source or artwork was used.
+
+## Chip land pattern presets
+
+`libraries/land-pattern-presets/chip.json` is original data under MIT OR Apache-2.0.
+Its dimension limits are facts read from two manufacturer documents:
+Panasonic's *Fixed Resistors* products catalog, 2026.12 (printed page 7: ERJ2G, ERJ3G
+and ERJ6G; page 43: ERJP08), and Yageo's X5R 4 V to 50 V general purpose and high
+capacitance data sheet, V.32, September 16, 2026 (page 3, Table 1: dimension codes CB, DB,
+EA and FB). Each preset records its document, edition, page and table row. No
+manufacturer artwork or PDF, EDA library value or IPC dimension table was used; the
+manufacturers' documents retain their own rights.
 
 ## Original starter SMD footprints and NPN symbol
 
@@ -2326,6 +2357,29 @@ copper preparation and existing Craft menu/field/painter adapters. The demonstra
 fixture is built through PCBcraft authoring/library/project commands. No external
 EDA implementation, artwork, dependency or native format was added; curved board
 drawing authoring reuses the model merged in #1097.
+
+## EasyEDA Pro board reader and import
+
+`crates/easyeda` and `crates/engine/src/easyeda_import.rs` implement the EasyEDA Pro
+`.epru` reader and native board conversion from the public EasyEDA Pro format
+reference and JSON schemas at <https://prodocs.easyeda.com/en/format/> and from
+black-box inspection of a user-supplied `.epro2`/`.epru` sample. No EasyEDA
+implementation source, headers, tests or source-derived fixtures were read or
+copied. The `.epru` sample is not embedded in the repository. The `zip` crate is
+already used by PCBcraft under its MIT/Apache-2.0 license; no new third-party code
+was added for this reader beyond that dependency registration. The schematic import
+(`crates/easyeda/src/sch.rs`, `crates/engine/src/easyeda_import/schematic.rs`) follows the
+same sources, studied black-box on two user-supplied multi-page `.epro2` projects that are
+not committed; it reuses PCBcraft's own KiCad-import wire planning and symbol helpers.
+
+## EasyEDA Pro schematic export
+
+`crates/engine/src/easyeda_export.rs` writes EasyEDA Pro `.epru`/`.epro2` schematic
+documents from the public format reference at <https://prodocs.easyeda.com/en/format/>
+and black-box inspection of user-supplied `.epro2` files (record shapes, units, axes and
+pin rotation). No EasyEDA or other EDA implementation source, headers, tests or
+source-derived fixtures were read or copied, the samples are not committed, and all test
+fixtures are synthetic. No new dependencies were added.
 
 ## Shared Craft plugin host
 

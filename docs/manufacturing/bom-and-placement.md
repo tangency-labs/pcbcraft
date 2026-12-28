@@ -55,8 +55,9 @@ with the table.
 board in one ZIP. The desktop asks where to save it and suggests
 `<project>-assembly.zip` (`<project>-<variant>-assembly.zip` for a variant); the
 browser requests one download. Agents call `pcb.export_assembly`, which returns the
-same files. The ZIP also holds `manifest.json`, with the size and SHA-256 of each
-file, as the fabrication ZIP does. Viewing or exporting changes nothing in the
+same files. The ZIP also holds `manifest.json`, with the size, SHA-256 of each file, and the
+canonical `origin_record` (`kind`, `at`, `units`, `axes` and the profile’s `bottom_side`) used for the placement coordinates, as the
+fabrication ZIP does. Viewing or exporting changes nothing in the
 project, its revision or its undo history.
 
 | File | Rows |
@@ -218,6 +219,7 @@ and position files, have no row unless they carry attached BOM-only parts. A par
 build does not fit keeps its row and reads **Not fitted**.
 Each build shows effective population (including when inherited from Base), field
 overrides and any substitute with its mapping check and electrical suitability.
+A value override reads as in that build's BOM, such as `Value=4.7 kΩ`.
 Hover over a shortened cell to see its full text. Click a row to locate its units
 and footprints in open views. **Export matrix CSV** writes all columns and rows in
 the BOM's natural reference order (R2 before R10), regardless of table sorting, using

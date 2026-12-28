@@ -307,6 +307,54 @@ fn nets_without_a_persistent_id_are_reported() {
     validate(&serde_json::to_value(&netlist).unwrap());
 }
 
+/// A pin with only a dangling wire is exported as unconnected rather than as a one-terminal
+/// net, so it neither gets a null-ID finding nor shares a name with an authored net literally
+/// named `Unconnected`. Inspection keeps the wire group and marks it as a placeholder.
+#[test]
+fn dangling_stub_pin_is_unconnected_and_never_shares_an_authored_name() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    let root = s.project().unwrap().sheet_target();
+    for x_nm in [0, 30_480_000, 60_960_000] {
+        apply(&mut s, PLACE_RESISTOR, json!({"sheet":root.id(),"x_nm":x_nm,"y_nm":0}));
+    }
+    let symbols: Vec<_> = s.project().unwrap().for_sheet(root).unwrap().symbols().iter().map(|symbol| symbol.id()).collect();
+    let at = |s: &Session, end: WireEndpoint| s.project().unwrap().for_sheet(root).unwrap().endpoint_position(end).unwrap();
+    // R1.2 gets a wire that leaves the part and ends in free space.
+    let stub = terminal(&s, root, &symbols[0], "2");
+    let start = at(&s, stub);
+    let centre = s.project().unwrap().for_sheet(root).unwrap().symbols()[0].position;
+    let away = if start.x_nm < centre.x_nm { -7_620_000 } else { 7_620_000 };
+    apply(&mut s, DRAW_WIRE, json!({"sheet":root.id(),"from":stub.inspect(),"to":{"x_nm":start.x_nm + away,"y_nm":start.y_nm},"bends":[]}));
+    // R2.2 and R3.1 are joined by two local labels with the literal name `Unconnected`.
+    for end in [terminal(&s, root, &symbols[1], "2"), terminal(&s, root, &symbols[2], "1")] {
+        let point = at(&s, end);
+        apply(&mut s, crate::net_labels::ADD, json!({"sheet":root.id(),"name":"Unconnected","style":"local","x_nm":point.x_nm,"y_nm":point.y_nm}));
+    }
+
+    let project = s.project().unwrap();
+    let Export { netlist, findings } = project.netlist().unwrap();
+    let parts: Vec<_> = project.for_sheet(root).unwrap().symbols().iter().map(|symbol| symbol.component_id()).collect();
+    let named: Vec<_> = netlist.nets.iter().filter(|net| net.name == "Unconnected").collect();
+    assert_eq!(named.len(), 1, "{:?}", netlist.nets);
+    assert!(named[0].id.is_some());
+    assert_eq!(named[0].names, ["Unconnected"]);
+    let joined: BTreeSet<_> = named[0].terminals.iter().map(|t| (t.part.clone(), t.terminal.clone())).collect();
+    assert_eq!(joined, BTreeSet::from([(parts[1].clone(), "2".to_owned()), (parts[2].clone(), "1".to_owned())]));
+    assert!(netlist.nets.iter().all(|net| net.id.is_some()));
+    assert!(netlist.unconnected.iter().any(|t| t.part == parts[0] && t.terminal == "2"), "{:?}", netlist.unconnected);
+    assert!(findings.iter().all(|finding| finding["kind"] != "unregistered_net"), "{findings:?}");
+    validate(&serde_json::to_value(&netlist).unwrap());
+
+    let inspected = s.inspect();
+    let nets = inspected["project"]["schematic"]["netlist"]["nets"].as_array().unwrap();
+    let holding = |symbol: &str, number: &str| {
+        nets.iter().find(|net| net["terminals"].as_array().unwrap().contains(&json!({"symbol":symbol,"terminal":number}))).unwrap()
+    };
+    assert_eq!(holding(symbols[0].as_str(), "2")["placeholder"], json!(true));
+    assert_eq!(holding(symbols[1].as_str(), "2")["placeholder"], Value::Null);
+}
+
 /// Reading refuses other formats and fields the format does not define.
 #[test]
 fn parse_rejects_foreign_documents() {

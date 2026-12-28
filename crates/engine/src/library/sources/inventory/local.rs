@@ -148,7 +148,7 @@ impl Catalog {
                 key: key.clone(),
                 repository: repository.clone(),
                 path: item.file.clone(),
-                definition_sha256: format!("{:x}", entry.item.digest),
+                definition_sha256: entry.item.digest().to_owned(),
                 provenance_sha256: String::new(),
             };
             pin.provenance_sha256 = pin.fingerprint();
@@ -229,7 +229,7 @@ impl LocalLibrary {
 impl Inventory {
     /// Identify the exact definition a project editor started with across unrelated edits.
     pub fn item_digest(&self, key: &Key) -> Option<String> {
-        self.item(key).map(|item| format!("{:x}", item.digest))
+        self.item(key).map(|item| item.digest().to_owned())
     }
 
     /// Only project-owned import records can be edited in place.
@@ -249,7 +249,7 @@ impl Inventory {
                 return Err("Invalid or duplicate local library revision.".into());
             }
             if let Some(entry) = self.entries.get(key) {
-                if &entry.item.canonical != body {
+                if entry.item.canonical() != body {
                     return Err("Local definition conflicts with a project pin.".into());
                 }
                 self.imported_collections.insert(key.library.clone(), "KiCad import");
@@ -335,7 +335,7 @@ impl crate::Session {
             }
             // The standalone drawing editor leaves library attribution to its publisher.
             if kind == Kind::Symbol
-                && let Some(provenance) = inventory.item(base).and_then(|i| i.canonical.get("provenance"))
+                && let Some(provenance) = inventory.item(base).and_then(|i| i.canonical().get("provenance"))
             {
                 body["provenance"] = provenance.clone();
             }
@@ -371,7 +371,7 @@ impl crate::Session {
                     .entries
                     .values()
                     .filter(|e| inventory.editable_import(&e.item.key))
-                    .map(|e| Revision { key: e.item.key.clone(), body: e.item.canonical.clone() }),
+                    .map(|e| Revision { key: e.item.key.clone(), body: e.item.canonical().clone() }),
             );
             local.format = LocalLibrary::FORMAT.into();
         }
@@ -385,6 +385,35 @@ impl crate::Session {
 }
 
 impl Project {
+    /// Collect placement pins once. Keep derived browser rows out of the pin comparisons and
+    /// isolate the two synchronous import operations from each other and from ordinary review.
+    pub(in crate::library::sources) async fn review_inputs<'a>(
+        &self,
+        catalog: &'a Catalog,
+        meter: &WorkMeter,
+    ) -> Result<(Inventory, std::borrow::Cow<'a, Catalog>), String> {
+        let inventory = Inventory::collect_cooperative(self, meter).await?;
+        if self.local_library.items.is_empty() {
+            return Ok((inventory, std::borrow::Cow::Borrowed(catalog)));
+        }
+        let mut pins = Inventory::default();
+        for (key, entry) in &inventory.entries {
+            meter.charge(1).await;
+            pins.entries.insert(key.clone(), Entry { item: entry.item.clone(), used_by: BTreeSet::new() });
+        }
+        for (library, name) in &inventory.imported_collections {
+            meter.charge(1).await;
+            pins.imported_collections.insert(library.clone(), *name);
+        }
+        // Browser grouping and catalog conflict rebuilding are indivisible. Consume the
+        // whole step for each, so cancellation is observed between them even on small imports.
+        meter.charge(usize::MAX).await;
+        let browser = inventory.with_browser_records(self)?;
+        meter.charge(usize::MAX).await;
+        let overlay = browser.draft_catalog(catalog);
+        Ok((pins, std::borrow::Cow::Owned(overlay)))
+    }
+
     /// Supply project revisions to the existing review workflow without registering a source.
     pub(crate) fn library_updates<'a>(&self, catalog: &'a Catalog) -> Result<std::borrow::Cow<'a, Catalog>, String> {
         if self.local_library.items.is_empty() {

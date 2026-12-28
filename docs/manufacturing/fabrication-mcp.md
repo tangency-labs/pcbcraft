@@ -116,6 +116,39 @@ assembly layers are requested. Base omits this field. Only Gerber X3 assembly
 layers omit unfitted parts. Silkscreen (including reference designators), paste
 openings, copper, solder mask, outline and drill files stay unchanged.
 
+For a panel, add this `panel` object to `configuration` or to the `content` of
+`pcb.set_output_recipe`, then export with the saved recipe ID:
+
+```json
+{
+  "rows": 2, "columns": 3, "spacing_nm": 2000000, "min_gap_nm": 1000000,
+  "rotations": [0, 90], "rails_nm": [4000000, 0, 0, 0],
+  "fiducials": [[2000000, 2000000, 1000000]],
+  "tooling_holes": [[6000000, 2000000, 2000000]]
+}
+```
+
+Only rows, columns and spacing are required. At most 256 copies of the recipe's
+board fit in a grid up to 1 m across. Rotations are clockwise degrees (0, 90,
+180 or 270), left to right then top to bottom; omitted rotations are zero. Each
+column and row fits its widest and tallest rotated profile respectively. Copies
+align at cell top left; the panel starts at the original profile's top left.
+Rails are top, right, bottom, left. Each feature is `[x, y, diameter]` in nm from
+that corner, X right and Y down, and must fit on one rail. Fiducials appear in
+top copper and mask, tooling holes in NPTH. Export keeps the selected output
+origin and requires a closed outline even for drill only. `fabrication.panel_findings`
+reports the minimum gap between profile bounding boxes for multiple copies.
+Set `min_gap_nm` to the fabricator's required routing or scoring clearance
+(default zero). The layout reserves that much space next to each rail. Export
+rejects smaller gaps and reports overlaps once per overlapping pair. Each
+Gerber and drill header identifies every copy by its one-based row-major
+number, the transformed board (0, 0) in output nanometres and clockwise
+rotation. These comments do not add artwork; the
+[connectivity check](#check-connectivity-against-the-schematic) uses them to report a
+panel of several copies as unsupported. Omit X3 assembly
+layers, custom placement columns and the IPC-D-356A test netlist for panel recipes.
+`pcb.export_assembly` accepts only single-board configurations and recipes, not panels.
+
 With `assembly_layers: true`, the package also carries one Gerber X3 component
 layer per side that has a populated placement: `<stem>-Assembly_Top.gbr` and
 `<stem>-Assembly_Bottom.gbr`, after the drill files and in the same integrity
@@ -308,12 +341,17 @@ is `incomplete` when any reason is listed:
 | `unreadable_package` | The Manufacturing reader refused the ZIP; the message gives its reason. |
 | `missing_file` | A copper layer of the board setup, the board profile, or a plated or non-plated drill file the board's holes need is absent. |
 | `out_of_sync` | The schematic has changes the board has not accepted, a component on a net has no placed footprint, a terminal on a net maps to no pad, a reference names more than one footprint, a pad is expected on two nets, the board has no accepted baseline, or the package plots copper layers or names references the board does not have. |
-| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape. |
+| `unsupported_geometry` | The profile is open, is not a set of separate closed loops, has loops that cross, touch or enclose no area, or contains marks other than strokes, or the geometry kernel could not evaluate a shape, such as a group of copper whose outline is too large for it, or the copper needs more work than the check allows. Copper is united in groups whose bounding boxes meet: groups whose boxes do not meet are evaluated separately, so the size of the whole layer does not count against the kernel's limit, but copper that does not touch can still share a group when its boxes overlap, such as long parallel diagonal tracks. The copper read-back, from grouping the marks by their boxes to the contact tests between pads, holes and copper, has a fixed work limit, so a very large package stops with this reason instead of running indefinitely. The board profile and the cut of all non-plated holes are built once for the whole package outside that limit; the kernel bounds them, and a cut too large for it stops the check with this reason. |
+| `unsupported_panel` | The Gerber or drill headers place more than one copy of the board. The copies' pads share footprint references and pad numbers, so the check cannot tell them apart. |
 
-A missing or unreadable file, or unsupported geometry, stops the check before
-copper is compared, because the opens it would report come from the missing
-evidence. Two `out_of_sync` reasons also stop it with empty `opens` and
-`shorts`: a package that plots more copper layers than the board has, and a
+A missing or unreadable file, a panel of several copies, or unsupported geometry
+stops the check before copper is compared, because the opens it would report come
+from the missing evidence or the repeated names. To check the design behind a panel,
+export the board without `panel` and check that package; this does not verify the
+panel's own files. Panels are recognized by the copy comments PCBcraft writes at the
+start of each header, so keep them there in edited files;
+blank lines around them do not matter. Two `out_of_sync` reasons also
+stop it with empty `opens` and `shorts`: a package that plots more copper layers than the board has, and a
 board without a setup. When only the schematic and board are out of sync, or the
 package names references the board does not place, opens and shorts are still
 listed against the accepted nets.
@@ -353,3 +391,48 @@ another package opens; a check still running when another package opens is disca
 rows, in report order. `views[].manufacturing.connectivity` in `inspect_editor`
 holds the report and the session `revision` it checked, and `views[].manufacturing.checking`
 is true while that pane's check runs.
+
+## Check output origins
+
+Fabrication, assembly and saved-recipe ZIPs carry a shared `origin_record` in
+`manifest.json` (also in the `manifest` returned by `pcb.export_fabrication` and
+`pcb.export_assembly`). The optional `-Netlist.d356` member has its own
+`test_netlist_origin` instead: same datum, but `ten_thousandth_inch` units
+(IPC-D-356A CUST 0, 2,540 nm per count). Without this record the netlist is
+unverified, not assumed metric. The two BOM tables have no coordinates. The placement CSV
+uses the assembly record. `pcb.export_assembly_drawing` returns `origin` and prints
+the datum on the PDF; `pcb.export_ipc2581` returns `ipc2581.origin` alongside the XML.
+
+Pass these records to `pcb.check_output_origins` on the open project. For example:
+
+```json
+{"outputs":[
+  {"name":"top.gbr","origin":{"kind":"board_origin","at":{"x_nm":0,"y_nm":0},"units":"mm","axes":"x_right_y_up","bottom_side":"viewed_from_top"}},
+  {"name":"pick.csv","origin":{"kind":"placement_origin","at":{"x_nm":1000000,"y_nm":0},"units":"in","axes":"x_right_y_up","bottom_side":"viewed_from_bottom"}}
+]}
+```
+
+Supply 1–64 independent `outputs`, a base64 manufacturing ZIP `package` (optional
+`package_name`, 8 MiB decoded, up to 80 coordinate members), a saved `recipe` UUID
+resolved on the addressed board, or a combination. For a historical run use the ZIP,
+not a recipe that may since have changed. The command reads metadata, not geometry
+or source identity. It does not edit the project or generate new files.
+
+`kind` is `board_origin`, `placement_origin`, `drill_origin` or `absolute`. As for
+`.SameCoordinates`, the resolved point matters, not the selection name. `at` is
+**always** in integer board nanometres, X right, Y down. No rounding or rescaling
+of that point is necessary: `units` (`mm`, `in` or `ten_thousandth_inch`) describes file distances, not
+`at`. Normalize distances to nm (1 mm = 1,000,000 nm; 1 in = 25,400,000 nm).
+`x_right_y_up` is the top view; `x_right_y_down` reverses local Y. `viewed_from_top`
+leaves bottom positions unchanged; `viewed_from_bottom` reverses local X and
+rotation about the printed datum. On a PDF this is relative to the datum point
+(cross or off-page direction marker), not the paper edge. These changes of basis leave the physical datum fixed.
+
+`origin_check.outputs` lists the inputs. `status` is `aligned`, `warning`, or
+`unverified` (missing record, point, kind, units, axes or bottom convention; see
+`unverified` for the names). Known differences still appear in `findings`.
+One `mixed_origins` warning per displaced group names the reference files first
+(`reference_count`), then the displaced files, with parallel `origins`. The largest
+aligned group is the reference, ties broken by increasing board X then Y. `offset`
+is the signed displacement of the same feature in the second group after normalization
+(X right, Y up, `units: "nm"`): X −1,000,000 nm and Y 0 in this example.

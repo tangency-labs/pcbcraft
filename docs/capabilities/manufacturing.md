@@ -45,10 +45,13 @@
   reads a fabrication package's copper plots, board profile and drill files and compares the
   pads they connect with the board's accepted nets. It reports opens, shorts and pads missing
   from the copper, or incomplete evidence when a required file is missing, the schematic and
-  board are out of sync, or the geometry is unsupported. Electrical contact comes from the
-  geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
+  board are out of sync, the package is a panel of several copies, or the geometry is
+  unsupported. Electrical contact comes from the geometry; Gerber X2 pin attributes only identify the pads. The desktop app's Manufacturing
   workspace runs the same check on an open package with **Check connectivity**; the browser
   disables it.
+- **Gerber Viewer** under **Quick tools** on Home opens a PCBcraft fabrication ZIP in the
+  Manufacturing review without a project. Single Gerber or drill files and ZIPs without a
+  PCBcraft manifest are not supported yet.
 - The embedded manifest records member byte sizes and SHA-256. Desktop saves one ZIP and the browser
   requests one download. [Fabrication through MCP](../manufacturing/fabrication-mcp.md) returns file
   text, the resolved origin and member integrity metadata. The [pad-opening query](../manufacturing/fabrication-mcp.md#inspect-a-pads-openings)

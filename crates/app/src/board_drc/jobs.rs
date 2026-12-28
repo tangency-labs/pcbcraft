@@ -131,6 +131,30 @@ impl Work for pcbcraft_engine::board::model_states::Job {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+impl Work for pcbcraft_engine::board::impedance::RoutedImpedanceJob {
+    type Output = pcbcraft_engine::board::impedance::RoutedImpedanceReport;
+    type Source = CheckSource;
+
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Prepare geometry once, then solve one segment group per step.
+    fn step(&mut self, _budget: usize) -> bool {
+        self.step()
+    }
+    /// Propagate worker failures separately from cancellation.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        self.take_report()
+    }
+    fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.cancellation())
+    }
+}
+
 impl Work for CheckJob {
     type Output = Report;
     type Source = CheckSource;
@@ -216,6 +240,25 @@ impl Work for pcbcraft_engine::board::route::PlanningJob {
     }
     fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
         self.take_result().map_err(|e| e.to_string())
+    }
+}
+
+impl Work for pcbcraft_engine::board::routing_proposal::RoutingJob {
+    type Output = Result<pcbcraft_engine::board::routing_proposal::RoutingJobReport, pcbcraft_engine::CommandError>;
+    type Source = CheckSource;
+    fn source(&self) -> &CheckSource {
+        self.source()
+    }
+    fn progress(&self) -> CheckProgress {
+        self.progress()
+    }
+    /// Yield between indivisible review phases for progress and cancellation on both hosts.
+    fn step(&mut self, budget: usize) -> bool {
+        self.step(budget.min(1))
+    }
+    /// Keep review refusals in the completed output, distinct from worker failures.
+    fn take_output(&mut self) -> Result<Option<Self::Output>, String> {
+        Ok(self.take_result().transpose())
     }
 }
 
@@ -666,6 +709,9 @@ mod incremental {
 
 #[cfg(target_arch = "wasm32")]
 mod browser_worker;
+#[cfg(all(not(target_arch = "wasm32"), not(test)))]
+pub(crate) use native::WorkerSlot;
+
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use super::*;
@@ -678,10 +724,10 @@ mod native {
     #[cfg(test)]
     pub(super) static TEST_LOCK: Mutex<()> = Mutex::new(());
     pub(super) static ACTIVE_WORKERS: AtomicUsize = AtomicUsize::new(0);
-    struct WorkerSlot;
+    pub(crate) struct WorkerSlot;
     impl WorkerSlot {
         /// Refuse excess work immediately rather than allocating another worker thread.
-        fn acquire() -> Option<Self> {
+        pub(crate) fn acquire() -> Option<Self> {
             let mut active = ACTIVE_WORKERS.load(Ordering::Acquire);
             loop {
                 if active >= 2 {
@@ -770,7 +816,7 @@ mod native {
         }
         /// Signal cooperative cancellation without waiting for the current batch.
         pub fn cancel(&mut self) {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.cancel.store(true, Ordering::Release);
         }
         /// Copy the latest progress when available; never block the caller.
         pub fn progress(&self) -> Option<CheckProgress> {
@@ -810,6 +856,9 @@ mod native {
                 type Source = CheckSource;
                 fn source(&self) -> &CheckSource {
                     Work::source(&self.job)
+                }
+                fn cancellation(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+                    Work::cancellation(&self.job)
                 }
                 fn progress(&self) -> CheckProgress {
                     Work::progress(&self.job)
@@ -1243,6 +1292,109 @@ mod native {
             assert_eq!(session.revision(), revision);
             assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
         }
+
+        /// A real native worker prepares `pcb.stitch_zones` off the editor thread, honors
+        /// shared cancellation cleanly, and leaves the open session untouched.
+        #[test]
+        fn native_stitch_worker_prepares_without_publication_and_cancels_cleanly() {
+            let _lock = TEST_LOCK.lock().unwrap();
+            let mut session = pcbcraft_engine::Session::default();
+            session.apply("project.new", &serde_json::json!({"create_board":true})).unwrap();
+            session
+                .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &serde_json::json!({"copper_layers":2,"expected_revision":session.revision()}))
+                .unwrap();
+            for index in 0..2 {
+                session
+                    .apply(
+                        "schematic.place_symbol",
+                        &serde_json::json!({"definition":"resistor","x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+                let symbol = session.project().unwrap().symbols().last().unwrap().id();
+                session
+                    .apply(
+                        pcbcraft_engine::PLACE_FOOTPRINT,
+                        &serde_json::json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()}),
+                    )
+                    .unwrap();
+            }
+            let symbols: Vec<_> = session.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+            session
+                .apply(
+                    "schematic.connect_pins",
+                    &serde_json::json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &serde_json::json!({"expected_revision":session.revision()})).unwrap();
+            let target = session.project().unwrap().board_target().unwrap();
+            let layers = session.project().unwrap().board_view(target).unwrap().layers();
+            let outline = layers.iter().find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline).unwrap().id;
+            let copper: Vec<_> = layers.iter().filter(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper).map(|l| l.id).collect();
+            let rect = |x0: i64, y0: i64, x1: i64, y1: i64| {
+                serde_json::json!([
+                    {"x_nm":x0 * 1_000_000,"y_nm":y0 * 1_000_000},
+                    {"x_nm":x1 * 1_000_000,"y_nm":y0 * 1_000_000},
+                    {"x_nm":x1 * 1_000_000,"y_nm":y1 * 1_000_000},
+                    {"x_nm":x0 * 1_000_000,"y_nm":y1 * 1_000_000}
+                ])
+            };
+            session
+                .apply(
+                    pcbcraft_engine::ADD_DRAWING,
+                    &serde_json::json!({"layer":outline,"points":rect(-5, -5, 25, 35),"closed":true,"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let fp = session.project().unwrap().board_view(target).unwrap().footprints().next().unwrap().id.clone();
+            let net_target = session.project().unwrap().board_view(target).unwrap().net_class_target_for_copper(&format!("{fp}:1")).unwrap().unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::board::zones::ADD_ZONE,
+                    &serde_json::json!({"layer":copper[0],"target":net_target,"points":rect(-4, -4, 14, 34),"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            session
+                .apply(
+                    pcbcraft_engine::board::zones::ADD_ZONE,
+                    &serde_json::json!({"layer":copper[1],"target":net_target,"points":rect(8, -4, 24, 34),"expected_revision":session.revision()}),
+                )
+                .unwrap();
+            let zones: Vec<_> = session.project().unwrap().board_view(target).unwrap().zones().iter().map(|z| z.id).collect();
+            let before = session.snapshot().unwrap();
+            let revision = session.revision();
+            let params = serde_json::json!({
+                "board": target.board,
+                "zones": zones,
+                "pitch_nm": 2_000_000,
+                "group": "00000000-0000-0000-0000-0000005717c4",
+                "expected_revision": revision,
+            });
+            let job = session.prepare_copper_edit(pcbcraft_engine::STITCH_ZONES, &params).unwrap();
+            let completion = cancel_copper_worker(job);
+            assert!(!completion.retryable());
+            assert!(matches!(completion.report, Ok(None)));
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!(session.revision(), revision);
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+
+            // A fresh native worker prepares stitching off-thread and commits in one undo step.
+            let job = session.prepare_copper_edit(pcbcraft_engine::STITCH_ZONES, &params).unwrap();
+            let mut running = Running::start(Request { id: 2, job });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let completion = loop {
+                if let Some(done) = running.poll() {
+                    break done;
+                }
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            let prepared = completion.report.unwrap().unwrap().unwrap();
+            assert!(prepared.is_effectful());
+            assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            let (next_revision, report) = session.commit_copper_edit_with_report(prepared).unwrap();
+            assert_eq!(next_revision, revision + 1);
+            assert!(report.unwrap()["stitching"]["placed"].as_u64().unwrap() > 0);
+            assert_eq!(ACTIVE_WORKERS.load(Ordering::Acquire), 0);
+        }
     }
 }
 
@@ -1295,6 +1447,41 @@ mod tests {
         q.cancel();
         assert!(q.poll().unwrap().report.unwrap().is_none());
         assert!(!q.busy());
+    }
+
+    /// A routing review runs on the same bounded queue as checks, publishes nothing and
+    /// completes with the report the synchronous engine review returns.
+    #[test]
+    fn routing_review_completes_on_the_snapshot_queue_without_publication() {
+        use pcbcraft_engine::board::routing_proposal::{RoutingJob, RoutingJobOutcome, RoutingProposal, RoutingRun};
+        let mut s = session();
+        s.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+        let target = s.project().unwrap().board_target().unwrap();
+        let proposal = RoutingProposal::new(&s.clearance_query_with_rules(target, &json!({})).unwrap());
+        let run = RoutingRun { outcome: RoutingJobOutcome::Finished, runtime_ms: 1, peak_memory_bytes: None, workload: None, reference: None };
+        let expected = serde_json::to_value(s.routing_job_report(proposal.clone(), run.clone()).unwrap()).unwrap();
+        let before = s.snapshot().unwrap();
+        let revision = s.revision();
+
+        let mut q: Queue<RoutingJob> = Queue::default();
+        q.submit(Request { id: 1, job: s.routing_job(proposal, run).unwrap() });
+        assert!(q.current(&s, Some(target)));
+        assert_eq!(q.progress_for(1).unwrap().total, 4);
+        let mut completion = None;
+        for _ in 0..8 {
+            if let Some(done) = q.poll() {
+                completion = Some(done);
+                break;
+            }
+        }
+        let completion = completion.expect("the routing review must finish within eight polls");
+        assert_eq!(completion.id, 1);
+        assert!(completion.source.is_current(&s));
+        let report = completion.report.unwrap().unwrap().unwrap();
+        assert_eq!(serde_json::to_value(report).unwrap(), expected);
+        assert!(!q.busy());
+        assert_eq!(s.revision(), revision);
+        assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
 
     /// The real native worker reports the same snapshot, supports cancellation and never needs
