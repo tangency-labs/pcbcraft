@@ -183,7 +183,8 @@ fn wire_mode_stays_armed_for_independent_routes_until_cancelled() {
 
 /// With no tool active, W over an unconnected pin starts the wire there exactly as a click on
 /// the pin would: the next click places the first corner and Enter commits a wire from that pin.
-/// Over empty canvas, or while the Wire tool is already active, W only arms the tool.
+/// Over empty canvas from idle, W only arms the tool. Once the Wire tool is armed, W over the
+/// other open pin starts the next wire there, as a click would.
 #[test]
 fn w_over_a_pin_starts_the_wire_there_and_elsewhere_only_arms() {
     use pcbcraft_engine::schematic::{GRID_NM, Point, WireEndpoint};
@@ -240,13 +241,120 @@ fn w_over_a_pin_starts_the_wire_there_and_elsewhere_only_arms() {
     assert!(wire.endpoints().contains(&WireEndpoint::Terminal(terminal)), "{:?}", wire.endpoints());
     assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
 
-    // With the Wire tool already active, W over the other open pin keeps today's arming.
+    // With the Wire tool armed, W over the other open pin starts the next wire there.
+    let other = symbol.terminals()[1];
     h.hover_at(screen(&h, symbol_pin(&h, 1)));
     h.run();
     h.key_press(Key::W);
     h.run();
-    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+    assert!(
+        matches!(&h.state().views.active.schematic.tool,
+            Some(Tool::Wire { start: Some(pcbcraft_engine::wire::Anchor::Existing(WireEndpoint::Terminal(at))), .. }) if *at == other),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
     assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+}
+
+/// W acts as a primary click at the pointer for the whole wire gesture, so a route can be drawn
+/// from the keyboard alone: W over pin A starts it, W over empty canvas places corners without
+/// an edit, and W over pin B ends it as one wire and one undo step. The tool stays armed, W over
+/// another pin starts the next wire, and Escape still cancels in two stages. With the tool armed
+/// and no start, W over empty canvas starts a free wire there, as a click would.
+#[test]
+fn w_draws_a_whole_route_like_clicks_and_starts_the_next_one() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point, WireEndpoint};
+    use pcbcraft_engine::wire::Anchor;
+    let mut h = editor();
+    let place = |h: &mut Harness<'_, PcbApp>, at: Point| {
+        let revision = h.state().session.revision();
+        h.state_mut()
+            .run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        h.run();
+    };
+    place(&mut h, Point { x_nm: 0, y_nm: 0 });
+    // The second resistor sits beside the first, across their pin axis.
+    let horizontal = symbol_pin(&h, 0).x_nm != 0;
+    let side = if horizontal { Point { x_nm: 0, y_nm: 20 * GRID_NM } } else { Point { x_nm: 20 * GRID_NM, y_nm: 0 } };
+    place(&mut h, side);
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, canvas);
+    let press_w_at = |h: &mut Harness<'_, PcbApp>, point: Point| {
+        let pos = screen(h, point);
+        h.hover_at(pos);
+        h.run();
+        h.key_press(Key::W);
+        h.run();
+    };
+    let before = h.state().session.snapshot().unwrap();
+    let [first, second] = before.symbols() else { panic!("two resistors: {}", before.symbols().len()) };
+    assert_eq!(second.position, side);
+    let (a, b) = (first.pins()[0], second.pins()[0]);
+    let (from, to) = (first.terminals()[0], second.terminals()[0]);
+    // Leave pin A away from its body, cross over beside pin B, then come back in to pin B.
+    let (dx, dy) = ((a.x_nm - first.position.x_nm).signum(), (a.y_nm - first.position.y_nm).signum());
+    let out = Point { x_nm: a.x_nm + dx * 4 * GRID_NM, y_nm: a.y_nm + dy * 4 * GRID_NM };
+    let across = Point { x_nm: out.x_nm + side.x_nm, y_nm: out.y_nm + side.y_nm };
+
+    press_w_at(&mut h, a);
+    assert!(
+        matches!(&h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(Anchor::Existing(WireEndpoint::Terminal(at))), .. }) if *at == from),
+        "W over pin A starts there: {:?}",
+        h.state().views.active.schematic.tool
+    );
+    for corner in [out, across] {
+        press_w_at(&mut h, corner);
+        assert_eq!(h.state().message, None);
+        assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()), "a corner is not an edit");
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(_), .. })));
+    }
+    press_w_at(&mut h, b);
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.snapshot().unwrap();
+    let [wire] = project.wires() else { panic!("one wire is committed: {:?}", project.wires().len()) };
+    assert!(
+        wire.endpoints().contains(&WireEndpoint::Terminal(from)) && wire.endpoints().contains(&WireEndpoint::Terminal(to)),
+        "{:?}",
+        wire.endpoints()
+    );
+    let mut path = project.wire_path(wire);
+    if path.first() != Some(&a) {
+        path.reverse();
+    }
+    assert_eq!(path, vec![a, out, across, b]);
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })), "the tool stays armed");
+
+    // The next W over a pin starts an independent wire; Escape drops it, then leaves the tool.
+    let (next, next_pin) = (first.terminals()[1], first.pins()[1]);
+    press_w_at(&mut h, next_pin);
+    assert!(
+        matches!(&h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(Anchor::Existing(WireEndpoint::Terminal(at))), .. }) if *at == next),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+
+    // Armed with no start, W over empty canvas starts a free wire there, as a click would.
+    let empty = h.state().views.active.camera.snap(canvas.center() + egui::vec2(-400., -250.), canvas);
+    press_w_at(&mut h, empty);
+    assert!(
+        matches!(&h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(Anchor::Free(at)), .. }) if *at == empty),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, "Undo");
+    assert!(h.state().session.project().unwrap().wires().is_empty());
+    assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
 
 /// The model position of pin `index` on the first placed symbol.

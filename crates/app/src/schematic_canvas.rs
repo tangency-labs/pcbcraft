@@ -28,7 +28,7 @@ struct SymbolChoices {
 mod tests;
 
 pub(crate) use crate::canvas_camera::Camera;
-pub(crate) use wires::{Draft, JoinTarget, LegTarget, PreviewCache, ReshapeDrag, hatched_route, surface_underlay};
+pub(crate) use wires::{Draft, JoinTarget, KeyClick, LegTarget, PreviewCache, ReshapeDrag, hatched_route, surface_underlay};
 
 use crate::{canvas_camera::pointer_release, preferences::Navigation};
 use egui::{Align2, FontId, Key, Painter, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2};
@@ -1431,9 +1431,10 @@ pub(crate) fn show(
         return response.clicked().then(|| target.map_or(Click::InvalidNoConnect, |target| Click::NoConnect(target, true)));
     }
     // The Draw wire shortcut armed the tool from idle this frame: over a spot where a plain click
-    // would start a wire, start it there instead so the next click places the first corner.
+    // would start a wire, start it there instead so the next click places the first corner. With
+    // the Wire tool already active, `wires::pick` handles W as a click instead.
     if matches!(tool, Some(Tool::Wire { start: None, .. }))
-        && draft.start_requested
+        && draft.click_requested == Some(KeyClick::Idle)
         && response.contains_pointer()
         && !ui.ctx().egui_wants_keyboard_input()
         && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
