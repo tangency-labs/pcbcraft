@@ -23,6 +23,7 @@ use crate::schematic::{
 
 #[cfg(test)]
 mod bundled_tests;
+pub mod category_publication;
 pub mod check;
 #[cfg(test)]
 mod compare_tests;

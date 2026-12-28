@@ -370,6 +370,8 @@ enum ParamKind {
     PinRemaps,
     RemapBaseRevision,
     PartDraft,
+    /// A complete `pcbcraft-category/1` record submitted for publication.
+    CategoryDraft,
     ProjectLibraryDraft,
     /// The lifecycle stage whose library check rules run.
     CheckStage,
@@ -971,6 +973,9 @@ impl ParamKind {
             Self::ProjectLibraryDraft => json!({"type":"object"}),
             Self::PartDraft => {
                 json!({"type":"object","description":"Bounded native reusable or manufacturer part draft record"})
+            }
+            Self::CategoryDraft => {
+                json!({"type":"object","description":"Bounded native pcbcraft-category/1 record"})
             }
             Self::AuthoringItem => {
                 json!({"type":"object","description":"A bounded pcbcraft-library-item authoring envelope from the editor; not a filesystem path"})
@@ -1751,6 +1756,13 @@ impl ParamKind {
                 Ok(())
             }
             Self::PartDraft => Err("must contain a bounded native part or manufacturer record"),
+            Self::CategoryDraft
+                if serde_json::to_vec(value).is_ok_and(|bytes| bytes.len() <= library::sources::MAX_FILE_BYTES)
+                    && serde_json::from_value::<library::parts::Category>(value.clone()).is_ok() =>
+            {
+                Ok(())
+            }
+            Self::CategoryDraft => Err("must contain a bounded native pcbcraft-category/1 record"),
             Self::AuthoringItem if serde_json::to_vec(value).is_ok_and(|bytes| authoring::Item::decode(&bytes).is_ok()) => Ok(()),
             Self::LibraryQuery if value.as_str().is_some_and(|s| s.len() <= 128) => Ok(()),
             Self::LibraryKind if matches!(value.as_str(), Some("symbol" | "footprint" | "category" | "part" | "manufacturer_part" | "model")) => {
@@ -5429,6 +5441,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     library::sources::COMMANDS[28],
     library::sources::COMMANDS[29],
     library::sources::COMMANDS[30],
+    library::sources::COMMANDS[31],
     library::sources::lifecycle::COMMANDS[0],
     library::sources::lifecycle::COMMANDS[1],
     library::sources::lifecycle::COMMANDS[2],
@@ -10404,6 +10417,7 @@ impl Session {
             | library::sources::COMPARE_PARTS
             | library::sources::PREPARE_PART_PUBLICATION
             | library::sources::PREPARE_PUBLICATION
+            | library::sources::PREPARE_CATEGORY_PUBLICATION
             | library::sources::PREPARE_MODEL_IMPORT
             | library::sources::PREVIEW_PIN_REMAP
             | library::sources::PREVIEW_PIN_TABLE

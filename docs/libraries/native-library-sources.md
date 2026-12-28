@@ -968,6 +968,15 @@ confirmation is uncertain, Publish verifies or resumes that same captured
 revision before allowing another publication. Newer edits remain unsaved.
 Publication and source refresh never change placed definitions or project history.
 
+Categories use the same publication path. `library.prepare_category_publication`
+creates a category or prepares its next revision from a complete category record
+and the destination's documents, refusing a stale `base_revision`. It returns the
+new document, such as `categories/resistor-r2.json`, with a review of the changed
+fields and the parts that pin the base revision; those parts keep their pin and
+are not rewritten. It has no desktop control yet. See
+[creating and revising a category](part-schema.md#creating-and-revising-a-category)
+for its checks.
+
 **Save Library Copy** saves an unfinished `.pcitem.json` draft outside the catalog;
 it does not publish it. Published records have no companion editor file. Opening
 a published item reconstructs repeatable session primitive IDs in native record
@@ -988,6 +997,7 @@ engine to read a path.
 | `library.search` | Optional `query` and `kind` (`symbol`, `footprint`, `category`, `part`, `manufacturer_part` or `model`). Returns current unambiguous items, their exact keys, formats, provenance and content digests. |
 | `library.remove_source` | `source`. Removes an external catalog source without changing pinned definitions; bundled sources are read-only. Use `app.library_source` in the live editor to also forget a personal registration. |
 | `library.read_symbol` | Either `library`, `definition` and `definition_revision`, or a placed `symbol` ID. Returns one symbol definition's pins, drawings and default fields; see [reading a symbol definition](#reading-a-symbol-definition). |
+| `library.prepare_category_publication` | `category` (a complete category record), destination `documents` and, to revise, `base_revision`. Returns the new category document, its `revision`, a `fields` review and the destination parts that pin the base revision, without writing. See [creating and revising a category](part-schema.md#creating-and-revising-a-category). |
 | `library.prepare_model_import` | Destination `documents`, model `metadata` and `step_base64`. Returns a validated model record, its asset identity and an inspection of what the reader saw (solid count, units, model-frame bounding box) without writing; headless only. See [importing a 3D model](#importing-a-3d-model). |
 
 Part search also matches authored description and keyword text, but not link
@@ -996,7 +1006,8 @@ for the normalization and bounds.
 
 With `inspect: false`, `library.load_source` and `library.remove_source` return
 only the unchanged project revision; the read commands (`library.list_sources`,
-`library.search`, `library.read_symbol`, `library.prepare_model_import` and the
+`library.search`, `library.read_symbol`, `library.prepare_category_publication`,
+`library.prepare_model_import` and the
 focused headless `library.preview_pin_remap` query with its candidate/current-evidence
 report) keep their results.
 The live `app.library_pin_remap` window command instead follows normal editor

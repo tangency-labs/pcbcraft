@@ -592,6 +592,11 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             }
             sources::PREPARE_PART_PUBLICATION => part_publication.clone(),
             sources::PREPARE_PUBLICATION => item_publication.clone(),
+            sources::PREPARE_CATEGORY_PUBLICATION => {
+                let mut category: Value = serde_json::from_str(include_str!("../../../../examples/native-parts/categories/resistor.json")).unwrap();
+                category["library"] = json!("user");
+                json!({"category":category,"documents":{"library.json":item_publication["documents"]["library.json"]}})
+            }
             sources::PREPARE_MODEL_IMPORT => {
                 use base64::{Engine as _, engine::general_purpose::STANDARD};
                 let step = include_bytes!("../../../geometry/tests/fixtures/step/box.step");

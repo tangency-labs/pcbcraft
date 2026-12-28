@@ -2129,6 +2129,34 @@
         "type": "object"
       }
     },
+    "library.prepare_category_publication": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "base_revision": {
+            "maximum": 4294967295,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "category": {
+            "type": "object"
+          },
+          "documents": {
+            "additionalProperties": {
+              "maxLength": 1048576,
+              "type": "string"
+            },
+            "maxProperties": 8192,
+            "type": "object"
+          }
+        },
+        "required": [
+          "category",
+          "documents"
+        ],
+        "type": "object"
+      }
+    },
     "library.prepare_model_import": {
       "params": {
         "additionalProperties": false,

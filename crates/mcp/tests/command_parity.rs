@@ -496,6 +496,11 @@ impl Coverage {
             }
             match id {
                 "library.where_used" => assert_eq!(reply["instances"].as_array().map(Vec::len), Some(3)),
+                "library.prepare_category_publication" => {
+                    assert_eq!(reply["revision"], 2);
+                    assert_eq!(reply["fields"].as_array().map(Vec::len), Some(1));
+                    assert_eq!(reply["saved"], false);
+                }
                 "pcb.inspect_layer_groups" => assert_eq!(reply["layer_groups"]["outer"].as_array().map(Vec::len), Some(2)),
                 _ => {}
             }
@@ -1869,6 +1874,7 @@ fn command_parity_catalog_and_successful_cases() {
     stitch_zones_cases(&mut coverage);
     local_footprint_cases(&mut coverage);
     local_symbol_cases(&mut coverage);
+    category_publication_case(&mut coverage);
     for id in coverage.0 {
         assert!(uncovered.remove(id), "successful case {id} is not in the catalog");
     }
@@ -2024,6 +2030,25 @@ fn circular_guide_cases(coverage: &mut Coverage) {
             "clearance_nm":500_000,"width_nm":250_000,"dry_run":true}),
             ),
         ],
+    );
+}
+
+/// Prepare the next revision of the example resistor category, adding the standard tolerance
+/// field to a destination copy that lacks it. Both dispatchers return the same documents and
+/// review without changing the project.
+fn category_publication_case(coverage: &mut Coverage) {
+    let mut session = Session::default();
+    session.execute("project.new", &json!({})).unwrap();
+    let category: Value = serde_json::from_str(include_str!("../../../examples/native-parts/categories/resistor.json")).unwrap();
+    let mut older = category.clone();
+    older["fields"].as_object_mut().unwrap().remove("pcbcraft:tolerance");
+    let documents = json!({
+        "library.json": include_str!("../../../examples/native-parts/library.json"),
+        "categories/resistor.json": serde_json::to_string_pretty(&older).unwrap(),
+    });
+    coverage.run(
+        &session,
+        &[("library.prepare_category_publication", Mode::Payload("documents"), json!({"category":category,"documents":documents,"base_revision":1}))],
     );
 }
 

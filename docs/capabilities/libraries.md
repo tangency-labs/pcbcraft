@@ -61,6 +61,9 @@
   through MCP and in the 3D view's Models panel, reading the bytes and running the
   STEP reader off the editor thread.
 - Native part placement and typed requirements.
+- New categories and later category revisions, such as one that adds `pcbcraft:tolerance`,
+  [prepared through MCP](../libraries/part-schema.md#creating-and-revising-a-category) for the
+  same publication path as parts; there is no desktop category editor yet.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
 - [source guide](../libraries/native-library-sources.md).
