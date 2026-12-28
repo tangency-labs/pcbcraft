@@ -167,6 +167,16 @@ impl PcbApp {
         Ok(())
     }
 
+    /// The longest net name `window.set_net_inspector_row` takes. The card shows the displayed
+    /// name: two nets with one authored name, which is at most 200 characters, each also carry
+    /// their sheet path and at times a digest, so a displayed name is longer than its authored one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) const NET_NAME_LIMIT: usize = 4096;
+
+    /// How many characters of a net name a `window.set_net_inspector_row` refusal quotes.
+    #[cfg(not(target_arch = "wasm32"))]
+    const NET_NAME_QUOTED: usize = 200;
+
     /// Whether `host` shows the folding rows of the schematic Net Inspector now, or the reason
     /// it shows none: a project must be open, Home must not cover the main window, the window's
     /// focused view must be a schematic view, and the card must be open and expanded. The PCB
@@ -193,11 +203,19 @@ impl PcbApp {
         Ok(())
     }
 
+    /// The sheet `host`'s focused view shows, as its Net Inspector reads it: the project at
+    /// its present revision. A definition pane and a closed window have none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_sheet(&self, host: crate::editor_layout::HostId) -> Option<std::sync::Arc<pcbcraft_engine::Project>> {
+        self.views.view(self.views.hosts.get(&host)?.focused)?.snapshot(&self.session)
+    }
+
     /// Expand or fold one net row of `host`'s schematic Net Inspector as its arrow does. The
-    /// card must show the row, so an unknown or stale name, a net the search hides, a net
-    /// without pins and a net of the other section are refused, and so is a name that two
-    /// connected nets show. A refusal changes nothing. Keyboard focus, the selection, the
-    /// project and its history are never touched.
+    /// card must show the row, so an unknown or stale name, a net the search hides, a
+    /// connected net without pins and a net of the other section are refused, and so is a name
+    /// that two shown connected nets share. The rows are those of the project as it is now,
+    /// also when the card has not drawn since an edit. A refusal changes nothing. Keyboard
+    /// focus, the selection, the project and its history are never touched.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn set_net_inspector_row(
         &mut self,
@@ -207,20 +225,28 @@ impl PcbApp {
         open: bool,
     ) -> Result<(), String> {
         self.net_inspector_rows_shown(host)?;
+        let project = self.host_sheet(host).ok_or("The Net Inspector folds rows in a schematic view.")?;
         self.bind_editor_host(host);
-        let set = self.net_inspector.set_row(section, net, open);
+        let set = self.net_inspector.set_row_of(project, section, net, open);
         self.bind_editor_host(self.views.main);
-        set.map_err(|rows| match rows {
-            0 => format!(
-                "The Net Inspector of window {} shows no folding row {net:?} under {}. inspect_editor lists the rows it shows as net_inspector_rows.",
-                host.0,
-                section.name()
-            ),
-            rows => format!(
-                "The Net Inspector of window {} shows {rows} rows named {net:?} under {}, so the name picks no single row.",
-                host.0,
-                section.name()
-            ),
+        set.map_err(|rows| {
+            // A displayed name can be long; a refusal quotes its start.
+            let quoted = match net.char_indices().nth(Self::NET_NAME_QUOTED) {
+                Some((cut, _)) => format!("{:?}...", &net[..cut]),
+                None => format!("{net:?}"),
+            };
+            match rows {
+                0 => format!(
+                    "The Net Inspector of window {} shows no folding row {quoted} under {}. inspect_editor lists the rows it shows as net_inspector_rows.",
+                    host.0,
+                    section.name()
+                ),
+                rows => format!(
+                    "The Net Inspector of window {} shows {rows} rows named {quoted} under {}, so the name picks no single row.",
+                    host.0,
+                    section.name()
+                ),
+            }
         })
     }
 
@@ -2154,7 +2180,12 @@ mod live {
                     required: true,
                     kind: Kind::Choice(crate::net_inspector::Section::NAMES),
                 },
-                Param { name: "net", summary: "The row's net name, from net_inspector_rows", required: true, kind: Kind::Text(200) },
+                Param {
+                    name: "net",
+                    summary: "The row's net name, from net_inspector_rows",
+                    required: true,
+                    kind: Kind::Text(PcbApp::NET_NAME_LIMIT),
+                },
                 Param { name: "open", summary: "true expands the row; false folds it", required: true, kind: Kind::Bool },
             ],
         },
@@ -2742,18 +2773,20 @@ mod live {
 
     /// The folding rows `host`'s schematic Net Inspector shows, top to bottom, as
     /// `{section, net, open, folded}` entries, and how many more it shows past
-    /// [`NET_INSPECTOR_ROW_LIMIT`]. A window that shows no such rows has none.
+    /// [`NET_INSPECTOR_ROW_LIMIT`]. A window that shows no such rows has none. The rows are those
+    /// of the project as it is now, also when the card has not drawn since an edit.
     fn net_inspector_rows(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
-        let Some(nets) = app.net_inspector_rows_shown(host).ok().and_then(|()| app.host_net_inspector(host)) else {
+        let Some((nets, project)) = app.net_inspector_rows_shown(host).ok().and_then(|()| app.host_net_inspector(host).zip(app.host_sheet(host)))
+        else {
             return (Vec::new(), 0);
         };
-        let mut rows = nets.rows();
-        let listed = rows
-            .by_ref()
-            .take(NET_INSPECTOR_ROW_LIMIT)
-            .map(|row| json!({"section": row.section.name(), "net": row.net, "open": row.open, "folded": row.folded}))
-            .collect();
-        (listed, rows.count())
+        nets.with_rows(&project, |rows| {
+            let listed = (&mut *rows)
+                .take(NET_INSPECTOR_ROW_LIMIT)
+                .map(|row| json!({"section": row.section.name(), "net": row.net, "open": row.open, "folded": row.folded}))
+                .collect();
+            (listed, rows.count())
+        })
     }
 
     /// The editor's windows, visible views, panels and settings, with the IDs window commands

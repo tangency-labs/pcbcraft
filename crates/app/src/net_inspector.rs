@@ -172,6 +172,31 @@ impl NetInspector {
         }
     }
 
+    /// Hold the nets of `project`, the sheet the card shows, or none without one. Connected
+    /// nets are read again, and their folds dropped, when the connections changed; the
+    /// inter-sheet overview is checked again when the sheets, parts or names changed. The draw
+    /// and the live row commands both read here, so a command never answers from the nets of
+    /// an earlier project or revision.
+    fn read(&mut self, project: Option<Arc<Project>>) {
+        let Some(project) = project else {
+            self.project = None;
+            self.snapshot = None;
+            self.overview_project = None;
+            self.overview_basis = None;
+            self.overview = None;
+            return;
+        };
+        if !self.overview_project.as_ref().is_some_and(|p| p.same_sheet_overview(&project)) {
+            self.refresh_overview(&project);
+            self.overview_project = Some(project.clone());
+        }
+        if !self.project.as_ref().is_some_and(|p| p.same_connectivity(&project)) {
+            self.snapshot = Some(Snapshot::read(&project));
+            self.project = Some(project);
+            self.folded.clear();
+        }
+    }
+
     /// Float a stable Craft card inside its pane, sharing the Properties inspector
     /// footprint without resizing the canvas or changing document history. Returns the net a
     /// row click asks to highlight: an endpoint and the sheet it is drawn on, which is the
@@ -190,23 +215,7 @@ impl NetInspector {
         }
         let active_target = project.as_ref().map(|project| project.sheet_target());
         let active = active_target.map(SheetTarget::id);
-        if let Some(project) = project {
-            if !self.overview_project.as_ref().is_some_and(|p| p.same_sheet_overview(&project)) {
-                self.refresh_overview(&project);
-                self.overview_project = Some(project.clone());
-            }
-            if !self.project.as_ref().is_some_and(|p| p.same_connectivity(&project)) {
-                self.snapshot = Some(Snapshot::read(&project));
-                self.project = Some(project);
-                self.folded.clear();
-            }
-        } else {
-            self.project = None;
-            self.snapshot = None;
-            self.overview_project = None;
-            self.overview_basis = None;
-            self.overview = None;
-        }
+        self.read(project);
         let width = workspace::panels::card_width(canvas, true);
         let mut picked = None;
         let (rect, collapse, close) =

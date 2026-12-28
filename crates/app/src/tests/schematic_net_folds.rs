@@ -10,16 +10,23 @@ const COMMAND: &str = "window.set_net_inspector_row";
 /// connected nets and the two sheets of its cross-sheet net.
 const ROWS: [&str; 7] = ["R1.1", "R1.2", "R2.1", "R2.2", "R3.1", "1 · Main — global label", "3 · Radio — global label"];
 
+/// Send one command through the production live dispatcher, as an attached client does, with
+/// no paint after it: the card has not drawn when the reply is made.
+fn live_undrawn(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
+    let ctx = h.ctx.clone();
+    pcbcraft_mcp::live::call_editor(
+        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+        &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+    )
+    .map_err(|failure| failure.to_string())
+}
+
 /// Send one command through the production live dispatcher, as an attached client does, then
 /// paint so the card settles as it does after a click.
 fn live(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
-    let ctx = h.ctx.clone();
-    let result = pcbcraft_mcp::live::call_editor(
-        &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
-        &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
-    );
+    let result = live_undrawn(h, id, params);
     h.run();
-    result.map_err(|failure| failure.to_string())
+    result
 }
 
 /// Fold or expand one row of the main window's card with the command.
@@ -292,8 +299,8 @@ fn a_refused_fold_changes_nothing() {
         (json!({"window": 0, "net": "Net-0001", "open": false}), "needs `section`"),
         (json!({"window": 0, "section": "connected", "open": false}), "needs `net`"),
         (json!({"window": 0, "section": "connected", "net": "Net-0001"}), "needs `open`"),
-        (json!({"window": 0, "section": "connected", "net": "", "open": true}), "must be 1 to 200 characters"),
-        (json!({"window": 0, "section": "connected", "net": "N".repeat(201), "open": true}), "must be 1 to 200 characters"),
+        (json!({"window": 0, "section": "connected", "net": "", "open": true}), "must be 1 to 4096 characters"),
+        (json!({"window": 0, "section": "connected", "net": "N".repeat(4097), "open": true}), "must be 1 to 4096 characters"),
         (json!({"window": 0, "section": "connected", "net": "Net-0001", "open": "no"}), "must be true or false"),
         (json!({"window": 0, "section": "connected", "net": "Net-0001", "open": false, "view": 1}), "has no parameter `view`"),
     ] {
@@ -303,7 +310,10 @@ fn a_refused_fold_changes_nothing() {
         assert_eq!((rows(&h), shown(&h)), (listed.clone(), visible.clone()), "{params} changed the card");
     }
     let refused = fold(&mut h, "connected", &"N".repeat(200), false).unwrap_err();
+    assert!(refused.contains("shows no folding row") && refused.len() < 600, "the longest authored name is refused briefly: {refused}");
+    let refused = fold(&mut h, "connected", &"N".repeat(4096), false).unwrap_err();
     assert!(refused.contains("shows no folding row") && refused.len() < 600, "the longest name is refused briefly: {refused}");
+    assert_eq!((rows(&h), shown(&h)), (listed.clone(), visible.clone()), "a long unknown name changed the card");
 
     click(&mut h, "Collapse Net Inspector");
     let refused = fold(&mut h, "connected", "Net-0001", false).unwrap_err();
@@ -347,6 +357,90 @@ fn a_net_removed_by_an_edit_is_refused() {
     let back = rows(&h).into_iter().find(|row| !listed.contains(row)).expect("the redone wire brings its net back");
     fold(&mut h, &back.0, &back.1, false).unwrap();
     assert!(rows(&h).contains(&row(&back.0, &back.1, false, true)), "the command reaches the net again");
+}
+
+/// The command and `inspect_editor` answer for the project as it is now, also when the card has
+/// not drawn since an edit. A net the edit added is listed and folds before the card draws it,
+/// the connected folds of the earlier nets are dropped as the draw drops them, two folds
+/// without a draw between them both hold, and the draw that follows keeps them. After another
+/// project replaces this one, no row of the earlier project is listed or folded.
+#[test]
+fn an_edit_the_card_has_not_drawn_is_read_before_rows_are_listed_or_folded() {
+    let mut h = bus();
+    fold(&mut h, "connected", "Net-0001", false).unwrap();
+    fold(&mut h, "across_sheets", "CAN_H", false).unwrap();
+    let drawn = rows(&h);
+    assert!(drawn.contains(&row("connected", "Net-0001", false, true)), "{drawn:?}");
+
+    let app = h.state_mut();
+    let sheet = app.session.project().unwrap().page_order()[0].id();
+    let revision = app.session.revision();
+    app.session
+        .execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet": sheet, "x_nm": 60_000_000, "y_nm": 0, "expected_revision": revision}))
+        .unwrap();
+    let symbols = symbol_ids(app);
+    let revision = app.session.revision();
+    let wire = json!({"sheet": sheet, "from": {"symbol": symbols[2], "terminal": "2"}, "to": {"symbol": symbols[3], "terminal": "1"}, "expected_revision": revision});
+    app.session.execute(pcbcraft_engine::CONNECT_PINS, &wire).unwrap();
+
+    let listed = rows(&h);
+    let added: Vec<_> = listed.iter().filter(|new| !drawn.iter().any(|old| old.0 == new.0 && old.1 == new.1)).cloned().collect();
+    assert_eq!(added.len(), 1, "the new wire's net is listed before the card draws it: {listed:?}");
+    assert_eq!(added[0], row("connected", &added[0].1, true, false));
+    assert!(listed.contains(&row("connected", "Net-0001", true, false)), "the changed connections drop the connected folds: {listed:?}");
+    assert!(listed.contains(&row("across_sheets", "CAN_H", false, true)), "the cross-sheet fold stays: {listed:?}");
+
+    live_undrawn(&mut h, COMMAND, json!({"window": 0, "section": "connected", "net": added[0].1, "open": false})).unwrap();
+    live_undrawn(&mut h, COMMAND, json!({"window": 0, "section": "connected", "net": "Net-0002", "open": false})).unwrap();
+    let folded = rows(&h);
+    assert!(
+        folded.contains(&row("connected", &added[0].1, false, true)) && folded.contains(&row("connected", "Net-0002", false, true)),
+        "{folded:?}"
+    );
+    h.run();
+    assert_eq!(rows(&h), folded, "the draw keeps the folds the command set");
+    assert!(h.query_all_by_label(&format!("Expand {}", added[0].1)).next().is_some(), "the card shows the new net folded");
+
+    h.state_mut().session.execute("project.new", &json!({"name": "other"})).unwrap();
+    assert!(rows(&h).is_empty(), "no row of the replaced project is listed");
+    for (section, net) in [("connected", "Net-0002"), ("across_sheets", "CAN_H")] {
+        live_undrawn(&mut h, COMMAND, json!({"window": 0, "section": section, "net": net, "open": true})).unwrap_err();
+    }
+    assert!(rows(&h).is_empty(), "and none is folded or expanded");
+}
+
+/// The card shows a displayed name. Two sheets that each give a local label the same name make
+/// two nets, and each shows with its sheet path in front, so a 200-character name shows longer
+/// than 200 characters. The command takes that name whole and folds its row.
+#[test]
+fn a_displayed_name_longer_than_an_authored_name_folds() {
+    use pcbcraft_engine::{net_labels, sheets};
+    let name = "N".repeat(200);
+    let mut app = PcbApp::default();
+    app.session.execute("project.new", &json!({"name": "long"})).unwrap();
+    let revision = app.session.revision();
+    app.session.execute(sheets::CREATE_SHEET, &json!({"name": "Radio", "expected_revision": revision})).unwrap();
+    chain(&mut app, 2);
+    let pages = app.session.project().unwrap().page_order();
+    let revision = app.session.revision();
+    app.session
+        .execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"sheet": pages[1].id(), "x_nm": 0, "y_nm": 0, "expected_revision": revision}))
+        .unwrap();
+    for sheet in [pages[0], pages[1]] {
+        let projection = app.session.project().unwrap().for_sheet(sheet).unwrap();
+        let at = projection.terminal_position(projection.symbols()[0].terminals()[0]).unwrap();
+        let revision = app.session.revision();
+        let label = json!({"sheet": sheet.id(), "name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": revision});
+        app.session.execute(net_labels::ADD, &label).unwrap();
+    }
+    let mut h = opened(app);
+    let listed = rows(&h);
+    let long = listed.iter().find(|row| row.1.ends_with(&name)).expect("the labelled net is listed").clone();
+    assert!(long.0 == "connected" && long.1.chars().count() > 200, "the card shows the name with its sheet path: {}", long.1);
+
+    fold(&mut h, "connected", &long.1, false).unwrap();
+    assert!(rows(&h).contains(&row("connected", &long.1, false, true)), "the row of the long name folds");
+    assert!(h.query_all_by_label(&format!("Expand {}", long.1)).next().is_some(), "the card shows it folded");
 }
 
 /// Inspection lists at most 64 folding rows of a window and counts the rest, so a sheet with
@@ -415,5 +509,5 @@ fn the_net_inspector_row_command_is_in_the_window_catalog() {
     assert_eq!(command["params"]["required"], json!(["window", "section", "net", "open"]));
     assert_eq!(command["params"]["properties"].as_object().unwrap().len(), 4);
     assert_eq!(command["params"]["properties"]["section"]["enum"], json!(["connected", "across_sheets"]));
-    assert_eq!(command["params"]["properties"]["net"]["maxLength"], 200);
+    assert_eq!(command["params"]["properties"]["net"]["maxLength"], 4096);
 }

@@ -1,10 +1,11 @@
 //! Folding schematic Net Inspector rows of a detached window over live MCP (#61).
 use super::*;
 
-/// Each window's Net Inspector keeps its own folds. `window.set_net_inspector_row` addressed to
-/// the detached window folds the net in that window's card, `inspect_editor` reports each
-/// window's own rows, and the main window's closed card and the shared document stay as they
-/// were. A window whose card shows no rows and a window that has closed are refused.
+/// Each window's Net Inspector keeps its own folds. With the card open in both windows,
+/// `window.set_net_inspector_row` addressed to the detached window folds the net in that
+/// window's card, `inspect_editor` reports each window's own rows, and the main window's row
+/// stays open. The shared document stays as it was. A window whose card is closed and a window
+/// that has closed are refused.
 #[test]
 fn detached_net_inspector_row_command_folds_only_the_addressed_window() {
     let (mut h, peer) = multi_window();
@@ -24,25 +25,32 @@ fn detached_net_inspector_row_command_folds_only_the_addressed_window() {
         inspected["windows"].as_array().unwrap().iter().find(|entry| entry["id"] == window).unwrap()["net_inspector_rows"].clone()
     };
     let labelled = |label: &str| peer.borrow().nodes.values().any(|node| node.label() == Some(label));
-    h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":1,"panel":"nets","open":true})).unwrap();
+    for window in [0, 1] {
+        h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":window,"panel":"nets","open":true})).unwrap();
+    }
     h.run();
     let listed = rows(&h, 1);
     assert_eq!(listed.as_array().map(Vec::len), Some(1), "the detached card lists the wired net: {listed}");
     let net = listed[0]["net"].as_str().unwrap().to_owned();
-    assert_eq!((listed[0]["open"].clone(), rows(&h, 0)), (json!(true), json!([])), "the main window's card is closed");
+    let open = json!([{"section":"connected","net":net,"open":true,"folded":false}]);
+    assert_eq!((listed, rows(&h, 0)), (open.clone(), open.clone()), "both cards show the net open");
     assert!(labelled(&format!("Collapse {net}")));
+    assert!(h.query_all_by_label(&format!("Collapse {net}")).next().is_some(), "the main card shows the net open");
 
     let fold = json!({"window":1,"section":"connected","net":net,"open":false});
     h.state_mut().run_window_command(&ctx, "window.set_net_inspector_row", &fold).unwrap();
     h.run();
     assert!(labelled(&format!("Expand {net}")), "the detached card shows the net folded");
     assert_eq!(rows(&h, 1), json!([{"section":"connected","net":net,"open":false,"folded":true}]), "its window reports the fold");
-    assert_eq!(rows(&h, 0), json!([]));
-    assert!(!h.state().net_inspector.open, "the main window's Net Inspector stays closed");
+    assert_eq!(rows(&h, 0), open, "the main window's row stays open");
+    assert!(h.query_all_by_label(&format!("Collapse {net}")).next().is_some(), "the main card still shows the net open");
 
+    h.state_mut().run_window_command(&ctx, "window.set_panel", &json!({"window":0,"panel":"nets","open":false})).unwrap();
+    h.run();
     let main = json!({"window":0,"section":"connected","net":net,"open":false});
     let refused = h.state_mut().run_window_command(&ctx, "window.set_net_inspector_row", &main).unwrap_err();
-    assert!(refused.contains("Net Inspector"), "{refused}");
+    assert!(refused.contains("Open the Net Inspector"), "{refused}");
+    assert_eq!(rows(&h, 0), json!([]), "a closed card shows no rows");
     h.state_mut().run_window_command(&ctx, "window.close", &json!({"window":1})).unwrap();
     h.run();
     let refused = h.state_mut().run_window_command(&ctx, "window.set_net_inspector_row", &fold).unwrap_err();
