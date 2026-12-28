@@ -1597,3 +1597,32 @@ fn a_swap_that_loses_a_gap_can_be_previewed() {
     relations::run(&mut s, commands::APPLY, json!({"token":preview["token"],"accept_loss":losses,"confirm_remaps":[]})).unwrap();
     assert_eq!(s.project().unwrap().board.footprints()[1].rotation, 90);
 }
+
+/// A track end on a pad centre stays exactly on the rounded pad centre through rotations by
+/// angles that are not quarter turns, however many such rotations came before (#1972).
+#[test]
+fn odd_angle_rotations_keep_a_centred_track_end_on_the_pad_centre() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (pad, owner) = (line.from.position, line.from.footprint.clone());
+    let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 2_000_000 };
+    route(&mut s, front, &[pad, free]).unwrap();
+    let stub = view(&s).tracks()[0].id;
+    let start = |s: &Session| view(s).tracks().iter().find(|t| t.id == stub).map(|t| t.start).unwrap();
+    let pad_center =
+        |s: &Session| view(s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.number == number).unwrap().center;
+    let origin = view(&s).footprints().find(|f| f.id == owner).unwrap().position;
+    let mut turned = 0;
+    for rotation in [37_u16].into_iter().chain(1..60).chain([45]) {
+        let params = json!({"footprint":owner,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":rotation,"expected_revision":s.revision()});
+        // Some angles swing another net's pad onto the stub; those are refused and skipped.
+        if s.apply(SET_FOOTPRINT_TRANSFORM, &params).is_ok() {
+            turned += 1;
+            assert_eq!(start(&s), pad_center(&s), "after turning to {rotation}°");
+        }
+    }
+    assert!(turned > 30, "only {turned} rotations were accepted");
+}
