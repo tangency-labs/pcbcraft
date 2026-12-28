@@ -43,9 +43,37 @@ struct Board {
 #[serde(deny_unknown_fields)]
 struct Run {
     classes: [Option<usize>; 2],
+    #[serde(deserialize_with = "string_enum")]
     layers: ParallelLayers,
     gap_nm: i64,
     length_nm: i64,
+}
+
+/// Templates use variant names, not Serde's alternate singleton objects. The shared enums
+/// still define the valid names and retain their own decoding rules outside templates.
+fn string_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<T, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    T::deserialize(serde::de::value::StringDeserializer::<D::Error>::new(name))
+}
+
+fn present_string_enum<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<T>, D::Error> {
+    string_enum(deserializer).map(Some)
+}
+
+/// Keep the sparse thermal fields keyed and non-null while narrowing just the connection syntax.
+fn template_thermal<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Thermal, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Fields {
+        #[serde(default, deserialize_with = "present_string_enum")]
+        connection: Option<crate::board::zones::Connection>,
+        #[serde(default, deserialize_with = "present")]
+        thermal_gap_nm: Option<i64>,
+        #[serde(default, deserialize_with = "present")]
+        spoke_width_nm: Option<i64>,
+    }
+    let Fields { connection, thermal_gap_nm, spoke_width_nm } = keyed(deserializer)?;
+    Ok(Thermal { connection, thermal_gap_nm, spoke_width_nm })
 }
 
 /// Reject non-canonical slot spellings (such as `"01"` or `"+1"`) and duplicate parsed slots.
@@ -82,7 +110,7 @@ struct Class {
     rules: Rules,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "unique_slot_clearances")]
     clearance_to: BTreeMap<usize, i64>,
-    #[serde(default, skip_serializing_if = "Thermal::is_empty", deserialize_with = "keyed")]
+    #[serde(default, skip_serializing_if = "Thermal::is_empty", deserialize_with = "template_thermal")]
     thermal: Thermal,
 }
 
