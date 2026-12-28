@@ -39,12 +39,20 @@ fn area(id: &str, disallow: &[Restriction], pads: &[&str]) -> RuleArea {
 
 /// Give the shared footprint these areas, in the format they need.
 fn set_areas(s: &mut Session, areas: &[RuleArea]) {
+    set_areas_checked(s, areas, true);
+}
+
+/// Give the shared footprint these areas, validating the definition only when `check` is set;
+/// unchecked, it holds areas as a library saved before the zone minimum area could.
+fn set_areas_checked(s: &mut Session, areas: &[RuleArea], check: bool) {
     let mut project = (*s.snapshot().unwrap()).clone();
     for definition in Arc::make_mut(&mut project.board).definitions.values_mut() {
         let definition = Arc::make_mut(definition);
         definition.format = crate::board::definition::write_format(&definition.pads, &definition.non_plated_holes, &definition.artwork, areas).into();
         definition.rule_areas = areas.to_vec();
-        definition.validate().unwrap();
+        if check {
+            definition.validate().unwrap();
+        }
     }
     s.open_snapshot(Arc::new(project));
 }
@@ -537,7 +545,8 @@ fn a_turn_that_merges_area_vertices_is_refused_by_footprint_name() {
 #[test]
 fn a_turn_that_leaves_an_area_without_area_is_refused() {
     let mut s = routed_fixture();
-    set_areas(&mut s, &[shaped(vec![nm(0, 0), nm(3, 0), nm(6, 1)])]);
+    // Below the 1 µm² zone minimum, so only a definition saved before that rule holds it.
+    set_areas_checked(&mut s, &[shaped(vec![nm(0, 0), nm(3, 0), nm(6, 1)])], false);
     let (id, number, at) = placed_at(&s, 8);
     let Err(CommandError::InvalidParams(why)) = transform(&mut s, &id, at, 30, "front") else { panic!("30 degrees must be refused") };
     assert!(why.starts_with(&format!("Footprint {number} rule area SHIELD cannot be placed at 30 degrees")), "{why}");

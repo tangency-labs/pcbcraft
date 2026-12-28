@@ -183,7 +183,7 @@ pub(crate) fn refuse_collapsed_placements(before: &super::Board, after: &super::
         let project = |ring: &[Point]| ring.iter().map(|point| footprint.point(*point)).collect::<Vec<_>>();
         for area in &definition.rule_areas {
             let holes: Vec<_> = area.holes.iter().map(|ring| project(ring)).collect();
-            zones::material(&project(&area.boundary), &holes).map_err(|why| {
+            zones::projected_material(&project(&area.boundary), &holes).map_err(|why| {
                 let side = if footprint.bottom { "back" } else { "front" };
                 let name = placed_name(footprint, area);
                 format!(
