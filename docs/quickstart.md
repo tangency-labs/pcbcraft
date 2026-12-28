@@ -875,8 +875,9 @@ Review these before passing that exact candidate and token to `pcb.set_board_set
 Cancel uses `pcb.cancel_board_setup_preview`. Unqualified external Dk/Df/Tg are
 reported, not stored. The Board setup **Profiles** page exposes the same
 preview-before-apply import and atomic applied-setup export actions for `.xml`/`.cvg`
-files (Export disables while unapplied setup edits are pending); strict
-schema/external-file qualification is not yet established. Read the
+files. Apply or discard layer, stackup and material edits first. An untouched
+preview can be replaced by another import but blocks export. Strict schema and
+external-file qualification are not yet established. Read the
 [stackup exchange guide](stackup-ipc2581.md) for required dimensions and limits.
 
 For the open desktop window instead, choose **Help → Connect AI assistants… →

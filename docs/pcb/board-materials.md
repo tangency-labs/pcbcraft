@@ -327,9 +327,9 @@ the Board setup copper-count control refuse to drop a copper layer carrying thes
 facts; the complete setup command instead accepts an explicit replacement, subject
 to ordinary topology and occupancy validation. The two-layer starting
 stackups replace copper thickness, so they clear its tolerance, basis and base copper
-and keep roles and the board thickness. The Board setup form edits copper roles
-and preserves base copper, copper thickness qualifiers and finished board thickness
-when applying other edits.
+and keep roles and the board thickness. **Physical stackup** edits copper roles,
+per-row thickness tolerances, finished board thickness and its tolerance. It keeps
+base copper, thickness basis and unedited dimensions when applying other edits.
 
 ## Solder mask entries
 

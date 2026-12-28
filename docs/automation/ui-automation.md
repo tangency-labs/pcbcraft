@@ -133,7 +133,9 @@ On Physical stackup, copper rows use
 `board_setup:stackup:copper:LAYER_ID` and dielectric rows use
 `board_setup:stackup:dielectric:STRATUM_ID`. Append `:select` to open row
 details or `:thickness` to edit the thickness. The selected row exposes
-its available detail fields. Layer memberships use
+`:tolerance` for copper or dielectric thickness tolerance. Finished board values use
+`board_setup:stackup:finished_thickness` and `board_setup:stackup:finished_tolerance`.
+Layer memberships use
 `board_setup:stackup:group:GROUP_ID:member:LAYER_ID`. Silkscreen fields use
 `board_setup:silkscreen:text_height`, `stroke_width`, and `pad_clearance`.
 
