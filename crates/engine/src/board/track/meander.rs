@@ -369,7 +369,7 @@ pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
     let (least, most) = (bump_gain(room.min as f64, chamfer), bump_gain(spec.amplitude_max_nm as f64, chamfer));
     // The highest count whose lowest length fits under the cap; one nanometre of slack keeps
     // float rounding from planning a bump below the minimum.
-    Ok((1..=room.fit).rev().find(|&n| (n as f64 * least).ceil() as i64 < cap).map_or(cap, |n| cap.min((n as f64 * most).floor() as i64)))
+    Ok((1..=room.fit).rev().find(|&n| ((n as f64 * least).ceil() as i64) < cap).map_or(cap, |n| cap.min((n as f64 * most).floor() as i64)))
 }
 
 #[cfg(test)]
