@@ -507,6 +507,24 @@ impl PcbApp {
         }
     }
 
+    /// The search text of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.parts.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.parts.query()) }
+    }
+
+    /// Whether `host`'s own compact catalog shows only its header, bound or not. A host that has
+    /// not been drawn yet starts with the whole catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_header_only(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            self.parts.header_only()
+        } else {
+            self.windows.panels.get(&host).is_some_and(|panels| panels.parts.header_only())
+        }
+    }
+
     /// Cancel old host input on actual native focus changes, never on repaint. A modal retains
     /// its captured view address until it is submitted or cancelled in the primary window.
     /// An accepted PCB placement handoff can wait for its target host to receive focus; after

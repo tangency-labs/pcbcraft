@@ -7951,6 +7951,11 @@ export interface CommandSignatures {
     "window": number;
   }): unknown;
   /** Window command. */
+  "window.set_catalog_query"(options: {
+    "query": string;
+    "window": number;
+  }): unknown;
+  /** Window command. */
   "window.set_panel"(options: {
     "collapsed"?: boolean;
     "open"?: boolean;
