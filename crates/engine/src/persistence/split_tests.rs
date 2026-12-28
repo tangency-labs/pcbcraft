@@ -851,6 +851,14 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
 
 /// Build a project with distinct Base and substitution-only STEP assets in Embed mode.
 pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str) {
+    embedded_substitution_with(true, |_| {})
+}
+
+/// Optionally add native library items before placing the Base part and its substitute.
+fn embedded_substitution_with(
+    create_board: bool,
+    extend: impl FnOnce(&mut crate::library::sources::Documents),
+) -> (Session, String, String, &'static str) {
     use crate::library::{
         parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
         sources::{NativeSource, part_digest},
@@ -881,7 +889,7 @@ pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str)
         .encode()
         .unwrap()
     };
-    let files = BTreeMap::from([
+    let mut files = BTreeMap::from([
         ("library.json".into(), read("library.json")),
         ("symbols/resistor.json".into(), read("symbols/resistor.json")),
         ("footprints/resistor-0603.json".into(), read("footprints/resistor-0603.json")),
@@ -891,6 +899,7 @@ pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str)
         ("models/base-body.json".into(), make_model("base-body", &base_sha, BASE_BODY.len())),
         ("models/sub-body.json".into(), make_model("sub-body", &sub_sha, SUB_BODY.len())),
     ]);
+    extend(&mut files);
     let base_sha_copy = base_sha.clone();
     let sub_sha_copy = sub_sha.clone();
     let source = NativeSource::load(&files).unwrap().with_model_reader(move |record| {
@@ -904,7 +913,7 @@ pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str)
     });
 
     let mut s = Session::default();
-    s.apply("project.new", &json!({"create_board": true})).unwrap();
+    s.apply("project.new", &json!({"create_board": create_board})).unwrap();
     s.install_library_source("parts-demo", Arc::new(source)).unwrap();
     let base_ref = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
     let base_digest = part_digest(s.libraries().resolve_part(&base_ref).unwrap());
@@ -936,6 +945,56 @@ pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str)
     );
     assert_eq!(s.project().unwrap().asset_payload(&sub_path), Some(SUB_BODY));
     (s, sub_path, component, variant)
+}
+
+/// A schematic footprint can share the substitute's bytes until its last owner is deleted.
+/// Clearing the assignment first leaves a cached definition, not a persisted STEP owner.
+#[test]
+fn clearing_then_deleting_a_schematic_package_upgrades_variant_storage() {
+    use crate::{
+        board::{definition, footprint_assets::Storage, footprint_assets::default_step},
+        library::{parts::ModelRecord, parts::Reference, sources::part_digest},
+        part_instances::{PLACE_PART, SET_PART},
+    };
+
+    let (mut s, path, _, _) = embedded_substitution_with(false, |files| {
+        let mut footprint: definition::FootprintDefinition = serde_json::from_str(&files["footprints/resistor-0603.json"]).unwrap();
+        footprint.id = "shared".into();
+        footprint.format = definition::CURRENT_FORMAT.into();
+        let model = ModelRecord::read(&files["models/sub-body.json"]).unwrap();
+        default_step::replace(&mut footprint.assets, &mut footprint.imported_body_models, Some((&model, None))).unwrap();
+        footprint.assets[0].storage = Storage::Packaged;
+        footprint.assets[0].path = format!("assets/{}.step", model.geometry.sha256);
+        let mut part: Value = serde_json::from_str(&files["parts/resistor.json"]).unwrap();
+        part["id"] = json!("shared");
+        part["packages"]["0603"]["footprint"]["id"] = json!("shared");
+        files.insert("footprints/shared.json".into(), serde_json::to_string(&footprint).unwrap());
+        files.insert("parts/shared.json".into(), part.to_string());
+    });
+    let reference = Reference { library: "parts-demo".into(), id: "shared".into(), revision: 1 };
+    let digest = part_digest(s.libraries().resolve_part(&reference).unwrap());
+    apply(
+        &mut s,
+        PLACE_PART,
+        json!({"library":"parts-demo","definition":"shared","definition_revision":1,"definition_digest":digest,"x_nm":10_000_000,"y_nm":0}),
+    );
+    let project = s.project().unwrap();
+    assert!(project.board_target().is_none());
+    let component = project.components().last().unwrap().id();
+    let symbol = project.symbols().last().unwrap().id();
+    let shared = documents(&s);
+    assert!(shared.contains_key("library/footprints/parts-demo/shared.r1.json"));
+    assert_eq!(document_format(&shared[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+    apply(&mut s, SET_PART, json!({"component":component,"package":null}));
+    // Even unselected, the reusable part itself still pins its footprint.
+    assert_eq!(document_format(&documents(&s)[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/72"));
+    apply(&mut s, DELETE_SYMBOL, json!({"symbol":symbol}));
+    let saved = documents(&s);
+    assert_eq!(document_format(&saved[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/88"));
+    assert!(!saved.contains_key("library/footprints/parts-demo/shared.r1.json"));
+    let reopened = decode_documents(&saved).unwrap();
+    assert_eq!(reopened.asset_payload(&path), Some(shared[&path].as_slice()));
+    assert_eq!(encode_documents(reopened).unwrap(), saved);
 }
 
 /// An embedded 3D model retained only by a variant substitution writes `pcbcraft-project/88` so
