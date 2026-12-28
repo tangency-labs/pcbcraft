@@ -688,6 +688,7 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
         h.input_mut().focused = false;
         h.run_steps(3);
         let revision = h.state().session.revision();
+        let before = h.state().session.inspect()["project"].clone();
         let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Cancel","expected_revision":revision})).unwrap();
         let preview = action != "search escape";
         let params = json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0,"dry_run":preview});
@@ -733,7 +734,15 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
         assert!(events.borrow().is_empty());
         assert!(matches!(h.state().dialog, Dialog::None), "{action}");
         assert!(!h.state().reusable_block_busy(), "{action}");
-        assert_eq!(h.state().session.revision(), revision + u64::from(action == "commit"), "{action}");
+        if action == "commit" {
+            // A single edit can advance the revision past several freshly allocated IDs.
+            assert!(h.state().session.revision() > revision);
+            assert_eq!(h.state().session.project().unwrap().sheet_symbols().len(), 1);
+            h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
+        } else {
+            assert_eq!(h.state().session.revision(), revision, "{action}");
+        }
+        assert_eq!(h.state().session.inspect()["project"], before, "{action}");
     }
 }
 
