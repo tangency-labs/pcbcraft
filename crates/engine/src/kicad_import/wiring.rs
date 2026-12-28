@@ -175,11 +175,11 @@ fn route(path: &[Point]) -> Route {
 }
 
 /// Union-find over small integer keys.
-struct Sets(Vec<usize>);
+pub(super) struct Sets(pub(super) Vec<usize>);
 
 impl Sets {
     /// The representative of `i`'s set, halving paths on the way.
-    fn find(&mut self, mut i: usize) -> usize {
+    pub(super) fn find(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
@@ -187,7 +187,7 @@ impl Sets {
         i
     }
     /// Merge the sets of `a` and `b`; nothing changes when they are one set already.
-    fn join(&mut self, a: usize, b: usize) {
+    pub(super) fn join(&mut self, a: usize, b: usize) {
         let (a, b) = (self.find(a), self.find(b));
         if a != b {
             self.0[a] = b;
