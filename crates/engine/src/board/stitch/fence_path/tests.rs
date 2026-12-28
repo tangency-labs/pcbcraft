@@ -362,11 +362,9 @@ fn pair_rejects_contacts_near_a_projected_arc_end() -> Result<(), CommandError> 
     let first = make_arc((0, 0), (0, r), joint, Direction::Counterclockwise)?;
     // The circular end (r, 0) is 1 nm from the authored joint. The sloped line and
     // the arc cross within 1e-5 nm of that projection; the horizontal line retraces it.
-    for next in [
-        line(joint, (joint.0 + r, 1)),
-        line(joint, (joint.0 + r, 0)),
-        make_arc((joint.0, r), joint, (7_999_999, 1_000_000), Direction::Clockwise)?,
-    ] {
+    for next in
+        [line(joint, (joint.0 + r, 1)), line(joint, (joint.0 + r, 0)), make_arc((joint.0, r), joint, (7_999_999, 1_000_000), Direction::Clockwise)?]
+    {
         assert!(adjacent_touches(first, next));
         assert!(adjacent_touches(next.reversed(), first.reversed()));
         let a = [first, next];
