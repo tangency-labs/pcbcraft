@@ -793,7 +793,7 @@ not pick the label, so it shows no hint either. A box that
 selects some objects or a click on empty canvas shows no hint; the next click or
 box, starting a tool or paste, and any filter change clear it. The hint covers selection only: Pins and Pads are never
 named because a click on them inspects, a click that starts a wire from a pin
-shows none, and boxes never name Sheets because boxes do not select sheets. Turning a category off clears its edit selection and cancels
+shows none. Turning a category off clears its edit selection and cancels
 unfinished gestures; explicit placement and drawing tools remain available.
 Each view retains its filters through workspace changes, splitting and detach/dock,
 and saved arrangements keep them in local application settings. The card's
@@ -965,12 +965,21 @@ project migrates it on the next save. Authored wire routes use format 3. Footpri
 
 With no placement or wiring tool active, **left-drag empty canvas** or **right-drag**
 to select a group. Left-to-right draws a solid **Window** box and selects fully
-enclosed symbol bodies, wire paths and named-net anchors (including power and ground); right-to-left draws a dashed **Crossing**
+enclosed symbol bodies, wire paths, named-net anchors (including power and ground)
+and hierarchical sheet symbols whose whole outline is inside; right-to-left draws a dashed **Crossing**
 box and selects touched objects. The box shows the hit count. **Shift** adds to
-selection and **Ctrl** toggles items, with either boxes or individual clicks.
+selection and **Ctrl** toggles items, with either boxes or individual clicks;
+this includes sheet symbols, and a sheet picked alone by a plain click joins the
+next Shift or Ctrl click or box. The **Sheets** selection filter governs sheet
+symbols in boxes, clicks and **Select All**.
 Drag a selected member to move the group, or press **Delete** to remove it;
 each operation is one undo step. Connected pins on unselected components stay
-attached. **Esc** cancels a drag or clears selection, and a stationary right-click
+attached. A selected sheet symbol moves with its pins, and wires on those pins
+follow as they follow symbol pins; **M** cuts them free instead, as it does for
+symbols. Deleting it removes the wires on its pins and keeps its child as a
+root sheet, as **Remove Sheet Symbol** does, and **Copy** or **Cut** takes it with its
+child sheet. Mirroring and **Move to New Sheet** refuse a selection that holds a
+sheet symbol. **Esc** cancels a drag or clears selection, and a stationary right-click
 still opens the context menu. Selection alone does not modify the project.
 
 Scroll to zoom or drag with the middle mouse button to pan. Use **Fit** to bring

@@ -888,9 +888,20 @@ pub(crate) fn show(
     {
         return click;
     }
-    if let Some(click) =
-        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters, keymap)
-    {
+    if let Some(click) = crate::hierarchy::input(
+        ui,
+        &response,
+        view_id,
+        project,
+        camera,
+        rect,
+        tool.as_ref(),
+        input_enabled,
+        selected_hierarchy,
+        selected,
+        filters,
+        keymap,
+    ) {
         return click;
     }
     // Only a right-click needs the drawing under the pointer, resolved with every object's
@@ -927,6 +938,11 @@ pub(crate) fn show(
     ) {
         return click;
     }
+    // A sheet picked alone joins a Shift or Ctrl click or box as an ordinary selected item.
+    let joined = match selected_hierarchy {
+        Some((crate::hierarchy::Kind::Sheet, id)) if filters.sheets && selected.is_empty() => std::borrow::Cow::Owned(Selection::one_sheet(id)),
+        _ => std::borrow::Cow::Borrowed(selected),
+    };
     // Wires, pins, labels, notes, symbols and symbol fields under the pointer keep their own
     // clicks and drags.
     let occupied = |p: Pos2| {
@@ -1085,7 +1101,7 @@ pub(crate) fn show(
         if right || hit.is_empty() || modifiers.shift || modifiers.ctrl || modifiers.command {
             return Some(Click::StartBox(BoxDrag {
                 start: origin,
-                base: selected.clone(),
+                base: joined.clone().into_owned(),
                 add: modifiers.shift,
                 toggle: modifiers.ctrl || modifiers.command,
                 button: if right { egui::PointerButton::Secondary } else { egui::PointerButton::Primary },
@@ -1454,7 +1470,8 @@ pub(crate) fn show(
         && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
-        if selected.len() > 1 {
+        // A lone sheet from the selection moves through the same group command.
+        if selected.len() > 1 || !selected.sheets.is_empty() {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
         if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {
@@ -1520,18 +1537,18 @@ pub(crate) fn show(
         };
         if let Some(target) = filters.no_connects.then(|| crate::no_connect::marker_at(project, camera, rect, pointer)).flatten() {
             let modifiers = ui.input(|i| i.modifiers);
-            return Some(choose(selected.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
+            return Some(choose(joined.combine(&Selection::one_no_connect(target), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if filters.symbols
             && let Some(field) = fields::at(ui, project, camera, rect, pointer, sources)
         {
             let modifiers = ui.input(|i| i.modifiers);
-            return Some(choose(selected.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
+            return Some(choose(joined.combine(&Selection::one_symbol(field.symbol), modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         let hit = selection::at(ui, project, camera, rect, pointer, filters, &appearances);
         let modifiers = ui.input(|i| i.modifiers);
         if !hit.no_connects.is_empty() {
-            return Some(choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command)));
+            return Some(choose(joined.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command)));
         }
         if !modifiers.shift
             && !modifiers.ctrl
@@ -1552,7 +1569,7 @@ pub(crate) fn show(
         {
             return Some(Click::SelectLeg(leg));
         }
-        let click = choose(selected.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
+        let click = choose(joined.combine(&hit, modifiers.shift, modifiers.ctrl || modifiers.command));
         if hit.is_empty() {
             let excluded = selection::excluded_at(ui, project, camera, rect, pointer, filters, &appearances, sources);
             if !excluded.is_empty() {

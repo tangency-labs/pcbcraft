@@ -23,6 +23,13 @@ pub(crate) fn hierarchy_objects(value: Option<&Value>) -> Option<BTreeSet<String
     Some(objects)
 }
 
+/// Move a selection's sheet symbols into the hierarchy objects, so a copy, cut or block capture
+/// takes each one with its child sheet tree, as naming it in `objects` does.
+pub(crate) fn with_selected_sheets(mut items: Selection, mut objects: BTreeSet<String>) -> (Selection, BTreeSet<String>) {
+    objects.append(&mut items.sheets);
+    (items, objects)
+}
+
 /// Follow only the selected block roots. Unrelated root documents and siblings never enter a
 /// clipboard; the native single-parent/cycle rules remain authoritative.
 pub(super) fn descendants(project: &Project, blocks: &[model::SheetSymbol]) -> Result<BTreeSet<Uuid>, CommandError> {
@@ -66,7 +73,12 @@ impl Fragment {
     /// Capture root objects plus complete selected child subtrees, retaining explicit interface
     /// endpoint identities. Unselected root endpoint owners become shared free endpoints.
     /// Root and descendant occurrence IDs remain attached to the retained source capture.
+    /// Sheet symbols listed in `items` are captured as if named in `objects`.
     pub fn capture_with_hierarchy(project: &Project, items: &Selection, objects: &BTreeSet<String>, cut: bool) -> Result<Self, CommandError> {
+        if !items.sheets.is_empty() {
+            let (items, objects) = with_selected_sheets(items.clone(), objects.clone());
+            return Self::capture_with_hierarchy(project, &items, &objects, cut);
+        }
         if objects.is_empty() {
             return Self::capture(project, items);
         }
@@ -400,7 +412,7 @@ impl Session {
     /// Retired root parts lose group memberships before native-codec candidate validation.
     pub(super) fn cut_schematic_hierarchy(&mut self, params: &Value, objects: &BTreeSet<String>) -> Result<(), CommandError> {
         self.check_revision(params)?;
-        let items = Selection::parse(&params["items"]).ok_or_else(|| invalid("invalid selection"))?;
+        let (items, _) = with_selected_sheets(Selection::parse(&params["items"]).ok_or_else(|| invalid("invalid selection"))?, BTreeSet::new());
         let project = self.open_project()?;
         Fragment::capture_with_hierarchy(project, &items, objects, true)?;
         let (blocks, labels) = selected(project, objects)?;

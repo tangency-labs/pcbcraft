@@ -74,6 +74,19 @@ minimum size leaves room for its pins. Attached wires follow both movement and
 resizing. A gesture commits on release as one undo step; **Esc**, a secondary
 click, focus loss or dropping outside the canvas cancels it.
 
+Sheet symbols also join the ordinary multi-object selection. A Window box selects a
+sheet whose whole outline is inside it, a Crossing box one it touches, and Shift or
+Ctrl/Command click adds or toggles one beside symbols, wires and labels; the
+**Sheets** selection filter governs all of these and **Select All**. Dragging any
+selected member moves the selected sheets too, with their pins, and wires on those
+pins follow; it is one `schematic.move_items` undo step, whose `items.sheets` lists
+`sheet-symbol-N` IDs and refuses a move that lands a pin on another net unless
+`join_nets` is true. With `disconnect`, wires on a moved sheet's pins stay where they
+were, as for symbol pins. **Delete** on such a selection runs `schematic.delete_items`,
+which removes each listed sheet as **Remove Sheet Symbol** does. A drag on a selected
+sheet's corner or pin still resizes that sheet or moves that pin alone.
+`schematic.mirror_items` and the split-sheet commands refuse a selection with sheets.
+
 Moving or resizing a sheet symbol, or moving one of its pins, asks before a pin joins
 another net, as [moving a part does](../editor-guide.md#wires): a pin that lands on a net label
 or on a wire through one, for instance, lists the pair of nets and offers **Join Nets** or
@@ -102,7 +115,8 @@ Each operation is atomic and undoable. Save/reopen preserves hierarchy and
 connectivity in folders and packed projects; see the [storage contract](../formats/native-project-storage.md#hierarchical-sheet-records).
 
 Copy, Cut and Duplicate are also available for sheet bodies and hovered interface
-labels. A body copy carries its complete child subtree; duplication makes new
+labels, and for sheet symbols in a multi-object selection: `items.sheets` of
+`schematic.copy` and `schematic.cut` is taken as if listed in `objects`. A body copy carries its complete child subtree; duplication makes new
 independent documents and components. Cut retains child documents for relocation
 and preserves unselected incident routes on both sides of an interface. See the
 [clipboard guide](clipboard.md#hierarchical-clipboard) for reuse, naming,

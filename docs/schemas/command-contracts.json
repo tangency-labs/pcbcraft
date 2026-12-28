@@ -21723,6 +21723,15 @@
                             "type": "array",
                             "uniqueItems": true
                           },
+                          "sheets": {
+                            "items": {
+                              "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 64,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
                           "symbols": {
                             "items": {
                               "pattern": "^symbol-[1-9][0-9]*$",
@@ -21868,6 +21877,15 @@
                               ]
                             },
                             "maxItems": 4096,
+                            "type": "array",
+                            "uniqueItems": true
+                          },
+                          "sheets": {
+                            "items": {
+                              "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                              "type": "string"
+                            },
+                            "maxItems": 64,
                             "type": "array",
                             "uniqueItems": true
                           },
@@ -36875,6 +36893,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "symbols": {
                 "items": {
                   "pattern": "^symbol-[1-9][0-9]*$",
@@ -37033,6 +37060,15 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -37257,6 +37293,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "symbols": {
                 "items": {
                   "pattern": "^symbol-[1-9][0-9]*$",
@@ -37431,6 +37476,15 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -37678,6 +37732,15 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -38540,6 +38603,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "symbols": {
                 "items": {
                   "pattern": "^symbol-[1-9][0-9]*$",
@@ -39052,6 +39124,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "symbols": {
                 "items": {
                   "pattern": "^symbol-[1-9][0-9]*$",
@@ -39249,6 +39330,15 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -40788,6 +40878,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "symbols": {
                 "items": {
                   "pattern": "^symbol-[1-9][0-9]*$",
@@ -40921,6 +41020,15 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -42281,6 +42389,15 @@
                 "type": "array",
                 "uniqueItems": true
               },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
+                "type": "array",
+                "uniqueItems": true
+              },
               "symbols": {
                 "items": {
                   "pattern": "^symbol-[1-9][0-9]*$",
@@ -42468,6 +42585,15 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "pattern": "^sheet-symbol-[1-9][0-9]*$",
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },
@@ -46318,6 +46444,14 @@
                   ]
                 },
                 "maxItems": 4096,
+                "type": "array",
+                "uniqueItems": true
+              },
+              "sheets": {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 64,
                 "type": "array",
                 "uniqueItems": true
               },

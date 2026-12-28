@@ -450,6 +450,7 @@ impl Action {
                         || app.views.active.schematic.selection.single_text().is_some()
                         || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
+                        || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
                         || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
@@ -458,7 +459,8 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
-                        || app.views.active.schematic.selection.len() > 1
+                        // Sheet symbols have no mirrored form.
+                        || (app.views.active.schematic.selection.len() > 1 && app.views.active.schematic.selection.sheets.is_empty())
                         || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_))))
             }
             Self::Delete => {
@@ -713,6 +715,12 @@ impl PcbApp {
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
+                    }
+                } else if action == Action::Move
+                    && let Some(id) = self.views.active.schematic.selection.single_sheet()
+                {
+                    if let Some(source) = self.views.active.input(&self.session) {
+                        self.hierarchy_action(source, crate::hierarchy::Kind::Sheet, id, crate::hierarchy::Action::Move);
                     }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });

@@ -4018,6 +4018,7 @@ export interface CommandSignatures {
             "part"?: never;
             "terminal"?: never;
           })>;
+          "sheets"?: Array<string>;
           "symbols": Array<string>;
           "texts"?: Array<string>;
           "wires": Array<string>;
@@ -4042,6 +4043,7 @@ export interface CommandSignatures {
             "part"?: never;
             "terminal"?: never;
           })>;
+          "sheets"?: Array<string>;
           "symbols": Array<string>;
           "texts"?: Array<string>;
           "wires": Array<string>;
@@ -6215,6 +6217,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6241,6 +6244,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6281,6 +6285,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6311,6 +6316,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6357,6 +6363,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6628,6 +6635,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -6722,6 +6730,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols"?: Array<string>;
       "texts"?: Array<string>;
       "wires"?: Array<string>;
@@ -6760,6 +6769,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols"?: Array<string>;
       "texts"?: Array<string>;
       "wires"?: Array<string>;
@@ -7056,6 +7066,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7079,6 +7090,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7348,6 +7360,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7380,6 +7393,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "texts"?: Array<string>;
       "wires": Array<string>;
@@ -7750,6 +7764,7 @@ export interface CommandSignatures {
         "part"?: never;
         "terminal"?: never;
       })>;
+      "sheets"?: Array<string>;
       "symbols": Array<string>;
       "wires": Array<string>;
     };

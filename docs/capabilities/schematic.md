@@ -75,7 +75,8 @@
   chooser for hidden symbols; agents read the same groups with
   [`schematic.check_overlaps`](../automation/board-commands.md#overlapping-symbols).
 - Directional boxes, modifier selection, Ctrl/Cmd+A Select All on the current sheet respecting
-  Selection filters, and group move/delete for components, wires and named-net anchors.
+  Selection filters, and group move/delete for components, wires, named-net anchors and
+  hierarchical sheet symbols with their pins.
 - System clipboard copy/cut/paste and duplicate across panes/windows/instances, pinned native
   definitions and package intent, rotation, reference/net-name options and one-step undo.
 - Explicit plain-text conversion to local/global net-label groups.
