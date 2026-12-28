@@ -205,7 +205,7 @@ fn promoted(original: &Project, graph: &Graph, anchor: &super::Anchor, index: us
 }
 
 /// Adopt the native document and occurrence identities required to persist a net registry.
-fn promotion_project(original: &Project) -> Result<Project, CommandError> {
+pub(crate) fn promotion_project(original: &Project) -> Result<Project, CommandError> {
     let project = if original.layout.is_none() { original.with_board_folders(".").map_err(CommandError::InvalidParams)? } else { original.clone() };
     if project.has_sheet_occurrences() { Ok(project) } else { project.with_sheet_occurrences().map_err(CommandError::InvalidParams) }
 }

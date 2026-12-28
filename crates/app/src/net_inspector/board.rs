@@ -129,6 +129,7 @@ impl NetInspector {
             panel.show_resizable(ui, ui.scope_id().with("net_inspector"), "Net Inspector", canvas, dock, self.collapsed, width, |ui| {
                 properties::inspector_body(ui);
                 pcbcraft_chrome::controls::search(ui, ui.make_persistent_id("net_search"), query, "Search nets", "Search nets");
+                super::bound_query(query);
                 let needle = query.trim().to_lowercase();
                 if !class_defs.is_empty() {
                     pcbcraft_chrome::library_sources::heading(ui, "Net classes", class_defs.len());

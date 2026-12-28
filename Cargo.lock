@@ -481,7 +481,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "deb8799e91f66c730e3ae50e8a260d63401e9479f236fb74f793d7656f143f0c"
 dependencies = [
  "deku",
- "lz4_flex",
+ "flate2",
  "no_std_io2",
  "solana-nohash-hasher",
  "thiserror 2.0.21",
@@ -806,6 +806,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ced0551234e87afee12411d535648dd89d2e7f34c78b753395567aff3d447ff"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "chrono"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5431821880927e54cba8ee9780c01a498b96e7ae3e8fc9916bdd85c073c1e8cb"
+dependencies = [
+ "iana-time-zone",
+ "num-traits",
+ "windows-link",
 ]
 
 [[package]]
@@ -2609,6 +2620,30 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
+name = "iana-time-zone"
+version = "0.1.65"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e31bc9ad994ba00e440a8aa5c9ef0ec67d5cb5e5cb0cc7f8b744a35b389cc470"
+dependencies = [
+ "android_system_properties",
+ "core-foundation-sys",
+ "iana-time-zone-haiku",
+ "js-sys",
+ "log",
+ "wasm-bindgen",
+ "windows-core",
+]
+
+[[package]]
+name = "iana-time-zone-haiku"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f31827a206f56af32e590ba56d5d2d085f558508192593743f16b2306495269f"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3080,12 +3115,6 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
-
-[[package]]
-name = "lz4_flex"
-version = "0.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "mach2"
@@ -3942,6 +3971,7 @@ version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "cad-values",
+ "chrono",
  "craft-agents",
  "craft-control",
  "eframe",
@@ -4050,6 +4080,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pcbcraft-easyeda"
+version = "0.3.0"
+dependencies = [
+ "serde_json",
+ "zip",
+]
+
+[[package]]
 name = "pcbcraft-engine"
 version = "0.3.0"
 dependencies = [
@@ -4059,6 +4097,7 @@ dependencies = [
  "geo-index",
  "getrandom 0.3.4",
  "pcbcraft-altium-ascii",
+ "pcbcraft-easyeda",
  "pcbcraft-geometry",
  "pcbcraft-kicad",
  "pcbcraft-text",
@@ -4139,6 +4178,7 @@ name = "pcbcraft-storage"
 version = "0.3.0"
 dependencies = [
  "dunce",
+ "pcbcraft-easyeda",
  "pcbcraft-engine",
  "process-wrap",
  "rustix 1.1.6",

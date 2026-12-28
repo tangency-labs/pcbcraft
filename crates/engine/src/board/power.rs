@@ -15,7 +15,7 @@ use super::{
 };
 use crate::{
     CommandError, Project, Session,
-    nets::{ClassTarget, State},
+    nets::{Anchor, ClassTarget, State},
 };
 use pcbcraft_units::quantity::{Quantity, decimal};
 use serde_json::{Value, json};
@@ -79,6 +79,14 @@ pub(crate) enum CopperClass {
 }
 
 impl CopperClass {
+    /// Select the IPC-2221A coefficient for outer or inner copper for both formula directions.
+    fn coefficient(self) -> f64 {
+        match self {
+            Self::Outer => IPC2221_K_OUTER,
+            Self::Inner => IPC2221_K_INNER,
+        }
+    }
+
     /// The stable command-vocabulary name of the class.
     fn as_str(self) -> &'static str {
         match self {
@@ -135,11 +143,7 @@ pub(crate) struct SegmentCapacity {
 pub(crate) fn ipc2221_capacity_a(width_nm: i64, thickness_nm: i64, rise_k: f64, class: CopperClass) -> f64 {
     let mils = pcbcraft_units::NM_PER_MIL as f64;
     let area_mil_sq = width_nm as f64 / mils * (thickness_nm as f64 / mils);
-    let k = match class {
-        CopperClass::Outer => IPC2221_K_OUTER,
-        CopperClass::Inner => IPC2221_K_INNER,
-    };
-    k * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
+    class.coefficient() * rise_k.powf(RISE_EXPONENT) * area_mil_sq.powf(AREA_EXPONENT)
 }
 
 /// Evaluate one routed track segment against a requested current.
@@ -166,6 +170,8 @@ pub(crate) fn evaluate(width_nm: i64, thickness_nm: Option<i64>, rise_k: f64, cl
 
 /// The stackup facts a capacity evaluation needs, collected once per query.
 struct StackFacts {
+    /// Ordered foil is a separate fallback for sizing only, never a finished capacity input.
+    base: BTreeMap<Uuid, i64>,
     /// Finished copper thickness with its basis per layer; a layer without
     /// a stratum, or one whose thickness is unspecified, is absent.
     thickness: BTreeMap<Uuid, (i64, Option<ThicknessBasis>)>,
@@ -173,11 +179,56 @@ struct StackFacts {
     outer: BTreeSet<Uuid>,
 }
 
+/// Invert IPC-2221A Figure 6-4, rounding up to a whole nanometre. Reject
+/// unrepresentable rules rather than clamping an unsafe result to the track limit.
+fn width_min(current_a: f64, rise_k: f64, thickness_nm: i64, class: CopperClass) -> Option<i64> {
+    if !current_a.is_finite() || current_a <= 0.0 || !rise_k.is_finite() || rise_k <= 0.0 || thickness_nm <= 0 {
+        return None;
+    }
+    let area = (current_a / (class.coefficient() * rise_k.powf(RISE_EXPONENT))).powf(AREA_EXPONENT.recip());
+    let width = (area * (pcbcraft_units::NM_PER_MIL as f64).powi(2) / thickness_nm as f64).ceil();
+    if !(1.0..=super::track::MAX_WIDTH_NM as f64 + 1.0).contains(&width) {
+        return None;
+    }
+    // Correct a possible one-nanometre roundoff at exact integer boundaries.
+    let width = width as i64;
+    let meets = |w| ipc2221_capacity_a(w, thickness_nm, rise_k, class) >= current_a;
+    (width.saturating_sub(1).max(1)..=(width + 1).min(super::track::MAX_WIDTH_NM)).find(|&w| meets(w))
+}
+
+/// Report sizing inputs even when a layer lacks usable thickness. No weight-to-thickness conversion.
+pub(crate) fn width_estimate(setup: Option<&BoardSetup>, layer: Uuid, current: &str, rise: &str) -> (Option<i64>, Value) {
+    let facts = StackFacts::collect(setup);
+    let class = facts.class(layer);
+    let copper = facts
+        .thickness
+        .get(&layer)
+        .map(|&(nm, basis)| (nm, basis, "finished"))
+        .or_else(|| facts.base.get(&layer).map(|&nm| (nm, None, "stated_base")));
+    let width = copper.and_then(|(nm, _, _)| width_min(current.parse().ok()?, rise.parse().ok()?, nm, class));
+    let status = if copper.is_none() {
+        "unknown_thickness"
+    } else if width.is_none() {
+        "out_of_range"
+    } else {
+        "unverified"
+    };
+    (
+        width,
+        json!({
+            "method":"IPC-2221A Figure 6-4", "status":status, "layer":layer, "value_nm":width,
+            "constants":{"outer_k":IPC2221_K_OUTER,"inner_k":IPC2221_K_INNER,"rise_exponent":RISE_EXPONENT,"area_exponent":AREA_EXPONENT},
+            "current_a":current,"rise_k":rise,"copper_class":copper.map(|_|class.as_str()),
+            "thickness_nm":copper.map(|c|c.0),"thickness_basis":copper.and_then(|c|c.1),"thickness_source":copper.map(|c|c.2)
+        }),
+    )
+}
+
 impl StackFacts {
     /// Collect from a board setup; a board without a setup knows nothing,
     /// which leaves every segment at `unknown_thickness`.
     fn collect(setup: Option<&BoardSetup>) -> Self {
-        let mut facts = Self { thickness: BTreeMap::new(), outer: BTreeSet::new() };
+        let mut facts = Self { base: BTreeMap::new(), thickness: BTreeMap::new(), outer: BTreeSet::new() };
         let Some(setup) = setup else { return facts };
         let layers: Vec<_> = setup.copper_stack().collect();
         if let (Some(first), Some(last)) = (layers.first(), layers.last()) {
@@ -185,6 +236,9 @@ impl StackFacts {
             facts.outer.insert(last.layer);
         }
         for layer in layers {
+            if let Some(base) = layer.base_copper.and_then(|foil| foil.thickness_nm) {
+                facts.base.insert(layer.layer, base);
+            }
             if let Some(finished) = layer.finished {
                 facts.thickness.insert(layer.layer, (finished.thickness_nm, finished.basis));
             }
@@ -218,14 +272,10 @@ pub(crate) fn resolve_net_membership(project: &Project, view: BoardView<'_>, tar
     resolve_net_membership_using(project, target, |index| view.net_counterparts().schematic_to_board(index))
 }
 
-/// Resolve a net using the correspondence of this snapshot. Batch readers may supply one
-/// shared correspondence while preserving the same target validation and intent fallback.
-pub(crate) fn resolve_net_membership_using(
-    project: &Project,
-    target: &ClassTarget,
-    counterpart: impl FnOnce(usize) -> NetCounterpart,
-) -> Result<(usize, Option<Uuid>), CommandError> {
-    let (anchor, persistent) = match target {
+/// Validate a scoped net target's project, scope and identity state without reading connectivity.
+/// These checks only look up the registry record, so callers may run them before queueing work.
+pub(crate) fn net_target_anchor(project: &Project, target: &ClassTarget) -> Result<(Anchor, Option<Uuid>), CommandError> {
+    match target {
         ClassTarget::Persistent { project: owner, scope, net } => {
             if *owner != project.id || *scope != project.net_scope() {
                 return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
@@ -234,15 +284,25 @@ pub(crate) fn resolve_net_membership_using(
             if !matches!(record.state, State::Active {}) {
                 return Err(CommandError::Unavailable("This net identity is retired or awaiting an explicit identity resolution.".into()));
             }
-            (record.primary.clone(), Some(*net))
+            Ok((record.primary.clone(), Some(*net)))
         }
         ClassTarget::Derived { anchor } => {
             if anchor.project != project.id || anchor.scope != project.net_scope() {
                 return Err(CommandError::InvalidParams("The net target belongs to a different project or scope.".into()));
             }
-            (anchor.clone(), None)
+            Ok((anchor.clone(), None))
         }
-    };
+    }
+}
+
+/// Resolve a net using the correspondence of this snapshot. Batch readers may supply one
+/// shared correspondence while preserving the same target validation and intent fallback.
+pub(crate) fn resolve_net_membership_using(
+    project: &Project,
+    target: &ClassTarget,
+    counterpart: impl FnOnce(usize) -> NetCounterpart,
+) -> Result<(usize, Option<Uuid>), CommandError> {
+    let (anchor, persistent) = net_target_anchor(project, target)?;
     let connectivity = project.borrowed_electrical_connectivity();
     let index = project
         .anchor_endpoint(&anchor)
@@ -488,6 +548,11 @@ impl Session {
         let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
         let (membership, persistent) = resolve_net_membership(project, view, &target)?;
         let source = pad_name(params, "source")?;
+        let supply = if params.get("source_voltage").is_some() {
+            Some((quantity_value(params, "source_voltage", Quantity::Voltage)?, "request"))
+        } else {
+            persistent.and_then(|id| project.net_dc_volts(id)).map(|volts| (volts, "net_intent"))
+        };
         let rise_k = quantity_value(params, "temperature_rise", Quantity::Temperature)?;
         if rise_k <= 0. {
             return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
@@ -592,11 +657,15 @@ impl Session {
                                 "detail": {"drop_v": {"optimistic": low, "pessimistic": high}, "limit_v": limit}
                             }));
                         }
-                        drop_rows.push(json!({
+                        let mut row = json!({
                             "target": {"footprint": pad.split(':').next().unwrap_or_default(), "pad": pad.split(':').nth(1).unwrap_or_default()},
                             "current": {"value": format!("{current}"), "unit": "A", "provenance": "request"},
                             "drop_v": {"optimistic": {"value": format!("{low}"), "unit": "V"}, "pessimistic": {"value": format!("{high}"), "unit": "V"}}
-                        }));
+                        });
+                        if let Some((volts, _)) = supply {
+                            row["sink_voltage_v"] = sink_voltage(volts, low, high);
+                        }
+                        drop_rows.push(row);
                     }
                     let edge_rows: Vec<Value> = graph
                         .edges
@@ -646,7 +715,7 @@ impl Session {
         let listed_vias = total_vias.min(MAX_LISTED);
         let vias_omitted = total_vias - listed_vias;
 
-        Ok(json!({
+        let mut reply = json!({
             "revision": self.revision(),
             "voltage_drop": {
                 "version": if uniform_plating_scenarios_only { SCENARIO_REPORT_VERSION } else { DROP_REPORT_VERSION },
@@ -705,8 +774,20 @@ impl Session {
                 "finding_total": total_findings,
                 "findings_omitted": findings_omitted
             }
-        }))
+        });
+        if let Some((volts, provenance)) = supply {
+            reply["voltage_drop"]["source_voltage"] = json!({"value": volts.to_string(), "unit": "V", "provenance": provenance});
+        }
+        Ok(reply)
     }
+}
+
+/// Pair each voltage with its drop endpoint: the smaller drop gives the higher voltage.
+fn sink_voltage(source: f64, low_drop: f64, high_drop: f64) -> Value {
+    json!({
+        "optimistic": {"value": (source - low_drop).to_string(), "unit": "V"},
+        "pessimistic": {"value": (source - high_drop).to_string(), "unit": "V"}
+    })
 }
 
 /// Branch current can increase with thicker plating. Keep voltage and current

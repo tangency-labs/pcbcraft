@@ -9,10 +9,22 @@ the [track current capacity](track-capacity.md) check.
 The analysis is request-local like the capacity check: the load currents, the
 temperature rise that scales copper resistivity and the optional drop limit are
 the caller's hypothesis for that run, carried with `request` provenance, and
-never presented as authored intent. Authored declarations from
-[#305](https://github.com/tangency-labs/pcbcraft/issues/305) and calculated
-currents from a later SPICE integration will join as further input modes
-through the same provenance field.
+never presented as authored intent.
+
+Enter **Source (V)** in Layout or pass `"source_voltage": {"value":"5","unit":"V"}`
+for a signed DC supply. Leave it blank to use the addressed net's authored DC
+working voltage, relative to its authored reference. If the declaration needs
+review (for example, the net split or its reference was removed), the trial
+reports drops only unless you enter a supply. A peak AC value or a class
+requirement is not a DC supply. The report's `source_voltage.provenance` is
+`request` for an override or `net_intent` for the fallback. With neither, the
+report omits both `source_voltage` and the pin voltages.
+
+Each calculated load shows **Pin** beside its drop, including on parallel-via
+paths. Each `sink_voltage_v` endpoint is the supply minus the corresponding
+`drop_v` endpoint: a 5 V source and 0.12 V drop give 4.88 V at that pin.
+The optimistic drop gives the higher pin voltage. Layout lists voltages low to
+high; on loops these are scenario results, not guaranteed limits.
 
 ## Check a routed net in PCB Layout
 

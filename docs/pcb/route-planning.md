@@ -19,8 +19,11 @@ an octagon (or rectangle for 90°) grown by the copper's radius, half the route
 width and the pair's clearance, round the cheaper side until the elbow to the
 target is clear. Copper met while following a hull joins it. When the walk blocks
 further on, it returns to the most recent obstacle and goes round its other side;
-a route that blocks either way reports its first try. A final pass replaces runs of
-corners with elbows where they are legal. All coordinates stay
+a route that blocks either way reports its first try, up to that try's nearest point
+to the target. Final passes replace runs of corners with elbows where they are legal,
+drop loops and retraced legs, and cut corners that turn by more than 90° where the
+cut is legal. A loop whose diagonal legs cross between whole nanometres stays, because
+the crossing has no exact point. All coordinates stay
 whole nanometres and every leg stays in the posture.
 
 Every kept leg is confirmed with the captured [snapshot copper query](copper-clearance-query.md):
@@ -44,7 +47,7 @@ that joins distinct nets on different legs.
 | Outcome | Points |
 | --- | --- |
 | `reached` | From the head to the target |
-| `blocked` | From the head to `last_legal`, the farthest legal point; `blocker` names the copper that stopped it, absent for the board edge. When the head itself breaks clearance, the head alone |
+| `blocked` | From the head to `last_legal`, the nearest point to the target that the reported try reached; `blocker` names the copper it was going round or toward there, absent for the board edge; the walk itself may have stopped later, at other copper. When the head itself breaks clearance, the head alone |
 | `incomplete` | The head alone: the probe budget or a search bound ran out first |
 | `canceled` | The head alone: the caller's cancellation flag was raised |
 | `stale` | None: the query no longer describes the session's current board |
@@ -187,7 +190,7 @@ that is clear is kept as traced. Where the trace crosses other copper or the boa
 edge clearance, the route walks round from the last kept point to the next guide
 vertex that is clear in itself, at the effective clearance, and follows the trace
 again from there. It tries at most four such vertices per obstruction; when none is
-reached, the route is `blocked` at the first try's last legal point and names the
+reached, the route is `blocked` at the first try's nearest point to that vertex and names the
 blocking copper. The whole path is confirmed with its complete membership, like a
 walkaround plan. A trace that loops back within its own track spacing keeps its
 longest prefix that a track path may carry and is `blocked` there without a
@@ -289,7 +292,10 @@ separates frame feedback from CPU service cost and physical presentation latency
 
 The solver plans one copper layer at a time. The editor retains its existing through-via
 and layer-change gesture, validating each proposed via with the entire path before
-changing layer. It does not search for a multilayer route or choose via locations.
+changing layer. A placed via that breaks clearance stops the route in every mode, naming
+the copper it is too close to. In **Shove** modes, an unlocked track near the via is pushed
+clear instead (in **Shove through vias**, also an unlocked via). The solver does not
+search for a multilayer route or choose via locations.
 On a board with [copper zones](copper-zone-outlines.md), routing checks authored
 copper and mechanical openings. Filled copper is not a blocking obstacle: a pour
 of another net is derived from the committed copper, so the refill clears around
@@ -438,7 +444,11 @@ can authorize placement.
 **Merge same-net copper** defaults off. Displaced source tracks that were
 originally separated must retain clearance, even if they already belong to one
 net or are joined through another branch. Existing direct contacts retain a
-local exemption around their junctions. Enabling the option also permits new
+local exemption around their junctions. The shove search holds each displaced
+leg to that same exemption: a push that would bring a track into new contact
+with copper of its own net, or inside its clearance away from their original
+junction, is blocked and names that copper instead of returning a plan that
+placement refuses. Enabling the option also permits new
 contact within the original resolved net or physical island. With merging off,
 a displaced track entering a neighbor’s clearance queues that neighbor immediately,
 even on the same net; the incoming route need not reach it first. It never permits
@@ -708,6 +718,11 @@ coupled runs. `skew_nm` is the positive minus the negative length. It includes v
 when both lengths are known and uses planar lengths for both members otherwise. `end_layer` is the layer the route ends
 on. `dry_run` runs every check and changes nothing.
 
+To see which bends of a routed pair add skew, measure it with
+[`pcb.measure_routes`](route-length.md#pair-bend-skew) and its `pair`: each bend both tracks take
+together reports its inner and outer length and the skew it adds, signed to the positive track,
+so mirrored bends cancel in the total.
+
 Live MCP calls plan and validate on the copper worker, like `pcb.tune_track_length`.
 Not yet covered: blind and buried via pairs, routing around obstacles, and skew tuning between
 the members. To lengthen the whole pair, meander both tracks together with
@@ -788,6 +803,12 @@ The preview draws both tracks in their layers' colours, the via pairs, their cle
 the centerline and markers on the pads. The route ends at the pointer and never runs past it:
 where a step or corner has no room before the pointer, the route stops short of it, and a click
 places exactly what the preview shows.
+While a validated preview is current, and after finishing a pair until the next edit, undo, new
+pair start or leaving the tool, the status bar shows the pair's uncoupled length at each end for
+both members (`—` at the end when routing without end pads), its coupled length and its skew in
+the view's display units, read from the same `pcb.route_pair` report MCP clients receive. Stale
+or refused previews do not show outdated lengths. Length and skew readouts report routed copper
+geometry only and are not proof of controlled impedance or signal integrity.
 When the command refuses the current centerline, its reason is shown in the status bar and the
 last accepted preview stays dimmed. A clicked vertex stays pending until its check passes.
 **Backspace** cancels a pending click without removing an earlier vertex. A result for an older
@@ -814,7 +835,7 @@ sizes come from the command's defaults (net class at the start pads, else the bo
 via); there is no pair via-size field yet. The tool and its fields are live MCP targets: `toolbar:Route:menu:Pair`, `routing_size:{view}:pair_width`,
 `routing_size:{view}:pair_gap`, `routing_size:{view}:pair_radius` and the `canvas_menu:{view}:route_pair:…` rows.
 `inspect_editor` reports the armed routing tool of each PCB view as `board.route_tool`:
-`track`, `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+`track`, `via`, `pair`, `track_group`, `tune` ([Route › Tune length](length-tuning.md#tune-length-tool)), `follow_circle`, `radius` or null.
 
 ## Rounded corners
 
@@ -840,8 +861,8 @@ pass every board check, which includes the limit of 4,096 arcs on a board:
 The reply has the new arcs in `arc_ids` and, in `reduced_corners`, each corner `vertex` (zero-based index into `points`) and position `at` where the radius
 is smaller than requested, with the `radius_nm` it got, 0 for a sharp one. `track_ids` leaves out a
 segment that the arcs at both its ends use up. `replacements` and `via_moves` work as without a
-radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops` is
-refused with a radius, because loop removal does not follow arcs. Omit `remove_loops` for a rounded route. A board with teardrops refuses a corner radius on a route with a corner
+radius and are checked against the arcs. A `dry_run` also lists `reduced_corners`. `remove_loops`
+uses the rounded path and keeps its new arcs. A board with teardrops refuses a corner radius on a route with a corner
 to round, as it does every arc edit; a straight route is added as drawn. A circular guide accepts `prefix.corner_radius_nm` for the tracks leading into its arc.
 
 In the editor the **Corner radius** field of the route tool gives the radius. The preview draws the
