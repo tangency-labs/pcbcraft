@@ -164,7 +164,7 @@ fn screenshot_requests_are_refused_or_time_out_with_reasons() {
         (json!({"window":9}), "Unknown editor window"),
         (json!({"window":0,"max_side":10}), "max_side must be from 64 to 4096"),
         (json!({"window":0,"max_side":5000}), "max_side must be from 64 to 4096"),
-        (json!({"window":0,"view":999}), "no model canvas"),
+        (json!({"window":0,"view":999}), "There is no open view 999. Inspect the editor for the current view IDs."),
         (json!({"window":0,"path":"/tmp/shot.png"}), "no parameter `path`"),
         (json!({}), "needs `window`"),
     ] {
@@ -195,6 +195,49 @@ fn screenshot_requests_are_refused_or_time_out_with_reasons() {
         h.step();
         assert!(command(&mut h, "ui.screenshot", json!({"window":0})).unwrap_err().contains("minimized"));
     }
+}
+
+/// A view that was closed, or that never existed, is refused with the reply the `view.*`
+/// commands give for it: it names the ID and says where the current ones are. Nothing is
+/// queued or changed, and the view that is still shown is captured as before.
+#[test]
+fn a_closed_or_unknown_view_is_refused_like_a_view_command() {
+    let mut h = ready();
+    let ctx = h.ctx.clone();
+    let first = h.state().views.active.id();
+    h.state_mut().run_window_command(&ctx, "view.split", &json!({"view":first.0,"split":true})).unwrap();
+    h.run();
+    h.run();
+    let views = h.state().views.hosts[&HostId::ROOT].layout.visible_views();
+    let closed = *views.iter().find(|view| **view != first).unwrap();
+    h.state_mut().run_window_command(&ctx, "view.close", &json!({"view":closed.0})).unwrap();
+    h.run();
+    let before = (h.state().session.inspect(), h.state().session.revision(), h.state().views.hosts[&HostId::ROOT].layout.views());
+    for view in [closed.0, 999] {
+        let error = command(&mut h, "ui.screenshot", json!({"window":0,"view":view})).unwrap_err();
+        assert!(error.contains(&format!("There is no open view {view}. Inspect the editor for the current view IDs.")), "{view}: {error}");
+        assert_eq!(error, command(&mut h, "view.fit", json!({"view":view})).unwrap_err(), "{view}");
+    }
+    assert_eq!(h.state().automation.shots.last_token(), 0, "nothing was queued");
+    assert_eq!((h.state().session.inspect(), h.state().session.revision(), h.state().views.hosts[&HostId::ROOT].layout.views()), before);
+    let token = request(&mut h, json!({"window":0,"view":first.0}));
+    take(&mut h, token);
+    h.state().automation.shots.deliver(token, frame());
+    assert_eq!(answer(&mut h, token).unwrap()["view"]["id"], first.0);
+}
+
+/// A view that is open but not shown, such as the schematic a pane keeps while it shows the
+/// board, is not a missing view: its screenshot keeps the reply that it is not visible.
+#[test]
+fn a_kept_view_that_is_not_shown_keeps_its_own_reason() {
+    let mut h = ready_board();
+    let layout = &h.state().views.hosts[&HostId::ROOT].layout;
+    let shown = layout.visible_views();
+    let kept = layout.views().into_iter().find(|view| !shown.contains(view)).expect("the pane keeps its schematic view");
+    let error = command(&mut h, "ui.screenshot", json!({"window":0,"view":kept.0})).unwrap_err();
+    assert!(error.contains("The addressed view is not visible in this window"), "{error}");
+    assert_eq!(h.state().automation.shots.last_token(), 0, "nothing was queued");
+    request(&mut h, json!({"window":0,"view":shown[0].0}));
 }
 
 /// The live host holds an accepted request instead of sending its pending token and answers it

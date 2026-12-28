@@ -533,3 +533,93 @@ fn decoupling_says_so_when_a_retired_part_cannot_be_classified() {
     let report = view.placement_report_within(None, DEFAULT_LIMIT, MAX_CROSSING_CANDIDATES, &|_| None).unwrap();
     assert!(!report.decoupling_complete && report.decoupling.rows.is_empty(), "{report:?}");
 }
+
+/// Create a net class and return its ID.
+fn net_class(session: &mut Session, name: &str) -> uuid::Uuid {
+    let revision = session.revision();
+    session.apply(crate::net_classes::CREATE, &json!({"name":name,"rules":{},"expected_revision":revision})).unwrap();
+    session.project().unwrap().net_classes().definitions.iter().find(|class| class.name == name).unwrap().id
+}
+
+/// Give the net at `terminal` of the first resistor exactly `classes`.
+fn assign_classes(session: &mut Session, terminal: &str, classes: &[uuid::Uuid]) {
+    let project = session.project().unwrap();
+    let component = project.symbols[0].component;
+    let index = *project.board.baseline.as_ref().unwrap().terminal_net_index().get(&(component, terminal)).unwrap();
+    let target = project.net_class_target_for_board_membership(index).unwrap().unwrap();
+    session.apply(crate::nets::SET_CLASSES, &json!({"target":target,"classes":classes,"expected_revision":session.revision()})).unwrap();
+}
+
+/// Without classes every net is unclassified. A net counts in each of its classes, the limit cuts
+/// the list, and a net split off by a pending schematic change is
+/// reported as unresolved.
+#[test]
+fn net_class_rows_add_up_the_nets_of_each_class() {
+    let (mut session, [_, upper]) = two_resistors();
+    let row = |group: &str, class: Option<(uuid::Uuid, &str)>, nets: usize, length: i64| json!({"group":group,"class":class.map(|class| class.0),"name":class.map(|class| class.1),"nets":nets,"airwires":nets,"length_nm":length});
+    let classes = |report: &Value| report["net_classes"].clone();
+    assert_eq!(classes(&report(&mut session, json!({}))), json!({"rows":[row("unclassified", None, 2, 8_000_000)],"omitted":0}));
+
+    let (power, signal) = (net_class(&mut session, "Power"), net_class(&mut session, "Signal"));
+    assign_classes(&mut session, "1", &[power, signal]);
+    let mixed = report(&mut session, json!({}));
+    let expected = [
+        row("class", Some((power, "Power")), 1, 4_000_000),
+        row("class", Some((signal, "Signal")), 1, 4_000_000),
+        row("unclassified", None, 1, 4_000_000),
+    ];
+    assert_eq!(classes(&mixed), json!({"rows":expected,"omitted":0}));
+    assert_eq!(mixed["length_nm"], 8_000_000, "a net in two classes counts once in the total");
+    assert_eq!(classes(&report(&mut session, json!({"limit":1}))), json!({"rows":[expected[0].clone()],"omitted":2}));
+
+    assign_classes(&mut session, "2", &[signal]);
+    let expected = [row("class", Some((signal, "Signal")), 2, 8_000_000), row("class", Some((power, "Power")), 1, 4_000_000)];
+    assert_eq!(classes(&report(&mut session, json!({}))), json!({"rows":expected,"omitted":0}));
+    transform(&mut session, &upper, 6_000_000, 0);
+    assert_eq!(report(&mut session, json!({}))["net_classes"]["rows"][0]["length_nm"], 12_000_000);
+    transform(&mut session, &upper, 4_000_000, 0);
+
+    // Deleting a wire leaves the accepted board as it is until Update PCB.
+    let wire = session.project().unwrap().wires()[0].id();
+    session.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
+    let pending = report(&mut session, json!({}));
+    assert_eq!(pending["airwires"], 2);
+    assert!(pending["net_classes"]["rows"].as_array().unwrap().contains(&row("unresolved", None, 1, 4_000_000)), "{}", pending["net_classes"]);
+}
+
+/// Without any net class, a net split off by a pending schematic change is still told apart from
+/// the unclassified ones.
+#[test]
+fn a_pending_net_is_unresolved_without_any_class() {
+    let (mut session, _) = two_resistors();
+    let wire = session.project().unwrap().wires()[0].id();
+    session.apply(crate::DELETE_WIRE, &json!({"wire":wire,"expected_revision":session.revision()})).unwrap();
+    let rows = report(&mut session, json!({}))["net_classes"]["rows"].clone();
+    let groups: Vec<_> = rows.as_array().unwrap().iter().map(|row| (row["group"].clone(), row["length_nm"].clone())).collect();
+    assert_eq!(groups, [(json!("unclassified"), json!(4_000_000)), (json!("unresolved"), json!(4_000_000))]);
+}
+
+/// A footprint filter leaves the airwires of other parts out of the class rows.
+#[test]
+fn a_footprint_filter_narrows_the_class_rows() {
+    let mut session = decoupled_amplifier();
+    let whole = report(&mut session, json!({}));
+    let narrowed = whole["footprints"]["rows"].as_array().unwrap().iter().map(|row| row["footprint"].clone()).any(|footprint| {
+        let scoped = report(&mut session, json!({"footprints":[footprint]}));
+        let sum = |report: &Value| report["net_classes"]["rows"].as_array().unwrap().iter().map(|row| row["airwires"].as_u64().unwrap()).sum::<u64>();
+        assert_eq!(json!(sum(&scoped)), scoped["airwires"], "without classes the rows add up to the total");
+        sum(&scoped) < sum(&whole)
+    });
+    assert!(narrowed, "no part of the fixture leaves out an airwire: {whole}");
+}
+
+/// An older project can have accepted connectivity without persistent net records. Its nets still
+/// match the schematic, so they are unclassified rather than unresolved.
+#[test]
+fn matched_nets_without_a_registry_are_unclassified() {
+    let (mut session, _) = two_resistors();
+    std::sync::Arc::make_mut(session.project.as_mut().unwrap()).net_registry = Default::default();
+    let rows = report(&mut session, json!({}))["net_classes"]["rows"].clone();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!((&rows[0]["group"], &rows[0]["nets"]), (&json!("unclassified"), &json!(2)));
+}

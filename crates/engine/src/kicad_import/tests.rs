@@ -176,6 +176,7 @@ fn every_rotation_and_mirror_puts_each_pin_where_kicad_does() {
             reference_from: Default::default(),
             instances: Vec::new(),
             properties: Vec::new(),
+            alternates: Default::default(),
             in_bom: true,
             on_board: true,
             dnp: false,
@@ -216,6 +217,7 @@ fn kicad_pin_rules_turn_counterclockwise_then_mirror() {
         reference_from: Default::default(),
         instances: Vec::new(),
         properties: Vec::new(),
+        alternates: Default::default(),
         in_bom: true,
         on_board: true,
         dnp: false,
@@ -237,8 +239,12 @@ fn kicad_pin_rules_turn_counterclockwise_then_mirror() {
     assert_eq!(kicad_pin_position(&symbol(90_000, Mirror::Y), right), Some(p(0, -10)));
 }
 
+/// A wire that ends on another wire's middle without a junction dot is refused with its point:
+/// KiCad 10 leaves it unconnected (its netlist keeps the two apart and its ERC flags the loose
+/// end), but a native wire would join it. A crossing without a dot doesn't connect, and a dot
+/// at the T joins the wires.
 #[test]
-fn t_joints_connect_and_crossings_without_a_dot_do_not() {
+fn t_joints_without_a_dot_refuse_and_crossings_without_a_dot_do_not_connect() {
     // R1 vertical at x=0: pins at y=-3.81 (1) and 3.81 (2). R2 at x=10.16.
     // A wire from R1.2 runs right and ends on the middle of a vertical wire to R2.2 (a T).
     // A horizontal wire from R3.1 crosses that vertical wire without a dot.
@@ -252,9 +258,38 @@ fn t_joints_connect_and_crossings_without_a_dot_do_not() {
         wire(&[(-6.35, 15.24), (15.24, 15.24)]),
     ]
     .concat();
-    let imported = import(&file(&items), "T").unwrap();
-    let found = nets(&imported.project);
+    let refused = import(&file(&items), "T");
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("a wire ends on another wire's middle at (10.16 mm, 7.62 mm) without a junction dot")),
+        "{refused:?}"
+    );
+
+    let dotted = [items, "(junction (at 10.16 7.62))".into()].concat();
+    let found = nets(&import(&file(&dotted), "T").unwrap().project);
     assert_eq!(found, BTreeSet::from([net(&["R1.2", "R2.2"])]), "{found:?}");
+}
+
+/// A pin that sits on a wire's middle, where the wire isn't broken, is refused with the part,
+/// pin and point, since KiCad leaves it off that wire's net; a junction dot on the pin joins it.
+#[test]
+fn a_pin_on_a_wire_middle_refuses_without_a_dot() {
+    // R1 and R3 are joined by a wire under them; R2's lower pin sits on that wire's middle.
+    let items = [
+        place("T:R", "R1", 0.0, 0.0, 0, ""),
+        place("T:R", "R2", 10.16, 3.81, 0, ""),
+        place("T:R", "R3", 20.32, 0.0, 0, ""),
+        wire(&[(0.0, 3.81), (0.0, 7.62), (20.32, 7.62), (20.32, 3.81)]),
+    ]
+    .concat();
+    let refused = import(&file(&items), "Pin");
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("R2 pin 2 sits on a wire's middle at (10.16 mm, 7.62 mm) without a junction dot")),
+        "{refused:?}"
+    );
+
+    let dotted = [items, "(junction (at 10.16 7.62))".into()].concat();
+    let imported = import(&file(&dotted), "Pin").unwrap();
+    assert_eq!(nets(&imported.project), BTreeSet::from([net(&["R1.2", "R2.2", "R3.2"])]));
 }
 
 #[test]
@@ -756,6 +791,112 @@ fn a_shared_pin_wired_on_one_unit_only_is_one_connection() {
     assert!(found.contains(&net(&["R1.1", "U1.5"])), "{found:?}");
 }
 
+/// U1's two units, whose shared pin 5 sits at (0, -5.08) and (25.4, -5.08), with `items`.
+fn shared_pin_units(items: &[&str]) -> String {
+    let unit =
+        |x: f64, unit: u32| format!(r#"(symbol (lib_id "T:Dual") (at {x} 0 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Dual"))"#);
+    file(&[unit(0.0, 1), unit(25.4, 2), items.concat()].concat())
+}
+
+/// Local labels, global labels and a power symbol against a label each refuse, naming the part, the
+/// pin and both nets.
+#[test]
+fn units_wiring_a_shared_pin_to_differently_named_nets_are_refused() {
+    let ground = place("power:GND", "#PWR01", 0.0, -5.08, 0, "");
+    for (items, first, second) in [
+        // Each copy wired to a resistor on its own net, as in #1922.
+        (
+            [
+                &place("T:R", "R1", 0.0, -13.97, 0, ""),
+                &wire(&[(0.0, -5.08), (0.0, -10.16)]),
+                r#"(label "V1" (at 0 -7.62 0))"#,
+                &place("T:R", "R2", 25.4, -13.97, 0, ""),
+                &wire(&[(25.4, -5.08), (25.4, -10.16)]),
+                r#"(label "V2" (at 25.4 -7.62 0))"#,
+            ]
+            .concat(),
+            "V1",
+            "V2",
+        ),
+        (r#"(global_label "V1" (at 0 -5.08 0)) (global_label "V2" (at 25.4 -5.08 0))"#.into(), "V1", "V2"),
+        (format!(r#"{ground} (label "V2" (at 25.4 -5.08 0))"#), "GND", "V2"),
+    ] {
+        let error = import(&shared_pin_units(&[&items]), "Shared").unwrap_err().to_string();
+        assert!(error.contains(&format!("U1 pin 5 joins the net `{first}` to the net `{second}`")), "{error}");
+    }
+}
+
+/// No pin here is on both named nets, but U1's and U2's shared pins join them through R1's net.
+#[test]
+fn named_nets_joined_through_an_unnamed_net_are_refused() {
+    let second = |x: f64, unit: u32| format!(r#"(symbol (lib_id "T:Dual") (at {x} 0 0) (unit {unit}) (property "Reference" "U2"))"#);
+    let items = [
+        r#"(label "V1" (at 0 -5.08 0))"#,
+        &second(50.8, 1),
+        &second(76.2, 2),
+        &place("T:R", "R1", 25.4, -13.97, 0, ""),
+        &wire(&[(25.4, -10.16), (25.4, -5.08), (50.8, -5.08)]),
+        r#"(label "V2" (at 76.2 -5.08 0))"#,
+    ];
+    let error = import(&shared_pin_units(&items), "Chain").unwrap_err().to_string();
+    assert!(error.contains("pin 5 joins the net `V1` to the net `V2`"), "{error}");
+}
+
+/// A shared pin stays one connection when its units' nets have one name, however it is spelled, when
+/// the file's wires already join them, and when at most one is named.
+#[test]
+fn units_wiring_a_shared_pin_to_one_named_net_still_import() {
+    let resistors = [place("T:R", "R1", 0.0, -8.89, 180, ""), place("T:R", "R2", 25.4, -8.89, 180, "")].concat();
+    let joined = net(&["R1.1", "R2.1", "U1.5"]);
+    for labels in [
+        // One name on both, a name on one only, and none.
+        r#"(label "V1" (at 0 -5.08 0)) (label "V1" (at 25.4 -5.08 0))"#.to_owned(),
+        r#"(global_label "V1" (at 0 -5.08 0)) (global_label "V1" (at 25.4 -5.08 0))"#.into(),
+        r#"(label "V1" (at 0 -5.08 0))"#.into(),
+        String::new(),
+        // Two names the file's own wire already joins.
+        [r#"(label "V1" (at 0 -5.08 0)) (label "V2" (at 25.4 -5.08 0))"#, &wire(&[(0.0, -5.08), (25.4, -5.08)])].concat(),
+    ] {
+        let found = nets(&import(&shared_pin_units(&[&resistors, &labels]), "Shared").unwrap().project);
+        assert!(found.contains(&joined), "{labels}: {found:?}");
+    }
+    // Two spellings of one name, once the project's variables are applied.
+    let labels = r#"(label "${RAIL}" (at 0 -5.08 0)) (label "V1" (at 25.4 -5.08 0))"#;
+    let settings = json!({"text_variables":{"RAIL":"V1"}});
+    let found = nets(&import_with_settings(&shared_pin_units(&[&resistors, labels]), "Shared", Some(&settings)).unwrap().project);
+    assert!(found.contains(&joined), "{found:?}");
+}
+
+/// The pin's copies are on `V1` and `V2`, which only a wire elsewhere joins, between labels whose
+/// variables may spell those names. Without that wire the same labels leave the nets apart.
+#[test]
+fn shared_pins_follow_nets_joined_through_variable_names() {
+    let settings = json!({"text_variables":{"RAIL_A":"V1","RAIL_B":"V2"}});
+    let resistors = [place("T:R", "R1", 0.0, -8.89, 180, ""), place("T:R", "R2", 25.4, -8.89, 180, "")].concat();
+    for kind in ["label", "global_label"] {
+        // The names on U1's two copies, then on the two ends of the wire.
+        for names in [["V1", "V2", "${RAIL_A}", "${RAIL_B}"], ["V1", "V2", "V1", "${RAIL_B}"], ["${RAIL_A}", "${RAIL_B}", "V1", "V2"]] {
+            let at = ["0 -5.08", "25.4 -5.08", "50.8 20.32", "76.2 20.32"];
+            let labels: String = names.iter().zip(at).map(|(name, at)| format!(r#"({kind} "{name}" (at {at} 0))"#)).collect();
+            let apart = shared_pin_units(&[&resistors, &labels]);
+            let joined = shared_pin_units(&[&resistors, &labels, &wire(&[(50.8, 20.32), (76.2, 20.32)])]);
+            // The same file on its own and as a hierarchy of one sheet.
+            let attempts = |text: &str| {
+                let sheets = hierarchy::load("root.kicad_sch", |_, _| Ok(text.to_owned())).unwrap();
+                [import_with_settings(text, "Aliases", Some(&settings)), hierarchy::import_with_settings(&sheets, "Aliases", Some(&settings))]
+            };
+            for result in attempts(&apart) {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("U1 pin 5 joins the net `V1` to the net `V2`"), "{kind} {names:?}: {error}");
+            }
+            for result in attempts(&joined) {
+                let found = nets(&result.unwrap_or_else(|error| panic!("{kind} {names:?}: {error}")).project);
+                assert!(found.contains(&net(&["R1.1", "R2.1", "U1.5"])), "{kind} {names:?}: {found:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_copied_reference_becomes_a_second_renumbered_part() {
     let items = [place("T:R", "R1", 0.0, 0.0, 0, ""), place("T:R", "R1", 10.16, 0.0, 0, "")].concat();
@@ -859,6 +1000,7 @@ fn a_wire_ending_where_the_other_mirror_order_puts_a_pin_refuses_the_pose() {
         reference_from: Default::default(),
         instances: Vec::new(),
         properties: Vec::new(),
+        alternates: Default::default(),
         in_bom: true,
         on_board: true,
         dnp: false,
@@ -1198,7 +1340,7 @@ fn symbols_sharing_a_drawing_share_one_pin_table() {
     assert_eq!(pins.tables.len(), 2);
     assert_eq!(pins.by_name.len(), 52);
     let placed = |lib: &str, unit: u32| PlacedSymbol { lib_symbol: lib.to_owned(), unit, ..schematic.symbols[0].clone() };
-    let numbers = |symbol: &PlacedSymbol| pins.of(symbol).map(|(n, _)| n.to_string()).collect::<Vec<_>>();
+    let numbers = |symbol: &PlacedSymbol| pins.of(symbol).map(|pin| pin.number.clone()).collect::<Vec<_>>();
     assert_eq!(numbers(&placed("L:D7", 2)), ["9", "2"]);
     assert_eq!(numbers(&placed("L:Base", 1)), ["9", "1"]);
     // A unit the symbol doesn't have shows only the common pins.
@@ -2090,4 +2232,197 @@ fn electrical_variables_check_the_finished_name_and_marker_kind() {
     let mixed = file("(label \"${SIGNAL}\" (at 0 0 0)) (global_label \"RESET\" (at 10 0 0) (shape input))");
     let error = import_with_settings(&mixed, "Expressions", Some(&settings)).unwrap_err();
     assert!(error.to_string().contains("different kinds of electrical marker"), "{error}");
+}
+
+/// A file with a two-pin part `L:Mcu`, whose pin 1 `I` (input) has `alternates` and is drawn with
+/// `pin`, placed as U1 with `choices` for its pins.
+fn mcu(alternates: &str, pin: &str, choices: &str) -> String {
+    format!(
+        r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+        (lib_symbols (symbol "L:Mcu" (property "Reference" "U") (property "Value" "Mcu")
+          (symbol "Mcu_1_1" (pin input line (at -5.08 0 0) {pin} (name "I") (number "1") {alternates})
+                            (pin input line (at -5.08 -2.54 0) (length 2.54) (name "J") (number "2")))))
+        (symbol (lib_id "L:Mcu") (at 50.8 50.8 0) (unit 1) (property "Reference" "U1") (property "Value" "Mcu") {choices}))"#
+    )
+}
+
+/// The effective name and type of `part`'s pin `number`.
+fn function(project: &Project, reference: &str, number: &str) -> (String, crate::schematic::ElectricalType) {
+    let part = project.components().find(|part| part.reference() == reference).unwrap();
+    let pin = &part.definition.pins()[part.definition.pin_index(number).unwrap()];
+    let (name, kind) = project.effective_pin(part, pin);
+    (name.unwrap().to_owned(), kind)
+}
+
+/// A pin's alternate functions and the one its part chooses import, and survive saving (#1921).
+#[test]
+fn alternate_pin_functions_and_the_chosen_one_import() {
+    use crate::schematic::ElectricalType::{Bidirectional, Input, Output};
+    let declared = r#"(alternate "ALT_1" output line) (alternate "ALT_2" bidirectional line)"#;
+    let lead = "(length 2.54)";
+    let text = mcu(declared, lead, r#"(pin "1" (uuid "aaaaaaaa-0000-4000-8000-000000000001") (alternate "ALT_1")) (pin "2")"#);
+    let imported = import(&text, "Mcu").unwrap();
+    assert_eq!(imported.report.notes().count(), 0, "{:?}", imported.report);
+    let part = imported.project.components().next().unwrap();
+    let alternates: Vec<_> = part.definition.pins()[0].alternates.iter().map(|a| (a.name.as_str(), a.electrical_type)).collect();
+    assert_eq!(alternates, [("ALT_1", Output), ("ALT_2", Bidirectional)]);
+    let reopened = decode_documents(&encode_documents(imported.project.clone()).unwrap()).unwrap();
+    for project in [&imported.project, &reopened] {
+        assert_eq!(function(project, "U1", "1"), ("ALT_1".into(), Output));
+        assert_eq!(function(project, "U1", "2"), ("J".into(), Input));
+    }
+    // A pin without a name of its own draws the chosen one.
+    let unnamed = import(&text.replace(r#"(name "I")"#, r#"(name "~")"#), "Mcu").unwrap();
+    assert_eq!(function(&unnamed.project, "U1", "1"), ("ALT_1".into(), Output));
+    let pin = &unnamed.project.symbols()[0].unit_definition().pins()[0];
+    assert!(pin.name.is_none() && pin.appearance.as_ref().unwrap().show_name);
+    // A no-connect mark on the pin belongs to the chosen function's type, so the check accepts it.
+    let marked = import(&format!("{} (no_connect (at 45.72 50.8)))", text.strip_suffix(')').unwrap()), "Mcu").unwrap();
+    let markers = marked.project.check_no_connects(0).markers;
+    assert_eq!(markers.iter().map(|marker| (marker.electrical_type, marker.issues.len())).collect::<Vec<_>>(), [(Output, 0)]);
+    // KiCad keeps the pin's own function for a choice its symbol doesn't declare, or one that
+    // repeats the pin's own name.
+    for (declared, choice) in [(declared, "NOPE"), (r#"(alternate "I" output line)"#, "I")] {
+        let imported = import(&mcu(declared, lead, &format!(r#"(pin "1" (alternate "{choice}"))"#)), "Mcu").unwrap();
+        assert_eq!(function(&imported.project, "U1", "1"), ("I".into(), Input), "{choice}");
+        assert_eq!(imported.report.notes().count(), 0, "{:?}", imported.report);
+    }
+}
+
+/// A function the native symbol can't hold keeps the pin's own one, and the report names a chosen
+/// one: past the native limit, on a pin drawn without a lead, or with a name that repeats another
+/// once shortened.
+#[test]
+fn alternate_pin_functions_left_out_are_reported() {
+    let many: String = (1..=17).map(|n| format!(r#"(alternate "F{n}" output line)"#)).collect();
+    let long = "N".repeat(32);
+    let clash = format!(r#"(alternate "{long}A" output line) (alternate "{long}B" bidirectional line)"#);
+    let lead = "(length 2.54)";
+    for (declared, pin, chosen, note) in [
+        (many.as_str(), lead, "F17", "alternate pin functions past the first 16 of a pin left out"),
+        (r#"(alternate "ALT_1" output line)"#, "(length 2.54) (hide yes)", "ALT_1", "alternate functions of pins drawn without a lead left out"),
+        (
+            clash.as_str(),
+            lead,
+            &format!("{long}B"),
+            "alternate pin functions whose name is blank or, trimmed to 32 characters, repeats another left out",
+        ),
+    ] {
+        let imported = import(&mcu(declared, pin, &format!(r#"(pin "1" (alternate "{chosen}"))"#)), "Mcu").unwrap();
+        assert_eq!(function(&imported.project, "U1", "1").0, "I", "{chosen}");
+        let notes: Vec<_> = imported.report.notes().map(|(note, count)| (note.to_owned(), count)).collect();
+        assert!(notes.contains(&(note.to_owned(), 1)), "{chosen}: {notes:?}");
+        assert!(
+            notes.iter().any(|(note, _)| note.starts_with("alternate function `") && note.ends_with("chosen for U1 pin 1 left out")),
+            "{notes:?}"
+        );
+    }
+}
+
+/// A project holds 4,096 choices: the part that would pass it keeps its pins' own functions, and the
+/// report names it.
+#[test]
+fn a_part_past_the_projects_chosen_functions_is_named() {
+    let pins: String = (0..1024)
+        .map(|n| {
+            let (x, y) = (f64::from(n % 32) * 2.54, f64::from(n / 32) * -2.54);
+            format!(r#"(pin passive line (at {x} {y} 0) (length 1.27) (name "P") (number "{}") (alternate "ALT" output line))"#, n + 1)
+        })
+        .collect();
+    let choices: String = (1..=1024).map(|n| format!(r#"(pin "{n}" (alternate "ALT"))"#)).collect();
+    let parts: String = (1..=5)
+        .map(|n| {
+            format!(r#"(symbol (lib_id "L:Big") (at {} 101.6 0) (unit 1) (property "Reference" "U{n}") (property "Value" "Big") {choices})"#, n * 127)
+        })
+        .collect();
+    let text = format!(
+        r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+        (lib_symbols (symbol "L:Big" (property "Reference" "U") (symbol "Big_1_1" {pins}))) {parts})"#
+    );
+    let imported = import(&text, "Big").unwrap();
+    assert_eq!(function(&imported.project, "U4", "1024").0, "ALT");
+    assert_eq!(function(&imported.project, "U5", "1").0, "P");
+    let notes: Vec<_> = imported.report.notes().collect();
+    assert_eq!(notes, [("alternate functions chosen for pins of U5 left out, past a project's 4,096", 1024)]);
+}
+
+/// KiCad joins a hidden pin set to a power input function to a net by name, so the file refuses.
+#[test]
+fn a_hidden_pin_set_to_a_power_input_refuses_the_file() {
+    let declared = r#"(alternate "VDDX" power_in line)"#;
+    let choice = r#"(pin "1" (alternate "VDDX"))"#;
+    let refused = import(&mcu(declared, "(length 2.54) (hide yes)", choice), "Mcu");
+    assert!(
+        matches!(&refused, Err(CommandError::InvalidParams(m)) if m.contains("U1 sets hidden pin 1 to the power input function `VDDX`")),
+        "{refused:?}"
+    );
+    assert!(import(&mcu(declared, "(length 2.54) (hide yes)", ""), "Mcu").is_ok(), "the function isn't chosen");
+    assert!(import(&mcu(declared, "(length 2.54)", choice), "Mcu").is_ok(), "the pin is visible");
+}
+
+/// Each unit's own pin takes the function its placed unit chooses. A pin every unit draws has one
+/// function in PCBCraft, so units that choose differently keep the first and say so.
+#[test]
+fn units_choose_their_own_pins_functions() {
+    use crate::schematic::ElectricalType::{Bidirectional, Input, Output};
+    let pin = |y: f64, name: &str, number: u32| {
+        format!(
+            r#"(pin input line (at -5.08 {y} 0) (length 2.54) (name "{name}") (number "{number}") (alternate "ALT_1" output line) (alternate "ALT_2" bidirectional line))"#
+        )
+    };
+    let unit = |unit: u32, x: f64, choices: &str| {
+        format!(r#"(symbol (lib_id "L:Two") (at {x} 50.8 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Two") {choices})"#)
+    };
+    let text = format!(
+        r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+        (lib_symbols (symbol "L:Two" (property "Reference" "U") (property "Value" "Two")
+          (symbol "Two_0_1" {}) (symbol "Two_1_1" {}) (symbol "Two_2_1" {}))) {} {})"#,
+        pin(5.08, "C", 9),
+        pin(0.0, "I", 1),
+        pin(0.0, "J", 2),
+        // Unit 1 also lists a choice for pin 2, which only unit 2 draws: KiCad ignores it.
+        unit(1, 50.8, r#"(pin "9" (alternate "ALT_1")) (pin "2" (alternate "ALT_1"))"#),
+        unit(2, 101.6, r#"(pin "9" (alternate "ALT_2")) (pin "1" (alternate "ALT_1")) (pin "2" (alternate "ALT_2"))"#),
+    );
+    let imported = import(&text, "Two").unwrap();
+    let project = &imported.project;
+    assert_eq!(function(project, "U1", "1"), ("I".into(), Input));
+    assert_eq!(function(project, "U1", "2"), ("ALT_2".into(), Bidirectional));
+    assert_eq!(function(project, "U1", "9"), ("ALT_1".into(), Output));
+    let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
+    assert_eq!(notes, ["function of U1 pin 9 that differs between its units taken from the first"]);
+}
+
+/// A placed unit chooses only among the functions its own drawing of a pin declares, by name and
+/// type, though the terminal holds every unit's.
+#[test]
+fn a_unit_chooses_among_the_functions_its_own_pin_declares() {
+    use crate::schematic::ElectricalType::{Input, Output};
+    let pin = |alternate: &str| format!(r#"(pin input line (at -5.08 0 0) (length 2.54) (name "I") (number "1") {alternate})"#);
+    let text = |first: &str, second: &str, unit: u32| {
+        format!(
+            r#"(kicad_sch (version 20250114) (uuid "aaaaaaaa-0000-4000-8000-000000000000")
+            (lib_symbols (symbol "L:Two" (property "Reference" "U") (property "Value" "Two")
+              (symbol "Two_1_1" {}) (symbol "Two_2_1" {})))
+            (symbol (lib_id "L:Two") (at 50.8 50.8 0) (unit {unit}) (property "Reference" "U1") (property "Value" "Two") (pin "1" (alternate "ALT"))))"#,
+            pin(first),
+            pin(second)
+        )
+    };
+    let (output, passive) = (r#"(alternate "ALT" output line)"#, r#"(alternate "ALT" passive line)"#);
+    for (first, second, unit, expected, left_out) in [
+        (output, "", 1, ("ALT", Output), false),
+        // Unit 2 doesn't declare it, so KiCad keeps the pin's own function.
+        (output, "", 2, ("I", Input), false),
+        // The terminal holds unit 1's; unit 2's has another type.
+        (output, passive, 1, ("ALT", Output), false),
+        (output, passive, 2, ("I", Input), true),
+        ("", output, 2, ("ALT", Output), false),
+    ] {
+        let imported = import(&text(first, second, unit), "Two").unwrap();
+        let (name, kind) = function(&imported.project, "U1", "1");
+        assert_eq!((name.as_str(), kind), expected, "{first} / {second}, unit {unit}");
+        let reported = imported.report.notes().any(|(note, _)| note == "alternate function `ALT` chosen for U1 pin 1 left out");
+        assert_eq!(reported, left_out, "{:?}", imported.report);
+    }
 }
