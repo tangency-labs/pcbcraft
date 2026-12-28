@@ -345,12 +345,9 @@ fn moved_git_records_keep_their_identity_across_folders_and_restart() {
     }
 }
 
-/// I3 No arbitration, I4 Progress (step 3 removal retry): two deferred cached Git libraries that
-/// each validate alone and dispute each other both stay unavailable without changing the catalog
-/// generation; removing one clears the retry gate so the surviving library restores on the next
-/// poll.
+/// A deferred tie picks the earlier ID. Removing it frees the other snapshot on the next poll.
 #[test]
-fn offline_restore_retries_after_removing_a_deferred_peer() {
+fn offline_restore_retries_after_removing_the_winner() {
     let mut manager = Sources::default();
     let mut session = Session::default();
     let ctx = egui::Context::default();
@@ -368,16 +365,16 @@ fn offline_restore_retries_after_removing_a_deferred_peer() {
         source.extend_git_history(Default::default()).unwrap();
         manager.deferred.insert(id.into(), Arc::new(source));
     }
-    let generation = session.libraries().generation();
     manager.poll(&mut session, &ctx);
-    assert_eq!(manager.deferred.len(), 2);
-    assert!(manager.statuses["first"].contains("Conflicting"));
-    manager.remove("second", &mut session);
-    assert_eq!(session.libraries().generation(), generation);
+    assert_eq!(manager.deferred.len(), 1);
+    assert_eq!(manager.statuses["first"], "Available");
+    assert!(manager.statuses["second"].contains("Conflicting"));
+    assert_eq!(session.libraries().search("first", Some(Kind::Symbol)).len(), 1);
+    manager.remove("first", &mut session);
     manager.poll(&mut session, &ctx);
     assert!(manager.deferred.is_empty());
-    assert_eq!(manager.statuses["first"], "Available");
-    assert_eq!(session.libraries().search("first", Some(Kind::Symbol)).len(), 1);
+    assert_eq!(manager.statuses["second"], "Available");
+    assert_eq!(session.libraries().search("second", Some(Kind::Symbol)).len(), 1);
 }
 
 /// I5 Joint load: a cached dependent that did not load on its own restores once its cached

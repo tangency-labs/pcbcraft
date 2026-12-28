@@ -76,6 +76,22 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::multiple_net_names::Anchor> for Navigation {
+    /// Select the power symbol or the label that brings the name; an object ID that does not parse
+    /// still centres on the anchor.
+    fn from(anchor: &erc::multiple_net_names::Anchor) -> Self {
+        let selection = match anchor.kind {
+            erc::multiple_net_names::AnchorKind::Power => Selection::one_symbol(anchor.object.clone()),
+            erc::multiple_net_names::AnchorKind::GlobalLabel | erc::multiple_net_names::AnchorKind::LocalLabel => anchor
+                .object
+                .strip_prefix("net-label-")
+                .and_then(|id| id.parse::<u64>().ok())
+                .map_or_else(Selection::default, Selection::one_net_label),
+        };
+        Self { sheet: anchor.sheet, selection, at: anchor.at }
+    }
+}
+
 impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
@@ -330,6 +346,9 @@ fn rule_label(rule: &str) -> &'static str {
         erc::multiply_driven::RULE_ID => "Net has conflicting drivers",
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
+        erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
+        erc::multiple_net_names::RULE_ID => "Net has more than one name",
+        erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -429,9 +448,24 @@ impl<'a> Rows<'a> {
                 let summary = format!("{severity} · {} · {} · {} endpoints · {reason}", finding.cell, finding.net, finding.total_members);
                 row("pin conflict".into(), summary, position.into_iter().collect(), finding.rule)
             }
+            Finding::CapacitorPolarity(finding) => {
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
             Finding::VoltageRating(finding) => {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
                 row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
+            Finding::MultipleNetNames(finding) => {
+                let label = finding.names.join(" / ");
+                let summary = format!("{label} · {} ({})", rule_label(finding.rule), finding.severity);
+                row(label, summary, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
+            }
+            Finding::MissingPull(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} open-collector/emitter pin(s) without a pull resistor (warning)", finding.total_open_pins);
+                let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
             }
         }
     }
@@ -496,9 +530,26 @@ impl<'a> Rows<'a> {
         if let Some(check) = report.multiply_driven() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultiplyDriven(found.clone()))));
         }
+        if let Some(check) = report.multiple_net_names() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultipleNetNames(found.clone()))));
+        }
+        if let Some(check) = report.missing_pull() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MissingPull(found.clone()))));
+        }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
             rows.extend(ratings.not_checked.iter().map(|part| Row {
+                target: None,
+                label: part.reference.clone(),
+                summary: part.message.clone(),
+                positions: part.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
+        if let Some(polarity) = report.capacitor_polarity() {
+            rows.extend(polarity.findings.iter().map(|found| self.open(&found.key, None, &Finding::CapacitorPolarity(found.clone()))));
+            rows.extend(polarity.not_checked.iter().map(|part| Row {
                 target: None,
                 label: part.reference.clone(),
                 summary: part.message.clone(),
@@ -586,6 +637,7 @@ impl PcbApp {
         let no_connect = current_report.and_then(|report| report.no_connect());
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
+        let polarity = current_report.and_then(|report| report.capacitor_polarity());
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -643,13 +695,21 @@ impl PcbApp {
                         let (within, over) = (ratings.total_within_limit, ratings.total_findings);
                         ui.label(format!("Voltage ratings: {within} within limit · {over} over · {not_checked} not checked"));
                     }
+                    let unchecked_polarity = polarity.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = polarity.filter(|r| r.total_not_checked > 0 || r.total_findings > 0) {
+                        ui.label(format!(
+                            "Capacitor polarity: {} reversed · {unchecked_polarity} not checked ({} shown)",
+                            report.total_findings,
+                            report.not_checked.len()
+                        ));
+                    }
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
                     if waived + stale > 0 {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + waived + stale == 0 {
+                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -674,7 +734,10 @@ impl PcbApp {
                     + conflicts.map_or(0, |report| report.findings.len())
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
-                    + ratings.map_or(0, |report| report.findings.len());
+                    + polarity.map_or(0, |report| report.findings.len())
+                    + ran.multiple_net_names().map_or(0, |report| report.findings.len())
+                    + ratings.map_or(0, |report| report.findings.len())
+                    + ran.missing_pull().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {

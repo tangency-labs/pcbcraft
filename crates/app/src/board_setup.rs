@@ -463,7 +463,7 @@ impl PcbApp {
                                 }
                             }
                             if let Some(classes) = &mut edit.classes {
-                                class_actions = Some(classes.show(ui, valid, None));
+                                class_actions = Some(classes.show(ui, valid, None, &self.board_appearance));
                             }
                         }
                     }

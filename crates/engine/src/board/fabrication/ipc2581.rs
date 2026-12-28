@@ -27,9 +27,9 @@ use crate::{
     board::{
         Footprint,
         assembly::{self, BomRow, Tables},
-        definition::{FootprintDefinition, GraphicPurpose, Key, PadShape},
+        definition::{FootprintDefinition, GraphicPurpose, Key, PadShape, RectPad},
         materials::{Construction, Material, MaterialRef},
-        origin::Frame,
+        origin::{Frame, OriginRecord},
         setup::{BoardSetup, CopperRole, LayerPurpose, Side, Stratum, ThicknessBasis},
         slot::ResolvedPlatedSlot,
         via_protection::ViaProtection,
@@ -58,11 +58,14 @@ const NO_TIME: &str = "1970-01-01T00:00:00Z";
 /// Half the side of the square that stands for a package without any outline or pads.
 const EMPTY_PACKAGE_NM: i64 = 50_000;
 
-/// One generated file, the findings for content it renames or leaves out, and its counts.
+/// One generated file, its recorded coordinate origin, the findings for content it renames or
+/// leaves out, and its counts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Export {
     /// The XML file, named `<project>-<board>.xml`, with the variant's name before the extension.
     pub file: Output,
+    /// Canonical coordinate origin recorded for this export.
+    pub origin: OriginRecord,
     pub findings: Vec<Value>,
     /// Written layers, components, packages, nets, holes and BOM lines.
     pub counts: Value,
@@ -448,10 +451,13 @@ struct Component<'a> {
     package: usize,
 }
 
-/// One footprint definition as the format's package.
+/// One footprint definition as the format's package, with the pads its placements carry.
 struct Package<'a> {
     name: String,
     definition: &'a FootprintDefinition,
+    /// The definition's pads in order, each replaced by the placement's board-local pad
+    /// properties when it has them.
+    pads: Vec<&'a RectPad>,
 }
 
 /// Names and lookups shared by the sections of one file.
@@ -480,6 +486,8 @@ impl BoardView<'_> {
     fn ipc2581(self, variant: Option<&assembly::variants::Variant>) -> Result<Export, CommandError> {
         let project = self.project();
         assembly::unsynchronized(project)?;
+        // The drill layers below cross the whole board, so they cannot hold a blind or buried hole.
+        self.require_through_vias("IPC-2581 export").map_err(CommandError::Unavailable)?;
         let mut plots = Vec::new();
         let fabrication = self.plotted_fabrication(Selection::default(), variant, Some(&mut plots)).map_err(CommandError::Unavailable)?;
         let frame = fabrication.origin.frame();
@@ -600,7 +608,12 @@ impl BoardView<'_> {
         sheet.left_out(&plots, &mut findings);
         let counts = json!({"layers":surfaces.len() + dielectrics.len() + 1,"components":sheet.components.len(),"packages":sheet.packages.len(),
             "nets":logical,"holes":holes,"bom_lines":bom_lines});
-        Ok(Export { file: Output { name: format!("{stem}.xml"), contents: xml.text }, findings, counts })
+        Ok(Export {
+            file: Output { name: format!("{stem}.xml"), contents: xml.text },
+            origin: fabrication.origin.record().map_err(CommandError::Unavailable)?,
+            findings,
+            counts,
+        })
     }
 
     /// The board material as one outline with its cut-outs, in output coordinates.
@@ -697,10 +710,15 @@ impl<'a> Sheet<'a> {
             let written = names.allocate(reference, "Part");
             renamed(findings, "reference", reference, &written);
             self.references.insert(reference.to_owned(), written.clone());
-            let package = *packages.entry((&definition.library, &definition.id, definition.revision)).or_insert_with(|| {
-                let name = package_names.allocate(&definition.name, "Package");
-                renamed(findings, "package", &definition.name, &name);
-                self.packages.push(Package { name, definition });
+            // A part whose pads were changed on the board gets a package of its own, so its pins
+            // describe the copper it is placed on; the others share one per definition revision.
+            let own = (!placement.pad_overrides.is_empty()).then_some(reference);
+            let package = *packages.entry((&definition.library, &definition.id, definition.revision, own)).or_insert_with(|| {
+                let wanted = own.map_or_else(|| definition.name.clone(), |reference| format!("{} ({reference})", definition.name));
+                let name = package_names.allocate(&wanted, "Package");
+                renamed(findings, "package", &wanted, &name);
+                let pads = definition.pads.iter().map(|pad| placement.pad_overrides.get(&pad.number).unwrap_or(pad)).collect();
+                self.packages.push(Package { name, definition, pads });
                 self.packages.len() - 1
             });
             self.components.push(Component { reference: written, placement, package });
@@ -752,7 +770,7 @@ impl<'a> Sheet<'a> {
             let quantity = line.iter().filter(|row| row.fitted).count().to_string();
             let mut attributes = vec![("OEMDesignNumberRef", number.clone()), ("quantity", quantity)];
             if let Some(component) = placed.get(&first.ordinal) {
-                attributes.push(("pinCount", self.packages[component.package].definition.pads.len().to_string()));
+                attributes.push(("pinCount", self.packages[component.package].pads.len().to_string()));
             }
             attributes.push(("category", "ELECTRICAL".into()));
             if !cell("Description").is_empty() {
@@ -1009,9 +1027,9 @@ impl<'a> Sheet<'a> {
     fn components(&self, xml: &mut Xml, numbers: &PartNumbers<'_>) {
         for component in &self.components {
             let (placement, package) = (component.placement, &self.packages[component.package]);
-            let mount = if package.definition.pads.is_empty() {
+            let mount = if package.pads.is_empty() {
                 "OTHER"
-            } else if package.definition.pads.iter().any(|pad| pad.drill_nm.is_some() || pad.plated_slot.is_some()) {
+            } else if package.pads.iter().any(|pad| pad.drill_nm.is_some() || pad.plated_slot.is_some()) {
                 "THMT"
             } else {
                 "SMT"
@@ -1281,7 +1299,7 @@ impl Package<'_> {
     /// Write the footprint as a package in its own axes, Y up: its body outline and its pins. Pin
     /// one is the pad the footprint's orientation names, else a pad numbered 1 or A1.
     fn write(&self, xml: &mut Xml) {
-        let pads = &self.definition.pads;
+        let pads = &self.pads;
         let mut names = Names::default();
         let numbers: Vec<_> = pads.iter().map(|pad| names.allocate(&pad.number, "Pad")).collect();
         let authored = self.definition.orientation.as_ref().and_then(|orientation| orientation.pin_1.as_deref());
@@ -1344,7 +1362,7 @@ impl Package<'_> {
         };
         let mut points = drawn(GraphicPurpose::Fabrication).or_else(|| drawn(GraphicPurpose::Courtyard)).unwrap_or_else(|| {
             let mut bounds = [-EMPTY_PACKAGE_NM, -EMPTY_PACKAGE_NM, EMPTY_PACKAGE_NM, EMPTY_PACKAGE_NM];
-            for (index, pad) in self.definition.pads.iter().enumerate() {
+            for (index, pad) in self.pads.iter().enumerate() {
                 let reach = (pad.width_nm as f64).hypot(pad.height_nm as f64);
                 let (sin, cos) = f64::from(pad.rotation).to_radians().sin_cos();
                 let (w, h) = (pad.width_nm as f64 / 2., pad.height_nm as f64 / 2.);
@@ -1378,7 +1396,7 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let variant = project.selected_variant(params)?;
         self.pour_missing_fill(view, Selection::default())?;
-        let Export { file, findings, counts } = view.ipc2581(variant)?;
-        Ok(json!({"revision":self.revision(),"ipc2581":{"board":target.board,"files":[file],"counts":counts,"findings":findings}}))
+        let Export { file, origin, findings, counts } = view.ipc2581(variant)?;
+        Ok(json!({"revision":self.revision(),"ipc2581":{"board":target.board,"origin":origin,"files":[file],"counts":counts,"findings":findings}}))
     }
 }

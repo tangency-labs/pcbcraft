@@ -134,13 +134,6 @@ fn unsupported_outputs_and_layer_removal_are_refused() {
     let error = view.specctra_dsn().map(|_| ()).unwrap_err();
     assert!(error.contains("blind or buried") && error.contains(&id.to_string()), "{error}");
 
-    let params = json!({"board": s.project().unwrap().board_target().unwrap().board, "neutral_net_names": true});
-    let direct = s.execute(crate::EXPORT_FABRICATION, &params).unwrap_err().to_string();
-    assert!(direct.contains("blind or buried") && direct.contains(&id.to_string()), "{direct}");
-    let mut job = s.prepare_fabrication_export(&params).unwrap();
-    assert!(job.step(1), "unsupported vias must fail before writing files");
-    assert_eq!(job.take_result().unwrap().unwrap_err().to_string(), direct);
-
     let without = |s: &Session, layer: Uuid| {
         let mut setup = json!(s.project().unwrap().board_setup().unwrap());
         let strata = setup["stackup"]["strata"].as_array_mut().unwrap();

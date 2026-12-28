@@ -3,7 +3,7 @@
 //! connection and command search run through it, and so does command search in the browser,
 //! which has no connection.
 
-use pcbcraft_engine::{APPLY_FOOTPRINT_REVISION, Session, error_codes::ErrorCode};
+use pcbcraft_engine::{Session, error_codes::ErrorCode, is_footprint_revision};
 use pcbcraft_mcp::{Failure, live::Editor};
 use serde_json::Value;
 
@@ -53,7 +53,7 @@ impl LiveEditor<'_> {
     /// the library item deletion and pin remap reviews let their own command act on their dialog.
     fn modal_blocker(&self, command: &str) -> Option<crate::dialog_report::Blocker> {
         #[cfg(not(target_arch = "wasm32"))]
-        if command == crate::kicad_import_ui::CLOSE_REPORT {
+        if command == crate::kicad_import_ui::CLOSE_REPORT || command == crate::easyeda_import_ui::CLOSE_REPORT {
             return None;
         }
         if command == "file.abandon" {
@@ -82,7 +82,7 @@ impl LiveEditor<'_> {
             return Some((reason.into(), None));
         }
         // Footprint apply is a PCB command, not a member of the `library.*` family.
-        if command == APPLY_FOOTPRINT_REVISION && (app.library_sources.mutating() || app.library_sources.installing()) {
+        if is_footprint_revision(command) && (app.library_sources.mutating() || app.library_sources.installing()) {
             return Some(("Finish the current library folder operation before changing its sources or editors".into(), None));
         }
         if app.library_editors.publisher.busy()
@@ -96,7 +96,7 @@ impl LiveEditor<'_> {
         if let Some(blocker) = self.modal_blocker(command) {
             return Some((blocker.message(command), Some(blocker)));
         }
-        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_panel") {
+        if app.parts.is_modal() && !matches!(command, "window.set_catalog_mode" | "window.set_catalog_query" | "window.set_panel") {
             return Some((format!("Close the Parts Catalog or switch it to compact mode before running `{command}`"), None));
         }
         if pcbcraft_engine::replaces_project(command) && app.files.dirty(&app.session) {
@@ -134,8 +134,8 @@ impl Editor for LiveEditor<'_> {
     }
 
     /// Hold commands while an inline edit, dialog, file operation or project close owns the editor, as the
-    /// GUI disables its controls. Catalog mode/panel commands can use its own modal controls,
-    /// including closing the catalog through the same panel command that opened it.
+    /// GUI disables its controls. Catalog mode, search text and panel commands can use its own
+    /// modal controls, including closing the catalog through the same panel command that opened it.
     /// New Project waits for unsaved changes to be saved or
     /// discarded in the editor, which is where the GUI asks.
     fn refusal(&self, command: &str) -> Option<String> {

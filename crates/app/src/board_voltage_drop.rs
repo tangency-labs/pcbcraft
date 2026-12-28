@@ -133,13 +133,14 @@ struct Draft {
     source: Option<PadAddress>,
     loads: Vec<Load>,
     rise: String,
+    supply: String,
     budget: String,
 }
 
 impl Draft {
     /// A positive temperature-rise trial is visible and editable; never choose a pad or current.
     fn new(opening: Opening, prepared: Preparation) -> Self {
-        Self { opening, prepared, source: None, loads: vec![], rise: "10 K".into(), budget: String::new() }
+        Self { opening, prepared, source: None, loads: vec![], rise: "10 K".into(), supply: String::new(), budget: String::new() }
     }
 
     /// After an edit re-check the full accepted pad binding and net against the original seed.
@@ -179,6 +180,10 @@ impl Draft {
             "board":self.opening.board.board, "target":context.net.target, "source":source,
             "loads":loads, "temperature_rise":input(Quantity::Temperature, &self.rise, "Trial rise", true)?,
         });
+        if !self.supply.trim().is_empty() {
+            let supply = Quantity::Voltage.parse(&self.supply).map_err(|error| format!("Source voltage: {error}"))?;
+            params["source_voltage"] = json!({"value": supply.value(), "unit": supply.unit()});
+        }
         if !self.budget.trim().is_empty() {
             params["max_drop"] = input(Quantity::Voltage, &self.budget, "Drop limit", true)?;
         }
@@ -217,8 +222,13 @@ struct Volts {
 impl Volts {
     /// A malformed, negative, or nonfinite solver quantity cannot appear as a measured result.
     fn value(&self) -> Option<f64> {
+        self.signed().filter(|number| *number >= 0.)
+    }
+
+    /// A negative rail or a drop exceeding the supply can give a negative pin voltage.
+    fn signed(&self) -> Option<f64> {
         let number: f64 = self.value.parse().ok()?;
-        (self.unit == "V" && number.is_finite() && number >= 0.).then_some(number)
+        (self.unit == "V" && number.is_finite()).then_some(number)
     }
 }
 
@@ -229,6 +239,15 @@ struct DropBounds {
 }
 
 impl DropBounds {
+    fn sink_range(self) -> Result<Range, String> {
+        let low = self.pessimistic.signed().ok_or("Invalid pessimistic sink voltage.")?;
+        let high = self.optimistic.signed().ok_or("Invalid optimistic sink voltage.")?;
+        if high < low {
+            return Err("The analysis returned reversed sink voltages.".into());
+        }
+        Ok(Range { low, high })
+    }
+
     fn runs(self) -> Result<(f64, f64), String> {
         let thick = self.optimistic.value().ok_or("Invalid optimistic voltage drop.")?;
         let thin = self.pessimistic.value().ok_or("Invalid pessimistic voltage drop.")?;
@@ -265,6 +284,9 @@ impl Range {
 
 /// Keep sub-millivolt estimates readable while leaving enough significant figures for comparison.
 fn voltage(value: f64) -> String {
+    if value < 0. {
+        return format!("-{}", voltage(-value));
+    }
     if value == 0. {
         return "0 V".into();
     }
@@ -500,6 +522,14 @@ enum Status {
 struct LoadWire {
     target: PadAddress,
     drop_v: DropBounds,
+    sink_voltage_v: Option<DropBounds>,
+}
+
+#[derive(Debug)]
+struct LoadRow {
+    pad: PadAddress,
+    drop: Range,
+    sink: Option<Range>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -510,7 +540,22 @@ struct EdgeWire {
 }
 
 #[derive(Debug, Deserialize)]
+struct Island {
+    #[serde(default)]
+    source: bool,
+    pins: Vec<String>,
+    objects: Vec<Uuid>,
+}
+
+/// Match the numbered legend to the board without changing selection or layer colors.
+fn island_color(index: usize) -> egui::Color32 {
+    egui::ecolor::Hsva::new((0.9 + index as f32 * 0.618_034).fract(), 0.8, 1., 1.).into()
+}
+
+#[derive(Debug, Deserialize)]
 struct WireReport {
+    #[serde(default)]
+    islands: Vec<Island>,
     version: u8,
     board: BoardTarget,
     net: Net,
@@ -544,12 +589,13 @@ struct ObjectRow {
 
 #[derive(Debug)]
 struct Report {
+    islands: Vec<Island>,
     revision: u64,
     status: Status,
     reasons: Vec<String>,
     budget: Option<f64>,
     uniform_plating_scenarios_only: bool,
-    loads: Vec<(PadAddress, Range)>,
+    loads: Vec<LoadRow>,
     vias: Vec<ViaRow>,
     vias_omitted: usize,
     objects: Vec<ObjectRow>,
@@ -573,12 +619,20 @@ impl Report {
             return Err("The voltage-drop result does not match this trial.".into());
         }
         let budget = report.max_drop.as_ref().map(|value| value.value().ok_or("Invalid reported drop limit.")).transpose()?;
-        let loads = report.loads.into_iter().map(|row| Ok((row.target, row.drop_v.range()?))).collect::<Result<_, String>>()?;
+        let loads = report
+            .loads
+            .into_iter()
+            .map(|row| {
+                let sink = row.sink_voltage_v.map(DropBounds::sink_range).transpose()?;
+                Ok(LoadRow { pad: row.target, drop: row.drop_v.range()?, sink })
+            })
+            .collect::<Result<_, String>>()?;
         let vias = report.vias.into_iter().map(ViaRow::parse).collect::<Result<Vec<_>, String>>()?;
         let objects = object_rows(report.edges, report.edges_omitted != 0)?;
         Ok(Self {
             revision,
             status: report.status,
+            islands: report.islands,
             reasons: report.reasons,
             budget,
             uniform_plating_scenarios_only: report.uniform_plating_scenarios_only,
@@ -695,6 +749,83 @@ impl TrackRows<'_> {
 }
 
 impl Card {
+    /// Never project a previous opening's or revision's connectivity onto live copper.
+    fn current_islands(&self, board: BoardTarget, root: u64, revision: u64) -> &[Island] {
+        if self.open
+            && self.draft.as_ref().is_some_and(|draft| draft.opening == Opening { board, root })
+            && let Some(report) = &self.report
+            && report.status == Status::Unsupported
+            && report.revision == revision
+        {
+            &report.islands
+        } else {
+            &[]
+        }
+    }
+
+    /// Draw on the owning Layout pane only, using its camera and visibility filters.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn paint_islands(
+        &self,
+        p: &egui::Painter,
+        rect: Rect,
+        camera: &crate::canvas_camera::Camera,
+        board: BoardView<'_>,
+        hidden: &BTreeSet<String>,
+        root: u64,
+        revision: u64,
+    ) {
+        let islands = self.current_islands(board.target, root, revision);
+        if islands.is_empty() {
+            return;
+        }
+        let mut objects = BTreeMap::new();
+        let mut pins = BTreeMap::new();
+        let mut owners = BTreeSet::new();
+        for (index, island) in islands.iter().enumerate() {
+            let color = island_color(index);
+            objects.extend(island.objects.iter().map(|id| (*id, color)));
+            for pin in &island.pins {
+                if let Some((owner, number)) = pin.split_once(':') {
+                    owners.insert(owner.to_owned());
+                    pins.insert((owner, number), color);
+                }
+            }
+        }
+        // The Layout trial context excludes boards with arcs and nets with zones.
+        for track in board.tracks() {
+            if let Some(&color) = objects.get(&track.id)
+                && !hidden.contains(&track.layer.to_string())
+            {
+                p.line_segment([camera.screen(track.start, rect), camera.screen(track.end, rect)], (4., color));
+            }
+        }
+        let visible_copper: Vec<_> = board
+            .layers()
+            .iter()
+            .filter(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden.contains(&layer.id.to_string()))
+            .map(|layer| layer.id)
+            .collect();
+        if !visible_copper.is_empty() {
+            for via in board.vias() {
+                if let Some(&color) = objects.get(&via.id)
+                    && visible_copper.iter().any(|&layer| via.reaches(layer))
+                {
+                    p.circle_stroke(camera.screen(via.at, rect), 6., (3., color));
+                }
+            }
+        }
+        for footprint in board.footprints_for_ids(&owners) {
+            for pad in &footprint.pads {
+                if let Some(&color) = pins.get(&(footprint.id.as_str(), pad.number.as_str()))
+                    && crate::board_canvas::pad_visible(pad, board, hidden)
+                {
+                    p.circle_stroke(camera.screen(pad.center, rect), 10., (3., color));
+                }
+            }
+        }
+    }
+
     /// Discard the whole trial when its physical board or opening changes.
     fn retain(&mut self, opening: Opening) {
         if self.draft.as_ref().is_some_and(|draft| draft.opening != opening) {
@@ -893,6 +1024,8 @@ fn fields(ui: &mut Ui, draft: &mut Draft, picker: &mut Picker, scope: &str) -> b
         changed = true;
     }
     changed |= properties::named_text(ui, "Trial rise (K)", &mut draft.rise, format!("{scope}:rise")).changed();
+    changed |= properties::named_text(ui, "Source (V)", &mut draft.supply, format!("{scope}:supply")).changed();
+    ui.label(shell::dim("Blank uses the net's DC working voltage, if set."));
     changed |= properties::named_text(ui, "Limit (V)", &mut draft.budget, format!("{scope}:budget")).changed();
     ui.label(shell::dim("Enter a trial current for each chosen load (for example, 300 mA). Trial rise is an assumption, not a prediction. The drop limit is optional."));
     changed
@@ -977,6 +1110,21 @@ fn results(
         for reason in &report.reasons {
             ui.label(reason);
         }
+        if !report.islands.is_empty() {
+            ui.strong(format!("Islands: {}", report.islands.len()));
+            pager(ui, page, report.islands.len(), scope);
+            for (index, island) in report.islands.iter().enumerate().skip(*page * PAGE).take(PAGE) {
+                let source = if island.source { " (source)" } else { "" };
+                let label = format!("Island {}{source} · {} pin(s) · {} object(s)", index + 1, island.pins.len(), island.objects.len());
+                ui.colored_label(island_color(index), label).on_hover_ui(|ui| {
+                    for pin in &island.pins {
+                        if let Some((footprint, pad)) = pin.split_once(':') {
+                            ui.label(draft.pad_label(&PadAddress { footprint: footprint.into(), pad: pad.into() }));
+                        }
+                    }
+                });
+            }
+        }
         return None;
     }
     ui.strong("Load drop");
@@ -987,10 +1135,11 @@ fn results(
         Some(_) => ui.label(shell::dim(format!("Trial drop limit: {}", draft.budget.trim()))),
         None => ui.label(shell::dim("No drop limit set.")),
     };
-    for ((pad, range), load) in report.loads.iter().zip(&draft.loads) {
+    for (row, load) in report.loads.iter().zip(&draft.loads) {
         let current = Quantity::Current.parse(&load.current).map_or_else(|_| load.current.clone(), |value| value.display());
-        ui.label(format!("{} · {}: {}", draft.pad_label(pad), current, range.label()));
-        let assessment = range.assessment(report.budget, report.uniform_plating_scenarios_only);
+        let sink = row.sink.map_or_else(String::new, |range| format!(" · Pin: {}", range.label()));
+        ui.label(format!("{} · {}: {}{sink}", draft.pad_label(&row.pad), current, row.drop.label()));
+        let assessment = row.drop.assessment(report.budget, report.uniform_plating_scenarios_only);
         if !assessment.is_empty() {
             ui.label(shell::dim(assessment));
         }

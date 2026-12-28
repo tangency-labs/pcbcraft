@@ -9,7 +9,7 @@
 use crate::{
     CommandError, Project, Session,
     board::{
-        drc::{Kind, Measure, Violation},
+        drc::{Kind, Measure, Origin, Violation},
         geometry::Contour,
         view::{BoardView, FootprintView, PadView},
     },
@@ -45,6 +45,23 @@ pub struct Tie {
     /// The longest allowed distance; the project's default when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_distance_nm: Option<i64>,
+}
+
+/// Keep each capacitor on the net it serves when `pins` of `part` trade places on the schematic:
+/// a tied pin becomes the pin its net moved to. Pins stay sorted; other ties stay shared.
+pub(crate) fn follow_pins(ties: &mut std::sync::Arc<Decoupling>, part: u64, pins: &BTreeMap<String, String>) {
+    let moves = |tie: &Tie| tie.part == part && tie.pins.iter().any(|pin| pins.contains_key(pin));
+    if !ties.ties.iter().any(moves) {
+        return;
+    }
+    for tie in std::sync::Arc::make_mut(ties).ties.iter_mut().filter(|tie| moves(tie)) {
+        for pin in &mut tie.pins {
+            if let Some(to) = pins.get(pin) {
+                pin.clone_from(to);
+            }
+        }
+        tie.pins.sort();
+    }
 }
 
 /// All ties of a project and the limit of those without their own.
@@ -498,8 +515,10 @@ impl<'a> BoardView<'a> {
         for tie in &self.project().decoupling.ties {
             let (Some(row), Some(Placed { view: footprint, .. })) = (self.measure(tie, &placed), placed.get(&tie.capacitor)) else { continue };
             let name = &row.capacitor_reference;
-            let mut push =
-                |kind, message, at, items, measure| found.push(Violation { kind, message, at, items, clearance: None, nets: Vec::new(), measure });
+            let origin = if row.default_limit { Origin::Project } else { Origin::Tie };
+            let mut push = |kind, message, at, items, measure| {
+                found.push(Violation { origin, kind, message, at, items, clearance: None, nets: Vec::new(), measure });
+            };
             let own = || vec![footprint.id.clone()];
             // A part that is not placed yet gives no finding, also for its missing pins.
             if !row.missing_pins.is_empty() && !matches!(row.state, State::NotPlaced) {

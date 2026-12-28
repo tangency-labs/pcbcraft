@@ -9,6 +9,7 @@ use std::io::Read as _;
 mod circular;
 mod hole_tolerance;
 mod outline_arcs;
+mod panels;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {
@@ -2699,7 +2700,8 @@ fn neutral_net_names_change_only_object_net_values() {
     let manifest = embedded_manifest(&archive);
     assert_eq!(report["fabrication"]["manifest"], manifest);
     assert_eq!(manifest["neutral_net_names"], true);
-    assert_eq!(manifest.as_object().unwrap().len(), 3);
+    assert_eq!(manifest["origin_record"], json!(view(&s).placement_origin().unwrap().record().unwrap()));
+    assert_eq!(manifest.as_object().unwrap().len(), 4);
     assert_eq!(zip::ZipArchive::new(std::io::Cursor::new(archive.bytes())).unwrap().len(), design.len() + 1);
     let default = s.export_fabrication_archive(&json!({"board":board})).unwrap();
     assert!(embedded_manifest(&default).get("neutral_net_names").is_none());
@@ -2901,7 +2903,9 @@ fn direct_fabrication_exporters_and_saved_recipe_enforce_neutral_net_names_contr
     let recipe_false = s.export_fabrication(&json!({"board":board,"recipe":RECIPE,"neutral_net_names":false})).unwrap();
     assert_eq!(recipe_false, recipe_omitted);
     let archive_false = s.export_fabrication_archive(&json!({"board":board,"recipe":RECIPE,"neutral_net_names":false})).unwrap();
-    assert_eq!(archive_false.bytes(), &zip_selection(&recipe_omitted, true).unwrap()[..]);
+    let mut expected_manifest = Manifest::from_outputs(&recipe_omitted, true);
+    expected_manifest.origin_record = Some(view(&s).placement_origin().unwrap().record().unwrap());
+    assert_eq!(archive_false.bytes(), Archive::with_manifest(&recipe_omitted, &expected_manifest).unwrap().bytes());
     assert_unchanged(&s);
 }
 
@@ -2936,6 +2940,12 @@ fn fabrication_export_job_steps_incrementally_and_matches_sync_execute() {
     assert!(steps > 4, "expected multi-step incremental execution, got {steps}");
     let report = job.take_result().expect("completed job must yield result").unwrap();
     assert_eq!(report, expected);
+
+    let zip_params = json!({"board":board,"neutral_net_names":true,"format":"zip"});
+    let expected_zip = s.execute(EXPORT_FABRICATION, &zip_params).unwrap()["fabrication"].clone();
+    let mut zip_job = s.prepare_fabrication_export(&zip_params).unwrap();
+    while !zip_job.step(64) {}
+    assert_eq!(zip_job.take_result().expect("completed zip job must yield result").unwrap(), expected_zip);
 }
 
 /// A board update can split the intended nets while leaving a plated bridge. Pads retain
@@ -3105,7 +3115,7 @@ fn aperture_exports_preserve_revision_storage_and_history() {
             "drill_chart": direct.drill_chart,
             "drill_census": direct.drill_census,
             "outline": direct.outline,
-            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "files": records},
+            "manifest": {"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": direct.origin.record().unwrap(), "files": records},
         })
     );
     assert_eq!(s.revision(), revision);
@@ -3794,6 +3804,7 @@ fn drill_chart_counts_equal_the_drill_file_census() {
             .iter()
             .map(|&(plating, tool, diameter_nm, size, count)| DrillChartRow {
                 plating,
+                layers: None,
                 tool,
                 diameter_nm,
                 size_mm: size.into(),
@@ -3835,6 +3846,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
         [
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 3_200_000,
                 size_mm: "3.200".into(),
@@ -3843,6 +3855,7 @@ fn diameters_that_round_to_one_tool_size_share_one_tool() {
             },
             DrillChartRow {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 3_201_000,
                 size_mm: "3.201".into(),
@@ -3929,7 +3942,10 @@ fn embedded_manifest_matches_every_generated_member() {
     assert!(!read_gerber(&outputs, TOP_COPPER).rounded_flashes.is_empty(), "the archive fixture exercises macros");
     assert_eq!(outputs, session.export_fabrication(&json!({})).unwrap());
     let capture = session.export_fabrication_archive(&json!({})).unwrap();
-    assert_eq!(capture.bytes(), zip(&outputs).unwrap());
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let mut expected_manifest = Manifest::from_outputs(&outputs, false);
+    expected_manifest.origin_record = Some(expected_origin);
+    assert_eq!(capture.bytes(), Archive::with_manifest(&outputs, &expected_manifest).unwrap().bytes());
     assert_eq!(capture, session.export_fabrication_archive(&json!({})).unwrap());
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(capture.bytes())).unwrap();
     let names: Vec<_> = archive.file_names().map(|name| name.unwrap().into_owned()).collect();
@@ -3951,7 +3967,10 @@ fn embedded_manifest_matches_every_generated_member() {
         } else {
             assert_eq!(entry.name().unwrap(), "manifest.json");
             assert_eq!(bytes.last(), Some(&b'\n'));
-            assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), json!({"generator_version": env!("CARGO_PKG_VERSION"), "files": records}));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap(),
+                json!({"generator_version": env!("CARGO_PKG_VERSION"), "origin_record": expected_origin, "files": records})
+            );
         }
     }
 }
@@ -4126,7 +4145,9 @@ fn fabrication_apply_and_execute_share_validation() {
     assert_eq!(s.inspect(), before);
 }
 
+mod archive_reply;
 mod connectivity;
+mod span_drills;
 mod test_netlist;
 pub(super) mod zone_pours;
 
@@ -4509,10 +4530,16 @@ fn configured_archive_is_built_once_and_reviewed_as_saved() {
     let files = s.export_fabrication(&json!({"configuration": configuration})).unwrap();
     let plain = s.export_fabrication_archive(&json!({"configuration": configuration})).unwrap();
     assert_eq!(archive_builds() - before, 4);
-    assert_eq!(plain.bytes(), &zip_selection(&files, true).unwrap()[..]);
+    let expected_origin = view(&s).placement_origin().unwrap().record().unwrap();
+    let mut expected_plain = Manifest::from_outputs(&files, true);
+    expected_plain.origin_record = Some(expected_origin);
+    assert_eq!(plain.bytes(), Archive::with_manifest(&files, &expected_plain).unwrap().bytes());
     assert!(!review::Package::read(plain.bytes()).unwrap().layers.iter().any(|layer| layer.name.contains("Assembly")));
-    // The default export is the legacy archive, byte for byte.
-    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), &zip(&s.export_fabrication(&json!({})).unwrap()).unwrap()[..]);
+    // The default export carries the same manifest and deterministic bytes.
+    let default_files = s.export_fabrication(&json!({})).unwrap();
+    let mut expected_default = Manifest::from_outputs(&default_files, false);
+    expected_default.origin_record = Some(expected_origin);
+    assert_eq!(s.export_fabrication_archive(&json!({})).unwrap().bytes(), Archive::with_manifest(&default_files, &expected_default).unwrap().bytes());
 }
 
 /// A saved output recipe with assembly layers stamps `.CreationDate` and `.ProjectId` onto its
@@ -4695,7 +4722,8 @@ fn recipe_drill_setting_covers_the_non_plated_drill_file() {
     assert_eq!(zip.len(), files.len() + 1);
     let member =
         |name: &str, contents: &str| json!({"name":name,"size_bytes":contents.len(),"sha256":format!("{:x}", Sha256::digest(contents.as_bytes()))});
-    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"files":files});
+    let expected_origin = view(&session).placement_origin().unwrap().record().unwrap();
+    let manifest = |files: Vec<Value>| json!({"generator_version":env!("CARGO_PKG_VERSION"),"selected_outputs":true,"origin_record":expected_origin,"files":files});
     let (mut reported_members, mut archived_members) = (Vec::new(), Vec::new());
     for (index, file) in files.iter().enumerate() {
         let name = file["name"].as_str().unwrap();
@@ -5030,6 +5058,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
     let expected_entries = vec![
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 1,
             diameter_nm: 300_000,
             diameter_mm: "0.300".into(),
@@ -5038,6 +5067,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -5046,6 +5076,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 2_000_000,
             diameter_mm: "2.000".into(),
@@ -5054,6 +5085,7 @@ fn drill_census_matches_board_counts_for_plated_and_non_plated_holes() {
         },
         DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 2,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5131,6 +5163,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_pth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::Plated,
+            layers: None,
             tool: 2,
             diameter_nm: 1_000_000,
             diameter_mm: "1.000".into(),
@@ -5158,6 +5191,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         dropped_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5175,6 +5209,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         missing_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5198,6 +5233,7 @@ fn drill_census_flags_mismatch_when_hook_drops_one_hole() {
         extra_npth.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 3_200_000,
             diameter_mm: "3.200".into(),
@@ -5513,6 +5549,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         vec![
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 600_000,
                 diameter_mm: "0.600".into(),
@@ -5521,6 +5558,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::Plated,
+                layers: None,
                 tool: 2,
                 diameter_nm: 1_000_000,
                 diameter_mm: "1.000".into(),
@@ -5529,6 +5567,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
             },
             DrillCensusEntry {
                 plating: DrillPlating::NonPlated,
+                layers: None,
                 tool: 1,
                 diameter_nm: 1_200_000,
                 diameter_mm: "1.200".into(),
@@ -5557,6 +5596,7 @@ fn drill_census_counts_plated_and_non_plated_routed_slots() {
         dropped_slot.mismatches,
         vec![DrillCensusEntry {
             plating: DrillPlating::NonPlated,
+            layers: None,
             tool: 1,
             diameter_nm: 1_200_000,
             diameter_mm: "1.200".into(),

@@ -1,9 +1,9 @@
 //! Portable, sheet-scoped Simulation settings, independent of solver results.
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use crate::{
     CommandError, Project, Session,
-    schematic::{Point, source::VoltageSource},
+    schematic::{Point, Terminal, source::VoltageSource},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -195,6 +195,54 @@ impl Configuration {
 }
 
 pub(crate) type Configurations = BTreeMap<Uuid, Configuration>;
+
+/// Move probes on a renumbered pin with it: the leader and every reading that names a terminal in
+/// `terminals` name the terminal it became. Other probes, and setups without one, stay shared.
+/// A longer pin number can outgrow the size limit, so the caller validates the setups.
+pub(crate) fn follow_terminals(setups: &mut Arc<Configurations>, terminals: &BTreeMap<Terminal, Terminal>) {
+    let moved = |pin: &Pin| {
+        let from = Terminal::parse(&json!({"symbol": pin.symbol, "terminal": pin.number}))?;
+        terminals.get(&from).map(|to| Pin { symbol: pin.symbol.clone(), number: to.number().to_owned() })
+    };
+    let point = |point: &VoltagePoint| match point {
+        VoltagePoint::Pin(pin) => moved(pin).map(VoltagePoint::Pin),
+        VoltagePoint::Wire(_) => None,
+    };
+    let probe = |probe: &Probe| {
+        let anchor = match &probe.anchor {
+            Anchor::Pin(pin) => moved(pin).map(Anchor::Pin),
+            _ => None,
+        };
+        let reading = match &probe.reading {
+            Reading::PinCurrent(pin) => moved(pin).map(Reading::PinCurrent),
+            Reading::VoltageAt(at) => point(at).map(Reading::VoltageAt),
+            Reading::Differential(a, b) => {
+                let (to_a, to_b) = (point(a), point(b));
+                (to_a.is_some() || to_b.is_some())
+                    .then(|| Reading::Differential(to_a.unwrap_or_else(|| a.clone()), to_b.unwrap_or_else(|| b.clone())))
+            }
+            _ => None,
+        };
+        (anchor.is_some() || reading.is_some()).then(|| Probe {
+            anchor: anchor.unwrap_or_else(|| probe.anchor.clone()),
+            reading: reading.unwrap_or_else(|| probe.reading.clone()),
+            label_at: probe.label_at,
+        })
+    };
+    let changes: Vec<_> = setups
+        .iter()
+        .flat_map(|(sheet, setup)| setup.probes.iter().enumerate().filter_map(|(index, old)| Some((*sheet, index, probe(old)?))))
+        .collect();
+    if changes.is_empty() {
+        return;
+    }
+    let setups = Arc::make_mut(setups);
+    for (sheet, index, probe) in changes {
+        if let Some(slot) = setups.get_mut(&sheet).and_then(|setup| setup.probes.get_mut(index)) {
+            *slot = probe;
+        }
+    }
+}
 
 impl Project {
     /// Return the stored configuration for this sheet projection, if one was authored.

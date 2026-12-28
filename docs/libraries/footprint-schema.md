@@ -393,6 +393,15 @@ override. The whole edit validates and commits as one transaction. Physical prin
 appearance requires a native footprint definition. The legacy marker's editor
 annotation retains its earlier offset-only behavior.
 
+`pcb.set_footprint_reference_settings` takes the board target, a `footprints`
+list, `expected_revision` and a `set` object, a `reset` list or both. It writes
+the same `reference_text` fields on every listed placement, except `text`, and
+never the offset. `height_nm` and `stroke_width_nm` are set separately; the
+stored `size` pair takes the other value from the placement. The whole edit
+validates and commits as one transaction, and a refusal names each placement
+that cannot take the result. See
+[Edit the reference text of several footprints](../pcb/bulk-reference-text.md).
+
 ## Placement output conventions
 
 The Base [placement file](../manufacturing/bom-and-placement.md) writes one row
@@ -528,9 +537,11 @@ other fields or project state.
   outline, including both ends; the board annular-ring rule checks the minimum
   remaining margin. Loading accepts any positive ring around a circular drill;
   `library.check` warns about plated drill or slot rings below 0.050 mm, rings
-  around non-plated holes below 0.150 mm and resolved paste apertures with an
-  area ratio of 0.66 or less. Through-hole pads have no default paste aperture;
-  explicit paste shapes or windowed paste openings on either side are measured.
+  around non-plated holes below 0.150 mm, resolved paste apertures with an area
+  ratio of 0.66 or less, missing or non-enclosing courtyards, silkscreen over
+  mounting lands and missing pin-1 markers. Through-hole pads have no default
+  paste aperture; explicit paste shapes or windowed paste openings on either
+  side are measured. These checks do not change the saved format.
 - Drawing extents after tessellation stay within definition bounds. Lines have
   distinct endpoints, rectangles have ordered corners, and polyline segments
   have distinct consecutive points. Text is nonblank and control-free.

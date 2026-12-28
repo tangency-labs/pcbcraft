@@ -90,12 +90,18 @@ impl Session {
             target,
         };
         let neutral = params.get("neutral_net_names").and_then(Value::as_bool) == Some(true);
+        let stem = content.as_ref().map_or(snapshot.name.as_str(), |c| c.file_stem.as_str());
+        let zip_name = super::wants_archive(params).then(|| super::archive_name(stem));
         let variant_params = serde_json::json!({"variant": params["variant"]});
         let writer = Box::pin(async move {
             let view = snapshot.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
             let selection = Selection::output_setup(content.as_ref());
             let variant = snapshot.selected_variant(&variant_params)?;
-            Ok(Captured::inline(view, selection, variant, neutral).await?.report())
+            let captured = Captured::inline(view, selection, variant, neutral).await?;
+            match zip_name {
+                Some(name) => super::archive_reply(name, &captured.into_archive()?, super::MAX_ARCHIVE_REPLY_BYTES),
+                None => Ok(captured.report()),
+            }
         });
         Ok(FabricationExportJob { source, writer: Some(writer), completed: 0, result: None })
     }
