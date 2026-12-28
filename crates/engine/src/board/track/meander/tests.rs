@@ -266,3 +266,43 @@ fn capacity_is_the_most_the_segment_holds_at_full_height() {
     short.end.x_nm = 1_500_000;
     assert!(capacity(&short).unwrap_err().contains("one bump needs at least"));
 }
+
+/// A cap gets the most some bump count adds up to it. On a 4 mm segment holding three bumps of
+/// 0.45 to 0.6 mm, 0.9 mm falls between one and two bumps and gets one full-height bump; as the
+/// cap grows the result never falls, never passes the cap, and plans in both layouts (#2100).
+#[test]
+fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
+    let mut base = spec(0);
+    (base.end.x_nm, base.spacing_nm, base.amplitude_max_nm) = (4_000_000, 100_000, 600_000);
+    let (least, one) = (bump_gain(450_000., 150_000.), bump_gain(600_000., 150_000.).floor() as i64);
+    assert_eq!(at_most(&base, 900_000).unwrap(), one);
+    // Below one bump of the minimum amplitude the cap comes back for `plan` to refuse.
+    assert_eq!(at_most(&base, 500_000).unwrap(), 500_000);
+    let most = capacity(&base).unwrap();
+    for layout in [Layout::Spread, Layout::Packed] {
+        let mut previous = 0;
+        let mut cap = least.ceil() as i64 + 1;
+        while cap <= most + 500_000 {
+            let add = at_most(&base, cap).unwrap();
+            assert!(add <= cap && add >= previous, "{layout:?} cap {cap}: {add} after {previous}");
+            let mut at = base;
+            (at.add_nm, at.layout) = (add, layout);
+            let meander = plan(&at).unwrap_or_else(|error| panic!("{layout:?} cap {cap}, add {add}: {error}"));
+            assert!((meander.added_nm - add as f64).abs() <= 1., "{layout:?} cap {cap}");
+            previous = add;
+            cap += 7_919;
+        }
+        assert_eq!(previous, most, "{layout:?}: a cap past the capacity gets all of it");
+    }
+}
+
+/// When the point limit, not the segment's length, caps the bumps, the refusal names the limit.
+#[test]
+fn the_point_limit_is_named_when_it_caps_the_bumps() {
+    let mut few = spec(15_000_000);
+    few.max_points = 2 + 8 * 2;
+    let error = plan(&few).unwrap_err();
+    assert!(error.contains("a path holds at most 18 points, so at most 2 bumps"), "{error}");
+    let error = plan(&spec(60_000_000)).unwrap_err();
+    assert!(error.contains("the segment holds at most"), "{error}");
+}
