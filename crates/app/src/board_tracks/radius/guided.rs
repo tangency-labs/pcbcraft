@@ -530,6 +530,8 @@ mod tests {
     use super::*;
     use crate::editor_view::{EditorView, ViewId, Workspace};
 
+    /// Hover shows a tight-radius refusal without committing. Narrowing the track restores
+    /// a feasible preview, and resetting the tool clears the refusal after widening again.
     #[test]
     fn tight_radius_hover_shows_a_transient_refusal_without_clicking() {
         let mut s = pcbcraft_engine::Session::default();

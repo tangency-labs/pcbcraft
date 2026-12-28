@@ -158,6 +158,8 @@ pub struct Plan {
 }
 
 /// Construct a concentric route and select the two tangencies consistent with traversal.
+/// Before rounding, the nominal centerline radius may equal half the track width;
+/// smaller radii return [`CommandError::RadiusTooSmall`].
 /// Endpoints inside the offset circle are infeasible; an on-circle endpoint needs no lead.
 /// Coordinates are rounded only at the native boundary and checked within 1 nm radially.
 pub fn plan(circle: &Circle, spec: &Spec) -> Result<Plan, CommandError> {
@@ -279,7 +281,8 @@ pub fn pointer_pickup(circle: &Circle, spec: &Spec, pointer: Point) -> Result<Po
     project_pointer(circle.center, offset_radius(circle, spec)?, pointer)
 }
 
-/// Validate a width-aware offset before tangent construction or pointer projection.
+/// Validate the nominal centerline radius before rounding for tangents or pointer projection.
+/// Exactly half the track width is allowed; smaller radii return [`CommandError::RadiusTooSmall`].
 fn offset_radius(circle: &Circle, spec: &Spec) -> Result<f64, CommandError> {
     if !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&spec.width_nm) {
         return Err(invalid("Track width is outside the supported range."));

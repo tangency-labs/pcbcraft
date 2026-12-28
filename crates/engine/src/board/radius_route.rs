@@ -71,7 +71,9 @@ pub fn check_centerline_radius(width_nm: i64, radius_nm: f64) -> Result<(), Comm
     Ok(())
 }
 
-/// Construct native integer-nanometre copper. Center rounding changes the entered radius by
+/// Construct native integer-nanometre copper. The requested radius must be at least half
+/// the track width, rounded up to a whole nanometre. Smaller positive radii return
+/// [`CommandError::RadiusTooSmall`]. Center rounding changes the entered radius by
 /// at most 1 nm. Choose the nearest bounded endpoint satisfying the native 1 nm radial
 /// tolerance. Equal endpoints/full turns and undefined tangent/end directions are refused.
 pub fn geometry(spec: Spec, id: Uuid) -> Result<ArcTrack, CommandError> {
