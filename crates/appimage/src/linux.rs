@@ -1,7 +1,4 @@
-use backhand::{
-    FilesystemCompressor, FilesystemReader, FilesystemWriter, InnerNode, NodeHeader,
-    compression::{CompressionOptions, Compressor, Lz4},
-};
+use backhand::{FilesystemCompressor, FilesystemReader, FilesystemWriter, InnerNode, NodeHeader, compression::Compressor};
 use std::{
     error::Error,
     ffi::OsStr,
@@ -11,22 +8,37 @@ use std::{
         fs::{MetadataExt, PermissionsExt},
         process::ExitStatusExt,
     },
-    path::{Component, Path},
+    path::{Component, Path, PathBuf},
     process::Command,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 const MARKER: &[u8] = b"AI\x02";
+/// Desktop launchers such as AppImageLauncher start a copy of the runtime with the type marker
+/// cleared and name the image to open in this variable.
+const TARGET: &str = "TARGET_APPIMAGE";
 
-/// Package the supplied AppDir when run as a build tool, or unpack and launch our own payload.
+/// Package the supplied AppDir when run as a build tool, or unpack and launch the payload of
+/// this image. A runtime copy without the marker opens the image its launcher names instead.
 pub(super) fn run() -> Result<u8> {
-    let mut image = File::open("/proc/self/exe")?;
-    let mut header = [0u8; 64];
-    image.read_exact(&mut header)?;
-    let offset = payload_offset(&header)?;
-    let exe = std::env::current_exe()?;
+    let (mut image, mut header) = open("/proc/self/exe".as_ref())?;
+    let mut exe = std::env::current_exe()?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let target = std::env::var_os(TARGET).filter(|path| !path.is_empty()).map(PathBuf::from);
+    let mut own = true;
+    if let Some(target) = target
+        && header[8..11] != *MARKER
+    {
+        (image, header) = open(&target)?;
+        if header[8..11] != *MARKER {
+            return Err(format!("{TARGET} does not name an AppImage: {}", target.display()).into());
+        }
+        // The application gets the absolute path of the image file, as from a direct start.
+        exe = fs::canonicalize(&target)?;
+        own = false;
+    }
+    let offset = payload_offset(&header)?;
     if &header[8..11] == MARKER {
         match args.as_slice() {
             [arg] if arg == "--appimage-offset" => {
@@ -42,8 +54,8 @@ pub(super) fn run() -> Result<u8> {
                 }
                 Ok(0)
             }
-            [first, rest @ ..] if first == "--appimage-extract-and-run" => launch(image, offset, &exe, rest),
-            _ => launch(image, offset, &exe, &args),
+            [first, rest @ ..] if first == "--appimage-extract-and-run" => launch(image, offset, &exe, rest, own),
+            _ => launch(image, offset, &exe, &args, own),
         }
     } else if let [command, appdir, output] = args.as_slice()
         && command == "pack"
@@ -53,6 +65,14 @@ pub(super) fn run() -> Result<u8> {
     } else {
         Err("Usage: pcbcraft-appimage pack <AppDir> <output.AppImage>".into())
     }
+}
+
+/// Open a runtime or image and read its ELF header.
+fn open(path: &Path) -> Result<(File, [u8; 64])> {
+    let mut file = File::open(path)?;
+    let mut header = [0u8; 64];
+    file.read_exact(&mut header)?;
+    Ok((file, header))
 }
 
 /// A type 2 AppImage payload starts just after the ELF64 section table.
@@ -70,13 +90,15 @@ fn payload_offset(header: &[u8; 64]) -> Result<u64> {
 }
 
 /// Write the standard type 2 marker and append the compressed AppDir to a copy of the runtime.
+/// The payload uses zlib, the one method every SquashFS reader supports, so desktop integration
+/// tools can read the desktop entry and icon.
 fn pack(mut runtime: File, offset: u64, appdir: &Path, output: &Path) -> Result<()> {
     if !appdir.join("AppRun").is_file() {
         return Err("The AppDir must contain AppRun.".into());
     }
     let mut filesystem = FilesystemWriter::default();
     filesystem.set_root_mode(0o755);
-    filesystem.set_compressor(FilesystemCompressor::new(Compressor::Lz4, Some(CompressionOptions::Lz4(Lz4 { version: 1, flags: 0 })))?);
+    filesystem.set_compressor(FilesystemCompressor::new(Compressor::Gzip, None)?);
     add_entries(&mut filesystem, appdir, Path::new(""))?;
 
     let parent = output.parent().filter(|path| !path.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -141,16 +163,19 @@ fn unpack(image: File, offset: u64, into: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Keep the AppDir alive until the editor exits and identify the actual image inode to the updater.
-fn launch(image: File, offset: u64, exe: &Path, args: &[impl AsRef<OsStr>]) -> Result<u8> {
+/// Keep the AppDir alive until the editor exits. Identify the image inode to the updater only
+/// when the image runs as this program (`own`): Linux refuses writes to the file of a running
+/// program, and gives no such hold on an image that a launcher names.
+fn launch(image: File, offset: u64, exe: &Path, args: &[impl AsRef<OsStr>], own: bool) -> Result<u8> {
+    const INODE: &str = "PCBCRAFT_APPIMAGE_INODE";
     let metadata = image.metadata()?;
     let unpacked = tempfile::Builder::new().prefix("pcbcraft-appimage-").tempdir()?;
     unpack(image, offset, unpacked.path())?;
-    let status = Command::new(unpacked.path().join("AppRun"))
-        .args(args)
-        .env("APPIMAGE", exe)
-        .env("APPDIR", unpacked.path())
-        .env("PCBCRAFT_APPIMAGE_INODE", format!("{}:{}", metadata.dev(), metadata.ino()))
-        .status()?;
+    let mut command = Command::new(unpacked.path().join("AppRun"));
+    command.args(args).env("APPIMAGE", exe).env("APPDIR", unpacked.path()).env_remove(INODE);
+    if own {
+        command.env(INODE, format!("{}:{}", metadata.dev(), metadata.ino()));
+    }
+    let status = command.status()?;
     Ok(status.code().or_else(|| status.signal().map(|signal| 128 + signal)).and_then(|code| u8::try_from(code).ok()).unwrap_or(1))
 }

@@ -1,4 +1,4 @@
-"""Run the optional Mac CLI packaging path against simulated Apple tools."""
+"""Run the optional Mac CLI packaging path against simulated Apple tools, and stage the Linux AppDir."""
 
 from contextlib import redirect_stderr
 import io
@@ -49,3 +49,36 @@ spctl() { exit 1; }
                 else:
                     self.assertFalse(archive.exists())
                 self.assertEqual(bool(warnings.getvalue()), outcome not in ("adhoc", "accept"))
+
+
+class AppImageTests(unittest.TestCase):
+    def stage(self, tmp):
+        """Stage the Linux AppDir with the packer and the image runs replaced by recorders."""
+        package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["package_appimage"]
+        work = Path(tmp)
+        resources, artifacts, portable = work / "resources", work / "artifacts", work / "pcbcraft-1-linux-x86_64"
+        for folder in (resources, artifacts, portable):
+            folder.mkdir()
+        for program in ("pcbcraft", "pcbcraft-cli"):
+            (portable / program).touch()
+        stubs = dict(command=Mock(return_value="pcbcraft-cli 1\n"), dependency_notices=Mock(return_value=""), subprocess=Mock())
+        with patch.dict(package.__globals__, stubs):
+            package(work, artifacts, resources, portable, work / "pcbcraft-appimage", "1")
+        return work / "PCBcraft.AppDir", stubs["command"]
+
+    def test_appdir_carries_themed_icons_for_desktop_integration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdir, _ = self.stage(tmp)
+            icons = appdir / "usr/share/icons/hicolor"
+            # AppImageLauncher installs the menu icon from these folders, under the desktop entry's Icon= name.
+            self.assertIn("Icon=io.tangencylabs.pcbcraft\n", (appdir / "io.tangencylabs.pcbcraft.desktop").read_text(encoding="utf-8"))
+            self.assertEqual((icons / "256x256/apps/io.tangencylabs.pcbcraft.png").read_bytes(), (appdir / ".DirIcon").read_bytes())
+            self.assertTrue((icons / "scalable/apps/io.tangencylabs.pcbcraft.svg").is_file())
+
+    def test_packer_does_not_inherit_a_launcher_image_selector(self):
+        # The packer carries no type marker, so an inherited TARGET_APPIMAGE would start that image instead of packing.
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, TARGET_APPIMAGE="/other.AppImage"):
+            _, command = self.stage(tmp)
+        pack = command.call_args_list[0]
+        self.assertEqual(pack.args[1], "pack")
+        self.assertNotIn("TARGET_APPIMAGE", pack.kwargs["env"])
