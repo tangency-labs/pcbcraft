@@ -286,8 +286,12 @@ pub(super) fn join(pieces: &[&[Point]]) -> Vec<Point> {
 }
 
 /// `track` without its legs shorter than `least_nm` at the ends `(start, end)` names, keeping
-/// at least one leg; the fan at that end then joins the first longer leg's end.
+/// at least one leg; the fan at that end then joins the first longer leg's end. A track of
+/// fewer than three points comes back unchanged.
 fn without_stubs(track: &[Point], (start, end): (bool, bool), least_nm: f64) -> Vec<Point> {
+    if track.len() < 3 {
+        return track.to_vec();
+    }
     let (mut first, mut last) = (0, track.len() - 1);
     while start && last - first > 1 && geometry::distance(track[first], track[first + 1]) < least_nm {
         first += 1;
