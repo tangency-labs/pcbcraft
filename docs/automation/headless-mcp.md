@@ -827,8 +827,13 @@ another saved copy of the project:
 The copy is only read. The session's unsaved edits are part of the comparison,
 which lists added, removed and changed objects with their old and new values
 ([what is compared](../pcb/board-object-diff.md)). `limit` takes 0 to 256 changes, 256 by
-default, and `counts` is complete either way. A copy that cannot be opened returns
-`unavailable`; a project without this board returns `invalid_params`.
+default, and `counts` is complete either way. Pass `"electrical": true` to also
+include an `electrical` section with routed length and connectivity changes per
+matched net (off by default, so omitting it or passing `false` leaves the reply
+unchanged). A copy that cannot be opened returns `unavailable`; a project
+without this board returns `invalid_params`. When `electrical` is `true`, boards
+with arc tracks, via teardrops, unsupported post-machining or unresolved pad
+geometry also return `unavailable`.
 
 To compare the open board's **accepted schematic baseline** with the schematic
 and embedded footprints in a saved copy of this project, use:

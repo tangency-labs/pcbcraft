@@ -631,7 +631,7 @@ fn compare_board_descriptor() -> Value {
     json!({
         "id": COMPARE_BOARD,
         "title": "Compare Board",
-        "summary": "Compare the session's board, as it is now, with the same board in another saved copy of the project. `path` is the earlier copy, a project folder or .pc archive, which is only read. Reports added, removed and changed tracks, arcs, vias, teardrops, drawings, zone outlines and placements with their old and new values, matched by ID, and names other board data that differs in `also_changed`. `counts` is complete even when `truncated` says that rows were left out. Changes nothing. Edit-scope sessions only; read-only sessions refuse it, because it opens another project from disk.",
+        "summary": "Compare the session's board, as it is now, with the same board in another saved copy of the project. `path` is the earlier copy, a project folder or .pc archive, which is only read. Reports added, removed and changed tracks, arcs, vias, teardrops, drawings, zone outlines and placements with their old and new values, matched by ID, and names other board data that differs in `also_changed`. `counts` is complete even when `truncated` says that rows were left out. Pass `electrical: true` to also report routed length and connectivity changes per matched net in `electrical` (off by default). Changes nothing. Edit-scope sessions only; read-only sessions refuse it, because it opens another project from disk.",
         "params": {
             "type": "object",
             "properties": {
@@ -643,6 +643,11 @@ fn compare_board_descriptor() -> Value {
                 },
                 "board": {"type": "string", "format": "uuid", "description": "The board to compare; may be left out while a project has one board"},
                 "limit": {"type": "integer", "minimum": 0, "maximum": diff::MAX_REPORTED_CHANGES, "description": "Most changes to list, all 256 by default; 0 gives counts only"},
+                "electrical": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also report routed length and connectivity changes per matched net in `electrical` (off by default)",
+                },
             },
             "required": ["path"],
             "additionalProperties": false,
@@ -650,7 +655,26 @@ fn compare_board_descriptor() -> Value {
     })
 }
 
-/// Both comparisons use the same path and board constraints; design has fixed category limits.
+/// Map an electrical board-comparison failure to a coded MCP tool error.
+fn electrical_diff_failure(error: diff::electrical::ElectricalDiffError) -> Failure {
+    use diff::electrical::ElectricalDiffError;
+    let (code, message) = match error {
+        ElectricalDiffError::MissingBeforeBoard => {
+            (ErrorCode::InvalidParams, "The project at `path` does not have this board. Choose an earlier copy of the open project.")
+        }
+        ElectricalDiffError::MissingAfterBoard => (ErrorCode::Unavailable, "the requested board is absent from the after revision"),
+        ElectricalDiffError::UnsupportedArcs => (ErrorCode::Unavailable, "Electrical comparison does not support boards with arc tracks."),
+        ElectricalDiffError::UnsupportedTeardrops => (ErrorCode::Unavailable, "Electrical comparison does not support boards with via teardrops."),
+        ElectricalDiffError::UnsupportedPostMachining => {
+            (ErrorCode::Unavailable, "Electrical comparison does not support boards with unsupported post-machining.")
+        }
+        ElectricalDiffError::UnresolvedPadGeometry => (ErrorCode::Unavailable, "Electrical comparison could not resolve pad geometry on the board."),
+    };
+    Failure::new(code, message)
+}
+
+/// Both comparisons use the same path and board constraints; design has fixed category limits
+/// and does not include the board electrical comparison.
 fn compare_design_descriptor() -> Value {
     let mut descriptor = compare_board_descriptor();
     descriptor["id"] = json!(COMPARE_DESIGN);
@@ -661,6 +685,7 @@ fn compare_design_descriptor() -> Value {
     descriptor["params"]["required"] = json!([]);
     if let Some(properties) = descriptor["params"]["properties"].as_object_mut() {
         properties.remove("limit");
+        properties.remove("electrical");
         properties.insert("source".into(), json!({"type":"string","enum":["saved","outstanding"],"default":"saved"}));
         properties["path"]["description"] = json!("Absolute path of the selected project folder or archive");
     }
@@ -676,9 +701,8 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     }
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     let fields = params.as_object().ok_or_else(|| invalid(format!("`{command}` params must be an object")))?;
-    if let Some(key) =
-        fields.keys().find(|key| !matches!((command, key.as_str()), (_, "path" | "board") | (COMPARE_BOARD, "limit") | (COMPARE_DESIGN, "source")))
-    {
+    let known = |key: &str| matches!((command, key), (_, "path" | "board") | (COMPARE_BOARD, "limit" | "electrical") | (COMPARE_DESIGN, "source"));
+    if let Some(key) = fields.keys().find(|key| !known(key)) {
         return Err(invalid(format!("`{command}` has no parameter `{key}`")));
     }
     let outstanding = match fields.get("source") {
@@ -698,6 +722,10 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
             .and_then(|limit| usize::try_from(limit).ok())
             .filter(|limit| *limit <= diff::MAX_REPORTED_CHANGES)
             .ok_or_else(|| invalid(format!("`limit` must be a whole number from 0 to {}", diff::MAX_REPORTED_CHANGES)))?,
+    };
+    let electrical = match fields.get("electrical") {
+        None => false,
+        Some(electrical) => electrical.as_bool().ok_or_else(|| invalid("`electrical` must be a boolean".to_owned()))?,
     };
     let after = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
     let target = after.resolve_board(board).map_err(Failure::from)?;
@@ -726,7 +754,13 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
         error => Failure::new(ErrorCode::Unavailable, error.to_string()),
     })?;
     let report = serde_json::to_value(report).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
-    Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}))
+    let mut reply = json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report});
+    if electrical {
+        let electrical = diff::electrical::compare(&before, &after, target).map_err(electrical_diff_failure)?;
+        let electrical = serde_json::to_value(electrical).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
+        reply["electrical"] = electrical;
+    }
+    Ok(reply)
 }
 
 /// The host reader is unreachable outside edit scope, even with a valid path.
