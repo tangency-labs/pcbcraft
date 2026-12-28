@@ -113,6 +113,22 @@ fn step_filter_preserves_utf8_and_namespace_resets_at_both_sizes() {
     }
 }
 
+/// Different prefixes do not make duplicate expanded attribute names valid in dropped geometry.
+#[test]
+fn step_filter_checks_expanded_attributes_at_both_sizes() {
+    let session = fixture();
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let xml = export(setup, "2026-01-01T00:00:00Z").unwrap().xml;
+    for count in [0, 250_001] {
+        let geometry = "<Geometry/>".repeat(count);
+        let alias = r#"<x xmlns:a="urn:q" xmlns:b="urn:q" a:y="1" b:y="2"/>"#;
+        let bad = xml.replace("</Step>", &format!("{geometry}{alias}</Step>"));
+        assert!(matches!(import(setup, &bad, None), Err(CommandError::InvalidParams(message)) if message.contains("well-formed XML")));
+        let distinct = bad.replace("xmlns:b=\"urn:q\"", "xmlns:b=\"urn:r\"");
+        assert_eq!(&import(setup, &distinct, None).unwrap().setup, setup);
+    }
+}
+
 /// An oversized same-namespace board Step is streamed instead of retained; all stack inputs survive.
 #[test]
 fn large_unrelated_step_does_not_exhaust_the_stack_node_budget() {

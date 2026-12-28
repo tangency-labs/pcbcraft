@@ -18,7 +18,7 @@ use pcbcraft_engine::board::{
 use serde_json::json;
 
 /// Preserve exact stored nanometers when a rounded display string has not been edited.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Length {
     original: Option<i64>,
     initial: String,
@@ -43,7 +43,7 @@ impl Length {
 }
 
 /// Ply text fields retain partial input and exact unedited dimensions for the lifetime of a draft.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct PlyFields {
     resin: String,
     nominal: Length,
@@ -59,7 +59,7 @@ impl PlyFields {
 }
 
 /// A draft retains every material/construction field while exposing names and finished thickness.
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Candidate {
     setup: BoardSetup,
     names: Vec<String>,
@@ -415,7 +415,10 @@ impl PcbApp {
             classes.context_after_owned_command(source, project);
         }
         edit.error = None;
-        self.refresh_ipc_preview(edit);
+        // An unrelated rule save may renew an unchanged review, not approve unseen edits.
+        if edit.ipc_draft_matches() {
+            self.refresh_ipc_preview(edit);
+        }
         true
     }
 
@@ -427,6 +430,7 @@ impl PcbApp {
     /// Only this form's pending profile job blocks publication; abandoned jobs retain their slot.
     pub(super) fn board_setup_dialog(&mut self, ctx: &Context, mut edit: Box<Edit>) {
         if self.views.view(edit.source.view()).is_none() {
+            self.cancel_ipc_preview(&mut edit);
             return;
         }
         let valid = self.views.view(edit.source.view()).is_some_and(|v| v.accepts(edit.source, &self.session));
@@ -436,6 +440,7 @@ impl PcbApp {
             edit.reference.invalidate_review();
         }
         self.poll_setup_profile(&mut edit, valid);
+        let stale_ipc = edit.ipc_preview.is_some() && (!valid || !edit.ipc_review_current(&self.session));
         let can_apply = valid
             && edit.profile_ticket.is_none()
             && match edit.page {
@@ -446,7 +451,7 @@ impl PcbApp {
                     edit.material_edit.is_none()
                         && edit.classes.as_ref().is_some_and(|classes| classes.source() == edit.source && classes.can_apply())
                 }
-                _ => edit.material_edit.is_some() || !edit.ipc_preview_blocked(),
+                _ => edit.material_edit.is_some() || (!stale_ipc && edit.ipc_preview.as_ref().is_none_or(|p| p.can_apply)),
             };
         let profile_busy = self.board_profile_files.busy();
         let mut profile_action = None;
@@ -460,7 +465,7 @@ impl PcbApp {
         };
         let previous_page = edit.page;
         let mut class_actions = None;
-        let error = edit.error.clone();
+        let error = edit.error.clone().or_else(|| stale_ipc.then(|| "Refresh or discard the IPC-2581 preview on Profiles before applying.".into()));
         let mut page = edit.page;
         let action = pcbcraft_chrome::catalog::settings_form(
             ctx,
@@ -483,7 +488,7 @@ impl PcbApp {
                             let board = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)));
                             reference_action = edit.references(ui, board, valid);
                         }
-                        Page::Profiles => profile_action = edit.profiles(ui, profile_busy),
+                        Page::Profiles => profile_action = edit.profiles(ui, profile_busy, stale_ipc, valid),
                         Page::BoardDefaults => {
                             if edit.rules.is_none() && valid {
                                 edit.rules = self.session.snapshot().and_then(|project| {
@@ -559,6 +564,8 @@ impl PcbApp {
         }
         if let Some(action) = profile_action {
             self.start_setup_profile(ctx, &mut edit, action);
+            self.dialog = Dialog::BoardSetup(edit);
+            return;
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(action) = reference_action
@@ -584,22 +591,23 @@ impl PcbApp {
                 pcbcraft_engine::SET_BOARD_SETUP
             };
             let result = edit.candidate.value(edit.unit).and_then(|setup| {
-                let silkscreen = edit.silk_style()?;
-                let raw = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
-                let mut value = raw.clone();
-                if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
-                    value["stackup"]["layer_groups"] = json!([]);
-                }
-                let mut params = if command == pcbcraft_engine::SET_BOARD_SETUP { edit.reference_params()? } else { json!({}) };
-                if command == pcbcraft_engine::SET_BOARD_SETUP
-                    && silkscreen == edit.initial_silkscreen
-                    && let Some(preview) = edit.ipc_preview.as_ref().filter(|p| p.staged_setup == raw && p.reference_params == params)
-                {
+                let mut params = if let Some(preview) = &edit.ipc_preview {
+                    // Widgets can edit the draft in the same frame as the primary action.
+                    if !preview.can_apply || !edit.ipc_review_current(&self.session) {
+                        return Err("Refresh the IPC-2581 preview on Profiles before applying.".into());
+                    }
+                    let mut params = preview.replacement_params.clone();
                     params["plan_token"] = json!(preview.plan_token);
+                    params
                 } else {
-                    params["silkscreen"] = json!(silkscreen);
+                    let mut params = if command == pcbcraft_engine::SET_BOARD_SETUP { edit.reference_params()? } else { json!({}) };
+                    params["silkscreen"] = json!(edit.silk_style()?);
+                    params
+                };
+                params["setup"] = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
+                if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
+                    params["setup"]["stackup"]["layer_groups"] = json!([]);
                 }
-                params["setup"] = value;
                 Ok(params)
             });
             match result {

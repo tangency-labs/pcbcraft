@@ -104,7 +104,17 @@ impl Preflight {
                 return Err(invalid());
             }
             match event {
-                XmlEvent::StartElement { name, .. } => {
+                XmlEvent::StartElement { name, attributes, .. } => {
+                    // Prefix aliases can hide duplicate expanded names from the stream reader.
+                    // Check even inside a discarded Step; preflight caps this set at 128 entries.
+                    if attributes.len() > 1 {
+                        let mut names = std::collections::BTreeSet::new();
+                        for attr in &attributes {
+                            if !names.insert((&attr.name.namespace, &attr.name.local_name)) {
+                                return Err(invalid());
+                            }
+                        }
+                    }
                     if depth == 0 {
                         root_namespace.clone_from(&name.namespace);
                     }

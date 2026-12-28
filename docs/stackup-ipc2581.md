@@ -9,14 +9,19 @@ revision B or C. This is not a complete board importer or fabrication writer.
 warnings and transient material values (up to 50 shown). On desktop the review
 includes the reference changes Apply would send and names saved plane defaults
 removed with their layers. Choose **Apply board setup**, **Discard IPC-2581
-preview** or **Cancel**. A successful setup profile import replaces the draft;
-a failed preview refresh after a rule save also ends the preview.
+preview** or **Cancel**. A successful setup profile import replaces the draft.
+If you change the physical setup, Silkscreen or Reference planes after import,
+choose **Refresh IPC-2581 preview** on **Profiles** and review the updated result
+before applying. If refresh fails, the draft stays open but Apply remains blocked
+until you refresh successfully or discard the import.
 
 Apply or discard pending layer, stackup (including group) or material edits before
 importing or exporting. Import can replace an untouched IPC-2581 preview;
 **Export IPC-2581…** is disabled while a preview is staged. Export validates the
-board's applied setup before writing a new XML file without overwriting an
-existing file. Pending Silkscreen or Reference planes edits are not exported.
+board's applied setup. On desktop it writes a new XML file atomically without
+overwriting an existing file. On the web it starts a download; the browser
+handles saving and filename conflicts. Pending Silkscreen or Reference planes
+edits are not exported.
 
 The vocabulary and example-derived mapping do not establish conformance to the
 standard's text. Strict C-schema validation and qualification against external

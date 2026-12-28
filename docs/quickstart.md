@@ -874,8 +874,10 @@ a candidate, warnings, transient material properties and a setup review token.
 Review these before passing that exact candidate and token to `pcb.set_board_setup`;
 Cancel uses `pcb.cancel_board_setup_preview`. Unqualified external Dk/Df/Tg are
 reported, not stored. The Board setup **Profiles** page exposes the same
-preview-before-apply import and atomic applied-setup export actions for `.xml`/`.cvg`
-files. Apply or discard layer, stackup and material edits first. An untouched
+preview-before-apply import and applied-setup export actions for `.xml`/`.cvg`
+files. Desktop export creates a new file atomically without overwriting an existing
+file. Web export starts a download; the browser handles saving and filename conflicts.
+Apply or discard layer, stackup and material edits first. An untouched
 preview can be replaced by another import but blocks export. Strict schema and
 external-file qualification are not yet established. Read the
 [stackup exchange guide](stackup-ipc2581.md) for required dimensions and limits.

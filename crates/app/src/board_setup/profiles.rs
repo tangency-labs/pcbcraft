@@ -15,6 +15,7 @@ pub(super) enum ProfileAction {
     Export,
     ImportIpc2581,
     ExportIpc2581,
+    RefreshIpc2581,
     DiscardIpc2581,
 }
 
@@ -25,8 +26,12 @@ pub(super) const MAX_DISPLAYED_REPORTED_PROPERTIES: usize = 50;
 #[derive(Debug)]
 pub(super) struct IpcPreview {
     pub(super) plan_token: String,
+    // Keep the original import baseline separate: refreshing edits must not make them replaceable.
     pub(super) staged_setup: serde_json::Value,
-    pub(super) reference_params: serde_json::Value,
+    imported_pruning: usize,
+    imported_warning_count: usize,
+    reviewed_candidate: Option<Box<Candidate>>,
+    pub(super) replacement_params: serde_json::Value,
     pub(super) warnings: Vec<String>,
     pub(super) reported_properties: Vec<String>,
     pub(super) pruned_membership_count: usize,
@@ -129,12 +134,37 @@ impl Edit {
             None
         }
     }
-    /// True when an unapplicable IPC-2581 preview is still staged unmodified.
-    pub(super) fn ipc_preview_blocked(&self) -> bool {
+    /// Omit unchanged silkscreen just like the initial XML review; include explicit replacements
+    /// and binding reaffirmations in both a refreshed review and its token-bound Apply.
+    fn ipc_replacements(&self) -> Result<serde_json::Value, String> {
+        let mut params = self.reference_params()?;
+        let silk = self.silk_style()?;
+        if silk != self.initial_silkscreen {
+            params["silkscreen"] = json!(silk);
+        }
+        Ok(params)
+    }
+
+    /// Compare the draft fields directly rather than serializing the entire stack every frame.
+    /// A failed refresh leaves the import staged but without a reviewed candidate.
+    pub(super) fn ipc_draft_matches(&self) -> bool {
         self.ipc_preview.as_ref().is_some_and(|preview| {
-            !preview.can_apply && self.physical_draft_unchanged() && self.reference_params().as_ref().ok() == Some(&preview.reference_params)
+            self.material_edit.is_none()
+                && preview.reviewed_candidate.as_deref() == Some(&self.candidate)
+                && self.ipc_replacements().is_ok_and(|params| params == preview.replacement_params)
         })
     }
+
+    /// A revoked or replaced session token cannot advertise a usable review even at the same revision.
+    pub(super) fn ipc_review_current(&self, session: &pcbcraft_engine::Session) -> bool {
+        self.ipc_draft_matches()
+            && self
+                .ipc_preview
+                .as_ref()
+                .zip(session.board_setup_preview())
+                .is_some_and(|(preview, report)| report.plan_token.to_string() == preview.plan_token)
+    }
+
     /// Require every print dimension, naming blank or malformed fields without rounding untouched
     /// values. Preview, profile export and Apply share the same complete engine validation.
     pub(super) fn silk_style(&self) -> Result<Settings, String> {
@@ -156,7 +186,7 @@ impl Edit {
     /// The profile page shows editable identity, IPC-2581 stackup exchange controls, and a
     /// human-readable preview of the staged settings. File operations never mark the project
     /// saved or apply a pending draft.
-    pub(super) fn profiles(&mut self, ui: &mut Ui, busy: bool) -> Option<ProfileAction> {
+    pub(super) fn profiles(&mut self, ui: &mut Ui, busy: bool, stale_ipc: bool, valid: bool) -> Option<ProfileAction> {
         form::heading(ui, "Setup profiles");
         ui.label(
             "Profiles share stackup, embedded materials and silkscreen settings. Import stages the settings for review; Apply updates the board.",
@@ -218,51 +248,71 @@ impl Edit {
         if let Some(preview) = &self.ipc_preview {
             properties::section(ui, "IPC-2581 preview");
             form::card(ui, |ui| {
-                let strata = self.candidate.setup.stackup().strata.len();
-                let copper = strata.div_ceil(2);
-                form::field(ui, "Staged stackup", |ui| {
-                    ui.label(format!("{copper} copper layers ({strata} strata)"));
-                });
-                if !preview.can_apply {
-                    let reason = preview.refusal.as_deref().unwrap_or("This IPC-2581 stackup cannot be applied as staged.");
-                    form::field(ui, "Apply status", |ui| {
-                        ui.label(format!("Cannot apply as staged: {reason}"));
+                if stale_ipc {
+                    ui.label("This draft has no current IPC-2581 review.");
+                    let refresh = ui.add_enabled(
+                        !busy && valid && self.material_edit.is_none(),
+                        pcbcraft_chrome::catalog::button("Refresh IPC-2581 preview", false),
+                    );
+                    automation::publish(ui, &refresh, "board_setup:profiles:ipc2581:refresh");
+                    if refresh.clicked() {
+                        action = Some(ProfileAction::RefreshIpc2581);
+                    }
+                } else {
+                    let strata = self.candidate.setup.stackup().strata.len();
+                    let copper = strata.div_ceil(2);
+                    form::field(ui, "Staged stackup", |ui| {
+                        ui.label(format!("{copper} copper layers ({strata} strata)"));
                     });
-                }
-                if preview.affected_object_count > 0 {
-                    form::field(ui, "Affected objects", |ui| {
-                        let noun = if preview.affected_object_count == 1 { "board object is" } else { "board objects are" };
-                        ui.label(format!("{} {noun} affected by this stackup change.", preview.affected_object_count));
-                    });
-                }
-                if preview.pruned_membership_count > 0 {
-                    form::field(ui, "Group updates", |ui| {
-                        let noun = if preview.pruned_membership_count == 1 { "layer-group membership" } else { "layer-group memberships" };
-                        ui.label(format!("{} {noun} will be pruned on Apply.", preview.pruned_membership_count));
-                    });
-                }
-                if !preview.warnings.is_empty() {
-                    form::field(ui, "Warnings", |ui| {
-                        ui.vertical(|ui| {
-                            for warning in &preview.warnings {
-                                ui.label(warning);
-                            }
+                    if preview.replacement_params.get("reference_intent").is_some()
+                        || preview.replacement_params.get("review_reference_bindings").is_some()
+                    {
+                        ui.label("This review includes the pending Reference planes changes.");
+                    }
+                    if preview.replacement_params.get("silkscreen").is_some() {
+                        ui.label("This review includes the pending Silkscreen settings.");
+                    }
+                    if !preview.can_apply {
+                        let reason = preview.refusal.as_deref().unwrap_or("This IPC-2581 stackup cannot be applied as staged.");
+                        form::field(ui, "Apply status", |ui| {
+                            ui.label(format!("Cannot apply as staged: {reason}"));
                         });
-                    });
-                }
-                if !preview.reported_properties.is_empty() {
-                    form::field(ui, "Reported (not stored)", |ui| {
-                        ui.vertical(|ui| {
-                            for property in preview.reported_properties.iter().take(MAX_DISPLAYED_REPORTED_PROPERTIES) {
-                                ui.label(property);
-                            }
-                            if preview.reported_properties.len() > MAX_DISPLAYED_REPORTED_PROPERTIES {
-                                let remaining = preview.reported_properties.len() - MAX_DISPLAYED_REPORTED_PROPERTIES;
-                                let noun = if remaining == 1 { "property" } else { "properties" };
-                                ui.label(format!("… and {remaining} more reported {noun}."));
-                            }
+                    }
+                    if preview.affected_object_count > 0 {
+                        form::field(ui, "Affected objects", |ui| {
+                            let noun = if preview.affected_object_count == 1 { "board object is" } else { "board objects are" };
+                            ui.label(format!("{} {noun} affected by this stackup change.", preview.affected_object_count));
                         });
-                    });
+                    }
+                    if preview.pruned_membership_count > 0 {
+                        form::field(ui, "Group updates", |ui| {
+                            let noun = if preview.pruned_membership_count == 1 { "layer-group membership" } else { "layer-group memberships" };
+                            ui.label(format!("{} {noun} will be pruned on Apply.", preview.pruned_membership_count));
+                        });
+                    }
+                    if !preview.warnings.is_empty() {
+                        form::field(ui, "Warnings", |ui| {
+                            ui.vertical(|ui| {
+                                for warning in &preview.warnings {
+                                    ui.label(warning);
+                                }
+                            });
+                        });
+                    }
+                    if !preview.reported_properties.is_empty() {
+                        form::field(ui, "Reported (not stored)", |ui| {
+                            ui.vertical(|ui| {
+                                for property in preview.reported_properties.iter().take(MAX_DISPLAYED_REPORTED_PROPERTIES) {
+                                    ui.label(property);
+                                }
+                                if preview.reported_properties.len() > MAX_DISPLAYED_REPORTED_PROPERTIES {
+                                    let remaining = preview.reported_properties.len() - MAX_DISPLAYED_REPORTED_PROPERTIES;
+                                    let noun = if remaining == 1 { "property" } else { "properties" };
+                                    ui.label(format!("… and {remaining} more reported {noun}."));
+                                }
+                            });
+                        });
+                    }
                 }
                 let discard_ipc = ui.add_enabled(!busy, pcbcraft_chrome::catalog::button("Discard IPC-2581 preview", false));
                 automation::publish(ui, &discard_ipc, "board_setup:profiles:ipc2581:discard");
@@ -312,13 +362,16 @@ impl Edit {
         if let Some(notice) = &self.profile_notice {
             ui.label(notice);
         }
-        if let Some(notice) = &self.ipc_notice {
+        if !stale_ipc && let Some(notice) = &self.ipc_notice {
             ui.label(notice);
         }
         action
     }
 }
 
+/// Return pruned membership count, affected object count, Apply permission and refusal message.
+/// Missing lists count as zero. If permission is missing, allow only when there is no refusal
+/// message. A blocked review without a message gets a generic reason; otherwise it stays absent.
 pub(super) fn parse_board_setup_preview(board_preview: Option<&serde_json::Value>) -> (usize, usize, bool, Option<String>) {
     let changes = board_preview.and_then(|p| p.get("changes"));
     let pruned_membership_count = changes
@@ -334,6 +387,7 @@ pub(super) fn parse_board_setup_preview(board_preview: Option<&serde_json::Value
     (pruned_membership_count, affected_object_count, can_apply, refusal)
 }
 
+/// Invite adoption only for an applicable review; otherwise direct the user to the refusal or Discard.
 fn ipc_preview_notice(can_apply: bool) -> &'static str {
     if can_apply {
         "IPC-2581 stackup staged for review. Click Apply board setup to adopt."
@@ -343,8 +397,9 @@ fn ipc_preview_notice(can_apply: bool) -> &'static str {
 }
 
 impl PcbApp {
-    /// Cancel any session-held IPC-2581 setup preview token owned by this form.
-    pub(super) fn cancel_ipc_preview(&mut self, edit: &mut Edit) {
+    /// Revoke only this form's IPC-2581 review when the dialog or its native host closes,
+    /// or when the user discards or replaces the import.
+    pub(crate) fn cancel_ipc_preview(&mut self, edit: &mut Edit) {
         if let Some(preview) = edit.ipc_preview.take() {
             let _ = self.session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": preview.plan_token}));
         }
@@ -365,55 +420,54 @@ impl PcbApp {
         }
     }
 
-    /// Re-preview with the same reference parameters as Apply, both on initial import with
-    /// replacement intent and after an owned Board defaults or Net classes save.
+    /// Review the current draft, not the imported baseline. A failed refresh revokes only our
+    /// token and keeps the import staged so it cannot fall through to ordinary, tokenless Apply.
     pub(super) fn refresh_ipc_preview(&mut self, edit: &mut Edit) {
-        let Some(previous) = edit.ipc_preview.take() else {
-            return;
-        };
-        let mut setup_value = previous.staged_setup.clone();
-        if setup_value.get("stackup").and_then(|s| s.get("layer_groups")).is_none()
-            && let Some(stackup) = setup_value.get_mut("stackup").and_then(serde_json::Value::as_object_mut)
-        {
-            stackup.insert("layer_groups".into(), json!([]));
+        let Some(mut preview) = edit.ipc_preview.take() else { return };
+        let result = self.review_ipc_draft(edit, &mut preview);
+        if let Err(error) = result {
+            let _ = self.session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": preview.plan_token}));
+            preview.can_apply = false;
+            preview.reviewed_candidate = None;
+            edit.ipc_notice = None;
+            edit.error = Some(error);
+        } else {
+            edit.ipc_notice = Some(ipc_preview_notice(preview.can_apply).into());
+            edit.error = preview.refusal.clone();
         }
-        let mut params = previous.reference_params.clone();
-        params["setup"] = setup_value;
+        edit.ipc_preview = Some(preview);
+    }
+
+    /// Rebuild the exact setup and replacements for Apply. Keep import evidence separate from
+    /// the current board-dependent warnings and counts, which can change with the draft.
+    fn review_ipc_draft(&mut self, edit: &Edit, preview: &mut IpcPreview) -> Result<(), String> {
+        let setup = edit.candidate.value(edit.unit)?;
+        let replacement_params = edit.ipc_replacements()?;
+        let mut params = replacement_params.clone();
+        params["setup"] = serde_json::to_value(&setup).map_err(|e| e.to_string())?;
+        let unchanged = params["setup"] == preview.staged_setup;
+        if setup.stackup().layer_groups.is_empty() {
+            params["setup"]["stackup"]["layer_groups"] = json!([]);
+        }
         params["expected_revision"] = json!(edit.source.revision);
         params["resolve_existing_footprints"] = json!(edit.populated);
         if let Some(board) = edit.board {
             params["board"] = json!(board.board);
         }
-        match self.session.execute(pcbcraft_engine::PREVIEW_BOARD_SETUP, &params) {
-            Ok(reply) => {
-                let board_preview = reply.get("board_setup_preview");
-                if let Some(plan_token) = board_preview.and_then(|p| p.get("plan_token")).and_then(serde_json::Value::as_str).map(str::to_owned) {
-                    let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
-                    let pruned_membership_count = previous.pruned_membership_count.max(pruned_membership_count);
-                    edit.ipc_notice = Some(ipc_preview_notice(can_apply).into());
-                    edit.error = refusal.clone();
-                    edit.ipc_preview = Some(IpcPreview {
-                        plan_token,
-                        staged_setup: previous.staged_setup,
-                        reference_params: previous.reference_params,
-                        warnings: previous.warnings,
-                        reported_properties: previous.reported_properties,
-                        pruned_membership_count,
-                        can_apply,
-                        refusal,
-                        affected_object_count,
-                    });
-                } else {
-                    edit.ipc_notice = None;
-                    edit.error = Some("IPC-2581 preview could not be refreshed; preview again.".into());
-                }
-            }
-            Err(error) => {
-                let _ = self.session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": previous.plan_token}));
-                edit.ipc_notice = None;
-                edit.error = Some(error.to_string());
-            }
-        }
+        let reply = self.session.execute(pcbcraft_engine::PREVIEW_BOARD_SETUP, &params).map_err(|e| e.to_string())?;
+        let board_preview = &reply["board_setup_preview"];
+        preview.plan_token = board_preview["plan_token"].as_str().ok_or("IPC-2581 preview did not return a plan token.")?.to_owned();
+        let (pruned, affected, can_apply, refusal) = parse_board_setup_preview(Some(board_preview));
+        preview.reviewed_candidate = Some(Box::new(edit.candidate.clone()));
+        preview.replacement_params = replacement_params;
+        preview.pruned_membership_count = if unchanged { preview.imported_pruning.max(pruned) } else { pruned };
+        preview.affected_object_count = affected;
+        preview.can_apply = can_apply;
+        preview.refusal = refusal;
+        preview.warnings.truncate(preview.imported_warning_count);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.warn_removed_defaults(edit, &mut preview.warnings);
+        Ok(())
     }
 
     /// A completion belongs only to the exact form ticket and captured view/revision. Closing,
@@ -491,16 +545,7 @@ impl PcbApp {
                                     .unwrap_or_default();
                                 let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
                                 edit.candidate = Candidate::new(setup, edit.unit);
-                                let reference_params = match edit.reference_params() {
-                                    Ok(params) => params,
-                                    Err(error) => {
-                                        let _ = self.session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": plan_token}));
-                                        edit.ipc_preview = None;
-                                        edit.error = Some(error);
-                                        return;
-                                    }
-                                };
-                                let review_references = reference_params != json!({});
+                                let imported_warning_count = warnings.len();
                                 #[cfg(not(target_arch = "wasm32"))]
                                 let warnings = {
                                     let mut warnings = warnings;
@@ -512,7 +557,10 @@ impl PcbApp {
                                 edit.ipc_preview = Some(IpcPreview {
                                     plan_token,
                                     staged_setup: setup_value,
-                                    reference_params,
+                                    imported_warning_count,
+                                    imported_pruning: pruned_membership_count,
+                                    reviewed_candidate: Some(Box::new(edit.candidate.clone())),
+                                    replacement_params: json!({}),
                                     warnings,
                                     reported_properties,
                                     pruned_membership_count,
@@ -523,7 +571,7 @@ impl PcbApp {
                                 edit.locked.clear();
                                 edit.material_edit = None;
                                 edit.profile_notice = None;
-                                if review_references {
+                                if !edit.ipc_review_current(&self.session) {
                                     self.refresh_ipc_preview(edit);
                                 }
                             }
@@ -638,6 +686,7 @@ impl PcbApp {
                     Err(error) => edit.error = Some(error),
                 }
             }
+            ProfileAction::RefreshIpc2581 => self.refresh_ipc_preview(edit),
             ProfileAction::DiscardIpc2581 => {
                 self.cancel_ipc_preview(edit);
                 if let Some(board) = self.session.project().and_then(|project| edit.board.and_then(|target| project.board_view(target)))

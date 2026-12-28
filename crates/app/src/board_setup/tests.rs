@@ -1106,6 +1106,73 @@ fn ipc2581_import_preview_apply_undo_discard_and_export_errors() {
     click(&mut h, "Cancel");
 }
 
+/// Closing the owning native host revokes the form's token but not another caller's replacement.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ipc2581_native_host_close_cancels_only_its_own_review() {
+    for (close_owner, replace) in [(false, false), (true, false), (true, true)] {
+        let (mut h, xml) = exportable_ipc_harness(1200.);
+        click(&mut h, "Board setup");
+        page(&mut h, "Profiles");
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        let revision = app.session.revision();
+        let original = app.session.board_setup_preview().unwrap().plan_token;
+        if replace {
+            let params = json!({"setup": app.session.project().unwrap().board_setup().unwrap(), "expected_revision": revision});
+            app.session.execute(pcbcraft_engine::PREVIEW_BOARD_SETUP, &params).unwrap();
+        }
+        let current = app.session.board_setup_preview().unwrap().plan_token;
+        assert_eq!(original != current, replace);
+        let owner = app.rule_dialog_host().unwrap();
+        let other = app.views.open_window(app.views.active.id()).unwrap();
+        app.close_editor_host(if close_owner { owner } else { other }, &ctx);
+        assert_eq!(matches!(app.dialog, Dialog::None), close_owner);
+        assert_eq!(app.session.board_setup_preview().map(|p| p.plan_token), (!close_owner || replace).then_some(current));
+        assert_eq!(app.session.revision(), revision);
+    }
+}
+
+/// A failed refresh must not turn an imported draft into an ordinary edit. Recover with a fresh
+/// review of the corrected physical setup and silkscreen, without allowing import to erase edits.
+#[test]
+fn ipc2581_failed_refresh_stays_blocked_until_reviewed() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let foreign = modified_foreign_ipc_xml(&h, &xml);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    h.state_mut().deliver_ipc2581_import_for_test(foreign);
+    h.run();
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.silkscreen[0].text.clear();
+    h.run();
+    click(&mut h, "Refresh IPC-2581 preview");
+    assert!(h.state().session.board_setup_preview().is_none());
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    assert!(edit.ipc_preview.is_some());
+    let height = &mut edit.silkscreen[0];
+    height.text.clone_from(&height.initial);
+    h.run();
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Apply board setup").accesskit_node().is_disabled());
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.candidate.finished.text = "1.7 mm".into();
+    edit.silkscreen[0].text = "1.2 mm".into();
+    h.run();
+    click(&mut h, "Refresh IPC-2581 preview");
+    assert!(h.state().session.board_setup_preview().unwrap().can_apply);
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.setup().unwrap().stackup().finished_thickness_nm, Some(1_700_000));
+    assert_eq!(board.silkscreen().text_height_nm, 1_200_000);
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Visual state `open`: Profiles page on an initialized board with IPC-2581 controls enabled.
 #[test]
 fn ipc2581_shot_open() {
