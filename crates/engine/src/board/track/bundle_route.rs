@@ -594,9 +594,10 @@ fn explain(refusal: Refusal, spacing: &Spacing, lanes: &[Lane]) -> CommandError 
             name(member)
         ),
         Refusal::RunGap { members: [first, second], gap_nm, at, laid_nm } => format!(
-            "the coupled tracks of {} and {} would come {gap_nm:.0} nm apart near ({}, {}), below the requested {laid_nm} nm gap; separate the centerline sections or reduce the requested gap",
+            "the coupled tracks of {} and {} would come {} nm apart near ({}, {}), below the requested {laid_nm} nm gap; separate the centerline sections or reduce the requested gap",
             name(first),
             name(second),
+            crate::board::gap_text::whole_nm(gap_nm),
             at.x_nm,
             at.y_nm
         ),
@@ -616,7 +617,7 @@ fn explain(refusal: Refusal, spacing: &Spacing, lanes: &[Lane]) -> CommandError 
             )
         }
         Refusal::Close { members: [first, second], gap_nm, at, clearance_nm } => {
-            let how = if gap_nm <= 0. { "touch".to_owned() } else { format!("come {gap_nm:.0} nm apart") };
+            let how = if gap_nm <= 0. { "touch".to_owned() } else { format!("come {} nm apart", crate::board::gap_text::whole_nm(gap_nm)) };
             format!(
                 "the tracks of {} and {} would {how} near ({}, {}), inside the {clearance_nm} nm clearance between them; start or end the centerline farther from the pads, or across them",
                 name(first),

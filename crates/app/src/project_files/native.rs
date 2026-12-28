@@ -171,6 +171,12 @@ pub(super) fn pick_kicad_source() -> Option<PathBuf> {
     rfd::FileDialog::new().set_title("Import").add_filter("KiCad files", &["kicad_pro", "kicad_sch", "kicad_pcb"]).pick_file()
 }
 
+/// Choose an EasyEDA Pro row database or project archive.
+#[cfg(not(test))]
+pub(super) fn pick_easyeda_source() -> Option<PathBuf> {
+    rfd::FileDialog::new().set_title("Import").add_filter("EasyEDA Pro files", &["epro2", "epru"]).pick_file()
+}
+
 /// Locate a renamed or relocated root when a selected KiCad project has no same-stem schematic.
 #[cfg(not(test))]
 pub(super) fn pick_kicad_schematic(project: &Path) -> Option<PathBuf> {

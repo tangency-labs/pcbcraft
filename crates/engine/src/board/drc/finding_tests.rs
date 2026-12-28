@@ -298,6 +298,7 @@ fn fixtures() -> Vec<Report> {
     reports.push(report(&mut crate::board::footprint_rule_area::tests::report_board(), json!({})));
     reports.push(report(&mut super::jumper_tests::report_board(), json!({})));
     reports.push(report(&mut super::via_count_tests::report_board(), json!({})));
+    reports.push(report(&mut crate::board::matching_groups::report::tests::report_board(), json!({})));
     reports.push(report(&mut super::mask_bridge_tests::report_board(), json!({})));
     reports.push(report(
         &mut super::mask_tests::report_board(),

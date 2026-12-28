@@ -529,7 +529,8 @@ fn rules_and_decoupling_are_saved_together() {
 
 /// A class via limit saves beside voltage rating rules, ERC waivers and custom placement columns
 /// in a folder and in a `.pc` archive. Clearing the last limit returns the project to the earlier
-/// format with those records unchanged, and class drill limits ride the same header.
+/// format with those records unchanged, and class drill limits and a temperature-rise target ride
+/// the same header.
 #[test]
 fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     use crate::persistence::{decode_packed, encode_packed, has_current_write_formats};
@@ -576,7 +577,7 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     };
     let before = check(&session, "pcbcraft-project/83");
     update(&mut session, json!({}), json!(2));
-    let limited = check(&session, "pcbcraft-project/86");
+    let limited = check(&session, "pcbcraft-project/87");
     let entry: Json = serde_json::from_slice(&limited[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
     // Clearing the limit raises the class revision only: the other records are saved as before.
@@ -594,13 +595,43 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     // A class drill limit shares the via limit header and stays when the via limit is cleared.
     let holes = json!({"min_plated_drill_nm":500_000});
     update(&mut session, holes.clone(), json!(2));
-    let both = check(&session, "pcbcraft-project/86");
+    let both = check(&session, "pcbcraft-project/87");
     let entry: Json = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["format"], net_classes::VIA_COUNT_FORMAT);
-    update(&mut session, holes, Json::Null);
+    update(&mut session, holes.clone(), Json::Null);
     let holes_only = check(&session, "pcbcraft-project/84");
     let entry: Json = serde_json::from_slice(&holes_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["format"], net_classes::HOLE_FORMAT);
     session.apply("edit.undo", &Json::Null).unwrap();
-    assert_eq!(check(&session, "pcbcraft-project/86"), both);
+    assert_eq!(check(&session, "pcbcraft-project/87"), both);
+
+    // A temperature-rise target on the class shares the via limit header. Clearing the via limit
+    // leaves the target's own format, and clearing the target instead leaves the via limit's.
+    let target = json!({"kind":"net_class","project":session.project().unwrap().id(),"class":id});
+    let intent = |rise: Json| json!({"version":1,"target":target,"intent":{"allowed_temperature_rise":rise}});
+    apply(&mut session, crate::nets::intent::SET, intent(json!({"value":"10","unit":"K"}))).unwrap();
+    let sized = check(&session, "pcbcraft-project/87");
+    let entry: Json = serde_json::from_slice(&sized[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
+    assert_eq!(entry["net_classes"]["definitions"][0]["authored_intent"]["rise_k"], "10");
+    let with_header = |format: &str| {
+        let mut entry = entry.clone();
+        entry["format"] = json!(format);
+        let mut documents = sized.clone();
+        documents.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&entry).unwrap());
+        decode_documents(&documents).unwrap_err()
+    };
+    assert!(with_header("pcbcraft-project/86").contains("Class maximum via count requires pcbcraft-project/87"));
+    update(&mut session, holes.clone(), Json::Null);
+    let target_only = check(&session, "pcbcraft-project/86");
+    let entry: Json = serde_json::from_slice(&target_only[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["net_classes"]["definitions"][0]["authored_intent"]["rise_k"], "10");
+    assert!(entry["net_classes"]["definitions"][0].get("max_via_count").is_none());
+    session.apply("edit.undo", &Json::Null).unwrap();
+    assert_eq!(check(&session, "pcbcraft-project/87"), sized);
+    apply(&mut session, crate::nets::intent::SET, intent(Json::Null)).unwrap();
+    let limit_only = check(&session, "pcbcraft-project/87");
+    let entry: Json = serde_json::from_slice(&limit_only[ENTRY_POINT]).unwrap();
+    assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
+    assert!(entry["net_classes"]["definitions"][0].get("authored_intent").is_none(), "{entry}");
 }
