@@ -10768,10 +10768,10 @@ fn adopted_shove_contacts_follow_via_across_layers_and_rollback() {
 }
 
 /// Splitting an elbow leaves the via at the elbow displaced even though the last recorded
-/// displacement snapshot is empty. Only its repaired center can finish a Walkaround click.
+/// displacement snapshot is empty. Only its repaired center is a Walkaround snap target.
 #[test]
 fn dirty_prefix_contacts_follow_the_repaired_via_on_hover_and_click() {
-    for finish_on_via in [false, true] {
+    for click_via in [false, true] {
         let mut h = routable();
         let start = Point { x_nm: 2_540_000, y_nm: -7_620_000 };
         let elbow = Point { x_nm: 7_620_000, y_nm: -7_620_000 };
@@ -10805,16 +10805,25 @@ fn dirty_prefix_contacts_follow_the_repaired_via_on_hover_and_click() {
             h.run_steps(200);
             assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((point, contact)));
         }
-        click_route(&mut h, if finish_on_via { moved } else { elbow });
+        let target = if click_via { moved } else { elbow };
+        h.hover_at(at(&h, target));
+        h.run_steps(200);
+        let route = &h.state().views.active.board.tracks;
+        assert_eq!(route.preview_target_for_test(), Some((target, click_via)));
+        let preview = route.preview_route_points().unwrap();
+        click_route(&mut h, target);
         h.run_steps(200);
         assert_eq!(h.state().message, None);
-        if finish_on_via {
-            assert_eq!(h.state().session.revision(), revision + 1);
-            assert_eq!(vias(&h)[0].at, moved);
-            assert!(tracks(&h).iter().any(|track| track.end == moved));
+        assert_eq!(h.state().session.revision(), revision);
+        let fixed = h.state().views.active.board.tracks.fixed_route_points().unwrap();
+        if click_via {
+            // Walkaround must still stop short of this unrelated island. A snap is not
+            // permission to connect: the click fixes only the legal adjusted preview.
+            assert_ne!(preview.last(), Some(&moved));
+            assert!(preview.len() > 2, "expected an approach to the via: {preview:?}");
+            assert_eq!(fixed, preview);
         } else {
-            assert_eq!(h.state().session.revision(), revision);
-            assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start, elbow]);
+            assert_eq!(fixed, &[start, elbow], "the vacated center must not auto-finish");
         }
     }
 }
