@@ -3789,7 +3789,10 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
     assert_eq!(app.views.active.board.selection, project.board_view(board).unwrap().footprint_ids().collect());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
-    h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
+    let outline = "No outline · The board has no closed Board Outline";
+    h.get_all_by_label_contains(outline).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label_contains(outline).next().unwrap().click();
     h.run();
     let app = h.state();
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());

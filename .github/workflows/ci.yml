@@ -115,7 +115,7 @@ jobs:
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
-      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_LINUX || vars.CI_BUILD_JOBS || '4' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
