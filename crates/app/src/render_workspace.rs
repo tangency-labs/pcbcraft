@@ -4,7 +4,8 @@ mod components;
 mod copper;
 mod gpu;
 mod inspection;
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "model_pose_tests.rs"]
 mod model_pose_tests;
 #[cfg(not(target_arch = "wasm32"))]
