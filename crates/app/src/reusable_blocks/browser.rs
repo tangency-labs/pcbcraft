@@ -69,7 +69,17 @@ async fn run(id: u32, job: BlockJob, cancel: &AtomicBool) -> Result<Option<Prepa
             return Ok(None);
         }
         if let Some(bytes) = archive.step()? {
-            break Uint8Array::from(bytes.as_slice());
+            let transfer = Uint8Array::new_with_length(bytes.len() as u32);
+            let mut offset = 0;
+            for chunk in bytes.chunks(256 * 1024) {
+                if !resume(cancel).await {
+                    return Ok(None);
+                }
+                let end = offset + chunk.len() as u32;
+                transfer.subarray(offset, end).copy_from(chunk);
+                offset = end;
+            }
+            break transfer;
         }
     };
     drop(archive);
@@ -80,14 +90,22 @@ async fn run(id: u32, job: BlockJob, cancel: &AtomicBool) -> Result<Option<Prepa
         return Ok(None);
     }
     let result = result.dyn_into::<Array>().map_err(|_| "Invalid worker response.")?;
-    let bytes = result.get(0).dyn_into::<Uint8Array>().map_err(|_| "Missing worker snapshot.")?;
+    let buffers = result.get(0).dyn_into::<Array>().map_err(|_| "Missing worker batches.")?;
     let output = result.get(1).as_string().ok_or("Missing worker report.")?;
-    job.browser_result(&bytes.to_vec(), &output).map(Some)
+    let batches = (0..buffers.length()).map(|i| {
+        let bytes = buffers.get(i).dyn_into::<Uint8Array>().map_err(|_| "Invalid worker batch.")?;
+        Ok(bytes.to_vec())
+    });
+    job.browser_result(batches, &output, || resume(cancel)).await
 }
 
 /// Entry point in the worker's own WebAssembly instance. Only native data crosses heaps.
 #[wasm_bindgen]
 pub fn pcbcraft_prepare_block(snapshot: Vec<u8>, request: String) -> Result<Array, JsValue> {
-    let (bytes, report) = BlockJob::browser_prepare(&snapshot, &request)?;
-    Ok(Array::of2(&Uint8Array::from(bytes.as_slice()), &JsValue::from_str(&report)))
+    let (batches, report) = BlockJob::browser_prepare(&snapshot, &request)?;
+    let buffers = Array::new();
+    for batch in batches {
+        buffers.push(&Uint8Array::from(batch.as_slice()));
+    }
+    Ok(Array::of2(&buffers, &JsValue::from_str(&report)))
 }

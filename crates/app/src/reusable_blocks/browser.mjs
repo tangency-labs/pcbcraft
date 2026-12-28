@@ -15,7 +15,7 @@ export async function prepareBlock(module, id, snapshot, request) {
             try {
                 initSync({module: data.module});
                 const result = pcbcraft_prepare_block(data.snapshot, data.request);
-                self.postMessage({result}, [result[0].buffer]);
+                self.postMessage({result}, result[0].map(batch => batch.buffer));
             } catch (error) { self.postMessage({error: String(error)}); }
         };`;
     const url = URL.createObjectURL(new Blob([source], {type: 'text/javascript'}));

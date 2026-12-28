@@ -15,6 +15,38 @@ pub struct SchematicPastePreview {
     /// The destination's no-connect marks, which pasted bus entries must not land on.
     existing_marks: crate::no_connect::WireAttachments,
 }
+/// Worker-computed cursor indexes, separate from the shared project snapshot.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Serialize, Deserialize)]
+pub(super) struct CursorIndexes {
+    selected: Value,
+    junctions: BTreeSet<u64>,
+    labels: BTreeSet<u64>,
+    blocks: BTreeSet<u64>,
+    existing_marks: crate::no_connect::WireAttachments,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl SchematicPastePreview {
+    /// Keep both the attachment map and the identity comparisons on the worker.
+    pub(super) fn indexes(self) -> CursorIndexes {
+        CursorIndexes {
+            selected: serde_json::json!(self.selected),
+            junctions: self.junctions,
+            labels: self.labels,
+            blocks: self.blocks,
+            existing_marks: self.existing_marks,
+        }
+    }
+
+    /// Attach the prepared indexes without scanning the destination again.
+    pub(super) fn from_indexes(project: Project, anchor: Point, indexes: CursorIndexes) -> Result<Self, String> {
+        let CursorIndexes { selected, junctions, labels, blocks, existing_marks } = indexes;
+        let selected = Selection::parse(&selected).ok_or("Invalid block cursor selection.")?;
+        Ok(Self { project: Arc::new(project), anchor, selected, junctions, labels, blocks, existing_marks })
+    }
+}
+
 impl Fragment {
     /// Prepare the complete logical candidate once with stable transient sheet and object IDs.
     /// Whole-group rotation is applied by the preview's at method, independently of preparation.

@@ -136,13 +136,17 @@ fn deferred_block_embeds_new_model_pins_and_preserves_refusals() {
     let mut source = fixture(&models, library(&[BODY, TALL]));
     let capture = source.execute(CAPTURE, &json!({"expected_revision":source.revision(),"name":"Pair"})).unwrap();
     let mut results = Vec::new();
-    for deferred in [false, true] {
+    for mode in ["sync", "native", "browser"] {
         let mut dest = unplaced(&models, library(&[BODY, TALL]), Arc::default());
         try_set(&mut dest, json!({"default":"embed"})).unwrap();
         let params = json!({"expected_revision":dest.revision(),"text":capture["block"],"x_nm":0,"y_nm":0});
-        if deferred {
+        if mode != "sync" {
             let job = dest.prepare_insert_block(&params).unwrap();
-            let prepared = std::thread::spawn(move || job.finish()).join().unwrap().unwrap();
+            let prepared = if mode == "browser" {
+                job.browser_transfer(|| true).unwrap()
+            } else {
+                std::thread::spawn(move || job.finish()).join().unwrap().unwrap()
+            };
             let notices = prepared.model_notices();
             dest.commit_block(prepared, false).unwrap();
             assert_eq!(notices, dest.model_notices());
@@ -156,6 +160,7 @@ fn deferred_block_embeds_new_model_pins_and_preserves_refusals() {
         results.push((docs[&asset(BODY)].clone(), dest.model_notices().to_vec()));
     }
     assert_eq!(results[0], results[1]);
+    assert_eq!(results[0], results[2]);
 }
 
 /// Embed saves the record and the bytes once, under project/72 and container/4; the project

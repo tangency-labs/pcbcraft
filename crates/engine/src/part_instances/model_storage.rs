@@ -241,7 +241,7 @@ fn model_bytes(catalog: &Catalog, known: &[&assets::Payloads], record: &ModelRec
 
 /// Put the record's exact bytes in `payloads` unless they are there already, taking them from
 /// `known` or else from `catalog`. The error says why the record cannot be embedded.
-fn embed(catalog: &Catalog, known: &assets::Payloads, payloads: &mut assets::Payloads, record: &ModelRecord) -> Result<(), String> {
+pub(crate) fn embed(catalog: &Catalog, known: &assets::Payloads, payloads: &mut assets::Payloads, record: &ModelRecord) -> Result<(), String> {
     match record.redistribution {
         Redistribution::NotAllowed => Err("redistribution: not_allowed".into()),
         Redistribution::Unknown => Err("redistribution: unknown".into()),
