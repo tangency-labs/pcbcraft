@@ -253,6 +253,8 @@ fn output_setup_saved_recipe_neutral_net_names_preserves_headers_and_changes_onl
     click(&mut h, "Fabrication");
     click(&mut h, "Generate ZIP");
     let off_bytes = h.state().fabrication_exports.captured.as_ref().unwrap().1.bytes().to_vec();
+    h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Cancelled)).unwrap();
+    h.run();
 
     click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
     h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
