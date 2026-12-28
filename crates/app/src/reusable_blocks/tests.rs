@@ -630,7 +630,7 @@ fn block_dialog_physical_cancel_holds_ready_result() {
             h.key_press(egui::Key::Escape);
         } else {
             let cancel_handle = format!("insert_block:{}:{}:cancel", view.0, sheet.id());
-            let target = ui_handles(&h).into_iter().find(|(name, _, _)| name == &cancel_handle).unwrap().2;
+            let target = ui_handles(&mut h).into_iter().find(|(name, _, _)| name == &cancel_handle).unwrap().2;
             h.input_mut().events.push(egui::Event::PointerMoved(target));
             h.input_mut().events.push(egui::Event::PointerButton {
                 pos: target,
