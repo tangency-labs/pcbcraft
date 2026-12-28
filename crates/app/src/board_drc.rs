@@ -1821,6 +1821,43 @@ mod tests {
         assert!(selection.is_empty());
     }
 
+    #[test]
+    fn drc_folds_belong_to_one_physical_board_and_one_opening() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({})).unwrap();
+        let create = |session: &mut Session| {
+            session.apply("pcb.create_board", &json!({"expected_revision":session.revision()})).unwrap();
+            session.project().unwrap().board_target().unwrap()
+        };
+        let first = create(&mut session);
+        let opening = session.history_root_revision();
+        let mut drc = Drc::default();
+        drc.run(&session, first).unwrap();
+        drc.folded.insert(Kind::NoOutline);
+        drc.cancel();
+        drc.run(&session, first).unwrap();
+        assert!(drc.folded.contains(&Kind::NoOutline));
+        drc.cancel();
+
+        // A new physical board in the same project must not inherit the old board's folds.
+        session.apply("edit.undo", &json!({})).unwrap();
+        let second = create(&mut session);
+        assert_eq!(session.history_root_revision(), opening);
+        assert_eq!(second.project, first.project);
+        assert_ne!(second.board, first.board);
+        drc.run(&session, second).unwrap();
+        assert!(drc.folded.is_empty());
+        drc.folded.insert(Kind::NoOutline);
+        drc.cancel();
+
+        // Conversely, reopening the same board must start expanded even with identical IDs.
+        session.open_snapshot(session.snapshot().unwrap());
+        assert_eq!(session.project().unwrap().board_target(), Some(second));
+        drc.run(&session, second).unwrap();
+        assert!(drc.folded.is_empty());
+        drc.cancel();
+    }
+
     /// Checks for separate views never share a completion generation or a report slot.
     #[test]
     fn independent_views_replacements_stale_edits_and_focus_cancellation() {
