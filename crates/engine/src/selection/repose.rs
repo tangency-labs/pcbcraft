@@ -224,7 +224,8 @@ impl Selection {
     /// unselected wire that passed a fixed label or power pin instead keeps its old route to it,
     /// as in a move, so the label stays on its net. Selected buses and bus entries transform
     /// rigidly, entries turning or flipping their direction. Hierarchical labels transform their
-    /// anchor, which their wires follow, and store their new facing when it changes. Loose
+    /// anchor, which their wires follow, store their new facing when it changes, and join a wire
+    /// end or wire they land on, as moved symbol pins do. Loose
     /// selected sheet pins land on their outline as [`Self::place_sheet_pins`] places them, and
     /// are then refused on other established nets as a move refuses them.
     /// Refuse to move a label off a directly contacted pin or a selected route off a power pin

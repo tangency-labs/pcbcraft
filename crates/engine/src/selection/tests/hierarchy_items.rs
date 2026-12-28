@@ -5,7 +5,7 @@ use super::*;
 use crate::{
     MIRROR_ITEMS, ROTATE_ITEMS, SheetTarget,
     clipboard::{COPY, CUT, Fragment},
-    hierarchy::{ADD_LABEL, CREATE_CHILD, PinEdge},
+    hierarchy::{ADD_LABEL, CREATE_CHILD, EDIT_LABEL, PinEdge},
     schematic::PinOrientation,
 };
 
@@ -403,4 +403,99 @@ fn group_rotate_and_mirror_refuse_stacked_pins_and_sheet_symbols() {
     let error = f.transform(parent, MIRROR_ITEMS, &items, Some("vertical")).unwrap_err();
     assert!(error.to_string().contains("cannot be mirrored"), "{error}");
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+impl Fixture {
+    /// Every wire's endpoints on the child sheet, sorted, to compare the wiring before and after.
+    fn child_wiring(&self) -> Vec<[WireEndpoint; 2]> {
+        let mut ends: Vec<_> = self.child().wires().iter().map(|wire| wire.endpoints()).collect();
+        ends.sort();
+        ends
+    }
+
+    /// Move `items` on `sheet` by `dy_nm` with **M**, which disconnects them from unselected wires.
+    fn move_disconnected(&mut self, sheet: SheetTarget, items: &Selection, dy_nm: i64, join_nets: bool) -> Result<u64, CommandError> {
+        let params = json!({"sheet":sheet.id(),"items":items,"dx_nm":0,"dy_nm":dy_nm,"disconnect":true,"join_nets":join_nets,"expected_revision":self.s.revision()});
+        self.s.apply(MOVE_ITEMS, &params)
+    }
+}
+
+/// The sequence reported on #2123: two labels with wires move away with **M**, which leaves
+/// each wire with a free end at the label's old anchor, mirror in Y and back, and move back.
+/// Landing exactly on those ends joins them again, as a part's pins would: every wire ends on
+/// its label as at the start, no free end is left at either anchor, and the nets are as before.
+#[test]
+fn hierarchical_labels_moved_back_onto_their_wire_ends_rejoin_them() {
+    let mut f = fixture();
+    let (child, out, input) = (f.child, f.out, f.input());
+    let params = json!({"sheet":child.id(),"from":WireEndpoint::Label(input).inspect(),"to":{"x_nm":5*G,"y_nm":10*G},"bends":[],"auto_heal":false,"expected_revision":f.s.revision()});
+    f.s.apply(DRAW_WIRE, &params).unwrap();
+    let start = f.child_wiring();
+    let terminal = start
+        .iter()
+        .find(|ends| ends.contains(&WireEndpoint::Label(out)))
+        .unwrap()
+        .iter()
+        .copied()
+        .find(|end| *end != WireEndpoint::Label(out))
+        .unwrap();
+    let items = Selection { hierarchical_labels: [format!("label-{out}"), format!("label-{input}")].into(), ..Selection::default() };
+    f.move_disconnected(child, &items, 20 * G, false).unwrap();
+    assert_eq!(f.labels().map(|(anchor, _)| anchor), [at(0, 20), at(0, 30)]);
+    assert!(f.child_wiring().iter().all(|ends| !ends.contains(&WireEndpoint::Label(out)) && !ends.contains(&WireEndpoint::Label(input))));
+    assert!([at(0, 0), at(0, 10)].iter().all(|anchor| f.child().junctions().any(|(_, point)| point == *anchor)));
+    f.transform(child, MIRROR_ITEMS, &items, Some("vertical")).unwrap();
+    assert_eq!(f.labels().map(|(anchor, _)| anchor), [at(0, 30), at(0, 20)]);
+    f.transform(child, MIRROR_ITEMS, &items, Some("vertical")).unwrap();
+    assert_eq!(f.labels().map(|(anchor, _)| anchor), [at(0, 20), at(0, 30)]);
+    f.move_disconnected(child, &items, -20 * G, false).unwrap();
+    assert_eq!(f.labels().map(|(anchor, _)| anchor), [at(0, 0), at(0, 10)]);
+    assert_eq!(f.child_wiring(), start);
+    let c = f.child();
+    assert!(c.junctions().all(|(_, point)| point != at(0, 0) && point != at(0, 10)));
+    let nets = c.connectivity();
+    assert_eq!(nets.net_index_for_endpoint(WireEndpoint::Label(out)), nets.net_index_for_endpoint(terminal));
+    assert!(nets.net_index_for_endpoint(WireEndpoint::Label(out)).is_some());
+}
+
+/// A label landing on a wire it did not touch joins that wire too: a free end takes the label's
+/// identity. Moving one label by editing its position joins the same way, in one undo step.
+#[test]
+fn a_hierarchical_label_edited_onto_a_wire_end_joins_it() {
+    let mut f = fixture();
+    let (child, input) = (f.child, f.input());
+    let params = json!({"sheet":child.id(),"from":{"x_nm":5*G,"y_nm":15*G},"to":{"x_nm":10*G,"y_nm":15*G},"bends":[],"auto_heal":false,"expected_revision":f.s.revision()});
+    f.s.apply(DRAW_WIRE, &params).unwrap();
+    let before = f.s.snapshot().unwrap();
+    let revision = f.s.revision();
+    let params =
+        json!({"sheet":child.id(),"id":format!("label-{input}"),"name":"IN","direction":"input","x_nm":5*G,"y_nm":15*G,"expected_revision":revision});
+    f.s.apply(EDIT_LABEL, &params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    let c = f.child();
+    let wire = c.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Label(input))).unwrap();
+    assert_eq!(c.wire_path(wire), vec![at(5, 15), at(10, 15)]);
+    assert!(c.junctions().all(|(_, point)| point != at(5, 15)));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+/// A sheet pin moved away with **M** leaves its wire with a free end; moved back onto that end it
+/// joins it again, as a part's pin would. The wire's net is established, so the landing is
+/// accepted with `join_nets`, as any sheet pin joining another net is.
+#[test]
+fn a_sheet_pin_moved_back_onto_its_wire_end_rejoins_it() {
+    let mut f = fixture();
+    let (parent, out) = (f.parent, f.out);
+    let old_pin = f.pin();
+    let items = f.pin_items(false);
+    f.move_disconnected(parent, &items, 2 * G, false).unwrap();
+    assert_eq!(f.pin(), Point { x_nm: old_pin.x_nm, y_nm: old_pin.y_nm + 2 * G });
+    assert!(f.parent().wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))));
+    f.move_disconnected(parent, &items, -2 * G, true).unwrap();
+    assert_eq!(f.pin(), old_pin);
+    let p = f.parent();
+    let wire = p.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::SheetPin(out))).unwrap();
+    assert_eq!(p.wire_path(wire).first(), Some(&old_pin));
+    assert!(p.junctions().all(|(_, point)| point != old_pin));
 }

@@ -520,7 +520,9 @@ impl Selection {
     /// grab that would pull a selected label off a wire left behind is refused.
     /// Moved sheet pins, of selected sheet symbols or selected on their own, that would land on
     /// other established nets are refused unless the landing accepts joined nets, as Move Sheet
-    /// and Move Sheet Pin refuse them.
+    /// and Move Sheet Pin refuse them. Healing joins moved hierarchical labels and sheet pins to
+    /// the wire ends and wires they land on, as it joins moved symbol pins, so a group moved
+    /// back onto the free ends a disconnecting move left reconnects them.
     /// This disposable geometric candidate retains source identity records; publication through
     /// the shared session command reconciles net identities and numbers as one transaction.
     pub fn transformed(

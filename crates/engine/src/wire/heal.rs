@@ -334,8 +334,9 @@ impl Edit {
     /// (a newly placed power terminal first captures its named contacts), and a two-pin part
     /// whose pins both lie on one straight run replaces that run between them, except where the run
     /// ends on a pin that `landing` leaves apart. Then moved pins
-    /// connect to the stationary pins they lie on, and moved free points attach to coincident
-    /// pins through `connect_pins`. Errors: an ambiguous contact, a
+    /// connect to the stationary pins they lie on, moved hierarchical labels and sheet pins join
+    /// the wires they land on ([`Self::connect_moved_hierarchy`]), and moved free points attach
+    /// to coincident pins through `connect_pins`. Errors: an ambiguous contact, a
     /// pin that joins two nets unless `landing` accepts it, a two-pin insertion that crosses a branch or meets overlapping wires, and any refusal of
     /// the capture, cut, merge or pin-connection steps.
     ///
@@ -453,6 +454,7 @@ impl Edit {
         if let Some(connections) = connections {
             connections.review(landing)?;
         }
+        self.connect_moved_hierarchy(before)?;
         let moved_ends: Vec<_> = super::junction_changes(&before.junctions, &self.project.junctions)
             .into_iter()
             .filter(|(id, _)| !self.held.contains(id))
