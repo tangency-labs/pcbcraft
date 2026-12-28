@@ -520,7 +520,8 @@ pub(super) fn joins_through(object: &clearance::Object) -> bool {
 
 /// The first copper the segment touches now, other than what `skip` names, that the tuned path
 /// `points` of width `width_nm` no longer touches: copper that joins the segment partway
-/// along, where a bump lifts the track off it. `None` when the path still meets all of it.
+/// along, where a bump lifts the track off it. Mechanical openings are not copper contacts and
+/// may be left. `None` when the path still meets all of it.
 pub(super) fn left_behind(
     query: &clearance::ClearanceQuery,
     touching: &BTreeSet<usize>,
@@ -529,7 +530,11 @@ pub(super) fn left_behind(
     width_nm: i64,
 ) -> Option<usize> {
     let pieces: Vec<PadContour> = points.windows(2).map(|pair| PadContour::capsule(pair[0], pair[1], width_nm as f64 / 2.)).collect();
-    touching.iter().copied().filter(|&index| !skip(index)).find(|&index| pieces.iter().all(|piece| piece.gap(&query.objects()[index].contour) > 0.))
+    touching
+        .iter()
+        .copied()
+        .filter(|&index| !skip(index) && !query.objects()[index].mechanical)
+        .find(|&index| pieces.iter().all(|piece| piece.gap(&query.objects()[index].contour) > 0.))
 }
 
 /// Whether a bump touching copper the segment already joins meets it away from that joint,

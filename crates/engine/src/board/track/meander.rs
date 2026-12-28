@@ -155,8 +155,7 @@ pub fn plan(spec: &Spec) -> Result<Meander, String> {
     let too_much = || {
         if point_limited {
             return format!(
-                "a path holds at most {} points, so at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or spread the length over more segments",
-                spec.max_points,
+                "the path point limit allows at most {fit} bumps, which add at most {:.0} nm at amplitude_max_nm {} nm; {} nm is needed. Raise amplitude_max_nm or spread the length over more segments",
                 fit as f64 * most,
                 spec.amplitude_max_nm,
                 spec.add_nm
@@ -282,7 +281,8 @@ struct Room {
     window: f64,
     /// The most bumps the window and the point limit hold; at least one.
     fit: usize,
-    /// Whether the point limit, not the window, sets `fit`.
+    /// Whether the point limit sets `fit`, alone or tied with the window, so a longer segment
+    /// would not hold more bumps.
     point_limited: bool,
 }
 
@@ -322,7 +322,7 @@ fn room(spec: &Spec) -> Result<Room, String> {
     let by_length = ((window - 2. * chamfer as f64) / leg_pitch as f64 + 1.) / 2.;
     let by_points = spec.max_points.saturating_sub(2) / 8;
     let fit = if by_length >= 1. { (by_length.floor() as usize).min(by_points) } else { 0 };
-    let point_limited = by_length >= 1. && by_points < by_length.floor() as usize;
+    let point_limited = by_length >= 1. && by_points <= by_length.floor() as usize;
     if fit == 0 {
         let span = |n: usize| (2 * n as i64 - 1) * leg_pitch + 2 * chamfer;
         return Err(if ranged {
@@ -367,9 +367,9 @@ pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
     let room = room(spec)?;
     let chamfer = room.chamfer as f64;
     let (least, most) = (bump_gain(room.min as f64, chamfer), bump_gain(spec.amplitude_max_nm as f64, chamfer));
-    // The highest count whose lowest length fits under the cap; one nanometre of slack keeps
-    // float rounding from planning a bump below the minimum.
-    Ok((1..=room.fit).rev().find(|&n| ((n as f64 * least).ceil() as i64) < cap).map_or(cap, |n| cap.min((n as f64 * most).floor() as i64)))
+    // The highest count whose lowest length, rounded up to the nanometre, fits under the cap;
+    // rounding up keeps every bump at or above the minimum.
+    Ok((1..=room.fit).rev().find(|&n| ((n as f64 * least).ceil() as i64) <= cap).map_or(cap, |n| cap.min((n as f64 * most).floor() as i64)))
 }
 
 #[cfg(test)]
