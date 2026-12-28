@@ -64,6 +64,8 @@ struct Candidate {
     setup: BoardSetup,
     names: Vec<String>,
     thickness: Vec<Length>,
+    finished: Length,
+    finished_tolerance: Length,
     material_labels: Vec<String>,
     enabled: Vec<bool>,
     constructions: Vec<Option<Construction>>,
@@ -96,11 +98,17 @@ impl Candidate {
             .iter()
             .map(|s| if let Stratum::Dielectric { construction, .. } = s { construction.clone() } else { None })
             .collect();
+        let finished = Length::new(setup.stackup().finished_thickness_nm, unit);
+        let finished_tolerance = Length::new(setup.stackup().finished_thickness_tolerance_nm, unit);
         let tolerance = setup
             .stackup()
             .strata
             .iter()
-            .map(|s| Length::new(if let Stratum::Dielectric { thickness_tolerance_nm, .. } = s { *thickness_tolerance_nm } else { None }, unit))
+            .map(|s| match s {
+                Stratum::Copper { thickness_tolerance_nm, .. } | Stratum::Dielectric { thickness_tolerance_nm, .. } => {
+                    Length::new(*thickness_tolerance_nm, unit)
+                }
+            })
             .collect();
         let materials = setup.materials().to_vec();
         let plies = setup
@@ -114,7 +122,22 @@ impl Candidate {
         let roles = setup.stackup().strata.iter().map(|s| if let Stratum::Copper { role, .. } = s { *role } else { None }).collect();
         let groups = setup.stackup().layer_groups.clone();
         let masks = [Side::Front, Side::Back].map(|side| solder_mask::Fields::new(setup.solder_mask(side), unit));
-        Self { setup, names, thickness, material_labels, enabled, constructions, roles, groups, tolerance, materials, plies, masks }
+        Self {
+            setup,
+            names,
+            thickness,
+            finished,
+            finished_tolerance,
+            material_labels,
+            enabled,
+            constructions,
+            roles,
+            groups,
+            tolerance,
+            materials,
+            plies,
+            masks,
+        }
     }
     /// Build and validate the complete candidate, preserving layer identities, pinned materials,
     /// construction, tolerances and fields not edited by this first graphical form.
@@ -132,6 +155,14 @@ impl Candidate {
         });
         value["materials"] = json!(self.materials);
         value["stackup"]["layer_groups"] = json!(self.groups);
+        for (key, length) in [("finished_thickness_nm", &self.finished), ("finished_thickness_tolerance_nm", &self.finished_tolerance)] {
+            let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
+            if let Some(n) = length.value(unit)? {
+                stackup.insert(key.into(), json!(n));
+            } else {
+                stackup.remove(key);
+            }
+        }
         for (fields, side) in self.masks.iter().zip(["front", "back"]) {
             let stackup = value["stackup"].as_object_mut().ok_or("Invalid stackup draft")?;
             match fields.value(side, unit)? {
@@ -148,6 +179,11 @@ impl Candidate {
                 None => {
                     entry.remove("thickness_nm");
                 }
+            }
+            if let Some(n) = self.tolerance[i].value(unit)? {
+                entry.insert("thickness_tolerance_nm".into(), json!(n));
+            } else {
+                entry.remove("thickness_tolerance_nm");
             }
             if matches!(self.setup.stackup().strata[i], Stratum::Copper { .. }) {
                 if let Some(role) = self.roles[i] {
@@ -175,14 +211,6 @@ impl Candidate {
                     }
                     None => {
                         entry.remove("construction");
-                    }
-                }
-                match self.tolerance[i].value(unit)? {
-                    Some(n) => {
-                        entry.insert("thickness_tolerance_nm".into(), json!(n));
-                    }
-                    None => {
-                        entry.remove("thickness_tolerance_nm");
                     }
                 }
                 let material = &self.material_labels[i];
@@ -562,23 +590,16 @@ impl PcbApp {
                 if command == pcbcraft_engine::SET_BOARD_SETUP && setup.stackup().layer_groups.is_empty() {
                     value["stackup"]["layer_groups"] = json!([]);
                 }
-                let params = json!({"setup":value,"silkscreen":silkscreen});
-                #[cfg(not(target_arch = "wasm32"))]
-                let params = if command == pcbcraft_engine::SET_BOARD_SETUP {
-                    let mut params = params;
-                    edit.reference.write_params(&edit.candidate, &mut params)?;
-                    params
-                } else {
-                    params
-                };
+                let mut params = if command == pcbcraft_engine::SET_BOARD_SETUP { edit.reference_params()? } else { json!({}) };
                 if command == pcbcraft_engine::SET_BOARD_SETUP
                     && silkscreen == edit.initial_silkscreen
-                    && params.get("reference_intent").is_none()
-                    && params.get("review_reference_bindings").is_none()
-                    && let Some(preview) = edit.ipc_preview.as_ref().filter(|p| p.staged_setup == raw)
+                    && let Some(preview) = edit.ipc_preview.as_ref().filter(|p| p.staged_setup == raw && p.reference_params == params)
                 {
-                    return Ok(json!({"setup":value,"plan_token":preview.plan_token}));
+                    params["plan_token"] = json!(preview.plan_token);
+                } else {
+                    params["silkscreen"] = json!(silkscreen);
                 }
+                params["setup"] = value;
                 Ok(params)
             });
             match result {

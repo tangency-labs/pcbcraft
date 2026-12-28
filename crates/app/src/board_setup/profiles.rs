@@ -21,11 +21,12 @@ pub(super) enum ProfileAction {
 /// Cap per-frame reported-property widgets in the preview card so large accepted files stay responsive.
 pub(super) const MAX_DISPLAYED_REPORTED_PROPERTIES: usize = 50;
 
-/// Session-scoped IPC-2581 preview state staged in the form until Apply, Discard or Cancel.
+/// Session-scoped IPC-2581 preview state for the reviewed setup and reference replacements.
 #[derive(Debug)]
 pub(super) struct IpcPreview {
     pub(super) plan_token: String,
     pub(super) staged_setup: serde_json::Value,
+    pub(super) reference_params: serde_json::Value,
     pub(super) warnings: Vec<String>,
     pub(super) reported_properties: Vec<String>,
     pub(super) pruned_membership_count: usize,
@@ -96,19 +97,42 @@ fn format_reported_property(item: &serde_json::Value) -> String {
 }
 
 impl Edit {
-    /// True when the editable physical setup draft matches the board's applied setup.
-    pub(super) fn setup_matches_applied(&self) -> bool {
-        self.ipc_preview.is_none()
-            && self.material_edit.is_none()
-            && self.applied_setup.as_ref().is_some_and(|applied| {
-                self.candidate.value(self.unit).ok().and_then(|setup| serde_json::to_value(&setup).ok()).as_ref() == Some(applied)
-            })
+    /// Preview and Apply must agree on which saved plane defaults disappear with their layers.
+    pub(super) fn reference_params(&self) -> Result<serde_json::Value, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut params = json!({});
+            self.reference.write_params(&self.candidate, &mut params)?;
+            Ok(params)
+        }
+        #[cfg(target_arch = "wasm32")]
+        Ok(json!({}))
+    }
+
+    /// Replacing an untouched preview is safe. Invalid and partial physical drafts are edits too.
+    fn physical_draft_unchanged(&self) -> bool {
+        let baseline = self.ipc_preview.as_ref().map(|p| &p.staged_setup).or(self.applied_setup.as_ref());
+        self.material_edit.is_none()
+            && baseline
+                .is_some_and(|saved| self.candidate.value(self.unit).ok().and_then(|setup| serde_json::to_value(&setup).ok()).as_ref() == Some(saved))
+    }
+
+    /// Check at launch and delivery: a file chooser can outlive the draft it opened on.
+    fn ipc_import_blocker(&self, unchanged: bool) -> Option<&'static str> {
+        if self.board.is_none() || self.initializing {
+            Some("Apply board setup before importing IPC-2581.")
+        } else if !unchanged {
+            Some("Apply or discard layer, stackup or material edits before importing IPC-2581.")
+        } else if self.reference_params().is_err() {
+            Some("Complete reference plane edits before importing IPC-2581.")
+        } else {
+            None
+        }
     }
     /// True when an unapplicable IPC-2581 preview is still staged unmodified.
     pub(super) fn ipc_preview_blocked(&self) -> bool {
         self.ipc_preview.as_ref().is_some_and(|preview| {
-            !preview.can_apply
-                && self.candidate.value(self.unit).ok().and_then(|setup| serde_json::to_value(&setup).ok()).as_ref() == Some(&preview.staged_setup)
+            !preview.can_apply && self.physical_draft_unchanged() && self.reference_params().as_ref().ok() == Some(&preview.reference_params)
         })
     }
     /// Require every print dimension, naming blank or malformed fields without rounding untouched
@@ -158,9 +182,9 @@ impl Edit {
         ui.label(
             "Exchange the board's applied uniform physical stackup as IPC-2581 XML. Import previews revision B or C files into this draft with warnings and reported material values; Apply updates the board.",
         );
-        let ipc_ready = !busy && self.board.is_some() && !self.initializing;
-        let export_ready = ipc_ready && self.setup_matches_applied();
-        let import_disabled_reason = if busy { "Finish the current file operation first." } else { "Apply board setup before importing IPC-2581." };
+        let unchanged = !busy && self.physical_draft_unchanged();
+        let import_blocker = if busy { Some("Finish the current file operation first.") } else { self.ipc_import_blocker(unchanged) };
+        let export_ready = unchanged && self.board.is_some() && !self.initializing && self.ipc_preview.is_none();
         let export_disabled_reason = if busy {
             "Finish the current file operation first."
         } else if self.board.is_none() || self.initializing {
@@ -175,8 +199,8 @@ impl Edit {
             ui.label("Optional: leave blank when the XML file contains one stackup.");
             ui.horizontal(|ui| {
                 let import_ipc = ui
-                    .add_enabled(ipc_ready, pcbcraft_chrome::catalog::button("Import IPC-2581…", false))
-                    .on_disabled_hover_text(import_disabled_reason);
+                    .add_enabled(import_blocker.is_none(), pcbcraft_chrome::catalog::button("Import IPC-2581…", false))
+                    .on_disabled_hover_text(import_blocker.unwrap_or_default());
                 automation::publish(ui, &import_ipc, "board_setup:profiles:ipc2581:import");
                 if import_ipc.clicked() {
                     action = Some(ProfileAction::ImportIpc2581);
@@ -326,8 +350,23 @@ impl PcbApp {
         }
     }
 
-    /// Re-preview a staged IPC-2581 setup against the dialog's refreshed revision after an
-    /// owned Board defaults or Net classes save, so Apply never sends a stale plan token.
+    /// Name defaults dropped by the desktop reference draft, without relying on the new catalog
+    /// to name layers which no longer exist there.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn warn_removed_defaults(&self, edit: &Edit, warnings: &mut Vec<String>) {
+        let Some(board) = self.session.project().and_then(|p| edit.board.and_then(|b| p.board_view(b))) else { return };
+        let Some(applied) = board.setup() else { return };
+        for row in board.reference_intent().plane_defaults() {
+            if edit.candidate.setup.copper(row.layer).is_none()
+                && let Some(layer) = applied.layers().iter().find(|l| l.id == row.layer)
+            {
+                warnings.push(format!("Apply removes the plane default for ‘{}’ (net {}).", layer.name, row.net));
+            }
+        }
+    }
+
+    /// Re-preview with the same reference parameters as Apply, both on initial import with
+    /// replacement intent and after an owned Board defaults or Net classes save.
     pub(super) fn refresh_ipc_preview(&mut self, edit: &mut Edit) {
         let Some(previous) = edit.ipc_preview.take() else {
             return;
@@ -338,11 +377,10 @@ impl PcbApp {
         {
             stackup.insert("layer_groups".into(), json!([]));
         }
-        let mut params = json!({
-            "setup": setup_value,
-            "expected_revision": edit.source.revision,
-            "resolve_existing_footprints": edit.populated,
-        });
+        let mut params = previous.reference_params.clone();
+        params["setup"] = setup_value;
+        params["expected_revision"] = json!(edit.source.revision);
+        params["resolve_existing_footprints"] = json!(edit.populated);
         if let Some(board) = edit.board {
             params["board"] = json!(board.board);
         }
@@ -353,9 +391,11 @@ impl PcbApp {
                     let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
                     let pruned_membership_count = previous.pruned_membership_count.max(pruned_membership_count);
                     edit.ipc_notice = Some(ipc_preview_notice(can_apply).into());
+                    edit.error = refusal.clone();
                     edit.ipc_preview = Some(IpcPreview {
                         plan_token,
                         staged_setup: previous.staged_setup,
+                        reference_params: previous.reference_params,
                         warnings: previous.warnings,
                         reported_properties: previous.reported_properties,
                         pruned_membership_count,
@@ -369,6 +409,7 @@ impl PcbApp {
                 }
             }
             Err(error) => {
+                let _ = self.session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": previous.plan_token}));
                 edit.ipc_notice = None;
                 edit.error = Some(error.to_string());
             }
@@ -416,6 +457,10 @@ impl PcbApp {
                 edit.profile_notice = Some(if crate::IN_BROWSER { "Profile download started." } else { "Profile exported." }.into())
             }
             Ok(profile_io::Outcome::IpcImported(xml)) => {
+                if let Some(reason) = edit.ipc_import_blocker(edit.physical_draft_unchanged()) {
+                    edit.error = Some(reason.into());
+                    return;
+                }
                 let mut params = json!({
                     "xml": xml,
                     "expected_revision": edit.source.revision,
@@ -434,7 +479,7 @@ impl PcbApp {
                         let token = board_preview.and_then(|p| p.get("plan_token")).and_then(serde_json::Value::as_str).map(str::to_owned);
                         match (serde_json::from_value::<BoardSetup>(setup_value.clone()), token) {
                             (Ok(setup), Some(plan_token)) => {
-                                let warnings = reply
+                                let warnings: Vec<String> = reply
                                     .get("warnings")
                                     .and_then(serde_json::Value::as_array)
                                     .map(|items| items.iter().filter_map(serde_json::Value::as_str).map(str::to_owned).collect())
@@ -446,11 +491,28 @@ impl PcbApp {
                                     .unwrap_or_default();
                                 let (pruned_membership_count, affected_object_count, can_apply, refusal) = parse_board_setup_preview(board_preview);
                                 edit.candidate = Candidate::new(setup, edit.unit);
+                                let reference_params = match edit.reference_params() {
+                                    Ok(params) => params,
+                                    Err(error) => {
+                                        let _ = self.session.execute(pcbcraft_engine::CANCEL_BOARD_SETUP_PREVIEW, &json!({"plan_token": plan_token}));
+                                        edit.ipc_preview = None;
+                                        edit.error = Some(error);
+                                        return;
+                                    }
+                                };
+                                let review_references = reference_params != json!({});
+                                #[cfg(not(target_arch = "wasm32"))]
+                                let warnings = {
+                                    let mut warnings = warnings;
+                                    self.warn_removed_defaults(edit, &mut warnings);
+                                    warnings
+                                };
                                 edit.error = if can_apply { None } else { refusal.clone() };
                                 edit.ipc_notice = Some(ipc_preview_notice(can_apply).into());
                                 edit.ipc_preview = Some(IpcPreview {
                                     plan_token,
                                     staged_setup: setup_value,
+                                    reference_params,
                                     warnings,
                                     reported_properties,
                                     pruned_membership_count,
@@ -461,6 +523,9 @@ impl PcbApp {
                                 edit.locked.clear();
                                 edit.material_edit = None;
                                 edit.profile_notice = None;
+                                if review_references {
+                                    self.refresh_ipc_preview(edit);
+                                }
                             }
                             (Err(error), _) => edit.error = Some(error.to_string()),
                             (_, None) => edit.error = Some("IPC-2581 preview did not return a plan token.".into()),
@@ -515,8 +580,8 @@ impl PcbApp {
                 }
             }
             ProfileAction::ImportIpc2581 => {
-                if edit.board.is_none() || edit.initializing {
-                    edit.error = Some("Apply board setup before importing IPC-2581.".into());
+                if let Some(reason) = edit.ipc_import_blocker(edit.physical_draft_unchanged()) {
+                    edit.error = Some(reason.into());
                     return;
                 }
                 match self.board_profile_files.start_ipc(ctx, None) {
@@ -533,7 +598,7 @@ impl PcbApp {
                     edit.error = Some("Apply board setup before exporting IPC-2581.".into());
                     return;
                 }
-                if !edit.setup_matches_applied() {
+                if edit.ipc_preview.is_some() || !edit.physical_draft_unchanged() {
                     edit.error = Some("Apply or discard pending setup changes before exporting the applied IPC-2581 stackup.".into());
                     return;
                 }

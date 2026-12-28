@@ -1168,9 +1168,64 @@ fn ipc2581_shot_keyboard_focus() {
     assert_eq!(h.get_by_role_and_label(egui::accesskit::Role::TextInput, "IPC-2581 stackup name").value().as_deref(), Some("MainStack"));
 }
 
-/// Export IPC-2581 exports the board's applied setup, so it disables while unapplied draft
-/// edits or a staged IPC-2581 preview are pending and re-enables once reverted, discarded or
-/// applied.
+/// Starting with the two-layer preset, supply the remaining strict export dimensions using
+/// only the form. Explicit zero tolerance must not be mistaken for an unspecified value.
+#[test]
+fn ipc2581_physical_form_supplies_strict_export_dimensions() {
+    let mut h = harness(1200.);
+    click(&mut h, "Board setup");
+    page(&mut h, "Physical stackup");
+    for (name, tolerance) in [("Dielectric 1", "0.01 mm"), ("Top", "0 mm"), ("Bottom", "0.001 mm")] {
+        let label = format!("{name} thickness");
+        h.get_by_role_and_label(egui::Role::TextInput, &label).scroll_to_me();
+        h.run();
+        h.get_by_role_and_label(egui::Role::TextInput, &label).click();
+        h.run();
+        replace(&mut h, "Thickness tolerance", tolerance);
+    }
+    replace(&mut h, "Finished board thickness", "1.6 mm");
+    replace(&mut h, "Finished board tolerance", "0.1 mm");
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    assert_eq!(setup.stackup().finished_thickness_nm, Some(1_600_000));
+    assert_eq!(setup.stackup().finished_thickness_tolerance_nm, Some(100_000));
+    let tolerances: Vec<_> = setup.copper_stack().map(|c| c.finished.unwrap().tolerance_nm).collect();
+    assert_eq!(tolerances, [Some(0), Some(1_000)]);
+    pcbcraft_engine::board::stack_exchange::export(setup, "2026-01-01T00:00:00Z").unwrap();
+}
+
+/// A file completion cannot overwrite edits made during the picker or after staging. A second
+/// import may replace the first preview while the staged physical draft remains untouched.
+#[test]
+fn ipc2581_import_protects_pending_physical_edits_and_allows_preview_replacement() {
+    let (mut h, xml) = exportable_ipc_harness(1200.);
+    let foreign = modified_foreign_ipc_xml(&h, &xml);
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    h.state_mut().deliver_ipc2581_import_for_test(foreign.clone());
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    let first = edit.ipc_preview.as_ref().unwrap().plan_token.clone();
+    assert!(!h.get_by_role_and_label(egui::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
+    h.state_mut().deliver_ipc2581_import_for_test(xml);
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    let second = edit.ipc_preview.as_ref().unwrap().plan_token.clone();
+    assert_ne!(first, second);
+    h.state_mut().deliver_ipc2581_import_for_test(foreign);
+    let Dialog::BoardSetup(edit) = &mut h.state_mut().dialog else { panic!("setup") };
+    edit.candidate.finished.text = "1.7 mm".into();
+    h.run();
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert_eq!(edit.candidate.finished.text, "1.7 mm");
+    assert_eq!(edit.ipc_preview.as_ref().unwrap().plan_token, second);
+    assert!(edit.error.as_deref().is_some_and(|s| s.contains("Apply or discard")));
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.board_setup_preview().unwrap().plan_token.to_string(), second);
+}
+
+/// Export and import both protect unapplied physical edits; only export blocks untouched previews.
 #[test]
 fn ipc2581_export_disables_until_draft_changes_are_applied_or_discarded() {
     let (mut h, xml) = exportable_ipc_harness(1200.);
@@ -1185,6 +1240,8 @@ fn ipc2581_export_disables_until_draft_changes_are_applied_or_discarded() {
     replace(&mut h, "Layer name Top", "SignalTop");
     page(&mut h, "Profiles");
     assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Export IPC-2581…").accesskit_node().is_disabled());
+
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Import IPC-2581…").accesskit_node().is_disabled());
 
     // Reverting the edit restores agreement with the applied setup and re-enables Export.
     page(&mut h, "Board editor layers");
