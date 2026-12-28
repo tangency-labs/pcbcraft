@@ -191,6 +191,24 @@ pub(crate) mod regeneration {
         (session, intent)
     }
 
+    /// Reference text edits are board edits that cannot account for teardrops yet: the bulk and
+    /// the single-footprint command are both refused on a board with teardrops, and nothing changes.
+    #[test]
+    fn reference_text_edits_are_unavailable_with_teardrops() {
+        let (mut session, _) = checked_site();
+        let ids: Vec<String> = view(&session).footprints().map(|footprint| footprint.id.clone()).collect();
+        let (before, revision) = (encode_documents(session.snapshot().unwrap()).unwrap(), session.revision());
+        for (command, params) in [
+            (crate::SET_FOOTPRINT_REFERENCE_SETTINGS, json!({"footprints":ids,"set":{"visible":false},"expected_revision":revision})),
+            (crate::SET_FOOTPRINT_REFERENCE_TEXT, json!({"footprint":ids[0],"appearance":{"visible":false},"expected_revision":revision})),
+        ] {
+            let error = session.apply(command, &params).unwrap_err();
+            assert!(matches!(&error, CommandError::Unavailable(text) if text == crate::board::teardrop::UNSUPPORTED), "{command}: {error:?}");
+        }
+        assert_eq!(session.revision(), revision);
+        assert_eq!(before, encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
     /// Read-only guide discovery admits teardrops without weakening circular placement guards.
     #[test]
     fn circular_guides_inspect_teardrops_without_mutation() {
