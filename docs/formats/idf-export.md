@@ -44,7 +44,7 @@ and a closed Board Outline, and is refused without them.
 | Library outlines | In the part's own frame with Y up, counterclockwise, the first point repeated at the end |
 | Top-side rotation | The board rotation, counterclockwise seen from the top |
 | Bottom-side rotation | `(360 - r) % 360` for board rotation `r` |
-| Date | Fixed at `1970/01/01.00:00:00`, so the same board gives the same bytes |
+| Date | Fixed at `1970/01/01.00:00:00`, so the same board under the same project name gives the same bytes |
 
 The specification places a part in three steps: move its origin to X, Y; for a
 bottom part, flip it about its own Y axis; then turn it counterclockwise in its

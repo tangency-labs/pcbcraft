@@ -816,8 +816,8 @@ part's outline is its courtyard and its height comes from the courtyard's
 recorded height band; a part without a recorded height is listed in `findings`
 and left out, never given an invented height. Bottom-side rotations follow the
 IDF rule (flip about the part's Y axis, then turn in its own frame). It edits
-nothing, gives the same bytes for the same board, and keeps its reply with
-`inspect: false`; see [IDF export](formats/idf-export.md).
+nothing, gives the same bytes for the same board and project name, and keeps
+its reply with `inspect: false`; see [IDF export](formats/idf-export.md).
 `pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
 layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
 for Base or the assembly variant `variant` names. It is refused where the Gerber

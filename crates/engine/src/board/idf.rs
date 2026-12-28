@@ -36,7 +36,7 @@ mod tests;
 /// Generate the addressed board's IDF 3.0 board and library files; edits nothing.
 pub const EXPORT_IDF: &str = "pcb.export_idf";
 
-/// The fixed header date, so the same board always gives the same bytes.
+/// The fixed header date, so the same board under the same project name always gives the same bytes.
 pub const DATE: &str = "1970/01/01.00:00:00";
 
 /// The source system field of both headers.
@@ -207,7 +207,8 @@ impl BoardView<'_> {
     /// vias or footprints as keepouts, and each placed part with a courtyard height; and the
     /// library file with one outline and height per footprint definition.
     ///
-    /// The output depends only on the board, so the same board gives the same bytes. Fails
+    /// The output depends only on the board and the project name, which the header and the file
+    /// names carry, so the same board under the same name gives the same bytes. Fails
     /// without a board setup, a known thickness or a closed Board Outline, for curved outline
     /// drawings, when a closed outline drawing crosses or touches itself, and when closed outline
     /// drawings meet. Everything else the files leave out is reported in the findings.
