@@ -2202,6 +2202,8 @@ fn prepared_block_jobs_match_sync_handle_hierarchy_cancel_and_stale_revision() {
     assert!(!prep_preview.is_effectful());
     let preview_reply = prep_dest.commit_block(prep_preview, false).unwrap();
     assert_eq!(preview_reply["block_preview"], sync_preview["block_preview"]);
+    let browser_preview = prep_dest.prepare_insert_block(&preview_params).unwrap().browser_transfer(|| true).unwrap();
+    assert_eq!(prep_dest.commit_block(browser_preview, false).unwrap(), preview_reply);
 
     // Cooperative cancel on insert leaves state untouched.
     let insert_params =
@@ -2233,6 +2235,18 @@ fn prepared_block_jobs_match_sync_handle_hierarchy_cancel_and_stale_revision() {
     assert_eq!(prep_dest.project().unwrap().sheets().count(), sync_dest.project().unwrap().sheets().count());
     assert_eq!(prep_dest.project().unwrap().components.len(), sync_dest.project().unwrap().components.len());
     assert_eq!(sync_insert["revision"], sync_dest.revision());
+
+    // Worker deltas must carry both terminal-to-label and terminal-to-port wires,
+    // and preserve the first copy while appending a second child and its fresh IDs.
+    let params = json!({"text":block_text,"x_nm":50*GRID_NM,"y_nm":20*GRID_NM,"expected_revision":prep_dest.revision()});
+    let browser_insert = prep_dest.prepare_insert_block(&params).unwrap().browser_transfer(|| true).unwrap();
+    prep_dest.commit_block(browser_insert, false).unwrap();
+    let saved = crate::persistence::encode_documents(prep_dest.snapshot().unwrap()).unwrap();
+    let reopened = crate::persistence::decode_documents(&saved).unwrap();
+    assert_eq!(reopened.sheet_symbols().len(), 2);
+    for child in reopened.sheets.iter().skip(1) {
+        assert_eq!((child.wires.len(), child.labels.len(), child.net_labels.len()), (2, 1, 1));
+    }
 }
 
 /// Shared destination nets must not expand the preview or impose a dry-run-only validation limit.

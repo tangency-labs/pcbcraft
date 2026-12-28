@@ -258,7 +258,13 @@ pub(super) struct Reader {
 
 impl Reader {
     /// Read one worker batch without a project codec, net traversal or placement pass.
-    pub(super) fn apply(&mut self, source: &BlockSource, next: &mut Project, batch: &[u8]) -> Result<(), String> {
+    pub(super) async fn apply<F: Future<Output = bool>>(
+        &mut self,
+        source: &BlockSource,
+        next: &mut Project,
+        batch: &[u8],
+        resume: &mut impl FnMut() -> F,
+    ) -> Result<bool, String> {
         for row in serde_json::Deserializer::from_slice(batch).into_iter::<Row>() {
             let row = row.map_err(|e| e.to_string())?;
             if !self.started && !matches!(row, Row::Storage(..)) {
@@ -284,6 +290,18 @@ impl Reader {
                     self.docs.insert(path, text.into_bytes());
                 }
                 Row::Part(part) => {
+                    // Avoid a single deep copy of the destination's entire part table
+                    // on the first append. The remainder of the overlay now owns it.
+                    if Arc::ptr_eq(&next.components, &source.snapshot.components) {
+                        let mut parts = BTreeMap::new();
+                        for (i, (&id, part)) in source.snapshot.components.iter().enumerate() {
+                            if i % ROWS == 0 && !resume().await {
+                                return Ok(false);
+                            }
+                            parts.insert(id, part.clone());
+                        }
+                        next.components = Arc::new(parts);
+                    }
                     let Part {
                         definition,
                         ordinal,
@@ -394,17 +412,29 @@ impl Reader {
                     Arc::make_mut(&mut next.asset_payloads).remove(&path);
                 }
                 Row::Embed(record) => {
-                    if let Err(reason) = part_instances::model_storage::embed(
+                    use std::task::{Context, Poll, Waker};
+                    let meter = library::sources::WorkMeter::default();
+                    let mut work = std::pin::pin!(part_instances::model_storage::embed_from_catalog(
                         &source.libraries,
-                        &source.snapshot.asset_payloads,
                         Arc::make_mut(&mut next.asset_payloads),
                         &record,
-                    ) {
-                        self.refused.push((record.reference(), reason));
+                        &meter,
+                    ));
+                    loop {
+                        meter.set_budget(1);
+                        if let Poll::Ready(result) = work.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                            if let Err(reason) = result {
+                                self.refused.push((record.reference(), reason));
+                            }
+                            break;
+                        }
+                        if !resume().await {
+                            return Ok(false);
+                        }
                     }
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }

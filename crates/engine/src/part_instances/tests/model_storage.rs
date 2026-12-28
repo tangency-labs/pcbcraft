@@ -163,6 +163,34 @@ fn deferred_block_embeds_new_model_pins_and_preserves_refusals() {
     assert_eq!(results[0], results[2]);
 }
 
+/// A cancellation between chunks of an installed model must discard the entire overlay.
+#[test]
+fn browser_block_can_cancel_while_verifying_new_model_bytes() {
+    use crate::clipboard::blocks::CAPTURE;
+    let large = vec![42; 1024 * 1024];
+    let models = [("resistor-body", large.as_slice(), "allowed")];
+    let mut source = fixture(&models, library(&[&large]));
+    let capture = source.execute(CAPTURE, &json!({"expected_revision":source.revision(),"name":"Large model"})).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut dest = unplaced(&models, library(&[&large]), reads.clone());
+    try_set(&mut dest, json!({"default":"embed"})).unwrap();
+    let original = dest.snapshot().unwrap();
+    let params = json!({"expected_revision":dest.revision(),"text":capture["block"],"x_nm":0,"y_nm":0});
+    let mut after_read = 0;
+    let result = dest.prepare_insert_block(&params).unwrap().browser_transfer(|| {
+        if reads.load(Ordering::SeqCst) > 0 {
+            after_read += 1;
+        }
+        after_read < 2
+    });
+    assert_eq!(after_read, 2);
+    assert!(result.is_none());
+    assert!(Arc::ptr_eq(&original, &dest.snapshot().unwrap()));
+    let prepared = dest.prepare_insert_block(&params).unwrap().browser_transfer(|| true).unwrap();
+    dest.commit_block(prepared, false).unwrap();
+    assert_eq!(dest.project().unwrap().asset_payload(&asset(&large)), Some(large.as_slice()));
+}
+
 /// Embed saves the record and the bytes once, under project/72 and container/4; the project
 /// reopens offline from a folder or an archive, and an unchanged save changes no byte.
 #[test]

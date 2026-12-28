@@ -67,8 +67,7 @@ impl BlockJob {
             return Ok(None);
         }
         for batch in batches {
-            reader.apply(&self.source, &mut next, &batch?)?;
-            if !resume().await {
+            if !reader.apply(&self.source, &mut next, &batch?, &mut resume).await? || !resume().await {
                 return Ok(None);
             }
         }
@@ -166,7 +165,7 @@ mod tests {
             let next = match &ready.outcome {
                 PreparedOutcome::Preview(_, cursor) => &cursor.project,
                 PreparedOutcome::Insert { candidate, .. } => candidate,
-                _ => unreachable!(),
+                PreparedOutcome::Captured(_) => panic!("insertion returned a capture"),
             };
             assert!(Arc::ptr_eq(&next.texts, &original.texts));
             assert!(Arc::ptr_eq(&next.asset_payloads, &original.asset_payloads));
