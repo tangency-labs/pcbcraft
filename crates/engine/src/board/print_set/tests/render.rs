@@ -89,7 +89,9 @@ fn paint_stream(image: &mut Pixmap, parts: &[&str], page: &str, commands: &str, 
                 assert!(font.contains("/FontMatrix [0.001 0 0 0.001 0 0]"));
                 let names: Vec<_> = font.split_once("/Differences [1 ").unwrap().1.split_once(']').unwrap().0.split_whitespace().collect();
                 let scale = number(size) / 1000.;
-                for pair in codes.trim_matches(['<', '>']).as_bytes().chunks_exact(2) {
+                let (pairs, remainder) = codes.trim_matches(['<', '>']).as_bytes().as_chunks::<2>();
+                assert!(remainder.is_empty(), "incomplete glyph code");
+                for pair in pairs {
                     let code = usize::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
                     let program = stream(object(parts, font, &format!("{} ", names[code - 1])));
                     let metrics: Vec<_> = program.split_whitespace().take(6).map(number).collect();
