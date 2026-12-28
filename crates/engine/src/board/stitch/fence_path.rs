@@ -507,17 +507,20 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
     let cb = XY(bcx, bcy);
     let ra = a.radius();
     let rb = b.radius();
+    let r_diff = (ra - rb).abs();
     let delta = cb.minus(ca);
     let dist_c = delta.norm();
 
     if dist_c <= JOIN_EPSILON_NM {
+        if r_diff > JOIN_EPSILON_NM {
+            return false;
+        }
         if arc_sign(a, a_rev) != arc_sign(b, b_rev) {
             return true;
         }
         return a.sweep() + b.sweep() >= TAU - JOIN_EPSILON_NM / ra.max(rb).max(1.0);
     }
 
-    let r_diff = (ra - rb).abs();
     let r_sum = ra + rb;
     if dist_c < r_diff - JOIN_EPSILON_NM || dist_c > r_sum + JOIN_EPSILON_NM {
         return false;

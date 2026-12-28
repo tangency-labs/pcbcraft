@@ -585,3 +585,41 @@ fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<
     assert_eq!(run(outer_sides(&smooth_a, &smooth_b, &canceled))?, (-1.0, 1.0));
     Ok(())
 }
+
+#[test]
+fn pair_distinguishes_separated_concentric_arcs_from_coincident_overlaps() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
+    let joint = (5_000_000, 0);
+    // Concentric sweeps with distinct radii (1 nm apart) share only the authored joint via
+    // a1's radial end link even when their sweeps sum to a full turn or reverse direction.
+    let a1 = make_arc((0, 0), (0, 5_000_001), joint, Direction::Counterclockwise)?;
+    let a2 = make_arc((0, 0), joint, (0, 5_000_000), Direction::Counterclockwise)?;
+    let b = [make_arc((0, 0), (6_000_000, 8_000_000), (-6_000_000, 8_000_000), Direction::Counterclockwise)?];
+    assert!(!adjacent_touches(a1, a2));
+    assert!(!adjacent_touches(a2.reversed(), a1.reversed()));
+    let a = [a1, a2];
+    assert_eq!(run(outer_sides(&a, &b, &canceled))?, (-1.0, 1.0));
+    assert_eq!(run(outer_sides(&reverse_chain(&a), &reverse_chain(&b), &canceled))?, (1.0, -1.0));
+    assert_eq!(run(align_pair_legs(&a, &b, &canceled))?.1, (-1.0, 1.0));
+    assert_eq!(run(align_pair_legs(&a, &reverse_chain(&b), &canceled))?.1, (-1.0, 1.0));
+
+    let a2_cw = make_arc((0, 0), joint, (0, 5_000_000), Direction::Clockwise)?;
+    assert!(!adjacent_touches(a1, a2_cw));
+    assert!(!adjacent_touches(a2_cw.reversed(), a1.reversed()));
+
+    // Coincident radii still refuse full-turn wraparound and reversals.
+    let same_a1 = make_arc((0, 0), (0, 5_000_000), joint, Direction::Counterclockwise)?;
+    assert!(adjacent_touches(same_a1, a2));
+    assert!(adjacent_touches(a2.reversed(), same_a1.reversed()));
+    let same_a = [same_a1, a2];
+    assert!(run(outer_sides(&same_a, &b, &canceled)).is_err());
+    assert!(run(outer_sides(&reverse_chain(&same_a), &reverse_chain(&b), &canceled)).is_err());
+    assert!(adjacent_touches(same_a1, a2_cw));
+    assert!(adjacent_touches(a2_cw.reversed(), same_a1.reversed()));
+
+    // Unequal concentric radii whose radial links overlap along the same ray still refuse.
+    let overlap_link_b = make_arc((0, 0), (3_000_000, 4_000_001), joint, Direction::Clockwise)?.reversed();
+    assert!(adjacent_touches(a1, overlap_link_b));
+    assert!(adjacent_touches(overlap_link_b.reversed(), a1.reversed()));
+    Ok(())
+}
