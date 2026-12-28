@@ -938,14 +938,26 @@ fn peer_zones_cold_fill_honors_worker_budget_and_matches_bytes() {
     for workers in [2, 4, 100] {
         let (multi, multi_trace) = run_cold_fill(workers);
         assert_eq!(multi.comparison_bytes().unwrap(), single_bytes, "peer-zone fill bytes diverged for workers={workers}");
+        let expected_group = if super::batch::active_workers(workers, 2) > 1 { 2 } else { 1 };
+        assert_eq!(multi_trace.max_zone_group, expected_group, "unexpected peer-zone batching for workers={workers}");
         if multi_trace.max_zone_group > 1 {
             assert_eq!(multi_trace.max_inner_workers, 1, "parallel peer zones must not multiply inner workers");
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if super::super::parallel::default_worker_count() >= 2 {
-            assert_eq!(multi_trace.max_zone_group, 2, "expected peer-zone batching for workers={workers}");
+        } else {
+            assert_eq!(multi_trace.off_thread_zones, 0, "singleton peer-zone fallback must run on the calling thread");
         }
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    super::batch::with_unavailable_pool(|| {
+        for workers in [2, 4, 100] {
+            assert_eq!(super::batch::active_workers(workers, 2), 1);
+            let (fallback, fallback_trace) = run_cold_fill(workers);
+            assert_eq!(fallback.comparison_bytes().unwrap(), single_bytes, "unavailable-pool fill bytes diverged for workers={workers}");
+            assert_eq!(fallback_trace.max_zone_group, 1, "unavailable pool must fall back to singleton groups for workers={workers}");
+            assert_eq!(fallback_trace.off_thread_zones, 0, "unavailable pool must not run zones off-thread for workers={workers}");
+            assert_eq!(fallback_trace.max_inner_workers, 1);
+        }
+    });
 
     let run_cold_drc = |workers: usize| {
         let project = decode_packed(&packed).unwrap().project;

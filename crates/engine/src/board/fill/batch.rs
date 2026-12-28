@@ -82,10 +82,32 @@ where
     items.iter().map(compute).collect()
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static TEST_FORCE_NO_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn with_unavailable_pool<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_FORCE_NO_POOL.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = TEST_FORCE_NO_POOL.with(|flag| flag.replace(true));
+    let _reset = Reset(prev);
+    f()
+}
+
 /// Bound simultaneous kernel copies across all open boards. Thread creation
 /// failures leave the sequential path available even on restricted hosts.
 #[cfg(not(target_arch = "wasm32"))]
 fn pool() -> Option<&'static rayon::ThreadPool> {
+    #[cfg(test)]
+    if TEST_FORCE_NO_POOL.with(std::cell::Cell::get) {
+        return None;
+    }
     static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let count = super::super::parallel::default_worker_count().min(super::super::parallel::MAX_WORKERS);

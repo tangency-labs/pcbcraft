@@ -45,9 +45,42 @@ pub(crate) fn effective_workers(requested: usize, item_count: usize, min_items_p
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    /// Optional cap on successful helper thread spawns in tests (`Some(0)` refuses the first
+    /// helper; `Some(k)` allows `k` helpers then refuses the next).
+    static TEST_SPAWN_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_scoped_worker<'scope, 'env, F>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    f: F,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, ()>>
+where
+    F: FnOnce() + Send + 'scope,
+{
+    #[cfg(test)]
+    {
+        let refused = TEST_SPAWN_LIMIT.with(|limit| match limit.get() {
+            Some(0) => true,
+            Some(remaining) => {
+                limit.set(Some(remaining - 1));
+                false
+            }
+            None => false,
+        });
+        if refused {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "simulated thread spawn refusal"));
+        }
+    }
+    std::thread::Builder::new().spawn_scoped(scope, f)
+}
+
 /// Process `0..total` in chunks of `chunk_size` and return one value per chunk in ascending
 /// chunk order. Uses scoped threads on native targets when `workers > 1` and there are at
-/// least two chunks; otherwise runs sequentially on the calling thread.
+/// least two chunks; if OS thread creation is refused, the calling thread and any started
+/// helpers drain the remaining chunks without panicking.
 pub(crate) fn map_chunks<T: Send>(workers: usize, total: usize, chunk_size: usize, run: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
     if total == 0 {
         return Vec::new();
@@ -62,8 +95,9 @@ pub(crate) fn map_chunks<T: Send>(workers: usize, total: usize, chunk_size: usiz
         std::thread::scope(|scope| {
             let next_chunk = &next_chunk;
             let run = &run;
-            for slot in &mut per_worker {
-                scope.spawn(move || {
+            let (caller_slot, helper_slots) = per_worker.split_first_mut().expect("worker_count >= 2");
+            for slot in helper_slots {
+                let spawned = spawn_scoped_worker(scope, move || {
                     loop {
                         let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
                         if chunk >= num_chunks {
@@ -74,6 +108,18 @@ pub(crate) fn map_chunks<T: Send>(workers: usize, total: usize, chunk_size: usiz
                         slot.push((chunk, run(start, end)));
                     }
                 });
+                if spawned.is_err() {
+                    break;
+                }
+            }
+            loop {
+                let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                if chunk >= num_chunks {
+                    break;
+                }
+                let start = chunk * chunk_size;
+                let end = (start + chunk_size).min(total);
+                caller_slot.push((chunk, run(start, end)));
             }
         });
         let mut all: Vec<(usize, T)> = per_worker.into_iter().flatten().collect();
@@ -91,8 +137,10 @@ pub(crate) fn map_chunks<T: Send>(workers: usize, total: usize, chunk_size: usiz
         .collect()
 }
 
-/// Process `0..total` in chunks of `chunk_size`, accumulating into one `T` per worker without
-/// locks. Callers merge the returned worker accumulators in a deterministic order.
+/// Process `0..total` in chunks of `chunk_size`, accumulating into one `T` per participating
+/// worker without locks. Callers merge the returned worker accumulators in a deterministic order.
+/// If OS thread creation is refused, the calling thread and any started helpers drain the
+/// remaining chunks without panicking.
 pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chunk_size: usize, run: impl Fn(usize, usize, &mut T) + Sync) -> Vec<T> {
     if total == 0 {
         return Vec::new();
@@ -105,11 +153,13 @@ pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chun
             let worker_count = workers.min(num_chunks).min(MAX_WORKERS);
             let next_chunk = AtomicUsize::new(0);
             let mut per_worker: Vec<T> = (0..worker_count).map(|_| T::default()).collect();
+            let mut spawned_helpers = 0usize;
             std::thread::scope(|scope| {
                 let next_chunk = &next_chunk;
                 let run = &run;
-                for slot in &mut per_worker {
-                    scope.spawn(move || {
+                let (caller_slot, helper_slots) = per_worker.split_first_mut().expect("worker_count >= 2");
+                for slot in helper_slots {
+                    let spawned = spawn_scoped_worker(scope, move || {
                         loop {
                             let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
                             if chunk >= num_chunks {
@@ -120,8 +170,23 @@ pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chun
                             run(start, end, slot);
                         }
                     });
+                    if spawned.is_ok() {
+                        spawned_helpers += 1;
+                    } else {
+                        break;
+                    }
+                }
+                loop {
+                    let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= num_chunks {
+                        break;
+                    }
+                    let start = chunk * chunk_size;
+                    let end = (start + chunk_size).min(total);
+                    run(start, end, caller_slot);
                 }
             });
+            per_worker.truncate(1 + spawned_helpers);
             return per_worker;
         }
     }
@@ -184,5 +249,45 @@ mod tests {
             assert_eq!(visited, expected, "workers={workers}");
         }
         assert!(fold_workers(8, 0, 29, |_, _, _: &mut Vec<usize>| {}).is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn with_spawn_limit<R>(limit: usize, f: impl FnOnce() -> R) -> R {
+        struct Reset(Option<usize>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_SPAWN_LIMIT.with(|cell| cell.set(self.0));
+            }
+        }
+        let prev = TEST_SPAWN_LIMIT.with(|cell| cell.replace(Some(limit)));
+        let _reset = Reset(prev);
+        f()
+    }
+
+    /// Refusal on the first or a later helper spawn must fall back cleanly without panicking,
+    /// preserving chunk order and exact-once coverage for both `map_chunks` and `fold_workers`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn spawn_refusal_falls_back_cleanly_for_map_and_fold() {
+        let expected_map: Vec<Vec<usize>> =
+            (0..500usize).collect::<Vec<_>>().chunks(17).map(|slice| slice.iter().map(|&x| x * 3 + 1).collect()).collect();
+        let expected_fold: Vec<usize> = (0..1_000).collect();
+
+        for spawn_limit in [0, 1, 2] {
+            let actual_map = with_spawn_limit(spawn_limit, || {
+                map_chunks(8, 500, 17, |start, end| (start..end).map(|x| x * 3 + 1).collect::<Vec<_>>())
+            });
+            assert_eq!(actual_map, expected_map, "map_chunks spawn_limit={spawn_limit}");
+
+            let buckets = with_spawn_limit(spawn_limit, || {
+                fold_workers(8, 1_000, 29, |start, end, acc: &mut Vec<usize>| {
+                    acc.extend(start..end);
+                })
+            });
+            assert_eq!(buckets.len(), 1 + spawn_limit, "fold_workers active buckets for spawn_limit={spawn_limit}");
+            let mut visited: Vec<usize> = buckets.into_iter().flatten().collect();
+            visited.sort_unstable();
+            assert_eq!(visited, expected_fold, "fold_workers spawn_limit={spawn_limit}");
+        }
     }
 }
