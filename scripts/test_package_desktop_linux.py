@@ -98,6 +98,26 @@ class LinuxArchitectureTests(unittest.TestCase):
             self.assertFalse((work / "out" / "symbols").exists())
             self.assertEqual(mocks["package_linux"].call_args.args[0], "linux-aarch64")
 
+    def test_appimage_carries_the_notices_of_its_own_target(self):
+        package_appimage = self.script["package_appimage"]
+        for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                portable = work / "pcbcraft-1.2.3-linux"
+                for folder in (portable, work / "resources", work / "artifacts"):
+                    folder.mkdir()
+                for program in ("pcbcraft", "pcbcraft-cli"):
+                    (portable / program).write_bytes(b"program")
+                mocks = dict(
+                    command=Mock(return_value="pcbcraft-cli 1.2.3\n"),
+                    dependency_notices=Mock(side_effect=lambda target, _programs: f"Notices for {target}\n"),
+                )
+                with patch.dict(package_appimage.__globals__, mocks), patch("subprocess.run"):
+                    package_appimage(work, work / "artifacts", work / "resources", portable, work / "pcbcraft-appimage", "1.2.3", target)
+                mocks["dependency_notices"].assert_called_once_with(target, ("pcbcraft", "pcbcraft-cli", "pcbcraft-appimage"))
+                notices = work / "PCBcraft.AppDir/usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt"
+                self.assertEqual(notices.read_text(encoding="utf-8"), f"Notices for {target}\n")
+
 
 if __name__ == "__main__":
     unittest.main()
