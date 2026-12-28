@@ -1987,6 +1987,63 @@ fn paste_coverage_skips_separate_mounting_paste_only_on_contact() {
 }
 
 #[test]
+fn paste_coverage_skips_contacting_mounting_paste_text_and_keeps_controls() {
+    use crate::board::padstack::PadStack;
+    use user_artwork::{Artwork as LayerArtwork, Content, LayerRef, LocalSide, TechnicalPurpose, Text, TextStyle};
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut ep = land("EP", 0, (4_000_000, 4_000_000), PadShape::Rectangle, None);
+    let aperture = OffsetLand {
+        geometry: LandGeometry { width_nm: 1_999_996, height_nm: 4_000_000, ..ep.land() },
+        offset: Point { x_nm: -1_000_000, y_nm: 0 },
+    };
+    ep.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: aperture }), ..PadStack::default() }));
+    doc["pads"] = json!([ep]);
+    let run = |fixture: &mut Fixture, doc: &Value| {
+        let docs = edited(fixture, |_| doc.to_string());
+        fixture.session.execute(CHECK, &json!({"documents":docs})).unwrap()
+    };
+    let text = |side, x_nm, content| LayerArtwork::Text {
+        layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side },
+        text: Text {
+            at: Point { x_nm, y_nm: 0 },
+            style: TextStyle {
+                height_nm: 1_000_000,
+                width_nm: 1_000_000,
+                stroke_nm: 150_000,
+                rotation_mdeg: 0,
+                horizontal: None,
+                vertical: None,
+                mirrored: false,
+            },
+            content,
+        },
+    };
+    let bare = run(&mut fixture, &doc);
+    assert_eq!(bare["totals"]["paste.pad.coverage"], 1);
+    let finding = bare["findings"].as_array().unwrap().iter().find(|f| f["rule"] == "paste.pad.coverage").unwrap();
+    assert_eq!(finding["measured"]["value"], 499_999);
+
+    // Literal mounting paste text touching the uncovered half skips the partial coverage finding.
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 1_000_000, Content::Literal { value: "X".into() })]);
+    let touching = run(&mut fixture, &doc);
+    assert_ne!(bare["capture_digest"], touching["capture_digest"]);
+    assert_eq!(touching["totals"]["paste.pad.coverage"], 0);
+
+    // Controls: moving the literal X off the pad or to the opposite face retains the low finding.
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 4_000_000, Content::Literal { value: "X".into() })]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 1);
+    doc["layer_artwork"] = json!([text(LocalSide::Opposite, 1_000_000, Content::Literal { value: "X".into() })]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 1);
+
+    // Placement-dependent mounting paste text cannot prove separation at library check time.
+    doc["layer_artwork"] = json!([text(LocalSide::Mounting, 4_000_000, Content::Reference)]);
+    assert_eq!(run(&mut fixture, &doc)["totals"]["paste.pad.coverage"], 0);
+}
+
+#[test]
 fn paste_coverage_rounds_before_comparing_and_rejects_named_through_holes() {
     use crate::board::padstack::PadStack;
 

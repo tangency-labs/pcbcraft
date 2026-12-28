@@ -42,15 +42,40 @@ pub(super) fn capture_copper(artwork: &[user_artwork::Artwork], work: &mut Budge
 /// Capture the other source of paste printed by fabrication, after capture_copper has
 /// checked the layer artwork count. Invalid draft annotations are not process graphics.
 pub(super) fn capture_paste_artwork(artwork: &[user_artwork::Artwork], work: &mut Budget) -> Result<Vec<user_artwork::Artwork>, CheckError> {
-    use user_artwork::{Artwork, LayerRef, LocalSide, TechnicalPurpose};
+    use user_artwork::{Artwork, Content, LayerRef, LocalSide, TechnicalPurpose};
 
     let mut paste = Vec::new();
     for item in artwork {
-        if let Artwork::Shape { layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting }, shape } = item {
-            work.charge(64usize.saturating_add(16usize.saturating_mul(graphic_work(&shape.geometry))))?;
-            if item.validate().is_ok() {
-                paste.push(item.clone());
+        match item {
+            Artwork::Shape { layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting }, shape } => {
+                work.charge(64usize.saturating_add(16usize.saturating_mul(graphic_work(&shape.geometry))))?;
+                if item.validate().is_ok() {
+                    paste.push(item.clone());
+                }
             }
+            Artwork::Text { layer: LayerRef::Technical { purpose: TechnicalPurpose::Paste, side: LocalSide::Mounting }, text } => {
+                match &text.content {
+                    Content::Literal { value } => {
+                        work.text(value)?;
+                        work.charge(64usize.saturating_add(16usize.saturating_mul(value.len())))?;
+                        if item.validate().is_ok() {
+                            paste.push(item.clone());
+                        }
+                    }
+                    Content::Reference | Content::Value => {
+                        work.charge(128)?;
+                        if item.validate().is_ok() {
+                            paste.push(item.clone());
+                        }
+                    }
+                    Content::Field { id } => {
+                        work.text(id)?;
+                        work.charge(128)?;
+                        paste.push(item.clone());
+                    }
+                }
+            }
+            _ => {}
         }
     }
     Ok(paste)
@@ -60,16 +85,34 @@ fn contour_units(contour: &Contour) -> usize {
     contour.resolved_regions().map_or_else(|| contour.vertices().len(), |regions| regions.boundary_edge_count().unwrap_or(0))
 }
 
+struct SeparatePaste {
+    contours: Vec<(Contour, usize)>,
+    unresolved: bool,
+}
+
 /// Match the filled paths and round-ended strokes plotted by footprint_process_graphics,
 /// plus explicit paste on pads with omitted mounting copper (including KiCad imports).
-fn separate_paste(footprint: &FootprintCapture, work: &mut Budget) -> Result<Vec<(Contour, usize)>, CheckError> {
+fn separate_paste(footprint: &FootprintCapture, work: &mut Budget) -> Result<SeparatePaste, CheckError> {
     let mut contours = Vec::new();
+    let mut unresolved = false;
     let mut add = |contour: Contour| {
         let units = contour_units(&contour);
         contours.push((contour, units));
     };
     for item in &footprint.mounting_paste_artwork {
         work.checkpoint()?;
+        if let user_artwork::Artwork::Text { text, .. } = item {
+            match &text.content {
+                user_artwork::Content::Literal { value } => {
+                    work.charge(64usize.saturating_add(16usize.saturating_mul(value.len())))?;
+                }
+                user_artwork::Content::Reference | user_artwork::Content::Value | user_artwork::Content::Field { .. } => {
+                    // Placement or field text resolves after library capture, so it cannot prove separation.
+                    unresolved = true;
+                    continue;
+                }
+            }
+        }
         for path in item.paths() {
             work.charge(128usize.saturating_mul(path.points.len()))?;
             if path.stroke_nm > 0 {
@@ -98,7 +141,7 @@ fn separate_paste(footprint: &FootprintCapture, work: &mut Budget) -> Result<Vec
             }
         }
     }
-    Ok(contours)
+    Ok(SeparatePaste { contours, unresolved })
 }
 
 pub(super) fn evaluate(
@@ -187,16 +230,19 @@ fn coverage(
     footprint: &FootprintCapture,
     pad: &PadOccurrence,
     copper: &opening_area::DefinitionCopper,
-    separate: &[(Contour, usize)],
+    separate: &SeparatePaste,
     options: &PasteOptions,
     work: &mut Budget,
     listing: &mut Listing<'_>,
 ) -> Result<(), CheckError> {
+    if separate.unresolved {
+        return Ok(());
+    }
     let Some(land) = &copper.contour else { return Ok(()) };
     // Separate paste has no owner. Don't report a partial percentage when it touches
     // this land or a planar query cannot establish separation (MIN_POSITIVE).
     let units = contour_units(land);
-    for (other, cost) in separate {
+    for (other, cost) in &separate.contours {
         work.charge(units.saturating_mul(*cost))?;
         if units == 0 || *cost == 0 || land.gap(other) <= f64::MIN_POSITIVE {
             return Ok(());
