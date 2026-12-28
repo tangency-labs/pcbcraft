@@ -2043,7 +2043,7 @@ impl BoardView<'_> {
         }
     }
 
-    /// The `courtyard_overlap` findings of [`Self::check_courtyards`] for pairs that include at
+    /// The `courtyard_overlap` findings of [`Self::check_courtyards_with_workers`] for pairs that include at
     /// least one `moved` placement, without footprint rule areas. Each pair keeps the earlier
     /// placement first, so items, message and point equal the design check's finding for that
     /// pair. Only moved courtyards are resolved up front;
