@@ -122,6 +122,47 @@ fn circular_cutout_is_a_void_with_edge_clearance() {
     assert_eq!(board.contains([center.x_nm, center.y_nm]).unwrap(), Some(false));
 }
 
+/// A round cut-out on the shipped sensor board pours at every board-edge rule, also below 1 µm
+/// where the board stock keeps a 500 nm guard. The radii are the ones that left every pour
+/// unavailable at this position. Each pour is ready, stays at least the rule from the exact
+/// circle and still reaches the board beside it, and the design check and fabrication export
+/// both accept it.
+#[test]
+fn round_cutout_pours_at_submicron_edge_rules() {
+    const EXAMPLE: &[u8] = include_bytes!("../../../../../examples/sensor-node.pc");
+    let center = Point { x_nm: 12_000_000, y_nm: -10_000_000 };
+    let m3 = 1_600_000;
+    let cases =
+        [(m3, Some(0)), (m3, Some(2)), (m3, Some(500)), (m3, Some(999)), (m3, Some(1_000)), (m3, None), (1_500_000, Some(0)), (2_000_000, Some(0))];
+    for (radius, rule) in cases {
+        let mut s = Session::default();
+        s.open_snapshot(crate::persistence::decode_packed(EXAMPLE).unwrap().project);
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = [Point { x_nm: center.x_nm + radius, ..center }, Point { x_nm: center.x_nm - radius, ..center }];
+        let arcs = [0, 1].map(|edge| DrawingArc { edge, center, direction: Direction::Counterclockwise });
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+        if let Some(edge_clearance_nm) = rule {
+            let rules = super::super::rules::Values { edge_clearance_nm, ..view(&s).effective_rules().values };
+            s.apply(crate::SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+        }
+        let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+        assert_eq!(ready["zone_fill"]["result"]["state"], "ready", "radius {radius}, rule {rule:?}");
+        let v = view(&s);
+        let edge = v.effective_rules().values.edge_clearance_nm;
+        assert_eq!(edge, rule.unwrap_or(300_000));
+        let report = v.check_design(v.effective_rules().values);
+        assert!(report.violations.is_empty(), "radius {radius}, rule {rule:?}: {:?}", report.counts);
+        let fill = v.filled_zones().unwrap().unwrap();
+        let islands: Vec<_> = fill.zones.iter().flat_map(|zone| zone.islands.iter().cloned()).collect();
+        assert_clear_of_disc(&islands, center, radius + edge);
+        // The stock guard and the chord allowance cost under 2 µm beyond the rule.
+        let beside = [center.x_nm + radius + edge + 2_000, center.y_nm];
+        assert!(islands.iter().any(|island| island.region.contains(beside).unwrap() == Some(true)), "radius {radius}, rule {rule:?}");
+        let exported = s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap();
+        assert!(exported["fabrication"]["files"].as_array().is_some_and(|files| !files.is_empty()), "radius {radius}, rule {rule:?}");
+    }
+}
+
 /// A narrow ligament between a round hole and the left straight edge still carries copper.
 #[test]
 fn narrow_copper_beside_a_curved_void() {
