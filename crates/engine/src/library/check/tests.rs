@@ -1954,6 +1954,49 @@ fn paste_coverage_preserves_oversized_measurements_and_other_findings() {
     }
 }
 
+#[test]
+fn paste_coverage_skips_unmeasurable_rotated_polygon_without_aborting_report() {
+    use crate::board::padstack::PadStack;
+
+    let mut fixture = fixture();
+    let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
+    doc["format"] = json!(CURRENT_FORMAT);
+    let mut rotated = land("1", 0, (2_000_000, 2_000_000), PadShape::Rectangle, None);
+    let collapsed = OffsetLand {
+        geometry: LandGeometry {
+            width_nm: 1_000_000,
+            height_nm: 500_000,
+            rotation: 45,
+            shape: PadShape::Polygon {
+                points: vec![
+                    Point { x_nm: 1, y_nm: 0 },
+                    Point { x_nm: 2, y_nm: 0 },
+                    Point { x_nm: 500_000, y_nm: 500_000 },
+                    Point { x_nm: -500_000, y_nm: 500_000 },
+                ]
+                .into(),
+                stroke_nm: 0,
+            },
+            corner_radius_nm: 0,
+        },
+        offset: Point { x_nm: 0, y_nm: 0 },
+    };
+    rotated.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: collapsed }), ..PadStack::default() }));
+    let repeated_small = land("1", 3_000_000, (200_000, 200_000), PadShape::Rectangle, None);
+    let mut omitted = land("2", 6_000_000, (2_000_000, 2_000_000), PadShape::Rectangle, None);
+    omitted.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Omitted), ..PadStack::default() }));
+    doc["pads"] = json!([rotated, repeated_small, omitted]);
+    let docs = edited(&fixture, |_| doc.to_string());
+    let report = fixture.session.execute(CHECK, &json!({"documents":docs})).unwrap();
+    assert_eq!(report["totals"]["pad.number.repeated"], 1);
+    assert_eq!(report["totals"]["pad.paste.area_ratio"], 1);
+    assert_eq!(report["totals"]["paste.pad.coverage"], 1);
+    let findings = report["findings"].as_array().unwrap();
+    let coverage = findings.iter().find(|finding| finding["rule"] == "paste.pad.coverage").unwrap();
+    assert_eq!(coverage["subject"]["number"], "2");
+    assert_eq!(coverage["measured"], json!({"value":0,"unit":"ppm"}));
+}
+
 const NPTH_FORMAT: &str = "pcbcraft-footprint/4";
 const SLOT_FORMAT: &str = "pcbcraft-footprint/5";
 

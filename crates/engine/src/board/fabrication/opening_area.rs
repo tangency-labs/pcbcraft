@@ -261,8 +261,8 @@ pub(crate) struct DefinitionPaste {
 /// Resolve a footprint definition pad's mounting-face copper area and paste openings using the
 /// same precedence as fabrication and `pcb.inspect_pad_openings`:
 /// 1. Through-hole / `AllCopper` pads receive no default paste (`Ok(None)`).
-/// 2. Invalid surface pads or invalid inherited footprint processes are skipped (`Ok(None)`)
-///    so structural library checks still run on unpublished drafts.
+/// 2. Invalid surface pads, unmeasurable projected contours, or invalid inherited footprint
+///    processes are skipped (`Ok(None)`) so structural library checks still run on unpublished drafts.
 /// 3. Explicit `pad_stack.mounting_paste_openings` (windowed stencil).
 /// 4. Explicit `pad_stack.mounting_paste` (`Shape` or `Omitted`).
 /// 5. Inherited process paste margin / ratio (`pad.process` over `footprint_process`).
@@ -287,7 +287,9 @@ pub(crate) fn definition_paste(
     let Some(copper_placed) = copper_offset.place(pad.center, &identity) else {
         return Ok(None);
     };
-    let base = Area::of(&copper_placed)?;
+    let Ok(base) = Area::of(&copper_placed) else {
+        return Ok(None);
+    };
     let copper = if outlines.is_empty() {
         base
     } else {
@@ -297,7 +299,10 @@ pub(crate) fn definition_paste(
         if united.region_count() != 1 {
             return Ok(None);
         }
-        Area::of_regions(&united)?
+        let Ok(area) = Area::of_regions(&united) else {
+            return Ok(None);
+        };
+        area
     };
 
     if let Some(stack) = &pad.pad_stack {
@@ -308,7 +313,10 @@ pub(crate) fn definition_paste(
                 let Some(placed) = window.place(pad.center, &identity) else {
                     return Ok(None);
                 };
-                total_paste = total_paste.checked_add(Area::of(&placed)?)?;
+                let Ok(area) = Area::of(&placed) else {
+                    return Ok(None);
+                };
+                total_paste = total_paste.checked_add(area)?;
             }
             return Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: authored_windows.len() }));
         }
@@ -319,7 +327,10 @@ pub(crate) fn definition_paste(
                     let Some(placed) = land.place(pad.center, &identity) else {
                         return Ok(None);
                     };
-                    Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, explicit_window_count: 0 }))
+                    let Ok(total_paste) = Area::of(&placed) else {
+                        return Ok(None);
+                    };
+                    Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: 0 }))
                 }
             };
         }
@@ -339,7 +350,10 @@ pub(crate) fn definition_paste(
                 let Some(placed) = land.place(pad.center, &identity) else {
                     return Ok(None);
                 };
-                Ok(Some(DefinitionPaste { copper, total_paste: Area::of(&placed)?, explicit_window_count: 0 }))
+                let Ok(total_paste) = Area::of(&placed) else {
+                    return Ok(None);
+                };
+                Ok(Some(DefinitionPaste { copper, total_paste, explicit_window_count: 0 }))
             }
         };
     }
