@@ -10777,6 +10777,10 @@ impl Session {
     /// still through or along a symbol body or over a pin after the cleanup, and
     /// `wire_cleanup.skipped_locked_wires`, the selected locked wires it left as drawn.
     /// `schematic.place_part` adds `placed_part`, naming the new part and each placed unit's symbol ID.
+    /// The schematic commands that create an object name it:
+    /// `schematic.create_sheet` adds `sheet_id` and `sheet_symbol_id`,
+    /// `schematic.add_hierarchical_label` adds `label_id`, `schematic.place_text` adds `text_id`
+    /// and `schematic.place_symbol` adds `symbol_id`.
     /// `pcb.apply_update` adds `board_update_result`: `complete` when no preview change is left
     /// pending, and `remaining_changes`, the preview rows left blocked or excluded.
     /// An edit that leaves a named net connected but without any label or power symbol adds
@@ -10796,7 +10800,8 @@ impl Session {
     /// `inspect` so native callers can time inspection separately without introducing a clock in
     /// the engine crate.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`
-    /// (see [`Self::take_net_names_lost`]).
+    /// (see [`Self::take_net_names_lost`]), and a reply to a creating schematic command names the
+    /// new object, as in `execute`.
     pub fn execute_with_inspector(&mut self, id: &str, params: &Value, inspect: impl FnMut(&Self) -> Value) -> Result<Value, CommandError> {
         self.net_names_lost.clear();
         self.created = None;
@@ -11535,6 +11540,7 @@ impl Session {
     /// Every other command returns the revision from [`Self::apply`].
     /// Scope and stale-revision refusals come first, as in `execute`.
     /// A reply to an edit that left a named net connected but unnamed carries `net_names_lost`.
+    /// The schematic commands that create an object add its ID fields as `execute` does.
     /// As in `execute`, `schematic.place_symbol`, `schematic.place_part`, `schematic.place_unit` and `schematic.place_resistor`
     /// add `off_sheet`, with the paper's corners, when the symbol's center is outside the paper of the
     /// sheet they addressed; the placement is kept.
