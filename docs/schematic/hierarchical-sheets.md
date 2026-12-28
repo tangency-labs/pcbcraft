@@ -116,8 +116,8 @@ Ctrl/Command click adds or toggles one beside symbols, wires and labels; the
 selected member moves the selected sheets too, with their pins, and wires on those
 pins follow; it is one `schematic.move_items` undo step, whose `items.sheets` lists
 `sheet-symbol-N` IDs and refuses a move that lands a pin on another net unless
-`join_nets` is true. With `disconnect`, wires on a moved sheet's pins stay where they
-were, as for symbol pins. **Delete** on such a selection runs `schematic.delete_items`,
+`join_nets` is true. With `disconnect`, unselected wires on a moved sheet's pins stay where
+they were, as for symbol pins, and wires selected with the sheet move with it. **Delete** on such a selection runs `schematic.delete_items`,
 which removes each listed sheet as **Remove Sheet Symbol** does. A drag on a selected
 sheet's corner or pin still resizes that sheet or moves that pin alone.
 A sheet symbol has no turned or mirrored form, so **R**, **X** and **Y** on such a

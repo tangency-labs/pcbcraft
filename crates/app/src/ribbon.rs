@@ -758,7 +758,19 @@ impl PcbApp {
                     && let Some((kind, id)) = self.views.active.schematic.lone_hierarchy_selection()
                 {
                     if let Some(source) = self.views.active.input(&self.session) {
-                        self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                        // As M does: a sheet or label moves as a selection that leaves attached
+                        // wires in place; a sheet pin keeps its wires.
+                        let origin = self.views.active.snapshot(&self.session).and_then(|p| match kind {
+                            crate::hierarchy::Kind::Sheet => p.sheet_symbols().iter().find(|block| block.id == id).map(|block| block.at),
+                            crate::hierarchy::Kind::Label => p.hierarchical_labels().iter().find(|label| label.id == id).map(|label| label.at),
+                            crate::hierarchy::Kind::SheetPin => None,
+                        });
+                        if let Some(origin) = origin {
+                            let items = self.views.active.schematic.selection.clone();
+                            self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                        } else {
+                            self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Move);
+                        }
                     }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate(turn) });
