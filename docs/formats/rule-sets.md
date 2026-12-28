@@ -90,7 +90,8 @@ on the exported board and in the second class. Removing any of those terms would
   refers to the same object throughout this file, not across independent exports. Present scope
   lists are nonempty, ascending and free of duplicates.
 - The optional `board` section and rule values use the same fields, integer nanometres and checks
-  as a rule set, including drill and slot limits. Built-in board defaults are not exported.
+  as a rule set, including drill and slot limits. A board without saved rules has no `board`
+  section. Otherwise all 11 base values are written, even those equal to the built-in defaults.
   Neither the rule set nor the template includes fabrication profiles or class memberships.
 
 The [template schema](../schemas/rule-template-v1.schema.json) uses the dimension definitions in

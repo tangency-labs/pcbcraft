@@ -323,10 +323,8 @@ fn validate_scoped_rules(rules: &[ScopedRule]) -> Result<(), String> {
 }
 
 impl BoardView<'_> {
-    /// The rules of this board and its project as a portable document called `name`. Classes and
-    /// rules are listed in ascending ID order. A board without saved rules of its own omits the
-    /// `board` section, because built-in defaults are not a choice made for it.
-    pub fn rule_set(self, name: &str) -> Result<RuleSet, String> {
+    /// Build and field-validate the rule set without enforcing the 1 MiB rule-set size limit.
+    pub(super) fn build_rule_set(self, name: &str) -> Result<RuleSet, String> {
         let project = self.project();
         let mut classes: Vec<_> = project.net_classes().definitions.iter().map(ClassRules::of).collect();
         classes.sort_by_key(|class| class.id);
@@ -341,7 +339,16 @@ impl BoardView<'_> {
             scoped_rules: Some(rules),
         };
         set.format = set.required_format().into();
-        set.validate()?;
+        set.validate_fields()?;
+        Ok(set)
+    }
+
+    /// The rules of this board and its project as a portable document called `name`. Classes and
+    /// rules are listed in ascending ID order. A board without saved rules of its own omits the
+    /// `board` section, because built-in defaults are not a choice made for it.
+    pub fn rule_set(self, name: &str) -> Result<RuleSet, String> {
+        let set = self.build_rule_set(name)?;
+        set.write_bounded(std::io::sink())?;
         Ok(set)
     }
 }

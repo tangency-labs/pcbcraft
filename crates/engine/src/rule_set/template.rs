@@ -124,7 +124,7 @@ impl BoardView<'_> {
     /// Export the same engineering rules as [`Self::rule_set`], replacing references with slots.
     /// Slot zero in a board selector stands for this board, not for a wildcard.
     pub fn rule_template(self) -> Result<RuleTemplate, String> {
-        let set = self.rule_set("Template")?;
+        let set = self.build_rule_set("Template")?;
         let classes = set.net_classes.unwrap_or_default();
         let slots: BTreeMap<_, _> = classes.iter().enumerate().map(|(slot, class)| (class.id, slot)).collect();
         let class_slot = |id| slots.get(&id).copied().ok_or_else(|| "Template references an unlisted net class.".to_owned());

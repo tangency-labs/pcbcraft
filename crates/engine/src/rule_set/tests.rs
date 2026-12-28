@@ -324,6 +324,24 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     assert_eq!(bare["template"], json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]}));
 }
 
+/// A project whose full rule set exceeds 1 MiB (due to UUIDs and names) can still export a
+/// template when the template itself fits within 1 MiB, while ordinary export still refuses it.
+#[test]
+fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
+    let mut session = empty();
+    let nets: Vec<Uuid> = (1_u128..=256).map(Uuid::from_u128).collect();
+    for index in 0..81 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let export_err = session.execute(EXPORT, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(export_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{export_err}");
+    let reply = session.execute(EXPORT_TEMPLATE, &json!({})).unwrap();
+    let template_bytes = serde_json::to_vec(&reply["template"]).unwrap();
+    let decoded = RuleTemplate::decode(&template_bytes).unwrap();
+    assert!(decoded.encode().unwrap().len() <= MAX_BYTES);
+    assert_eq!(reply["template"]["scoped_rules"].as_array().unwrap().len(), 81);
+}
+
 /// Importing the same file again matches every record and adds no undo step.
 #[test]
 fn a_repeated_import_changes_nothing() {
