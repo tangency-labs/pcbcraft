@@ -259,7 +259,7 @@ async function runWithChrome(t, env, extra = [], signal = null) {
     await mkdir(dist);
     const chrome = path.join(top, 'chrome');
     await writeFile(chrome, ['#!/bin/sh', 'echo $$ > "$FAKE_PID"', '[ -n "$FAKE_ADDRESS" ] && echo "DevTools listening on $FAKE_ADDRESS" >&2',
-        '[ -n "$FAKE_IGNORE_TERM" ] && trap "" TERM', '[ -n "$FAKE_HANG" ] && exec sleep 60', 'exit 3', ''].join('\n'), {mode: 0o755});
+        '[ -n "$FAKE_CRASH" ] && kill -ABRT $$', '[ -n "$FAKE_IGNORE_TERM" ] && trap "" TERM', '[ -n "$FAKE_HANG" ] && exec sleep 60', 'exit 3', ''].join('\n'), {mode: 0o755});
     const args = [SCRIPT, '--chrome', chrome, '--dist', dist, '--board', `distinct=${await fixture(top)}`, '--machine', 'test', '--out', out, ...extra];
     const exit = await new Promise(resolve => {
         const child = spawn(process.execPath, args, {env: {...process.env, TMPDIR: tmp, FAKE_PID: path.join(top, 'pid'), ...env}, stdio: ['ignore', 'ignore', 'pipe']});
@@ -285,6 +285,12 @@ test('a Chrome that exits before it is ready leaves nothing running or on disk',
     const run = await runWithChrome(t, {});
     assert.deepEqual([run.code, run.signal, run.running, run.left], [2, null, false, []], run.log);
     assert.match(run.log, /Chrome exited with 3/);
+});
+
+test('a Chrome that a signal ends before it is ready is reported with that signal', async t => {
+    const run = await runWithChrome(t, {FAKE_CRASH: '1'});
+    assert.deepEqual([run.code, run.signal, run.running, run.left], [2, null, false, []], run.log);
+    assert.match(run.log, /Chrome exited with SIGABRT/);
 });
 
 test('a Chrome that never becomes ready is stopped at the timeout', async t => {

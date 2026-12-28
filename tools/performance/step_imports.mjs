@@ -295,7 +295,8 @@ export async function launch(chrome, extra, profile, timeoutMs = 30000, signal =
                 const found = log.match(/DevTools listening on (ws:\/\/\S+)/);
                 if (found) resolve(found[1]);
             });
-            child.once('exit', code => reject(new Error(`Chrome exited with ${code}: ${log.slice(-400)}`)));
+            // A crash has no exit code: name the signal instead.
+            child.once('exit', (code, signal) => reject(new Error(`Chrome exited with ${code ?? signal}: ${log.slice(-400)}`)));
             child.once('error', error => reject(new Error(`Chrome did not start: ${error.message}`)));
         });
         return {child, address, args, stop};
