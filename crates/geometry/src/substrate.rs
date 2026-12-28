@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Body, ErrorCode, GeometryError, MAX_LENGTH_NM, Result, kernel};
 
-mod preview;
+pub(crate) mod preview;
 mod steps;
 
 pub use steps::{CutoutSteps, OutlineSteps};

@@ -1372,6 +1372,29 @@ impl State {
             || self.preparation.committing()
             || self.planning.committing()
     }
+    /// Measured uncoupled, coupled and skew lengths for the current validated pair preview or the
+    /// just-finished pair route, formatted in `unit`.
+    pub(crate) fn pair_readout(
+        &self,
+        source: Option<ViewInput>,
+        active_layer: Option<&str>,
+        target: Option<BoardTarget>,
+        revision: u64,
+        unit: units::Unit,
+    ) -> Option<String> {
+        if self.pair.routing()
+            && !self.preparation.committing()
+            && (self.backspace_requested || self.posture_requested || self.corners_requested || self.pair.radius.steps != 0)
+        {
+            return None;
+        }
+        self.pair.readout(
+            (self.preparation.committing_params(), self.preparation.refusal().is_some()),
+            (source, active_layer),
+            (target, revision),
+            unit,
+        )
+    }
     /// Current preparation state for the focused route's status bar.
     pub(super) fn preparation_status(&self) -> Option<String> {
         if self.preparation.preview_clipped() {

@@ -381,3 +381,38 @@ fn legacy_wire_no_connect_conflicts_reopen_without_losing_intent() {
     assert_eq!(report.wire_markers[0].issues, ["no_connect_not_dangling"]);
     assert_eq!(persistence::encode_documents(reopened).unwrap(), docs);
 }
+
+/// A label exactly on a marked end connects it, so the mark is reported as a conflict, as a
+/// second wire on the end is; a label elsewhere on the net leaves the mark valid.
+#[test]
+fn a_label_on_a_marked_wire_end_is_a_conflict() {
+    let (mut s, target) = stub();
+    mark(&mut s, &target, true);
+    let pin_at = s.project().unwrap().symbols()[0].pins()[0];
+    s.apply(crate::net_labels::ADD, &json!({"name":"SPARE","style":"local","x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    let report = s.project().unwrap().check_no_connects(s.revision());
+    assert!(report.wire_markers[0].issues.is_empty(), "{:?}", report.wire_markers);
+    s.apply(crate::net_labels::ADD, &json!({"name":"SPARE","style":"local","x_nm":-25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let report = s.project().unwrap().check_no_connects(s.revision());
+    assert_eq!(report.wire_markers[0].issues, ["no_connect_not_dangling"], "{:?}", report.wire_markers);
+    assert_eq!(report.wire_findings.len(), 1);
+    assert_eq!(report.wire_findings[0].rule, "no_connect_not_dangling");
+}
+
+/// The canvas colours a wire-end mark from `wire_end_marks`, which must agree with ERC: no
+/// conflict for a free marked end or a label elsewhere on the net, a conflict once a label sits
+/// exactly on the end.
+#[test]
+fn wire_end_marks_flags_a_label_on_a_marked_end() {
+    let (mut s, target) = stub();
+    mark(&mut s, &target, true);
+    let conflicts = |s: &Session| s.project().unwrap().wire_end_marks().map(|(end, _, conflict)| (end, conflict)).collect::<Vec<_>>();
+    assert_eq!(conflicts(&s), [(target.clone(), false)]);
+    let pin_at = s.project().unwrap().symbols()[0].pins()[0];
+    s.apply(crate::net_labels::ADD, &json!({"name":"SPARE","style":"local","x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm,"expected_revision":s.revision()}))
+        .unwrap();
+    assert_eq!(conflicts(&s), [(target.clone(), false)]);
+    s.apply(crate::net_labels::ADD, &json!({"name":"SPARE","style":"local","x_nm":-25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    assert_eq!(conflicts(&s), [(target, true)]);
+}
