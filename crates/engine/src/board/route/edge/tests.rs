@@ -839,28 +839,28 @@ fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
 }
 
-fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> (Session, Value) {
+fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> Result<(Session, Value), CommandError> {
     use crate::board::{
         definition::PadShape,
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
     };
     let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
-    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
-    session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
-    let symbol = session.project().unwrap().symbols().last().unwrap().id();
+    session.apply("project.new", &json!({"create_board":true}))?;
+    session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()}))?;
+    session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()}))?;
+    let symbol =
+        session.project().and_then(|project| project.symbols().last()).ok_or_else(|| CommandError::NotFound("fixture resistor".into()))?.id();
     // Place resistor-0402 so pad 1 is anchored at (0, -19.4) mm and pad 2 is clear to the right.
     session
         .apply(
             crate::PLACE_FOOTPRINT,
             &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":500_000,"y_nm":-19_400_000,"expected_revision":session.revision()}),
-        )
-        .unwrap();
+        )?;
     let drawing = outline_square(&mut session, -20, -20, 40);
     let params = json!({"board":view(&session).target.board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
         "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"left","layer":copper_layers(&session)[0],
         "width_nm":200_000,"offset_nm":500_000});
-    let footprint = view(&session).footprints().next().unwrap().id;
+    let footprint = view(&session).footprints().next().ok_or_else(|| CommandError::NotFound("fixture footprint".into()))?.id;
     let u_shape = [
         p(-200_000, -200_000),
         p(200_000, -200_000),
@@ -871,7 +871,8 @@ fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> (Session, Value) {
         p(-3_800_000, inner_y),
         p(-200_000, inner_y),
     ];
-    let mut properties = view(&session).pad_properties(&footprint, "1").unwrap().effective.clone();
+    let mut properties =
+        view(&session).pad_properties(&footprint, "1").ok_or_else(|| CommandError::NotFound("fixture pad 1".into()))?.effective.clone();
     let geometry = LandGeometry {
         width_nm: 4_400_000,
         height_nm: 1_400_000,
@@ -886,11 +887,9 @@ fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> (Session, Value) {
         }],
         ..PadStack::default()
     }));
-    session
-        .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
-        .unwrap();
+    session.apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))?;
 
-    (session, params)
+    Ok((session, params))
 }
 
 #[test]
@@ -908,7 +907,7 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
         (800_000, 300_000, -10_000_000, true),
         (800_000, 300_001, -10_000_000, true),
     ] {
-        let (mut session, mut req) = concave_pad_fixture(inner_y, arm_y);
+        let (mut session, mut req) = concave_pad_fixture(inner_y, arm_y).unwrap();
         for reversed in [false, true] {
             let case = format!("inner_y={inner_y} arm_y={arm_y} extent={extent} reversed={reversed}");
             let [from, to] = if reversed { [0, extent] } else { [extent, 0] };
