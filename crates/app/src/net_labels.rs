@@ -725,6 +725,10 @@ fn label_fields(ui: &mut Ui, edit: &mut Edit, focus: bool) -> bool {
         edit.focused = true;
     }
     let enter = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    // A blocked Enter on an empty name keeps typing in the field.
+    if enter && edit.label.name.is_empty() {
+        name.request_focus();
+    }
     let mut key = match edit.label.style {
         Style::Local => "local",
         Style::Global => "global",

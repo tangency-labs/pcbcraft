@@ -83,6 +83,10 @@ impl PcbApp {
                     edit.focused = true;
                 }
                 submit = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                // A blocked Enter on an empty name keeps typing in the field.
+                if submit && edit.text.trim().is_empty() {
+                    field.request_focus();
+                }
             }
             if let Some(error) = &edit.error {
                 ui.label(shell::error(error.as_str()));
