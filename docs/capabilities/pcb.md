@@ -309,7 +309,7 @@
   `unsupported` with no `estimate`. An optional `model` input is returned separately as
   `requested_model`; it does not select a method.
 - `pcb.placement_report` reports total airwire length, crossings between airwires and
-  per-net and per-footprint airwire lengths, and capacitor-to-IC distances on supply
+  per-net, per-net-class and per-footprint airwire lengths, and capacitor-to-IC distances on supply
   nets, from the accepted ratsnest, read-only, so
   agents can compare placements before routing; see
   [Placement report](../pcb/board-ratsnest.md#placement-report).
