@@ -333,8 +333,15 @@ fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
         let name = format!("Net{index}");
         edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0})).unwrap();
     }
-    let nets: Vec<Uuid> =
-        session.project().unwrap().net_registry.records.iter().filter(|record| matches!(record.state, nets::State::Active {})).map(|r| r.id).collect();
+    let nets: Vec<Uuid> = session
+        .project()
+        .unwrap()
+        .net_registry
+        .records
+        .iter()
+        .filter(|record| matches!(record.state, nets::State::Active {}))
+        .map(|r| r.id)
+        .collect();
     assert_eq!(nets.len(), 256);
     for index in 0..81 {
         rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
