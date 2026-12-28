@@ -245,6 +245,10 @@ fn pair_geometry_validation_yields_and_cancels_cooperatively() -> Result<(), Com
             let angle = PI * (i as f64) / (segments as f64);
             pts.push(point((radius * angle.cos()).round() as i64, (radius * angle.sin()).round() as i64));
         }
+        // Keep the last arc exactly on radius (3116² + 237² = 3125²). Otherwise a
+        // rounded penultimate point can make its end retrace the radial closing link.
+        let unit = radius as i64 / 3125;
+        pts[segments - 1] = point(-3116 * unit, 237 * unit);
         pts.windows(2)
             .map(|w| {
                 let geometry =
@@ -347,6 +351,44 @@ fn pair_accepts_exact_shared_joints_near_tangency() -> Result<(), CommandError> 
     let b = [line((h, 340_000_000), (2 * r - h, 340_000_000))];
     assert_eq!(run(outer_sides(&a, &b, &canceled))?, (-1.0, 1.0));
     assert_eq!(run(outer_sides(&reverse_chain(&a), &reverse_chain(&b), &canceled))?, (1.0, -1.0));
+    Ok(())
+}
+
+#[test]
+fn pair_rejects_contacts_near_a_projected_arc_end() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
+    let r = 5_000_000;
+    let joint = (r - 1, 0);
+    let first = make_arc((0, 0), (0, r), joint, Direction::Counterclockwise)?;
+    // The circular end (r, 0) is 1 nm from the authored joint. The sloped line and
+    // the arc cross within 1e-5 nm of that projection; the horizontal line retraces it.
+    for next in [
+        line(joint, (joint.0 + r, 1)),
+        line(joint, (joint.0 + r, 0)),
+        make_arc((joint.0, r), joint, (7_999_999, 1_000_000), Direction::Clockwise)?,
+    ] {
+        assert!(adjacent_touches(first, next));
+        assert!(adjacent_touches(next.reversed(), first.reversed()));
+        let a = [first, next];
+        let b = [line((0, 2 * r), (next.ends().1.x_nm, 2 * r))];
+        assert!(run(outer_sides(&a, &b, &canceled)).is_err());
+        assert!(run(outer_sides(&reverse_chain(&a), &reverse_chain(&b), &canceled)).is_err());
+    }
+    // Two rounded ends can retrace the same link, or the second sweep can cut the
+    // first link at x = joint.x + sqrt(7) - 2 without hitting the first sweep.
+    let overlap = make_arc((0, 0), (0, -r), joint, Direction::Clockwise)?.reversed();
+    let cut = make_arc((joint.0 - 2, -1), (joint.0, -3), joint, Direction::Clockwise)?.reversed();
+    for next in [overlap, cut] {
+        assert!(adjacent_touches(first, next));
+        assert!(adjacent_touches(next.reversed(), first.reversed()));
+    }
+    // Mirroring the continuations puts the nearby roots outside the first sweep.
+    let departing_line = line(joint, (joint.0 + r, -1));
+    let departing_arc = make_arc((joint.0, -r), joint, (7_999_999, -1_000_000), Direction::Counterclockwise)?;
+    for next in [departing_line, departing_arc] {
+        assert!(!adjacent_touches(first, next));
+        assert!(!adjacent_touches(next.reversed(), first.reversed()));
+    }
     Ok(())
 }
 
