@@ -2741,17 +2741,91 @@ fn align_two_points_pads_uses_mounting_land_for_smd_and_hole_anchor_for_through_
 
 #[test]
 fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
-    use crate::board::definition::{CURRENT_FORMAT, CopperBinding, PadShape, RectPad};
-    use crate::board::padstack::{CopperOverride, CopperSelector, LAYER_PADSTACK_FORMAT, LayerFeature, OffsetLand, PadStack};
+    use crate::board::{
+        definition::{CURRENT_FORMAT, CopperBinding, FootprintDefinition, LAYER_PADSTACK_FORMAT, PadShape, RectPad},
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack},
+    };
     use crate::schematic::Point as BoardPoint;
 
-    let (mut session, fp_id, _tmp) = setup_project_with_bound_model(None, None);
-    let base_pad = session.project().unwrap().board.definitions[0].pads[0].clone();
+    const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
 
-    let replace_pads = |session: &mut Session, format: u32, pads: Vec<RectPad>| {
-        let def = &mut session.project_mut().unwrap().board.definitions[0];
-        def.format = format;
-        def.pads = pads;
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": true})).unwrap();
+    let rev = session.revision();
+    session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": rev})).unwrap();
+
+    let mut docs: Documents = [
+        ("library.json", include_str!("../../../../../examples/native-parts/library.json")),
+        ("symbols/resistor.json", include_str!("../../../../../examples/native-parts/symbols/resistor.json")),
+        ("footprints/resistor-0603.json", include_str!("../../../../../examples/native-parts/footprints/resistor-0603.json")),
+        ("categories/resistor.json", include_str!("../../../../../examples/native-parts/categories/resistor.json")),
+        ("parts/resistor.json", include_str!("../../../../../examples/native-parts/parts/resistor.json")),
+        ("manufacturer-parts/test-resistor.json", include_str!("../../../../../examples/native-parts/manufacturer-parts/test-resistor-100m.json")),
+    ]
+    .into_iter()
+    .map(|(p, t)| (p.into(), t.into()))
+    .collect();
+
+    let mut part: Value = serde_json::from_str(&docs["parts/resistor.json"]).unwrap();
+    part["format"] = json!(crate::library::parts::BOUND_PART_FORMAT);
+    part["packages"]["0603"]["model"] = json!({
+        "kind": "library",
+        "definition": {"library": "parts-demo", "id": "resistor-body", "revision": 1}
+    });
+    docs.insert("parts/resistor.json".into(), part.to_string());
+    let sha = format!("{:x}", Sha256::digest(BOX));
+    docs.insert(
+        "models/resistor-body.json".into(),
+        json!({
+            "format": "pcbcraft-model/1",
+            "library": "parts-demo",
+            "id": "resistor-body",
+            "revision": 1,
+            "name": "Resistor Body",
+            "license": "CC0-1.0",
+            "source": {"kind": "original", "reference": "pcbcraft", "locator": "tests"},
+            "redistribution": "allowed",
+            "geometry": {"kind": "step", "sha256": sha, "size_bytes": BOX.len()}
+        })
+        .to_string(),
+    );
+    let source = NativeSource::load(&docs).unwrap().with_model_reader(|_| Ok(BOX.to_vec()));
+    session.install_library_source("native-parts", Arc::new(source)).unwrap();
+
+    let reference = Reference { library: "parts-demo".into(), id: "resistor".into(), revision: 1 };
+    let digest = crate::library::sources::part_digest(session.libraries.resolve_part(&reference).unwrap());
+    let rev = session.revision();
+    session
+        .apply(
+            crate::part_instances::PLACE_PART,
+            &json!({
+                "library": "parts-demo",
+                "definition": "resistor",
+                "definition_revision": 1,
+                "package": "0603",
+                "definition_digest": digest,
+                "x_nm": 0,
+                "y_nm": 0,
+                "expected_revision": rev
+            }),
+        )
+        .unwrap();
+    let comp = session.project().unwrap().components.values().next().unwrap().id();
+    let rev = session.revision();
+    session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
+    let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
+    let fp_key = session.project().unwrap().board.footprints()[0].key().unwrap();
+    let base_fp_def: FootprintDefinition = (**session.project().unwrap().board.definitions.get(&fp_key).unwrap()).clone();
+    let base_pad: RectPad = base_fp_def.pads[0].clone();
+
+    let replace_pads = |session: &mut Session, format: &str, pads: Vec<RectPad>| {
+        let mut candidate = session.project().unwrap().clone();
+        let mut fp_def = base_fp_def.clone();
+        fp_def.format = format.into();
+        fp_def.pads = pads;
+        fp_def.validate().unwrap();
+        Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
+        session.change(candidate).unwrap();
     };
 
     let make_offset_smd = |number: &str, x_nm: i64| {
