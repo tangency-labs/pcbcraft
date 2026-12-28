@@ -395,6 +395,7 @@ fn resolve<'a>(board: Uuid, layers: &'a [Layer], set: &PrintSet) -> Result<(Vec<
         test_netlist: false,
         origin: None,
         assembly_profile: None,
+        panel: None,
     };
     Ok((pages, recipe))
 }

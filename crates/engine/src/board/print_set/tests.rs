@@ -662,14 +662,44 @@ fn print_sets_coexist_with_sizing_targets_and_step_back_cleanly() {
     assert_eq!(reopened.print_sets().len(), 1);
     assert_eq!(encode_documents(reopened).unwrap(), both);
 
-    // Reserved intermediate formats /87../89 are refused, and /91 reports a newer format.
-    for reserved in ["pcbcraft-project/87", "pcbcraft-project/88", "pcbcraft-project/89"] {
+    // Reserved intermediate formats /88../89 are refused, and /91 reports a newer format.
+    for reserved in ["pcbcraft-project/88", "pcbcraft-project/89"] {
         assert!(decode_documents(&replace_entry(&both, |entry| entry["format"] = json!(reserved))).is_err(), "{reserved}");
     }
     let newer = decode_documents(&replace_entry(&both, |entry| entry["format"] = json!("pcbcraft-project/91"))).unwrap_err();
     assert!(newer.contains("reads formats up to pcbcraft-project/90"), "{newer}");
 
     // Removing print sets returns byte-identically to project/86 sizing format.
+    set(&mut s, ID, &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), sizing_only);
+
+    // Panel recipes combine with print sets under project/90 and fall back to project/87 once print sets are removed.
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let recipe = Uuid::from_u128(0x87);
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":recipe,"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":2,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let panel_only = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&panel_only[ENTRY_POINT]).unwrap()["format"], "pcbcraft-project/87");
+    set(&mut s, ID, &content).unwrap();
+    let panel_and_print = encode_documents(s.snapshot().unwrap()).unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&panel_and_print[ENTRY_POINT]).unwrap()["format"], FORMAT);
+    let reopened_panel = decode_documents(&panel_and_print).unwrap();
+    assert_eq!(reopened_panel.output_recipes().len(), 1);
+    assert!(reopened_panel.output_recipes()[0].content.panel.is_some());
+    assert_eq!(reopened_panel.print_sets().len(), 1);
+    assert_eq!(encode_documents(reopened_panel).unwrap(), panel_and_print);
+    set(&mut s, ID, &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), panel_only);
+    s.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), panel_and_print);
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), both);
     set(&mut s, ID, &Value::Null).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), sizing_only);
 
