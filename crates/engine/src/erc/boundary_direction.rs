@@ -97,10 +97,20 @@ pub struct Report {
     pub project: Uuid,
     pub revision: u64,
     pub findings: Vec<Finding>,
-    pub total_findings: usize,
+    pub total_findings: u64,
     /// Error count across all findings, including omitted details.
-    pub total_errors: usize,
+    pub total_errors: u64,
     pub truncated: bool,
+}
+
+impl Report {
+    /// A side counts at most one conflict per logical pin, but the same pins can conflict
+    /// at thousands of boundaries. Widen before summing across sides, including on wasm32.
+    fn record_side(&mut self, conflicts: usize, errors: usize) {
+        self.total_findings += conflicts as u64;
+        self.total_errors += errors as u64;
+        self.truncated = self.total_findings > MAX_FINDINGS as u64;
+    }
 }
 
 /// Where a placed unit is, and the part it belongs to.
@@ -729,8 +739,7 @@ fn screen_with_work(project: &Project, revision: u64, table: &ConflictTable, scr
                 }
             }
 
-            report.total_findings += side_conflicts;
-            report.total_errors += side_errors;
+            report.record_side(side_conflicts, side_errors);
             let need = MAX_FINDINGS.saturating_sub(report.findings.len());
             if side_conflicts == 0 || need == 0 {
                 continue;
@@ -778,7 +787,6 @@ fn screen_with_work(project: &Project, revision: u64, table: &ConflictTable, scr
         }
     }
 
-    report.truncated = report.total_findings > report.findings.len();
     (report, work)
 }
 

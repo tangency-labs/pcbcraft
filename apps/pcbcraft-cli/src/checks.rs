@@ -47,10 +47,10 @@ impl FailOn {
     }
 
     /// Whether this many errors and warnings fail the check.
-    fn reached(self, errors: usize, warnings: usize) -> bool {
+    fn reached(self, errors: u64, warnings: u64) -> bool {
         match self {
             Self::Error => errors > 0,
-            Self::Warning => errors + warnings > 0,
+            Self::Warning => errors > 0 || warnings > 0,
             Self::Never => false,
         }
     }
@@ -109,11 +109,11 @@ pub enum Verdict {
 
 /// One check's counts, its printed lines and its full report.
 struct Checked {
-    errors: usize,
-    warnings: usize,
+    errors: u64,
+    warnings: u64,
     lines: Vec<String>,
     /// Findings that are counted but that the report leaves out, past a rule's listing limit.
-    unlisted: usize,
+    unlisted: u64,
     /// Remarks that are not findings, printed after the list however long it is.
     notes: Vec<String>,
     report: Value,
@@ -128,7 +128,7 @@ impl Checked {
         for line in self.lines.iter().take(PRINTED) {
             let _ = writeln!(text, "  {line}");
         }
-        let hidden = (self.errors + self.warnings).saturating_sub(self.lines.len().min(PRINTED));
+        let hidden = (self.errors + self.warnings).saturating_sub(self.lines.len().min(PRINTED) as u64);
         let in_report = hidden.saturating_sub(self.unlisted);
         if in_report > 0 && self.unlisted == 0 {
             let _ = writeln!(text, "  {in_report} more; use --json for the full report");
@@ -146,7 +146,7 @@ impl Checked {
 }
 
 /// `1 error`, `2 errors`.
-fn counted(count: usize, noun: &str) -> String {
+fn counted(count: u64, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
@@ -172,7 +172,7 @@ pub fn check(project: &Path, options: &Options) -> Result<Verdict, String> {
     if options.drc && drc.is_none() {
         summary.push_str("DRC: not run; the project has no board\n");
     }
-    let total = |count: fn(&Checked) -> usize| erc.iter().chain(&drc).map(count).sum::<usize>();
+    let total = |count: fn(&Checked) -> u64| erc.iter().chain(&drc).map(count).sum::<u64>();
     let (errors, warnings) = (total(|checked| checked.errors), total(|checked| checked.warnings));
     let failed = options.fail_on.reached(errors, warnings);
 
@@ -310,12 +310,12 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     }
     // One finding covers a net, so the line names the net and its first listed pin gives the place.
     for finding in report.undriven_input().into_iter().flat_map(|report| &report.findings) {
-        let what = format!("net {}, {} without a driver", finding.net_name, counted(finding.total_receivers, "input pin"));
+        let what = format!("net {}, {} without a driver", finding.net_name, counted(finding.total_receivers as u64, "input pin"));
         let at = finding.receivers.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
     for finding in report.multiply_driven().into_iter().flat_map(|report| &report.findings) {
-        let what = format!("net {}, {}", finding.net_name, counted(finding.total_drivers, "conflicting driver"));
+        let what = format!("net {}, {}", finding.net_name, counted(finding.total_drivers as u64, "conflicting driver"));
         let at = finding.drivers.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity.as_str(), finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
@@ -333,19 +333,23 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
         add(finding.severity, finding.rule, &finding.message, finding.appearances.first().map(|shown| (shown.sheet, shown.at)));
     }
     for finding in report.missing_pull().into_iter().flat_map(|report| &report.findings) {
-        let pins = counted(finding.total_open_pins, "open-collector/emitter pin");
+        let pins = counted(finding.total_open_pins as u64, "open-collector/emitter pin");
         let what = format!("net {}, {pins} without a pull resistor", finding.net_name);
         let at = finding.open_pins.iter().flat_map(|pin| &pin.appearances).next();
         add(finding.severity, finding.rule, &what, at.map(|shown| (shown.sheet, shown.at)));
     }
-    let unlisted = report.total_findings.saturating_sub(found.len());
+    for finding in report.boundary_direction().into_iter().flat_map(|report| &report.findings) {
+        let what = format!("{} / {} · {} pin {}", finding.path, finding.name, finding.reference, finding.terminal);
+        add(finding.severity, finding.rule, &what, Some((finding.pin.sheet, finding.pin.at)));
+    }
+    let unlisted = report.total_findings.saturating_sub(found.len() as u64);
     found.sort_by_key(|(severity, _)| *severity != "error");
     let unchecked = ratings.map_or(0, |report| report.total_not_checked);
     let notes = [(report.waived.len(), "finding", " waived"), (unchecked, "part", " not checked for voltage rating")];
     let mut notes: Vec<_> =
-        notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count, noun))).collect();
+        notes.into_iter().filter(|(count, ..)| *count > 0).map(|(count, noun, rest)| format!("{}{rest}", counted(count as u64, noun))).collect();
     if let Some(report) = polarity.filter(|r| r.total_not_checked > 0) {
-        notes.push(format!("{} not checked for polarity", counted(report.total_not_checked, "capacitor")));
+        notes.push(format!("{} not checked for polarity", counted(report.total_not_checked as u64, "capacitor")));
         notes.extend(report.not_checked.iter().take(PRINTED).map(|part| part.message.clone()));
     }
     let errors = report.total_errors();
@@ -369,7 +373,7 @@ fn design(session: &mut Session, complete: bool) -> Result<Checked, String> {
         Ok(reply["design_check"].take())
     };
     let mut report = page(&json!({}))?;
-    let total = report["total"].as_u64().and_then(|total| usize::try_from(total).ok()).ok_or("the design check returned no finding count")?;
+    let total = report["total"].as_u64().ok_or("the design check returned no finding count")?;
     let Value::Array(mut violations) = report["violations"].take() else {
         return Err("the design check returned no finding list".into());
     };
@@ -452,9 +456,9 @@ mod tests {
     /// finding, and counts the ones it leaves out separately.
     #[test]
     fn the_summary_does_not_promise_findings_the_report_leaves_out() {
-        let checked = |listed: usize, unlisted: usize| Checked {
+        let checked = |listed: usize, unlisted: u64| Checked {
             errors: 0,
-            warnings: listed + unlisted,
+            warnings: listed as u64 + unlisted,
             lines: vec!["warning".into(); listed],
             unlisted,
             notes: Vec::new(),
@@ -465,6 +469,9 @@ mod tests {
         assert!(truncated.ends_with("  206 more; use --json to list them\n  1 more not listed in detail, even with --json\n"), "{truncated}");
         let few = checked(3, 1).summary("ERC");
         assert!(few.ends_with("  warning\n  1 more not listed in detail, even with --json\n"), "{few}");
+        let wide = checked(1, u64::from(u32::MAX) + 1).summary("ERC");
+        assert!(wide.starts_with("ERC: 0 errors, 4294967297 warnings\n"), "{wide}");
+        assert!(wide.ends_with("  4294967296 more not listed in detail, even with --json\n"), "{wide}");
     }
 
     #[test]

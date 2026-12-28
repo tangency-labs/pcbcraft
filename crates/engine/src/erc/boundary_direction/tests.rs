@@ -375,6 +375,25 @@ fn repeated_shared_pin_drawings_produce_one_finding() {
     assert_eq!(report.findings[0].cell, "output:interface_output");
 }
 
+/// A shared net with 2^21 conflicting pins at 2^11 boundaries would wrap both totals to
+/// zero on wasm32. Feed the per-side counts directly rather than materializing those pins.
+#[test]
+fn boundary_totals_and_truncation_survive_the_32_bit_limit() {
+    let mut report = Report { project: Uuid::nil(), revision: 0, findings: Vec::new(), total_findings: 0, total_errors: 0, truncated: false };
+    for _ in 0..2048 {
+        report.record_side(2_097_152, 2_097_152);
+    }
+    let errors = u64::from(u32::MAX) + 1;
+    assert_eq!((report.total_findings, report.total_errors, report.truncated), (errors, errors, true));
+
+    report.record_side(1, 0);
+    let result = erc::RuleResult::BoundaryDirection(report);
+    assert_eq!((result.total_findings(), result.total_errors(), result.truncated()), (errors + 1, errors, true));
+    let serialized = json!(result);
+    assert_eq!(serialized["boundary_direction"]["total_findings"], errors + 1);
+    assert_eq!(serialized["boundary_direction"]["total_errors"], errors);
+}
+
 /// Reports retain at most `MAX_FINDINGS` detailed entries while keeping `total_findings` exact,
 /// setting `truncated = true`, preserving deterministic ordering across runs, and keeping
 /// aggregate prefix counting active under stale waivers, waiver probes and covered keys past 256.
@@ -405,10 +424,11 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     let (first, base_work) = screen_with_work(project, revision, &table, &mut Screen::default());
     let second = check(project, revision);
     assert_eq!(first, second, "two runs on one revision must be byte-for-byte identical");
-    assert_eq!(first.total_findings, label_count * driver_count);
+    let total = label_count as u64 * driver_count as u64;
+    assert_eq!(first.total_findings, total);
     assert_eq!(first.findings.len(), MAX_FINDINGS);
     assert!(first.truncated);
-    assert_eq!(first.total_errors, label_count * driver_count);
+    assert_eq!(first.total_errors, total);
     assert_eq!(erc::RuleResult::BoundaryDirection(first.clone()).total_errors(), first.total_errors);
     assert_eq!(base_work.watched_candidates, 0);
     // Boundaries 0..8 visit 240 pins; boundary 8 visits 16 selected + 1 break pin; boundary 9 visits 0.
@@ -480,8 +500,8 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     ];
     let mut active_screen = Screen::new(&waivers_list);
     let (filtered, filtered_work) = screen_with_work(project, revision, &table, &mut active_screen);
-    assert_eq!(filtered.total_findings, label_count * driver_count - 2);
-    assert_eq!(filtered.total_errors, label_count * driver_count - 2);
+    assert_eq!(filtered.total_findings, total - 2);
+    assert_eq!(filtered.total_errors, total - 2);
     assert_eq!(filtered.findings.len(), MAX_FINDINGS);
     assert!(filtered.truncated);
     // Boundary 0 skips expected_parts[0], pulling expected_parts[16] into boundary 8's last retained slot.
@@ -507,8 +527,8 @@ fn truncates_findings_at_max_findings_with_exact_total() {
     .unwrap();
     let after_cmd = erc::run(s.project().unwrap(), s.revision());
     let bd = after_cmd.boundary_direction().unwrap();
-    assert_eq!(bd.total_findings, label_count * driver_count - 1);
-    assert_eq!(bd.total_errors, label_count * driver_count - 1);
+    assert_eq!(bd.total_findings, total - 1);
+    assert_eq!(bd.total_errors, total - 1);
     assert_eq!(bd.findings.len(), MAX_FINDINGS);
     assert!(bd.truncated);
     assert_eq!(after_cmd.waived.len(), 1);

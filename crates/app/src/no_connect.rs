@@ -733,7 +733,7 @@ impl PcbApp {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+                    if ran.total_findings == 0 && [total_markers, not_checked, unchecked_polarity, waived, stale] == [0; 5] {
                         ui.label("No problems found.");
                     }
                 }

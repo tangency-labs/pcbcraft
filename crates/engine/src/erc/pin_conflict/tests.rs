@@ -728,7 +728,7 @@ fn report_truncates_at_max_findings_with_exact_totals() {
     assert!(pin_report.findings.iter().all(|f| !f.members_truncated), "truncation must be driven by MAX_FINDINGS, not members");
     assert_eq!(erc_report.rules[5].rule, RULE_ID);
     assert!(erc_report.rules[5].truncated);
-    assert_eq!(erc_report.rules[5].total_findings, NET_COUNT * 22);
+    assert_eq!(erc_report.rules[5].total_findings, NET_COUNT as u64 * 22);
 }
 
 /// A net with more than `MAX_FINDING_MEMBERS` conflicting pins reports exact counts while

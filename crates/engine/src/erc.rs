@@ -202,35 +202,35 @@ pub enum RuleResult {
 
 impl RuleResult {
     /// Exact finding count for this rule, including findings beyond the detailed list.
-    pub fn total_findings(&self) -> usize {
+    pub fn total_findings(&self) -> u64 {
         match self {
-            Self::NoConnectCheck(report) => report.total_findings,
-            Self::BusCheck(report) => report.total_findings,
-            Self::HierarchyPairing(report) => report.total_findings,
-            Self::UndrivenInputCheck(report) => report.total_findings,
-            Self::MultiplyDrivenCheck(report) => report.total_findings,
-            Self::PinConflictCheck(report) => report.total_findings,
-            Self::VoltageRating(report) => report.total_findings,
-            Self::CapacitorPolarity(report) => report.total_findings,
-            Self::MultipleNetNamesCheck(report) => report.total_findings,
-            Self::MissingPullCheck(report) => report.total_findings,
+            Self::NoConnectCheck(report) => report.total_findings as u64,
+            Self::BusCheck(report) => report.total_findings as u64,
+            Self::HierarchyPairing(report) => report.total_findings as u64,
+            Self::UndrivenInputCheck(report) => report.total_findings as u64,
+            Self::MultiplyDrivenCheck(report) => report.total_findings as u64,
+            Self::PinConflictCheck(report) => report.total_findings as u64,
+            Self::VoltageRating(report) => report.total_findings as u64,
+            Self::CapacitorPolarity(report) => report.total_findings as u64,
+            Self::MultipleNetNamesCheck(report) => report.total_findings as u64,
+            Self::MissingPullCheck(report) => report.total_findings as u64,
             Self::BoundaryDirection(report) => report.total_findings,
         }
     }
 
     /// How many of [`Self::total_findings`] are errors rather than warnings, including findings
     /// beyond the detailed list. Every unmatched hierarchical label is an error.
-    pub fn total_errors(&self) -> usize {
+    pub fn total_errors(&self) -> u64 {
         match self {
-            Self::NoConnectCheck(report) => report.total_errors,
-            Self::BusCheck(report) => report.total_errors,
-            Self::HierarchyPairing(report) => report.total_findings,
+            Self::NoConnectCheck(report) => report.total_errors as u64,
+            Self::BusCheck(report) => report.total_errors as u64,
+            Self::HierarchyPairing(report) => report.total_findings as u64,
             Self::UndrivenInputCheck(_) => 0,
-            Self::MultiplyDrivenCheck(report) => report.total_errors,
-            Self::PinConflictCheck(report) => report.error_count,
-            Self::VoltageRating(report) => report.total_errors,
-            Self::CapacitorPolarity(report) => report.total_findings,
-            Self::MultipleNetNamesCheck(report) => report.total_errors,
+            Self::MultiplyDrivenCheck(report) => report.total_errors as u64,
+            Self::PinConflictCheck(report) => report.error_count as u64,
+            Self::VoltageRating(report) => report.total_errors as u64,
+            Self::CapacitorPolarity(report) => report.total_findings as u64,
+            Self::MultipleNetNamesCheck(report) => report.total_errors as u64,
             Self::MissingPullCheck(_) => 0,
             Self::BoundaryDirection(report) => report.total_errors,
         }
@@ -339,7 +339,7 @@ impl RuleResult {
 pub struct RuleRun {
     pub rule: &'static str,
     pub title: &'static str,
-    pub total_findings: usize,
+    pub total_findings: u64,
     pub truncated: bool,
     pub result: RuleResult,
 }
@@ -352,7 +352,7 @@ pub struct Report {
     pub revision: u64,
     pub rules: Vec<RuleRun>,
     /// Findings that count: those a waiver covers are only in `waived`.
-    pub total_findings: usize,
+    pub total_findings: u64,
     /// Accepted findings with their reasons, in rule order.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub waived: Vec<Waived>,
@@ -382,7 +382,7 @@ impl Report {
     }
 
     /// How many findings of every rule are errors; the rest of `total_findings` are warnings.
-    pub fn total_errors(&self) -> usize {
+    pub fn total_errors(&self) -> u64 {
         self.rules.iter().map(|run| run.result.total_errors()).sum()
     }
 

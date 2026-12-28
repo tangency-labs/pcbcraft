@@ -5,11 +5,11 @@ use super::*;
 
 /// Check the internal consistency of totals and truncation flags in one ERC report.
 fn verify_summary(report: &pcbcraft_engine::erc::Report) -> Result<()> {
-    let rule_findings: usize = report.rules.iter().map(|rule| rule.total_findings).sum();
+    let rule_findings: u64 = report.rules.iter().map(|rule| rule.total_findings).sum();
     if rule_findings != report.total_findings {
         return Err("ERC report total_findings differed from the sum of per-rule totals".into());
     }
-    let rule_errors: usize = report.rules.iter().map(|rule| rule.result.total_errors()).sum();
+    let rule_errors: u64 = report.rules.iter().map(|rule| rule.result.total_errors()).sum();
     if rule_errors != report.total_errors() {
         return Err("ERC report error_count differed from the sum of per-rule errors".into());
     }
