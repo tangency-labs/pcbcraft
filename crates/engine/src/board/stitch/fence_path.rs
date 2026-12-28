@@ -317,25 +317,26 @@ fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) 
         return true;
     }
     let t_closest = -p0.dot(d) / len2;
-    if t_closest < 0.0 {
-        return false;
-    }
     let closest = p0.plus(d.times(t_closest));
     let h = closest.norm();
     if h > radius + JOIN_EPSILON_NM {
         return false;
     }
     let half_chord = ((radius - h).max(0.0) * (radius + h)).sqrt() / len2.sqrt();
-    let t_far = t_closest + half_chord;
-    if t_far <= 0.0 || t_far > 1.0 {
-        return false;
+    for t in [t_closest - half_chord, t_closest + half_chord] {
+        if t <= 0.0 || t > 1.0 {
+            continue;
+        }
+        let q = joint_xy.plus(d.times(t));
+        if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM || q.minus(shared_circ).norm() <= JOIN_EPSILON_NM {
+            continue;
+        }
+        let rel = q.minus(center);
+        if (rel.norm() - radius).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle()) {
+            return true;
+        }
     }
-    let q = joint_xy.plus(d.times(t_far));
-    if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM || q.minus(shared_circ).norm() <= JOIN_EPSILON_NM {
-        return false;
-    }
-    let rel = q.minus(center);
-    (rel.norm() - radius).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle())
+    false
 }
 
 /// Return whether two consecutive circular arcs sharing `joint` (`a -> joint -> b`) overlap,
@@ -424,16 +425,7 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
     let mid = ca.plus(unit.times(x));
     let p1 = mid.plus(perp);
     let p2 = mid.minus(perp);
-    let h1 = on_both(p1);
-    let h2 = on_both(p2);
-    if h1 && h2 {
-        return away_from_joint(p1) || away_from_joint(p2);
-    }
-    if !h1 && !h2 {
-        return false;
-    }
-    let (p_hit, p_other) = if h1 { (p1, p2) } else { (p2, p1) };
-    away_from_joint(p_hit) && p_hit.minus(joint_xy).norm() >= p_other.minus(joint_xy).norm() - JOIN_EPSILON_NM
+    (on_both(p1) && away_from_joint(p1)) || (on_both(p2) && away_from_joint(p2))
 }
 
 /// Closed centerline contact between two consecutive boundary legs (`prev -> next`), permitting

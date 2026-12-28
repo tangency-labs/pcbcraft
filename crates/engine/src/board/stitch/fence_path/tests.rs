@@ -346,6 +346,31 @@ fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<
     assert!(run(outer_sides(&arc_arc_a, &vertical_b, &canceled)).is_err());
     assert!(run(align_pair_legs(&arc_arc_a, &vertical_b, &canceled)).is_err());
 
+    // Rounded off-circle joint (1 nm inside the circle): an outward line still crosses the arc
+    // sweep even though the perpendicular foot is behind the joint (t_closest < 0).
+    let off_circle_arc = make_arc((0, 0), (0, 5_000_000), (4_999_999, 0), Direction::Counterclockwise)?;
+    let off_circle_line = line((4_999_999, 0), (5_000_999, 5_000_000));
+    assert!(adjacent_touches(off_circle_arc, off_circle_line));
+    assert!(adjacent_touches(off_circle_line.reversed(), off_circle_arc.reversed()));
+    let off_circle_line_a = [off_circle_arc, off_circle_line];
+    let off_circle_line_b = [line((0, 10_000_000), (5_000_999, 10_000_000))];
+    assert!(run(outer_sides(&off_circle_line_a, &off_circle_line_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&off_circle_line_a, &off_circle_line_b, &canceled)).is_err());
+    let rev_line_a = reverse_chain(&off_circle_line_a);
+    let rev_line_b = reverse_chain(&off_circle_line_b);
+    assert!(run(outer_sides(&rev_line_a, &rev_line_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&rev_line_a, &rev_line_b, &canceled)).is_err());
+
+    // Rounded off-circle joint between two CCW arcs: the sole on-sweep circle intersection is
+    // nearer the joint than the off-sweep root, yet still thousands of nm away from the joint.
+    let off_circle_arc_2 = make_arc((9_999_999, -1_000), (4_999_999, 0), (10_000_999, 4_999_000), Direction::Counterclockwise)?;
+    assert!(adjacent_touches(off_circle_arc, off_circle_arc_2));
+    assert!(adjacent_touches(off_circle_arc_2.reversed(), off_circle_arc.reversed()));
+    let off_circle_arc_a = [off_circle_arc, off_circle_arc_2];
+    let off_circle_arc_b = [line((0, 10_000_000), (10_000_999, 10_000_000))];
+    assert!(run(outer_sides(&off_circle_arc_a, &off_circle_arc_b, &canceled)).is_err());
+    assert!(run(align_pair_legs(&off_circle_arc_a, &off_circle_arc_b, &canceled)).is_err());
+
     // Closing link recrossing an adjacent arc at the end joint (`j == i + 1`).
     let end_link_a = [
         line((10_000_000, 4_000_000), (3_000_000, 4_000_000)),
