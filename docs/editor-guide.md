@@ -885,6 +885,12 @@ dragging; release commits its position and angle together, and Escape discards b
 restores automatic placement and default appearance for that field.
 
 The attributes beside placement record population and output/simulation exclusions.
+A part with **Do not populate** stays wired and connected as before, but the canvas draws
+each of its units in dimmed ink with a thin cross over the body and a small **DNP** tag after
+the reference (beside the body's top right corner when the reference is hidden). Selection and
+highlight colours still apply over the dimming. The Properties card shows *Do not populate*
+under the reference and value, and the [schematic PDF](manufacturing/schematic-pdf.md#fitted-parts-and-variants)
+prints the same marks.
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding

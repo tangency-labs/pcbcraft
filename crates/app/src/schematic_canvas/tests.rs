@@ -596,3 +596,94 @@ fn legacy_label_ink_keeps_the_symbol_drawn_at_the_canvas_edge() {
     let hidden_step = theme::SCHEMATIC_MIN_GRID_SPACING * 0.5;
     assert!(visible_symbol_graphics(&ctx, &project, &symbol, pos2(-100., center.y), visible, hidden_step).is_none());
 }
+
+/// A Do not populate part keeps its pose and wiring but is painted in dimmed ink, with a thin
+/// cross in the full ink corner to corner over its body's pick bounds and a `DNP` tag after its
+/// reference. The same part fitted gets none of these marks.
+#[test]
+fn do_not_populate_part_is_dimmed_crossed_and_tagged() {
+    let mut session = Session::default();
+    session.execute("project.new", &json!({"name": "Fitting"})).unwrap();
+    session
+        .execute("schematic.place_symbol", &json!({"definition": "resistor", "x_nm": 0, "y_nm": 0, "expected_revision": session.revision()}))
+        .unwrap();
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::fonts::install(&ctx);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+    let paint = |project: &Project| {
+        let mut camera = Camera::default();
+        let region = [Point { x_nm: -10_160_000, y_nm: -7_620_000 }, Point { x_nm: 10_160_000, y_nm: 7_620_000 }];
+        camera.frame_sheet(project, Some(region), rect, 4.0);
+        assert!(camera.unit_step() >= theme::SCHEMATIC_MIN_GRID_SPACING, "fields are drawn at this zoom");
+        ctx.begin_pass(egui::RawInput { screen_rect: Some(rect), ..Default::default() });
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let display = Display {
+            opacity: 0,
+            outside_paper: false,
+            appearance: pcbcraft_chrome::paper::Appearance::default(),
+            hatch_unconfirmed_previews: false,
+        };
+        let appearances = Draft::default().appearances(project, 0, true);
+        sheet::Sheet { painter: &painter, project, camera: &camera, rect, display, appearances: &appearances }.saved();
+        let mut output = ctx.end_pass();
+        output.textures_delta.clear();
+        let body = dnp::body_rect(&project.symbols()[0], camera.screen(project.symbols()[0].position, rect), camera.unit_step());
+        (output.shapes.into_iter().map(|clipped| clipped.shape).collect::<Vec<_>>(), body)
+    };
+    let text = Tokens::drawing().text;
+    // Thin full-ink segments within the body; the paper frame lies far outside it.
+    let crosses = |shapes: &[egui::Shape], body: Rect| -> Vec<[Pos2; 2]> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if stroke.width == theme::SCHEMATIC_DNP_CROSS_STROKE
+                        && stroke.color == text
+                        && points.iter().all(|point| body.expand(1.).contains(*point)) =>
+                {
+                    Some(*points)
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let texts = |shapes: &[egui::Shape]| -> Vec<(String, egui::Color32, Rect)> {
+        shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Text(text) => Some((text.galley.job.text.clone(), text.fallback_color, text.visual_bounding_rect())),
+                _ => None,
+            })
+            .collect()
+    };
+
+    let fitted = session.snapshot().unwrap();
+    let reference = fitted.component(&fitted.symbols()[0]).unwrap().reference().to_owned();
+    let (shapes, body) = paint(&*fitted);
+    assert!(crosses(&shapes, body).is_empty(), "a fitted part is not crossed");
+    assert!(texts(&shapes).iter().all(|(shown, ..)| shown != dnp::TAG), "a fitted part has no tag");
+    assert!(texts(&shapes).iter().any(|(shown, color, _)| *shown == reference && *color == text), "a fitted reference keeps its ink");
+
+    let symbol = fitted.symbols()[0].id();
+    let part = fitted.component(&fitted.symbols()[0]).unwrap();
+    let mut metadata = part.metadata.clone();
+    metadata.attributes.do_not_populate = true;
+    session
+        .execute(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({"symbol": symbol, "reference": reference, "value": part.value(), "metadata": metadata, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    let unfitted = session.snapshot().unwrap();
+    let (shapes, body) = paint(&*unfitted);
+    let mut cross = crosses(&shapes, body);
+    cross.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
+    assert_eq!(cross, vec![[body.left_top(), body.right_bottom()], [body.left_bottom(), body.right_top()]], "a cross over the body");
+    let texts = texts(&shapes);
+    let dimmed = dnp::ink(text, true, false);
+    assert_ne!(dimmed, text);
+    let (_, _, shown) = texts.iter().find(|(shown, color, _)| *shown == reference && *color == dimmed).expect("the reference is dimmed");
+    let (_, tag_color, tag) = texts.iter().find(|(shown, ..)| shown == dnp::TAG).expect("a DNP tag");
+    assert_eq!(*tag_color, text, "the tag keeps the full ink");
+    assert!(tag.left() >= shown.right() && (tag.center().y - shown.center().y).abs() < shown.height(), "{tag:?} follows {shown:?}");
+}
