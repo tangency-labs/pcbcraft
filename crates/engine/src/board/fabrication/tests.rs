@@ -9,6 +9,7 @@ use std::io::Read as _;
 mod circular;
 mod hole_tolerance;
 mod outline_arcs;
+mod panels;
 
 /// Two identical lands exercise aperture reuse as their placement rotates and flips.
 fn aperture_fixture(shape: PadShape, width: i64, height: i64, pad_rotation: u16, rotation: u16, bottom: bool) -> Session {

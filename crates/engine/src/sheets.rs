@@ -285,6 +285,7 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::no_connect::CHECK
                 | crate::erc::RUN
                 | crate::erc::REPORT
+                | crate::erc::power_tree::POWER_TREE
                 | crate::erc::voltage_rating::SET
                 | crate::erc::voltage_rating::INSPECT
                 | crate::erc::waivers::WAIVE

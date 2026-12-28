@@ -486,6 +486,7 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost { layout: group, ..ViewHost::new(focused) });
         self.suspend();
         self.bind_main();
+        self.cancel_hidden_adoption(false);
         Some(host)
     }
 
@@ -559,6 +560,7 @@ impl EditorViews {
         self.suspend();
         self.bind_main();
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -630,6 +632,7 @@ impl EditorViews {
             self.rest.remove(&member);
         }
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
     }
 
     /// Remove selection/navigation references to closed views and choose a surviving primary
@@ -728,7 +731,6 @@ impl EditorViews {
                     local.retain(&current);
                     view.inspection.clear();
                     view.schematic.selected_hierarchy = None;
-                    view.schematic.selected_bus = None;
                     view.schematic.selected_leg = None;
                     // Frame a real unit after layout, not empty space between distant units.
                     if let Some(id) = local.symbols.iter().next() {
@@ -764,7 +766,6 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
-        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -1511,6 +1512,7 @@ impl EditorViews {
         if self.active.id() == id {
             self.bind(shown);
         }
+        self.cancel_hidden_adoption(false);
         Some(shown)
     }
 
@@ -1564,14 +1566,34 @@ impl EditorViews {
         if let Some(host) = self.hosts.get(&self.host) {
             self.bind(host.focused);
         }
+        self.cancel_hidden_adoption(false);
         Some(id)
     }
 
     /// Cancel every local preview when a modal or Home takes input ownership.
     pub(super) fn cancel_gestures(&mut self) {
+        self.cancel_gestures_with(EditorView::cancel_gesture);
+    }
+
+    pub(super) fn cancel_gestures_with(&mut self, cancel: fn(&mut EditorView)) {
         self.pending_reveal.clear();
         for view in self.all_mut() {
-            view.cancel_gesture();
+            cancel(view);
+        }
+    }
+
+    /// Cancel pending library preparation on any view not currently visible in a shown host.
+    /// Home hides the main editor layout while independent native windows stay visible; collapsing
+    /// a split or switching a pane's document hides its parked or cached views immediately.
+    pub(super) fn cancel_hidden_adoption(&mut self, home: bool) {
+        let visible: BTreeSet<ViewId> =
+            self.hosts.iter().filter(|(host, _)| !(home && **host == self.main)).flat_map(|(_, host)| host.layout.visible_views()).collect();
+        for view in self.all_mut() {
+            if !visible.contains(&view.id())
+                && let Some(library) = view.library.as_mut()
+            {
+                library.cancel_adoption();
+            }
         }
     }
 
@@ -1597,6 +1619,7 @@ impl EditorViews {
             }
         }
         self.bind(id);
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -1682,6 +1705,7 @@ impl EditorViews {
             host.rects.clear();
         }
         self.suspend();
+        self.cancel_hidden_adoption(false);
     }
 }
 
@@ -2203,6 +2227,14 @@ impl PcbApp {
             };
         }
         cards[BROWSER] = covered[0];
+        let mut docked_tree = None;
+        if project_focus && !board {
+            let rect = self.power_tree_card(ui, area, &covered);
+            covered.push(rect);
+            if self.power_tree.is_docked() && rect.is_positive() {
+                docked_tree = Some(rect);
+            }
+        }
         // Everything appended after the movable cards is reserved workspace UI.
         let reserved_start = covered.len();
 
@@ -2321,6 +2353,7 @@ impl PcbApp {
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        docked.extend(docked_tree);
         if let Some((_, rect)) = catalog {
             docked.push(rect);
         }
@@ -2482,11 +2515,14 @@ impl PcbApp {
                         view.camera.frame_bounds(bounds);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
+                    // Selecting a change expands its details on the next frame. Keep the
+                    // object centered as the card and uncovered canvas settle.
                     if let Some((owner, bounds)) = compare_focus
                         && owner == id
                         && let Some(view) = self.views.view_mut(id)
+                        && view.camera.request_frame(bounds)
                     {
-                        view.camera.frame_bounds(bounds);
+                        ui.ctx().request_repaint();
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {
@@ -2556,7 +2592,6 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
-                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
@@ -2564,6 +2599,8 @@ impl PcbApp {
                                     view.filters,
                                     false,
                                     navigation_enabled,
+                                    &mut view.nav_toggle,
+                                    false,
                                     navigation,
                                     self.preferences.schematic_display(),
                                     self.preferences.auto_heal_wires,
@@ -2601,6 +2638,7 @@ impl PcbApp {
                     if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
                         self.navigate_view(ui.ctx(), id, command);
                     }
+                    self.note_navigation_bar(bar.rect);
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.
@@ -2610,27 +2648,18 @@ impl PcbApp {
                     && let Some(path) = self.views.active.sheet_path(&self.session)
                 {
                     let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards, catalog);
-                    let count = if self.views.active.workspace == Workspace::Board {
-                        format!(
-                            "{} footprints",
-                            self.session
-                                .project()
-                                .and_then(|project| project.board_view(self.views.active.board.target?))
-                                .map_or(0, |board| board.footprint_ids().len())
-                        )
+                    if self.views.active.workspace == Workspace::Board {
+                        // Properties shows the footprint count; the heading names the board only.
+                        let scheme = pcbcraft_chrome::canvas_scheme::active();
+                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, "", [scheme.text; 2], Some(scheme.background));
                     } else {
-                        self.session.project().map_or_else(String::new, |project| {
+                        let count = self.session.project().map_or_else(String::new, |project| {
                             let index = project
                                 .sheets()
                                 .position(|sheet| Some(DocumentTarget::Sheet(sheet.target)) == self.views.active.target())
                                 .unwrap_or(0);
                             format!("{} / {}", index + 1, project.sheets().len())
-                        })
-                    };
-                    if self.views.active.workspace == Workspace::Board {
-                        let scheme = pcbcraft_chrome::canvas_scheme::active();
-                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, &count, [scheme.text; 2], Some(scheme.background));
-                    } else {
+                        });
                         let backing = self.preferences.schematic_display().appearance.canvas;
                         workspace::sheet_heading(ui.painter(), canvas, left, right, &path, &count, backing);
                     }

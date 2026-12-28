@@ -1,9 +1,17 @@
 # Desktop builds and releases
 
 Run **Desktop preview packages** from GitHub Actions once the workflow is on
-the default branch. It builds the selected revision on three Blacksmith runners
+the default branch. It builds the selected revision on three runners
 in parallel and uploads temporary workflow artifacts. The Nightly and stable
 release workflows reuse the same packaging jobs.
+
+The upstream repository uses Blacksmith for packaging and release qualification.
+Forks default to standard GitHub-hosted runners without any runner variables.
+For packages from a feature or integration branch, select that branch in
+**Desktop preview packages**. For a release draft, first point the fork’s
+`release` branch at the tested commit and run **Release PCBcraft** from that
+branch with **Publish** unchecked. The workflow always builds from `release`
+and checks the branch again before staging the draft.
 
 | Target | Package |
 | --- | --- |
@@ -24,9 +32,11 @@ supervisor controls the process doing the work directly. On macOS a failed
 standalone signing or notarization check omits only the optional ZIP.
 
 Linux packaging strips the staged binaries and keeps the original Cargo outputs
-intact. The desktop workflow retains matching Linux symbols in a separate
-`symbols-` artifact for 14 days. Use the artifact from the same workflow run
-when investigating a crash.
+intact. The Linux build keeps line tables, and packaging copies them into
+separate debug files before stripping the packaged binaries. The
+desktop workflow retains these files in a separate `symbols-` artifact for 14
+days. Use the artifact from the same workflow run when investigating a crash;
+[Debug a Linux crash](#debug-a-linux-crash) shows how.
 
 Each download group includes `SHA256SUMS.txt`. Packages include the build
 revision and the project and dependency notices. The packaging check runs the
@@ -85,7 +95,7 @@ image so you can replace the application after quitting.
 ## Nightlies
 
 The **PCBcraft Nightly** workflow runs daily at 06:23 UTC and builds desktop
-packages from `main` on Blacksmith runners for Linux, Windows and macOS.
+packages from `main` on runners for Linux, Windows and macOS.
 To start it manually, open [PCBcraft Nightly in Actions](https://github.com/tangency-labs/pcbcraft/actions/workflows/nightly.yml),
 click **Run workflow**, select `main`, and click the green **Run workflow** button.
 GitHub shows the button to users with write access. The
@@ -107,7 +117,7 @@ release of the same workspace version has a higher package revision.
 ## Prepare a release
 
 Run **Actions → Release PCBcraft → Run workflow** to build the current `release`
-branch on Blacksmith. Native workspace tests run on Linux, Windows and macOS in
+branch. Native workspace tests run on Linux, Windows and macOS in
 parallel with packaging. Select **Publish release** to create the version tag and
 publish only after all tests and packages pass; leave it unchecked to stage a
 draft under the same test gate. No job in this workflow uses GitHub-hosted runners. See [Releasing PCBcraft](../releasing.md) for versioning and the
@@ -127,14 +137,54 @@ match [the bundle packaging script](../../packaging/macos/package.sh) before
 building on macOS.
 
 ```sh
-cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle -p pcbcraft-appimage
-python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview
+CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+  cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
+cargo build --locked --release -p pcbcraft-appimage
+python3 -B scripts/package-desktop.py linux-x86_64 --bin-dir target/release --output dist/preview --symbols dist/symbols
 ```
 
-Use `windows-x64` or `macos-aarch64` for those native platforms. On Windows,
+Build the AppImage packager separately because it copies itself into the image
+as the runtime. It does not need line tables.
+
+Linux packaging also needs `objcopy`, `nm` and `addr2line` from binutils. It
+refuses binaries without line tables, writes the debug files to the new
+`--symbols` directory and checks that each stripped binary resolves its `main`
+function to its source line. Without `--symbols`, Linux packaging only strips
+the packaged binaries. Keep the `--symbols` directory apart from the output
+directory. The desktop workflow passes `--symbols` only when the checked-out
+packager offers it, so a release commit from before this option still packages
+with its own packager. Use `windows-x64` or `macos-aarch64` for those
+native platforms, without `--symbols` or the line-table setting. On Windows,
 use `python` if the interpreter is installed under that name. If Cargo uses a
 different target directory, point `--bin-dir` at its release directory. Choose
 a new output directory for each run.
+
+## Debug a Linux crash
+
+Each Linux binary carries a GNU build ID, which `readelf --notes` prints. The
+`symbols-` artifact stores one debug file per binary under
+`.build-id/<first two digits>/<remaining digits>.debug`. Its `BUILD.txt`
+lists the revision, target and build ID of each packaged binary, so symbols
+from another build of the same version cannot be mistaken for a match. A
+release commit packaged before the `--symbols` option gives the same tree
+without `BUILD.txt`.
+
+Extract the artifact to a folder such as `symbols`, then start GDB with that
+folder as its debug file directory:
+
+```sh
+gdb -iex "set debug-file-directory $PWD/symbols" ./pcbcraft
+```
+
+GDB finds the debug file whose build ID matches the binary. Backtraces then show
+source files and line numbers, for example
+`main () at apps/pcbcraft/src/main.rs:87`, and `info line pcbcraft::main`
+prints `Line 81 of "apps/pcbcraft/src/main.rs"`. When the folder has no file for
+that build ID, frames show addresses only and `info line pcbcraft::main`
+reports `Function "pcbcraft::main" not defined.` A file from another build is
+skipped with the warning `has a different build-id, file skipped`. Check that
+the build ID in `BUILD.txt` matches `readelf --notes` for the binary and
+download the artifact from the run that built it.
 
 ## Qualify the downloads
 
