@@ -524,6 +524,18 @@ impl Choice {
         self
     }
 
+    /// Fit the trigger and its popup to the selected text and the widest of `rows`, so choosing
+    /// another row does not resize the menu. The available width still bounds it; text that needs
+    /// more is truncated, so give it in hover text too.
+    pub fn fit<'a>(self, ui: &Ui, rows: impl IntoIterator<Item = &'a str>) -> Self {
+        let spacing = ui.spacing();
+        let frame = 2.0 * (spacing.button_padding.x + spacing.icon_spacing) + spacing.icon_width;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+        let widest = rows.into_iter().map(width).fold(width(&self.selected), f32::max);
+        self.width(widest.ceil() + frame)
+    }
+
     /// Draw shared dropdown chrome and run the host's rows only while its popup is open.
     /// Escape closes the popup before it can dismiss an enclosing modal.
     pub fn show_ui<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<Option<R>> {
