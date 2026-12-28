@@ -268,7 +268,8 @@ jobs:
           save-if: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && github.event_name != 'pull_request' }}
       - name: Check WASI runner exit status
         run: node --test scripts/test-wasi-test-runner.cjs
-      - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1'
+      # WASI aborts on panic before libtest can replay captured assertion failures.
+      - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib board:: -- --test-threads=1 --no-capture'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib net_classes:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib nets:: -- --test-threads=1'
       - run: 'cargo test --locked --profile ci -p pcbcraft-engine --target wasm32-wasip1 --lib command_search:: -- --test-threads=1'

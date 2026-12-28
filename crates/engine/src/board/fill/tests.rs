@@ -701,7 +701,9 @@ const CORNER_CENTRES: [Point; 4] = [
 /// Replace the fixture's square Board Outline with the same square, its corners rounded to
 /// [`CORNER_RADIUS_NM`] about [`CORNER_CENTRES`].
 fn round_outline_corners(s: &mut Session) {
-    let outline = view(s).drawings().into_iter().find(|d| d.closed).unwrap();
+    // Drawings are sorted by UUID. In two_islands the separate right outline can come first.
+    let corner = Point { x_nm: -5_000_000, y_nm: -5_000_000 };
+    let outline = view(s).drawings().into_iter().find(|d| d.closed && d.points.contains(&corner)).unwrap();
     let points = [
         [-2_000_000, -5_000_000],
         [22_000_000, -5_000_000],
