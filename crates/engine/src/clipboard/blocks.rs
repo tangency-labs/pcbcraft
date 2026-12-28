@@ -1450,5 +1450,8 @@ impl Session {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser;
+
 #[cfg(test)]
 mod tests;

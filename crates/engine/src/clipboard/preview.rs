@@ -6,7 +6,7 @@ use super::*;
 /// still submit the original portable text to the revision-checked paste command for publication.
 #[derive(Clone, Debug)]
 pub struct SchematicPastePreview {
-    project: Arc<Project>,
+    pub(super) project: Arc<Project>,
     anchor: Point,
     selected: Selection,
     junctions: BTreeSet<u64>,

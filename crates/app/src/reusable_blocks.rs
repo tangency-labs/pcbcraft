@@ -29,6 +29,9 @@ use std::{
     },
 };
 
+#[cfg(target_arch = "wasm32")]
+mod browser;
+
 /// Whether Save as Block… captures the active selection or the full addressed sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CaptureScope {
@@ -217,6 +220,8 @@ struct PendingBlockJob {
     generation: u64,
     kind: PendingJobKind,
     _cancel: CancelJobOnDrop,
+    #[cfg(target_arch = "wasm32")]
+    _worker: browser::Worker,
     rx: Receiver<Result<Option<PreparedBlock>, CommandError>>,
 }
 
@@ -285,11 +290,15 @@ impl Files {
                 .map_err(|error| format!("Could not start reusable block worker: {error}"))?;
         }
         #[cfg(target_arch = "wasm32")]
-        {
-            let outcome = job.run_cancellable(&cancel);
-            let _ = tx.try_send(outcome);
-        }
-        self.job = Some(PendingBlockJob { generation, kind, _cancel: CancelJobOnDrop(cancel), rx });
+        let worker = browser::Worker::start(ctx.clone(), job, cancel.clone(), tx);
+        self.job = Some(PendingBlockJob {
+            generation,
+            kind,
+            _cancel: CancelJobOnDrop(cancel),
+            #[cfg(target_arch = "wasm32")]
+            _worker: worker,
+            rx,
+        });
         ctx.request_repaint_of(egui::ViewportId::ROOT);
         ctx.request_repaint();
         Ok(generation)
@@ -926,8 +935,9 @@ impl PcbApp {
         };
         match kind {
             PendingJobKind::Search { name } => {
-                if matches!(&self.dialog, Dialog::CommandSearch(search) if search.block_generation == Some(generation)) {
-                    let Dialog::CommandSearch(mut search) = std::mem::replace(&mut self.dialog, Dialog::None) else { unreachable!() };
+                if let Dialog::CommandSearch(search) = &mut self.dialog
+                    && search.block_generation == Some(generation)
+                {
                     search.block_generation = None;
                     let result = result.map_err(|e| e.to_string()).and_then(|prepared| {
                         let prepared = prepared.ok_or("Block operation canceled.")?;
@@ -942,11 +952,10 @@ impl PcbApp {
                         Ok::<_, String>(())
                     });
                     if let Err(reason) = result {
-                        self.stop_block_quit();
                         search.block_error(reason);
-                        self.dialog = Dialog::CommandSearch(search);
-                    } else if search.keep_after_block {
-                        self.dialog = Dialog::CommandSearch(search);
+                        self.stop_block_quit();
+                    } else if !search.keep_after_block {
+                        self.dialog = Dialog::None;
                     }
                 }
             }
