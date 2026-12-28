@@ -24,6 +24,12 @@ The browser skips external links, individual files over 16 MiB and models
 exceeding the preview triangle budget. If the STEP worker fails, the bare
 board remains available.
 
+If the browser cannot create the 3D renderer, the pane shows **3D rendering is
+unavailable in this browser** and starts no preview worker. PCB Layout and the
+other workspaces keep working, and the pane tries again after the next board
+edit or visibility change. A preview worker that cannot start reports its
+reason in the pane the same way.
+
 The desktop preview and ray tracer use the same neutral-shaded component
 geometry. **Visibility filters → Components** starts enabled. Each occurrence
 uses the pinned package's [alignment and mounting side](../design/3d-model-records.md#component-pose).

@@ -224,6 +224,10 @@ impl Assistant {
         if let Some(due) = self.chat.next_expiry() {
             ctx.request_repaint_after(due);
         }
+        // The running task's time counts up in the status, expanded or collapsed.
+        if self.chat.elapsed().is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
     }
 
     /// Advance the agent and render the conversation. Home passes no workspace and suspends its
@@ -712,17 +716,18 @@ impl Assistant {
         }
     }
 
-    /// Show outstanding approvals and pending cancellation ahead of ordinary activity.
+    /// Show outstanding approvals and pending cancellation ahead of ordinary activity. An approval
+    /// keeps the time of the task still running behind it.
     fn connection_status(&self) -> chrome::Status {
         if !self.chat.approvals.is_empty() {
-            return chrome::Status::Waiting;
+            return chrome::Status::Waiting(self.chat.elapsed());
         }
         match self.chat.state {
             State::Disconnected => chrome::Status::Disconnected,
             State::Connecting => chrome::Status::Connecting,
             State::Ready => chrome::Status::Ready,
             State::Running if !self.chat.turn_open() => chrome::Status::Stopping,
-            State::Running => chrome::Status::Working,
+            State::Running => chrome::Status::Working(self.chat.elapsed().unwrap_or_default()),
             State::SignIn(_) => chrome::Status::SignIn,
             State::Failed(_) => chrome::Status::Failed,
         }
@@ -824,57 +829,31 @@ impl Assistant {
         let mut model = None;
         let mut mode = None;
         ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(idle, |ui| {
-                if self.chat.config.is_empty() {
-                    if let Some((current, models)) = &self.chat.models {
-                        let shown = models.iter().find(|m| &m.id == current).map_or(current.as_str(), |m| m.name.as_str());
-                        pcbcraft_chrome::controls::Choice::from_id_salt("assistant_model")
-                            .selected_text(format!("Model: {shown}"))
-                            .show_ui(ui, |ui| {
-                                for m in models {
-                                    if ui.selectable_label(&m.id == current, &m.name).on_hover_text(&m.description).clicked() {
-                                        model = Some(m.id.clone());
-                                    }
-                                }
-                            })
-                            .response
-                            .accessible_name("Assistant model");
-                    }
-                    if let Some((current, modes)) = &self.chat.modes {
-                        let shown = modes.iter().find(|(id, _)| id == current).map_or(current.as_str(), |(_, name)| name.as_str());
-                        pcbcraft_chrome::controls::Choice::from_id_salt("assistant_mode")
-                            .selected_text(format!("Mode: {shown}"))
-                            .show_ui(ui, |ui| {
-                                for (id, name) in modes {
-                                    if ui.selectable_label(id == current, name).clicked() {
-                                        mode = Some(id.clone());
-                                    }
-                                }
-                            })
-                            .response
-                            .accessible_name("Assistant permission mode");
-                    }
+            // Disabling the row itself keeps each control in it, so a full row wraps.
+            if !idle {
+                ui.disable();
+            }
+            if self.chat.config.is_empty() {
+                if let Some((current, models)) = &self.chat.models {
+                    let shown = models.iter().find(|m| &m.id == current).map_or(current.as_str(), |m| m.name.as_str());
+                    let rows: Vec<_> = models.iter().map(|m| (m.id.as_str(), m.name.as_str(), m.description.as_str())).collect();
+                    model = option_picker(ui, "assistant_model", "Model", "Assistant model", (current, shown), &rows);
                 }
-                for option in &self.chat.config {
-                    let shown = option
-                        .options
-                        .iter()
-                        .find(|choice| choice.value == option.current_value)
-                        .map_or(option.current_value.as_str(), |choice| choice.name.as_str());
-                    pcbcraft_chrome::controls::Choice::from_id_salt(("assistant_option", &option.id))
-                        .selected_text(format!("{}: {shown}", option.name))
-                        .show_ui(ui, |ui| {
-                            for choice in &option.options {
-                                let row = ui.selectable_label(choice.value == option.current_value, &choice.name);
-                                if row.on_hover_text(&choice.description).clicked() {
-                                    chosen = Some((option.id.clone(), choice.value.clone(), option.category == "model"));
-                                }
-                            }
-                        })
-                        .response
-                        .accessible_name(option.name.clone());
+                if let Some((current, modes)) = &self.chat.modes {
+                    let shown = modes.iter().find(|(id, _)| id == current).map_or(current.as_str(), |(_, name)| name.as_str());
+                    let rows: Vec<_> = modes.iter().map(|(id, name)| (id.as_str(), name.as_str(), "")).collect();
+                    mode = option_picker(ui, "assistant_mode", "Mode", "Assistant permission mode", (current, shown), &rows);
                 }
-            });
+            }
+            for option in &self.chat.config {
+                let current = option.current_value.as_str();
+                let shown = option.options.iter().find(|choice| choice.value == current).map_or(current, |choice| choice.name.as_str());
+                let rows: Vec<_> =
+                    option.options.iter().map(|choice| (choice.value.as_str(), choice.name.as_str(), choice.description.as_str())).collect();
+                if let Some(value) = option_picker(ui, ("assistant_option", &option.id), &option.name, &option.name, (current, shown), &rows) {
+                    chosen = Some((option.id.clone(), value, option.category == "model"));
+                }
+            }
         });
         if !pcbcraft_chrome::automation::human_input(ui.ctx()) {
             return;
@@ -925,6 +904,10 @@ impl Assistant {
                     self.chat.stop();
                 }
                 ui.spinner();
+                // The header hides its status in a narrow panel; the time stays beside Stop.
+                if let Some(elapsed) = self.chat.elapsed() {
+                    chrome::meta(ui, &chrome::elapsed_label(elapsed));
+                }
             } else if pcbcraft_chrome::controls::enabled_button(ui, can_send, "Send").on_hover_text("Send (Enter)").clicked() || enter {
                 let text = self.draft.trim().to_owned();
                 if self.chat.send(&text) {
@@ -954,16 +937,59 @@ fn test_endpoint(entry: &Entry, protocol: craft_agents::agents::Protocol) -> Res
     }
 }
 
+/// One dropdown of the agent's options, as wide as its label and longest value where the panel has
+/// room. `rows` are (value, name, description) and `current` is the (value, name) in use. Hover text
+/// carries the full setting and row names, which a narrow panel cuts off. Returns a clicked row's
+/// value.
+fn option_picker(
+    ui: &mut Ui,
+    id: impl egui::AsIdSalt,
+    label: &str,
+    accessible_name: &str,
+    current: (&str, &str),
+    rows: &[(&str, &str, &str)],
+) -> Option<String> {
+    let (value, shown) = current;
+    let text = format!("{label}: {shown}");
+    let settings: Vec<_> = rows.iter().map(|(_, name, _)| format!("{label}: {name}")).collect();
+    let mut picked = None;
+    pcbcraft_chrome::controls::Choice::from_id_salt(id)
+        .selected_text(text.as_str())
+        .fit(ui, settings.iter().map(String::as_str))
+        .show_ui(ui, |ui| {
+            for (row, name, description) in rows {
+                let hover = if description.is_empty() { (*name).to_owned() } else { format!("{name}\n{description}") };
+                if ui.selectable_label(*row == value, *name).on_hover_text(hover).clicked() {
+                    picked = Some((*row).to_owned());
+                }
+            }
+        })
+        .response
+        .on_hover_text(text.as_str())
+        .on_disabled_hover_text(text.as_str())
+        .accessible_name(accessible_name);
+    picked
+}
+
 /// One conversation item: the person's message, the agent's reply or thought, a tool call card,
 /// its plan, or a notice.
 fn conversation_item(ui: &mut Ui, item: &Item, agent: &str, active: bool) {
     match item {
-        Item::User(text) => {
-            let bubble = ui.scope(|ui| chrome::user_bubble(ui, text));
+        Item::User(text, at) => {
+            let bubble = ui.scope(|ui| {
+                chrome::user_bubble(ui, text, |ui| {
+                    edit_menu::copy_button(ui, "Copy message", text);
+                    chrome::meta(ui, &transcript::clock(*at));
+                });
+            });
             edit_menu::message(ui, &bubble.response, "Copy message", text);
         }
-        Item::Agent { thought: false, text, parsed, cut } => {
-            ui.strong(agent);
+        Item::Agent { thought: false, text, parsed, cut, at } => {
+            ui.horizontal(|ui| {
+                ui.strong(agent);
+                chrome::meta(ui, &transcript::clock(*at));
+                edit_menu::copy_button(ui, "Copy reply", text);
+            });
             let reply = ui.scope(|ui| chrome::prose(ui, |ui| markdown_view(ui, parsed.get_or_init(|| markdown::parse(text)))));
             edit_menu::message(ui, &reply.response, "Copy reply", text);
             if *cut {
@@ -989,6 +1015,9 @@ fn conversation_item(ui: &mut Ui, item: &Item, agent: &str, active: bool) {
         }
         Item::Notice(text) | Item::Edit(text) => {
             ui.label(dim(text));
+        }
+        Item::Task { outcome, elapsed } => {
+            chrome::meta(ui, &transcript::task_label(*outcome, *elapsed));
         }
     }
 }
@@ -1214,6 +1243,7 @@ mod chat_tests {
         answers: Vec<(u64, Option<String>)>,
         shut_down: bool,
         models: Vec<String>,
+        options: Vec<(String, String)>,
     }
 
     /// A backend that reports scripted events and records what the chat sends it.
@@ -1242,6 +1272,12 @@ mod chat_tests {
         fn set_model(&mut self, model: &str) {
             if let Ok(mut script) = self.0.lock() {
                 script.models.push(model.to_owned());
+            }
+        }
+        /// Record an option the chat set.
+        fn set_config_option(&mut self, id: &str, value: &str) {
+            if let Ok(mut script) = self.0.lock() {
+                script.options.push((id.to_owned(), value.to_owned()));
             }
         }
         /// Record that the chat ended the agent.
@@ -1337,6 +1373,68 @@ mod chat_tests {
         Ok((harness, script, endpoint))
     }
 
+    /// The option controls are as wide as their text and wrap onto more rows inside the panel at
+    /// every dock width. A name longer than the panel stays inside it, and choosing a row still
+    /// sends that option's value.
+    #[test]
+    fn option_controls_fit_their_text_and_wrap() -> Result<(), Box<dyn std::error::Error>> {
+        use craft_agents::acp::{ConfigChoice, ConfigOption};
+        use egui::accesskit::Role;
+        let (mut harness, script, _endpoint) = harness_with_agent()?;
+        let choice =
+            |value: &str, name: &str| ConfigChoice { value: value.into(), name: name.into(), description: String::new(), group: Default::default() };
+        let option = |id: &str, name: &str, options: Vec<ConfigChoice>| ConfigOption {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: id.into(),
+            current_value: options[0].value.clone(),
+            options,
+        };
+        let long = "Extended reasoning model with a very long name that no docked panel can show on a single row of text at all";
+        push(
+            &script,
+            Event::ConfigOptions(vec![
+                option("model", "Model", vec![choice("large", "Large model"), choice("small", "Small model")]),
+                option("speed", "Fast mode", vec![choice("off", "Off"), choice("on", "On")]),
+                option("agent", "Agent", vec![choice("default", "Default agent"), choice("review", "Review")]),
+                option("variant", "Variant", vec![choice("long", long)]),
+            ]),
+        );
+        harness.run_steps(3);
+        for width in [280.0, 360.0, 572.0] {
+            harness.state_mut().assistant.dock.width = Some(width);
+            harness.run_steps(4);
+            let panel = harness.state().assistant.panel_rect.ok_or("Assistant panel is missing")?;
+            let rects = ["Model", "Fast mode", "Agent", "Variant"].map(|name| harness.get_by_role_and_label(Role::ComboBox, name).rect());
+            for rect in rects {
+                assert!(rect.left() >= panel.left() && rect.right() <= panel.right(), "{width}: {rect:?} in {panel:?}");
+            }
+            for (rect, text) in rects.iter().zip(["Model: Large model", "Fast mode: Off", "Agent: Default agent"]) {
+                let font = egui::TextStyle::Button.resolve(&harness.ctx.global_style());
+                let needed = harness.ctx.fonts_mut(|fonts| fonts.layout_no_wrap(text.to_owned(), font, egui::Color32::WHITE).size().x);
+                assert!(rect.width() > needed, "{width}: {text} needs {needed}, has {}", rect.width());
+            }
+            assert!(rects[3].top() >= rects[0].bottom(), "{width}: the long setting has its own row, {rects:?}");
+            assert_eq!(harness.get_by_role_and_label(Role::ComboBox, "Variant").value().as_deref(), Some(format!("Variant: {long}").as_str()));
+        }
+        // While a reply runs the controls are disabled, and hover still gives the full setting.
+        open_turn(&mut harness);
+        let variant = harness.get_by_role_and_label(Role::ComboBox, "Variant");
+        assert!(egui_kittest::kittest::NodeT::accesskit_node(&variant).is_disabled());
+        let center = variant.rect().center();
+        harness.hover_at(center);
+        harness.run_steps(60);
+        assert!(harness.query_by_label(&format!("Variant: {long}")).is_some(), "the disabled setting has no hover text");
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        harness.run_steps(3);
+        harness.get_by_role_and_label(Role::ComboBox, "Fast mode").click();
+        harness.run_steps(3);
+        click(&mut harness, "On");
+        assert_eq!(script.lock().map_err(|_| "poisoned")?.options, [("speed".to_owned(), "on".to_owned())]);
+        Ok(())
+    }
+
     /// Send the scripted agent a message, so its tool calls may run as in a real reply.
     fn open_turn(harness: &mut Harness<'_, PcbApp>) {
         assert!(harness.state_mut().assistant.chat.send("Go ahead"));
@@ -1401,16 +1499,121 @@ mod chat_tests {
         h.get_by_label("Minimize Assistant").click();
         h.run_steps(4);
         h.get_by_label("Expand Assistant");
-        h.get_by_label("Working…");
+        h.get_by_label_contains("Working… ");
         h.state_mut().assistant.chat.stop();
         h.run_steps(3);
         h.get_by_label("Stopping…");
         push(&script, Event::TurnEnded { reason: "cancelled".into() });
         h.run();
         h.get_by_label("Ready");
-        assert!(h.query_by_label("Working…").is_none());
+        assert!(h.query_by_label_contains("Working…").is_none());
         click(&mut h, "Expand Assistant");
         h.get_by_label("Minimize Assistant");
+        Ok(())
+    }
+
+    /// The text a Copy button put on the clipboard, drawing until the press lands.
+    fn copied(harness: &mut Harness<'_, PcbApp>) -> Option<String> {
+        (0..4).find_map(|_| {
+            harness.step();
+            harness.output().platform_output.commands.iter().find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+        })
+    }
+
+    /// Messages and replies offer a visible Copy that takes keyboard focus and works while the
+    /// reply streams, taking the original text only. The status counts the task's time, and
+    /// each task keeps how long it ran once it completes, is stopped or fails.
+    #[test]
+    fn messages_offer_copy_and_tasks_keep_their_duration() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        h.get_by_label_contains("Working… ");
+        let reply = "Use `R1`:\n\n```\nnet A\n```";
+        push(&script, Event::Text { thought: false, text: reply.to_owned() });
+        h.run_steps(3);
+        h.get_by_label("Copy reply").focus();
+        h.run_steps(2);
+        assert!(egui_kittest::kittest::NodeT::accesskit_node(&h.get_by_label("Copy reply")).is_focused(), "Copy takes keyboard focus");
+        h.get_by_label("Copy reply").click();
+        assert_eq!(copied(&mut h).as_deref(), Some(reply), "a streaming reply is copied as written");
+        h.get_by_label("Copy message").click();
+        assert_eq!(copied(&mut h).as_deref(), Some("Go ahead"));
+
+        push(&script, Event::TurnEnded { reason: "end_turn".to_owned() });
+        h.run();
+        h.get_by_label_contains("Completed in ");
+        open_turn(&mut h);
+        h.state_mut().assistant.chat.stop();
+        h.run_steps(3);
+        h.get_by_label_contains("Stopped after ");
+        push(&script, Event::TurnEnded { reason: "cancelled".to_owned() });
+        h.run();
+        open_turn(&mut h);
+        push(&script, Event::Exited { tail: Vec::new() });
+        h.run();
+        h.get_by_label_contains("Failed after ");
+        assert_eq!(h.query_all_by_label_contains("Stopped after ").count(), 1, "a stopped task is timed once");
+        Ok(())
+    }
+
+    /// Collapsing and reopening the panel leaves the task's start alone, and every message
+    /// shows the local time it was sent or began.
+    #[test]
+    fn a_collapsed_assistant_keeps_counting_the_same_task() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        push(&script, Event::Text { thought: false, text: "On it".to_owned() });
+        h.run_steps(3);
+        let times: Vec<_> = h
+            .state()
+            .assistant
+            .chat
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                Item::User(_, at) | Item::Agent { at, .. } => Some(transcript::clock(*at)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(times.len(), 2);
+        for time in &times {
+            assert!(h.query_all_by_label(time).count() >= 1, "{time} is shown");
+        }
+        h.state_mut().assistant.chat.task_started = Instant::now().checked_sub(Duration::from_secs(75));
+        h.get_by_label("Minimize Assistant").click();
+        h.run_steps(4);
+        h.get_by_label_contains("Working… 1m ");
+        click(&mut h, "Expand Assistant");
+        h.get_by_label_contains("Working… 1m ");
+        assert!(h.state().assistant.chat.elapsed().is_some_and(|elapsed| elapsed >= Duration::from_secs(75)));
+        Ok(())
+    }
+
+    /// An approval asked for mid-task keeps the task's time on the minimized strip; once the
+    /// task has ended, a remaining approval shows no time.
+    #[test]
+    fn a_waiting_approval_keeps_the_running_task_time() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut h, script, _endpoint) = harness_with_agent()?;
+        open_turn(&mut h);
+        h.state_mut().assistant.chat.task_started = Instant::now().checked_sub(Duration::from_secs(75));
+        click(&mut h, "Minimize Assistant");
+        push(
+            &script,
+            Event::Permission {
+                key: 9,
+                title: "Read agent notes".to_owned(),
+                kind: Some("read".to_owned()),
+                options: vec![option("yes", "allow_once"), option("no", "reject_once")],
+            },
+        );
+        h.run_steps(4);
+        h.get_by_label_contains("Needs approval · 1m ");
+        push(&script, Event::TurnEnded { reason: "end_turn".into() });
+        h.run_steps(4);
+        h.get_by_label("Needs approval");
         Ok(())
     }
 

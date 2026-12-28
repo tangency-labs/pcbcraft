@@ -189,6 +189,12 @@ as for `pcb.set_rules`. Saved defaults still require feasible dimensions. Direct
 recognized hard-limit fields; unknown keys are refused.
 The older explicit-clearance query API follows the same resolver.
 
+Pass a complete `fabrication_profile` document to `pcb.check_design` to raise the minimum
+copper spacing, track width, copper-to-edge clearance, via land diameter and annular ring
+for that check only. The stricter value wins. For each minimum the profile raises, `sources`
+gives the profile ID, revision and entry. Nothing is saved. To check the profile alone,
+without the board rules, use [`pcb.check_capability`](../manufacturing/fabrication-profile-check.md).
+
 Omitting dimensions from `pcb.add_tracks` or `pcb.add_via` uses the corresponding
 board preferences, including layer-change vias, unless the starting contact has
 applicable class preferences. The GUI initializes its sizes from those same
