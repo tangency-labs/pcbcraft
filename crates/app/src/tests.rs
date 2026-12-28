@@ -44,6 +44,7 @@ mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
 mod board_reference_settings;
+mod board_technical_curves;
 mod board_test_points;
 mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
