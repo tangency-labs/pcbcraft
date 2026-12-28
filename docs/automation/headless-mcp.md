@@ -916,9 +916,22 @@ pcbcraft-cli mcp
 | `.kicad_pro` | The project settings, the same-name `.kicad_sch` with its child sheets and, when it exists, the same-name `.kicad_pcb` |
 | Root `.kicad_sch` | The schematic and its child sheets |
 | Standalone `.kicad_pcb` | The board alone, without a schematic |
+| Any other name | The file as a root schematic, with its child sheets |
 
 `path` and `board` must be absolute. `board` pairs a project file or a root schematic
 with a `.kicad_pcb` of any name in any folder; a standalone board takes no `board`.
+
+Before a file is read, the session checks only the form of the parameters: `path` is
+present, `path` and a given `board` are absolute and at most 4096 characters, and no
+other parameter is sent. It does not check a file's name or type first. The suffix of
+`path` selects how the file is read, in any letter case: `.kicad_pro` as project
+settings, `.kicad_pcb` as a standalone board and every other name, with or without a
+suffix, as a root schematic. `board` is read as a board whatever its name. A file that
+is not what it is read as is refused by its content after it was read, with
+`invalid_params`; a board that is not UTF-8 text returns `unavailable`. So a mistyped
+path can make the session read another file the process may read, up to the size
+limit of the kind it is read as.
+
 The conversion, its limits and its refusals are the ones of the
 [KiCad import](../schematic/kicad-import.md) on the desktop and in
 `pcbcraft-cli import-kicad`, and the session holds the same project those write.
@@ -970,7 +983,12 @@ the open project, its revision and its Undo history stay as they were, when:
   child sheet is missing or lies outside the root schematic's folder, or the
   project settings are not a JSON object: `invalid_params`, with every reason the
   importer found.
-- A size limit is exceeded: `cap_exceeded`.
+- Project settings are over 4 MiB, a sheet is over 8 MiB, or another schematic or
+  conversion limit is exceeded: `cap_exceeded`.
+- The board is over a limit of the board reader, such as an ASCII `.kicad_pcb` over
+  96 MiB (`the board is larger than 96 MiB`) or one with more footprints, pads or zone
+  records than it reads: `invalid_params`, not `cap_exceeded`, with the limit in the
+  message. Do not tell a board size limit from a refused board by the code.
 
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,

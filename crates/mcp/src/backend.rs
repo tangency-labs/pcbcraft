@@ -911,7 +911,7 @@ fn import_kicad_descriptor() -> Value {
     json!({
         "id": IMPORT_KICAD,
         "title": "Import KiCad Project",
-        "summary": "Import a KiCad project with its companions, a schematic hierarchy, or a standalone board as the session's project, through the importer the desktop and `pcbcraft-cli import-kicad` use. The reply has the new `revision` and the conversion `report`: what was left out or changed, each entry with `what` and `count`. The import is one edit that edit.undo takes back. Files are only read, with this process's file permissions: an input, companion, child sheet or board that cannot be read, or a design the importer refuses, returns an error and leaves the open project, its revision and its history unchanged. The session's saved location does not change, so write the imported project with file.save_as. Edit-scope sessions only; read-only sessions refuse it.",
+        "summary": "Import a KiCad project with its companions, a schematic hierarchy, or a standalone board as the session's project, through the importer the desktop and `pcbcraft-cli import-kicad` use. The reply has the new `revision` and the conversion `report`: what was left out or changed, each entry with `what` and `count`. The import is one edit that edit.undo takes back. Before a file is read only the form of `path` and `board` is checked: absolute and at most 4096 characters. The suffix of `path` then selects how it is read, in any letter case: `.kicad_pro` as project settings, `.kicad_pcb` as a standalone board, any other name as a root schematic; `board` is read as a board whatever its name. A file that is not what it is read as is refused by its content. Files are only read, with this process's file permissions: an input, companion, child sheet or board that cannot be read, or a design the importer refuses, returns an error and leaves the open project, its revision and its history unchanged. The session's saved location does not change, so write the imported project with file.save_as. Edit-scope sessions only; read-only sessions refuse it.",
         "params": {
             "type": "object",
             "properties": {
@@ -919,13 +919,13 @@ fn import_kicad_descriptor() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_PATH_CHARS,
-                    "description": "Absolute path of a .kicad_pro, root .kicad_sch or standalone .kicad_pcb",
+                    "description": "Absolute path of the input. Its suffix selects how it is read, in any letter case: .kicad_pro as project settings, .kicad_pcb as a standalone board, any other name as a root schematic such as a .kicad_sch",
                 },
                 "board": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": MAX_PATH_CHARS,
-                    "description": "Absolute path of the matching .kicad_pcb, for a project file or a root schematic",
+                    "description": "Absolute path of the board to pair with a project file or a root schematic. It is read as a KiCad board whatever its name; a standalone board takes none",
                 },
             },
             "required": ["path"],

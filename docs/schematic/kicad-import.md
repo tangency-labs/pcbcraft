@@ -35,7 +35,9 @@ and names every problem it finds, so one attempt shows what to fix (see
 - **Headless MCP and agents, from files:** `file.import_kicad` in an editable
   `pcbcraft-cli mcp` session takes the absolute `path` of a `.kicad_pro`, a root
   `.kicad_sch` or a standalone `.kicad_pcb`, and an optional absolute `board` to pair
-  a project or schematic with a board explicitly:
+  a project or schematic with a board explicitly. Only the suffix of `path` selects how
+  it is read, and a name that is neither `.kicad_pro` nor `.kicad_pcb` is read as a
+  root schematic:
 
   ```json
   {"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}

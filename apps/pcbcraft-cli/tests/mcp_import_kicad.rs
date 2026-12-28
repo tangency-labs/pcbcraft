@@ -135,6 +135,8 @@ fn cli_import(board: Option<&Path>, source: &Path, destination: &Path) -> Value 
 
 /// Every file under a saved project folder, by relative path.
 fn files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    /// Visit `folder` and every folder below it, and add each file's bytes to `found` under
+    /// its path relative to `root`.
     fn walk(root: &Path, folder: &Path, found: &mut BTreeMap<PathBuf, Vec<u8>>) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -574,4 +576,81 @@ fn the_import_and_the_local_versions_share_one_session() {
     // The opened project is unedited after Undo, so the save keeps its contents.
     let reopened = session(&["--read-only".as_ref(), "--project".as_ref(), archive.as_os_str()], &[inspect()]);
     assert_eq!(reopened[0].ok()["project"]["name"], "Kept");
+}
+
+/// Each reader keeps its own code for an input over its size limit: project settings over
+/// 4 MiB and a sheet over 8 MiB are `cap_exceeded`, while the board reader refuses a board over
+/// 96 MiB as `invalid_params`, alone or paired. A board that is not UTF-8 text is not read as
+/// one, so it is `unavailable`.
+#[test]
+fn oversize_inputs_keep_the_code_of_the_reader_that_refuses_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = project(&dir.path().join("settings"));
+    std::fs::write(&settings, " ".repeat((4 << 20) + 1)).unwrap();
+    let sheet = schematic(&dir.path().join("sheet"), false);
+    std::fs::write(&sheet, " ".repeat((8 << 20) + 1)).unwrap();
+    let board = dir.path().join("Large.kicad_pcb");
+    std::fs::write(&board, " ".repeat((96 << 20) + 1)).unwrap();
+    let binary = dir.path().join("Binary.kicad_pcb");
+    std::fs::write(&binary, [0xff_u8]).unwrap();
+    let root = schematic(&dir.path().join("paired"), false);
+    let refusals = [
+        ("project settings", json!({"path": settings}), "cap_exceeded", "KiCad project settings exceed 4 MiB"),
+        ("sheet", json!({"path": sheet}), "cap_exceeded", "MiB of source text"),
+        ("standalone board", json!({"path": board}), "invalid_params", "the board is larger than 96 MiB"),
+        ("paired board", json!({"path": root, "board": board}), "invalid_params", "the board is larger than 96 MiB"),
+        ("board that is not text", json!({"path": binary}), "unavailable", "Binary.kicad_pcb"),
+    ];
+    let calls: Vec<_> = refusals.iter().map(|(_, params, ..)| execute(IMPORT, params.clone())).collect();
+    for ((case, _, code, text), reply) in refusals.iter().zip(&session(&[], &calls)) {
+        assert_eq!(reply.code(), *code, "{case}: {reply:?}");
+        assert!(reply.message().contains(text), "{case}: {reply:?}");
+    }
+}
+
+/// Only the suffix of `path` selects how it is read, in any letter case: `.kicad_pro` as project
+/// settings, `.kicad_pcb` as a standalone board and any other name as a root schematic. `board`
+/// is read as a board whatever it is called. Neither suffix is checked before the file is read,
+/// so a file that is not what it is read as is refused by its content.
+#[test]
+fn the_suffix_of_the_path_selects_how_a_file_is_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, text: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        path
+    };
+    let sheet = write("notes.txt", DIVIDER);
+    let upper = write("Upper.KICAD_PCB", ROUTED_BOARD);
+    let layout = write("layout.txt", ROUTED_BOARD);
+    let junk = write("junk.txt", "not a KiCad file");
+    let settings = write("Sheet.kicad_pro", DIVIDER);
+    let pair = |path: &Path, board: &Path| execute(IMPORT, json!({"path": path, "board": board}));
+    let replies = session(
+        &[],
+        &[
+            import(&sheet),
+            inspect(),
+            import(&upper),
+            inspect(),
+            pair(&sheet, &layout),
+            inspect(),
+            import(&junk),
+            pair(&sheet, &junk),
+            import(&settings),
+            inspect(),
+        ],
+    );
+    replies[0].ok();
+    assert_eq!(replies[1].ok()["project"]["name"], "notes");
+    assert!(!replies[1].ok()["project"]["components"].as_array().unwrap().is_empty());
+    replies[2].ok();
+    assert_eq!(replies[3].ok()["project"]["components"].as_array().unwrap().len(), 0, "a standalone board has no schematic");
+    let paired = replies[4].ok()["revision"].clone();
+    assert!(!replies[5].ok()["project"]["boards"][0]["tracks"].as_array().unwrap().is_empty());
+    for (refused, named) in replies[6..9].iter().zip(["junk.txt", "junk.txt", "Invalid KiCad project settings"]) {
+        assert_eq!(refused.code(), "invalid_params", "{refused:?}");
+        assert!(refused.message().contains(named), "{refused:?}");
+    }
+    assert_eq!(replies[9].ok()["revision"], paired, "the refusals left the paired import open");
 }
