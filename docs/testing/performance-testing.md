@@ -1145,6 +1145,12 @@ the machine needs, and record them: they are saved in the report. Every trial
 uses a new browser context, and the limits take turns inside each repetition
 so that drift in the machine's load reaches all of them.
 
+The checks of the paths are made once, before Chrome starts. They do not
+protect against another user who changes a folder or a link on the way to an
+output while the benchmark runs: such a change could send a later picture or
+report to another place, the served folder included. Use output folders, and
+folders above them, that only you can change.
+
 Each run uses its own empty profile folder and removes it. `--chrome-arg`
 cannot set `--user-data-dir`, in any spelling Chrome reads (one or two dashes,
 any letter case): the script refuses it before Chrome starts, so the arguments

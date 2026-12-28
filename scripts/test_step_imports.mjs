@@ -602,11 +602,13 @@ test('the browser is found once the way it is started, and the links to the fold
         process.chdir(bin);
         try {
             // Whatever this machine has installed: `sh` is in one of the default folders, and a
-            // name made for this test is only in the current one.
-            await writeFile(path.join(bin, 'step-imports-test-only'), 'program', {mode: 0o755});
+            // name made from this test's random folder name is only in the current one.
+            const only = `${path.basename(top)}-only`;
+            for (const folder of ['/usr/bin', '/bin']) await assert.rejects(stat(path.join(folder, only)), {code: 'ENOENT'});
+            await writeFile(path.join(bin, only), 'program', {mode: 0o755});
             assert.match((await locate(options({chrome: 'sh'}), {})).chrome, /^\/(usr\/)?bin\/sh$/);
-            await assert.rejects(locate(options({chrome: 'step-imports-test-only'}), {}), /--chrome step-imports-test-only is not on PATH/);
-            assert.equal((await locate(options({chrome: 'step-imports-test-only'}), {PATH: ''})).chrome, './step-imports-test-only');
+            await assert.rejects(locate(options({chrome: only}), {}), {message: `--chrome ${only} is not on PATH`});
+            assert.equal((await locate(options({chrome: only}), {PATH: ''})).chrome, `./${only}`);
             assert.equal((await locate(options(), {PATH: ''})).chrome, './chromium');
             assert.equal((await locate(options(), {PATH: `${plain}::${top}`})).chrome, './chromium');
             await assert.rejects(locate(options({chrome: 'sh'}), {PATH: ''}), /--chrome sh is not on PATH/);
