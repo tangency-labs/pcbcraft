@@ -887,6 +887,11 @@ impl BoardFragment {
 
     /// Build the complete physical/logical candidate without changing either session. New
     /// counterparts use explicit sheet targets; reuse preserves the existing logical components.
+    ///
+    /// Duplicated circuits land on their destination sheets as `schematic.paste` does: copied pins
+    /// that touch pins already there connect to them, and a landing that would join two
+    /// established nets, also through the separate units of one part, fails with
+    /// [`CommandError::JoinsNets`] listing the merges.
     pub fn placed(
         &self,
         destination: &Project,
@@ -899,6 +904,8 @@ impl BoardFragment {
 
     /// Prepare logical counterparts/package acceptance once for a disposable cursor ghost.
     /// Copper overlap is checked by the authoritative commit, not while the ghost crosses a route.
+    /// The schematic landing is checked as in [`Self::placed`], so a ghost whose circuit would
+    /// join two established nets fails with [`CommandError::JoinsNets`].
     pub fn preview(&self, destination: &Project, first_id: u64, options: &BoardPasteOptions) -> Result<BoardPastePreview, CommandError> {
         let mut options = options.clone();
         options.items.quarter_turns = 0;
@@ -909,6 +916,8 @@ impl BoardFragment {
     /// Construct one complete candidate, optionally deferring the expensive copper check for a
     /// preview. Preview snapshots cannot be submitted as project mutations by a caller.
     /// Pasted vias are placed outside any stitch group (`stitch_group` is cleared on each copy).
+    /// Each copied circuit's schematic copy lands with the default landing rules, so this fails
+    /// with [`CommandError::JoinsNets`] when touching pins would join two established nets.
     fn build(
         &self,
         destination: &Project,
@@ -970,6 +979,9 @@ impl BoardFragment {
                 policy.quarter_turns = 0;
                 let before = projection.symbols().len();
                 let (candidate, _) = circuit.fragment.placed(&projection, placement.at, cursor, &policy)?;
+                // Pins landing on pins already on the sheet connect, and joining two nets is
+                // refused with the merges listed, exactly as `schematic.paste` does by default.
+                let candidate = candidate.landed(&projection, crate::wire::Landing::default())?;
                 for (source, copy) in circuit.fragment.project.symbols().iter().zip(&candidate.symbols()[before..]) {
                     components.insert(source.component, copy.component);
                 }

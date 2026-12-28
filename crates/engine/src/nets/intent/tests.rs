@@ -23,6 +23,34 @@ fn named_net(session: &mut Session, name: &str, x_nm: i64) -> (NetAddress, Strin
     (NetAddress { project: project.id(), scope: project.net_scope(), net }, format!("net-label-{}", label.id))
 }
 
+#[test]
+fn voltage_drop_ignores_a_retired_reference_but_accepts_a_trial_supply() {
+    use crate::board::power::{VOLTAGE_DROP, tests::command::drop_command::routed_path};
+    let (mut session, source, load, target, _) = routed_path();
+    let (reference, label) = named_net(&mut session, "TEST_REF", 50_800_000);
+    let mut address = target.clone();
+    address.as_object_mut().unwrap().remove("kind");
+    let mut intent = volts("48");
+    intent["working_voltage"]["reference"] = json!({"kind":"net","address":reference});
+    let args = request(&session, &json!({"kind":"net","address":address}), &intent);
+    session.apply(SET, &args).unwrap();
+    let mut trial = json!({"target":target,"source":source,"loads":[{"target":load,"current":{"value":"0.5","unit":"A"}}],
+        "temperature_rise":{"value":"10","unit":"K"}});
+    let before = session.execute(VOLTAGE_DROP, &trial).unwrap();
+    assert_eq!(before["voltage_drop"]["source_voltage"]["value"], "48");
+    apply(&mut session, net_labels::DELETE, json!({"id":label}));
+    let result = session.execute(VOLTAGE_DROP, &trial).unwrap();
+    let report = &result["voltage_drop"];
+    assert_eq!(report["status"], "calculated");
+    assert_eq!(report["loads"][0]["drop_v"], before["voltage_drop"]["loads"][0]["drop_v"]);
+    assert!(report.get("source_voltage").is_none());
+    assert!(report["loads"][0].get("sink_voltage_v").is_none());
+    trial["source_voltage"] = json!({"value":"5","unit":"V"});
+    let result = session.execute(VOLTAGE_DROP, &trial).unwrap();
+    assert_eq!(result["voltage_drop"]["source_voltage"]["provenance"], "request");
+    assert!(result["voltage_drop"]["loads"][0]["sink_voltage_v"].is_object());
+}
+
 /// Supply project-qualified targets and the revision of their current authoring snapshot.
 fn request(session: &Session, target: &Value, intent: &Value) -> Value {
     json!({"version":1,"expected_revision":session.revision(),"target":target,"intent":intent})
@@ -963,6 +991,7 @@ fn working_voltage_review_flags_split_ambiguous_split_and_merge() {
     let split = report(&mut session, &target);
     assert_eq!(split["intent"], volts("48"));
     assert_eq!(split["requirement"], review(json!(["net_split"])));
+    assert_eq!(session.project().unwrap().net_dc_volts(net), None);
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
     let mut reader = Session::default();
     reader.open_snapshot(decode_documents(&saved).unwrap());

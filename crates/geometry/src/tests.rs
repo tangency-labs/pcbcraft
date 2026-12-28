@@ -52,6 +52,64 @@ fn cuboid_round_trips_through_step_within_one_micrometre() {
     assert!(back.max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM, "{back:?} against {expected:?}");
 }
 
+/// Overlapping drills and slots are cut as one opening: the board keeps its box, the openings
+/// are open together, and a tilted pair that the kernel's own union broke still builds (#1962).
+#[test]
+fn overlapping_drills_and_slots_build_a_substrate() {
+    use substrate::{BoardPoint, OutlinePath, RoundDrill, SlotDrill};
+    let mm = NM_PER_MM;
+    let outline = OutlinePath { points: [[0, 0], [30 * mm, 0], [30 * mm, 20 * mm], [0, 20 * mm]].map(BoardPoint).to_vec(), closed: true };
+    let drill = |x, y, diameter_nm| RoundDrill { center: BoardPoint([x, y]), diameter_nm };
+    let drills = [
+        drill(14_811_095, 11_438_905, 200_000),
+        drill(14_705_030, 11_544_970, 200_000),
+        // One hole inside another, and one that crosses the slot's side.
+        drill(5 * mm, 5 * mm, mm),
+        drill(5 * mm + 100_000, 5 * mm, 300_000),
+        drill(22 * mm, 5 * mm + 600_000, 800_000),
+    ];
+    let slot = SlotDrill { ends: [BoardPoint([20 * mm, 5 * mm]), BoardPoint([24 * mm, 5 * mm])], width_nm: mm };
+    let body = substrate::build_with_slots(std::slice::from_ref(&outline), &drills, &[slot], 1_600_000).unwrap();
+    let expected = BoundingBox { min_nm: [0; 3], max_nm: [30 * mm, 20 * mm, 1_600_000] };
+    assert!(body.bounding_box().unwrap().max_deviation_nm(&expected) <= ROUND_TRIP_TOLERANCE_NM);
+
+    let mesh = substrate::tessellate(&body, 100).unwrap();
+    // The top face's area is the outline less the union of the openings.
+    let top: f64 = mesh
+        .triangles
+        .iter()
+        .map(|triangle| triangle.map(|index| mesh.positions_nm[index as usize]))
+        .filter(|corners| corners.iter().all(|corner| corner[2] == 1_600_000))
+        .map(|[a, b, c]| ((b[0] - a[0]) as f64 * (c[1] - a[1]) as f64 - (b[1] - a[1]) as f64 * (c[0] - a[0]) as f64).abs() / 2e12)
+        .sum();
+    let circle = |diameter: f64| std::f64::consts::PI * diameter * diameter / 4.0;
+    // The area two circles of radius `r` share when their centres are `d` apart.
+    let lens = |r: f64, d: f64| 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    // The part of the last drill beyond the slot's straight side, 0.1 mm below its centre.
+    let (r, h) = (0.4_f64, 0.1_f64);
+    let beyond = circle(0.8) - (r * r * (h / r).acos() - h * (r * r - h * h).sqrt());
+    let openings = 2.0 * circle(0.2) - lens(0.1, 0.106_065 * 2.0_f64.sqrt()) + circle(1.0) + circle(1.0) + 4.0 + beyond;
+    assert!((top - (600.0 - openings)).abs() < 0.003, "{top} mm² of board, expected {}", 600.0 - openings);
+}
+
+/// Overlapping drills too small for the kernel are refused with their centres; a refusal that no
+/// overlap caused names none.
+#[test]
+fn a_refused_overlap_names_its_drills() {
+    use substrate::{BoardPoint, OutlinePath, RoundDrill};
+    let mm = NM_PER_MM;
+    let outline = OutlinePath { points: [[0, 0], [10 * mm, 0], [10 * mm, 10 * mm], [0, 10 * mm]].map(BoardPoint).to_vec(), closed: true };
+    let centers = [BoardPoint([5 * mm, 5 * mm]), BoardPoint([5 * mm + 2, 5 * mm])];
+    let drills = centers.map(|center| RoundDrill { center, diameter_nm: 4 });
+    let error = substrate::build(std::slice::from_ref(&outline), &drills, mm).unwrap_err();
+    assert_eq!(error.openings(), centers, "{error}");
+
+    let everything = RoundDrill { center: BoardPoint([5 * mm, 5 * mm]), diameter_nm: 20 * mm };
+    let error = substrate::build(&[outline], &[everything], mm).unwrap_err();
+    assert_eq!(error.code(), ErrorCode::InvalidParams);
+    assert!(error.openings().is_empty());
+}
+
 /// Both bodies of a part read back by name, in the order written, in either order.
 #[test]
 fn every_body_of_a_part_reads_back() {

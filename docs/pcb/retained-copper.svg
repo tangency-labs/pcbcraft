@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="780" height="272" viewBox="0 0 780 272" role="img" aria-labelledby="title desc">
+  <title id="title">Retained copper on the desktop and browser canvas</title>
+  <desc id="desc">Illustration of the split-pour canvas test on both fill paths. Left pad connected, middle orphan crosshatched, right pad split and striped.</desc>
+  <defs>
+    <pattern id="stripe" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M-1 1L1 -1 M-1 17L17 -1 M15 17L17 15" stroke="#ffd760" stroke-width="2"/>
+    </pattern>
+    <pattern id="cross" width="16" height="16" patternUnits="userSpaceOnUse">
+      <path d="M-1 1L1 -1 M-1 17L17 -1 M15 17L17 15 M-1 -1L17 17 M-1 15L1 17 M15 -1L17 1" stroke="#ff7f62" stroke-width="2"/>
+    </pattern>
+    <g id="canvas">
+      <rect width="370" height="206" rx="5" fill="#171e26"/>
+      <rect x="9" y="8" width="175" height="52" rx="4" fill="#08090a"/>
+      <rect x="15" y="14" width="24" height="16" fill="url(#cross)"/>
+      <rect x="15" y="36" width="24" height="16" fill="url(#stripe)"/>
+      <text x="46" y="27">Floating copper</text><text x="46" y="49">Split / unanchored</text>
+      <rect x="17" y="71" width="336" height="119" fill="none" stroke="#b2bac4"/>
+      <g fill="#643c4d">
+        <rect x="23" y="77" width="106" height="107" rx="3"/>
+        <rect x="147" y="77" width="56" height="107" rx="3"/>
+        <rect x="221" y="77" width="126" height="107" rx="3"/>
+      </g>
+      <rect x="147" y="77" width="56" height="107" rx="3" fill="url(#cross)"/>
+      <rect x="221" y="77" width="126" height="107" rx="3" fill="url(#stripe)"/>
+      <g fill="#f7ce95" stroke="#171e26" stroke-width="2">
+        <rect x="93" y="128" width="12" height="16" rx="2"/>
+        <rect x="277" y="128" width="12" height="16" rx="2"/>
+      </g>
+    </g>
+  </defs>
+  <rect width="780" height="272" fill="#293440"/>
+  <g fill="#fff" font-family="sans-serif" font-size="13">
+    <text x="14" y="24" font-size="16">Desktop · native fill</text>
+    <text x="396" y="24" font-size="16">Browser · isolated fill</text>
+    <use href="#canvas" x="14" y="34"/><use href="#canvas" x="396" y="34"/>
+    <text x="390" y="260" text-anchor="middle">Canvas example · same-net pads at left and right, two slots through the pour</text>
+  </g>
+</svg>
