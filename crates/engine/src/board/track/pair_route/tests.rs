@@ -1613,8 +1613,9 @@ fn measure_routes_with_only_a_pair_reports_a_retired_positive_side() {
 }
 
 /// A fan never joins the coupled run through a stub: on the sensor-node example with its copper
-/// removed and J1 turned round, the start pads sit so close to a sharp first bend that the coupled
-/// start could only move up to a few nanometres before it. The route is either refused as turning
+/// removed and header J3 moved so its first two pins sit 1.27 mm either side of the centerline's
+/// start, the pads are so close to a sharp first bend that the coupled start could only move up to
+/// a few nanometres before it. The route is either refused as turning
 /// back or has no leg under a micrometre and no turn sharper than 90° (#2106).
 #[test]
 fn a_fan_never_joins_the_coupled_run_through_a_stub() {
@@ -1624,14 +1625,16 @@ fn a_fan_never_joins_the_coupled_run_through_a_stub() {
     let vias: Vec<Uuid> = view(&s).vias().iter().map(|via| via.id).collect();
     apply(&mut s, "pcb.delete_tracks", json!({"tracks":tracks,"vias":vias}));
     let pair = new_pair_id().unwrap();
-    // J1's pads are on the example's +3V3 and GND nets.
-    let (start_positive, start_negative) = (json!({"footprint":"footprint-142","pad":"1"}), json!({"footprint":"footprint-142","pad":"2"}));
+    // J3's pins 1 and 2, 2.54 mm apart, are on two nets; turned round, they sit at x -15.73 and
+    // -18.27 mm with the rest of the header farther left.
+    let (start_positive, start_negative) = (json!({"footprint":"footprint-242","pad":"1"}), json!({"footprint":"footprint-242","pad":"2"}));
     let (positive, negative) = (net_of(&s, &start_positive), net_of(&s, &start_negative));
     apply(&mut s, CREATE_PAIR, json!({"pair":pair,"name":"TP","positive":positive,"negative":negative}));
-    apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":"footprint-142","x_nm":-17 * MM,"y_nm":9 * MM,"rotation":180}));
+    apply(&mut s, SET_FOOTPRINT_TRANSFORM, json!({"footprint":"footprint-242","x_nm":-20_810_000,"y_nm":9 * MM,"rotation":270}));
+    assert_eq!((pad_center(&s, &start_positive), pad_center(&s, &start_negative)), (p(-15_730_000, 9 * MM), p(-18_270_000, 9 * MM)));
     let layer = copper_layers(&s)[0];
     let request = json!({"pair":pair,"layer":layer,"width_nm":150_000,"gap_nm":300_000,
-        "centerline":[p(-17 * MM, 9 * MM), p(-15 * MM, 11 * MM), p(-9_500_000, 5_500_000)],
+        "centerline":[p(-17 * MM, 9 * MM), p(-15 * MM, 11 * MM), p(-11 * MM, 7 * MM)],
         "start_positive":start_positive,"start_negative":start_negative,"dry_run":true});
     match route(&mut s, request) {
         Err(error) => assert!(error.contains("turn back"), "{error}"),
