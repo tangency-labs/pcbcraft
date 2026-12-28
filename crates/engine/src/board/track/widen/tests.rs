@@ -213,12 +213,14 @@ fn islands_that_merge_are_not_the_same_islands() {
 /// the zone; at 1.0 mm it reaches 0.2 mm into it and would join the via to the pad, so the zone
 /// check keeps A narrow. Track B, of another net in the same class and ending on a via of that
 /// net, runs parallel 1.05 mm below A, far from the zone: at 1.0 mm it keeps 0.35 mm from narrow A
-/// but only 0.05 mm from widened A, under the 0.2 mm clearance. B is created until its ID sorts
+/// but only 0.05 mm from widened A, under the 0.2 mm clearance. Seeded IDs make B's ID sort
 /// after A's, so the mutual check takes A first and would hold B back for A's sake; B must still
 /// widen once A is known to stay narrow.
 #[test]
 fn a_section_held_by_a_zone_does_not_block_its_neighbour() {
     use crate::board::zones::{ADD_ZONE, Connection, Options};
+    // Seeded IDs fix the order in which the mutual check visits the two tracks.
+    let _ids = crate::id_entropy::SeededScope::new(&[b"widen: zone-held neighbour"]);
     let Necked { mut s, target, open, .. } = necked();
     crate::board::drc::tests::outline_square(&mut s, -100, -100, 250);
     let (membership, _, _) = net_pads(&s);
@@ -243,16 +245,9 @@ fn a_section_held_by_a_zone_does_not_block_its_neighbour() {
     run(&mut s, crate::nets::SET_CLASSES, json!({"target":other,"classes":[class]}));
     let ends = [at(2 * MM, -1_050_000), at(11 * MM, -1_050_000)];
     run(&mut s, crate::ADD_VIA, json!({"at":ends[1],"target":other,"via_diameter_nm":600_000,"via_drill_nm":300_000}));
-    let mut neighbour = Uuid::nil();
-    for _ in 0..64 {
-        run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":NECK_NM,"points":ends}));
-        neighbour = track_between(&s, ends[0], ends[1]);
-        if neighbour > open {
-            break;
-        }
-        s.apply("edit.undo", &json!({})).unwrap();
-    }
-    assert!(neighbour > open, "the neighbour sorts after the stretch beside the zone");
+    run(&mut s, ADD_TRACKS, json!({"layer":layer,"width_nm":NECK_NM,"points":ends}));
+    let neighbour = track_between(&s, ends[0], ends[1]);
+    assert!(neighbour > open, "the seed gives the neighbour an ID after the stretch beside the zone");
     let before = conflicts(&s);
 
     let report = preview(&mut s, json!({}));
