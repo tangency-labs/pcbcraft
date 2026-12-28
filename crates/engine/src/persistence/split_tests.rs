@@ -662,6 +662,100 @@ fn drawing_sheet_formats_are_newer_than_releases_without_drawings() {
     }
 }
 
+/// A reader that predates panels can identify the newer envelope even when it cannot decode the recipe.
+#[test]
+fn panel_recipe_signals_a_newer_project_to_a_reader_up_to_86() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":Uuid::from_u128(1),"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":1,"columns":2,"spacing_nm":1_000_000}
+        }}),
+    );
+    let saved = documents(&s);
+    let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
+    let refused = refuse_newer_format(ENTRY_POINT, entry["format"].as_str().unwrap(), SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+}
+
+/// A project with sizing targets stays readable in project/86, advances to project/87 when a
+/// panel recipe is added, round-trips both through save and reopen, and returns to project/86
+/// when the panel recipe is removed.
+#[test]
+fn project_with_sizing_target_and_panel_round_trips_and_keeps_format_86_readable() {
+    use super::documents::{SIZING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    apply(&mut s, crate::net_labels::ADD, json!({"name":"VIN","style":"local","x_nm":0,"y_nm":0}));
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let (board, class_target, net_target) = {
+        use crate::nets::{AnchorKind, NetAddress};
+        let project = s.project().unwrap();
+        let board = project.board_target().unwrap().board;
+        let class_id = project.net_classes().definitions[0].id;
+        let label = project.net_labels().iter().find(|label| label.name == "VIN").unwrap();
+        let net_id = project.net_registry.records.iter().find(|r| r.primary.kind == AnchorKind::Label && r.primary.object == label.id).unwrap().id;
+        let net_address = NetAddress { project: project.id(), scope: project.net_scope(), net: net_id };
+        (board, json!({"kind":"net_class","project":project.id(),"class":class_id}), json!({"kind":"net","address":net_address}))
+    };
+    let class_intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    let net_intent = json!({"maximum_continuous_current":{"value":"3","unit":"A"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":class_target,"intent":class_intent}));
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":net_target,"intent":net_intent}));
+    let sizing_only = documents(&s);
+    assert_eq!(document_format(&sizing_only[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    let reopened_86 = decode_documents(&sizing_only).unwrap();
+    assert_eq!(reopened_86.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened_86.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(encode_documents(reopened_86).unwrap(), sizing_only);
+
+    let recipe = Uuid::from_u128(0x87);
+    apply(
+        &mut s,
+        crate::SET_OUTPUT_RECIPE,
+        json!({"recipe":recipe,"content":{
+            "name":"Panel","board":board,"units":"mm","file_stem":"panel","gerber_layers":[],"drill":true,
+            "panel":{"rows":2,"columns":3,"spacing_nm":1_000_000,"rotations":[0,90]}
+        }}),
+    );
+    let combined = documents(&s);
+    assert_eq!(document_format(&combined[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/87"));
+    let reopened = decode_documents(&combined).unwrap();
+    assert_eq!(reopened.net_classes(), s.project().unwrap().net_classes());
+    assert_eq!(reopened.net_registry, s.project().unwrap().net_registry);
+    assert_eq!(reopened.output_recipes(), s.project().unwrap().output_recipes());
+    assert_eq!(encode_documents(reopened.clone()).unwrap(), combined);
+    let mut reopened_session = Session::default();
+    reopened_session.open_snapshot(reopened);
+    let class_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":class_target})).unwrap();
+    let net_report = reopened_session.execute(crate::nets::intent::INSPECT, &json!({"version":1,"target":net_target})).unwrap();
+    assert_eq!(class_report["intent"]["allowed_temperature_rise"], json!({"value":"10","unit":"K"}));
+    assert_eq!(net_report["intent"]["maximum_continuous_current"], json!({"value":"3","unit":"A"}));
+
+    let refused_reader = refuse_newer_format(ENTRY_POINT, "pcbcraft-project/87", SIZING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused_reader, newer(ENTRY_POINT, "pcbcraft-project/87", "pcbcraft-project/86"));
+
+    let mut downgraded = combined.clone();
+    edit(&mut downgraded, ENTRY_POINT, |v| v["format"] = json!("pcbcraft-project/86"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    let mut missing_panel = combined.clone();
+    edit(&mut missing_panel, ENTRY_POINT, |v| {
+        v["output_recipes"][0]["content"].as_object_mut().unwrap().remove("panel");
+    });
+    assert!(decode_documents(&missing_panel).unwrap_err().contains("panel recipes require pcbcraft-project/87"));
+
+    apply(&mut s, crate::SET_OUTPUT_RECIPE, json!({"recipe":recipe,"content":Value::Null}));
+    let without_panel = documents(&s);
+    assert_eq!(document_format(&without_panel[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/86"));
+    assert_eq!(without_panel, sizing_only);
+}
+
 /// A project saved with custom placement columns writes `pcbcraft-project/83`, so a reader that
 /// stops at `pcbcraft-project/82` refuses it as saved by a newer PCBCraft before inspecting the
 /// unknown `placement_columns` recipe field.
@@ -737,6 +831,24 @@ fn a_format_84_project_with_class_hole_limits_is_refused_by_a_format_83_reader()
     assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/84", "pcbcraft-project/83"));
 }
 
+/// A reader up to project/85 refuses a saved sizing target as a newer file, before it inspects the
+/// intent fields it does not know.
+#[test]
+fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
+    use super::documents::{MATCHING_PROJECT_FORMAT, refuse_newer_format};
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    apply(&mut s, crate::net_classes::CREATE, json!({"name":"Power","rules":{}}));
+    let project = s.project().unwrap();
+    let target = json!({"kind":"net_class","project":project.id(),"class":project.net_classes().definitions[0].id});
+    let intent = json!({"allowed_temperature_rise":{"value":"10","unit":"K"}});
+    apply(&mut s, crate::nets::intent::SET, json!({"version":1,"target":target,"intent":intent}));
+    let format = document_format(&documents(&s)[ENTRY_POINT]).unwrap();
+    assert_eq!(format, "pcbcraft-project/86");
+    let refused = refuse_newer_format(ENTRY_POINT, &format, MATCHING_PROJECT_FORMAT).unwrap_err();
+    assert_eq!(refused, newer(ENTRY_POINT, "pcbcraft-project/86", "pcbcraft-project/85"));
+}
+
 /// Each versioned document saved by a newer release is refused as newer before any field or
 /// cross-document check, through full decoding and the entry-point path helpers alike. The input
 /// is the production encoder's output with only the format number raised.
@@ -751,9 +863,9 @@ fn newer_document_formats_are_refused_as_newer() {
     apply(&mut s, PLACE_FOOTPRINT, json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":0,"y_nm":0}));
     let saved = documents(&s);
     let newest = |path: &str| match path {
-        ENTRY_POINT => super::documents::MATCHING_PROJECT_FORMAT,
+        ENTRY_POINT => super::documents::PANEL_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::JUMPER_WAIVER_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -786,10 +898,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/101");
+        value["format"] = json!("pcbcraft-board/102");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/101", super::documents::JUMPER_WAIVER_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/102", super::documents::TIED_PLANE_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();

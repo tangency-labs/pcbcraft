@@ -322,6 +322,9 @@ impl PcbApp {
     /// Taking the cached choices avoids copying the registry on every modal frame.
     pub(super) fn cancel_dialog_gestures(&mut self) {
         let source = match &self.dialog {
+            // Shift+Enter keeps search open after running a navigation command.
+            #[cfg(not(target_arch = "wasm32"))]
+            Dialog::CommandSearch(_) => return self.views.cancel_gestures_with(crate::editor_view::EditorView::cancel_edit_gesture),
             Dialog::ViaNet(edit) if matches!(edit.destination, Destination::Placement) && self.via_net_choice_current(edit) => Some(edit.source),
             Dialog::ViaZoneNet(choice) if self.via_zone_choice_current(choice) => Some(choice.source),
             _ => None,

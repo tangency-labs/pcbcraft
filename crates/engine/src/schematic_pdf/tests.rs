@@ -394,7 +394,7 @@ fn unicode_runs_cross_font_dictionaries_without_losing_text() {
 }
 
 /// Read the one-based indirect reference named by a dictionary key.
-fn reference(object: &str, key: &str) -> Option<usize> {
+pub(crate) fn reference(object: &str, key: &str) -> Option<usize> {
     let (_, value) = object.split_once(key)?;
     let (id, _) = value.split_once(" 0 R")?;
     Some(id.parse().unwrap())

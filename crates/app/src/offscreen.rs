@@ -2,7 +2,10 @@
 
 use egui::{
     Color32, Pos2, Rect, TextureId,
-    epaint::{ColorImage, ImageData, Mesh, Primitive, Vertex, textures::TexturesDelta},
+    epaint::{
+        ColorImage, ImageData, Mesh, Primitive, Vertex,
+        textures::{TextureWrapMode, TexturesDelta},
+    },
     vec2,
 };
 use pcbcraft_chrome::theme;
@@ -43,8 +46,14 @@ pub(crate) fn render(size: [u32; 2], dark: bool, paint: impl FnOnce(&mut egui::U
     Image::from_rgba(size, pixels.colors.iter().flat_map(|color| color.to_array()).collect())
 }
 
+/// One uploaded texture together with its addressing mode.
+struct Texture {
+    image: ColorImage,
+    wrap_mode: TextureWrapMode,
+}
+
 /// The textures a single pass uploaded, with later patches applied.
-fn textures(mut delta: TexturesDelta) -> Result<HashMap<TextureId, ColorImage>, String> {
+fn textures(mut delta: TexturesDelta) -> Result<HashMap<TextureId, Texture>, String> {
     let mut textures = HashMap::new();
     let uploads = std::mem::take(&mut delta.set);
     delta.clear();
@@ -52,17 +61,18 @@ fn textures(mut delta: TexturesDelta) -> Result<HashMap<TextureId, ColorImage>, 
         for patch in patches {
             let ImageData::Color(image) = patch.image;
             let Some([left, top]) = patch.pos else {
-                textures.insert(id, image.as_ref().clone());
+                textures.insert(id, Texture { image: image.as_ref().clone(), wrap_mode: patch.options.wrap_mode });
                 continue;
             };
-            let texture: &mut ColorImage = textures.get_mut(&id).ok_or("a texture patch has no texture")?;
+            let texture = textures.get_mut(&id).ok_or("a texture patch has no texture")?;
+            texture.wrap_mode = patch.options.wrap_mode;
             let [width, height] = image.size;
-            if left + width > texture.size[0] || top + height > texture.size[1] {
+            if left + width > texture.image.size[0] || top + height > texture.image.size[1] {
                 return Err("a texture patch lies outside its texture".to_owned());
             }
             for (row, source) in image.pixels.chunks_exact(width.max(1)).enumerate() {
-                let start = (top + row) * texture.size[0] + left;
-                texture.pixels[start..start + width].copy_from_slice(source);
+                let start = (top + row) * texture.image.size[0] + left;
+                texture.image.pixels[start..start + width].copy_from_slice(source);
             }
         }
     }
@@ -84,7 +94,7 @@ impl Pixels {
 
     /// Blend a mesh inside `clip`, which is rounded to whole pixels as the GPU renderer's scissor
     /// is. A mesh without a texture is painted in its vertex colours.
-    fn mesh(&mut self, mesh: &Mesh, clip: Rect, texture: Option<&ColorImage>) {
+    fn mesh(&mut self, mesh: &Mesh, clip: Rect, texture: Option<&Texture>) {
         let within = |at: f32, limit: usize| at.round().clamp(0.0, limit as f32) as usize;
         let columns = within(clip.min.x, self.width)..within(clip.max.x, self.width);
         let rows = within(clip.min.y, self.height)..within(clip.max.y, self.height);
@@ -100,7 +110,7 @@ impl Pixels {
     /// Blend one triangle over the pixels whose centres it covers. A centre exactly on an edge
     /// belongs to one of the two triangles that share the edge, so translucent meshes have no
     /// seams.
-    fn triangle(&mut self, corners: [&Vertex; 3], columns: &std::ops::Range<usize>, rows: &std::ops::Range<usize>, texture: Option<&ColorImage>) {
+    fn triangle(&mut self, corners: [&Vertex; 3], columns: &std::ops::Range<usize>, rows: &std::ops::Range<usize>, texture: Option<&Texture>) {
         let snap = |at: f32| (f64::from(at) * SUBPIXELS).round() / SUBPIXELS;
         let mut corners = corners.map(|vertex| (snap(vertex.pos.x), snap(vertex.pos.y), vertex));
         if corners.iter().any(|(x, y, _)| !x.is_finite() || !y.is_finite()) {
@@ -169,7 +179,7 @@ impl Edge {
 
 /// The premultiplied colour, in `0.0..=255.0`, at the given corner weights: the corner colours
 /// times the texture, as egui's shader multiplies them.
-fn shade(corners: [&Vertex; 3], weights: [f32; 3], texture: Option<&ColorImage>) -> [f32; 4] {
+fn shade(corners: [&Vertex; 3], weights: [f32; 3], texture: Option<&Texture>) -> [f32; 4] {
     let mix = |value: fn(&Vertex) -> f32| corners.iter().zip(weights).map(|(vertex, weight)| value(vertex) * weight).sum::<f32>();
     let color = [mix(|v| f32::from(v.color.r())), mix(|v| f32::from(v.color.g())), mix(|v| f32::from(v.color.b())), mix(|v| f32::from(v.color.a()))];
     let Some(texture) = texture else { return color };
@@ -177,18 +187,38 @@ fn shade(corners: [&Vertex; 3], weights: [f32; 3], texture: Option<&ColorImage>)
     std::array::from_fn(|channel| color[channel] * texel[channel] / 255.0)
 }
 
-/// A bilinear texture sample, clamped to the edge.
-fn sample(texture: &ColorImage, u: f32, v: f32) -> [f32; 4] {
-    let [width, height] = texture.size;
+/// A bilinear texture sample honoring the texture's wrap mode, including negative coordinates
+/// and wrap-around interpolation across the tile seam.
+fn sample(texture: &Texture, u: f32, v: f32) -> [f32; 4] {
+    let [width, height] = texture.image.size;
     if width == 0 || height == 0 {
         return [255.0; 4];
     }
     let place = |at: f32, size: usize| {
-        let at = (at * size as f32 - 0.5).clamp(0.0, (size - 1) as f32);
-        (at as usize, (at as usize + 1).min(size - 1), at.fract())
+        if !at.is_finite() {
+            return (0, 0, 0.0);
+        }
+        match texture.wrap_mode {
+            TextureWrapMode::ClampToEdge => {
+                let at = (at * size as f32 - 0.5).clamp(0.0, (size - 1) as f32);
+                (at as usize, (at as usize + 1).min(size - 1), at.fract())
+            }
+            TextureWrapMode::Repeat => {
+                let size_f = size as f64;
+                let wrapped = (f64::from(at) * size_f - 0.5).rem_euclid(size_f);
+                let (first, frac) = if !wrapped.is_finite() || wrapped >= size_f { (0, 0.0) } else { (wrapped as usize, wrapped.fract() as f32) };
+                (first, (first + 1) % size, frac)
+            }
+            TextureWrapMode::MirroredRepeat => {
+                let wrapped = f64::from(at).rem_euclid(2.0);
+                let mirrored = if wrapped <= 1.0 { wrapped } else { 2.0 - wrapped };
+                let at = (mirrored * size as f64 - 0.5).clamp(0.0, (size - 1) as f64);
+                (at as usize, (at as usize + 1).min(size - 1), at.fract() as f32)
+            }
+        }
     };
     let ((left, right, across), (top, bottom, down)) = (place(u, width), place(v, height));
-    let texel = |x: usize, y: usize| texture.pixels[y * width + x].to_array().map(f32::from);
+    let texel = |x: usize, y: usize| texture.image.pixels[y * width + x].to_array().map(f32::from);
     let (a, b, c, d) = (texel(left, top), texel(right, top), texel(left, bottom), texel(right, bottom));
     let lerp = |from: f32, to: f32, t: f32| from + (to - from) * t;
     std::array::from_fn(|channel| lerp(lerp(a[channel], b[channel], across), lerp(c[channel], d[channel], across), down))

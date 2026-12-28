@@ -25,8 +25,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, OnceLock},
 };
+pub(crate) use updates::adopt::Preview as AdoptionPreview;
+pub use updates::adopt::{AdoptionJob, AdoptionPreparation, PreparedAdoption, WORK_BUDGET};
 pub(crate) use updates::adoption::COMMAND as FOOTPRINT_REVISION_COMMAND;
-pub use updates::adoption::{APPLY_FOOTPRINT_REVISION, FootprintRevisionJob, PreparedFootprintRevision};
+pub use updates::adoption::{
+    APPLY_FOOTPRINT_REVISION, APPLY_FOOTPRINT_REVISIONS, FootprintRevisionJob, MAX_FOOTPRINT_REVISIONS, PreparedFootprintRevision,
+    is_footprint_revision,
+};
+pub(crate) use updates::adoption::{
+    BATCH_COMMAND as FOOTPRINT_REVISIONS_COMMAND, UpdatesRefusal as FootprintRevisionUpdatesRefusal,
+    updates_schema as footprint_revision_updates_schema, validate_updates as validate_footprint_revision_updates,
+};
 
 /// Maximum files in a source, including its manifest.
 pub const MAX_FILES: usize = 8192;
@@ -101,25 +110,395 @@ pub const GENERATE_SYMBOL_FROM_PIN_TABLE: &str = "library.generate_symbol_from_p
 pub const CHECK_LAND_PATTERN_DEVIATION: &str = "library.check_land_pattern_deviation";
 /// Generate a new footprint draft from IPC-7351 lands computed from package dimensions.
 pub const GENERATE_LAND_PATTERN_FOOTPRINT: &str = "library.generate_land_pattern_footprint";
+/// Read a BSDL file as a pin table and map named packages to exact footprints without writing anything.
+pub const PREVIEW_BSDL: &str = "library.preview_bsdl";
+/// List the built-in package presets a land pattern footprint can start from.
+pub const LAND_PATTERN_PRESETS: &str = "library.land_pattern_presets";
 
 /// Accept missing legacy attribution only when every definition field otherwise matches.
 /// Complete source definitions still compare their full content, including provenance.
 pub(crate) fn matches_pinned(pinned: &SymbolDefinition, selected: &SymbolDefinition) -> bool {
-    if pinned == selected {
+    same_saved_symbol(pinned, selected, pinned.provenance.is_some())
+}
+
+/// Compare the exact saved-copy content of two symbols without serializing JSON.
+pub(super) fn same_saved_symbol(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool) -> bool {
+    if std::ptr::eq(a, b) {
         return true;
     }
-    if pinned.provenance.is_some() {
+    if !same_symbol_header(a, b, compare_provenance) || a.pins.len() != b.pins.len() || a.units.len() != b.units.len() {
         return false;
     }
-    let body = |symbol: &SymbolDefinition| {
-        serde_json::to_value(saved_copy(symbol)).map(|mut value| {
-            if let Some(object) = value.as_object_mut() {
-                object.remove("provenance");
-            }
-            value
+    a.pins.iter().zip(&b.pins).all(|(x, y)| same_saved_terminal(x, y))
+        && a.units.iter().zip(&b.units).all(|(x, y)| {
+            x.unit == y.unit
+                && x.drawing == y.drawing
+                && x.pins.len() == y.pins.len()
+                && x.pins.iter().zip(&y.pins).all(|(p, q)| same_saved_unit_pin(p, q))
         })
-    };
-    body(pinned).ok().zip(body(selected).ok()).is_some_and(|(a, b)| a == b)
+}
+
+fn same_symbol_header(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool) -> bool {
+    let SymbolDefinition {
+        provenance: _,
+        library: _,
+        id: _,
+        name: _,
+        revision: _,
+        format_version: _,
+        behavior: _,
+        defaults: _,
+        category: _,
+        source: _,
+        simulation: _,
+        reference_prefix: _,
+        value: _,
+        pins: _,
+        units: _,
+        swap_groups: _,
+    } = a;
+    (!compare_provenance || a.provenance == b.provenance)
+        && a.library == b.library
+        && a.format() == b.format()
+        && a.id == b.id
+        && a.revision == b.revision
+        && a.name == b.name
+        && a.reference_prefix == b.reference_prefix
+        && a.value == b.value
+        && a.behavior == b.behavior
+        && a.defaults == b.defaults
+        && a.category == b.category
+        && a.swap_groups == b.swap_groups
+        && a.simulation == b.simulation
+        && a.source == b.source
+}
+
+fn same_saved_terminal(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
+    a.number == b.number && a.name == b.name && a.electrical_type == b.electrical_type && a.alternates == b.alternates
+}
+
+fn same_saved_unit_pin(a: &crate::schematic::PinDefinition, b: &crate::schematic::PinDefinition) -> bool {
+    a.number == b.number && a.offset == b.offset && a.appearance == b.appearance
+}
+
+/// Work-unit budget shared across cooperative library discovery and adoption steps.
+/// Concrete `Send + Sync` type so all cooperative futures remain `Send` without generic bounds.
+#[derive(Clone, Default)]
+pub(crate) struct WorkMeter {
+    remaining: Arc<std::sync::atomic::AtomicUsize>,
+    unlimited: bool,
+    #[cfg(test)]
+    candidate_inventory: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl WorkMeter {
+    /// Synchronous callers do not suspend or need budget refills.
+    pub(crate) fn unlimited() -> Self {
+        Self { unlimited: true, ..Self::default() }
+    }
+
+    /// Refill the shared budget before polling a cooperative operation.
+    pub(crate) fn set_budget(&self, budget: usize) {
+        self.remaining.store(budget.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Unless unlimited, suspend for one poll on exhaustion, then subtract the charge
+    /// from the caller's refilled budget, saturating at zero for oversized operations.
+    pub(crate) async fn charge(&self, units: usize) {
+        if self.unlimited {
+            return;
+        }
+        let units = units.max(1);
+        let rem = self.remaining.load(std::sync::atomic::Ordering::Relaxed);
+        if rem >= units {
+            self.remaining.store(rem - units, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        self.remaining.store(0, std::sync::atomic::Ordering::Relaxed);
+        let mut yielded = false;
+        std::future::poll_fn(|_| if std::mem::replace(&mut yielded, true) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
+        let refilled = self.remaining.load(std::sync::atomic::Ordering::Relaxed);
+        self.remaining.store(refilled.saturating_sub(units), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Cooperative saved-symbol comparison that charges work per chunk of terminals, drawing shapes and pins.
+pub(super) async fn same_saved_symbol_cooperative(a: &SymbolDefinition, b: &SymbolDefinition, compare_provenance: bool, meter: &WorkMeter) -> bool {
+    if std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    if !same_symbol_header(a, b, compare_provenance) || a.pins.len() != b.pins.len() || a.units.len() != b.units.len() {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (x, y) in a.pins.iter().zip(&b.pins) {
+        if !same_saved_terminal(x, y) {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for (x, y) in a.units.iter().zip(&b.units) {
+        if x.unit != y.unit || x.drawing.len() != y.drawing.len() || x.pins.len() != y.pins.len() {
+            return false;
+        }
+        for (s1, s2) in x.drawing.iter().zip(&y.drawing) {
+            if s1 != s2 {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        for (p1, p2) in x.pins.iter().zip(&y.pins) {
+            if !same_saved_unit_pin(p1, p2) {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
+}
+
+/// Cooperative slice equality in bounded 32-item batches.
+async fn same_slice_cooperative<T: PartialEq>(a: &[T], b: &[T], meter: &WorkMeter) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
+}
+
+/// Cooperative footprint comparison across all fields, pads, holes, graphics, artwork and silkscreen.
+pub(super) async fn same_footprint_cooperative(a: &FootprintDefinition, b: &FootprintDefinition, meter: &WorkMeter) -> bool {
+    if std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    let FootprintDefinition {
+        format: _,
+        library: _,
+        id: _,
+        revision: _,
+        name: _,
+        license: _,
+        source: _,
+        pads: _,
+        non_plated_holes: _,
+        mechanical_slots: _,
+        user_layers: _,
+        layer_artwork: _,
+        fields: _,
+        process: _,
+        net_ties: _,
+        jumper_groups: _,
+        rule_areas: _,
+        assets: _,
+        imported_body_models: _,
+        reference_images: _,
+        outline_cutouts: _,
+        outline_segments: _,
+        graphics: _,
+        artwork: _,
+        silkscreen: _,
+        reference: _,
+        reference_offset: _,
+        assembly_label: _,
+        orientation: _,
+        courtyard_required: _,
+    } = a;
+    if a.format != b.format
+        || a.library != b.library
+        || a.id != b.id
+        || a.revision != b.revision
+        || a.name != b.name
+        || a.license != b.license
+        || a.source != b.source
+        || a.process != b.process
+        || a.reference != b.reference
+        || a.reference_offset != b.reference_offset
+        || a.assembly_label != b.assembly_label
+        || a.courtyard_required != b.courtyard_required
+        || a.orientation != b.orientation
+    {
+        return false;
+    }
+    same_slice_cooperative(&a.pads, &b.pads, meter).await
+        && same_slice_cooperative(&a.non_plated_holes, &b.non_plated_holes, meter).await
+        && same_slice_cooperative(&a.mechanical_slots, &b.mechanical_slots, meter).await
+        && same_slice_cooperative(&a.user_layers, &b.user_layers, meter).await
+        && same_slice_cooperative(&a.layer_artwork, &b.layer_artwork, meter).await
+        && same_slice_cooperative(&a.fields, &b.fields, meter).await
+        && same_slice_cooperative(&a.net_ties, &b.net_ties, meter).await
+        && same_slice_cooperative(&a.jumper_groups, &b.jumper_groups, meter).await
+        && same_slice_cooperative(&a.rule_areas, &b.rule_areas, meter).await
+        && same_slice_cooperative(&a.assets, &b.assets, meter).await
+        && same_slice_cooperative(&a.imported_body_models, &b.imported_body_models, meter).await
+        && same_slice_cooperative(&a.reference_images, &b.reference_images, meter).await
+        && same_slice_cooperative(&a.outline_cutouts, &b.outline_cutouts, meter).await
+        && same_slice_cooperative(&a.outline_segments, &b.outline_segments, meter).await
+        && same_slice_cooperative(&a.graphics, &b.graphics, meter).await
+        && same_slice_cooperative(&a.artwork, &b.artwork, meter).await
+        && same_slice_cooperative(&a.silkscreen, &b.silkscreen, meter).await
+}
+
+/// Inventory compares the complete record. Adoption allows a new revision and reviews the name,
+/// symbol and package models separately; the format follows those bindings. Neither mode permits
+/// a change to capacitor polarity, even if the terminal IDs and package mappings stay the same.
+pub(super) async fn same_part_cooperative(a: &PartDefinition, b: &PartDefinition, adoption: bool, meter: &WorkMeter) -> bool {
+    if std::ptr::eq(a, b) {
+        meter.charge(1).await;
+        return true;
+    }
+    meter.charge(1).await;
+    let PartDefinition {
+        format: _,
+        library: _,
+        id: _,
+        revision: _,
+        name: _,
+        license: _,
+        source: _,
+        symbol: _,
+        category: _,
+        fixed_parameters: _,
+        packages: _,
+        terminal_ratings: _,
+        capacitor_polarity: _,
+        description: _,
+        keywords: _,
+        links: _,
+    } = a;
+    if a.library != b.library
+        || a.id != b.id
+        || (!adoption && (a.format != b.format || a.revision != b.revision || a.name != b.name || a.symbol != b.symbol))
+        || a.license != b.license
+        || a.source != b.source
+        || a.category != b.category
+        || a.description != b.description
+        || a.keywords != b.keywords
+        || a.links != b.links
+        || a.fixed_parameters != b.fixed_parameters
+        || a.capacitor_polarity != b.capacitor_polarity
+        || a.terminal_ratings.len() != b.terminal_ratings.len()
+        || a.packages.len() != b.packages.len()
+    {
+        return false;
+    }
+    let mut pending = 0usize;
+    for (x, y) in a.terminal_ratings.iter().zip(&b.terminal_ratings) {
+        if x != y {
+            return false;
+        }
+        pending += 1;
+        if pending >= 32 {
+            meter.charge(pending).await;
+            pending = 0;
+        }
+    }
+    for ((ka, pa), (kb, pb)) in a.packages.iter().zip(&b.packages) {
+        if ka != kb
+            || pa.name != pb.name
+            || (!adoption && pa.model != pb.model)
+            || pa.footprint != pb.footprint
+            || pa.mapping.len() != pb.mapping.len()
+            || pa.unconnected_pads.len() != pb.unconnected_pads.len()
+        {
+            return false;
+        }
+        for ((ta, pads_a), (tb, pads_b)) in pa.mapping.iter().zip(&pb.mapping) {
+            if ta != tb || pads_a != pads_b {
+                return false;
+            }
+            pending += 1 + pads_a.len();
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+        for (ua, ub) in pa.unconnected_pads.iter().zip(&pb.unconnected_pads) {
+            if ua != ub {
+                return false;
+            }
+            pending += 1;
+            if pending >= 32 {
+                meter.charge(pending).await;
+                pending = 0;
+            }
+        }
+    }
+    if pending > 0 {
+        meter.charge(pending).await;
+    }
+    true
+}
+
+/// Cooperative exact-content comparison across all native item kinds without allocating JSON trees.
+async fn same_definition_cooperative(a: &Definition, b: &Definition, legacy_symbol_provenance: bool, meter: &WorkMeter) -> bool {
+    match (a, b) {
+        (Definition::Symbol(x), Definition::Symbol(y)) => {
+            let compare_provenance = !legacy_symbol_provenance || x.provenance.is_some();
+            same_saved_symbol_cooperative(x, y, compare_provenance, meter).await
+        }
+        (Definition::Footprint(x), Definition::Footprint(y)) => same_footprint_cooperative(x, y, meter).await,
+        (Definition::Part(x), Definition::Part(y)) => same_part_cooperative(x, y, false, meter).await,
+        (Definition::Category(x), Definition::Category(y)) => {
+            meter.charge(1 + x.fields.len()).await;
+            Arc::ptr_eq(x, y) || x == y
+        }
+        (Definition::ManufacturerPart(x), Definition::ManufacturerPart(y)) => {
+            meter.charge(1 + x.specifications.len()).await;
+            Arc::ptr_eq(x, y) || x == y
+        }
+        (Definition::Model(x), Definition::Model(y)) => {
+            meter.charge(1).await;
+            Arc::ptr_eq(x, y) || x == y
+        }
+        _ => {
+            meter.charge(1).await;
+            false
+        }
+    }
+}
+
+fn definition_canonical(definition: &Definition) -> Value {
+    match definition {
+        Definition::Symbol(value) => serde_json::to_value(saved_copy(value)),
+        Definition::Footprint(value) => serde_json::to_value(value.as_ref()),
+        Definition::Part(value) => serde_json::to_value(value.as_ref()),
+        Definition::Category(value) => serde_json::to_value(value.as_ref()),
+        Definition::ManufacturerPart(value) => serde_json::to_value(value.as_ref()),
+        Definition::Model(value) => serde_json::to_value(value.as_ref()),
+    }
+    .unwrap_or(Value::Null)
 }
 
 /// Hash all definition data and portable attribution, regardless of its delivery adapter.
@@ -133,7 +512,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 29] = [
+pub(crate) const COMMANDS: [Command; 31] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -421,7 +800,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: PREPARE_MODEL_IMPORT,
         title: "Prepare 3D model import",
-        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
+        summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library, with an inspection of what the reader saw: solid count, file length units and the bounding box in the model frame. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
         params: &[
             Param {
                 name: "documents",
@@ -559,13 +938,19 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: GENERATE_LAND_PATTERN_FOOTPRINT,
         title: "Generate footprint from land pattern",
-        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions. Returns an unsaved authoring item; changes no library, document or project.",
+        summary: "Create a footprint draft from IPC-7351 lands. Builds pads, fabrication outline, courtyard and silkscreen from package dimensions or a built-in package preset. Returns an unsaved authoring item; changes no library, document or project.",
         params: &[
             Param {
                 name: "input",
-                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width",
-                required: true,
+                summary: "IPC-7351 package family, density level, dimension limits (nm) and fabrication/placement tolerances (nm); gull-wing needs body_width. Provide either `input` or `preset`",
+                required: false,
                 kind: ParamKind::LandPatternInput,
+            },
+            Param {
+                name: "preset",
+                summary: "Built-in package preset id from library.land_pattern_presets with density level and fabrication/placement tolerances (nm); provide either `input` or `preset`",
+                required: false,
+                kind: ParamKind::LandPatternPreset,
             },
             Param {
                 name: "footprint",
@@ -574,6 +959,12 @@ pub(crate) const COMMANDS: [Command; 29] = [
                 kind: ParamKind::LandPatternFootprint,
             },
         ],
+    },
+    Command {
+        id: LAND_PATTERN_PRESETS,
+        title: "List land pattern package presets",
+        summary: "List built-in chip package presets for land pattern footprints. Returns each preset's id, revision, name, license, dimension limits (nm) and data sheet source. Read-only; needs no project.",
+        params: &[],
     },
     Command {
         id: WHERE_USED,
@@ -589,7 +980,7 @@ pub(crate) const COMMANDS: [Command; 29] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring and paste area-ratio findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -656,6 +1047,20 @@ pub(crate) const COMMANDS: [Command; 29] = [
             LOCAL_SYMBOL_INSTANCES,
             Param { name: "item", summary: "Captured native symbol authoring envelope", required: true, kind: ParamKind::AuthoringItem },
             crate::EXPECTED_REVISION,
+        ],
+    },
+    Command {
+        id: PREVIEW_BSDL,
+        title: "Preview BSDL pin table",
+        summary: "Read a BSDL (IEEE 1149.1) file as a typed pin table. Produces one pin per port bit, typed from its port mode, previewed like library.preview_pin_table and returned as pin_table text that library.generate_symbol_from_pin_table accepts. Each PIN_MAP_STRING package named in footprints is mapped to that exact loaded footprint revision in one step; every other package is listed in not_mapped and no package is guessed. Creates no document and writes no file.",
+        params: &[
+            Param { name: "text", summary: "BSDL file text, at most 1,048,576 UTF-8 bytes (1 MiB)", required: true, kind: ParamKind::BsdlText },
+            Param {
+                name: "footprints",
+                summary: "Optional map from PIN_MAP_STRING package name (case-insensitive) to an exact loaded footprint {library, id, revision}; at most 64 packages",
+                required: false,
+                kind: ParamKind::BsdlFootprints,
+            },
         ],
     },
 ];
@@ -744,22 +1149,61 @@ pub struct Item {
     pub license: String,
     pub file: String,
     definition: Definition,
-    canonical: Value,
-    digest: sha2::digest::Output<Sha256>,
+    canonical: OnceLock<Value>,
+    digest: OnceLock<sha2::digest::Output<Sha256>>,
+    digest_hex: OnceLock<String>,
 }
 impl Item {
     /// Cache the canonical fingerprint as the item is parsed so catalog refreshes can compare
     /// revisions without reserializing geometry.
     fn new(key: Key, name: String, license: String, file: String, definition: Definition, canonical: Value) -> Self {
         let digest = Sha256::digest(canonical.to_string().as_bytes());
-        Self { key, name, license, file, definition, canonical, digest }
+        Self {
+            key,
+            name,
+            license,
+            file,
+            definition,
+            canonical: OnceLock::from(canonical),
+            digest: OnceLock::from(digest),
+            digest_hex: OnceLock::new(),
+        }
     }
-
+    /// Construct a project-inventory item whose canonical JSON and digest are computed on demand.
+    fn lazy(key: Key, name: String, license: String, definition: Definition) -> Self {
+        Self { key, name, license, file: String::new(), definition, canonical: OnceLock::new(), digest: OnceLock::new(), digest_hex: OnceLock::new() }
+    }
+    /// Canonical JSON representation, computed once on demand for inspection and source conflict checks.
+    pub(super) fn canonical(&self) -> &Value {
+        self.canonical.get_or_init(|| definition_canonical(&self.definition))
+    }
+    /// Immutable SHA-256 content digest bytes, computed once per loaded item and reused across queries.
+    pub(super) fn digest_bytes(&self) -> &sha2::digest::Output<Sha256> {
+        self.digest.get_or_init(|| Sha256::digest(self.canonical().to_string().as_bytes()))
+    }
+    /// Immutable SHA-256 content digest hex string, computed once per loaded item and reused across queries.
+    pub(super) fn digest(&self) -> &str {
+        self.digest_hex.get_or_init(|| format!("{:x}", self.digest_bytes()))
+    }
+    /// Estimated work units to obtain [`Self::digest`]; cached digests cost one unit.
+    pub(super) fn digest_work_units(&self) -> usize {
+        if self.digest.get().is_some() {
+            return 1;
+        }
+        match &self.definition {
+            Definition::Symbol(s) => 1 + s.pins.len() + s.units.iter().map(|u| u.drawing.len() + u.pins.len()).sum::<usize>(),
+            Definition::Footprint(f) => 1 + f.pads.len() + f.non_plated_holes.len() + f.graphics.len() + f.artwork.len() + f.silkscreen.len(),
+            Definition::Part(p) => 1 + p.packages.values().map(|pkg| 1 + pkg.mapping.len() + pkg.unconnected_pads.len()).sum::<usize>(),
+            Definition::Category(c) => 1 + c.fields.len(),
+            Definition::ManufacturerPart(m) => 1 + m.specifications.len(),
+            Definition::Model(_) => 1,
+        }
+    }
     /// Inspect explicit identities and provenance without embedding large geometry in search results.
     pub fn inspect(&self) -> Value {
         let mut value = json!({"key":self.key,"name":self.name,"license":self.license,"file":self.file,
-            "digest":format!("{:x}",self.digest),
-            "format":self.canonical["format"]});
+            "digest":self.digest(),
+            "format":self.canonical()["format"]});
         if let Definition::Symbol(symbol) = &self.definition {
             value["units"] = json!(symbol.units.iter().map(|unit| unit.unit_id()).collect::<Vec<_>>());
             if let Some(origin) = symbol.provenance.as_ref().and_then(|provenance| provenance.origin.as_ref()) {
@@ -792,7 +1236,7 @@ impl Item {
     }
     /// Whether this is a footprint whose saved form equals the one a project pins.
     pub fn matches_footprint(&self, pinned: &FootprintDefinition) -> bool {
-        self.footprint().is_some_and(|source| *source == *pinned || serde_json::to_value(pinned).is_ok_and(|value| value == self.canonical))
+        self.footprint().is_some_and(|source| *source == *pinned || serde_json::to_value(pinned).is_ok_and(|value| &value == self.canonical()))
     }
     /// Inspect a parsed generic part without assuming that its dependencies are available.
     pub fn part(&self) -> Option<Arc<PartDefinition>> {
@@ -968,7 +1412,7 @@ impl NativeSource {
     /// conflicting revision history of the same library. This snapshot is indexed once, so one
     /// closure can compare it with many others. Field identities are shared across libraries.
     fn git_dispute(&self) -> impl Fn(&Self) -> Option<String> + '_ {
-        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest)).collect();
+        let keys: BTreeMap<_, _> = self.items.iter().map(|item| (&item.key, item.digest_bytes())).collect();
         let assertions: BTreeMap<_, _> = self.assertions.iter().map(|(_, a)| (&a.address, a)).collect();
         let mut fields = BTreeMap::new();
         for category in self.items.iter().filter_map(Item::category) {
@@ -986,7 +1430,7 @@ impl NativeSource {
                 return Some(format!("lifecycle assertion {}/{} r{}", a.address.library, a.address.id, a.address.revision));
             }
             other.items.iter().find_map(|item| {
-                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest) {
+                if keys.get(&item.key).is_some_and(|digest| *digest != item.digest_bytes()) {
                     return Some(item.key.describe());
                 }
                 let category = item.category()?;
@@ -1031,7 +1475,7 @@ impl NativeSource {
             }
         }
         for item in &self.items {
-            let digest = format!("{:x}", item.digest);
+            let digest = item.digest().to_owned();
             if history.entry(item.key.clone()).or_insert_with(|| digest.clone()) != &digest {
                 return Err("Conflicting Git revision; publish a new revision".into());
             }
@@ -1508,10 +1952,38 @@ impl Catalog {
         cache.get_or_init(|| self.resolve_part_uncached(reference)).as_ref().map_err(Clone::clone)
     }
 
+    /// Cooperative equivalent of [`Self::resolve_part`]: hits the shared cache in O(1), otherwise
+    /// validates dependencies and packages in bounded chunks and writes the cache only on completion.
+    pub(crate) async fn resolve_part_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<&ResolvedPart, String> {
+        reference.validate()?;
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        let cache = self
+            .resolved_parts
+            .get(&key)
+            .ok_or_else(|| format!("Unavailable Part {}/{} r{}.", reference.library, reference.id, reference.revision))?;
+        if let Some(cached) = cache.get() {
+            meter.charge(1).await;
+            return cached.as_ref().map_err(Clone::clone);
+        }
+        let result = self.resolve_part_uncached_cooperative(reference, meter).await;
+        cache.get_or_init(|| result).as_ref().map_err(Clone::clone)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn part_is_cached(&self, reference: &Reference) -> bool {
+        let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
+        self.resolved_parts.get(&key).is_some_and(|cell| cell.get().is_some())
+    }
+
     /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
     fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
         self.validate_part(part)
+    }
+
+    async fn resolve_part_uncached_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<ResolvedPart, String> {
+        let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
+        self.validate_part_cooperative(part, meter).await
     }
 
     /// Validate an unpublished native part against loaded exact dependencies without
@@ -1525,11 +1997,12 @@ impl Catalog {
         let category = part.category.as_ref().map(|binding| self.category(&binding.definition)).transpose()?;
         part.validate_category(category.as_deref())?;
         part.validate_rating_terminals(symbol.as_deref())?;
+        let terminals: Option<BTreeSet<&str>> = symbol.as_ref().map(|symbol| symbol.pins.iter().map(|pin| pin.number.as_str()).collect());
         let mut footprints = BTreeMap::new();
         for (id, package) in &part.packages {
             let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
-            if let Some(symbol) = &symbol {
-                package.validate_definitions(symbol, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
+            if let Some(terminals) = &terminals {
+                package.validate_with_terminals(terminals, &footprint).map_err(|error| format!("Package {id}: {error}"))?;
             }
             footprints.insert(id.clone(), footprint);
         }
@@ -1542,6 +2015,57 @@ impl Catalog {
             .collect();
         super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
     }
+
+    /// Work-metered part validation: builds the symbol terminal set once and validates each package
+    /// in bounded chunks so cancellation aborts before finishing remaining packages.
+    async fn validate_part_cooperative(&self, part: Arc<PartDefinition>, meter: &WorkMeter) -> Result<ResolvedPart, String> {
+        meter.charge(1).await;
+        let symbol = part
+            .symbol
+            .as_ref()
+            .map(|reference| self.exact(reference, Kind::Symbol)?.symbol().ok_or_else(|| "Expected a symbol record.".to_owned()))
+            .transpose()?;
+        let category = part.category.as_ref().map(|binding| self.category(&binding.definition)).transpose()?;
+        part.validate_category_cooperative(category.as_deref(), meter).await?;
+        part.validate_rating_terminals(symbol.as_deref())?;
+        let terminals = if let Some(symbol) = &symbol {
+            let mut set = BTreeSet::new();
+            let mut pending = 0usize;
+            for pin in &symbol.pins {
+                set.insert(pin.number.as_str());
+                pending += 1;
+                if pending >= 32 {
+                    meter.charge(pending).await;
+                    pending = 0;
+                }
+            }
+            if pending > 0 {
+                meter.charge(pending).await;
+            }
+            Some(set)
+        } else {
+            None
+        };
+        let mut footprints = BTreeMap::new();
+        for (id, package) in &part.packages {
+            meter.charge(1).await;
+            let footprint = self.exact(&package.footprint, Kind::Footprint)?.footprint().ok_or("Expected a footprint record.")?;
+            if let Some(terminals) = &terminals {
+                package.validate_definitions_cooperative(terminals, &footprint, meter).await.map_err(|error| format!("Package {id}: {error}"))?;
+            }
+            footprints.insert(id.clone(), footprint);
+        }
+        drop(terminals);
+        // A missing or conflicting record is not an error: the binding stays and pins nothing.
+        let models = part
+            .packages
+            .values()
+            .filter_map(|package| package.model.as_ref()?.definition())
+            .filter_map(|reference| Some((reference.clone(), self.exact(reference, Kind::Model).ok()?.model()?)))
+            .collect();
+        super::compatibility::migration::resolved_part(ResolvedPart { definition: part, symbol, category, footprints, models }, self)
+    }
+
     /// Review package terminal-to-pad maps for a part and return naturally sorted pad/terminal
     /// inventories alongside one bounded list of findings per package.
     ///
@@ -1873,7 +2397,8 @@ impl Catalog {
         }
         for item in &source.items {
             if self.conflicting(&item.key) {
-                let holder = self.git_holder(source, |peer| peer.items.iter().any(|other| other.key == item.key && other.digest != item.digest));
+                let holder = self
+                    .git_holder(source, |peer| peer.items.iter().any(|other| other.key == item.key && other.digest_bytes() != item.digest_bytes()));
                 let holder =
                     holder.or_else(|| self.observed.iter().find(|(_, history)| matches!(history.get(&item.key), Some(None))).map(|(id, _)| id));
                 return Err(CommandError::InvalidParams(format!("Conflicting Git revision {}{}", item.key.describe(), in_source(holder))));
@@ -1955,14 +2480,15 @@ impl Catalog {
             }
         }
         for item in &source.items {
+            let item_digest = *item.digest_bytes();
             observed
                 .entry(item.key.clone())
                 .and_modify(|digest| {
-                    if *digest != Some(item.digest) {
+                    if *digest != Some(item_digest) {
                         *digest = None;
                     }
                 })
-                .or_insert(Some(item.digest));
+                .or_insert(Some(item_digest));
             if observed.len() > MAX_FILES {
                 return Err(CommandError::CapExceeded(format!(
                     "Source update refused. A registration can remember at most {MAX_FILES} distinct revisions. Remove and re-add the source to reset its history."
@@ -2062,8 +2588,8 @@ impl Catalog {
         let mut conflicts: BTreeSet<_> =
             self.observed.values().flat_map(|history| history.iter()).filter(|(_, digest)| digest.is_none()).map(|(key, _)| key.clone()).collect();
         for item in self.sources.iter().filter(|(id, _)| !self.disabled_builtin.contains(*id)).flat_map(|(_, source)| &source.items) {
-            if let Some(previous) = known.insert(&item.key, &item.canonical)
-                && previous != &item.canonical
+            if let Some(previous) = known.insert(&item.key, item.canonical())
+                && previous != item.canonical()
             {
                 conflicts.insert(item.key.clone());
             }
@@ -2225,7 +2751,7 @@ impl Catalog {
                         .sources
                         .iter()
                         .filter(|(id, _)| self.source_available(id))
-                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical == item.canonical))
+                        .any(|(_, existing)| existing.items.iter().any(|other| other.key == item.key && other.canonical() == item.canonical()))
             })
     }
 
@@ -2552,17 +3078,22 @@ impl Session {
     /// Revision discovery treats the saved dependency closure as input, so inconsistent pins
     /// are InvalidParams even when the command has no parameter fields.
     pub(crate) fn library_command(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        if matches!(id, AVAILABLE_REVISIONS | PREVIEW_ADOPTION | APPLY_ADOPTION) {
+            return updates::adopt::run(self, id, params);
+        }
         let command = crate::command(id).ok_or_else(|| CommandError::Unknown(id.into()))?;
         crate::check_params(command, params)?;
         match id {
             PREVIEW_PIN_TABLE => crate::authoring::pin_table::preview_from_params(params).map_err(CommandError::InvalidParams),
             GENERATE_SYMBOL_FROM_PIN_TABLE => crate::authoring::pin_table::generate_from_params(params).map_err(CommandError::InvalidParams),
+            PREVIEW_BSDL => crate::authoring::pin_table::bsdl::preview_from_params(params, &self.libraries).map_err(CommandError::InvalidParams),
             CHECK_LAND_PATTERN_DEVIATION => {
                 crate::board::land_pattern::deviation::check_from_params(params, &self.libraries).map_err(CommandError::InvalidParams)
             }
             GENERATE_LAND_PATTERN_FOOTPRINT => {
                 crate::board::land_pattern::generate::generate_from_params(params).map_err(CommandError::InvalidParams)
             }
+            LAND_PATTERN_PRESETS => crate::board::land_pattern::presets::list().map_err(CommandError::InvalidParams),
             PREVIEW_PIN_REMAP => {
                 let fail = CommandError::InvalidParams;
                 let item = crate::authoring::Item::decode(&serde_json::to_vec(&params["item"]).map_err(|e| fail(e.to_string()))?).map_err(fail)?;
@@ -2653,10 +3184,6 @@ impl Session {
             }
             LIST => Ok(self.libraries.inspect()),
             lifecycle::LOOKUP => self.lookup_lifecycle(params),
-            AVAILABLE_REVISIONS => {
-                let project = self.project.as_ref().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
-                updates::inspect(project, &self.libraries, self.revision()).map_err(CommandError::InvalidParams)
-            }
             SAVE_PROJECT_ITEM => {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -2671,7 +3198,6 @@ impl Session {
                 let key = self.commit_import_item(draft.owner, draft.base.as_ref(), draft.kind, draft.body).map_err(CommandError::InvalidParams)?;
                 Ok(json!({"revision":self.revision(),"key":key}))
             }
-            PREVIEW_ADOPTION | APPLY_ADOPTION => updates::adopt::run(self, params, id == APPLY_ADOPTION),
             WHERE_USED => {
                 let kind = serde_json::from_value(params["kind"].clone()).map_err(|error| CommandError::InvalidParams(error.to_string()))?;
                 let key = Key {

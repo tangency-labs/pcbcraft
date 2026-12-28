@@ -34,27 +34,6 @@ enum DropDestination {
     WindowSplit(ViewInput, pcbcraft_chrome::editor::DockSide),
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Cross-monitor pointer capture must compare physical positions even when destination
-    /// scale differs and its monitor uses negative desktop coordinates.
-    #[test]
-    fn dock_geometry_handles_mixed_scales_and_negative_monitor_origins() {
-        let source = HostGeometry { origin: Some(egui::pos2(100.0, 50.0)), scale: 1.5, content: Rect::NOTHING, panes: vec![] };
-        let destination = HostGeometry {
-            origin: Some(egui::pos2(-400.0, 20.0)),
-            scale: 2.0,
-            content: Rect::NOTHING,
-            panes: vec![(ViewId(7), Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(210.0, 320.0)))],
-        };
-        let desktop = source.desktop(egui::pos2(-500.0, 150.0)).unwrap();
-        assert_eq!(destination.target(desktop).map(|(id, _)| id), Some(ViewId(7)));
-        assert!(destination.target(egui::pos2(50.0, 50.0)).is_none());
-    }
-}
-
 /// Desktop coordinates are physical pixels so windows with different scales can exchange panes.
 #[derive(Debug)]
 pub(super) struct HostGeometry {
@@ -423,5 +402,26 @@ impl PcbApp {
             self.windows.pending.push((drag.source, action));
         }
         self.repaint_editors(ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cross-monitor pointer capture must compare physical positions even when destination
+    /// scale differs and its monitor uses negative desktop coordinates.
+    #[test]
+    fn dock_geometry_handles_mixed_scales_and_negative_monitor_origins() {
+        let source = HostGeometry { origin: Some(egui::pos2(100.0, 50.0)), scale: 1.5, content: Rect::NOTHING, panes: vec![] };
+        let destination = HostGeometry {
+            origin: Some(egui::pos2(-400.0, 20.0)),
+            scale: 2.0,
+            content: Rect::NOTHING,
+            panes: vec![(ViewId(7), Rect::from_min_max(egui::pos2(10.0, 20.0), egui::pos2(210.0, 320.0)))],
+        };
+        let desktop = source.desktop(egui::pos2(-500.0, 150.0)).unwrap();
+        assert_eq!(destination.target(desktop).map(|(id, _)| id), Some(ViewId(7)));
+        assert!(destination.target(egui::pos2(50.0, 50.0)).is_none());
     }
 }

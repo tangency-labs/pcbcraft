@@ -137,6 +137,35 @@ fn sheet_line(page: usize, name: &str, via: &[Via]) -> String {
         format!("{page} · {name} — {}", via.iter().map(|via| via.label()).collect::<Vec<_>>().join(", "))
     }
 }
+/// The longest search text the Net Inspector keeps, in UTF-8 bytes: the limit
+/// `window.set_net_inspector_query` accepts.
+const MAX_QUERY_BYTES: usize = 512;
+
+/// Cut search text typed or pasted into the card's field to `MAX_QUERY_BYTES` at a whole
+/// character, so the text `inspect_editor` reports for each window stays small and the command
+/// accepts it back as it is.
+fn bound_query(query: &mut String) {
+    if query.len() > MAX_QUERY_BYTES {
+        query.truncate(query.floor_char_boundary(MAX_QUERY_BYTES));
+    }
+}
+
+impl NetInspector {
+    /// The search text both forms of the card show, kept while the card is closed or folded.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn query(&self) -> &str {
+        &self.query
+    }
+
+    /// Replace the search text as typing in the card's search field does. Rows folded by hand
+    /// stay recorded: a search opens the nets it matches, and an empty text shows them folded
+    /// again. Keyboard focus, the highlighted net and the project are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_query(&mut self, query: &str) {
+        query.clone_into(&mut self.query);
+    }
+}
+
 impl NetInspector {
     /// Read the inter-sheet overview of a changed snapshot. Edits that keep every connection,
     /// such as moves, leave the basis equal and skip resolving net anchors again.
@@ -202,6 +231,7 @@ impl NetInspector {
                     "Search nets or pins",
                     "Search nets or pins",
                 );
+                bound_query(&mut self.query);
                 let Some(snapshot) = &self.snapshot else {
                     ui.label(shell::dim("No project open"));
                     return;

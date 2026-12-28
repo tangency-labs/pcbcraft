@@ -15,11 +15,6 @@ export function stepImports(value) {
     return limit >= 1 ? Math.min(limit, 8) : 2;
 }
 
-// Start shader setup after the editor has had a chance to paint the loading pane.
-export function warmBoard(callback) {
-    if (window.requestIdleCallback) window.requestIdleCallback(callback, {timeout: 120});
-    else requestAnimationFrame(() => setTimeout(callback, 0));
-}
 // The size and FNV-1a hash of a packed scene, and whether placements were left out at
 // the triangle budget. Two builds that show the same components give the same values.
 function fingerprint(mesh) {
@@ -67,7 +62,6 @@ function createWorker() {
 
 export async function buildBoard(module, project, options, publish) {
     clearTimeout(idle);
-    worker ??= createWorker();
     const probe = globalThis.pcbcraftBoardProbe;
     let imports = 2;
     // A diagnostic must never cost the user the board: an unreadable limit means the default.
@@ -75,6 +69,7 @@ export async function buildBoard(module, project, options, publish) {
     const started = performance.now(), packing_ms = started - checked, project_bytes = project.length;
     let timer, bare, first_ms;
     try {
+        worker ??= createWorker();
         return await new Promise((resolve, reject) => {
             timer = setTimeout(() => reject('Board preview timed out.'), 60000);
             worker.onmessage = ({data}) => {
@@ -100,7 +95,8 @@ export async function buildBoard(module, project, options, publish) {
     } catch (error) {
         // A kernel trap must never poison another request or discard a usable board.
         stop();
-        if (!bare) throw error;
+        // The pane shows text. An Error object from a blocked worker has no text form there.
+        if (!bare) throw typeof error === 'string' ? error : String(error?.message ?? error);
         console.warn('Component preview unavailable', error);
         bare[0][7] = 1;
         return bare;

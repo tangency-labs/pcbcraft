@@ -7,7 +7,7 @@
 - Bundled Basic components, Power and Simulation native libraries with ordinary component instances, explicit
   global-terminal roles and editable instance defaults.
 - 30 Basic components symbols, 11 Power symbols and two independent Simulation source symbols.
-- 18 original SMD and plated-header footprint definitions.
+- 22 original SMD and plated-header footprint definitions.
 - Saved built-in library switches and configurable typed placement filters.
 - Native generic part/package/MPN selection, typed exact/min/max/range/one-of requirements with
   canonical units and compatibility findings, and complete pinned dependencies survive offline
@@ -58,7 +58,8 @@
   [prepared as a model record](../libraries/native-library-sources.md#importing-a-3d-model).
   `pcb.inspect_model_states` reports the
   [model state](../design/3d-model-records.md#model-states) of each placed footprint
-  through MCP, reading the bytes and running the STEP reader off the editor thread.
+  through MCP and in the 3D view's Models panel, reading the bytes and running the
+  STEP reader off the editor thread.
 - Native part placement and typed requirements.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
@@ -130,13 +131,16 @@ unknown; electrical rule checking does not yet consume them.
 The **Parts Library** workspace browses native libraries with search/Type, nested and
 flat orderable parts, native previews, revisions and dependencies. Desktop source
 actions include remembered folders, refresh/relocate, bundle installation into
-unused folders, removal and confirmed system-trash deletion of whole libraries, plus individual
-generic/orderable identities on Unix desktop with dependency and open-document
-guards. Browser folder/bundle
+unused folders, removal and confirmed system-trash deletion of whole libraries. Individual
+parts, symbols and footprints can be
+[deleted on Linux, macOS and Windows](../libraries/native-library-sources.md)
+with dependency and open-document guards. Browser folder/bundle
 reads remember names that need reopening after reload. See
 [native library sources](../libraries/native-library-sources.md) for platform limits. Share ›
-Export writes the selected library to one bundle file. Disabled planned controls
-do not yet provide comparison or connections.
+Export writes the selected library to one bundle file. **Add to comparison** on two generic or
+orderable part rows opens a [Comparison tab](../libraries/native-library-sources.md)
+beside the results. **Add connection** connects a
+[Git library](../libraries/library-workspace.md) on desktop.
 Desktop New library, New symbol/footprint, Edit and Edit copy use the existing
 authoring workspaces; Publish writes immutable native revisions into writable
 registered folders. Browser publishing remains unavailable.
@@ -219,6 +223,22 @@ is unchanged. The dialog lists affected terminal numbers above the change rows.
 `has_terminal_number_changes` flags additions or removals so renumbering can be reviewed
 separately in Remap pins.
 
+Read-only `library.preview_bsdl` reads a BSDL (IEEE 1149.1) file of up to 1 MiB as a pin
+table: one pin per port bit in declaration order (`PORT` or `PORT[i]`, vector bits from the left
+bound of the declared range), numbered `1` to `N`, typed from the port mode (`in` input, `out`
+and `buffer` output, `inout` bidirectional; `linkage` ports are power inputs for supply names such
+as `VCC`/`GND`, no-connects for `NC`/`DNC` names and passive otherwise), at most 1024 pins in
+units of up to 42 (`main`, or `part-1`, `part-2`, … in order). The reader rejects pin names
+longer than 32 characters, including the brackets and index of a vector bit. The reply carries
+the pins, the generated tab-separated `pin_table` (accepted unchanged by the pin-table dialog and
+`library.generate_symbol_from_pin_table`) and its `preview`. Each `PIN_MAP_STRING` package named
+in `footprints` (package name to an exact loaded footprint `{library, id, revision}`) is mapped in
+one step to a native package whose terminal map covers every pin and every footprint pad;
+unknown or missing ports, pad-count mismatches, repeated pads and pads absent from or left over
+on the footprint are package findings. Every other package is listed in `not_mapped`: no package
+is chosen or guessed, even the `PHYSICAL_PIN_MAP` default. The symbol **Library → Preview pin
+table…** dialog loads `.bsd`/`.bsdl` files through the same reader.
+
 Footprint **Library → Check land pattern…** (the Library ribbon **Land pattern** action
 and the Footprint Properties **Land pattern** section) and read-only
 `library.check_land_pattern_deviation` compute IPC-7351 (February 2005) lands from
@@ -231,6 +251,9 @@ Read-only `library.generate_land_pattern_footprint` builds a new chip or gull-wi
 footprint draft from the same inputs (pads, fabrication outline, courtyard and
 silkscreen with a pin 1 mark) and returns it unsaved for `library.prepare_publication`;
 see [the footprint library guide](../libraries/footprint-library.md#footprints-generated-from-a-land-pattern).
+Instead of typed dimensions it takes a built-in preset for 0402, 0603, 0805 and 1206 chip
+resistors and capacitors; read-only `library.land_pattern_presets` lists them with their
+[data sheet sources](../libraries/footprint-library.md#chip-package-presets).
 Symbol **Library → Remap pins…** and live `app.library_pin_remap` preview explicit
 pin renumbering with separate draft names and pinned-before-number names/nets/native
 package-pad evidence before an effective
@@ -267,10 +290,12 @@ requires a complete pad map, pins the exact replacement and leaves copper in
 place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers, incomplete or inconsistent package maps, plated and non-plated annular
-rings below the IPC-2221A minimums and resolved paste apertures with an area
-ratio of 0.66 or less (IPC-7525), in transported library documents, a footprint
-draft or a part draft. Each finding names its rule, exact subject, authored pad
-occurrences, measured value, limit and basis, with the standard clause for
+rings below the IPC-2221A minimums, resolved paste apertures with an area ratio
+of 0.66 or less (IPC-7525), missing or non-enclosing courtyards, silkscreen over
+mounting lands and missing pin-1 markers, in transported library documents, a
+footprint draft or a part draft. Each finding names its rule, exact subject, authored pad
+occurrences, protruding fabrication rectangle or artwork indices when applicable,
+measured value, limit and basis, with the standard clause for
 measured rules. On desktop, **Check library** in the Parts Library checks the
 selected native folder on a worker. Automation uses headless MCP, including
 read-only sessions and `inspect: false`; the command is not offered through live
@@ -293,7 +318,9 @@ changes nothing and works in headless, read-only and live MCP sessions; see
 `library.prepare_model_import` reads one STEP file sent as base64 (at most
 8 MiB) with its name, license, redistribution and source, and returns a
 validated model record and the asset path and SHA-256 for a native library,
-without writing files. It runs in headless MCP. In the desktop app,
+without writing files. Its `inspection` reports the solid count, the file's
+length units and the bounding box in the model frame, so the seating plane and
+centring can be checked before a package binds the model. It runs in headless MCP. In the desktop app,
 `app.library_import_model` imports a STEP file of up to 64 MiB by path into a
 writable native library on a worker thread, and the model then appears in
 `library.search` as a `model` item; see

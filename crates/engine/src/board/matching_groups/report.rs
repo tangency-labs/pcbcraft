@@ -266,44 +266,75 @@ fn conventions() -> Value {
     })
 }
 
+/// Which zone fill a matching group measurement reads.
+#[derive(Clone)]
+pub(crate) enum ZoneFill {
+    /// The board's current completed fill, as `pcb.matching_group_report` reads it.
+    Current,
+    /// A fill captured by the caller, such as the design check's, so the measurement agrees
+    /// with its other checks even if pours change meanwhile. `None` is no completed fill:
+    /// zones then take part by their authored outlines.
+    Captured(Option<std::sync::Arc<crate::board::fill::Fill>>),
+}
+
 /// Board-wide measurement inputs, prepared on first use and shared by every member of a request.
 type Inputs<'v> = OnceCell<(Result<BoardCopper<'v>, CommandError>, NetCounterparts)>;
 
-/// Measure each distinct member once, a net between its two pads, a path through its
-/// series parts and a pair as the mean of its two sides ([`measure_pair`]), on the board
-/// `view` shows. The board copper and net correspondence are prepared once, on the first
-/// member, and shared by every member; no members prepare nothing.
-fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
-    measure_members_in(project, view, &OnceCell::new(), members)
+/// Prepare the board-wide measurement inputs of `view` with the zone `fill` given: the board
+/// copper, or why it could not be prepared, and the net correspondence.
+pub(crate) fn prepare_inputs<'v>(view: BoardView<'v>, fill: &ZoneFill) -> (Result<BoardCopper<'v>, CommandError>, NetCounterparts) {
+    let copper = match fill {
+        ZoneFill::Current => BoardCopper::prepare(view),
+        ZoneFill::Captured(fill) => BoardCopper::prepare_with_fill(view, fill.clone()),
+    };
+    (copper, view.net_counterparts())
 }
 
-/// [`measure_members`] with the caller's `inputs`, so a caller that needs the prepared copper
-/// again after measuring reuses the same preparation.
+/// Measure each distinct member once, a net between its two pads, a path through its
+/// series parts and a pair as the mean of its two sides ([`measure_pair`]), on the board
+/// `view` shows with its current zone fill. The board copper and net correspondence are
+/// prepared once, on the first member, and shared by every member; no members prepare nothing.
+fn measure_members<'a>(project: &Project, view: BoardView<'_>, members: impl Iterator<Item = &'a Member>) -> BTreeMap<Member, MemberLength> {
+    measure_members_in(project, view, &ZoneFill::Current, &OnceCell::new(), members)
+}
+
+/// [`measure_members`] with the zone `fill` given and the caller's `inputs`, so a caller that
+/// needs the prepared copper again after measuring reuses the same preparation. `fill` is used
+/// only when `inputs` is still empty.
 fn measure_members_in<'a, 'v>(
     project: &Project,
     view: BoardView<'v>,
+    fill: &ZoneFill,
     inputs: &Inputs<'v>,
     members: impl Iterator<Item = &'a Member>,
 ) -> BTreeMap<Member, MemberLength> {
     let mut lengths: BTreeMap<Member, MemberLength> = BTreeMap::new();
     for member in members {
         lengths.entry(*member).or_insert_with(|| {
-            let (copper, counterparts) = inputs.get_or_init(|| (BoardCopper::prepare(view), view.net_counterparts()));
-            match *member {
-                Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper.as_ref(), counterparts, net),
-                Member::Path { from, to } => crate::board::route_length::measure_path_member(
-                    project,
-                    view,
-                    copper.as_ref(),
-                    counterparts,
-                    &from.geometry_name(),
-                    &to.geometry_name(),
-                ),
-                Member::Pair { pair } => measure_pair(project, view, copper.as_ref(), counterparts, pair),
-            }
+            let (copper, counterparts) = inputs.get_or_init(|| prepare_inputs(view, fill));
+            measure_member_with(project, view, copper.as_ref(), counterparts, *member)
         });
     }
     lengths
+}
+
+/// Measure one `member` with board-wide inputs already prepared: a net between its two pads, a
+/// path through its series parts and a pair as the mean of its two sides ([`measure_pair`]).
+/// Copper that could not be prepared leaves the member unavailable with that reason.
+pub(crate) fn measure_member_with(
+    project: &Project,
+    view: BoardView<'_>,
+    copper: Result<&BoardCopper<'_>, &CommandError>,
+    counterparts: &NetCounterparts,
+    member: Member,
+) -> MemberLength {
+    match member {
+        Member::Net { net } => crate::board::route_length::measure_two_pad_net_in(project, view, copper, counterparts, net),
+        Member::Path { from, to } => {
+            crate::board::route_length::measure_path_member(project, view, copper, counterparts, &from.geometry_name(), &to.geometry_name())
+        }
+        Member::Pair { pair } => measure_pair(project, view, copper, counterparts, pair),
+    }
 }
 
 /// Fill in each path member row's `tuning` with the segment `pcb.tune_track_length` meanders when
@@ -383,7 +414,7 @@ impl Session {
             LENGTH_REPORT_VERSION
         };
         let inputs = OnceCell::new();
-        let lengths = measure_members_in(project, view, &inputs, groups.iter().flat_map(|group| group.members.iter()));
+        let lengths = measure_members_in(project, view, &ZoneFill::Current, &inputs, groups.iter().flat_map(|group| group.members.iter()));
         let reports: Vec<Value> = groups
             .iter()
             .map(|group| {
@@ -407,4 +438,4 @@ impl Session {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
