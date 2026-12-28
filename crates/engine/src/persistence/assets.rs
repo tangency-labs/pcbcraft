@@ -113,13 +113,18 @@ pub(crate) fn packaged_steps(project: &crate::Project) -> std::collections::BTre
         .values()
         .filter_map(|component| component.part.as_ref())
         .chain(project.assembly_variants.iter().flat_map(|variant| variant.substitutions.values()));
+    // Deleting a board-only placement can leave its definition cached until reopen. Only
+    // definitions the writer will actually pin can stand in for a substitute's embedded copy.
+    let mut used = None;
+    let board_steps = project.board.definitions.iter().flat_map(|(key, definition)| footprint_steps(definition).map(move |path| (key, path)));
+    let retained = board_steps.filter_map(|(key, path)| used.get_or_insert_with(|| project.board.used_package_keys()).contains(key).then_some(path));
     project
-        .board
+        .schematic_packages
         .definitions
         .values()
-        .chain(project.schematic_packages.definitions.values())
         .chain(parts.flat_map(|selection| selection.resolved.footprints.values()))
         .flat_map(|definition| footprint_steps(definition).cloned())
+        .chain(retained.cloned())
         .chain(project.local_library.footprints().flatten().flat_map(|fp| footprint_steps(&fp).cloned().collect::<Vec<_>>()))
         .collect()
 }

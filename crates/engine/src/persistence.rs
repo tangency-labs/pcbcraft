@@ -80,6 +80,8 @@ pub fn adopt_paper(project: Arc<Project>) -> Arc<Project> {
 }
 #[cfg(test)]
 mod split_tests;
+#[cfg(test)]
+pub(crate) use split_tests::embedded_substitution;
 
 /// Explain the intentional app 0.1.0 break when a legacy standalone document is opened.
 pub const UNSUPPORTED_PROJECT_LAYOUT: &str = "Unsupported project layout. Open a split project folder, its project.json or project.pc entry point, or a packed project ZIP. Legacy standalone JSON and container-v1 projects remain unsupported.";

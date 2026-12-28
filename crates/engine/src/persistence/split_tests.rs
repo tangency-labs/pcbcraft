@@ -756,7 +756,7 @@ fn a_format_86_project_with_a_sizing_target_is_refused_by_a_format_85_reader() {
 }
 
 /// Build a project with distinct Base and substitution-only STEP assets in Embed mode.
-fn embedded_substitution() -> (Session, String, String, &'static str) {
+pub(crate) fn embedded_substitution() -> (Session, String, String, &'static str) {
     use crate::library::{
         parts::{BOUND_PART_FORMAT, ModelRecord, Reference},
         sources::{NativeSource, part_digest},
