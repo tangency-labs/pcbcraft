@@ -1268,26 +1268,39 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     let mut min_y = i64::MAX;
     let mut max_y = i64::MIN;
     let mut has_geometry = false;
-    let mut include_circle = |center: crate::schematic::Point, diameter_nm: i64| {
-        let radius = diameter_nm.max(0) / 2;
-        let cy = center.y_nm.saturating_neg();
-        min_x = min_x.min(center.x_nm.saturating_sub(radius));
-        max_x = max_x.max(center.x_nm.saturating_add(radius));
-        min_y = min_y.min(cy.saturating_sub(radius));
-        max_y = max_y.max(cy.saturating_add(radius));
+    let mut include_box = |x0: i64, x1: i64, y0: i64, y1: i64| {
+        min_x = min_x.min(x0);
+        max_x = max_x.max(x1);
+        min_y = min_y.min(y0);
+        max_y = max_y.max(y1);
         has_geometry = true;
     };
     for pad in &def.pads {
         let Some(offset_land) = pad.mounting_land() else {
             if pad.copper == CopperBinding::AllCopper {
                 if let Some(diameter_nm) = pad.drill_nm {
-                    include_circle(pad.center, diameter_nm);
+                    let radius = diameter_nm.max(0) / 2;
+                    let cy = pad.center.y_nm.saturating_neg();
+                    include_box(
+                        pad.center.x_nm.saturating_sub(radius),
+                        pad.center.x_nm.saturating_add(radius),
+                        cy.saturating_sub(radius),
+                        cy.saturating_add(radius),
+                    );
                 } else if let Some(slot) = pad.plated_slot.and_then(|s| s.resolve(pad.center, 0, false)) {
+                    let radius = slot.width_nm().max(0) / 2;
                     for end in slot.cap_centres() {
-                        include_circle(end, slot.width_nm());
+                        let cy = end.y_nm.saturating_neg();
+                        include_box(
+                            end.x_nm.saturating_sub(radius),
+                            end.x_nm.saturating_add(radius),
+                            cy.saturating_sub(radius),
+                            cy.saturating_add(radius),
+                        );
                     }
                 } else {
-                    include_circle(pad.center, 0);
+                    let cy = pad.center.y_nm.saturating_neg();
+                    include_box(pad.center.x_nm, pad.center.x_nm, cy, cy);
                 }
             }
             continue;
@@ -1298,13 +1311,10 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
         let [left, top, right, bottom] = land.contour().bounds();
         if left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite() && left <= right && top <= bottom {
             // Convert footprint coordinates (+Y down) into the footprint's 3D model frame (+Y up).
-            min_x = min_x.min(left.round() as i64);
-            max_x = max_x.max(right.round() as i64);
-            min_y = min_y.min((bottom.round() as i64).saturating_neg());
-            max_y = max_y.max((top.round() as i64).saturating_neg());
-            has_geometry = true;
+            include_box(left.round() as i64, right.round() as i64, (bottom.round() as i64).saturating_neg(), (top.round() as i64).saturating_neg());
         }
     }
+    drop(include_box);
     if !has_geometry {
         return Err(CommandError::InvalidParams("footprint definition has no mounting copper or hole geometry to align against".into()));
     }
