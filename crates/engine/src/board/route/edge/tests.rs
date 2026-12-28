@@ -675,8 +675,14 @@ fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departur
         let points = if reversed { [arc_start, other] } else { [other, arc_start] };
         let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
             "width_nm":150_000,"points":points,"replacements":[],"endpoint_contacts":true});
-        assert!(matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short arc reversed={reversed}");
-        assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short arc place reversed={reversed}");
+        assert!(
+            matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "short arc reversed={reversed}"
+        );
+        assert!(
+            matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "short arc place reversed={reversed}"
+        );
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
     }
@@ -702,8 +708,14 @@ fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departur
         let points = if reversed { [semi_start, other] } else { [other, semi_start] };
         let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
             "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
-        assert!(matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "enlarged clearance reversed={reversed}");
-        assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "enlarged clearance place reversed={reversed}");
+        assert!(
+            matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "enlarged clearance reversed={reversed}"
+        );
+        assert!(
+            matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "enlarged clearance place reversed={reversed}"
+        );
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
     }
@@ -723,8 +735,14 @@ fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departur
         let points = if reversed { [p(0, -19_400_000), p(-500_000, -19_400_000)] } else { [p(-500_000, -19_400_000), p(0, -19_400_000)] };
         let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
             "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
-        assert!(matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short stack reversed={reversed}");
-        assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "short stack place reversed={reversed}");
+        assert!(
+            matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "short stack reversed={reversed}"
+        );
+        assert!(
+            matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+            "short stack place reversed={reversed}"
+        );
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
     }
