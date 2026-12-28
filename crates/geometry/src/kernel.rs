@@ -455,7 +455,7 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
                 return Ok(None);
             }
             for piece in solidcore_step::topology::items(&exchange, solid) {
-                // Keep the last parent in ascending entity order to match `read_solids_in`.
+                // Product names use the last parent, even if it supplies no unit context.
                 item_parent.insert(piece, solid);
                 if let Some(max_bodies) = limits.max_bodies
                     && item_parent.len() > max_bodies
@@ -524,8 +524,7 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
                 });
                 continue;
             }
-            let ctx_id = index.context.get(&item).or_else(|| index.context.get(&parent)).copied();
-            let context = match ctx_id {
+            let context = match index.context.get(&item).copied() {
                 Some(id) => *contexts.entry(id).or_insert_with(|| solidcore_step::units::context(&exchange, id)),
                 None => solidcore_step::units::Context::default(),
             };
@@ -636,9 +635,22 @@ fn step_index(ex: &solidcore_step::p21::Exchange, batch: usize, cancelled: &dyn 
         (p.name() == "PRODUCT").then(|| p.params().get(1).or(p.params().first())).flatten()?.as_str().map(str::to_string)
     };
     let mut product = BTreeMap::new();
-    for (&item, &rep) in &rep_of {
+    let mut inherited = BTreeMap::new();
+    for (index, (&item, &rep)) in rep_of.iter().enumerate() {
+        if index.is_multiple_of(batch) && cancelled() {
+            return None;
+        }
         if !ex.get(item).is_some_and(|e| solidcore_step::topology::is_solid_item(e.name())) {
             continue;
+        }
+        // As in `read_solids_in`, the last parent in entity order that supplies a context
+        // overrides a shell's direct context. A later context-free parent changes only its name lookup.
+        if let Some(&id) = context.get(&item) {
+            for piece in solidcore_step::topology::items(ex, item) {
+                if piece != item {
+                    inherited.insert(piece, id);
+                }
+            }
         }
         let direct = shape_of.get(&rep).copied();
         let linked = || links.get(&rep).into_iter().flatten().find_map(|r| shape_of.get(r).copied());
@@ -646,6 +658,7 @@ fn step_index(ex: &solidcore_step::p21::Exchange, batch: usize, cancelled: &dyn 
             product.insert(item, name);
         }
     }
+    context.extend(inherited);
     Some(StepIndex { context, product })
 }
 
