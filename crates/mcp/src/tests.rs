@@ -607,6 +607,8 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][1]["rule"], "bus");
     assert_eq!(ran["erc_report"]["rules"][2]["rule"], "hierarchy_pairing");
     assert_eq!(ran["erc_report"]["rules"][2]["total_findings"], 0);
+    assert_eq!(ran["erc_report"]["rules"][3]["rule"], "undriven_input");
+    assert_eq!(ran["erc_report"]["rules"][4]["rule"], "multiply_driven");
     assert_eq!(ran["erc_report"]["rules"][5]["rule"], "pin_conflict");
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
