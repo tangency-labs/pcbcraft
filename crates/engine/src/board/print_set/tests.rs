@@ -1098,6 +1098,184 @@ fn fabrication_layer_draws_its_own_strokes_and_layer_artwork_by_id() {
     assert!(err.contains("page 2 at 1:1"), "{err}");
 }
 
+/// Opposite-side footprint Fabrication artwork (shapes and notes) resolves to the opposite physical
+/// Fabrication layer UUID: it is measured and painted on that addressed layer without moving or
+/// duplicating the part's mounting-side body or reference label, follows the part when flipped,
+/// and participates in fit and oversized-scale checks.
+#[test]
+fn opposite_side_fabrication_artwork_follows_its_resolved_layer() {
+    use crate::{
+        board::{
+            definition::CURRENT_FORMAT,
+            drawing::VerticalAlign,
+            user_artwork::{Artwork, Content, LayerRef, LocalSide, TechnicalPurpose, Text, TextStyle},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+        schematic::TextAlign,
+    };
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"Opposite fab","create_board":true})).unwrap();
+    apply(&mut s, crate::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2}));
+    let setup =
+        view(&s).setup().unwrap().with_added_technical_layer("Extra back fabrication".into(), LayerPurpose::Fabrication, Some(Side::Back)).unwrap();
+    apply(&mut s, crate::SET_BOARD_SETUP, json!({"setup":setup,"resolve_existing_footprints":true}));
+    let all = view(&s).layers();
+    let outline_layer = all.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front_fab = all.iter().find(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Front)).unwrap().id;
+    let back_fabs: Vec<_> = all.iter().filter(|l| l.purpose == LayerPurpose::Fabrication && l.side == Some(Side::Back)).map(|l| l.id).collect();
+    assert_eq!(back_fabs.len(), 2);
+    let (back_fab, back_fab_extra) = (back_fabs[0], back_fabs[1]);
+    let [front_copper, _] = copper_layers(&s)[..] else { panic!("two copper layers") };
+
+    // 30 x 143 mm board fits A4 landscape (271.6 x 143.7 mm drawing area) at 1:1 with ~0.7 mm Y headroom.
+    let p = |x: i64, y: i64| json!({"x_nm":x,"y_nm":y});
+    apply(
+        &mut s,
+        crate::ADD_DRAWING,
+        json!({"layer":outline_layer,"closed":true,"points":[p(0,0),p(30_000_000,0),p(30_000_000,143_000_000),p(0,143_000_000)]}),
+    );
+    add_resistor(&mut s, 0, Point { x_nm: 15_000_000, y_nm: 130_000_000 }, "front");
+    let fp_id = view(&s).footprint_ids()[0];
+
+    // Add a distinct 10 x 7 mm offset rectangle and literal note on LocalSide::Opposite Fabrication.
+    // With R1 at y = 130 mm, local y in [10, 17] mm reaches y = 147 mm (> 143.7 mm), overhanging
+    // the 1:1 A4 landscape drawing area both before and after flipping the part in place.
+    let mut snapshot = s.snapshot().unwrap();
+    let board_data = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    for definition in board_data.definitions.values_mut() {
+        let definition = Arc::make_mut(definition);
+        definition.format = CURRENT_FORMAT.into();
+        definition.layer_artwork.push(Artwork::Shape {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
+            shape: Graphic {
+                geometry: Geometry::Rectangle { min: Point { x_nm: -5_000_000, y_nm: 10_000_000 }, max: Point { x_nm: 5_000_000, y_nm: 17_000_000 } },
+                stroke_nm: 100_000,
+                fill: Fill::None,
+            },
+        });
+        definition.layer_artwork.push(Artwork::Text {
+            layer: LayerRef::Technical { purpose: TechnicalPurpose::Fabrication, side: LocalSide::Opposite },
+            text: Text {
+                at: Point { x_nm: 0, y_nm: 13_500_000 },
+                style: TextStyle {
+                    height_nm: 1_000_000,
+                    width_nm: 1_000_000,
+                    stroke_nm: 150_000,
+                    rotation_mdeg: 0,
+                    horizontal: Some(TextAlign::Middle),
+                    vertical: Some(VerticalAlign::Middle),
+                    mirrored: false,
+                },
+                content: Content::Literal { value: "OPP".into() },
+            },
+        });
+    }
+    s.open_snapshot(snapshot);
+
+    let opp_rect_count = |paths: &[Painted], scale: f64| {
+        paths
+            .iter()
+            .filter(|path| {
+                (path.width - 0.5).abs() < 1e-3
+                    && path.points.len() == 4
+                    && (extent(&path.points)[0] - 10. * POINTS_PER_MM * scale).abs() < 0.05
+                    && (extent(&path.points)[1] - 7. * POINTS_PER_MM * scale).abs() < 0.05
+            })
+            .count()
+    };
+    let in_drawing_area = |paths: &[Painted]| {
+        let [left, bottom, right, top] = [36., 36. + 116., 841.89 - 36., 595.28 - 36.];
+        paths.iter().filter(|path| (path.width - 0.5).abs() < 1e-3).all(|path| {
+            let r = path.width / 2.;
+            path.points.iter().all(|&[x, y]| x - r >= left - 1e-3 && x + r <= right + 1e-3 && y - r >= bottom - 1e-3 && y + r <= top + 1e-3)
+        })
+    };
+
+    let board = s.project().unwrap().board_target().unwrap().board;
+    let page = |id: u128, layers: Vec<Uuid>, side: &str, mirrored: bool, scale: &str, title: &str| {
+        json!({"id":Uuid::from_u128(id),"board":board,"mirrored":mirrored,"paper":"a4","orientation":"landscape",
+            "presentation":{"mode":"colour","line_weight_nm":100000},"layers":layers,"side":side,"scale":scale,"title_block":{"title":title}})
+    };
+
+    // Front placement: opposite mark lives on back_fab only; front_fab keeps R1 at 1:1; extra back fab stays clean.
+    assert_eq!(view(&s).assembly_drawing(None, None).unwrap().sides, [Side::Front]);
+    let content = json!({"name":"Opposite fab","pages":[
+        page(0xf1, vec![front_fab], "top", false, "1:1", "Front fab"),
+        page(0xf2, vec![back_fab], "bottom", true, "fit", "Back fab"),
+        page(0xf3, vec![back_fab_extra], "bottom", true, "1:1", "Extra back fab"),
+        page(0xf4, vec![front_fab, front_copper, back_fab], "top", false, "fit", "Both fabs")
+    ]});
+    set(&mut s, ID, &content).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    close(reply["pages"][0]["paper_per_board"].as_f64().unwrap(), 1.0, "front fab stays 1:1");
+    let s_back = reply["pages"][1]["paper_per_board"].as_f64().unwrap();
+    assert!(s_back < 1.0, "back fab shrinks to fit overhanging opposite mark: {s_back}");
+    close(reply["pages"][2]["paper_per_board"].as_f64().unwrap(), 1.0, "extra back fab stays 1:1");
+    let s_both = reply["pages"][3]["paper_per_board"].as_f64().unwrap();
+    assert!(s_both < 1.0, "combined page shrinks for opposite mark: {s_both}");
+
+    let parts = objects(&bytes);
+    let pages = kids(&parts);
+    let p_front = painted(&parts, pages[0]);
+    assert_eq!(opp_rect_count(&p_front, 1.0), 0, "opposite rectangle absent on front fab");
+    assert_eq!(text_runs(&parts, pages[0]).iter().filter(|(text, _)| text == "R1").count(), 1);
+
+    let p_back = painted(&parts, pages[1]);
+    assert_eq!(opp_rect_count(&p_back, s_back), 1, "opposite rectangle painted once on back fab: {p_back:?}");
+    assert!(p_back.iter().filter(|p| (p.width - 0.5).abs() < 1e-3).count() > 1, "opposite note strokes painted on back fab");
+    assert!(in_drawing_area(&p_back), "fitted opposite mark stays inside drawing area");
+    assert!(!text_runs(&parts, pages[1]).iter().any(|(text, _)| text == "R1"), "front part label absent on back fab");
+
+    let p_extra = painted(&parts, pages[2]);
+    assert_eq!(opp_rect_count(&p_extra, 1.0), 0, "opposite rectangle absent on extra back fab");
+    assert_eq!(p_extra.iter().filter(|p| (p.width - 0.5).abs() < 1e-3).count(), 0, "no part artwork on extra back fab");
+    assert!(!text_runs(&parts, pages[2]).iter().any(|(text, _)| text == "R1"), "front part label absent on extra back fab");
+
+    let p_both = painted(&parts, pages[3]);
+    let red = ink([200, 30, 30]);
+    let first_copper = p_both.iter().position(|path| path.ink == red).unwrap();
+    let last_copper = p_both.iter().rposition(|path| path.ink == red).unwrap();
+    assert_eq!(opp_rect_count(&p_both[..first_copper], s_both), 0, "opposite mark not painted in front fab slot");
+    assert_eq!(opp_rect_count(&p_both[last_copper + 1..p_both.len() - 2], s_both), 1, "opposite mark painted once in back fab slot");
+    assert_eq!(text_runs(&parts, pages[3]).iter().filter(|(text, _)| text == "R1").count(), 1, "R1 label drawn once");
+
+    // Asking 1:1 on back_fab is refused because the opposite mark overhangs.
+    let oversized = json!({"name":"Oversized opposite","pages":[page(0xf5, vec![back_fab], "bottom", true, "1:1", "Back 1:1")]});
+    set(&mut s, ID, &oversized).unwrap();
+    let err = export(&mut s, ID).unwrap_err().to_string();
+    assert!(err.contains("page 1 at 1:1"), "{err}");
+
+    // Flip R1 to the back: opposite mark moves to front_fab; R1 label moves to back_fab.
+    apply(&mut s, crate::SET_FOOTPRINT_TRANSFORM, json!({"footprint":fp_id,"x_nm":15_000_000,"y_nm":130_000_000,"rotation":0,"side":"back"}));
+    assert_eq!(view(&s).assembly_drawing(None, None).unwrap().sides, [Side::Back]);
+    let flipped = json!({"name":"Flipped opposite","pages":[
+        page(0xf6, vec![back_fab], "bottom", true, "1:1", "Back fab"),
+        page(0xf7, vec![front_fab], "top", false, "fit", "Front fab")
+    ]});
+    set(&mut s, ID, &flipped).unwrap();
+    let (reply, bytes) = export(&mut s, ID).unwrap();
+    close(reply["pages"][0]["paper_per_board"].as_f64().unwrap(), 1.0, "back fab stays 1:1 after flip");
+    let s_front = reply["pages"][1]["paper_per_board"].as_f64().unwrap();
+    assert!(s_front < 1.0, "front fab shrinks to fit flipped opposite mark: {s_front}");
+
+    let parts = objects(&bytes);
+    let pages = kids(&parts);
+    let p_back = painted(&parts, pages[0]);
+    assert_eq!(opp_rect_count(&p_back, 1.0), 0, "opposite rectangle absent on back fab after flip");
+    assert_eq!(text_runs(&parts, pages[0]).iter().filter(|(text, _)| text == "R1").count(), 1);
+
+    let p_front = painted(&parts, pages[1]);
+    assert_eq!(opp_rect_count(&p_front, s_front), 1, "opposite rectangle painted once on front fab after flip: {p_front:?}");
+    assert!(p_front.iter().filter(|p| (p.width - 0.5).abs() < 1e-3).count() > 1, "opposite note strokes painted on front fab");
+    assert!(in_drawing_area(&p_front), "fitted flipped opposite mark stays inside drawing area");
+    assert!(!text_runs(&parts, pages[1]).iter().any(|(text, _)| text == "R1"), "back part label absent on front fab");
+
+    let oversized_flipped = json!({"name":"Oversized flipped","pages":[page(0xf8, vec![front_fab], "top", false, "1:1", "Front 1:1")]});
+    set(&mut s, ID, &oversized_flipped).unwrap();
+    let err = export(&mut s, ID).unwrap_err().to_string();
+    assert!(err.contains("page 1 at 1:1"), "{err}");
+}
+
 /// Explicit Outline layers measure and paint only their own contours at their exact positions in
 /// layer order, while pages omitting Outline still draw the full board profile last.
 #[test]

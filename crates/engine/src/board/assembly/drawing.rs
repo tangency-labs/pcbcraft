@@ -345,10 +345,15 @@ pub(in crate::board) struct PrintLayer<'a> {
     pub(in crate::board) cross_ink: [u8; 3],
 }
 
+/// One polyline in board coordinates and whether its contour closes.
+type Polyline = (Vec<Point>, bool);
+
 /// Measure and paint the same snapshot of the default build on print-set pages.
 pub(in crate::board) struct PrintParts {
     default_fabrication: [Option<Uuid>; 2],
     parts: Vec<PrintPart>,
+    /// Opposite-face footprint Fabrication artwork indexed by resolved physical layer UUID.
+    opposite_artwork: BTreeMap<Uuid, Vec<Polyline>>,
 }
 
 impl PrintParts {
@@ -384,6 +389,15 @@ impl PrintParts {
                 }
             }
         }
+        for id in selected_layers {
+            if let Some(paths) = self.opposite_artwork.get(id) {
+                for (points, _) in paths {
+                    for &point in points {
+                        include(point, PART_WIDTH / 2.);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -415,6 +429,11 @@ impl PrintParts {
                 }
             }
         }
+        if let Some(paths) = self.opposite_artwork.get(&target.layer) {
+            for (points, closed) in paths {
+                page.path(points.iter().copied().map(&map), PART_WIDTH, *closed, Fill::None);
+            }
+        }
         Ok(())
     }
 }
@@ -443,17 +462,21 @@ impl BoardView<'_> {
         });
         let left_out: BTreeSet<_> =
             self.project().components().filter(|part| part.metadata.attributes.do_not_populate).map(PartInstance::id).collect();
+        let mut opposite_artwork: BTreeMap<Uuid, Vec<Polyline>> = BTreeMap::new();
         let parts = self
             .footprints()
             .map(|footprint| {
                 let side = if footprint.bottom { Side::Back } else { Side::Front };
-                let allowed = &fab_layers[usize::from(footprint.bottom)];
-                let layer_artwork = footprint
-                    .user_graphics
-                    .iter()
-                    .filter(|path| allowed.contains(&path.layer))
-                    .map(|path| (path.layer, path.points.clone(), path.closed))
-                    .collect();
+                let mounting = &fab_layers[usize::from(footprint.bottom)];
+                let opposite = &fab_layers[usize::from(!footprint.bottom)];
+                let mut layer_artwork = Vec::new();
+                for path in &footprint.user_graphics {
+                    if mounting.contains(&path.layer) {
+                        layer_artwork.push((path.layer, path.points.clone(), path.closed));
+                    } else if opposite.contains(&path.layer) {
+                        opposite_artwork.entry(path.layer).or_default().push((path.points.clone(), path.closed));
+                    }
+                }
                 PrintPart {
                     side,
                     shared_with_layer: shared_assembly_part(self, &footprint, true, []),
@@ -463,7 +486,7 @@ impl BoardView<'_> {
                 }
             })
             .collect();
-        Ok(PrintParts { default_fabrication, parts })
+        Ok(PrintParts { default_fabrication, parts, opposite_artwork })
     }
 
     /// Every placement as the assembly drawing prints it, in placement order.
