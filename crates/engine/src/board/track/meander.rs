@@ -359,7 +359,7 @@ pub fn capacity(spec: &Spec) -> Result<i64, String> {
 /// `spec` adds within its amplitude limits. `n` bumps reach from `n` bumps of the minimum
 /// amplitude to `n` of `amplitude_max_nm`, so a cap between two counts gets the top of the
 /// lower one; whether a count reaches the cap is decided by [`plan`] in `spec`'s layout, at most
-/// once per count. A cap no count reaches comes back unchanged, so that [`plan`] refuses it with
+/// once per count, and only a plan with that many bumps counts. A cap no count reaches comes back unchanged, so that [`plan`] refuses it with
 /// its reason. Refuses as [`capacity`] does; `add_nm` is not looked at.
 pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
     if spec.width_nm <= 0 || spec.spacing_nm < 0 {
@@ -368,13 +368,15 @@ pub fn at_most(spec: &Spec, cap: i64) -> Result<i64, String> {
     let room = room(spec)?;
     let most = bump_gain(spec.amplitude_max_nm as f64, room.chamfer as f64);
     // From the most bumps down, the cap or that count's full-height length, whichever is smaller,
-    // and the first of these that `plan` accepts: eligibility then follows the planner's own
-    // rounding of bump heights, in either layout.
+    // and the first of these that `plan` accepts with that many bumps: eligibility then follows
+    // the planner's own rounding of bump heights, in either layout. Requiring the count keeps one
+    // rounding rule: a cap the planner takes by rounding a lower count's top up is not returned
+    // above that count's floored top, so a larger cap never gets less.
     Ok((1..=room.fit)
         .rev()
-        .map(|n| cap.min((n as f64 * most).floor() as i64))
-        .find(|&add| plan(&Spec { add_nm: add, ..*spec }).is_ok())
-        .unwrap_or(cap))
+        .map(|n| (n, cap.min((n as f64 * most).floor() as i64)))
+        .find(|&(n, add)| plan(&Spec { add_nm: add, ..*spec }).is_ok_and(|meander| meander.bumps == n))
+        .map_or(cap, |(_, add)| add))
 }
 
 #[cfg(test)]

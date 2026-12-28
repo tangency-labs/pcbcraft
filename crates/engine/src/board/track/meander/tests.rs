@@ -284,6 +284,13 @@ fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
         (at.add_nm, at.layout) = (two, layout);
         assert_eq!(plan(&at).unwrap().bumps, 2, "{layout:?}");
     }
+    // Just above one bump's floored top, which the planner can still take by rounding, the
+    // result stays at that top rather than rising for one cap and falling for the next.
+    for layout in [Layout::Spread, Layout::Packed] {
+        for cap in [one, one + 1, one + 2] {
+            assert_eq!(at_most(&Spec { layout, ..base }, cap).unwrap(), one, "{layout:?} cap {cap}");
+        }
+    }
     // Below one bump of the minimum amplitude the cap comes back for `plan` to refuse.
     assert_eq!(at_most(&base, 500_000).unwrap(), 500_000);
     let most = capacity(&base).unwrap();
