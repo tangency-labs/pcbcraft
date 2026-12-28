@@ -491,8 +491,7 @@ fn own_copper_spec(entry: Node<'_, '_>, position: usize, thickness_nm: i64, spec
     let Some(spec) = specs.get(expected.as_str()) else {
         return false;
     };
-    let mut heights =
-        children(*spec, "Conductor").filter(|n| n.attribute("type") == Some("FINISHED_HEIGHT")).flat_map(|n| children(n, "Property"));
+    let mut heights = children(*spec, "Conductor").filter(|n| n.attribute("type") == Some("FINISHED_HEIGHT")).flat_map(|n| children(n, "Property"));
     let Some(property) = heights.next() else {
         return false;
     };
