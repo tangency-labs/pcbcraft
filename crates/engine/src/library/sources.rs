@@ -1443,16 +1443,6 @@ impl NativeSource {
         Ok(&self.git_history)
     }
 
-    /// History that cannot be regenerated from the current Git tree alone.
-    pub fn retained_git_history(&self) -> Option<GitHistory> {
-        let items: BTreeSet<_> = self.items.iter().map(|item| &item.key).collect();
-        let assertions: BTreeSet<_> = self.assertions.iter().map(|(_, assertion)| &assertion.address).collect();
-        let mut retained = self.git_history.clone();
-        retained.items.retain(|(key, _)| !items.contains(key));
-        retained.assertions.retain(|(address, _)| !assertions.contains(address));
-        (!retained.items.is_empty() || !retained.assertions.is_empty()).then_some(retained)
-    }
-
     fn git_item_history(&self, previous: Vec<(Key, String)>) -> Result<Vec<(Key, String)>, String> {
         if previous.len() > MAX_FILES {
             return Err("Git revision history limit reached".into());
@@ -2504,8 +2494,8 @@ impl Catalog {
         Ok(())
     }
 
-    /// Check one Git source against the assembled catalog, including every orderable variant.
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
+        // Share structural checks across this source's generic parts and orderable variants.
         let mut parts = GitParts::new(self);
         // A revision can move between folders after the first folder has already dropped it.
         for (peer_id, peer) in &self.sources {

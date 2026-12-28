@@ -22,6 +22,18 @@ pub(super) fn closure_digest(reviewed: &ReviewedPart) -> String {
     format!("{:x}", Sha256::digest(Value::Array(entries).to_string().as_bytes()))
 }
 
+impl NativeSource {
+    /// History that cannot be regenerated from the current Git tree alone.
+    pub fn retained_git_history(&self) -> Option<GitHistory> {
+        let items: BTreeSet<_> = self.items.iter().map(|item| &item.key).collect();
+        let assertions: BTreeSet<_> = self.assertions.iter().map(|(_, assertion)| &assertion.address).collect();
+        let mut retained = self.git_history.clone();
+        retained.items.retain(|(key, _)| !items.contains(key));
+        retained.assertions.retain(|(address, _)| !assertions.contains(address));
+        (!retained.items.is_empty() || !retained.assertions.is_empty()).then_some(retained)
+    }
+}
+
 /// Catalog ownership captured before the first host read.
 #[derive(Debug)]
 pub struct PartFetch(Arc<Catalog>);
