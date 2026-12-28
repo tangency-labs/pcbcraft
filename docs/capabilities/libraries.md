@@ -339,7 +339,10 @@ assessment works offline. Draft appears as information in Properties and the
 findings list; released is silent. The standard policy maps deprecated and
 obsolete to `warn`: placing
 such a revision with `schematic.place_symbol`, `schematic.place_part` or
-`schematic.place_resistor` succeeds with a `placed_revision_state` finding.
+`schematic.place_resistor` succeeds with a `placed_revision_state` finding when
+inspected. With `inspect: false`, those placement replies omit inline findings
+(including for deprecated or obsolete revisions mapped to `warn`); call
+`project.lifecycle_findings` to read them.
 `schematic.paste` and `part.set_selection` report no finding; parts they add or
 change, like parts already placed, appear in `project.lifecycle_findings`.
 **File → Project Lifecycle…** inspects assertions, edits project policy

@@ -88,6 +88,7 @@ pub enum OnPlace {
 
 // Derived enum decoding also accepts externally tagged objects such as {"allow":null}.
 impl<'de> Deserialize<'de> for OnPlace {
+    /// Decode only the plain string values `"allow"` and `"warn"`, rejecting `null`, objects, and unknown strings.
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         match String::deserialize(de)?.as_str() {
             "allow" => Ok(Self::Allow),
@@ -115,6 +116,7 @@ pub struct State {
 }
 
 impl Serialize for State {
+    /// Serialize a policy state, omitting `on_place` when it matches the disposition's default.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
         struct Wire<'a> {
@@ -135,6 +137,7 @@ impl Serialize for State {
 }
 
 impl<'de> Deserialize<'de> for State {
+    /// Deserialize a policy state, filling omitted `on_place` from the disposition's default and rejecting explicit `null` or unknown fields.
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]

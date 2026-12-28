@@ -952,6 +952,7 @@ fn adopted_obsolete(policy: Option<Policy>) -> (Session, Assertion) {
     adopted_state("obsolete", policy)
 }
 
+/// Build a standard lifecycle policy with every state explicitly set to `OnPlace::Allow`.
 fn allow_all() -> Policy {
     let mut policy = Policy::standard();
     for state in &mut policy.states {
@@ -960,6 +961,8 @@ fn allow_all() -> Policy {
     policy
 }
 
+/// Load a fresh project and adopt one symbol assertion in `state`, optionally supplying an
+/// explicit `policy` instead of relying on the default standard mapping.
 fn adopted_state(state: &str, policy: Option<Policy>) -> (Session, Assertion) {
     let (mut documents, draft, _) = source();
     let mut obsolete = draft;
@@ -986,6 +989,8 @@ fn place(session: &mut Session, key: &Key, x_nm: i64) -> Value {
     session.execute(PLACE_SYMBOL, &request).unwrap()
 }
 
+/// Verify all four standard lifecycle states complete placement with the expected findings
+/// (`none` / `info` / `warning` / `warning`) and preserve identical results after offline reopen.
 #[test]
 fn standard_lifecycle_placement_and_offline_inspection() {
     for (state, severity) in [("released", None), ("draft", Some("info")), ("deprecated", Some("warning")), ("obsolete", Some("warning"))] {

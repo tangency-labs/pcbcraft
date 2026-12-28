@@ -951,7 +951,8 @@ without editing. `project.inspect_lifecycle` works offline after adoption. This
 changes lifecycle metadata, not the definition selected by the placed part. A
 deprecated or obsolete state with `on_place: "warn"` makes `schematic.place_symbol`,
 `schematic.place_part` and `schematic.place_resistor` report a
-`placed_revision_state` finding when they place that revision.
+`placed_revision_state` finding when inspected (`inspect: false` omits inline
+findings).
 `schematic.paste` and `part.set_selection` report none; `project.lifecycle_findings`
 lists these warnings and draft information, however the parts were added.
 

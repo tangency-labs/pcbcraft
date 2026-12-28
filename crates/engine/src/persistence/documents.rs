@@ -1303,6 +1303,9 @@ pub(crate) fn decode_documents_with_relation_policy(documents: &Documents, read_
     decode_documents_inner(documents, read_early_relations, true)
 }
 
+/// Decode a split project document set with configurable early-relation reading and lifecycle size
+/// validation. Callers may pass `check_canonical_lifecycle_size = false` only when
+/// `library/lifecycle.json` has already been canonically encoded and verified within its 4 MiB cap.
 fn decode_documents_inner(documents: &Documents, read_early_relations: bool, check_canonical_lifecycle_size: bool) -> Result<Arc<Project>, String> {
     check_documents(documents)?;
     let mut project: ProjectDocument = parse_versioned(documents, ENTRY_POINT)?;

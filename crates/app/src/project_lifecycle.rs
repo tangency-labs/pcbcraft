@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 const REPORT_ROWS_PER_FRAME: usize = 64;
 
+/// Format the project's adopted disposition and raw publisher state ID for a placed finding.
 fn row_status(project: &Project, row: &PlacedRevisionState) -> String {
     match project.lifecycle().disposition(&row.revision) {
         Some(disposition) => format!("{disposition:?} (state: {})", row.state),
@@ -18,16 +19,19 @@ fn row_status(project: &Project, row: &PlacedRevisionState) -> String {
     }
 }
 
+/// Format one placed-revision finding for the Properties panel.
 pub(super) fn property_finding(project: &Project, row: &PlacedRevisionState) -> String {
     format!("{:?} · {:?}: {}", row.severity, row.revision.kind, row_status(project, row))
 }
 
+/// Format one placed-revision finding row for the Project Lifecycle dialog list.
 fn dialog_finding(project: &Project, row: &PlacedRevisionState) -> String {
     let key = &row.revision;
     let status = row_status(project, row);
     format!("{:?} · {}: {} / {:?} {} r{} — {status}", row.severity, row.reference, key.library, key.kind, key.id, key.revision)
 }
 
+/// Format one or more warning-level placement findings into a single schematic status-bar notice.
 pub(super) fn placement_notice(project: &Project, findings: &[PlacedRevisionState]) -> String {
     let details = findings
         .iter()
@@ -387,8 +391,14 @@ impl PcbApp {
             ctx.request_repaint();
         } else if ctx.current_pass_index() == 0 {
             let before = self.session.revision();
+            let adopting = matches!(view.pending, Some(Pending::Adopt(_)));
             match view.advance(&mut self.session) {
-                Ok(true) => ctx.request_repaint(),
+                Ok(true) => {
+                    if adopting {
+                        self.message = None;
+                    }
+                    ctx.request_repaint();
+                }
                 Ok(false) => {}
                 Err(error) => {
                     view.error = Some(error);
@@ -396,6 +406,7 @@ impl PcbApp {
                 }
             }
             if self.session.revision() != before {
+                self.message = None;
                 self.views.sync(&self.session);
             }
         }
@@ -477,17 +488,20 @@ mod tests {
         (definition, selection, assertion, on_part)
     }
 
+    /// Borrow the open Project Lifecycle dialog state, panicking if another dialog is active.
     fn view<'a>(h: &'a egui_kittest::Harness<'_, PcbApp>) -> &'a View {
         let Dialog::ProjectLifecycle(view) = &h.state().dialog else { panic!("lifecycle action did not open") };
         view
     }
 
+    /// Open the Project Lifecycle dialog through the File menu.
     fn open(h: &mut egui_kittest::Harness<'_, PcbApp>) {
         click(h, "File");
         queue_click(h, "Project Lifecycle…");
         h.step();
     }
 
+    /// Step the harness until the active Project Lifecycle job completes, panicking on error or timeout.
     fn finish(h: &mut egui_kittest::Harness<'_, PcbApp>) {
         for _ in 0..300 {
             if view(h).pending.is_none() {
@@ -500,6 +514,7 @@ mod tests {
         panic!("bounded lifecycle job did not complete");
     }
 
+    /// Fill the fixture assertion identity into the open Project Lifecycle dialog and click Inspect.
     fn inspect(h: &mut egui_kittest::Harness<'_, PcbApp>) {
         let Dialog::ProjectLifecycle(view) = &mut h.state_mut().dialog else { panic!("lifecycle action did not open") };
         view.library = "lifecycle-demo".into();
@@ -529,7 +544,9 @@ mod tests {
             h.step();
             finish(h);
         };
+        h.state_mut().message = Some("Previous command error".into());
         focus_assertion(&mut h, false);
+        assert!(h.state().message.is_none(), "successful adoption must clear a previous command error");
         h.get_by_label("1 adopted assessment(s) · 0 lifecycle finding(s)");
         click(&mut h, "Close");
 
@@ -546,13 +563,14 @@ mod tests {
             assert!(app.message.is_none());
             assert!(app.views.active.schematic.tool.is_some(), "an advisory must not stop repeated placement");
             assert_eq!(app.session.project().unwrap().components().count(), index + 1);
-            let (revision, notice) = app.placement_notice.as_ref().unwrap();
+            let (revision, view, notice) = app.placement_notice.as_ref().unwrap();
             assert_eq!(*revision, app.session.revision());
+            assert_eq!(*view, app.views.active.id());
             assert!(notice.contains("Lifecycle warning") && notice.contains("obsolete"));
             h.get_by_label(notice.as_str());
         }
         // Workspace navigation and a PCB tool neither edit the project nor suppress PCB status.
-        let (revision, notice) = h.state().placement_notice.clone().unwrap();
+        let (revision, view, notice) = h.state().placement_notice.clone().unwrap();
         click(&mut h, "Choose workspace");
         click(&mut h, "PCB Layout");
         h.get_by_label("PCB canvas");
@@ -562,7 +580,7 @@ mod tests {
         h.get_by_label("Measure · Click a start point, then an end point · Esc clears");
         assert!(h.query_by_label(notice.as_str()).is_none());
         assert_eq!(h.state().session.revision(), revision);
-        assert_eq!(h.state().placement_notice.as_ref(), Some(&(revision, notice)));
+        assert_eq!(h.state().placement_notice.as_ref(), Some(&(revision, view, notice)));
         click(&mut h, "Choose workspace");
         click(&mut h, "Schematic");
 
@@ -764,11 +782,42 @@ mod tests {
             let app = h.state();
             assert!(app.message.is_none());
             assert_eq!(matches!(app.views.active.schematic.tool, Some(crate::Tool::PlaceSymbol { .. })), repeat);
-            let (revision, notice) = app.placement_notice.clone().expect("warned placement must set placement_notice");
+            let (revision, _, notice) = app.placement_notice.clone().expect("warned placement must set placement_notice");
             assert_eq!(revision, app.session.revision());
             h.get_by_label(notice.as_str());
             (revision, notice)
         };
+
+        // 0. Another detached window holding a Wire tool must not clear the owning view's
+        //    placement notice, in either direction (including when root paints before detached).
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (rev, notice) = place_warned(&mut h, true, -240.0);
+            let main_view = h.state().views.active.id();
+            let detached_host = h.state_mut().views.open_window(main_view).unwrap();
+            let detached_view = h.state().views.hosts[&detached_host].focused;
+            h.state_mut().views.bind(detached_view);
+            h.state_mut().views.active.schematic.tool = Some(crate::Tool::Wire { revision: rev, start: None });
+            h.state_mut().views.bind(main_view);
+            h.run();
+            assert_eq!(h.state().session.revision(), rev);
+            assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, main_view, notice.clone())));
+            h.get_by_label(notice.as_str());
+
+            // Reverse: detached owns the notice while root holds Wire; root paints first and must not clear it.
+            h.state_mut().views.bind(detached_view);
+            h.state_mut().views.active.schematic.tool = None;
+            h.state_mut().views.bind(main_view);
+            h.state_mut().views.active.schematic.tool = Some(crate::Tool::Wire { revision: rev, start: None });
+            h.state_mut().placement_notice = Some((rev, detached_view, notice.clone()));
+            h.run();
+            assert_eq!(h.state().session.revision(), rev);
+            assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, detached_view, notice.clone())));
+
+            h.state_mut().views.active.schematic.tool = None;
+            h.state_mut().views.close_host(detached_host);
+            h.run();
+        }
 
         // 1. Repeat placement shows the advisory while keeping Tool::PlaceSymbol armed, and
         //    pressing W (Wire) at the same revision clears it and shows the Wire tool hint.
@@ -1180,7 +1229,7 @@ mod tests {
         let (symbol_id, reference) = {
             let app = h.state();
             assert!(app.message.is_none());
-            let (revision, notice) = app.placement_notice.as_ref().expect("obsolete symbol must emit placement notice");
+            let (revision, _, notice) = app.placement_notice.as_ref().expect("obsolete symbol must emit placement notice");
             assert_eq!(*revision, app.session.revision());
             assert!(notice.contains("Lifecycle warning"), "unexpected notice: {notice}");
             assert!(notice.contains("Obsolete (state: draft)"), "notice must show Obsolete disposition: {notice}");
@@ -1189,7 +1238,7 @@ mod tests {
             let placed_symbol = project.symbols().first().unwrap();
             (placed_symbol.id(), project.reference(placed_symbol))
         };
-        let notice = h.state().placement_notice.as_ref().unwrap().1.clone();
+        let notice = h.state().placement_notice.as_ref().unwrap().2.clone();
         h.get_by_label(notice.as_str());
 
         let expected_part_prop = "Info · Part: Draft (state: released)";

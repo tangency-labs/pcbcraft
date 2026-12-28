@@ -1497,6 +1497,20 @@ Builds that predate the field refuse a lifecycle document that carries a
 non-default `on_place` value as an unknown field instead of dropping it; the
 field adds no format number.
 
+**Recovery before saving.** The separate
+[unsaved-work recovery store](#unsaved-work-recovery-store) uses the same split
+codec. When desktop **Recovery snapshots** is enabled and a committed edit
+records a non-default `on_place` value in `library/lifecycle.json`, that
+recovery entry captures the complete replayed state before you choose Save. Even
+if the saved project on disk remains compatible with an older build, older
+**Recover** decodes the complete replayed state and returns an error rather than
+offering an earlier compatible copy, so unrelated unsaved edits in that entry
+cannot be recovered on the older build. A failed recovery leaves the entry
+intact, but **Keep for later** does not prevent automatic cleanup by age or
+entry count (more than 14 days old or outside the newest 16 entries). Recover
+with a compatible build or copy the recovery files to a separate location before
+downgrading or opening other projects with recovery enabled.
+
 The [lifecycle schema](../schemas/lifecycle-v1.schema.json) defines the required
 `assertions` and `policies` arrays (never null). Assertions contain the complete
 immutable publisher revision, keyed by exact definition address, so no source is

@@ -166,6 +166,10 @@ impl Assessments {
         Self::decode_inner(bytes, false)
     }
 
+    /// Decode and validate `library/lifecycle.json`, refusing oversized inputs, empty or over-limit
+    /// counts, invalid or duplicate assertions, orphaned or duplicate policies, and (unless the
+    /// caller already verified canonical pretty-printed bytes against `MAX_BYTES`) over-limit
+    /// canonical re-encoding.
     fn decode_inner(bytes: &[u8], check_canonical_size: bool) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("Project lifecycle data exceeds 4 MiB".into());

@@ -744,7 +744,7 @@ pub struct PcbApp {
     /// Why the last command failed, until the next one runs.
     message: Option<String>,
     /// Advisory from the last completed canvas placement, separate from errors and tool state.
-    placement_notice: Option<(u64, String)>,
+    placement_notice: Option<(u64, ViewId, String)>,
     /// The revision an edit left a named net without any label or power symbol, and the
     /// warning to show for it while that revision is current. See [`PcbApp::note_net_names_lost`].
     net_warning: Option<(u64, String)>,
@@ -1190,7 +1190,8 @@ impl PcbApp {
                 if !findings.is_empty()
                     && let Some(project) = self.session.project()
                 {
-                    self.placement_notice = Some((self.session.revision(), project_lifecycle::placement_notice(project, &findings)));
+                    let notice = project_lifecycle::placement_notice(project, &findings);
+                    self.placement_notice = Some((self.session.revision(), self.views.active.id(), notice));
                 }
             })
         } else {
@@ -2622,9 +2623,12 @@ impl PcbApp {
     /// PCB views report their active tool/layer and explicitly label a hidden active layer.
     /// A mirrored board keeps its orientation label alongside action hints and errors.
     fn status(&mut self, ui: &mut Ui) {
-        // Any other schematic tool retires a placement advisory, including tools that a canvas
-        // drag starts, so ending that tool without an edit does not bring the advisory back.
-        if self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { component: None, .. })) {
+        // Any other schematic tool in the owning view retires a placement advisory, including
+        // tools that a canvas drag starts, so ending that tool without an edit does not bring
+        // the advisory back.
+        if self.placement_notice.as_ref().is_some_and(|(_, view, _)| *view == self.views.active.id())
+            && self.views.active.schematic.tool.as_ref().is_some_and(|tool| !matches!(tool, Tool::PlaceSymbol { component: None, .. }))
+        {
             self.placement_notice = None;
         }
         let name = self.session.project().map_or("No project open", |p| p.name.as_str()).to_owned();
@@ -2763,8 +2767,9 @@ impl PcbApp {
                 // tool, paste or file job needs the bar, and beside the hint of a selection made
                 // before the placement (any later selection clears it through `select`).
                 let mut placement_notice = (!self.home && self.views.active.workspace == Workspace::Schematic)
-                    .then(|| self.placement_notice.as_ref().filter(|(rev, _)| *rev == self.session.revision()).map(|(_, notice)| notice.as_str()))
-                    .flatten();
+                    .then(|| self.placement_notice.as_ref().filter(|(rev, _, _)| *rev == self.session.revision()))
+                    .flatten()
+                    .map(|(_, _, notice)| notice.as_str());
                 if let Some(message) = message {
                     // A refused driving dimension can still be added as a reference. The button goes
                     // first so a long refusal truncates instead of pushing it out of the row.
