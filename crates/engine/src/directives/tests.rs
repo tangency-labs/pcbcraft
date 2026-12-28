@@ -351,12 +351,25 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
 /// an exact fit that saves and reopens cleanly.
 #[test]
 fn topology_edit_that_flags_directive_review_checks_storage_limits_before_publication() {
+    check_split_storage_limits(true, false);
+}
+
+/// Without a board, the split grows the registry inside `project.json` even when the directive
+/// already needs review and its serialized size does not change.
+#[test]
+fn split_of_already_flagged_net_checks_embedded_registry_before_publication() {
+    check_split_storage_limits(false, true);
+}
+
+/// Split a promoted four-pin chain. Measure the actual growth before padding the project to
+/// check atomic refusal for cut and delete-wire, and exact-fit save/reopen for cut.
+fn check_split_storage_limits(create_board: bool, topology_changed: bool) {
     use crate::{
         persistence::MAX_DOCUMENT_BYTES,
         schematic::{GRID_NM, fields::Field},
     };
     let mut session = Session::default();
-    session.apply("project.new", &json!({"create_board":true})).unwrap();
+    session.apply("project.new", &json!({"create_board":create_board})).unwrap();
     let mut pins = Vec::new();
     for index in 0..4 {
         edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":index as i64 * 25_400_000,"y_nm":0}));
@@ -371,10 +384,10 @@ fn topology_edit_that_flags_directive_review_checks_storage_limits_before_public
     let directive = Directive {
         id: Uuid::from_u128(42),
         net,
-        topology_changed: false,
+        topology_changed,
         entries: vec![Entry::Rule { property: Property::ClearanceNm, value_nm: 150_000, priority: 1 }],
     };
-    set(&mut session, vec![directive.clone()]).unwrap();
+    set(&mut session, vec![directive]).unwrap();
 
     let spacing = 12 * GRID_NM;
     for index in 0..MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) {
@@ -388,10 +401,20 @@ fn topology_edit_that_flags_directive_review_checks_storage_limits_before_public
         }
     }
     let base_len = encode_documents(Arc::new(base.clone())).unwrap()[ENTRY_POINT].len();
-    let mut flagged = base.clone();
-    Arc::make_mut(&mut flagged.schematic_directives)[0].topology_changed = true;
-    let flag_delta = encode_documents(Arc::new(flagged)).unwrap()[ENTRY_POINT].len() - base_len;
-    assert!(flag_delta > 1);
+    let cut = |s: &mut Session| {
+        let params = json!({"items":{"symbols":[],"wires":[middle]},"expected_revision":s.revision()});
+        s.execute(crate::clipboard::CUT, &params)
+    };
+    let mut probe = Session::default();
+    probe.open_snapshot(Arc::new(base.clone()));
+    cut(&mut probe).unwrap();
+    let split = probe.snapshot().unwrap();
+    assert_eq!(split.net_registry.records.len(), base.net_registry.records.len() + 1);
+    if topology_changed {
+        assert_eq!(split.schematic_directives(), base.schematic_directives());
+    }
+    let growth = encode_documents(split).unwrap()[ENTRY_POINT].len() - base_len;
+    assert!(growth > 1);
 
     let pad = |target: usize| {
         let mut project = base.clone();
@@ -408,14 +431,12 @@ fn topology_edit_that_flags_directive_review_checks_storage_limits_before_public
         project
     };
 
-    // One byte shy of MAX_DOCUMENT_BYTES: pre-reconciliation geometry preflight passes, but
-    // flipping topology_changed = true overflows project.json and must be refused atomically.
+    // The old registry and directives fit, but the reconciled project would overflow.
     let mut over_session = Session::default();
     let over = Arc::new(pad(MAX_DOCUMENT_BYTES - 1));
     over_session.open_snapshot(over.clone());
     let rev = over_session.revision();
-    let cut_params = json!({"items":{"symbols":[],"wires":[middle]},"expected_revision":rev});
-    let cut_err = over_session.execute(crate::clipboard::CUT, &cut_params).unwrap_err();
+    let cut_err = cut(&mut over_session).unwrap_err();
     assert!(matches!(&cut_err, CommandError::InvalidParams(msg) if msg.contains("size limit")), "{cut_err:?}");
     assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
     assert_eq!(over_session.revision(), rev);
@@ -424,14 +445,14 @@ fn topology_edit_that_flags_directive_review_checks_storage_limits_before_public
     assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
     assert_eq!(over_session.revision(), rev);
 
-    // Exact headroom for the reconciled topology_changed field succeeds and saves cleanly.
+    // Exact headroom for the reconciled project succeeds and saves cleanly.
     let mut fit_session = Session::default();
-    fit_session.open_snapshot(Arc::new(pad(MAX_DOCUMENT_BYTES - flag_delta)));
-    let fit_rev = fit_session.revision();
-    fit_session.execute(crate::clipboard::CUT, &json!({"items":{"symbols":[],"wires":[middle]},"expected_revision":fit_rev})).unwrap();
+    fit_session.open_snapshot(Arc::new(pad(MAX_DOCUMENT_BYTES - growth)));
+    cut(&mut fit_session).unwrap();
     assert!(fit_session.project().unwrap().schematic_directives()[0].topology_changed);
     let saved = encode_documents(fit_session.snapshot().unwrap()).unwrap();
     assert_eq!(saved[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES);
     let reopened = decode_documents(&saved).unwrap();
     assert!(reopened.schematic_directives()[0].topology_changed);
+    assert_eq!(reopened.net_registry.records.len(), base.net_registry.records.len() + 1);
 }

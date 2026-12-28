@@ -13656,12 +13656,14 @@ impl Session {
                 || relations && project.board.relations.is_some())
     }
 
-    /// Whether `schematic_directives` changed to a nonempty list and therefore needs the native
-    /// folder and `project.json` byte-size preflight before publication. Net reconciliation can
-    /// flip `topology_changed` on retained directives, adding bytes after geometry preflight.
+    /// Recheck native document and folder limits when directives or their registry change.
+    /// Reconciliation can add a review flag or grow the registry after geometry preflight,
+    /// even if a previous split already flagged the directive.
     fn needs_directives_size_check(source: Option<&Project>, project: &Project) -> bool {
         !project.schematic_directives.is_empty()
-            && source.is_none_or(|previous| !Arc::ptr_eq(&previous.schematic_directives, &project.schematic_directives))
+            && source.is_none_or(|old| {
+                !Arc::ptr_eq(&old.schematic_directives, &project.schematic_directives) || !Arc::ptr_eq(&old.net_registry, &project.net_registry)
+            })
     }
 
     /// Copper, package maps, test-point marks and (when finalized) relations can exhaust the
