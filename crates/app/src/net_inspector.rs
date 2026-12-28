@@ -13,7 +13,7 @@ pub(crate) use board::BoardAction;
 #[cfg(not(target_arch = "wasm32"))]
 mod folds;
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use folds::Section;
+pub(crate) use folds::{Row, Section};
 
 #[derive(Debug)]
 pub(super) struct NetInspector {

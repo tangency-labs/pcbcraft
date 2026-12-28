@@ -468,6 +468,34 @@ fn the_search_command_decides_the_rows_the_fold_command_reaches() {
     assert!(h.query_all_by_label(&format!("Expand {net}")).next().is_some(), "the card shows the net folded");
 }
 
+/// The listed rows are bounded by the bytes the reply encodes for them, escapes and the
+/// separating comma included, not by the length of the names. A row that the bytes left do
+/// not cover is counted as omitted, and so is every row after it, also a short one, so the
+/// list stays the top of the card. The 64-row limit of a window holds with bytes to spare.
+#[test]
+fn listed_rows_are_bounded_by_their_encoded_bytes() {
+    use crate::net_inspector::{Row, Section};
+    use crate::window_commands::net_inspector_row_entries;
+    let named = |net| Row { section: Section::Connected, net, open: true, folded: false };
+    let escaped = "A\"B\\C\u{1}";
+    let entry = json!({"section": "connected", "net": escaped, "open": true, "folded": false});
+    let bytes = entry.to_string().len() + 1;
+    assert!(entry.to_string().contains(r#"A\"B\\C\u0001"#), "the reply escapes the name: {entry}");
+    assert!(bytes > json!({"section": "connected", "net": "A_B_C_", "open": true, "folded": false}).to_string().len() + 1);
+
+    let mut budget = bytes;
+    let (listed, omitted) = net_inspector_row_entries(&mut [named(escaped), named("B")].into_iter(), &mut budget);
+    assert_eq!((listed, omitted, budget), (vec![entry], 1, 0), "the bytes cover the escaped row and nothing after it");
+
+    let mut budget = bytes - 1;
+    let (listed, omitted) = net_inspector_row_entries(&mut [named(escaped), named("B"), named("C")].into_iter(), &mut budget);
+    assert_eq!((listed, omitted, budget), (Vec::new(), 3, bytes - 1), "a row left out leaves out the short rows after it too");
+
+    let mut budget = usize::MAX;
+    let (listed, omitted) = net_inspector_row_entries(&mut std::iter::repeat_n(named("N"), 70), &mut budget);
+    assert_eq!((listed.len(), omitted), (64, 6));
+}
+
 /// Inspection lists at most 64 folding rows of a window and counts the rest, so a sheet with
 /// many nets cannot make the reply grow without bound. The command still reaches a shown row
 /// past that limit.

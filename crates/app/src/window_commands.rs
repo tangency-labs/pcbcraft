@@ -6,10 +6,10 @@
 use egui::Context;
 
 use crate::PcbApp;
-#[cfg(all(test, not(target_arch = "wasm32")))]
-pub(super) use live::fit_counterpart_reports;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use live::{fit_optional_detail, net_inspector_row_entries, net_inspector_rows};
 
 /// A contextual panel that a window shows or hides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2987,39 +2987,85 @@ mod live {
     /// The most Net Inspector rows `inspect_editor` lists for one window.
     const NET_INSPECTOR_ROW_LIMIT: usize = 64;
 
-    /// The folding rows `host`'s schematic Net Inspector shows, top to bottom, as
-    /// `{section, net, open, folded}` entries, and how many more it shows past
-    /// [`NET_INSPECTOR_ROW_LIMIT`]. A window that shows no such rows has none. The rows are those
-    /// of the project as it is now, also when the card has not drawn since an edit.
-    fn net_inspector_rows(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
-        let Some((nets, project)) = app.net_inspector_rows_shown(host).ok().and_then(|()| app.host_net_inspector(host).zip(app.host_sheet(host)))
-        else {
-            return (Vec::new(), 0);
-        };
-        nets.with_rows(&project, |rows| {
-            let listed = (&mut *rows)
-                .take(NET_INSPECTOR_ROW_LIMIT)
-                .map(|row| json!({"section": row.section.name(), "net": row.net, "open": row.open, "folded": row.folded}))
-                .collect();
-            (listed, rows.count())
-        })
+    /// The share of one editor reply that the Net Inspector rows of all windows may take
+    /// together, in encoded bytes. A shown net name has no small upper bound, so a row count
+    /// alone does not bound the reply.
+    const NET_INSPECTOR_ROW_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
+
+    /// List `rows`, one window's folding rows top to bottom, as `{section, net, open, folded}`
+    /// entries, and count the rows left out. A row is listed while its window has fewer than
+    /// [`NET_INSPECTOR_ROW_LIMIT`] and `budget` covers the entry as the reply encodes it, with
+    /// its escapes and its separating comma; `budget` then goes down by those bytes. From the
+    /// first row left out every later row is counted too, so the list is always the top of
+    /// the card.
+    pub(crate) fn net_inspector_row_entries(
+        rows: &mut dyn Iterator<Item = crate::net_inspector::Row<'_>>,
+        budget: &mut usize,
+    ) -> (Vec<Value>, usize) {
+        let mut listed = Vec::new();
+        let mut omitted = 0;
+        for row in rows {
+            if omitted == 0 && listed.len() < NET_INSPECTOR_ROW_LIMIT {
+                let entry = json!({"section": row.section.name(), "net": row.net, "open": row.open, "folded": row.folded});
+                let bytes = entry.to_string().len() + 1;
+                if bytes <= *budget {
+                    *budget -= bytes;
+                    listed.push(entry);
+                    continue;
+                }
+            }
+            omitted += 1;
+        }
+        (listed, omitted)
+    }
+
+    /// For every window in ID order, the folding rows its schematic Net Inspector shows and how
+    /// many more it shows than are listed. The windows share `budget` encoded bytes: a window
+    /// lists rows from what the windows before it left. A window that shows no such rows has
+    /// none. The rows are those of the project as it is now, also when the card has not drawn
+    /// since an edit.
+    pub(crate) fn net_inspector_rows(app: &PcbApp, mut budget: usize) -> Vec<(Vec<Value>, usize)> {
+        app.views
+            .hosts
+            .keys()
+            .map(|host| {
+                let shown = app.net_inspector_rows_shown(*host).ok().and_then(|()| app.host_net_inspector(*host).zip(app.host_sheet(*host)));
+                shown.map_or_else(Default::default, |(nets, project)| nets.with_rows(&project, |rows| net_inspector_row_entries(rows, &mut budget)))
+            })
+            .collect()
     }
 
     /// The share of one editor reply that all views' counterpart reports may take together.
     const COUNTERPART_REPORT_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
 
-    /// Leave the counterpart reports out of an editor reply that does not fit its live reply
-    /// frame with them, so optional detail never costs the editor state, a window command's
-    /// acknowledgement or a pin remap preview. A reply that carries no report is not measured.
-    pub(crate) fn fit_counterpart_reports(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
+    /// Leave optional detail out of an editor reply that does not fit its live reply frame with
+    /// it, so that detail never costs the editor state, a window command's acknowledgement or a
+    /// pin remap preview. The counterpart reports go first. If the reply still does not fit, the
+    /// Net Inspector rows go too, and each window counts the rows it listed as omitted. A reply
+    /// that carries neither is not measured.
+    pub(crate) fn fit_optional_detail(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
         let reported = |view: &Value| view.get("inspection_counterparts").is_some_and(|report| !report.is_null());
-        if !inspection["views"].as_array().is_some_and(|views| views.iter().any(reported)) || fits(inspection) {
+        let lists = |window: &Value| window["net_inspector_rows"].as_array().is_some_and(|rows| !rows.is_empty());
+        let reports = inspection["views"].as_array().is_some_and(|views| views.iter().any(reported));
+        let rows = inspection["windows"].as_array().is_some_and(|windows| windows.iter().any(lists));
+        if !(reports || rows) || fits(inspection) {
             return;
         }
-        for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
-            if let Some(report) = view.get_mut("inspection_counterparts") {
-                *report = Value::Null;
+        if reports {
+            for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(report) = view.get_mut("inspection_counterparts") {
+                    *report = Value::Null;
+                }
             }
+            if !rows || fits(inspection) {
+                return;
+            }
+        }
+        for window in inspection.get_mut("windows").and_then(Value::as_array_mut).into_iter().flatten() {
+            let listed = window["net_inspector_rows"].as_array().map_or(0, Vec::len);
+            let omitted = window["net_inspector_rows_omitted"].as_u64().unwrap_or(0);
+            window["net_inspector_rows"] = json!([]);
+            window["net_inspector_rows_omitted"] = json!(omitted.saturating_add(u64::try_from(listed).unwrap_or(u64::MAX)));
         }
     }
 
@@ -3040,12 +3086,13 @@ mod live {
             Some((document, _)) => Some(app.pin_remap_dialog_report(*document)),
             None => app.dialog_report(),
         };
+        let mut net_rows = net_inspector_rows(app, NET_INSPECTOR_ROW_BYTES).into_iter();
         let windows: Vec<Value> = app
             .views
             .hosts
             .iter()
             .map(|(id, host)| {
-                let (net_inspector_rows, net_inspector_rows_omitted) = net_inspector_rows(app, *id);
+                let (net_inspector_rows, net_inspector_rows_omitted) = net_rows.next().unwrap_or_default();
                 let panels = app.host_panels(*id);
                 let (browser_nodes, browser_nodes_omitted) = browser_nodes(app, *id);
                 json!({
@@ -3224,7 +3271,7 @@ mod live {
         {
             inspection["dialog"] = Value::Null;
         }
-        fit_counterpart_reports(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
+        fit_optional_detail(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
         inspection
     }
 
