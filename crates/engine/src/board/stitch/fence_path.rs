@@ -300,6 +300,25 @@ fn other_chord_parameter(radial: XY, direction: XY) -> f64 {
     -2.0 * dot as f64 / direction.dot(direction)
 }
 
+/// Exact integer squared-distance residual `|point - center|² - |start - center|²`.
+fn circle_residual(point: Point, arc: ArcGeometry) -> i128 {
+    let (cx, cy) = arc.center();
+    let (cx, cy) = (cx as i128, cy as i128);
+    let sq = |p: Point| {
+        let x = i128::from(p.x_nm) - cx;
+        let y = i128::from(p.y_nm) - cy;
+        x * x + y * y
+    };
+    sq(point) - sq(arc.start_point())
+}
+
+/// Stable roots of `a * t² + 2 * b * t + c = 0` for `a > 0` and `disc = b² - a * c >= 0`.
+fn quad_roots(a: f64, b: f64, c: f64, disc: f64) -> (f64, f64) {
+    let s = disc.sqrt();
+    let q = if b >= 0.0 { -(b + s) } else { -(b - s) };
+    if q == 0.0 { (0.0, 0.0) } else { (q / a, c / q) }
+}
+
 /// Return whether a straight leg (`joint..line_other`) and an adjacent circular arc sharing
 /// `joint` have any intersection or contact beyond that shared endpoint.
 fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) -> bool {
@@ -343,14 +362,24 @@ fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) 
     if joint_on_circle(joint, arc) {
         return intersects(other_chord_parameter(p0, d));
     }
-    let t_closest = -p0.dot(d) / len2;
-    let closest = p0.plus(d.times(t_closest));
-    let h = closest.norm();
-    if h > radius + JOIN_EPSILON_NM {
-        return false;
+    let (cx_i, cy_i) = (cx as i128, cy as i128);
+    let p0x = i128::from(joint.x_nm) - cx_i;
+    let p0y = i128::from(joint.y_nm) - cy_i;
+    let dx = i128::from(line_other.x_nm) - i128::from(joint.x_nm);
+    let dy = i128::from(line_other.y_nm) - i128::from(joint.y_nm);
+    let a_i = dx * dx + dy * dy;
+    let b_i = p0x * dx + p0y * dy;
+    let c_i = circle_residual(joint, arc);
+    let (a_f, b_f, c_f) = (a_i as f64, b_i as f64, c_i as f64);
+    let disc = match (b_i.checked_mul(b_i), a_i.checked_mul(c_i)) {
+        (Some(bb), Some(ac)) => bb.checked_sub(ac).map_or(b_f * b_f - a_f * c_f, |v| v as f64),
+        _ => b_f * b_f - a_f * c_f,
+    };
+    if disc < 0.0 {
+        return intersects(-b_f / a_f);
     }
-    let half_chord = ((radius - h).max(0.0) * (radius + h)).sqrt() / len2.sqrt();
-    intersects(t_closest - half_chord) || intersects(t_closest + half_chord)
+    let (t1, t2) = quad_roots(a_f, b_f, c_f, disc);
+    intersects(t1) || intersects(t2)
 }
 
 /// Return whether two consecutive circular arcs sharing `joint` (`a -> joint -> b`) overlap,
@@ -421,15 +450,45 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
         return away_from_joint(other) && on_both(other);
     }
 
-    let (c_small, r_small, r_large, delta_small) = if ra <= rb { (ca, ra, rb, delta) } else { (cb, rb, ra, XY(-delta.0, -delta.1)) };
-    let x = if dist_c >= r_small {
-        ((dist_c - r_large) * (dist_c + r_large) + r_small * r_small) / (2.0 * dist_c)
-    } else {
-        (dist_c + (r_small - r_large) * r_sum / dist_c) / 2.0
+    let (acx_i, acy_i) = (acx as i128, acy as i128);
+    let (bcx_i, bcy_i) = (bcx as i128, bcy as i128);
+    let dx = bcx_i - acx_i;
+    let dy = bcy_i - acy_i;
+    let d2_i = dx * dx + dy * dy;
+    let pax = i128::from(joint.x_nm) - acx_i;
+    let pay = i128::from(joint.y_nm) - acy_i;
+    let ea = circle_residual(joint, a);
+    let eb = circle_residual(joint, b);
+    let de = eb - ea;
+    let pa_dot_d = pax * dx + pay * dy;
+    let b_i = -pax * dy + pay * dx;
+    let d2_f = d2_i as f64;
+    let b_f = b_i as f64;
+    let alpha = de as f64 / (2.0 * d2_f);
+    let c_num_i = d2_i
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(ea))
+        .and_then(|t1| de.checked_mul(4).and_then(|v| v.checked_mul(pa_dot_d)).and_then(|t2| t1.checked_add(t2)))
+        .and_then(|t12| de.checked_mul(de).and_then(|t3| t12.checked_add(t3)));
+    let c_f = c_num_i.map_or_else(
+        || ea as f64 + alpha * (2.0 * pa_dot_d as f64 + de as f64 / 2.0),
+        |c_num| c_num as f64 / (4.0 * d2_f),
+    );
+    let disc = match (b_i.checked_mul(b_i).and_then(|bb| bb.checked_mul(4)), c_num_i) {
+        (Some(bb4), Some(c_num)) => bb4.checked_sub(c_num).map_or(b_f * b_f - d2_f * c_f, |v| v as f64 / 4.0),
+        _ => b_f * b_f - d2_f * c_f,
     };
-    let y = ((r_small - x).max(0.0) * (r_small + x).max(0.0)).sqrt();
-    let unit = delta_small.times(1.0 / dist_c);
-    if y <= JOIN_EPSILON_NM {
+    let perp = delta.right();
+    if disc >= 0.0 {
+        let (beta1, beta2) = quad_roots(d2_f, b_f, c_f, disc);
+        let base = joint_xy.plus(delta.times(alpha));
+        let p1 = base.plus(perp.times(beta1));
+        let p2 = base.plus(perp.times(beta2));
+        if (on_both(p1) && away_from_joint(p1)) || (on_both(p2) && away_from_joint(p2)) {
+            return true;
+        }
+    }
+    if disc < 0.0 || disc.sqrt() / dist_c <= JOIN_EPSILON_NM {
         let theta_ab = delta.angle();
         let theta_ba = XY(-delta.0, -delta.1).angle();
         for (ta, tb, gap) in [
@@ -445,14 +504,8 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
                 }
             }
         }
-        return false;
     }
-
-    let perp = unit.right().times(y);
-    let mid = c_small.plus(unit.times(x));
-    let p1 = mid.plus(perp);
-    let p2 = mid.minus(perp);
-    (on_both(p1) && away_from_joint(p1)) || (on_both(p2) && away_from_joint(p2))
+    false
 }
 
 /// Closed centerline contact between two consecutive boundary legs (`prev -> next`), permitting

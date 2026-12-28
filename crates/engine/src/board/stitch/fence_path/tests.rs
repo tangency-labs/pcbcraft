@@ -417,6 +417,29 @@ fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<
     assert!(run(outer_sides(&rev_unequal_a, &rev_unequal_b, &canceled)).is_err());
     assert!(run(align_pair_legs(&rev_unequal_a, &rev_unequal_b, &canceled)).is_err());
 
+    // Sub-ulp off-circle joint (|J|² = R² - 9, so hypot(J) rounds to R in f64): both a tangent
+    // line and a reversed equal-radius arc still intersect 3 nm beyond J on the sweep(s).
+    let sub_ulp_r = 450_000_005;
+    let sub_ulp_j = (450_000_004, 30_000);
+    let sub_ulp_d = (-30_000, 450_000_004);
+    let sub_ulp_arc = make_arc((0, 0), (0, sub_ulp_r), sub_ulp_j, Direction::Counterclockwise)?;
+    let sub_ulp_line = line(sub_ulp_j, (sub_ulp_j.0 + sub_ulp_d.0, sub_ulp_j.1 + sub_ulp_d.1));
+    assert!(adjacent_touches(sub_ulp_arc, sub_ulp_line));
+    assert!(adjacent_touches(sub_ulp_line.reversed(), sub_ulp_arc.reversed()));
+    let sub_ulp_line_a = [sub_ulp_arc, sub_ulp_line];
+    let sub_ulp_line_b = [line((0, 490_000_005), (410_000_005, 530_000_005))];
+    assert!(run(outer_sides(&sub_ulp_line_a, &sub_ulp_line_b, &canceled)).is_err());
+    assert!(run(outer_sides(&reverse_chain(&sub_ulp_line_a), &reverse_chain(&sub_ulp_line_b), &canceled)).is_err());
+
+    let sub_ulp_c2 = (2 * sub_ulp_j.0, 2 * sub_ulp_j.1);
+    let sub_ulp_arc2 = make_arc(sub_ulp_c2, (sub_ulp_c2.0, sub_ulp_c2.1 + sub_ulp_r), sub_ulp_j, Direction::Clockwise)?.reversed();
+    assert!(adjacent_touches(sub_ulp_arc, sub_ulp_arc2));
+    assert!(adjacent_touches(sub_ulp_arc2.reversed(), sub_ulp_arc.reversed()));
+    let sub_ulp_arc_a = [sub_ulp_arc, sub_ulp_arc2];
+    let sub_ulp_arc_b = [line((0, 490_000_005), (sub_ulp_c2.0, 490_000_005))];
+    assert!(run(outer_sides(&sub_ulp_arc_a, &sub_ulp_arc_b, &canceled)).is_err());
+    assert!(run(outer_sides(&reverse_chain(&sub_ulp_arc_a), &reverse_chain(&sub_ulp_arc_b), &canceled)).is_err());
+
     // Closing link recrossing an adjacent arc at the end joint (`j == i + 1`).
     let end_link_a = [
         line((10_000_000, 4_000_000), (3_000_000, 4_000_000)),
