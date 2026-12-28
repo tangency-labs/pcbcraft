@@ -2879,6 +2879,7 @@ mod tests {
         wait_for_enclosure(h.state_mut(), &ctx);
         assert!(h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure.is_none());
         assert!(h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_some());
+        wait_for_preview(&mut h);
 
         // When the stalled OS read eventually returns bytes, it exits without entering decode and is reaped.
         release_tx.send(()).unwrap();

@@ -3440,11 +3440,25 @@ mod copper_tests {
                 session
                     .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()}))
                     .unwrap();
+                let project = session.project().unwrap();
+                let board = project.board_view(project.board_target().unwrap()).unwrap();
+                let outline_layer = board.layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
                 let points = [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]
                     .into_iter()
                     .map(|[x_nm, y_nm]| json!({"x_nm": x_nm, "y_nm": y_nm}))
                     .collect::<Vec<_>>();
-                session.apply("pcb.set_board_outline", &json!({"points": points, "expected_revision": session.revision()})).unwrap();
+                session
+                    .apply(
+                        pcbcraft_engine::ADD_DRAWING,
+                        &json!({
+                            "layer": outline_layer,
+                            "points": points,
+                            "closed": true,
+                            "stroke_nm": 250_000,
+                            "expected_revision": session.revision(),
+                        }),
+                    )
+                    .unwrap();
             }
             h.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Here).unwrap();
             let view = h.state().views.active.id();
