@@ -1124,10 +1124,16 @@ proportional set size of the browser and all its child processes, read from
 until its report arrives: the lowest value up to the page's request for the
 board (memory from the previous step is still being freed), the peak and the
 difference. A reading counts for the
-baseline only when it ended before that request. With no reading up to the
-request, the baseline and the difference are null. A reading is unknown, not a
-lower number, when a process of the browser is still there and its memory
-cannot be read (a sandboxed Chrome can refuse it); the summary then shows n/a.
+baseline only when it ended before that request. A reading is unknown, not a
+lower number, when a process of the browser is still there and its memory or
+its parent cannot be read (a sandboxed Chrome can refuse it). Unknown readings
+are left out: the baseline and the peak come from the known readings only, so
+a peak can miss memory that an unknown reading would have shown. Each phase
+records `pss_samples` and `unknown_pss_samples`; trust its memory values only
+when the second is zero. A value is null when no known reading applies to it,
+and the difference is null when the baseline or the peak is. The summary
+shows n/a for a value only when no trial of that board, limit and phase has
+it.
 It is recorded on Linux only. The summary table gives the median and the range
 of each value; the raw trials stay in the JSON report.
 

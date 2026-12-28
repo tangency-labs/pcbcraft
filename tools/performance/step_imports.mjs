@@ -318,7 +318,11 @@ export async function treePssMb(root, proc = '/proc') {
         const parents = new Map();
         for (const entry of await readdir(proc)) {
             if (!/^\d+$/.test(entry)) continue;
-            const stat = await readFile(`${proc}/${entry}/stat`, 'utf8').catch(() => null);
+            // Only a process that has exited may be left out: any other may belong to the tree.
+            const stat = await readFile(`${proc}/${entry}/stat`, 'utf8').catch(error => {
+                if (error.code === 'ENOENT' || error.code === 'ESRCH') return null;
+                throw error;
+            });
             if (stat) parents.set(Number(entry), Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]));
         }
         const tree = [root];
@@ -530,7 +534,8 @@ export class Editor {
         const frames = summarize(frameIntervals(state.frames, request, report.at));
         return {...report, at: undefined, click_to_request_ms: clicked == null ? null : request - clicked, orbit,
             frames: frames?.n ?? 0, frame_p95_ms: frames?.p95 ?? null, frame_max_ms: frames?.max ?? null,
-            baseline_pss_mb: baseline, peak_pss_mb: peak, added_pss_mb: peak === null || baseline === null ? null : peak - baseline};
+            baseline_pss_mb: baseline, peak_pss_mb: peak, added_pss_mb: peak === null || baseline === null ? null : peak - baseline,
+            pss_samples: samples.length, unknown_pss_samples: samples.length - known.length};
     }
 }
 

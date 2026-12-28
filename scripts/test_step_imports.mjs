@@ -214,6 +214,7 @@ test('memory sampling covers the action that starts a build and always stops', a
     assert.equal(events[0], 'sample');
     assert.ok(events.indexOf('action') > 0, events.join());
     assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb, result.click_to_request_ms], [80, 300, 220, 6]);
+    assert.ok(result.pss_samples >= 3 && result.unknown_pss_samples === 0, JSON.stringify(result));
     assert.deepEqual([result.populated_ms, result.frames, result.orbit], [30, 2, true]);
     const stopped = async () => {
         const count = events.filter(event => event === 'sample').length;
@@ -253,6 +254,8 @@ test('memory read only after the request gives a peak but no baseline', async ()
         return 4;
     }, {orbit: true});
     assert.deepEqual([result.baseline_pss_mb, result.peak_pss_mb, result.added_pss_mb], [null, 120, null]);
+    // The unknown readings are counted, so a peak that may miss some is not taken for a complete one.
+    assert.ok(result.unknown_pss_samples >= 2 && result.unknown_pss_samples < result.pss_samples, JSON.stringify(result));
 });
 
 test('a memory read still running at the request is not part of the baseline', async () => {
@@ -303,6 +306,11 @@ test('process memory is unknown when a live process cannot be read', async t => 
     await mkdir(path.join(proc, '14', 'smaps_rollup'));
     assert.equal(await treePssMb(10, proc), null);
     assert.equal(await treePssMb(10, path.join(proc, 'missing')), null);
+    // The same holds for a process whose parent cannot be read: it may belong to the tree.
+    await rm(path.join(proc, '14'), {recursive: true});
+    assert.equal(await treePssMb(10, proc), 3.5);
+    await mkdir(path.join(proc, '15', 'stat'), {recursive: true});
+    assert.equal(await treePssMb(10, proc), null);
 
     // Trials without memory keep their timings, and the table says n/a.
     const rows = summary([trial(2, 1, {cold: load(2, {peak_pss_mb: null, added_pss_mb: null})})]);
