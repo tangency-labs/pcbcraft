@@ -807,6 +807,13 @@ impl PcbApp {
         self.windows.panels.retain(|host, _| self.views.hosts.contains_key(host));
     }
 
+    /// `host`'s own Browser, whether or not the host is bound. A host that has not been drawn
+    /// yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_browser(&self, host: HostId) -> Option<&crate::project_browser::ProjectBrowser> {
+        if host == self.views.host { Some(&self.browser) } else { self.windows.panels.get(&host).map(|panels| &panels.browser) }
+    }
+
     /// Exchange only this host's panels; project, files, dialogs and services stay shared.
     #[cfg(not(target_arch = "wasm32"))]
     fn swap_editor_panels(&mut self, host: HostId) {

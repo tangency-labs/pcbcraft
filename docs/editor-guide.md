@@ -1021,7 +1021,10 @@ connected to a pad or set the active layer. The **Layers** panel also controls v
 
 Use the workspace picker to switch editors or select an open view in the title bar.
 Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
-Each tree remembers which branches you expanded. The chevron at the right of the
+Each tree remembers which branches you expanded. A live MCP client reads the
+folding rows a window's Browser shows in `inspect_editor` as `browser_nodes`, and
+expands or folds one with `window.set_browser_node`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). The chevron at the right of the
 Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the

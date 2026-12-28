@@ -55,6 +55,8 @@ pub(super) mod board_views;
 mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
+mod browser_folds;
+#[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
 // Command search runs through the live MCP dispatcher, which the browser build has not.
 #[cfg(not(target_arch = "wasm32"))]
