@@ -471,7 +471,7 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
                 if let Some(max_bodies) = limits.max_bodies
                     && item_parent.len() > max_bodies
                 {
-                    return Err(GeometryError::new(ErrorCode::ModelUnreadable, format!("the file has more than {max_bodies} bodies")));
+                    return Err(GeometryError::new(ErrorCode::ModelUnreadable, format!("the file has more than {max_bodies} candidate bodies")));
                 }
             }
         }
@@ -498,14 +498,14 @@ pub(crate) fn read_bounded(text: &str, limits: StepReadLimits, cancelled: &dyn F
         let mut pre_expansion = Expansion::new(&structure, &candidate_of, work_limit);
         let pre_cost = pre_expansion.total().map_err(unreadable)?;
         if pre_cost.placements > placement_limit {
-            return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+            return Err(unreadable(format!("the assembly has more than {placement_limit} candidate body placements")));
         }
         if pre_cost.work > work_limit {
             return Err(unreadable(format!("the assembly takes more than {work_limit} steps to expand")));
         }
         let unplaced = unplaced_bodies(&structure, &pre_expansion, &candidate_items, item_parent.len());
         if pre_cost.placements.saturating_add(unplaced) > placement_limit {
-            return Err(unreadable(format!("the assembly places more than {placement_limit} bodies")));
+            return Err(unreadable(format!("the assembly has more than {placement_limit} candidate body placements")));
         }
         if cancelled() {
             return Ok(None);

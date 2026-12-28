@@ -304,8 +304,8 @@ document edits, undo/redo and layer toggles keep the reference and any pending
 import. Restoring a version of the same project counts as an edit while the
 pane still targets the same board and that board exists. **Clear STEP**, switching
 or removing the target board, leaving and reopening 3D, or opening another
-project removes the reference and cancels any pending import. Only one STEP preview worker runs at a time; wait for an open file picker
-to close or a cancelling worker to exit before starting another preview. Cancelled background
+project removes the reference and cancels any pending import. Only one STEP preview decode runs at a time; wait for an open file picker
+to close or a cancelling decode worker to exit before starting another preview. If a cancelled worker is still in filesystem I/O (not yet decoding), it is atomically prevented from entering decoding and moved to a bounded stalled-read pool (at most 4 threads) so another pane can preview an unrelated file; once 4 abandoned reads remain stalled in the OS, new previews are refused until one ends. Cancelled background
 threads stop between 64 KiB file read chunks, between bodies or occurrences,
 and in 1,024-triangle validation batches (an active STEP parse,
 per-body B-rep decode, or per-body tessellation call finishes before the thread
@@ -313,8 +313,11 @@ exits). The reference is not saved, linked, or included in electrical data,
 fabrication or export. This is a visual reference, not a clearance check or
 face mating tool. It fades with the rest of the assembly while a net is
 highlighted. Live MCP clients use `app.preview_step` with an absolute path and
-`app.clear_step`. Match `render.step_reference.request_id` in the preview reply
-and `inspect_editor` before using the result; a changed or missing ID means
+`app.clear_step`. `app.preview_step` returns a top-level `step_reference`
+acknowledgment (`view`, `request_id`, `pending: true`), even with `inspect: false`
+or when an oversized editor inspection is omitted (`inspection_omitted: true`);
+match that `request_id` against the view's `render.step_reference.request_id`
+in `inspect_editor` before using the result. A changed or missing ID means
 that request no longer owns the pane's result. See [live commands](mcp.md).
 
 The preview reads boundary solids and surface models from AP203, AP214 or AP242

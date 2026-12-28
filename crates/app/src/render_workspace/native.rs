@@ -708,6 +708,12 @@ struct PreviewJob {
     progress: Progress,
 }
 
+/// Maximum number of cancelled STEP file-read threads allowed to remain blocked in OS I/O
+/// while another pane previews an unrelated file. Matches `project_files::abandon::MAX_STALLED`.
+/// Abandoned readers never enter STEP decoding or tessellation if OS I/O later returns.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_STALLED_STEP_READS: usize = 4;
+
 /// Serialize mesh generation and initial shader compilation across panes. Closing a pane
 /// discards its result and does not queue more workers behind the abandoned computation.
 #[derive(Default)]
@@ -720,13 +726,17 @@ pub(crate) struct Worker {
     #[cfg(not(target_arch = "wasm32"))]
     enclosure: Option<enclosure::Job>,
     #[cfg(not(target_arch = "wasm32"))]
+    stalled_enclosure_reads: Vec<std::thread::JoinHandle<()>>,
+    #[cfg(not(target_arch = "wasm32"))]
     picker_open: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.cancel_enclosure();
+        if let Some(job) = &self.enclosure {
+            job.cancel();
+        }
     }
 }
 
@@ -748,32 +758,63 @@ impl Worker {
             #[cfg(not(target_arch = "wasm32"))]
             enclosure: None,
             #[cfg(not(target_arch = "wasm32"))]
+            stalled_enclosure_reads: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
             picker_open: Arc::default(),
         }
     }
 
-    /// True while the STEP slot is occupied (including a result awaiting collection) or the picker is open.
+    /// Reap any abandoned STEP file-read threads that have now exited.
     #[cfg(not(target_arch = "wasm32"))]
-    fn enclosure_busy(&self) -> bool {
-        self.enclosure.is_some() || self.picker_open.load(Ordering::Acquire)
+    fn reap_stalled_enclosure_reads(&mut self) -> bool {
+        let before = self.stalled_enclosure_reads.len();
+        self.stalled_enclosure_reads.retain(|worker| !worker.is_finished());
+        self.stalled_enclosure_reads.len() != before
     }
 
-    /// The in-flight STEP preview whose result is still wanted. Cancelled workers remain in
-    /// `self.enclosure` until exit so `enclosure_busy` bounds concurrent STEP import resources.
+    /// True once the bounded pool of abandoned STEP file-read threads is full.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enclosure_stalled_full(&self) -> bool {
+        self.stalled_enclosure_reads.len() >= MAX_STALLED_STEP_READS
+    }
+
+    /// True while the STEP slot is occupied (including a result awaiting collection), the picker
+    /// is open, or the bounded stalled-read pool is full.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn enclosure_busy(&self) -> bool {
+        self.enclosure.is_some() || self.picker_open.load(Ordering::Acquire) || self.enclosure_stalled_full()
+    }
+
+    /// The in-flight STEP preview whose result is still wanted. Cancelled decode workers remain in
+    /// `self.enclosure` until exit so `enclosure_busy` bounds concurrent STEP decode/tessellation
+    /// resources; cancelled file-read workers move to `stalled_enclosure_reads` (up to
+    /// `MAX_STALLED_STEP_READS`) after atomically blocking them from entering decoding.
     #[cfg(not(target_arch = "wasm32"))]
     fn active_enclosure(&self) -> Option<&enclosure::Job> {
         self.enclosure.as_ref().filter(|job| !job.is_cancelled())
     }
 
-    /// Only poll_enclosure releases the slot, after the worker finishes.
+    /// Cancel the tracked STEP worker. If it is still in filesystem I/O and the stalled-read pool
+    /// has headroom, atomically block it from ever entering STEP decoding and release the active
+    /// slot immediately so another pane can preview an unrelated file. Decode/tessellation workers
+    /// stay in `self.enclosure` until exit.
     #[cfg(not(target_arch = "wasm32"))]
     fn cancel_enclosure(&mut self) {
-        if let Some(job) = &self.enclosure {
-            job.cancel();
+        self.reap_stalled_enclosure_reads();
+        let Some(job) = &self.enclosure else { return };
+        job.cancel();
+        let abandon = self.stalled_enclosure_reads.len() < MAX_STALLED_STEP_READS && job.try_abandon_read();
+        if abandon
+            && let Some(job) = self.enclosure.take()
+            && !job.worker.is_finished()
+        {
+            self.stalled_enclosure_reads.push(job.worker);
         }
     }
 
-    /// Cancel the active STEP preview job if it belongs to `view`, keeping the slot until exit.
+    /// Cancel the active STEP preview job if it belongs to `view`, immediately releasing a
+    /// stalled filesystem reader into `stalled_enclosure_reads` while holding decode workers until
+    /// exit.
     #[cfg(not(target_arch = "wasm32"))]
     fn cancel_enclosure_for_view(&mut self, view: ViewId) {
         if self.enclosure.as_ref().is_some_and(|job| job.request.view == view) {
@@ -1265,9 +1306,10 @@ impl PcbApp {
                 .is_some_and(|state| state.enclosure_request(request.view).as_ref() == Some(request))
     }
 
-    /// Cancel any invalidated STEP preview and release the worker slot once its thread exits.
-    /// Cancelled results are discarded; rejection and cancellation leave any existing reference
-    /// intact.
+    /// Cancel any invalidated STEP preview, reap finished stalled file readers, and release the
+    /// worker slot once its thread exits (or immediately when a cancelled reader moves into the
+    /// bounded stalled-read pool). Cancelled results are discarded; rejection and cancellation
+    /// leave any existing reference intact.
     #[cfg(not(target_arch = "wasm32"))]
     fn poll_enclosure(&mut self, ctx: &Context) {
         // A hidden pane may survive a project replacement without drawing a frame.
@@ -1276,18 +1318,33 @@ impl PcbApp {
                 state.sync_opening(&self.session);
             }
         }
-        let Some(job) = &self.render_worker.enclosure else { return };
+        let reaped = self.render_worker.reap_stalled_enclosure_reads();
+        let Some(job) = &self.render_worker.enclosure else {
+            if reaped {
+                self.repaint_editors(ctx);
+            }
+            if self.render_worker.enclosure_stalled_full() {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+            return;
+        };
         let current = !job.is_cancelled() && self.enclosure_job_current(&job.request);
         let newly_cancelled = !current && !job.is_cancelled();
-        if newly_cancelled {
-            job.cancel();
+        if newly_cancelled || job.is_cancelled() {
+            // Releases the active slot immediately if the worker is still in filesystem I/O and
+            // the stalled-read pool has room (including after a stalled read was just reaped).
+            self.render_worker.cancel_enclosure();
         }
+        let Some(job) = &self.render_worker.enclosure else {
+            self.repaint_editors(ctx);
+            return;
+        };
         if !job.worker.is_finished() {
             // The completion repaint can arrive before the worker returns. Never join on the UI thread.
             if !self.render_worker.picker_open.load(Ordering::Acquire) {
                 ctx.request_repaint_after(Duration::from_millis(40));
             }
-            if newly_cancelled {
+            if newly_cancelled || reaped {
                 self.repaint_editors(ctx);
             }
             return;
@@ -1310,12 +1367,13 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
-    /// Start a temporary STEP reference in 3D pane `view` for the ribbon and `app.preview_step`.
-    /// `path` replaces only the OS file picker; reading, checks and adoption are the same. A
-    /// refusal keeps the shown reference unless the project or board it belongs to is gone. A
-    /// failed import is reported in the pane and keeps any reference already shown.
+    /// Start a temporary STEP reference in 3D pane `view` for the ribbon and `app.preview_step`,
+    /// returning the process-local request ID of the started import job. `path` replaces only the
+    /// OS file picker; reading, checks and adoption are the same. A refusal keeps the shown
+    /// reference unless the project or board it belongs to is gone. A failed import is reported in
+    /// the pane and keeps any reference already shown.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn preview_step(&mut self, ctx: &Context, view: ViewId, path: Option<std::path::PathBuf>, y_up: bool) -> Result<(), String> {
+    pub(crate) fn preview_step(&mut self, ctx: &Context, view: ViewId, path: Option<std::path::PathBuf>, y_up: bool) -> Result<u64, String> {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before previewing a STEP file.".into());
         }
@@ -1334,9 +1392,15 @@ impl PcbApp {
         }
         if let Some(job) = &self.render_worker.enclosure {
             if job.is_cancelled() {
+                if self.render_worker.enclosure_stalled_full() && job.is_reading() {
+                    return Err("Too many earlier STEP file reads are still stalled. Wait for one to finish before starting another.".into());
+                }
                 return Err("The previous STEP preview is still stopping. Wait for it to finish before starting another.".into());
             }
             return Err("Another STEP preview is still loading. Wait for it, or clear it in its pane.".into());
+        }
+        if self.render_worker.enclosure_stalled_full() {
+            return Err("Too many earlier STEP file reads are still stalled. Wait for one to finish before starting another.".into());
         }
         let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
         let request = state
@@ -1345,11 +1409,12 @@ impl PcbApp {
             .ok_or("The 3D preview is not ready. Wait for the board to appear in this pane.")?;
         let placement = StepPlacement { y_up, ..StepPlacement::default() };
         let job = enclosure::Job::start(ctx, host, request, placement, path, Arc::clone(&self.render_worker.picker_open))?;
+        let request_id = job.id;
         state.enclosure_error = None;
         state.enclosure_result_id = None;
         self.render_worker.enclosure = Some(job);
         self.repaint_editors(ctx);
-        Ok(())
+        Ok(request_id)
     }
 
     /// Remove the temporary STEP reference and its last error from 3D pane `view` and cancel its
@@ -1607,7 +1672,8 @@ impl PcbApp {
         }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(action) = enclosure_action {
-            let result = if action == 2 { self.clear_step(ui.ctx(), id) } else { self.preview_step(ui.ctx(), id, None, action == 1) };
+            let result =
+                if action == 2 { self.clear_step(ui.ctx(), id) } else { self.preview_step(ui.ctx(), id, None, action == 1).map(|_| ()) };
             if let Err(error) = result
                 && let Some(state) = self.views.view_mut(id).and_then(|view| view.render.as_mut())
             {
@@ -2751,6 +2817,131 @@ mod tests {
         assert!(h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_some());
     }
 
+    /// Clearing a STEP import stalled in filesystem I/O abandons that read into the bounded
+    /// stalled-read pool so another pane can preview an unrelated file immediately, while
+    /// blocking the abandoned thread from entering STEP decoding if OS I/O later returns.
+    /// Once `MAX_STALLED_STEP_READS` reads remain stalled, further imports are refused until one
+    /// finishes and is reaped.
+    #[test]
+    fn step_enclosure_abandons_stalled_read_for_other_pane_and_bounds_pool() {
+        let mut h = harness();
+        h.state_mut().run("project.new", &json!({"create_board": true}));
+        let session = &mut h.state_mut().session;
+        session.apply("pcb.initialize_board_setup", &json!({"copper_layers": 2, "expected_revision": session.revision()})).unwrap();
+        outline(session, [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]);
+        let ctx = h.ctx.clone();
+        h.state_mut().place_render(&ctx, Placement::Here).unwrap();
+        let pane_a = h.state().views.active.id();
+        wait_for_preview(&mut h);
+        h.state_mut().place_render(&ctx, Placement::Beside).unwrap();
+        let pane_b = h.state().views.active.id();
+        assert_ne!(pane_a, pane_b);
+        wait_for_preview(&mut h);
+        let host = h.state().views.host;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path_b = dir.path().join("ref_b.step");
+        let body_b = pcbcraft_geometry::Body::cuboid("RefB", [10_000_000, 0, 0], [8_000_000; 3]).unwrap();
+        let bytes_b = pcbcraft_geometry::write_step("RefB", &[body_b]).unwrap();
+        std::fs::write(&path_b, &bytes_b).unwrap();
+
+        let req_a = h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure_request(pane_a).unwrap();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let entered_decode = Arc::new(AtomicBool::new(false));
+        let entered_decode_w = Arc::clone(&entered_decode);
+        let stalled_bytes = bytes_b.clone();
+        h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with_reader(
+            &ctx,
+            host,
+            req_a.clone(),
+            move |_| {
+                started_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(Some(stalled_bytes))
+            },
+            move |_, _| {
+                entered_decode_w.store(true, Ordering::SeqCst);
+                Ok(None)
+            },
+        ));
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While active, another pane cannot start a concurrent STEP preview.
+        let refused = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(refused.contains("still loading"), "{refused}");
+
+        // Clearing pane A abandons the stalled read immediately and frees pane B to import.
+        h.state_mut().clear_step(&ctx, pane_a).unwrap();
+        assert!(!h.state().render_worker.enclosure_busy());
+        assert_eq!(h.state().render_worker.stalled_enclosure_reads.len(), 1);
+        h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+        assert!(h.state().views.view(pane_a).unwrap().render.as_ref().unwrap().enclosure.is_none());
+        assert!(h.state().views.view(pane_b).unwrap().render.as_ref().unwrap().enclosure.is_some());
+
+        // When the stalled OS read eventually returns bytes, it exits without entering decode and is reaped.
+        release_tx.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.state().render_worker.stalled_enclosure_reads.is_empty() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "finished stalled read was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!entered_decode.load(Ordering::SeqCst), "abandoned read must never enter STEP decoding");
+
+        // Abandoning MAX_STALLED_STEP_READS reads fills the bounded pool and refuses further previews.
+        let mut releasers = Vec::with_capacity(MAX_STALLED_STEP_READS);
+        for _ in 0..MAX_STALLED_STEP_READS {
+            let (tx, rx) = mpsc::channel();
+            let (rel_tx, rel_rx) = mpsc::channel();
+            let entered = Arc::clone(&entered_decode);
+            h.state_mut().render_worker.enclosure = Some(enclosure::Job::start_with_reader(
+                &ctx,
+                host,
+                req_a.clone(),
+                move |_| {
+                    tx.send(()).unwrap();
+                    let _ = rel_rx.recv_timeout(Duration::from_secs(10));
+                    Ok(Some(Vec::new()))
+                },
+                move |_, _| {
+                    entered.store(true, Ordering::SeqCst);
+                    Ok(None)
+                },
+            ));
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            h.state_mut().clear_step(&ctx, pane_a).unwrap();
+            releasers.push(rel_tx);
+        }
+        assert_eq!(h.state().render_worker.stalled_enclosure_reads.len(), MAX_STALLED_STEP_READS);
+        assert!(h.state().render_worker.enclosure_busy());
+        let full = h.state_mut().preview_step(&ctx, pane_b, Some(path_b.clone()), false).unwrap_err();
+        assert!(full.contains("Too many earlier STEP file reads are still stalled"), "{full}");
+
+        // Releasing one stalled read frees room for pane B to preview again.
+        releasers.remove(0).send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.state().render_worker.enclosure_stalled_full() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "released stalled read was not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        h.state_mut().preview_step(&ctx, pane_b, Some(path_b), false).unwrap();
+        wait_for_enclosure(h.state_mut(), &ctx);
+
+        for rel in releasers {
+            let _ = rel.send(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !h.state().render_worker.stalled_enclosure_reads.is_empty() {
+            h.state_mut().poll_enclosure(&ctx);
+            assert!(Instant::now() < deadline, "remaining stalled reads were not reaped");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!entered_decode.load(Ordering::SeqCst));
+    }
+
     /// Clear STEP is enabled during a pending initial import and cancels it immediately.
     #[test]
     fn clear_step_button_cancels_pending_initial_import() {
@@ -2838,9 +3029,10 @@ mod tests {
             assert!(h.state_mut().run_window_command(&ctx, command, &params).is_err(), "{command} {params}");
         }
 
-        h.state_mut().run_window_command(&ctx, "app.preview_step", &load).unwrap();
+        let ack = h.state_mut().run_window_command_result(&ctx, "app.preview_step", &load).unwrap().unwrap();
         assert_eq!(reference(&h)["pending"], true);
         let first = reference(&h)["request_id"].as_u64().unwrap();
+        assert_eq!(ack, json!({"step_reference": {"view": view, "request_id": first, "pending": true}}));
         let loaded = settle(&mut h);
         assert_eq!(loaded["request_id"], first);
         assert!(loaded["error"].is_null(), "{loaded}");

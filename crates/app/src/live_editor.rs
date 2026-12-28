@@ -180,10 +180,14 @@ impl Editor for LiveEditor<'_> {
     /// a handler's refusal reads as unavailable.
     /// The browser lists no window commands and refuses one by id as unavailable.
     fn run_window_command(&mut self, id: &str, params: &Value) -> Result<(), Failure> {
+        self.run_window_command_result(id, params).map(|_| ())
+    }
+
+    fn run_window_command_result(&mut self, id: &str, params: &Value) -> Result<Option<Value>, Failure> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             crate::window_commands::check_command(id, params)?;
-            self.app.run_window_command(self.ctx, id, params).map_err(Failure::from)
+            self.app.run_window_command_result(self.ctx, id, params).map_err(Failure::from)
         }
         #[cfg(target_arch = "wasm32")]
         {

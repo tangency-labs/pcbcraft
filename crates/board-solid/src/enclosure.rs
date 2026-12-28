@@ -75,7 +75,15 @@ fn preview_with_limits(
     let limits = StepReadLimits { max_bodies: Some(max_bodies), max_placements: Some(max_bodies) };
     let body_limit_message = format!("STEP preview supports at most {max_bodies} bodies or occurrences.");
     let Some(read) = read_step_bounded(bytes, limits, cancelled).map_err(|error| {
-        if error.message().contains(&format!("more than {max_bodies} bodies")) { body_limit_message.clone() } else { error.to_string() }
+        let message = error.message();
+        if message.contains(&format!("more than {max_bodies} bodies"))
+            || message.contains(&format!("more than {max_bodies} candidate bodies"))
+            || message.contains(&format!("more than {max_bodies} candidate body placements"))
+        {
+            body_limit_message.clone()
+        } else {
+            error.to_string()
+        }
     })?
     else {
         return Ok(None);

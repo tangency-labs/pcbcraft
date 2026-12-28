@@ -3419,6 +3419,135 @@ mod copper_tests {
         }
     }
 
+    /// `app.preview_step` returns its top-level `step_reference` acknowledgment over the live
+    /// loopback socket with `inspect: false` and when a full editor inspection exceeds
+    /// `MAX_REPLY_BYTES`, with and without wire timing.
+    #[test]
+    fn preview_step_keeps_start_ack_on_live_socket_for_compact_and_oversized_replies() {
+        use craft_control::loopback::Connection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enclosure.step");
+        let body = pcbcraft_geometry::Body::cuboid("Enclosure", [0, 0, 0], [10_000_000, 10_000_000, 5_000_000]).unwrap();
+        std::fs::write(&path, pcbcraft_geometry::write_step("Enclosure", &[body]).unwrap()).unwrap();
+
+        let make_ready_render_app = || {
+            let mut h = crate::tests::harness();
+            let ctx = h.ctx.clone();
+            {
+                let session = &mut h.state_mut().session;
+                session.apply("project.new", &json!({"create_board": true})).unwrap();
+                session
+                    .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()}))
+                    .unwrap();
+                let points = [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]
+                    .into_iter()
+                    .map(|[x_nm, y_nm]| json!({"x_nm": x_nm, "y_nm": y_nm}))
+                    .collect::<Vec<_>>();
+                session.apply("pcb.set_board_outline", &json!({"points": points, "expected_revision": session.revision()})).unwrap();
+            }
+            h.state_mut().place_render(&ctx, crate::editor_layout::Placement::Here).unwrap();
+            let view = h.state().views.active.id();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while h.state().views.view(view).and_then(|v| v.render.as_ref()).is_none_or(|state| state.mesh.is_none()) {
+                assert!(Instant::now() < deadline, "3D render preview did not become ready");
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            h.state_mut().live_control = Some(LiveControl::start(&ctx).unwrap());
+            (h, ctx, view.0)
+        };
+
+        // 1. inspect: false returns top-level step_reference matching inspect_editor.
+        {
+            let (mut h, ctx, view) = make_ready_render_app();
+            let timeout = Duration::from_secs(10);
+            let body = json!({
+                "method": "engine.execute",
+                "params": {"command": "app.preview_step", "inspect": false, "params": {"view": view, "path": path}},
+            });
+            let (port, token) = {
+                let live = h.state().live_control.as_ref().unwrap();
+                (live.port, live.token.clone())
+            };
+            let mut peer = Connection::connect(port, &token, body, timeout).unwrap();
+            let request = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+            let before = h.state().session.revision();
+            let result = request.dispatch(h.state_mut(), &ctx).unwrap();
+            request.answer(Ok(result));
+            let reply = peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+            assert_eq!(reply["result"]["revision"], before);
+            assert_eq!(reply["result"]["step_reference"]["view"], view);
+            assert_eq!(reply["result"]["step_reference"]["pending"], true);
+            let request_id = reply["result"]["step_reference"]["request_id"].as_u64().unwrap();
+            assert!(reply["result"].get("views").is_none());
+
+            let inspection = crate::window_commands::inspect_editor(h.state());
+            let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
+            assert_eq!(entry["render"]["step_reference"]["request_id"], request_id);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let inspection = crate::window_commands::inspect_editor(h.state());
+                let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
+                if entry["render"]["step_reference"]["pending"] == false {
+                    assert_eq!(entry["render"]["step_reference"]["request_id"], request_id);
+                    break;
+                }
+                assert!(Instant::now() < deadline, "STEP preview did not settle");
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        // 2. inspect: true with an oversized editor inspection compacts to revision + step_reference + inspection_omitted.
+        for timed in [false, true] {
+            let (mut h, ctx, view) = make_ready_render_app();
+            let timeout = Duration::from_secs(10);
+            let mut body = json!({
+                "method": "engine.execute",
+                "params": {"command": "app.preview_step", "params": {"view": view, "path": path}},
+            });
+            if timed {
+                body[WIRE_TIMING_KEY] = true.into();
+            }
+            let (port, token) = {
+                let live = h.state().live_control.as_ref().unwrap();
+                (live.port, live.token.clone())
+            };
+            let mut peer = Connection::connect(port, &token, body, timeout).unwrap();
+            let request = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+            let before = h.state().session.revision();
+            let mut result = request.dispatch(h.state_mut(), &ctx).unwrap();
+            let ack = result["step_reference"].clone();
+            assert_eq!(ack["view"], view);
+            assert_eq!(ack["pending"], true);
+            assert!(ack["request_id"].is_u64());
+            assert!(result["views"].is_array());
+            result["padding"] = Value::String("x".repeat(pcbcraft_mcp::live::MAX_REPLY_BYTES));
+            request.answer(Ok(result));
+            let reply = peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+            assert_eq!(reply["result"]["revision"], before);
+            assert_eq!(reply["result"]["step_reference"], ack);
+            assert_eq!(reply["result"]["inspection_omitted"], true);
+            assert!(reply["result"].get("views").is_none());
+            assert!(reply["result"].get("padding").is_none());
+            assert_eq!(reply.get(WIRE_TIMING_KEY).is_some(), timed);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let inspection = crate::window_commands::inspect_editor(h.state());
+                let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
+                if entry["render"]["step_reference"]["pending"] == false {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "STEP preview did not settle");
+                h.step();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
     /// Existing commands provide a board and front copper for top-side pads. The layer
     /// catalog is sorted by ID, so its first copper layer can be the back.
     fn fixture() -> (PcbApp, egui::Context, Value) {

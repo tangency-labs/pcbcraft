@@ -9,12 +9,24 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
         mpsc,
     },
 };
 
 pub(super) type ResultPreview = Result<Option<Arc<Preview>>, String>;
+
+/// Lifecycle phases that separate OS picker / filesystem I/O from STEP decode and tessellation.
+/// A cancelled worker still in `PHASE_READING` can be atomically transitioned to
+/// `PHASE_ABANDONED_READ` so the editor can free its active slot for another pane while
+/// guaranteeing that the stalled thread can never enter `preview_cancellable` if I/O returns.
+const PHASE_PICKING: u8 = 0;
+const PHASE_READING: u8 = 1;
+const PHASE_DECODING: u8 = 2;
+const PHASE_ABANDONED_READ: u8 = 3;
+
+const READING_MESSAGE: &str = "Reading STEP file…";
+const DECODING_MESSAGE: &str = "Decoding and tessellating STEP…";
 
 pub(super) struct Job {
     pub(super) id: u64,
@@ -23,6 +35,7 @@ pub(super) struct Job {
     pub(super) receiver: mpsc::Receiver<ResultPreview>,
     pub(super) progress: Progress,
     pub(super) cancel: Arc<AtomicBool>,
+    phase: Arc<AtomicU8>,
 }
 
 /// Clears `picker_open` as soon as the OS file picker closes, even on unwind.
@@ -39,7 +52,7 @@ impl Job {
     /// between bodies/occurrences, or 1,024-triangle validation batches; an active STEP parse,
     /// per-body B-rep decode, or per-body tessellation call completes before the thread exits).
     pub(super) fn cancel(&self) {
-        self.cancel.store(true, Ordering::Release);
+        self.cancel.store(true, Ordering::SeqCst);
     }
 
     /// True once cancellation has been requested and any result from this worker will be discarded.
@@ -47,9 +60,23 @@ impl Job {
         self.cancel.load(Ordering::Acquire)
     }
 
+    /// True while this worker is still in filesystem metadata/open/read I/O (`PHASE_READING`).
+    pub(super) fn is_reading(&self) -> bool {
+        self.phase.load(Ordering::Acquire) == PHASE_READING
+    }
+
+    /// If this cancelled worker is still in filesystem I/O (`PHASE_READING`), atomically mark it
+    /// `PHASE_ABANDONED_READ` so it can never enter STEP decoding or tessellation if OS I/O
+    /// returns. Returns `false` if the worker is still in the OS file picker or has already
+    /// entered decoding (where it must keep holding the single compute slot until exit).
+    pub(super) fn try_abandon_read(&self) -> bool {
+        self.phase.compare_exchange(PHASE_READING, PHASE_ABANDONED_READ, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+    }
+
     /// Read `path`, or the file chosen in one OS picker when it is `None`, and return a result to
     /// the captured view without touching the project. `picker_open` is true while the OS modal
-    /// file dialog is open; the worker slot itself stays occupied until the thread exits.
+    /// file dialog is open; once the worker enters STEP decoding, the worker slot stays occupied
+    /// until the thread exits.
     pub(super) fn start(
         ctx: &egui::Context,
         host: HostId,
@@ -58,17 +85,19 @@ impl Job {
         path: Option<PathBuf>,
         picker_open: Arc<AtomicBool>,
     ) -> Result<Self, String> {
-        const READING: &str = "Reading and tessellating STEP…";
         let picking = path.is_none();
-        let progress = Progress::new(ctx, host, if picking { "Choose a STEP enclosure…" } else { READING });
+        let progress = Progress::new(ctx, host, if picking { "Choose a STEP enclosure…" } else { READING_MESSAGE });
+        let phase = Arc::new(AtomicU8::new(if picking { PHASE_PICKING } else { PHASE_READING }));
+        let worker_phase = Arc::clone(&phase);
         // Capture the guard before spawning so a failed spawn also releases the picker.
         let picker = picking.then(|| {
             picker_open.store(true, Ordering::Release);
             PickerGuard(picker_open)
         });
-        Self::spawn(
+        Self::spawn_with_phase(
             request,
             progress,
+            phase,
             move |worker_cancel, background| {
                 let path = path.or_else(|| {
                     let _guard = picker;
@@ -80,20 +109,41 @@ impl Job {
                 if worker_cancel.load(Ordering::Acquire) {
                     return Ok(None);
                 }
-                background.report(READING);
-                let Some(bytes) = read_file(&path, &worker_cancel)? else {
-                    return Ok(None);
-                };
-                preview_cancellable(&bytes, placement, &|| worker_cancel.load(Ordering::Acquire)).map(|value| value.map(Arc::new))
+                if picking {
+                    worker_phase.store(PHASE_READING, Ordering::SeqCst);
+                    if worker_cancel.load(Ordering::SeqCst) {
+                        return Ok(None);
+                    }
+                    background.report(READING_MESSAGE);
+                }
+                run_read_then_decode(
+                    &worker_cancel,
+                    &worker_phase,
+                    background,
+                    |cancel| read_file(&path, cancel),
+                    |bytes, cancel| preview_cancellable(bytes, placement, &|| cancel.load(Ordering::Acquire)).map(|value| value.map(Arc::new)),
+                )
             },
             Progress::repaint,
         )
     }
 
     /// Notification can run before the thread returns. Keep the handle independently of the result.
+    /// Jobs created directly through `spawn` start in `PHASE_DECODING` so their compute slot stays
+    /// held until the thread exits.
     pub(super) fn spawn(
         request: EnclosureRequest,
         progress: Progress,
+        load: impl FnOnce(Arc<AtomicBool>, &Progress) -> ResultPreview + Send + 'static,
+        notify: impl FnOnce(&Progress) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::spawn_with_phase(request, progress, Arc::new(AtomicU8::new(PHASE_DECODING)), load, notify)
+    }
+
+    fn spawn_with_phase(
+        request: EnclosureRequest,
+        progress: Progress,
+        phase: Arc<AtomicU8>,
         load: impl FnOnce(Arc<AtomicBool>, &Progress) -> ResultPreview + Send + 'static,
         notify: impl FnOnce(&Progress) + Send + 'static,
     ) -> Result<Self, String> {
@@ -115,7 +165,7 @@ impl Job {
                 notify(&background);
             })
             .map_err(|error| format!("Could not start a STEP preview. {error}"))?;
-        Ok(Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), request, worker, receiver, progress, cancel })
+        Ok(Self { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), request, worker, receiver, progress, cancel, phase })
     }
 
     /// Spawn a background enclosure job with a custom loader, bypassing only the OS file picker.
@@ -126,9 +176,53 @@ impl Job {
         request: EnclosureRequest,
         loader: impl FnOnce(Arc<AtomicBool>) -> ResultPreview + Send + 'static,
     ) -> Self {
-        let progress = Progress::new(ctx, host, "Reading and tessellating STEP…");
+        let progress = Progress::new(ctx, host, DECODING_MESSAGE);
         Self::spawn(request, progress, move |cancel, _| loader(cancel), Progress::repaint).unwrap()
     }
+
+    /// Spawn a job starting in `PHASE_READING` with custom read and decode stages, exercising
+    /// the exact `PHASE_READING -> PHASE_DECODING` gate used by [`Self::start`].
+    #[cfg(test)]
+    pub(super) fn start_with_reader(
+        ctx: &egui::Context,
+        host: HostId,
+        request: EnclosureRequest,
+        read: impl FnOnce(&AtomicBool) -> Result<Option<Vec<u8>>, String> + Send + 'static,
+        decode: impl FnOnce(&[u8], &AtomicBool) -> ResultPreview + Send + 'static,
+    ) -> Self {
+        let progress = Progress::new(ctx, host, READING_MESSAGE);
+        let phase = Arc::new(AtomicU8::new(PHASE_READING));
+        let worker_phase = Arc::clone(&phase);
+        Self::spawn_with_phase(
+            request,
+            progress,
+            phase,
+            move |cancel, background| run_read_then_decode(&cancel, &worker_phase, background, read, decode),
+            Progress::repaint,
+        )
+        .unwrap()
+    }
+}
+
+/// Gate entry into STEP decoding behind `PHASE_READING -> PHASE_DECODING`: if the UI thread
+/// already abandoned a stalled read, drop the bytes immediately without calling `decode`.
+fn run_read_then_decode(
+    cancel: &AtomicBool,
+    phase: &AtomicU8,
+    background: &Progress,
+    read: impl FnOnce(&AtomicBool) -> Result<Option<Vec<u8>>, String>,
+    decode: impl FnOnce(&[u8], &AtomicBool) -> ResultPreview,
+) -> ResultPreview {
+    let Some(bytes) = read(cancel)? else {
+        return Ok(None);
+    };
+    if cancel.load(Ordering::SeqCst)
+        || phase.compare_exchange(PHASE_READING, PHASE_DECODING, Ordering::SeqCst, Ordering::SeqCst).is_err()
+    {
+        return Ok(None);
+    }
+    background.report(DECODING_MESSAGE);
+    decode(&bytes, cancel)
 }
 
 /// Bound the selected file by type, actual bytes read, and cancellation between chunks.

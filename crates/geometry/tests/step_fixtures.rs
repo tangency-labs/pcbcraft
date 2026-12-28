@@ -647,7 +647,7 @@ fn unplaced_bodies_count_in_pre_decode_placement_budget() {
     );
     let error = read_step_bounded(with_unplaced.as_bytes(), limits_128, &|| false).unwrap_err();
     assert_eq!(error.code(), ErrorCode::ModelUnreadable, "{error}");
-    assert!(error.to_string().contains("the assembly places more than 128 bodies"), "{error}");
+    assert!(error.to_string().contains("the assembly has more than 128 candidate body placements"), "{error}");
 
     // With an unreadable unreached solid, decoding first would drop it into `refused` and leave
     // 128 placements; refusing at limit 128 proves the check runs before the B-rep decode loop.
@@ -657,7 +657,7 @@ fn unplaced_bodies_count_in_pre_decode_placement_budget() {
     );
     let error = read_step_bounded(with_broken_unplaced.as_bytes(), limits_128, &|| false).unwrap_err();
     assert_eq!(error.code(), ErrorCode::ModelUnreadable, "{error}");
-    assert!(error.to_string().contains("the assembly places more than 128 bodies"), "{error}");
+    assert!(error.to_string().contains("the assembly has more than 128 candidate body placements"), "{error}");
 
     let limits_129 = StepReadLimits { max_bodies: Some(128), max_placements: Some(129) };
     let read = read_step_bounded(with_broken_unplaced.as_bytes(), limits_129, &|| false).unwrap().unwrap();
