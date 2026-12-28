@@ -7964,6 +7964,11 @@ export interface CommandSignatures {
     "window": number;
   }): unknown;
   /** Window command. */
+  "window.set_catalog_collection"(options: {
+    "collection": string;
+    "window": number;
+  }): unknown;
+  /** Window command. */
   "window.set_catalog_mode"(options: {
     "mode": ("expanded" | "compact");
     "repeat"?: boolean;

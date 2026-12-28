@@ -521,6 +521,17 @@ impl PcbApp {
         if host == self.views.host { self.parts.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.parts.query()) }
     }
 
+    /// The library choice of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet shows all libraries.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_collection(&self, host: HostId) -> String {
+        if host == self.views.host {
+            self.parts.collection_key()
+        } else {
+            self.windows.panels.get(&host).map_or_else(|| "all".to_owned(), |panels| panels.parts.collection_key())
+        }
+    }
+
     /// Whether `host`'s own compact catalog shows only its header, bound or not. A host that has
     /// not been drawn yet starts with the whole catalog.
     #[cfg(not(target_arch = "wasm32"))]

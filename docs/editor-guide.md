@@ -463,6 +463,9 @@ A live MCP client reads each window's search text in `inspect_editor` as
 `catalog_query` and sets it with `window.set_catalog_query`, in either
 presentation. The command leaves the catalog as typing in **Search parts**
 does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
+It reads each window's library choice as `catalog_collection` and sets it with
+`window.set_catalog_collection`, which leaves the catalog as choosing the library
+there does.
 
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
