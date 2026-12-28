@@ -66,21 +66,13 @@ impl Repose {
         }
     }
 
-    /// Which way a hierarchical label's glyph extends from its anchor after the transform. A
-    /// horizontal mirror swaps left and right, a vertical one up and down, and a turn goes
-    /// right → up → left → down → right, as R on a symbol does.
+    /// Which way a hierarchical label's glyph extends from its anchor after the transform: the
+    /// same facing R, X and Y give a single label (`hierarchy::mirrored_orientation` for a
+    /// mirror, `hierarchy::turned_orientation`, right → up → left → down, for a turn).
     fn facing(self, facing: PinOrientation) -> PinOrientation {
-        use PinOrientation::{Down, Left, Right, Up};
-        match (self, facing) {
-            (Self::Mirror { axis: MirrorAxis::Horizontal, .. }, Right) => Left,
-            (Self::Mirror { axis: MirrorAxis::Horizontal, .. }, Left) => Right,
-            (Self::Mirror { axis: MirrorAxis::Vertical, .. }, Up) => Down,
-            (Self::Mirror { axis: MirrorAxis::Vertical, .. }, Down) => Up,
-            (Self::Mirror { .. }, unchanged) => unchanged,
-            (Self::Turn { .. }, Right) => Up,
-            (Self::Turn { .. }, Up) => Left,
-            (Self::Turn { .. }, Left) => Down,
-            (Self::Turn { .. }, Down) => Right,
+        match self {
+            Self::Mirror { axis, .. } => crate::hierarchy::mirrored_orientation(facing, axis),
+            Self::Turn { .. } => crate::hierarchy::turned_orientation(facing),
         }
     }
 

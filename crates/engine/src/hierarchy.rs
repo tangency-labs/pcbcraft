@@ -98,9 +98,59 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
+    /// The way the drawn label faces: its stored orientation, or the default for its direction.
     pub fn orientation(&self) -> schematic::PinOrientation {
-        use schematic::PinOrientation::{Left, Right};
-        self.orientation.unwrap_or(if self.direction.right() { Right } else { Left })
+        self.orientation.unwrap_or_else(|| default_orientation(self.direction))
+    }
+}
+
+/// The facing a label takes without a stored orientation: output and tri-state labels face
+/// right, all others face left.
+pub fn default_orientation(direction: Direction) -> schematic::PinOrientation {
+    if direction.right() { schematic::PinOrientation::Right } else { schematic::PinOrientation::Left }
+}
+
+/// The facing after a quarter turn counterclockwise on screen, where positive y points down:
+/// right → up → left → down → right. This matches R on symbols and net labels.
+pub fn turned_orientation(facing: schematic::PinOrientation) -> schematic::PinOrientation {
+    use schematic::PinOrientation::{Down, Left, Right, Up};
+    match facing {
+        Right => Up,
+        Up => Left,
+        Left => Down,
+        Down => Right,
+    }
+}
+
+/// The facing after a mirror. `Horizontal` (X) swaps left and right and `Vertical` (Y) swaps
+/// up and down. A facing along the mirror line, such as up under X, is unchanged.
+pub fn mirrored_orientation(facing: schematic::PinOrientation, axis: schematic::MirrorAxis) -> schematic::PinOrientation {
+    use schematic::{
+        MirrorAxis::{Horizontal, Vertical},
+        PinOrientation::{Down, Left, Right, Up},
+    };
+    match (facing, axis) {
+        (Right, Horizontal) => Left,
+        (Left, Horizontal) => Right,
+        (Up, Vertical) => Down,
+        (Down, Vertical) => Up,
+        (unchanged, _) => unchanged,
+    }
+}
+
+/// Read the optional `orientation` parameter of the add and edit label commands. Absent or null
+/// gives `None`; any other value must be `right`, `down`, `left` or `up`.
+///
+/// # Errors
+/// Returns `InvalidParams` for an unknown string or any value that isn't a string.
+fn orientation_param(params: &Value) -> Result<Option<schematic::PinOrientation>, CommandError> {
+    match params.get("orientation") {
+        None | Some(Value::Null) => Ok(None),
+        // Only plain strings: serde would also accept the tagged form `{"left": null}`.
+        Some(value) if value.is_string() => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
+        Some(_) => Err(CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
     }
 }
 
@@ -339,6 +389,28 @@ impl Project {
         self.named_graph = Arc::default();
         for sheet in Arc::make_mut(&mut self.sheets) {
             sheet.connectivity = Arc::default();
+        }
+    }
+
+    /// Where the pin with child label ID `label` of `block` lands when mirrored across the
+    /// sheet symbol: `Horizontal` (X) takes a left-edge pin to the right edge and back,
+    /// `Vertical` (Y) a top-edge pin to the bottom edge and back, each at the same offset along
+    /// the edge. Pass the result to `schematic.move_sheet_pin`, which refuses an occupied point.
+    ///
+    /// `None` when `block` has no such pin, or when the pin's edge runs across the mirror
+    /// (a top or bottom pin under X, a left or right pin under Y), which leaves it in place.
+    pub fn mirrored_sheet_pin(&self, block: &SheetSymbol, label: u64, axis: schematic::MirrorAxis) -> Option<Point> {
+        use schematic::MirrorAxis::{Horizontal, Vertical};
+        let pin = self.sheet_pins(block).find(|pin| pin.label.id == label)?;
+        let size = self.sheet_symbol_size(block);
+        let (left, top) = (block.at.x_nm, block.at.y_nm);
+        let (right, bottom) = (left.saturating_add(size.x_nm), top.saturating_add(size.y_nm));
+        match (pin.edge, axis) {
+            (PinEdge::Left, Horizontal) => Some(Point { x_nm: right, y_nm: pin.at.y_nm }),
+            (PinEdge::Right, Horizontal) => Some(Point { x_nm: left, y_nm: pin.at.y_nm }),
+            (PinEdge::Top, Vertical) => Some(Point { x_nm: pin.at.x_nm, y_nm: bottom }),
+            (PinEdge::Bottom, Vertical) => Some(Point { x_nm: pin.at.x_nm, y_nm: top }),
+            _ => None,
         }
     }
 
@@ -612,6 +684,7 @@ impl Session {
                 check_label_name(&name).map_err(CommandError::InvalidParams)?;
                 let direction: Direction = serde_json::from_value(params["direction"].clone())
                     .map_err(|_| CommandError::InvalidParams("unknown hierarchical label direction".into()))?;
+                let requested = orientation_param(params)?;
                 let existing = if id == EDIT_LABEL {
                     Some(
                         project
@@ -648,7 +721,13 @@ impl Session {
                     at: at()?,
                     slot,
                     parent_pin: explicit_pin,
-                    orientation: existing.and_then(|index| project.labels[index].orientation),
+                    // Only a facing that differs from the direction's default is stored, as
+                    // `label_pins` does, so choosing the default writes nothing to the file.
+                    // Omitted, edit keeps the stored value.
+                    orientation: match requested {
+                        Some(facing) => (facing != default_orientation(direction)).then_some(facing),
+                        None => existing.and_then(|index| project.labels[index].orientation),
+                    },
                     imported_aliases: existing.map_or_else(Vec::new, |index| project.labels[index].imported_aliases.clone()),
                 };
                 if let Some(index) = existing {

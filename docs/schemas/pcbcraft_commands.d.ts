@@ -6116,6 +6116,7 @@ export interface CommandSignatures {
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "name": string;
+    "orientation"?: ("right" | "down" | "left" | "up");
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -6620,6 +6621,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "id": string;
     "name": string;
+    "orientation"?: ("right" | "down" | "left" | "up");
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
