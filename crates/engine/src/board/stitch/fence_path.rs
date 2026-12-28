@@ -312,11 +312,14 @@ fn sweep_contains_root(arc: ArcGeometry, n: (i128, i128), h: i128, branch: i128)
     let start = radial(arc.start_point());
     let end = radial(arc.end_point());
     let squared = |(x, y): (i128, i128)| (x * x + y * y) as u128;
-    // Each factor before squaring is at most 16e18 on a ±1 m board. The square fits
-    // u128, but its product with a squared length needs both words, high word first.
+    // On a ±1 m board |v| <= 16e18 and scale <= 8e18. The square fits u128,
+    // but its product needs 192 bits. Multiply its 64-bit halves with carry and
+    // return (upper 128, lower 64) for lexicographic comparison.
     let scaled_square = |v: i128, scale: u128| {
-        let (lo, hi) = v.unsigned_abs().pow(2).widening_mul(scale);
-        (hi, lo)
+        let square = v.unsigned_abs().pow(2);
+        let low = u128::from(square as u64) * scale;
+        let high = (square >> 64) * scale + (low >> 64);
+        (high, low as u64)
     };
     let side = |ray: (i128, i128)| {
         // 2 |n|² (ray × p) = h (ray × n) + branch sqrt(4 R² |n|² - h²) (ray · n).
