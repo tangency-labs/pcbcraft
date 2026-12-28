@@ -95,31 +95,32 @@ pub(crate) fn map_chunks<T: Send>(workers: usize, total: usize, chunk_size: usiz
         std::thread::scope(|scope| {
             let next_chunk = &next_chunk;
             let run = &run;
-            let (caller_slot, helper_slots) = per_worker.split_first_mut().expect("worker_count >= 2");
-            for slot in helper_slots {
-                let spawned = spawn_scoped_worker(scope, move || {
-                    loop {
-                        let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
-                        if chunk >= num_chunks {
-                            break;
+            if let Some((caller_slot, helper_slots)) = per_worker.split_first_mut() {
+                for slot in helper_slots {
+                    let spawned = spawn_scoped_worker(scope, move || {
+                        loop {
+                            let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                            if chunk >= num_chunks {
+                                break;
+                            }
+                            let start = chunk * chunk_size;
+                            let end = (start + chunk_size).min(total);
+                            slot.push((chunk, run(start, end)));
                         }
-                        let start = chunk * chunk_size;
-                        let end = (start + chunk_size).min(total);
-                        slot.push((chunk, run(start, end)));
+                    });
+                    if spawned.is_err() {
+                        break;
                     }
-                });
-                if spawned.is_err() {
-                    break;
                 }
-            }
-            loop {
-                let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
-                if chunk >= num_chunks {
-                    break;
+                loop {
+                    let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= num_chunks {
+                        break;
+                    }
+                    let start = chunk * chunk_size;
+                    let end = (start + chunk_size).min(total);
+                    caller_slot.push((chunk, run(start, end)));
                 }
-                let start = chunk * chunk_size;
-                let end = (start + chunk_size).min(total);
-                caller_slot.push((chunk, run(start, end)));
             }
         });
         let mut all: Vec<(usize, T)> = per_worker.into_iter().flatten().collect();
@@ -157,33 +158,34 @@ pub(crate) fn fold_workers<T: Send + Default>(workers: usize, total: usize, chun
             std::thread::scope(|scope| {
                 let next_chunk = &next_chunk;
                 let run = &run;
-                let (caller_slot, helper_slots) = per_worker.split_first_mut().expect("worker_count >= 2");
-                for slot in helper_slots {
-                    let spawned = spawn_scoped_worker(scope, move || {
-                        loop {
-                            let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
-                            if chunk >= num_chunks {
-                                break;
+                if let Some((caller_slot, helper_slots)) = per_worker.split_first_mut() {
+                    for slot in helper_slots {
+                        let spawned = spawn_scoped_worker(scope, move || {
+                            loop {
+                                let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                if chunk >= num_chunks {
+                                    break;
+                                }
+                                let start = chunk * chunk_size;
+                                let end = (start + chunk_size).min(total);
+                                run(start, end, slot);
                             }
-                            let start = chunk * chunk_size;
-                            let end = (start + chunk_size).min(total);
-                            run(start, end, slot);
+                        });
+                        if spawned.is_ok() {
+                            spawned_helpers += 1;
+                        } else {
+                            break;
                         }
-                    });
-                    if spawned.is_ok() {
-                        spawned_helpers += 1;
-                    } else {
-                        break;
                     }
-                }
-                loop {
-                    let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
-                    if chunk >= num_chunks {
-                        break;
+                    loop {
+                        let chunk = next_chunk.fetch_add(1, Ordering::Relaxed);
+                        if chunk >= num_chunks {
+                            break;
+                        }
+                        let start = chunk * chunk_size;
+                        let end = (start + chunk_size).min(total);
+                        run(start, end, caller_slot);
                     }
-                    let start = chunk * chunk_size;
-                    let end = (start + chunk_size).min(total);
-                    run(start, end, caller_slot);
                 }
             });
             per_worker.truncate(1 + spawned_helpers);
