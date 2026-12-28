@@ -487,6 +487,20 @@ fn import_sheet(
             Vec::new()
         }
     };
+    // Over the wire cap the file is refused below, so the scan is skipped rather than run on it.
+    if !segments.is_empty() && segments.len() <= MAX_WIRE_PIECES {
+        // Only the authored wiring counts: the stubs of moved sheet pins are checked on their own,
+        // and a moved pin still meets its wiring where the file put it.
+        let authored = if moved.is_empty() {
+            segments.clone()
+        } else {
+            let wires = &schematic.wires[..schematic.wires.len().saturating_sub(moved.len())];
+            wiring::segments(&wires.iter().map(|w| w.points.clone()).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        let mut ports = interface_pins.clone();
+        ports.extend(moved.iter().map(|pin| pin.from));
+        refuse_unjoined_contacts(&schematic, &authored, &converted, &pins, (&ports, &interface_labels), &mut refusals)?;
+    }
     if !flags.is_empty() && segments.len() <= MAX_WIRE_PIECES {
         let interfaces = hierarchical.then_some(FlagInterfaces { pins: &interface_pins, labels: &interface_labels });
         match flags_that_join(&schematic, &flags, &segments, &converted, &pins, interfaces.as_ref())? {
@@ -1599,6 +1613,55 @@ impl<'a> LibraryPins<'a> {
             table.common.iter().chain(own.into_iter().flatten()).copied()
         })
     }
+}
+
+/// Refuse every wire end and converted pin that lies on another wire's middle without a
+/// junction dot or label there. KiCad leaves it unconnected, but a native wire joins what
+/// lands on it, so the file can't be imported exactly. Each refusal names the point; a pin
+/// also names its part. Sheet pins and hierarchical labels join anywhere, like labels.
+///
+/// # Errors
+///
+/// Fails when a placed pin lies out of range.
+fn refuse_unjoined_contacts(
+    schematic: &Schematic,
+    segments: &[wiring::Segment],
+    converted: &BTreeMap<&str, symbols::Converted>,
+    pins: &LibraryPins,
+    (interface_pins, interface_labels): (&[Point], &[(String, Point)]),
+    refusals: &mut Refusals,
+) -> Result<(), CommandError> {
+    let mm = |p: Point| format!("({} mm, {} mm)", exact_mm(p.x_nm), exact_mm(p.y_nm));
+    let mut cuts: BTreeSet<Point> = schematic.junctions.iter().map(|m| m.at).collect();
+    cuts.extend(schematic.labels.iter().map(|label| label.at));
+    cuts.extend(interface_pins.iter().copied());
+    cuts.extend(interface_labels.iter().map(|(_, at)| *at));
+    let ends: BTreeSet<Point> = segments.iter().flat_map(|(a, b)| [*a, *b]).collect();
+    for at in wiring::unjoined_contacts(segments, &ends, &cuts) {
+        refusals.add(format!("a wire ends on another wire's middle at {} without a junction dot, which KiCad leaves unconnected", mm(at)));
+    }
+    // Positions first; pins are named only for the points that are refused.
+    let placed = || schematic.symbols.iter().filter(|symbol| converted.contains_key(symbol.lib_symbol.as_str()));
+    let mut wanted: BTreeSet<Point> = BTreeSet::new();
+    for symbol in placed() {
+        wanted.extend(pins_of(symbol, pins)?.into_iter().map(|(_, at)| at));
+    }
+    let unjoined: BTreeSet<Point> = wiring::unjoined_contacts(segments, &wanted, &cuts).into_iter().collect();
+    if unjoined.is_empty() {
+        return Ok(());
+    }
+    let mut named: BTreeMap<Point, Vec<String>> = BTreeMap::new();
+    for symbol in placed() {
+        for (number, at) in pins_of(symbol, pins)?.into_iter().filter(|(_, at)| unjoined.contains(at)) {
+            named.entry(at).or_default().push(format!("{} pin {number}", symbol.reference));
+        }
+    }
+    for (at, pins) in named {
+        for pin in pins {
+            refusals.add(format!("{pin} sits on a wire's middle at {} without a junction dot, which KiCad leaves unconnected", mm(at)));
+        }
+    }
+    Ok(())
 }
 
 /// A placed symbol's pins and where KiCad connects them, from its library symbol's normal body

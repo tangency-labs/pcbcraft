@@ -566,6 +566,13 @@ What blocks and what is left out:
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
   the part and the joined pins.
+- A wire end or a pin that lies on another wire's middle with no junction dot
+  or label there. KiCad leaves it unconnected (its netlist keeps it apart and
+  its ERC flags it), while a native wire joins what lands on it. The message
+  names the point, and for a pin its part and number. Adding the dot in KiCad,
+  or moving the end, makes the file importable. Two cases still import: wires
+  that overlap along the same line, and a point where another wire on the
+  crossed wire's line also ends.
 - Bus forms with no exact native counterpart: diagonal buses, buses that
   collapse to one point, bus entries other than 2.54 mm along each axis, labels
   on a bus that aren't vector names such as `D[0..7]` (bus groups like
@@ -630,9 +637,9 @@ Wire runs with more than 64 corners, and closed loops of wire, are drawn as
 several joined native wires.
 
 After building the project, the import works out the nets the file describes,
-from its geometry alone (wire ends and pins on wires join, crossings without a
-dot don't, labels and power symbols join by name, a pin every unit shares is one
-pin) and refuses the result if the native project's connections differ. That
+from its geometry alone (wire ends join where they meet, labels and junction dots
+join anywhere on a wire, crossings without a dot don't, labels and power symbols
+join by name, a pin every unit shares is one pin) and refuses the result if the native project's connections differ. That
 check uses the same reading of the file as the import, including how a placed
 symbol's rotation and mirror move its pins (turned first, then mirrored, as the
 files observed show). The report counts wire ends that touch nothing, which is
