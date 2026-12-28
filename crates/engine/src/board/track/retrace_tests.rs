@@ -1524,7 +1524,7 @@ fn retrace_optional_step_does_not_sacrifice_preferred_width_across_zone_bridge()
             fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
         };
         assert!(joined(&s));
-        let before_drc = crate::board::drc::run(view(&s)).findings.len();
+        let before_drc = s.execute(crate::CHECK_DESIGN, &json!({"board": b})).unwrap()["design_check"]["counts"].clone();
         let history = (s.revision(), s.undo.len());
         let order = if reverse { [grow, shrink] } else { [shrink, grow] };
         let params = json!({
@@ -1559,7 +1559,7 @@ fn retrace_optional_step_does_not_sacrifice_preferred_width_across_zone_bridge()
         assert!(track(&s, grow).width_nm >= 700_000);
         assert!(track(&s, shrink).width_nm >= 700_000);
         assert!(joined(&s));
-        assert_eq!(crate::board::drc::run(view(&s)).findings.len(), before_drc);
+        assert_eq!(s.execute(crate::CHECK_DESIGN, &json!({"board": b})).unwrap()["design_check"]["counts"], before_drc);
 
         // Repeat must be a no-op.
         let repeat = preview(&mut s, &params);
