@@ -118,10 +118,10 @@ struct RequestAuthority {
 }
 
 /// Until the editor accepts a request, the socket may retire its queued body without waiting
-/// for a paint pass. Once admitted, the editor alone releases the reservation after using it.
+/// for a paint pass. Once admitted, the editor and any worker handling the body share the slot.
 enum SetupUpload {
     Queued(Value, SetupUploadPermit),
-    Admitted { _permit: SetupUploadPermit },
+    Admitted(Arc<SetupUploadPermit>),
 }
 
 // Both native endpoints share the same editor. Count one expanded request from before the
@@ -169,10 +169,10 @@ impl RequestAuthority {
         let mut upload = self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match upload.take()? {
             SetupUpload::Queued(body, permit) => {
-                *upload = Some(SetupUpload::Admitted { _permit: permit });
+                *upload = Some(SetupUpload::Admitted(Arc::new(permit)));
                 Some(body)
             }
-            admitted @ SetupUpload::Admitted { .. } => {
+            admitted @ SetupUpload::Admitted(_) => {
                 *upload = Some(admitted);
                 None
             }
@@ -188,7 +188,21 @@ impl RequestAuthority {
         drop(retired);
     }
 
-    /// Release the expanded budget after its body is dropped, before the final reply is visible.
+    /// Pin an expanded insertion's slot with the payload even if cancellation retires the
+    /// request mid-decode. Drop the worker's share before handing a normal result back.
+    fn block_worker(&self, job: pcbcraft_engine::clipboard::blocks::BlockJob) -> impl FnOnce(&AtomicBool) -> BlockOutcome + use<> {
+        let permit = match &*self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Some(SetupUpload::Admitted(permit)) => Some(Arc::clone(permit)),
+            _ => None,
+        };
+        move |cancel| {
+            let outcome = job.run_cancellable(cancel);
+            drop(permit);
+            outcome
+        }
+    }
+
+    /// Release the request's share after its body is dropped, before the final reply is visible.
     fn finish_setup_upload(&self) {
         self.setup_upload.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     }
@@ -2327,8 +2341,9 @@ impl PcbApp {
                 let worker_cancel = Arc::clone(&cancel);
                 let worker_ctx = ctx.clone();
                 let (tx, result) = mpsc::sync_channel(1);
+                let worker = request.authority.block_worker(job);
                 match thread::Builder::new().name("pcbcraft-block".to_owned()).spawn(move || {
-                    let outcome = job.run_cancellable(&worker_cancel);
+                    let outcome = worker(&worker_cancel);
                     let _ = tx.try_send(outcome);
                     worker_ctx.request_repaint();
                 }) {

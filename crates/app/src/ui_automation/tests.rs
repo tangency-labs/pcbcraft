@@ -25,7 +25,7 @@ fn ready() -> Harness<'static, PcbApp> {
 }
 
 /// Exercise the production dispatcher; production callers attach the same endpoint authority.
-fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn command(h: &mut Harness<'_, PcbApp>, id: &str, params: Value) -> Result<Value, String> {
     let ctx = h.ctx.clone();
     let result = pcbcraft_mcp::live::call_editor(
         &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
@@ -48,7 +48,7 @@ fn tick(h: &mut Harness<'_, PcbApp>) {
 }
 
 /// Stop after the bounded queue retires; an unfinished operation is a failed test.
-fn finish(h: &mut Harness<'_, PcbApp>) -> Value {
+pub(crate) fn finish(h: &mut Harness<'_, PcbApp>) -> Value {
     for _ in 0..130 {
         tick(h);
         if h.state().automation.job.is_none() && h.state().automation.release.is_none() {

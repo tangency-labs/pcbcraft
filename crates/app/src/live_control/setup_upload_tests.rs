@@ -82,6 +82,24 @@ fn large_setup_uses_existing_revision_preview_and_undo() {
     large_block_preview_and_insert(&mut app, &ctx);
 }
 
+/// Hold the real worker closure before its first cancellation check, independently of thread
+/// scheduling. Answering the cancelled request must not admit another large upload yet.
+fn cancelled_block_holds_upload(app: &PcbApp, params: &Value) {
+    let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::clipboard::blocks::INSERT,"params":params}});
+    let (mut request, reply) = Request::local(Value::Null, Instant::now() + Duration::from_secs(5), 0);
+    let permit = SetupUploadPermit::acquire().unwrap();
+    *request.authority.setup_upload.lock().unwrap() = Some(SetupUpload::Queued(body, permit));
+    request.body = request.authority.admit_setup_upload().unwrap();
+    let job = app.session.prepare_insert_block(&request.take_command_params()).unwrap();
+    let worker = request.authority.block_worker(job);
+    request.authority.cancel();
+    request.answer(Err(Failure::new(ErrorCode::Cancelled, "Cancelled block")));
+    assert_eq!(reply.try_recv().unwrap()["code"], "cancelled");
+    assert!(matches!(SetupUploadPermit::acquire(), Err(error) if error.code() == ErrorCode::Busy.as_str()));
+    assert!(worker(&AtomicBool::new(true)).unwrap().is_none());
+    drop(SetupUploadPermit::acquire().unwrap());
+}
+
 /// Even an insert larger than the authentication frame is a single revision-checked edit.
 fn large_block_preview_and_insert(app: &mut PcbApp, ctx: &egui::Context) {
     use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
@@ -90,9 +108,11 @@ fn large_block_preview_and_insert(app: &mut PcbApp, ctx: &egui::Context) {
     let capture = execute(app, ctx, CAPTURE, json!({"name":"Large","expected_revision":revision})).unwrap();
     let text = format!("{}{}", capture["block"].as_str().unwrap(), " ".repeat(craft_control::loopback::AUTH_LIMIT));
     let mut params = json!({"text":text,"expected_revision":revision,"x_nm":25_400_000,"y_nm":0,"dry_run":true});
+    cancelled_block_holds_upload(app, &params);
     assert_eq!(execute(app, ctx, INSERT, params.clone()).unwrap()["block_preview"]["name"], "Large");
     assert_eq!(app.session.revision(), revision);
     params["dry_run"] = false.into();
+    cancelled_block_holds_upload(app, &params);
     execute(app, ctx, INSERT, params).unwrap();
     assert_eq!(app.session.project().unwrap().sheet_symbols().len(), 1);
     app.session.apply("edit.undo", &Value::Null).unwrap();

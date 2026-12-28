@@ -875,7 +875,7 @@ impl PcbApp {
             let closing_search = matches!(&self.dialog, Dialog::CommandSearch(search)
                 if search.block_generation.is_some() && search.block_generation == self.reusable_block_files.search_generation());
             if matches!(self.dialog, Dialog::InsertBlock(_)) || closing_search {
-                self.reusable_block_files.cancel_job();
+                self.cancel_block_preparation();
             }
             self.dialog = Dialog::None;
         }

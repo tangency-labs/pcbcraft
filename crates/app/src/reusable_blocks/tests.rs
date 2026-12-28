@@ -471,6 +471,94 @@ fn detached_search_retires_only_the_owning_block_job() {
     }
 }
 
+/// Keep the real result out of the editor until the test chooses the publication frame.
+fn hold_block_result(app: &mut PcbApp) -> impl FnOnce() + use<> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = std::mem::replace(&mut app.reusable_block_files.job.as_mut().unwrap().rx, rx);
+    move || {
+        let outcome = worker.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(outcome, Ok(Some(_))));
+        assert!(tx.send(outcome).is_ok());
+    }
+}
+
+/// Escape during capture withdraws Quit before the clean project's next close decision.
+#[test]
+fn block_search_escape_cancels_queued_quit() {
+    let mut h = harness_with_snapshot(colliding_destination_snapshot("Quit during search"));
+    let ctx = h.ctx.clone();
+    search_block(&mut h, r#"schematic.capture_block {"name":"Saved block"}"#.into());
+    let _held = hold_block_result(h.state_mut());
+    h.state_mut().begin_project_close(&ctx);
+    assert!(h.state().waiting.is_some());
+    press_escape(&mut h);
+    let app = h.state_mut();
+    app.finish_waiting(&ctx);
+    assert!(app.waiting.is_none() && !app.close_allowed && app.file_notice.is_none());
+    assert!(matches!(app.dialog, Dialog::None));
+    assert!(!app.reusable_block_busy() && app.reusable_block_files.captured_save.is_none());
+}
+
+/// Give Cancel a ready worker result to race on the very first input frame. Exercise the
+/// actual automation queue for capture, preview and commit, without timing a real worker.
+#[test]
+fn block_dialog_automation_cancels_before_ready_result() {
+    use crate::ui_automation::{finish_input, test_command};
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+    for stage in ["save", "preview", "insert"] {
+        for escape in [false, true] {
+            let mut h = harness_with_snapshot(colliding_destination_snapshot("Automated cancellation"));
+            let ctx = h.ctx.clone();
+            let view = h.state().views.active.id();
+            let sheet = h.state().session.project().unwrap().sheet_target();
+            let revision = h.state().session.revision();
+            if stage == "save" {
+                h.state_mut().begin_save_block_for_sheet(&ctx, view, sheet);
+                h.run();
+                click_handle_step(&mut h, &format!("save_block:{}:{}:ok", view.0, sheet.id()));
+            } else {
+                let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Cancel","expected_revision":revision})).unwrap();
+                let params = json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0,"dry_run":true});
+                search_block(&mut h, format!("schematic.insert_block {params}"));
+                if stage == "insert" {
+                    wait_for_block_job(&mut h);
+                    click_handle_step(&mut h, &format!("insert_block:{}:{}:ok", view.0, sheet.id()));
+                }
+            }
+            let release = hold_block_result(h.state_mut());
+            for _ in 0..4 {
+                h.step();
+            }
+            let dialog = crate::window_commands::inspect_editor(h.state())["dialog"].clone();
+            let handle = dialog["dismiss"].as_str().unwrap();
+            let click = json!({"window":dialog["window"],"target":{"handle":handle}});
+            for (id, params) in [
+                ("ui.key", json!({"window":0,"key":"Enter"})),
+                ("ui.key", json!({"window":0,"key":"Escape","modifiers":{"ctrl":true}})),
+                ("ui.click", json!({"window":0,"target":{"handle":"other:cancel"}})),
+                ("ui.click", json!({"window":0,"target":{"handle":handle},"button":"right"})),
+                ("ui.click", json!({"window":0,"target":{"x":10,"y":20}})),
+            ] {
+                assert!(test_command(&mut h, id, params).unwrap_err().contains("file operation"));
+            }
+            if escape {
+                test_command(&mut h, "ui.key", json!({"window":dialog["window"],"key":"Escape"})).unwrap();
+            } else {
+                test_command(&mut h, "ui.click", click).unwrap();
+            }
+            release();
+            let result = finish_input(&mut h);
+            assert_eq!(result["state"], "completed", "{stage} escape={escape}: {result}");
+            h.step();
+            assert!(matches!(h.state().dialog, Dialog::None), "{stage} escape={escape}");
+            assert!(!h.state().reusable_block_busy());
+            assert!(h.state().reusable_block_files.captured_save.is_none());
+            assert_eq!(h.state().session.revision(), revision);
+        }
+    }
+}
+
 /// A clean project's pending Quit must not swallow write or post-publish sync errors.
 #[test]
 fn failed_block_export_cancels_queued_quit() {
@@ -1110,7 +1198,7 @@ fn reusable_block_gates_authority_and_readonly_rechecks() {
     assert!(!h.state().close_discard_approved());
     h.state_mut().close_allowed = false;
 
-    // UI automation must refuse queued input while reusable_block_busy().
+    // Even Escape must be refused while the block picker owns the editor.
     let ui_err = pcbcraft_mcp::live::call_editor(
         &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
         &json!({"method":"engine.execute","params":{"command":"ui.key","params":{"window":0,"key":"Escape"}}}),

@@ -18,7 +18,7 @@ mod screenshot;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::exercise_diagnostic_controls;
+pub(crate) use tests::{command as test_command, exercise_diagnostic_controls, finish as finish_input};
 mod window;
 
 const SCHEMA: &str = "pcbcraft-ui/1";
@@ -107,6 +107,8 @@ struct Job {
     scale: f32,
     restore: Modifiers,
     guards: Vec<(String, Pos2)>,
+    /// A cancellation may pass the busy gate only for this exact preparation.
+    block_cancel: Option<u64>,
     coordinates: Option<CoordinateGuard>,
     /// A named click on a folded control, waiting for the paint that shows its menu row.
     reveal: Option<Reveal>,
@@ -315,6 +317,11 @@ impl Automation {
     /// Another command must not move the input destination between injection and UI handling.
     pub(super) fn busy(&self) -> bool {
         self.job.is_some()
+    }
+
+    /// Hold publication only until this cancellation is delivered, withdrawn or timed out.
+    pub(super) fn cancelling_block(&self, generation: u64) -> bool {
+        self.job.as_ref().is_some_and(|job| job.block_cancel == Some(generation) && Instant::now() < job.deadline)
     }
 
     /// Only an injected held button (or its pending release) owns an editor pointer gesture.
@@ -560,6 +567,9 @@ impl PcbApp {
                 }
             }
             job.issued = false;
+            if job.authority.dialog != authority.dialog {
+                job.block_cancel = None;
+            }
             job.authority = authority;
             if job.frames.is_empty() {
                 self.automation.last = json!({"ticket":job.ticket,"state":"completed","revision":self.session.revision()});
@@ -707,7 +717,8 @@ impl PcbApp {
         if snapshot.pointer_down || ctx.input(|input| input.pointer.any_down()) {
             return Err("Release held pointer buttons before sending UI input".into());
         }
-        if self.files.busy() || self.reusable_block_busy() {
+        let block_cancel = self.block_cancel_target().filter(|(_, target)| action.dismisses_block(target)).map(|(generation, _)| generation);
+        if self.automation_file_busy(host, block_cancel) {
             return Err("Wait for the current file operation before sending UI input".into());
         }
         if let Some(reveal) = action.folded_click(snapshot)? {
@@ -728,6 +739,7 @@ impl PcbApp {
                 scale: snapshot.scale,
                 restore: snapshot.modifiers,
                 guards: Vec::new(),
+                block_cancel: None,
                 coordinates: None,
                 reveal: Some(reveal),
             });
@@ -754,6 +766,7 @@ impl PcbApp {
             scale: snapshot.scale,
             restore: snapshot.modifiers,
             guards,
+            block_cancel,
             coordinates,
             reveal: None,
         });
@@ -794,6 +807,16 @@ impl PcbApp {
         self.automation_issued(ctx, input.viewport_id, release, frame);
     }
 
+    /// Apply the same file gate at admission and before injection. A picker never qualifies,
+    /// and neither a different host nor a replacement preparation inherits a pending Cancel.
+    fn automation_file_busy(&self, host: HostId, block_cancel: Option<u64>) -> bool {
+        self.files.busy()
+            || match block_cancel {
+                Some(generation) => host != self.dialog_host() || self.block_cancel_target().map(|(id, _)| id) != Some(generation),
+                None => self.reusable_block_busy(),
+            }
+    }
+
     /// Application-state reasons that end the queued job before its next frame, in any window:
     /// a revoked connection, the deadline, a changed destination, a file job, or a moved target.
     fn automation_invalid(&self) -> Option<&'static str> {
@@ -820,7 +843,7 @@ impl PcbApp {
             Some("UI input timed out before completion")
         } else if self.automation_authority(job.host).as_ref() != Some(&job.authority) {
             Some("Project or input destination changed")
-        } else if self.files.busy() || self.reusable_block_busy() {
+        } else if self.automation_file_busy(job.host, job.block_cancel) {
             Some("A file operation owns the editor")
         } else if job.frames.front().is_some_and(|events| presses(events))
             && self.automation.snapshots.get(&job.host).is_none_or(|snapshot| {
@@ -979,6 +1002,15 @@ fn person_composed(ime: &egui::ImeEvent) -> bool {
 }
 
 impl Action {
+    /// Only the reported primary Cancel click or plain Escape can interrupt preparation.
+    fn dismisses_block(&self, target: &str) -> bool {
+        match self {
+            Self::Click { target: Point::Named(name), button: Button::Left, modifiers } => name.handle == target && modifiers.egui().is_none(),
+            Self::Key { key, modifiers } => egui::Key::from_name(key) == Some(egui::Key::Escape) && modifiers.egui().is_none(),
+            _ => false,
+        }
+    }
+
     /// Whether a click or drag uses coordinates that need to be checked before its press.
     fn coordinate_press(&self) -> bool {
         match self {

@@ -202,7 +202,7 @@ impl PcbApp {
             let mut status = "Preparing reusable block… Press Escape to cancel.".to_owned();
             let outside = controls::command_search_popup(ctx, &mut status, false, false, false, |_, _| {});
             if escape || outside {
-                self.reusable_block_files.cancel_job();
+                self.cancel_block_preparation();
             } else {
                 self.dialog = Dialog::CommandSearch(search);
             }

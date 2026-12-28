@@ -626,6 +626,16 @@ async fn wasm_pick_block(picker: js_sys::Promise) -> Result<Outcome, String> {
 }
 
 impl PcbApp {
+    /// Dismissing a capture before it reaches the save picker cancels the same queued Quit
+    /// as dismissing the picker. Insertion and preview jobs do not own an export.
+    pub(super) fn cancel_block_preparation(&mut self) {
+        let kind = self.reusable_block_files.job.as_ref().map(|job| &job.kind);
+        if matches!(kind, Some(PendingJobKind::Search { name: Some(_) } | PendingJobKind::SaveCapture { .. })) {
+            self.stop_block_quit();
+        }
+        self.reusable_block_files.cancel_job();
+    }
+
     /// A failed export (including a directory-sync failure) must remain visible even
     /// for a clean source project. A later explicit quit starts a fresh decision.
     fn stop_block_quit(&mut self) {
@@ -663,6 +673,24 @@ impl PcbApp {
     /// Whether any reusable-block file operation or off-thread GUI preparation job is active.
     pub(crate) fn reusable_block_busy(&self) -> bool {
         self.reusable_block_files.busy()
+    }
+
+    /// Only an active dialog owning this preparation may accept automated dismissal. Pickers
+    /// and command search have no such target, even if an older dialog was just painted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn block_cancel_target(&self) -> Option<(u64, String)> {
+        if self.reusable_block_files.pending.is_some() {
+            return None;
+        }
+        let job = self.reusable_block_files.job.as_ref()?;
+        let generation = Some(job.generation);
+        let target = match (&self.dialog, &job.kind) {
+            (Dialog::SaveBlock(draft), PendingJobKind::SaveCapture { .. }) if draft.pending_job == generation => draft.dismiss_target(),
+            (Dialog::InsertBlock(draft), PendingJobKind::InsertPreview) if draft.preview_job == generation => draft.dismiss_target(),
+            (Dialog::InsertBlock(draft), PendingJobKind::InsertCommit(_)) if draft.insert_job == generation => draft.dismiss_target(),
+            _ => return None,
+        };
+        Some((job.generation, target))
     }
 
     /// Availability `(can_save_block, can_insert_block)` shared by ribbon, Browser, canvas and
@@ -930,6 +958,13 @@ impl PcbApp {
     /// Adopt completed off-thread GUI capture, preview, or insert-commit `BlockJob`s through
     /// `Session::commit_block`, rejecting stale snapshots and read-only changes before mutation.
     fn poll_reusable_block_job(&mut self, ctx: &Context) {
+        // Polling precedes dialog paint. Let an admitted Cancel reach the button (including
+        // its hover frame) before a ready insertion can commit or capture can open a picker.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.reusable_block_files.job.as_ref().is_some_and(|job| self.automation.cancelling_block(job.generation)) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(8));
+            return;
+        }
         let Some((generation, kind, result)) = self.reusable_block_files.poll_job(ctx) else {
             return;
         };
@@ -1258,7 +1293,7 @@ impl PcbApp {
             });
         });
         if dismissed || cancel {
-            self.reusable_block_files.cancel_job();
+            self.cancel_block_preparation();
             return;
         }
         if !save {
