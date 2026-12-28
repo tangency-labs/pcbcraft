@@ -8046,7 +8046,7 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     assert_eq!(read["result"]["contents"][0]["uri"], uri, "{read}");
     assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
     let guide = read["result"]["contents"][0]["text"].as_str().unwrap();
-    for topic in ["part", "wir", "footprint", "board", "rout", "check"] {
+    for topic in ["part", "wir", "footprint", "board", "rout", "check", "removal_safety", "confirm_removals", "exclude_changes"] {
         assert!(guide.to_lowercase().contains(topic), "guide covers {topic}: {guide}");
     }
 
