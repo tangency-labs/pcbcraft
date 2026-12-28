@@ -428,3 +428,24 @@ fn a_text_box_in_the_legacy_corner_form_keeps_its_text_from_either_corner() {
     );
     assert!(s.notes.is_empty(), "{:?}", s.notes);
 }
+
+/// A library pin keeps the functions it declares, the last of two with one name, and a placed
+/// symbol the function it sets for each pin.
+#[test]
+fn alternate_pin_functions_are_read_from_the_library_and_the_placed_symbol() {
+    let s = read_schematic(&file(
+        r#"(lib_symbols (symbol "L:M" (symbol "M_1_1"
+             (pin input line (at 0 0 0) (length 2.54) (name "I") (number "1")
+               (alternate "A" output line) (alternate "B" bidirectional clock) (alternate "A" passive inverted) (alternate "C")))))
+           (symbol (lib_id "L:M") (at 0 0 0) (unit 1) (property "Reference" "U1")
+             (pin "1" (uuid "aaaaaaaa-0000-4000-8000-000000000001") (alternate "B")) (pin "2"))"#,
+    ))
+    .unwrap();
+    let alternate = |name: &str, electrical, style: &str| Alternate { name: name.into(), electrical, style: style.into() };
+    assert_eq!(
+        s.lib_symbols["L:M"].units[0].pins[0].alternates,
+        [alternate("A", Electrical::Passive, "inverted"), alternate("B", Electrical::Bidirectional, "clock")]
+    );
+    assert_eq!(s.symbols[0].alternates, BTreeMap::from([("1".to_owned(), "B".to_owned())]));
+    assert_eq!(s.notes.iter().collect::<Vec<_>>(), [("alternate pin function without a name or type left out", 1)]);
+}

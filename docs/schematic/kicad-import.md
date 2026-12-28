@@ -450,6 +450,7 @@ file, sheet occurrence, and contact coordinates.
 | Symbols in the file's `lib_symbols`, including ones that `extends` another | Native definitions pinned in the project under a library `kicad-…` named by a digest of the converted symbols (so different imports never claim one identity for different content; the `kicad-` prefix is a naming convention, not reserved), with the library name *Imported from KiCad* and license `NOASSERTION`, since a design's embedded symbols carry their own terms |
 | Units 1 to 32 and the common unit 0 | One native unit per KiCad unit (`main` for single-unit symbols, else `a`, `b`, …), each with the common pins and drawing |
 | Pins, with electrical type, name, number, length, direction and inverted/clock marks | Terminals at their exact coordinates with integrated pin appearance. `free` pins become `unspecified` |
+| Alternate functions of a pin, and the one chosen on a placed part | [Alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions) with their names and types, and the part's choice, so electrical checks use the chosen type. Up to 16 functions per pin, on pins drawn with a lead; names are trimmed to 32 characters. Other functions are left out and reported, and a part that chose one keeps the pin's own function, reported by part and pin. A part has one function per pin: when its units show a shared pin differently, the first placed unit's function is kept and reported. A project holds 4,096 chosen functions; parts past that keep their own and are reported, as are all functions of a symbol that only exceeds 1 MiB with them |
 | Distinct pins at one connection point within a unit | A shared electrical contact in `pcbcraft-symbol/7`, preserving each terminal ID |
 | Symbols with a pin more than 100 mm from the origin, such as tall single-unit microcontrollers | [`pcbcraft-symbol/8`](../libraries/symbol-schema.md), which holds pins, pin leads and drawings up to 500 mm from the origin. Symbols whose pins fit 100 mm keep their format and its 100 mm reach, so drawings beyond it are left out and reported |
 | Pinless units and symbols | Drawings without electrical terminals. Pinless units and pins outside the legacy grid or offset use [`pcbcraft-symbol/6`](../libraries/symbol-schema.md) |
@@ -529,6 +530,8 @@ What blocks and what is left out:
   with its value. `(body_styles demorgan)`, which KiCad 10 writes for a symbol
   with a De Morgan body, is read: such a symbol imports its normal body while
   every part placed from it shows the normal body (see below).
+- A placed part whose hidden pin is set to a power input alternate function, which
+  KiCad 10 joins to a net named after the pin.
 - Parts that join their own pins: a library symbol with a KiCad 10 jumper pin
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
@@ -574,7 +577,7 @@ What blocks and what is left out:
   and can't be cancelled, so this slice keeps it within seconds, and a sheet holds
   at most 256 named labels and 4,096 wires. Symbols may also take at most
   2,000,000 points of conversion work in all, counting a common part once for each
-  unit it is drawn in: each drawing costs its points, each text and pin one, and
+  unit it is drawn in: each drawing costs its points, each text, pin and alternate pin function one, and
   reading a symbol one per unit and pin it has.
   Drawing beyond a unit's 256 entries is left out unconverted and costs nothing,
   except a long polyline that crosses the limit, which costs all its points.
