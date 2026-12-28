@@ -39,6 +39,8 @@ struct Key {
     source: ViewInput,
     board: BoardTarget,
     request: Request,
+    /// A head-only solve for a shortened prefix, with or without a continuation.
+    repair: bool,
     /// The draft's fixed vertices, which identify the gesture step this request belongs to.
     prefix: Vec<Point>,
     /// The fixed vertices the plan continues from: `prefix`, or `prefix` with its last vertices
@@ -136,6 +138,10 @@ pub(super) struct Planning {
     visible: Option<Ready>,
     /// Cached head-repair displacements for the current dirty prefix.
     repaired: Option<Ready>,
+    /// Contact memory belongs to the fixed geometry, which can change on an inline or queued repair.
+    pub(super) snap: Option<LatchedSnap>,
+    /// Last hovered target for the off-canvas Place next section button.
+    pub(super) last_preview: Option<(Point, bool)>,
     // Display only: never substitute this probe for the validated click request.
     first_probe: Option<PlanningJob>,
     first_result: Option<Option<Plan>>,
@@ -153,6 +159,11 @@ impl std::fmt::Debug for Planning {
     }
 }
 impl Planning {
+    pub(super) fn clear_contacts(&mut self) {
+        self.snap = None;
+        self.last_preview = None;
+    }
+
     /// Cancel adoption immediately, independently of when the worker acknowledges cancellation.
     pub(super) fn cancel(&mut self) {
         self.queue.cancel();
@@ -160,7 +171,9 @@ impl Planning {
         self.wanted = None;
         self.ready = None;
         self.visible = None;
-        self.repaired = None;
+        if self.repaired.take().is_some() {
+            self.clear_contacts();
+        }
         self.first_probe = None;
         self.first_result = None;
         self.prepared_generation = None;
@@ -178,8 +191,9 @@ impl Planning {
             self.cancel();
             return;
         };
-        // A route continued past a contact or a mid-route mode switch keeps those vertices fixed.
-        let locked = draft.locked_prefix.min(draft.points.len());
+        // A split shove must repair the same head the pointer snapped against. Sliding it toward
+        // the target could move that contact away again. Normal slides resume after adoption.
+        let locked = if draft.shove_prefix_dirty.is_some() { draft.points.len() } else { draft.locked_prefix.min(draft.points.len()) };
         let fixed_points = slid_prefix(&draft.points, &draft.changes, at, bend.posture, sizes.0)
             .filter(|slid| {
                 slid[..locked] == draft.points[..locked] && draft.contacts.iter().all(|(index, _)| slid.get(*index) == draft.points.get(*index))
@@ -226,6 +240,7 @@ impl Planning {
             source: draft.source,
             board,
             request,
+            repair: false,
             prefix: draft.points.clone(),
             fixed_points,
             prefix_widths: draft.segment_widths.clone(),
@@ -252,6 +267,7 @@ impl Planning {
         let mut repair_followup = None;
         if let Some(mode) = draft.shove_prefix_dirty {
             let mut repair = key.clone();
+            repair.repair = true;
             repair.request.mode = mode;
             repair.request.target = head;
             repair.request.previous.clear();
@@ -521,12 +537,9 @@ impl Planning {
                 && ready.key.request.merge_same_net == draft.merge_same_net
         })
     }
-    /// Base displacements for `draft`: the cached head-repair result when a dirty split prefix has
-    /// already been repaired, otherwise the draft's adopted displacements.
-    fn base_displacements<'a>(&'a self, draft: &'a Draft, width: i64) -> (&'a [Replacement], &'a [ViaMove]) {
-        let fixed_points = self.displayed_ready(draft, width).map_or(draft.points.as_slice(), |ready| ready.key.fixed_points.as_slice());
-        if let Some(repaired) = self.repaired.as_ref().filter(|r| {
-            draft.shove_prefix_dirty.is_some()
+    fn matching_repair(&self, draft: &Draft, width: i64, fixed_points: &[Point]) -> Option<&Ready> {
+        self.repaired.as_ref().filter(|r| {
+            draft.shove_prefix_dirty == Some(r.key.request.mode)
                 && r.key.source == draft.source
                 && r.key.prefix == draft.points
                 && r.key.fixed_points.as_slice() == fixed_points
@@ -535,7 +548,30 @@ impl Planning {
                 && r.key.request.width_nm == width
                 && r.key.request.layer.to_string() == draft.layer
                 && r.key.request.merge_same_net == draft.merge_same_net
-        }) {
+                && r.key.request.replacements == draft.replacements
+                && r.key.request.via_moves == draft.via_moves
+        })
+    }
+    /// A hover may slide the last corner or shove more copper. Neither is a fixed snap target.
+    /// Until the unslid head has a matching repair the rollback snapshot is not authoritative.
+    pub(super) fn snap_displacements<'a>(
+        &'a self,
+        draft: &'a Draft,
+        bend: Bend,
+        sizes: (i64, i64, i64),
+    ) -> Option<(&'a [Replacement], &'a [ViaMove])> {
+        if draft.shove_prefix_dirty.is_none() {
+            return Some((&draft.replacements, &draft.via_moves));
+        }
+        let repaired = self.matching_repair(draft, sizes.0, &draft.points)?;
+        let key = &repaired.key;
+        (key.sizes == sizes && key.request.posture == bend.posture && key.request.flipped == bend.flipped)
+            .then_some((&repaired.plan.replacements, &repaired.plan.via_moves))
+    }
+    /// Painting may show a slid preview or fall back to the last adopted geometry during repair.
+    fn base_displacements<'a>(&'a self, draft: &'a Draft, width: i64) -> (&'a [Replacement], &'a [ViaMove]) {
+        let fixed_points = self.displayed_ready(draft, width).map_or(draft.points.as_slice(), |ready| ready.key.fixed_points.as_slice());
+        if let Some(repaired) = self.matching_repair(draft, width, fixed_points) {
             return (&repaired.plan.replacements, &repaired.plan.via_moves);
         }
         (&draft.replacements, &draft.via_moves)
@@ -618,13 +654,16 @@ impl Planning {
     fn accept(&mut self, key: Key, result: Result<Option<Plan>, String>) {
         match result {
             Ok(Some(plan)) => {
-                if let Some(wanted) = self.wanted.as_mut().filter(|w| w.key == key)
-                    && let Some(followup) = &mut wanted.repair_followup
-                {
+                if key.repair {
                     if plan.outcome != Outcome::Reached || plan.points != [key.request.head] {
                         self.error = Some("Cannot repair the shortened route prefix".into());
                         return;
                     }
+                    self.clear_contacts();
+                }
+                if let Some(wanted) = self.wanted.as_mut().filter(|w| w.key == key)
+                    && let Some(followup) = &mut wanted.repair_followup
+                {
                     followup.request.replacements.clone_from(&plan.replacements);
                     followup.request.via_moves.clone_from(&plan.via_moves);
                     self.repaired = Some(Ready { key, plan });
@@ -637,6 +676,9 @@ impl Planning {
                     return;
                 }
                 let ready = Ready { key, plan };
+                if ready.key.repair {
+                    self.repaired = Some(ready.clone());
+                }
                 let draws_leg = ready.plan.points.len() >= 2 && matches!(ready.plan.outcome, Outcome::Reached | Outcome::Blocked { .. });
                 let clear_highlight = ready.key.request.mode == Mode::Highlight && ready.plan.outcome == Outcome::Reached;
                 if draws_leg || clear_highlight {
@@ -772,6 +814,10 @@ impl Planning {
                     action = Action::Vertex { finish: true, remove_loops_modifier };
                 }
                 self.wanted = None;
+                if self.repaired.is_some() {
+                    self.snap = None;
+                    self.last_preview = None;
+                }
                 return Some(Ok(Adoption {
                     points,
                     narrowed: ready.plan.narrowed,
@@ -1138,7 +1184,8 @@ mod tests {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         let at = |draft: &Draft, point| {
             let pointer = camera.screen(point, rect);
-            draft_target(Some(draft), pointer, &camera, rect, board, (&draft.layer, false), Some(&conn)).0
+            let fixed = SnapDraft { draft, displacements: Some((&draft.replacements, &draft.via_moves)) };
+            draft_target(Some(fixed), pointer, &camera, rect, board, (&draft.layer, false), Some(&conn)).0
         };
         let body = p(4_000_000, 6_000_000);
         assert!(at(&draft, body).contact.is_none());
@@ -1198,7 +1245,7 @@ mod tests {
         let snapped = state.snap_route_target(hit, pointer, &camera, rect, &layer, None);
         assert!(snapped.mid_segment);
         assert_eq!(snapped.point, body);
-        assert!(state.snap.is_none());
+        assert!(state.planning.snap.is_none());
     }
 
     /// A later modifier finish releases the pending landing, not earlier closures.
@@ -2230,6 +2277,67 @@ mod tests {
         }
         assert_eq!(state.planning.current_path(), Some(vec![p0, p1, p3]));
         assert_eq!(state.planning.wanted.as_ref().unwrap().key.request.mode, Mode::Walkaround);
+    }
+
+    /// A split move is not yet authoritative at click time. The head repair must clear both
+    /// kinds of contact memory and become the only source for ordinary and Alt gestures.
+    #[test]
+    fn dirty_prefix_contacts_wait_for_repair_and_forget_the_old_latch() {
+        let (mut session, view, mut draft) = fixture();
+        let original = pt(3_000_000, 0);
+        session.apply(pcbcraft_engine::ADD_VIA, &json!({"at":original,"expected_revision":session.revision()})).unwrap();
+        let target = view.board.target.unwrap();
+        let board = session.project().unwrap().board_view(target).unwrap();
+        let id = board.vias()[0].id;
+        draft.source = view.input(&session).unwrap();
+        draft.mode = Mode::ShoveVias;
+        let head = pt(6_000_000, 0);
+        draft.adopt_path(vec![pt(0, 0), head, pt(7_000_000, 1_000_000)], 250_000, None);
+        draft.adopt_displacements(Vec::new(), vec![ViaMove { via: id, at: pt(3_000_000, 1_000_000) }]);
+        draft.back_vertex();
+        draft.rollback_displacements();
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+        let layer = draft.layer.clone();
+        let mut state = State { draft: Some(draft), ..Default::default() };
+        assert!(state.select_mode(Mode::Walkaround));
+        let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+        let mut camera = Camera::default();
+        camera.set_zoom(5.0);
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let pointer = camera.screen(original, rect);
+        let hit = |state: &State, point| {
+            let pos = camera.screen(point, rect);
+            let snap = draft_target(state.snap_draft(), pos, &camera, rect, board, (&layer, false), None).0;
+            let gesture = state.contact_under_pointer(pos, &camera, rect, board, &layer, false, state.draft.as_ref().unwrap(), None);
+            assert_eq!(gesture, snap.contact.is_some());
+            snap
+        };
+        let old = RouteContact::Copper(id);
+        state.snap_target((original, Some(old.clone())), pointer, &camera, rect, &layer);
+        let pending = hit(&state, original);
+        assert!(state.snap_route_target(pending, pointer, &camera, rect, &layer, None).contact.is_none());
+        // Exercise both an off-head continuation repair and a direct head-only preview.
+        for goal in [pt(8_000_000, 2_000_000), head] {
+            state.planning.cancel();
+            state.snap_target((original, Some(old.clone())), pointer, &camera, rect, &layer);
+            state.planning.last_preview = Some((original, true));
+            state.planning.request(state.draft.as_ref().unwrap(), target, goal, state.bend(), sizes, None);
+            for _ in 0..1000 {
+                state.planning.poll(&session, view.input(&session), Some(&layer), sizes, None);
+                if state.planning.repaired.is_some() {
+                    break;
+                }
+            }
+            let moved = state.planning.repaired.as_ref().unwrap().plan.via_moves[0].at;
+            assert_ne!(moved, original);
+            assert!(state.planning.snap.is_none());
+            assert!(state.planning.last_preview.is_none());
+            assert!(hit(&state, original).contact.is_none());
+            assert_eq!(hit(&state, moved).contact, Some(old.clone()));
+            state.diagonal_first = !state.diagonal_first;
+            assert!(hit(&state, moved).contact.is_none(), "changed posture needs its own repair");
+            state.diagonal_first = !state.diagonal_first;
+        }
     }
 
     /// When a dirty split prefix has been repaired, `immediate(..., true)` uses the repaired

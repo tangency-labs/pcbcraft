@@ -10767,6 +10767,58 @@ fn adopted_shove_contacts_follow_via_across_layers_and_rollback() {
     assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, true)));
 }
 
+/// Splitting an elbow leaves the via at the elbow displaced even though the last recorded
+/// displacement snapshot is empty. Only its repaired center can finish a Walkaround click.
+#[test]
+fn dirty_prefix_contacts_follow_the_repaired_via_on_hover_and_click() {
+    for finish_on_via in [false, true] {
+        let mut h = routable();
+        let start = Point { x_nm: 2_540_000, y_nm: -7_620_000 };
+        let elbow = Point { x_nm: 7_620_000, y_nm: -7_620_000 };
+        let end = Point { x_nm: 8_890_000, y_nm: -6_350_000 };
+        let rev = h.state().session.revision();
+        h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": elbow, "expected_revision": rev}));
+        h.run();
+        let revision = h.state().session.revision();
+        h.state_mut().views.active.camera.set_zoom(5.0);
+        h.state_mut().views.active.camera.center_on(elbow);
+        h.key_press(Key::X);
+        h.run();
+        right_click_route(&mut h, start);
+        click(&mut h, "Shove tracks and vias");
+        click_route(&mut h, start);
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        click_route(&mut h, end);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start, elbow, end]);
+        h.key_press(Key::Backspace);
+        h.run();
+        right_click_route(&mut h, elbow);
+        click(&mut h, "Walk around obstacles");
+        h.hover_at(at(&h, end));
+        h.run_steps(200);
+        let moved = h.state().views.active.board.tracks.displacements().1[0].at;
+        assert_ne!(moved, elbow);
+        for (point, contact) in [(moved, true), (elbow, false)] {
+            h.hover_at(at(&h, point));
+            h.run_steps(200);
+            assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((point, contact)));
+        }
+        click_route(&mut h, if finish_on_via { moved } else { elbow });
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        if finish_on_via {
+            assert_eq!(h.state().session.revision(), revision + 1);
+            assert_eq!(vias(&h)[0].at, moved);
+            assert!(tracks(&h).iter().any(|track| track.end == moved));
+        } else {
+            assert_eq!(h.state().session.revision(), revision);
+            assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[start, elbow]);
+        }
+    }
+}
+
 /// Switching from ShoveVias to Shove and pressing Backspace on a subsequent clean leg preserves
 /// the earlier via move so Shove continues routing and commits without hitting the unmoved via.
 #[test]

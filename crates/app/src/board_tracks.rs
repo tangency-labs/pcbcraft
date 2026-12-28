@@ -636,12 +636,8 @@ pub(super) struct State {
     preview_target: Option<(Point, bool)>,
     /// The end pad's centre that the previewed free point lies level with.
     lined_up: Option<Point>,
-    /// Last hovered route preview target and whether it snapped to copper, kept across pointer
-    /// exit so clicking the status-bar Place next section button acts on that preview.
-    last_preview: Option<(Point, bool)>,
     last_preview_net: RouteNet,
     preview_next_section: bool,
-    snap: Option<LatchedSnap>,
     snap_source: Option<ViewInput>,
     retry_route: Option<Draft>,
     last_route_head: Option<(ViewInput, String, Point)>,
@@ -739,10 +735,8 @@ impl Default for State {
             drag_policy: DragPolicy::Route(Mode::Highlight),
             preview_target: None,
             lined_up: None,
-            last_preview: None,
             last_preview_net: RouteNet::default(),
             preview_next_section: false,
-            snap: None,
             snap_source: None,
             retry_route: None,
             last_route_head: None,
@@ -1208,8 +1202,7 @@ impl State {
         self.radius.reset();
         self.radius.active = false;
         self.last_route_head = None;
-        self.snap = None;
-        self.last_preview = None;
+        self.planning.clear_contacts();
         self.next_section_hovered = false;
         self.next_section_menu_hovered = false;
         self.planning.cancel();
@@ -1273,8 +1266,7 @@ impl State {
             return escaped;
         }
         self.last_route_head = None;
-        self.snap = None;
-        self.last_preview = None;
+        self.planning.clear_contacts();
         self.next_section_hovered = false;
         self.next_section_menu_hovered = false;
         self.planning.cancel();
@@ -1305,9 +1297,8 @@ impl State {
             return None;
         }
         self.draft = None;
-        self.snap = None;
+        self.planning.clear_contacts();
         self.preview_target = None;
-        self.last_preview = None;
         self.planning.cancel();
         self.preparation.cancel();
         self.retry_route = None;
@@ -1576,7 +1567,7 @@ impl State {
             self.last_route_head = None;
         }
         if self.snap_source != source {
-            self.snap = None;
+            self.planning.snap = None;
             self.snap_source = source;
         }
     }
@@ -1597,6 +1588,18 @@ impl State {
         (snapped.point, snapped.contact)
     }
 
+    fn snap_draft(&self) -> Option<SnapDraft<'_>> {
+        let draft = self.draft.as_ref()?;
+        let sizes = (self.width_nm, self.via_diameter_nm, self.via_drill_nm);
+        Some(SnapDraft { draft, displacements: self.planning.snap_displacements(draft, self.bend(), sizes) })
+    }
+
+    /// Posture and size changes can invalidate the last repair before a new request is queued.
+    fn latched_snap(&self) -> Option<&LatchedSnap> {
+        let snap = self.planning.snap.as_ref()?;
+        self.snap_draft().is_none_or(|fixed| fixed.displacements.is_some()).then_some(snap)
+    }
+
     /// Read-only contact check matching ordinary routing's magnetic latch and `route_target`,
     /// used to give configured contact gestures precedence over automatic circle pickup.
     #[allow(clippy::too_many_arguments)]
@@ -1611,14 +1614,14 @@ impl State {
         draft: &Draft,
         connectivity: Option<&Connectivity>,
     ) -> bool {
-        if let Some(latched) = &self.snap
+        if let Some(latched) = self.latched_snap()
             && latched.layer == layer
             && draft.route_net.accepts_contact(&latched.contact, connectivity)
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
             return true;
         }
-        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(draft), connectivity).contact.is_some()
+        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, self.snap_draft(), connectivity).contact.is_some()
     }
 
     /// Retain compatible nearby point contacts on this layer; body targets slide freely.
@@ -1631,14 +1634,14 @@ impl State {
         layer: &str,
         connectivity: Option<&Connectivity>,
     ) -> SnapResult {
-        if let Some(latched) = &self.snap
+        if let Some(latched) = self.latched_snap()
             && latched.layer == layer
             && self.draft.as_ref().is_none_or(|draft| draft.route_net.accepts_contact(&latched.contact, connectivity))
             && camera.screen(latched.point, rect).distance(pointer) <= SNAP_PX * 1.5
         {
             return SnapResult { point: latched.point, contact: Some(latched.contact.clone()), mid_segment: false };
         }
-        self.snap = (!candidate.mid_segment)
+        self.planning.snap = (!candidate.mid_segment)
             .then(|| {
                 candidate.contact.as_ref().map(|contact| LatchedSnap { layer: layer.to_owned(), point: candidate.point, contact: contact.clone() })
             })
@@ -1874,6 +1877,14 @@ fn copper_contact_at(view: BoardView<'_>, layer: &str, point: Point) -> Option<R
     None
 }
 
+/// Fixed copper only. A split prefix awaiting repair has no reliable straight tracks or via
+/// centers yet, but stationary pads and arcs remain valid targets.
+#[derive(Clone, Copy)]
+struct SnapDraft<'a> {
+    draft: &'a Draft,
+    displacements: Option<(&'a [Replacement], &'a [ViaMove])>,
+}
+
 /// Resolve the click target for a route. Nearby pads and track ends on its layer and through
 /// vias keep their exact positions. A new route can start along the body of any track on the
 /// active layer, and an active route snaps mid-segment strictly onto same-net tracks so nearby
@@ -1888,12 +1899,12 @@ fn route_target(
     layer: &str,
     snap_to_grid: bool,
     starting: bool,
-    draft: Option<&Draft>,
+    draft: Option<SnapDraft<'_>>,
     connectivity: Option<&Connectivity>,
 ) -> SnapResult {
     use std::collections::BTreeMap;
 
-    let active_net = draft.map(|d| &d.route_net);
+    let active_net = draft.map(|d| &d.draft.route_net);
     let layer = Uuid::try_parse(layer).ok();
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| {
@@ -1914,9 +1925,11 @@ fn route_target(
     });
     // Only adopted copper is a target. The displayed plan may include a speculative tail
     // that moves again as the pointer moves. Keep source IDs for connectivity on every leg.
-    let paths: BTreeMap<_, _> = draft.into_iter().flat_map(|d| &d.replacements).map(|r| (r.track, r.points.as_slice())).collect();
-    let centers: BTreeMap<_, _> = draft.into_iter().flat_map(|d| &d.via_moves).map(|m| (m.via, m.at)).collect();
-    let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer).flat_map(|track| {
+    let resolved = draft.is_none_or(|d| d.displacements.is_some());
+    let (replacements, via_moves) = draft.and_then(|d| d.displacements).unwrap_or_default();
+    let paths: BTreeMap<_, _> = replacements.iter().map(|r| (r.track, r.points.as_slice())).collect();
+    let centers: BTreeMap<_, _> = via_moves.iter().map(|m| (m.via, m.at)).collect();
+    let tracks = view.tracks().iter().filter(|track| resolved && Some(track.layer) == layer).flat_map(|track| {
         let points = paths.get(&track.id).copied().unwrap_or_default();
         let original = points.is_empty().then_some(track).cloned();
         original.into_iter().chain(points.windows(2).map(move |leg| Track { start: leg[0], end: leg[1], ..*track }))
@@ -1926,7 +1939,7 @@ fn route_target(
         let distance = camera.screen(point, rect).distance(pointer);
         (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
     });
-    let vias = view.vias().iter().filter_map(|via| {
+    let vias = view.vias().iter().filter(|_| resolved).filter_map(|via| {
         let at = centers.get(&via.id).copied().unwrap_or(via.at);
         let distance = camera.screen(at, rect).distance(pointer);
         let radius = width_px(camera, rect, via.diameter_nm) / 2.;
@@ -2048,7 +2061,7 @@ fn pad_start_layer(layers: &[(String, &str, Point)], active_name: &str) -> Resul
 /// [`SNAP_PX`] of that line, so the track runs straight into the pad. Also returns that centre. Held
 /// Ctrl, a pane with snapping off and copper under the pointer leave the target as it is.
 fn draft_target(
-    draft: Option<&Draft>,
+    draft: Option<SnapDraft<'_>>,
     pointer: Pos2,
     camera: &Camera,
     rect: Rect,
@@ -2060,7 +2073,7 @@ fn draft_target(
     if target.contact.is_some() || !snap_to_grid || !camera.snap_enabled() {
         return (target, None);
     }
-    let Some(centre) = draft.and_then(|draft| end_pad(draft, pointer, camera, rect, view, layer)) else { return (target, None) };
+    let Some(centre) = draft.and_then(|fixed| end_pad(fixed.draft, pointer, camera, rect, view, layer)) else { return (target, None) };
     let (aligned, (level, upright)) = pair::to_middles(pointer, camera, rect, target.point, (&[], &[centre]));
     target.point = aligned;
     (target, (level || upright).then_some(centre))
@@ -2567,8 +2580,7 @@ pub(super) fn interact(
         if !state.preparation.is_last_route_commit(source) {
             state.preparation.cancel();
         }
-        state.snap = None;
-        state.last_preview = None;
+        state.planning.clear_contacts();
         state.next_section_hovered = false;
         state.next_section_menu_hovered = false;
         state.draft = None;
@@ -2774,8 +2786,7 @@ pub(super) fn interact(
         {
             state.planning.cancel();
             state.preparation.cancel();
-            state.last_preview = None;
-            state.snap = None; // Rollback can restore a displaced endpoint without a revision change.
+            state.planning.clear_contacts(); // Rollback can restore a displaced endpoint without a revision change.
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
             if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) {
                 draft.changes.pop();
@@ -2795,11 +2806,11 @@ pub(super) fn interact(
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {
             let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
             if let Some(pointer) = pointer {
-                let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
+                let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
                 let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
                 let (at, contacted) = (snapped.point, snapped.contact.is_some());
                 state.preview_target = Some((at, contacted));
-                state.last_preview = Some((at, contacted));
+                state.planning.last_preview = Some((at, contacted));
                 let bend = state.bend();
                 if let Some(draft) = &mut state.draft {
                     state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
@@ -2817,10 +2828,10 @@ pub(super) fn interact(
                     }
                 }
             } else if let Some(draft) = &state.draft {
-                let last_preview = state.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
+                let last_preview = state.planning.last_preview.map(|(at, contacted)| (at, contacted && routing.auto_finish_on_contact));
                 if state.planning.request_next_section_on_current(draft, sizes, state.bend(), last_preview) {
                     if let Some(draft) = &mut state.draft {
-                        let (at, contacted) = state.last_preview.unwrap_or((draft.points[0], false));
+                        let (at, contacted) = state.planning.last_preview.unwrap_or((draft.points[0], false));
                         draft.stage_contact(at, contacted.then(|| state.last_preview_net.clone()), view.target, appearance, routing);
                         if finish {
                             state.planning.finish_pending_vertex(draft.finish_policy(view.target, appearance, routing, finish_remove_loops_modifier));
@@ -2839,7 +2850,7 @@ pub(super) fn interact(
             && next != draft.layer
         {
             let layer = draft.layer.clone();
-            let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
+            let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
@@ -2876,7 +2887,7 @@ pub(super) fn interact(
         {
             // The menu was opened on the canvas preview. Use the same target and
             // validation as a finishing click before adopting any displacements.
-            let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
+            let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
             let at = snapped.point;
             let remove_loops_modifier = routing.modifier_loop_removal && routing.remove_loops_modifier.matches(click_modifiers);
@@ -2928,7 +2939,7 @@ pub(super) fn interact(
         if action.is_some() || !place {
             return out;
         }
-        let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
+        let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (layer, snap_to_grid), connectivity);
         let snapped = state.snap_route_target(candidate, pointer, camera, rect, layer, connectivity);
         let (at, contact) = (snapped.point, snapped.contact);
         match state.draft.take() {
@@ -2955,7 +2966,7 @@ pub(super) fn interact(
                 if shift_place {
                     state.last_preview_net = net.unwrap_or_default();
                     state.preview_target = Some((at, contact.is_some()));
-                    state.last_preview = Some((at, contact.is_some()));
+                    state.planning.last_preview = Some((at, contact.is_some()));
                     state.planning.request(
                         &draft,
                         view.target,
@@ -4205,13 +4216,13 @@ pub(super) fn prepare_preview(
         if let Some(pointer) = menu_anchor(response).or_else(|| response.hover_pos()).filter(|p| rect.contains(*p)) {
             let layer = draft.layer.clone();
             let snap_to_grid = !response.ctx.input(|input| input.modifiers.ctrl);
-            let (candidate, middle) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
+            let (candidate, middle) = draft_target(state.snap_draft(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             state.last_preview_net = RouteNet::from_contact(snapped.contact.as_ref(), connectivity);
             let at = snapped.point;
             state.preview_target = Some((at, snapped.contact.is_some()));
             state.lined_up = middle.filter(|_| snapped.contact.is_none());
-            state.last_preview = Some((at, snapped.contact.is_some()));
+            state.planning.last_preview = Some((at, snapped.contact.is_some()));
             if let Some(draft) = &state.draft {
                 state.planning.request(draft, view.target, at, state.bend(), (state.width_nm, state.via_diameter_nm, state.via_drill_nm), None);
             }
@@ -4508,7 +4519,7 @@ pub(super) fn paint_draft(
     let cursor_target = pointer.map(|pointer| {
         let (at, contacted) = state.preview_target.filter(|_| state.draft.is_some()).unwrap_or_else(|| {
             let snap_to_grid = !painter.ctx().input(|input| input.modifiers.ctrl);
-            let (candidate, _) = draft_target(state.draft.as_ref(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
+            let (candidate, _) = draft_target(state.snap_draft(), pointer, camera, rect, view, (&layer, snap_to_grid), connectivity);
             let snapped = state.snap_route_target(candidate, pointer, camera, rect, &layer, connectivity);
             (snapped.point, snapped.contact.is_some())
         });

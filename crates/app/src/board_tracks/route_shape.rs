@@ -109,7 +109,7 @@ impl State {
         self.radius.active = false;
         self.auto_follow_released = false;
         self.preview_target = None;
-        self.last_preview = None;
+        self.planning.last_preview = None;
         self.tool = true;
     }
 
@@ -190,7 +190,7 @@ impl State {
         self.planning.cancel();
         self.preparation.cancel();
         self.preview_target = None;
-        self.last_preview = None;
+        self.planning.last_preview = None;
         self.radius.reset();
         self.auto_follow_released = false;
         self.via_tool = false;
@@ -246,7 +246,7 @@ impl State {
         self.radius.reset();
         self.radius.active = false;
         self.preview_target = None;
-        self.last_preview = None;
+        self.planning.last_preview = None;
         self.draft = draft;
         self.tool = true;
         Ok(true)
