@@ -2700,7 +2700,7 @@ fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::board::track::tests::{copper_layers, routed_fixture, view};
     use crate::persistence::encode_documents;
@@ -2776,7 +2776,7 @@ mod tests {
 
     /// The routed fixture with its first footprint's two pads joined by an authored net-tie
     /// bridge, and the clearance rule set to zero.
-    fn tie_bridge_fixture() -> Session {
+    pub(crate) fn tie_bridge_fixture() -> Session {
         tie_bridge_fixture_with(100_000)
     }
 

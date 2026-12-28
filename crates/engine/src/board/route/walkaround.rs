@@ -26,8 +26,12 @@ use crate::{
     },
     schematic::Point,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+/// A gesture piece's node and the copper layer of one of its ends; a via's `None` reaches
+/// every layer.
+type PieceEnd = (usize, Option<Uuid>);
 
 /// Most blocking obstacles (or merged clusters) one walk goes round.
 const MAX_BLOCKS: usize = 24;
@@ -476,6 +480,190 @@ impl<'a> Walker<'a> {
             return Ok(false);
         }
         Ok(self.confirm(previous.to_vec()).await?.points == previous)
+    }
+
+    /// Spend one probe of the budget and publish the count.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] when the budget is already spent.
+    fn charge_probe(&mut self) -> Result<(), Stop> {
+        if self.probes >= self.budget {
+            return Err(Stop::Exhausted);
+        }
+        self.probes += 1;
+        self.progress.store(self.probes, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// For each fixed piece, the nets of the connected part of the gesture it belongs to. Pieces
+    /// join when they share an end point on a common layer (a via spans every copper layer),
+    /// and the part holding the pickup also carries the route's nets. Each part collects the
+    /// nets of the copper its pieces touch, ignoring mechanical openings, net-tie bridges and
+    /// copper for which `may_move` holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] when the budget is spent; [`Stop::Failed`] when the query fails.
+    async fn gesture_parts(
+        &mut self,
+        request: &Request,
+        copper: &[Uuid],
+        may_move: &(dyn Fn(usize) -> bool + Sync),
+    ) -> Result<Vec<BTreeSet<usize>>, Stop> {
+        let count = request.fixed.len();
+        // Node `count` stands for the pickup at the origin.
+        let mut parent: Vec<usize> = (0..=count).collect();
+        let root = |parent: &mut Vec<usize>, mut node: usize| {
+            while parent[node] != node {
+                parent[node] = parent[parent[node]];
+                node = parent[node];
+            }
+            node
+        };
+        let (origin, origin_layer, _) = super::shove::pickup_geometry(request);
+        // Ends by point: (node, layer), where a via's `None` reaches every layer.
+        let mut ends: BTreeMap<(i64, i64), Vec<PieceEnd>> = BTreeMap::new();
+        ends.entry((origin.x_nm, origin.y_nm)).or_default().push((count, Some(origin_layer)));
+        let mut touched = Vec::with_capacity(count);
+        for (index, piece) in request.fixed.iter().enumerate() {
+            super::search::yield_unit().await;
+            self.charge_probe()?;
+            let (contour, layers) = match *piece {
+                super::FixedCopper::Segment { start, end, layer, width_nm } => {
+                    for point in [start, end] {
+                        ends.entry((point.x_nm, point.y_nm)).or_default().push((index, Some(layer)));
+                    }
+                    match Contour::segment(start, end, width_nm) {
+                        Ok(contour) => (contour, vec![layer]),
+                        Err(_) => {
+                            touched.push(BTreeSet::new());
+                            continue;
+                        }
+                    }
+                }
+                super::FixedCopper::Via { at, diameter_nm } => {
+                    ends.entry((at.x_nm, at.y_nm)).or_default().push((index, None));
+                    (Contour::capsule(at, at, diameter_nm as f64 / 2.), copper.to_vec())
+                }
+            };
+            let mut batch = RouteBatch::default();
+            let results = self.query.probe_membership_batched_without(&contour, &layers, &[], may_move, &mut batch).await.map_err(Stop::Failed)?;
+            let mut nets = BTreeSet::new();
+            for decision in results.decisions.iter().filter(|decision| decision.touches) {
+                batch.visit().await;
+                let object = &self.query[decision.second];
+                if !object.mechanical && !self.query.is_tie_bridge(decision.second) {
+                    nets.extend(object.intended_nets.iter().copied());
+                }
+            }
+            touched.push(nets);
+        }
+        // At each point, ends on one layer join that layer's first end, vias join the first
+        // via, and that via joins every layer's representative: linear in the ends.
+        for at_point in ends.values() {
+            let mut via = None;
+            let mut by_layer: BTreeMap<Uuid, usize> = BTreeMap::new();
+            for &(node, layer) in at_point {
+                let representative = match layer {
+                    None => *via.get_or_insert(node),
+                    Some(layer) => *by_layer.entry(layer).or_insert(node),
+                };
+                let (a, b) = (root(&mut parent, node), root(&mut parent, representative));
+                parent[a] = b;
+            }
+            if let Some(via) = via {
+                for &representative in by_layer.values() {
+                    let (a, b) = (root(&mut parent, representative), root(&mut parent, via));
+                    parent[a] = b;
+                }
+            }
+        }
+        let mut nets_of: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+        let pickup = root(&mut parent, count);
+        nets_of.entry(pickup).or_default().extend(self.route_nets.iter().copied());
+        for (index, nets) in touched.iter().enumerate() {
+            let part = root(&mut parent, index);
+            nets_of.entry(part).or_default().extend(nets.iter().copied());
+        }
+        Ok((0..count).map(|index| nets_of.get(&root(&mut parent, index)).cloned().unwrap_or_default()).collect())
+    }
+
+    /// A head-only blocked plan when one of the gesture's fixed vias breaks clearance, crosses
+    /// the board edge clearance or would join distinct nets, naming the first copper it meets as
+    /// the start blocker; `None` when every fixed via is legal. Each via is probed on every
+    /// copper layer, so front-only copper near a via counts even while the route continues on
+    /// the back. Copper the via touches without joining distinct nets is a contact, not an
+    /// obstacle, and copper on the route's or those contacts' nets, or in the pickup's own
+    /// islands (even without a net), needs no clearance. A net-tie bridge is judged as for any
+    /// leg: a contact it does not approve blocks. The via replaces no copper, so unlike a leg
+    /// probe it keeps the pickup contact: a via on a tie's member pad thereby proves that pad's
+    /// net and may touch the bridge, while a via touching only the bridge stays refused.
+    /// Copper for which `may_move` holds is left out of the probe entirely, so it adds no net to
+    /// the via; the caller's solver may displace it and validates the final placement itself.
+    /// A via's own nets are those of its connected part of the gesture, whatever the order of
+    /// the pieces: segments sharing an end on one layer, a via and the segment ends at its
+    /// centre, and the pickup at the origin are joined, and each part collects the nets of the
+    /// copper its pieces touch. Pieces that share no end stay apart, so a disconnected piece
+    /// lends no net. Every piece costs one probe and yields as a leg probe does.
+    ///
+    /// # Errors
+    ///
+    /// [`Stop::Exhausted`] when the budget is spent; [`Stop::Failed`] when the query fails.
+    pub(super) async fn fixed_via_blocked(&mut self, request: &Request, may_move: &(dyn Fn(usize) -> bool + Sync)) -> Result<Option<Plan>, Stop> {
+        let copper: Vec<Uuid> = {
+            let view = self.query.authority().view().ok_or_else(|| Stop::Failed(CommandError::Unavailable("Board unavailable.".into())))?;
+            view.layers().into_iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).map(|layer| layer.id).collect()
+        };
+        let parts = self.gesture_parts(request, &copper, may_move).await?;
+        for (index, piece) in request.fixed.iter().enumerate() {
+            let super::FixedCopper::Via { at, diameter_nm } = *piece else { continue };
+            super::search::yield_unit().await;
+            self.charge_probe()?;
+            let contour = Contour::capsule(at, at, diameter_nm as f64 / 2.);
+            let mut batch = RouteBatch::default();
+            let gesture = &parts[index];
+            let nets: Vec<usize> = gesture.iter().copied().collect();
+            let results = self.query.probe_membership_batched_without(&contour, &copper, &nets, may_move, &mut batch).await.map_err(Stop::Failed)?;
+            let objects = self.query;
+            // The nets the via joins: the gesture's so far and those of copper it touches.
+            let mut own = gesture.clone();
+            for decision in results.decisions.iter().filter(|decision| decision.touches && !decision.conflicting_nets) {
+                own.extend(objects[decision.second].intended_nets.iter().copied());
+            }
+            let mut blockers = Vec::new();
+            for decision in &results.decisions {
+                batch.visit().await;
+                let object = &objects[decision.second];
+                let shares_net = !object.intended_nets.is_empty() && object.intended_nets.iter().all(|net| own.contains(net));
+                let violation = if objects.is_tie_bridge(decision.second) {
+                    // As for any leg: an unapproved net-tie bridge contact blocks in every mode.
+                    decision.clearance_violation || decision.conflicting_nets
+                } else {
+                    decision.conflicting_nets
+                        || (object.mechanical && decision.clearance_violation)
+                        || (!object.mechanical
+                            && !decision.touches
+                            && !shares_net
+                            && !self.own_islands.contains(&object.island)
+                            && decision.gap_nm < decision.clearance_nm as f64)
+                };
+                if violation {
+                    blockers.push((decision.second, decision.clearance_nm));
+                }
+            }
+            let baseline = self.query.authority().rules().values;
+            let rules = results.probe_rules.as_ref().map_or(baseline, |rules| rules.hard_values(baseline));
+            if blockers.is_empty() && self.outline.allows_copper(&contour, rules.edge_clearance_nm) {
+                continue;
+            }
+            let blocker = self.named_blocker(&blockers);
+            let mut plan = self.plan(vec![self.head], Outcome::Blocked { last_legal: self.head }, blocker);
+            plan.start_blocked = true;
+            plan.start_blocker = blocker.and_then(|index| self.query.get(index)).map(|object| object.name.clone());
+            return Ok(Some(plan));
+        }
+        Ok(None)
     }
 
     /// Exactly check the leg `a`–`b` against captured copper and the board outline, charging

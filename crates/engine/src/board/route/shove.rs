@@ -2,7 +2,7 @@
 //! The shared compound transaction checks every proposed change before publication.
 use super::*;
 use crate::board::{
-    clearance::Object,
+    clearance::{Object, ObjectKind},
     geometry::Contour,
     track::{
         MAX_TRACKS,
@@ -494,6 +494,23 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         }
         Err(error) => return Err(error),
     };
+    // Refuse a gesture via against copper this mode cannot move: unlocked tracks, and in
+    // Shove through vias unlocked vias, stay for the solver to displace.
+    let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("Missing board.".into()))?;
+    let may_move = |index: usize| {
+        chains.tracks.get(&index).is_some_and(|track| !track.locked)
+            || (request.mode == Mode::ShoveVias
+                && query.objects().get(index).is_some_and(|object| {
+                    object.kind == ObjectKind::Via
+                        && Uuid::parse_str(&object.name)
+                            .ok()
+                            .and_then(|id| view.vias().binary_search_by_key(&id, |via| via.id).ok())
+                            .is_some_and(|via| !view.vias()[via].locked)
+                }))
+    };
+    if let Some(plan) = super::search::fixed_via_gate(query.into(), request, budget, progress.clone(), &may_move).await? {
+        return Ok(plan);
+    }
     let pickup = pickup(query, request)?;
     if request.mode == Mode::ShoveVias
         && let Some(plan) = joints::Motion::route(query, &chains, request, &pickup, budget, progress.clone()).await?
