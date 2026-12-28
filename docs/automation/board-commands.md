@@ -274,6 +274,26 @@ This covers marked test-point export and geometric probe access, not per-net
 coverage, copper exposure, or assembly variants. It does not generate a
 bare-board electrical netlist.
 
+## Test-point plot
+
+Run **Plot Test Points** in command search or execute `pcb.export_test_point_plot`
+with the board UUID and `purpose` (`assembly` or `fabrication`). It uses the
+[report](#test-point-csv-and-json-report) positions and default checks without
+editing the project. Mark at least one point for that purpose first. The same
+baseline and placement-origin requirements as the report apply.
+
+The vector PDF shows closed board outlines when available and a dot at each probe
+center. Only sides with marks get a page, top first. The bottom view mirrors X
+as seen from below. A `both` mark appears on both pages but is one report row.
+The pages share a scale fitted to the board and marks, not a 1:1 print scale.
+
+The reply includes `revision`, `file` (`name`, `encoding: "base64"`, `contents`),
+`sides` (`front` and/or `back`) and `points` (dot counts in page order). Save the
+decoded file as the suggested `…-test-points.pdf`. Live MCP replies are limited
+to 16 MiB, including base64 encoding and the JSON reply envelope; if a live call
+returns `cap_exceeded`, use **Plot Test Points** in the desktop editor or run
+`pcb.export_test_point_plot` in a headless session.
+
 ## Via protection
 
 Use `pcb.set_via_protection` with the board UUID, `expected_revision`, a
@@ -353,18 +373,18 @@ preserved and remain reportable.
 
 ## Electrical rules check
 
-`schematic.run_erc` runs every rule in the ERC registry, in a fixed order, on
-the open project and keeps the result as the session's ERC report. Both ERC
-commands require an open project, work with `inspect:false`,
-and change no project data, revision or undo history. A successful run returns
-`revision`, `status` (set to `"current"`) and `erc_report`.
-`schematic.erc_report` takes no parameters. `schematic.run_erc` accepts an optional
-`severities` object, for example `{"severities":{"lone_global_label":"warning"}}`.
-Allowed levels are `ignore` (default), `warning` and `error`. The choice applies
-only to this run. Unknown rules or levels are rejected without replacing the report.
+`schematic.run_erc` runs every rule in the ERC registry in a fixed order and
+keeps the result as the session's ERC report. Both ERC commands require an
+open project, work with `inspect:false` and do not change project data,
+revision or undo history. A run accepts an optional `severities` object, for
+example `{"severities":{"lone_global_label":"warning"}}`. The rule accepts
+`ignore` (default), `warning` or `error`. Leaving out the object or its rule
+uses the default; unknown rule names or values are rejected without replacing
+the previous report. `schematic.erc_report` takes no parameters. A successful
+run returns `revision`, `status` (set to `"current"`) and `erc_report`.
 
-The `erc_report` object contains `project`, `severities` (including defaults), the `revision` it ran on,
-`total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
+The `erc_report` object contains `project`, the `revision` it ran on,
+`severities` (including defaults), `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
 are left out of the rules and the counts; the report lists them in `waived` and
 waivers that no longer apply in `stale_waivers`, both omitted when empty. Each rule has a stable `rule` id,
 `title`, `total_findings`, `truncated` and a `result` keyed by result kind.
@@ -380,7 +400,7 @@ The rules, in this order, are:
   any: the bus label IDs for `bus_label_conflict`, otherwise the net or member
   names involved (see
   [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries)).
-- `hierarchy_pairing`: result `{"hierarchy_pairing": ...}`, containing
+- `hierarchy_pairing`: `result.hierarchy_pairing` contains
   `unmatched_hierarchical_label` errors for hierarchical labels on sheets without a
   parent sheet-symbol placement. Findings name the label and give its sheet path and
   position. The result includes at most 256 detailed findings, with the exact
@@ -419,71 +439,63 @@ The rules, in this order, are:
   net names, net UUIDs and signed decimal volts, plus navigable `appearances`.
   `not_checked` gives reasons separately. Each list holds up to 256 entries
   before the shared reply budget; totals count beyond the lists.
-- `no_connect_pin_connected`: result `{"pin_findings": {"project", "revision",
-  "findings", "total_findings", "truncated"}}`. It reports an `error` for each
-  part terminal whose effective electrical type is `no_connect` and that connects
-  to a net through any placed appearance, including by a wire stub, a label, or a
-  declared shared symbol contact. The finding lists its placements in `appearances`.
-  A selected alternate pin function supplies the type; otherwise
-  the primary type applies.
-  The finding key is
-  `no_connect_pin_connected/<part>/<terminal>`. An intent marker does not suppress it.
-- `net_names`: result `{"net_names": {"findings", "total_findings", "truncated"}}`.
-  It reports a `multiple_net_names` warning for each connected net with more than
-  one distinct local label, global label or power symbol name. Bus labels and
-  hierarchical interface names do not count toward a conflict (hierarchical names
-  can still affect connectivity's resolved name). Each finding gives the qualified
-  display name (`net`), the chosen name before qualification (`resolved_name`),
-  and the choice rule (`resolution`, `bytewise_smallest_name`). Its `key` is
-  `multiple_net_names/` followed by the qualified name with UTF-8 bytes escaped:
-  ASCII letters, digits, `_`, `-` and `+` are kept; other bytes become `%HH`
-  in uppercase hex (for example `Root::I2C_DATA` gives
-  `multiple_net_names/Root%3A%3AI2C_DATA`). The conflict `names` are listed in
-  byte order with `placements` (`source` of `local`, `global` or `power`,
-  `sheet`, `object` and `at`) and `total_placements`. Detail lists retain at
-  most 256 findings, 64 names per finding and 16 placements per name; totals
-  include omitted entries and `truncated` flags omitted details. Running the
-  rule does not change the resolved name or connectivity.
-- `label_names`: result `{"label_names": {"findings", "total_findings", "total_errors",
-  "truncated"}}`. The project-wide `case_only_names` warning groups distinct
-  authored names (local labels, global labels or power symbols) with the same
-  Unicode-lowercased spelling, such as `CLK` and `clk`. `local_global_same_name`
-  reports an exact spelling used by both local and global labels; it lists those
-  labels, not power symbols. When enabled, `lone_global_label` reports a global
-  label with no other global label or power symbol of the same exact resolved
-  name anywhere in the project. A local label does not count as a partner.
-  `total_errors` includes errors omitted by the detail limit. Bus labels and hierarchical interface labels do not
-  participate, and no label-name rule requires a wired connection. The `key` is the
-  rule ID followed by `/` and the escaped lowercase spelling (case-only) or exact
-  spelling (local/global or lone), using the same escaping as `net_names`. The names,
-  placements, totals and detail limits (256 findings, 64 names, 16 placements)
-  use the same conventions as `net_names`. Running the rule does not change
-  resolved names or connectivity.
+- `multiple_net_names`: `result.multiple_net_names_check` reports once per net
+  that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
+  Each finding has `severity` (`error` when two power symbol names meet,
+  otherwise `warning`), `net_id`, `net_name` (the resolved display name),
+  `resolution` (`"bytewise_smallest_name"`, the UTF-8 bytewise smallest authored
+  name rule that chose `net_name`), the sorted `names` and `power_names`, and up
+  to 64 `anchors`, each with `kind` (`power`, `global_label` or `local_label`),
+  `name`, `sheet`, `object` and `at`, plus `total_anchors` and
+  `anchors_truncated`. The report keeps up to 256 findings with exact
+  `total_findings` and `total_errors`.
+- `missing_pull`: `result.missing_pull_check` warns once per wired or named net
+  with an `open_collector` or `open_emitter` pin and no pull resistor. An
+  `output` or `power_out` pin on the net exempts it, since it drives both
+  levels; `tri_state` and `bidirectional` pins do not. A net with a declared
+  supply is held by it. A pull resistor is a part with exactly two `passive`
+  pins and positive resistor identity — either an explicit `simulation` binding
+  with `model: "resistor"`, or a bundled `resistor` / `resistor-iec` definition
+  from `basic-components` (including legacy `starter` saves) — with one pin on
+  the net and the other on a net with a declared supply. Without a simulation
+  binding, the saved definition must match the bundled revision, not just its
+  library address. Older copies can omit source attribution. An explicit
+  non-resistor model disqualifies the part. A declared supply is a power
+  symbol's terminal or a `power_out` pin, never a net or label name.
+  Non-resistive two-terminal passives (such as capacitors, inductors, diodes,
+  fuses and switches), custom symbols without a `resistor` simulation binding,
+  and passives with more than two pins (such as resistor arrays) are not
+  recognised, regardless of reference prefix or display name. Rail polarity and
+  `do_not_populate` are not checked. Each finding lists up to 64 open pins with
+  sheet positions,
+  `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
+  findings with exact totals.
+- `label_names`: `result.label_names` reports project-wide label-name findings,
+  even without a wire between the labels. `case_only_names` groups distinct
+  local, global and power names whose Unicode lowercase spellings match, such as
+  `CLK` and `clk`. `local_global_same_name` groups local and global text labels
+  with the same exact spelling, excluding power symbols. When enabled via
+  `severities.lone_global_label`, `lone_global_label` identifies one global
+  label by sheet and object ID if no other global label or power symbol uses its
+  exact spelling; local labels and differently cased spellings do not count as
+  partners. All three compare resolved names and ignore bus and hierarchical
+  labels. The `key` is the rule followed by `/` and the percent-escaped
+  lowercase (case-only) or exact (local/global and lone global) spelling. Keys
+  longer than 256 bytes use `long/` and a fingerprint instead of the escaped
+  spelling. `findings` lists up to 256 findings in key order, each with up to 64
+  `names` in byte order and 16 `placements` per name (`source`, `sheet`,
+  `object`, `at`). `total_findings`, `total_errors`, `total_names` and
+  `total_placements` count omitted entries; `truncated` flags shortened lists.
 
-Two runs on one revision with the same severities return identical bytes.
+Two runs on one revision with equal severities return identical bytes.
 
-In the desktop editor, live MCP `schematic.run_erc` (including assistant chat
-calls) is validated on the editor thread and then evaluated on a background
-worker; the editor polls for completion and the reply arrives when the worker
-finishes. Only one live run may be in flight: another request is refused with
-`busy`. If the project changes (an edit, Undo, Redo, close or reopen) before the
-run finishes, the request fails with `stale_revision` and `current_revision`. If
-the request expires, its connection or chat turn ends, or the live endpoint
-changes, it fails with `cancelled`. An open modal dialog, including the ERC
-dialog, refuses it with `unavailable`, as for other live commands. A refused,
-canceled or stale run changes neither the kept report nor the revision or undo
-history. Headless `engine.execute` runs stay synchronous and return the report
-directly.
-
-`schematic.erc_report` reads the kept report without running anything. Before
-any run it returns `status: "not_run"`. After a project edit, or an Undo or Redo of one, the report
-is `status: "stale"`: the reply gives `report_revision` and no findings.
+`schematic.erc_report` reads the cached report without running anything.
+Before the first run it returns `status: "not_run"`. After an edit, Undo or
+Redo it returns `status: "stale"` and `report_revision`, with no findings.
 In both cases `rerun` names the command to run next. Closing, opening,
-creating or importing a project discards the previous project's report; undoing
-into another project hides it as `not_run`. The
-schematic ERC dialog shows the same report; live MCP may read it while the
-dialog is open, but edits remain blocked.
-`schematic.check_no_connects` keeps its original response.
+creating or importing a project discards the previous project's report. The
+ERC dialog shows the same report and allows live MCP to read it while the
+dialog is open; edits remain blocked by the dialog.
 
 ## Differential pairs
 
@@ -710,6 +722,24 @@ number of dragged tracks. The list stops at 256 entries (`truncated: true` when
 more moved); read the board back for the rest. A move that drags nothing, or an
 unchanged transform that makes no edit, reports `count: 0` and an empty list.
 
+To move one part and leave its tracks as drawn, add `drag_tracks: false` to
+`pcb.set_footprint_transform`. `dragged_tracks` is then empty, and `detached_tracks`
+lists the track ends that lost a pad:
+
+```json
+{"detached_tracks": {"board": "<board uuid>", "count": 1, "truncated": false,
+  "ends": [{"track": "<track uuid>", "end": "start", "at": {"x_nm": 1000000, "y_nm": 1000000},
+            "footprint": "footprint-3", "pad": "1"}]}}
+```
+
+An end that still touches its pad after the move is not listed. The list stops at 256
+ends, with `count` and `truncated` as above. Circular tracks stay in place too, so a part
+that holds one can move this way. A move whose pads would join two nets is still refused.
+The list covers track ends only. A via under the pad, or a track that crosses it, can lose
+the pad without an entry, so also check the airwires or run `pcb.check_design`. Those in
+turn show only pads that the move disconnected, not a stub that ends at no other pad.
+Add `dry_run: true` to see the list before moving.
+
 The same result lists courtyard overlaps between the moved footprints and
 their neighbours in `courtyard_overlaps`. These are warnings: the move is still
 made. Each entry is the `courtyard_overlap` finding that `pcb.check_design`
@@ -754,8 +784,13 @@ reports) would exceed the 16 MiB live reply limit is refused with
 `cap_exceeded` before anything changes; retry it with `inspect: false`.
 Set-pitch distribution (`pitch_nm`) runs as a prepared copper edit and does not
 report its dragged tracks or courtyard overlaps yet; a set-pitch `dry_run`
-does report both. `pcb.move_items` and footprint placement commands
-(`pcb.place_footprint` and the assigned-footprint placements) report neither.
+does report both. `pcb.move_items` reports neither.
+
+Placing footprints drags no tracks, so `pcb.place_footprint`,
+`pcb.place_assigned_footprint` and `pcb.place_assigned_footprints` add only
+`courtyard_overlaps`, with or without inspection. It lists the pairs that include a
+footprint the command placed, also two of one group, in the same form and with the same
+limit. The placement is still made.
 
 ## Placing a footprint next to a pad
 

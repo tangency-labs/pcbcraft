@@ -96,15 +96,15 @@ in the browser.
 | Simulation | A desktop Simulation workspace on the schematic: DC operating point, DC sweep, AC response and transient analyses, with probes on the drawn circuit and bundled source, diode and transistor models | [Simulation](docs/schematic/simulation.md) |
 | Outputs | Gerber X2 copper (including poured zones), mask, paste, silkscreen and outline layers; plated and non-plated Excellon drill files with straight slots; optional Gerber X3 assembly layers and an IPC-D-356A test netlist, all in one archive; Specctra DSN export for external autorouters; vector PDF assembly drawings; a [schematic PDF](docs/manufacturing/schematic-pdf.md) from **File → Export Schematic PDF…**; a BOM and placement CSV from **Analyze → Reports → BOM**, with assembly variants from **Analyze → Reports → Variants** | [Manufacturing](docs/capabilities/manufacturing.md) |
 | Views | Workspace tabs in the title bar, with panes in columns, rows or a grid, or several desktop windows on one project session | [Quickstart](docs/quickstart.md) |
-| 3D preview | The board with its copper, pours, solder mask and silkscreen, and placed parts from their pinned STEP models, in the desktop 3D render workspace; GPU ray tracing; PNG snapshots from the CLI and headless MCP | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
+| 3D preview | The board with its copper, pours, solder mask and silkscreen, and placed parts from their pinned STEP models, in the desktop 3D render workspace; GPU ray tracing; PNG snapshots from the CLI and headless MCP; the board and its parts as one [STEP assembly](docs/pcb/step-export.md) from **File → Export STEP…**, the CLI and headless MCP | [3D preview](docs/pcb-layout-workflow.md#preview-the-board-in-3d) |
 | Libraries | Browse built-in, project-pinned and registered native libraries; see a part's symbol, footprint and STEP model together and import STEP models; author symbols and footprints, with plated slots, non-plated holes and separate pad mask and paste openings (non-plated slots over MCP), and publish revisions on desktop | [Libraries](docs/capabilities/libraries.md) |
-| Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, and desktop and CLI KiCad project import | [Projects](docs/capabilities/projects.md) |
+| Projects | Git-friendly project folder or a shareable `.pc` archive; KiCad 6 to 10 schematic import, desktop and CLI KiCad project import, and EasyEDA Pro `.epru`/`.epro2` board import | [Projects](docs/capabilities/projects.md) |
 | AI tools | Desktop Assistant with an installed agent or model endpoint, a live MCP connection to the open editor, or a headless MCP session | [AI and MCP](docs/mcp.md) |
 
 **Not there yet**
 
-- Full ERC and DRC coverage, the remaining copper-zone output, advanced routing, and
-  STEP export of the assembled board remain in development.
+- Full ERC and DRC coverage, the remaining copper-zone output and advanced routing
+  remain in development.
 - The Outline Gerber carries the board outline only, not slot contours.
 - Specctra DSN export skips pads with curved edges outside the basic shapes, openings or several
   copper regions.
@@ -174,7 +174,7 @@ uses, so a person and an agent edit one project model.
 | `crates/geometry` · `crates/units` | Regions, solids and STEP behind a kernel-neutral API; units |
 | `crates/text` | Document text formatting and variable-token recognition |
 | `crates/board-solid` | Read-only board substrate geometry and the STEP assembly writer |
-| `crates/kicad` · `crates/altium-ascii` | KiCad schematic reader; read-only Altium ASCII schematic reader |
+| `crates/kicad` · `crates/altium-ascii` · `crates/easyeda` | KiCad schematic reader; read-only Altium ASCII schematic reader; read-only EasyEDA Pro board reader |
 | `crates/appimage` | Packs and launches the Linux AppImage |
 | `apps/` | Thin desktop, CLI and web launchers |
 
@@ -182,14 +182,19 @@ The [code map in CONTRIBUTING.md](CONTRIBUTING.md#build-and-find-your-way-around
 
 ## Get started
 
-For a release or Nightly build, see [Download](#download). To **build from source**, use
-**Rust 1.95 or later**. From the repository root, build the desktop app and its companion CLI,
-then launch the editor:
+For a release or Nightly build, see [Download](#download). To **build from source**, use the
+latest stable Rust (1.101 or later). With [rustup](https://rustup.rs/) installed,
+run these commands from the repository root to update Rust, build the desktop
+app and its companion CLI, and launch the editor.
 
 ```sh
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
+
+Linux on AArch64 has no published download yet. It builds from source with the same commands;
+see [Linux on AArch64](docs/testing/desktop-builds-and-releases.md#linux-on-aarch64) for its packages.
 
 The [quickstart](docs/quickstart.md) covers opening a project, schematic editing
 and saving, with PCB tools described in the [editor guide](docs/editor-guide.md).

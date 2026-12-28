@@ -413,6 +413,43 @@ fn display_board_keeps_edge_and_overlapping_drill_cuts() {
     assert_eq!(frame_hits(&mesh, [1_800_000, 5_000_000]), [true; 2]);
 }
 
+/// Two vias whose drills overlap on a diagonal, where the kernel's own union of the circles left
+/// an invalid solid (#1962), keep both the exact solid and the 3D view.
+#[test]
+fn overlapping_via_drills_keep_the_board_available() {
+    let mut session = board(Some(1_600_000));
+    // The outline of the dual-led example, which the report used.
+    let (x, y, cut) = (20_000_000, 15_000_000, 2_000_000);
+    let outline = [[-x, cut - y], [cut - x, -y], [x - cut, -y], [x, cut - y], [x, y - cut], [x - cut, y], [cut - x, y], [-x, y - cut]];
+    draw(&mut session, &outline, true);
+    let vias = [[14_811_095, -11_438_905], [14_705_030, -11_544_970]];
+    for [x_nm, y_nm] in vias {
+        apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":x_nm,"y_nm":y_nm},"via_diameter_nm":400_000,"via_drill_nm":200_000}));
+    }
+    let solid = BoardSolid::build(view(&session));
+    if cfg!(all(target_arch = "wasm32", not(feature = "wasm-kernel"))) {
+        assert_eq!(solid.unwrap_err().code(), ErrorCode::KernelUnavailable);
+        return;
+    }
+    let exact = substrate::tessellate(&solid.unwrap().body, 1_000).unwrap();
+    let display = display_board(view(&session), 1_000).unwrap().0;
+    for mesh in [&exact, &display] {
+        for [x, y] in vias {
+            assert_eq!(frame_hits(mesh, [x, -y]), [false; 2], "the drill at ({x}, {y}) is open");
+        }
+        assert_eq!(frame_hits(mesh, [14_900_000, 11_600_000]), [true; 2], "the board beside the drills is solid");
+    }
+}
+
+/// Refused holes are named where the editor shows them, with Y down, and a long list is cut short.
+#[test]
+fn refused_holes_are_named_in_editor_coordinates() {
+    assert_eq!(hole_list(&[]), None);
+    let pair = [BoardPoint([14_811_095, 11_438_905]), BoardPoint([14_705_030, 0])];
+    assert_eq!(hole_list(&pair).unwrap(), "(14.811095, -11.438905) mm, (14.705030, 0.000000) mm");
+    assert!(hole_list(&[pair[0]; 10]).unwrap().ends_with(" and 2 more"));
+}
+
 /// A dense board keeps its drill mouths open without a large solid Boolean.
 #[test]
 fn display_board_keeps_dense_interior_drills_open() {
@@ -523,8 +560,8 @@ fn exports_the_board_and_both_models_at_their_placed_transforms() {
     assert_eq!(
         assembly.components,
         [
-            PlacedComponent { footprint: ids[0].clone(), model: 0, transform: top },
-            PlacedComponent { footprint: ids[1].clone(), model: 1, transform: bottom },
+            PlacedComponent { footprint: ids[0].clone(), name: "R1".into(), model: 0, transform: top },
+            PlacedComponent { footprint: ids[1].clone(), name: "R2".into(), model: 1, transform: bottom },
         ]
     );
 
@@ -539,6 +576,40 @@ fn exports_the_board_and_both_models_at_their_placed_transforms() {
     let (placed, placed_box) = &read["model-b"];
     assert_near(placed, &bottom);
     assert_box(placed_box, [28_000_000, -6_500_000, -3_600_000], [31_000_000, -4_500_000, -1_600_000]);
+}
+
+/// Rebase the two-sided fixture on a point 1 mm above the top face, keeping the
+/// quarter turn, bottom flip and copper registration intact.
+#[test]
+fn step_origin_moves_the_whole_assembly() {
+    use pcbcraft_geometry::AssemblyPart;
+    if no_kernel() {
+        return;
+    }
+    let (mut session, ids) = two_sided_board();
+    draw(&mut session, &[[18_000_000, 8_000_000], [22_000_000, 8_000_000], [22_000_000, 12_000_000], [18_000_000, 12_000_000]], true);
+    for x_nm in [5_000_000, 35_000_000] {
+        apply(&mut session, "pcb.add_via", json!({"at":{"x_nm":x_nm,"y_nm":15_000_000},"via_diameter_nm":1_600_000,"via_drill_nm":1_000_000}));
+    }
+    let [a, b] = models();
+    let parts = [AssemblyPart { name: "a", bodies: &[&a] }, AssemblyPart { name: "b", bodies: &[&b] }];
+    let pad = Body::cuboid("foil", [0, -1_000_000, 0], [1_000_000, 1_000_000, 35_000]).unwrap();
+    let fixed = [AssemblyPart { name: "top", bodies: &[&pad] }];
+    let cancelled = BoardAssembly::build_parts_checked(view(&session), "fixture", &parts, &bindings(&ids), &fixed, [0; 3], || {
+        Err(AssemblyError::ModelIntegrity("checkpoint".into()))
+    });
+    assert_eq!(cancelled.unwrap_err(), AssemblyError::ModelIntegrity("checkpoint".into()));
+    let build = |origin| BoardAssembly::build_parts_at(view(&session), "fixture", &parts, &bindings(&ids), &fixed, origin);
+    let baseline = build([0; 3]).unwrap();
+    assert_eq!(baseline.step, BoardAssembly::build_parts(view(&session), "fixture", &parts, &bindings(&ids), &fixed).unwrap().step);
+    let assembly = build([10_000_000, -6_000_000, 1_000_000]).unwrap();
+    let read = read_back(&assembly.step);
+    assert_eq!(read.len(), 4);
+    assert_box(&read["Board substrate"].1, [-10_000_000, -14_000_000, -2_600_000], [30_000_000, 6_000_000, -1_000_000]);
+    assert_box(&read["foil"].1, [-10_000_000, 5_000_000, -1_000_000], [-9_000_000, 6_000_000, -965_000]);
+    assert_near(&read["model-a"].0, &Transform { axes: [[0., 1., 0.], [-1., 0., 0.], [0., 0., 1.]], translation_nm: [0, 0, -800_000] });
+    assert_near(&read["model-b"].0, &Transform { axes: [[-1., 0., 0.], [0., 1., 0.], [0., 0., -1.]], translation_nm: [20_000_000, 0, -2_600_000] });
+    assert!(build([i64::MIN, 0, 0]).is_err());
 }
 
 /// Exporting the same board again gives the same bytes. Moving the top part 2 mm and exporting
@@ -637,6 +708,79 @@ fn refuses_undeclared_thickness_and_stale_bindings() {
         BoardAssembly::build(view(&session), "board", &[], &missing).unwrap_err(),
         AssemblyError::UnknownModel { footprint: ids[0].clone(), model: 0 }
     );
+}
+
+/// Each component occurrence is named by its reference designator; the board keeps its name.
+#[test]
+fn component_occurrences_are_named_by_reference_designator() {
+    if no_kernel() {
+        return;
+    }
+    let (session, ids) = two_sided_board();
+    let [a, b] = models();
+    let assembly = BoardAssembly::build(view(&session), "two-sided", &[&a, &b], &bindings(&ids)).unwrap();
+    let text = String::from_utf8(assembly.step).unwrap();
+    for name in ["board", "R1", "R2"] {
+        assert_eq!(text.matches(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}'")).count(), 1, "{name}");
+    }
+    assert!(!text.contains("component:"));
+}
+
+/// A reference two footprints share, or none, still names one part alone.
+#[test]
+fn shared_or_empty_references_are_told_apart_by_footprint() {
+    let names = crate::assembly::occurrence_names(
+        [("footprint-1", "R1"), ("footprint-2", "R?"), ("footprint-3", "R?"), ("footprint-4", ""), ("footprint-5", " C1 ")],
+        [],
+    );
+    assert_eq!(names, ["R1", "R? (footprint-2)", "R? (footprint-3)", "footprint-4", "C1"]);
+    let names = crate::assembly::occurrence_names(
+        [("footprint-1", ""), ("footprint-2", "footprint-1"), ("footprint-3", "footprint-1 (2)"), ("a", "R?"), ("b", "R?"), ("c", "R? (a)")],
+        [],
+    );
+    assert_eq!(names, ["footprint-1 (3)", "footprint-1", "footprint-1 (2)", "R? (a) (2)", "R? (b)", "R? (a)"]);
+}
+
+/// Reserve board and fixed names even for unique references and generated fallback labels.
+#[test]
+fn occurrence_names_reserve_board_and_fixed_parts() {
+    let names = crate::assembly::occurrence_names([("a", " board "), ("b", "top"), ("c", "board (a)"), ("d", "")], ["top", "top (b)", "d"]);
+    assert_eq!(names, ["board (a) (2)", "top (b) (2)", "board (a)", "d (2)"]);
+}
+
+/// A board with no Board Outline is refused with a message that says what to draw, before
+/// thickness or bindings are looked at.
+#[test]
+fn refuses_a_board_without_an_outline() {
+    let session = board(None);
+    let error = BoardAssembly::build(view(&session), "board", &[], &BTreeMap::new()).unwrap_err();
+    assert_eq!(error, AssemblyError::NoOutline);
+    assert!(error.to_string().contains("draw a closed Board Outline"), "{error}");
+}
+
+/// Fixed parts are placed once in the board frame after the board, and a model of several
+/// bodies is written as one part holding them all.
+#[test]
+fn fixed_parts_and_multi_body_models_are_written_as_parts() {
+    use pcbcraft_geometry::AssemblyPart;
+    if no_kernel() {
+        return;
+    }
+    let (session, ids) = two_sided_board();
+    let [a, b] = models();
+    let pad = Body::cuboid("Copper top", [1_000_000, -2_000_000, 0], [1_000_000, 1_000_000, 35_000]).unwrap();
+    let pair = [&a, &b];
+    let fixed = [AssemblyPart { name: "copper top", bodies: &[&pad] }];
+    let model = [AssemblyPart { name: "pair", bodies: &pair }];
+    let only_top = BTreeMap::from([(ids[0].clone(), Binding { model: 0, alignment: Transform::IDENTITY })]);
+    let assembly = BoardAssembly::build_parts(view(&session), "two-sided", &model, &only_top, &fixed).unwrap();
+    assert_eq!(assembly.components.len(), 1);
+    let read = read_back(&assembly.step);
+    assert_eq!(read.keys().collect::<Vec<_>>(), ["Board substrate", "Copper top", "model-a", "model-b"]);
+    assert_near(&read["Copper top"].0, &Transform::IDENTITY);
+    let text = String::from_utf8(assembly.step).unwrap();
+    assert!(text.contains("NEXT_ASSEMBLY_USAGE_OCCURRENCE('copper top','copper top'"));
+    assert!(text.contains("PRODUCT('pair','pair'"));
 }
 
 /// Quarter turns are exact, and an odd angle composes with a bottom-side turn-over in the

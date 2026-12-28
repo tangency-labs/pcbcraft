@@ -78,12 +78,6 @@ check implementation. The check is also the first rule of the ERC rule registry:
 `schematic.check_no_connects` ignores waivers and reports them.
 The second rule, `bus`, checks bus names and bus entries; see
 [bus wires and entries](net-labels.md#bus-wires-and-entries).
-The remaining rules are `hierarchy_pairing`, `undriven_input`, `multiply_driven`, `pin_conflict`,
-`voltage_rating`, `capacitor_polarity`, `no_connect_pin_connected` (reporting an error when a pin
-whose effective type is `no_connect` is connected to any net, which a marker never suppresses), `net_names`, and
-`label_names`. Both `no_connect` and `no_connect_pin_connected` use
-the selected alternate pin function's electrical type when one is selected and
-the primary library type otherwise.
 
 ## Native format review
 
@@ -114,14 +108,13 @@ The intent check returns source revision, stable rule/address keys and navigable
 terminal/sheet positions. It distinguishes valid intentional disconnection,
 unmarked unconnected terminals and dangling wire ends, connected marked targets,
 missing targets and incompatible electrical types. The **Analyze → ERC** dialog shows
-the session's ERC report, the same one MCP reads (covering no-connect markers,
-bus names and entries, unmatched hierarchical labels, connected library
-`no_connect` pins and multiple authored net names), and hides
-its rows once the schematic changes until it is rerun. It does not claim the
-complete type-conflict or power-driver checks tracked by #47, or incremental
-scheduling under #245/#243.
+the session's ERC report, the same one MCP reads, and hides its rows once the
+schematic changes until it is rerun. It does not claim the complete type-conflict or
+power-driver checks tracked by #47, or incremental scheduling under #245/#243.
 Marking a wire end suppresses only that endpoint's `dangling_wire` warning;
-`no_connect_not_dangling` reports retained connected ends from older projects. Normal netlist inspection
+`no_connect_not_dangling` reports a marked end that is connected anyway: retained ends from older
+projects that gained another wire, and ends a label, power port or sheet pin sits exactly on.
+The canvas draws those marks in the conflict colour from the same decision. Normal netlist inspection
 and physical board DRC continue to describe the actual connectivity.
 There are at most 1,024 marker records per part and 4,096 per project. All
 transactions, including compound pastes, validate these limits before publication.

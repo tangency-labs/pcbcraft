@@ -16,7 +16,7 @@ use uuid::Uuid;
 /// A hierarchical label on a sheet with no parent sheet-symbol placement.
 pub const UNMATCHED_HIERARCHICAL_LABEL: &str = "unmatched_hierarchical_label";
 
-pub(super) const MAX_FINDINGS: usize = 256;
+const MAX_FINDINGS: usize = 256;
 
 /// One sheet referenced by an unmatched-label finding, with its display path.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

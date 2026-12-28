@@ -98,20 +98,6 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
-    pub(crate) fn parent_appearance(&self, origin: Point, size: Point) -> SheetPin<'_> {
-        let pin = self.parent_pin.unwrap_or(ParentPin {
-            edge: if self.direction.right() { PinEdge::Right } else { PinEdge::Left },
-            offset_nm: automatic_offset(self.slot),
-        });
-        SheetPin { at: pin.on_border(origin, size), edge: pin.edge, label: self }
-    }
-    pub(crate) fn grow_parent_size(&self, size: &mut Point) {
-        match self.parent_pin {
-            Some(ParentPin { edge: PinEdge::Top | PinEdge::Bottom, offset_nm }) => size.x_nm = size.x_nm.max(offset_nm),
-            Some(ParentPin { offset_nm, .. }) => size.y_nm = size.y_nm.max(offset_nm),
-            None => size.y_nm = size.y_nm.max((i64::from(self.slot) * 2 + 6) * schematic::GRID_NM),
-        }
-    }
     pub fn orientation(&self) -> schematic::PinOrientation {
         use schematic::PinOrientation::{Left, Right};
         self.orientation.unwrap_or(if self.direction.right() { Right } else { Left })
@@ -368,11 +354,15 @@ impl Project {
     /// Pins derive names/directions from child records while stable slots preserve other pins.
     pub fn sheet_pins<'a>(&'a self, block: &'a SheetSymbol) -> impl Iterator<Item = SheetPin<'a>> + 'a {
         let size = self.sheet_symbol_size(block);
-        self.sheets
-            .iter()
-            .find(|s| s.sheet_id == block.child)
-            .into_iter()
-            .flat_map(move |s| s.labels.iter().map(move |label| label.parent_appearance(block.at, size)))
+        self.sheets.iter().find(|s| s.sheet_id == block.child).into_iter().flat_map(move |s| {
+            s.labels.iter().map(move |label| {
+                let pin = label.parent_pin.unwrap_or(ParentPin {
+                    edge: if label.direction.right() { PinEdge::Right } else { PinEdge::Left },
+                    offset_nm: automatic_offset(label.slot),
+                });
+                SheetPin { at: pin.on_border(block.at, size), edge: pin.edge, label }
+            })
+        })
     }
 
     /// Minimum extent with clearance below all occupied automatic pin slots and up to each moved
@@ -382,7 +372,11 @@ impl Project {
         let mut size = MIN_SHEET_SYMBOL_SIZE;
         if let Some(child) = self.sheets.iter().find(|s| s.sheet_id == block.child) {
             for label in child.labels.iter() {
-                label.grow_parent_size(&mut size);
+                match label.parent_pin {
+                    Some(ParentPin { edge: PinEdge::Top | PinEdge::Bottom, offset_nm }) => size.x_nm = size.x_nm.max(offset_nm),
+                    Some(ParentPin { offset_nm, .. }) => size.y_nm = size.y_nm.max(offset_nm),
+                    None => size.y_nm = size.y_nm.max((i64::from(label.slot) * 2 + 6) * schematic::GRID_NM),
+                }
             }
         }
         size

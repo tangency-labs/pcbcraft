@@ -5,57 +5,6 @@ fn run(s: &Session) -> erc::Report {
     erc::run(s.project().unwrap(), s.revision())
 }
 
-/// Detection shares the metered component walk, even with a no-connect waiver. Only a real
-/// polarized part warrants a separate synchronous evaluator poll, never an empty fallback scan.
-#[test]
-fn polarity_probes_share_one_record_steps_and_isolate_evaluation() {
-    use erc::capacitor_polarity::ROLE_PROBES;
-
-    let mut s = with_parts(&[("electrolytic", None)]);
-    for x in 1..=32 {
-        apply(&mut s, crate::PLACE_SYMBOL, json!({"definition":"resistor","x_nm":x * 12_700_000,"y_nm":0})).unwrap();
-    }
-    for polarized in [false, true] {
-        if polarized {
-            place(&mut s, "electrolytic", 0, ["GND", "VCC"]);
-        }
-        let parts = s.project().unwrap().components().count();
-        let key = run(&s).no_connect().unwrap().findings[0].key.clone();
-        for waived in [false, true] {
-            if waived {
-                apply(&mut s, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Unused pin"})).unwrap();
-            }
-            let mut job = s.prepare_erc(&json!({})).unwrap();
-            let mut metered = 0;
-            let mut evaluations = 0;
-            loop {
-                let stage = job.progress().stage;
-                ROLE_PROBES.set(0);
-                erc::reset_observed();
-                let done = job.step(1);
-                let probes = ROLE_PROBES.get();
-                if stage == erc::CAPACITOR_POLARITY.title {
-                    assert_eq!(erc::observed_count(), 0);
-                    assert_eq!(probes, parts);
-                    evaluations += 1;
-                } else {
-                    assert!(probes + erc::observed_count() <= 1, "{stage} used {probes} polarity probes");
-                    metered += probes;
-                }
-                if done {
-                    break;
-                }
-            }
-            assert_eq!(metered, parts);
-            assert_eq!(evaluations, usize::from(polarized));
-            assert_eq!(json!(job.take_report().unwrap()), json!(run(&s)));
-            if waived {
-                s.apply("edit.undo", &Json::Null).unwrap();
-            }
-        }
-    }
-}
-
 /// Verify a 25 V electrolytic with + on GND (0 V) and − on VCC (12 V) passes voltage rating,
 /// emits one polarity error, marks reports stale on Undo, and clears after swapping connections.
 #[test]
@@ -115,7 +64,6 @@ fn overvoltage_in_either_direction_and_independent_waivers() {
             assert_eq!(waived.total_errors(), 1);
             assert_eq!(waived.voltage_rating().unwrap().total_errors, remaining);
             assert_eq!(waived.waived.len(), 1);
-            erc::tests::assert_batched_report(&s, &waived);
             s.apply("edit.undo", &Json::Null).unwrap();
             assert_eq!(run(&s).total_errors(), 2);
         }

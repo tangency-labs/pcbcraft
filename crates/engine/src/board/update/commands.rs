@@ -2,7 +2,7 @@
 
 use super::{
     Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_candidate_for_preview,
-    apply_selected_candidate, apply_selected_candidate_for_preview, preview_for_board, require_unlocked_removals, selection::Selection,
+    apply_selected_candidate, apply_selected_candidate_for_preview, require_unlocked_removals, selection::Selection,
 };
 use crate::{
     CommandError, Session,
@@ -258,19 +258,7 @@ impl Session {
         let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
         let partial_consent = requested.is_some();
         let excluded = requested.unwrap_or_default();
-        let source = super::capture_source(&snapshot)?;
-        let accepted = if let Some(baseline) = &snapshot.board.baseline {
-            Arc::clone(baseline)
-        } else if snapshot.board.footprints().is_empty() {
-            let target = snapshot.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
-            Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
-        } else {
-            return Err(CommandError::Unavailable(
-                "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
-            ));
-        };
-        let proposed = Baseline::proposed(&snapshot, &Baseline::current_choices(&snapshot), source).map_err(CommandError::InvalidParams)?;
-        let changes = preview_for_board(&snapshot.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
+        let (accepted, proposed, changes) = super::reconcile(&snapshot)?;
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::EcoDiff);

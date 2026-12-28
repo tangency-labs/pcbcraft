@@ -103,28 +103,16 @@ impl Project {
         self.resolved_net_name_on_page(name, None)
     }
 
-    /// Resolve electrical identity on an explicit sheet without projecting a new snapshot.
-    pub(crate) fn resolved_net_name_on_sheet<'a>(&self, sheet: SheetTarget, name: &'a str) -> std::borrow::Cow<'a, str> {
-        self.resolved_net_name_for(sheet, name, None)
-    }
-
     /// Resolve electrical identity with an optional source instance page for a flat clipboard.
     pub(crate) fn resolved_net_name_on_page<'a>(&self, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
-        self.resolved_net_name_for(self.sheet_target(), name, page)
-    }
-
-    fn resolved_net_name_for<'a>(&self, sheet: SheetTarget, name: &'a str, page: Option<(usize, usize)>) -> std::borrow::Cow<'a, str> {
         if !name.contains("${") {
             return std::borrow::Cow::Borrowed(name);
         }
+        let sheet = self.sheet_target();
         let resolved = match page {
             Some((number, total)) => self.resolve_text_for_output_page(sheet, name, number, total),
             None => self.resolve_text(Some(sheet), name),
         };
-        Self::validated_net_name(name, resolved)
-    }
-
-    pub(crate) fn validated_net_name(name: &str, resolved: crate::parameters::Resolved) -> std::borrow::Cow<'_, str> {
         if !resolved.unknown.is_empty()
             || resolved.text.trim().is_empty()
             || resolved.text.trim() != resolved.text

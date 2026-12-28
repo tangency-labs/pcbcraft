@@ -416,7 +416,7 @@ fn nearest_segment_arc_pair(a: (f64, f64), b: (f64, f64), arc: &ArcGeometry) -> 
     let on_circle = |p: (f64, f64)| {
         let (dx, dy) = (p.0 - cx, p.1 - cy);
         let distance = dx.hypot(dy);
-        (distance > 0. && arc.contains_angle(dy.atan2(dx))).then(|| (cx + dx / distance * radius, cy + dy / distance * radius))
+        if distance > 0. && arc.contains_angle(dy.atan2(dx)) { Some((cx + dx / distance * radius, cy + dy / distance * radius)) } else { None }
     };
     let mut candidates = vec![(a, nearest_on_arc(arc, a)), (b, nearest_on_arc(arc, b))];
     for end in [as_f64(arc.start_point()), as_f64(arc.end_point())] {

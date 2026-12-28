@@ -49,7 +49,6 @@ fn a_waived_finding_is_listed_apart_until_the_waiver_goes() {
     let after = report(&session);
     assert_eq!((after.total_findings, after.waived.len(), after.stale_waivers.len()), (1, 1, 0));
     assert_eq!(after.no_connect().unwrap().wire_findings.len(), 0);
-    crate::erc::tests::assert_batched_report(&session, &after);
     let waived = &after.waived[0];
     assert_eq!((waived.id.key.as_str(), waived.reason.as_str()), (wire.as_str(), "Reserved for the next revision"));
     assert!(matches!(&waived.finding, Finding::WireEnd(finding) if finding.key == wire));
@@ -142,7 +141,6 @@ fn a_pin_conflict_can_be_waived_until_its_net_changes() {
 
     waive(&mut session, &key, "Outputs share the load").unwrap();
     let waived = report(&session);
-    crate::erc::tests::assert_batched_report(&session, &waived);
     let conflicts = waived.pin_conflict().unwrap();
     assert_eq!((conflicts.total_findings, conflicts.error_count, conflicts.findings.len()), (0, 0, 0));
     assert!(matches!(&waived.waived[0].finding, Finding::PinConflict(finding) if finding.key == key && finding.members.len() == 2));

@@ -57,15 +57,9 @@ pub struct Report {
     pub truncated: bool,
 }
 
-// Count actual probes, including those made by the synchronous evaluator, independently of the meter.
-#[cfg(test)]
-thread_local! { pub(super) static ROLE_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-
 /// Return two-terminal polarity roles (`Some(Some([+, -]))`), unknown/ineligible polarized roles
 /// (`Some(None)`), or `None` for non-polarized parts.
 fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
-    #[cfg(test)]
-    ROLE_PROBES.set(ROLE_PROBES.get() + 1);
     if part.definition.bundled_polarized_capacitor() {
         return Some((part.definition.pins().len() == 2).then_some(["1", "2"]));
     }
@@ -75,15 +69,6 @@ fn roles(part: &PartInstance) -> Option<Option<[&str; 2]>> {
     }
 }
 
-/// Unknown roles also require evaluation so they appear in `not_checked`.
-pub(super) fn is_polarized(part: &PartInstance) -> bool {
-    roles(part).is_some()
-}
-
-pub(super) fn empty_report(project: &Project, revision: u64) -> Report {
-    Report { project: project.id(), revision, total_findings: 0, findings: vec![], total_not_checked: 0, not_checked: vec![], truncated: false }
-}
-
 /// Evaluate declared polarized capacitors against signed DC potentials at their first shared
 /// reference (Earth or a common floating net). Parts with unknown roles, disconnected or ambiguous
 /// terminals, missing DC declarations, peak AC steps, circular references, or no shared reference
@@ -91,7 +76,8 @@ pub(super) fn empty_report(project: &Project, revision: u64) -> Report {
 /// `screen` before counting, and both detail lists are capped at `MAX_LISTED` while totals count
 /// every item.
 pub(super) fn evaluate(project: &Project, revision: u64, screen: &mut Screen) -> RuleResult {
-    let mut report = empty_report(project, revision);
+    let mut report =
+        Report { project: project.id(), revision, total_findings: 0, findings: vec![], total_not_checked: 0, not_checked: vec![], truncated: false };
     let mut parts = project.components().filter_map(|part| Some((part, roles(part)?))).peekable();
     if parts.peek().is_none() {
         return RuleResult::CapacitorPolarity(report);

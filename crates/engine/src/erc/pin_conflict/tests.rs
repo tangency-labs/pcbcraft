@@ -305,53 +305,16 @@ fn child_only_join_does_not_create_parent_sheet_pin_conflict() {
     assert_eq!(flat.net_index_for_endpoint(parent_b), Some(flattened_net));
 
     let report = project.check_pin_conflicts(session.revision());
-    crate::erc::tests::assert_batched_report(&session, &run(project, session.revision()));
     assert_eq!(report.total_findings, 0, "remote-only join must be clean: {:?}", report.findings);
 
     wire_endpoints(&mut session, parent, parent_a, parent_b);
     let report = session.project().unwrap().check_pin_conflicts(session.revision());
     assert_eq!(report.total_findings, 1);
     let finding = &report.findings[0];
-    crate::erc::tests::assert_batched_report(&session, &run(session.project().unwrap(), session.revision()));
     assert_eq!(finding.cell, "interface_output:interface_output");
     assert_eq!(finding.severity, ConflictSeverity::Error);
     assert_eq!(finding.sheet, Some(parent));
     assert_eq!(finding.total_members, 2);
-}
-
-/// Separate parent groups share one flattened net and one persistent-ID lookup.
-#[test]
-fn child_only_join_scans_flattened_anchors_once() {
-    const N: usize = 16;
-    let mut session = Session::default();
-    session.apply("project.new", &json!({})).unwrap();
-    let parent = session.project().unwrap().sheet_target();
-    apply(&mut session, CREATE_CHILD, json!({"name":"Child","x_nm":50_800_000,"y_nm":0}));
-    let child = session.project().unwrap().sheets().nth(1).unwrap().target;
-    let mut previous = None;
-    for i in 0..N {
-        let y = i as i64 * 10_160_000;
-        apply(&mut session, ADD_LABEL, json!({"sheet":child.id(),"name":format!("P{i}"),"direction":"output","x_nm":0,"y_nm":y}));
-        let id = session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels()[i].id;
-        if let Some(other) = previous.replace(WireEndpoint::Label(id)) {
-            wire_endpoints(&mut session, child, other, WireEndpoint::Label(id));
-        }
-    }
-    for i in 0..N {
-        let project = session.project().unwrap();
-        let port = project.sheet_pins(&project.subsheets[0]).nth(i).unwrap();
-        let id = port.label.id;
-        let at = port.at;
-        apply(&mut session, crate::PLACE_RESISTOR, json!({"sheet":parent.id(),"x_nm":at.x_nm + 25_400_000,"y_nm":at.y_nm}));
-        let pin = session.project().unwrap().for_sheet(parent).unwrap().symbols()[i].terminals()[0];
-        wire_endpoints(&mut session, parent, WireEndpoint::Terminal(pin), WireEndpoint::SheetPin(id));
-    }
-    let expected = run(session.project().unwrap(), session.revision());
-    assert_eq!(expected.pin_conflict().unwrap().nets_checked, 1);
-    cooperative::ANCHOR_VISITS.set(0);
-    crate::erc::tests::assert_batched_report(&session, &expected);
-    // Each pair of sheet pin and child port shares an anchor; each resistor adds one more.
-    assert_eq!(cooperative::ANCHOR_VISITS.get(), 2 * N);
 }
 
 /// Load a minimal single-unit symbol with the given `(pin_id, electrical_type)` list into

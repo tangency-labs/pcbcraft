@@ -245,7 +245,7 @@ pub enum EntryStatus {
 impl EntryStatus {
     /// The check finding for this status, if it is one. Bus-level problems are reported once
     /// for the bus, not again for each of its entries.
-    pub(crate) fn finding(self) -> Option<(&'static str, &'static str)> {
+    fn finding(self) -> Option<(&'static str, &'static str)> {
         match self {
             Self::Connected | Self::BusUnnamed | Self::BusConflict => None,
             Self::OffBus => Some(("bus_entry_off_bus", "error")),
