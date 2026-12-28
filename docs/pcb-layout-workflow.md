@@ -312,13 +312,15 @@ per-body B-rep decode, or per-body tessellation call finishes before the thread
 exits). The reference is not saved, linked, or included in electrical data,
 fabrication or export. This is a visual reference, not a clearance check or
 face mating tool. It fades with the rest of the assembly while a net is
-highlighted. Live MCP clients use `app.preview_step` with an absolute path and
+highlighted. Live MCP clients use `app.preview_step` with an absolute `.step` or
+`.stp` path, `app.inspect_step` to poll the pane's compact status, and
 `app.clear_step`. `app.preview_step` returns a top-level `step_reference`
 acknowledgment (`view`, `request_id`, `pending: true`), even with `inspect: false`
 or when an oversized editor inspection is omitted (`inspection_omitted: true`);
-match that `request_id` against the view's `render.step_reference.request_id`
-in `inspect_editor` before using the result. A changed or missing ID means
-that request no longer owns the pane's result. See [live commands](mcp.md).
+match that `request_id` against `app.inspect_step` (with `inspect: false` for a
+compact reply, or `render.step_reference.request_id` in `inspect_editor`) before
+using the result. A changed or missing ID means that request no longer owns the
+pane's result. See [live commands](mcp.md).
 
 The preview reads boundary solids and surface models from AP203, AP214 or AP242
 files. An edge with no exact curve on its face is fitted within the accuracy the

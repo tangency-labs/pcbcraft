@@ -3508,21 +3508,36 @@ mod copper_tests {
             let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
             assert_eq!(entry["render"]["step_reference"]["request_id"], request_id);
 
+            // Poll completion via app.inspect_step (inspect: false) over the live socket.
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let inspection = crate::window_commands::inspect_editor(h.state());
-                let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
-                if entry["render"]["step_reference"]["pending"] == false {
-                    assert_eq!(entry["render"]["step_reference"]["request_id"], request_id);
+                let poll = json!({
+                    "method": "engine.execute",
+                    "params": {"command": "app.inspect_step", "inspect": false, "params": {"view": view}},
+                });
+                let mut poll_peer = Connection::connect(port, &token, poll, timeout).unwrap();
+                let poll_req = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+                let poll_res = poll_req.dispatch(h.state_mut(), &ctx).unwrap();
+                poll_req.answer(Ok(poll_res));
+                let poll_reply = poll_peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+                assert_eq!(poll_reply["result"]["revision"], before);
+                assert!(poll_reply["result"].get("views").is_none());
+                let status = &poll_reply["result"]["step_reference"];
+                assert_eq!(status["view"], view);
+                assert_eq!(status["request_id"], request_id);
+                if status["pending"] == false {
+                    assert!(status["error"].is_null(), "{status}");
+                    assert_eq!(status["occurrences"], 1);
+                    assert!(status["source"]["sha256"].is_string());
                     break;
                 }
-                assert!(Instant::now() < deadline, "STEP preview did not settle");
-                h.step();
+                assert!(Instant::now() < deadline, "STEP preview did not settle via app.inspect_step");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
 
-        // 2. inspect: true with an oversized editor inspection compacts to revision + step_reference + inspection_omitted.
+        // 2. inspect: true with an oversized editor inspection compacts to revision + step_reference + inspection_omitted
+        // for both app.preview_step and app.inspect_step.
         for timed in [false, true] {
             let (mut h, ctx, view) = make_ready_render_app();
             let timeout = Duration::from_secs(10);
@@ -3556,15 +3571,36 @@ mod copper_tests {
             assert!(reply["result"].get("padding").is_none());
             assert_eq!(reply.get(WIRE_TIMING_KEY).is_some(), timed);
 
+            // Poll completion with app.inspect_step even when full inspection is oversized.
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
-                let inspection = crate::window_commands::inspect_editor(h.state());
-                let entry = inspection["views"].as_array().unwrap().iter().find(|entry| entry["id"] == view).unwrap();
-                if entry["render"]["step_reference"]["pending"] == false {
+                let mut poll = json!({
+                    "method": "engine.execute",
+                    "params": {"command": "app.inspect_step", "params": {"view": view}},
+                });
+                if timed {
+                    poll[WIRE_TIMING_KEY] = true.into();
+                }
+                let mut poll_peer = Connection::connect(port, &token, poll, timeout).unwrap();
+                let poll_req = h.state().live_control.as_ref().unwrap().requests.recv_timeout(timeout).unwrap();
+                let mut poll_res = poll_req.dispatch(h.state_mut(), &ctx).unwrap();
+                poll_res["padding"] = Value::String("x".repeat(pcbcraft_mcp::live::MAX_REPLY_BYTES));
+                poll_req.answer(Ok(poll_res));
+                let poll_reply = poll_peer.receive(pcbcraft_mcp::live::MAX_REPLY_BYTES).unwrap().unwrap();
+                assert_eq!(poll_reply["result"]["revision"], before);
+                assert_eq!(poll_reply["result"]["inspection_omitted"], true);
+                assert!(poll_reply["result"].get("views").is_none());
+                assert!(poll_reply["result"].get("padding").is_none());
+                assert_eq!(poll_reply.get(WIRE_TIMING_KEY).is_some(), timed);
+                let status = &poll_reply["result"]["step_reference"];
+                assert_eq!(status["view"], view);
+                assert_eq!(status["request_id"], ack["request_id"]);
+                if status["pending"] == false {
+                    assert!(status["error"].is_null(), "{status}");
+                    assert_eq!(status["occurrences"], 1);
                     break;
                 }
-                assert!(Instant::now() < deadline, "STEP preview did not settle");
-                h.step();
+                assert!(Instant::now() < deadline, "STEP preview did not settle via oversized app.inspect_step");
                 std::thread::sleep(Duration::from_millis(5));
             }
         }

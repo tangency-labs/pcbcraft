@@ -128,9 +128,8 @@ impl Job {
         )
     }
 
-    /// Notification can run before the thread returns. Keep the handle independently of the result.
-    /// Jobs created directly through `spawn` start in `PHASE_DECODING` so their compute slot stays
-    /// held until the thread exits.
+    /// Test helper that wraps [`Self::spawn_with_phase`] starting in `PHASE_DECODING` so the
+    /// compute slot stays held until the thread exits.
     #[cfg(test)]
     pub(super) fn spawn(
         request: EnclosureRequest,
@@ -141,6 +140,10 @@ impl Job {
         Self::spawn_with_phase(request, progress, Arc::new(AtomicU8::new(PHASE_DECODING)), load, notify)
     }
 
+    /// Spawn a STEP preview worker thread with caller-managed lifecycle `phase`. Converts panics
+    /// in `load` into user-facing errors, discards any completed preview if cancelled, sends the
+    /// result before invoking `notify` (which may run before the thread itself exits), and keeps
+    /// the thread handle separate from the result channel.
     fn spawn_with_phase(
         request: EnclosureRequest,
         progress: Progress,
@@ -224,11 +227,20 @@ fn run_read_then_decode(
     decode(&bytes, cancel)
 }
 
-/// Bound the selected file by type, actual bytes read, and cancellation between chunks.
+/// True when `path` names a `.step` or `.stp` file (case-insensitive), matching the library
+/// 3D model importer's file-type check before touching the filesystem.
+pub(super) fn is_step_path(path: &Path) -> bool {
+    matches!(path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref(), Some("step" | "stp"))
+}
+
+/// Bound the selected file by suffix, type, actual bytes read, and cancellation between chunks.
 fn read_file(path: &Path, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, String> {
     const CHUNK: usize = 64 * 1024;
     if cancel.load(Ordering::Acquire) {
         return Ok(None);
+    }
+    if !is_step_path(path) {
+        return Err("Choose a .step or .stp file.".into());
     }
     let file_error = |error| format!("Could not read the STEP file. {error}");
     let check = |metadata: std::fs::Metadata| {
@@ -267,4 +279,24 @@ fn read_file(path: &Path, cancel: &AtomicBool) -> Result<Option<Vec<u8>>, String
         bytes.extend_from_slice(&buf[..read]);
     }
     Ok(Some(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only `.step` and `.stp` suffixes (case-insensitive) are accepted, and `read_file` refuses
+    /// other paths before querying filesystem metadata.
+    #[test]
+    fn non_step_paths_are_refused_before_touching_filesystem() {
+        for valid in ["box.step", "box.stp", "BOX.STEP", "Box.Stp", "/tmp/enclosure.STP"] {
+            assert!(is_step_path(Path::new(valid)), "{valid}");
+        }
+        for invalid in ["notes.txt", "secret", "enclosure.step.bak", "/etc/passwd", "/tmp/box.step.txt"] {
+            assert!(!is_step_path(Path::new(invalid)), "{invalid}");
+            let cancel = AtomicBool::new(false);
+            let error = read_file(Path::new(invalid), &cancel).unwrap_err();
+            assert_eq!(error, "Choose a .step or .stp file.", "{invalid}");
+        }
+    }
 }

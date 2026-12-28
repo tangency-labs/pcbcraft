@@ -183,6 +183,9 @@ impl Editor for LiveEditor<'_> {
         self.run_window_command_result(id, params).map(|_| ())
     }
 
+    /// Validate and run one window command, returning any compact command-specific acknowledgment
+    /// fields. Unknown IDs or parameters the window catalog refuses fail with their own codes;
+    /// a handler's refusal reads as unavailable. The browser refuses all window commands.
     fn run_window_command_result(&mut self, id: &str, params: &Value) -> Result<Option<Value>, Failure> {
         #[cfg(not(target_arch = "wasm32"))]
         {

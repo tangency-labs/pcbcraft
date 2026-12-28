@@ -41930,6 +41930,22 @@
       },
       "scope": "window"
     },
+    "app.inspect_step": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "view": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "view"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "app.library_apply_local_footprint": {
       "params": {
         "additionalProperties": false,

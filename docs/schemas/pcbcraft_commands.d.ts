@@ -39,6 +39,10 @@ export interface CommandSignatures {
     "view": number;
   }): unknown;
   /** Window command. */
+  "app.inspect_step"(options: {
+    "view": number;
+  }): unknown;
+  /** Window command. */
   "app.library_apply_local_footprint"(options: {
     "document": number;
     "expected_revision": number;

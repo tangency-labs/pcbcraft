@@ -144,14 +144,18 @@ pub(crate) enum Verdict {
 
 /// Decide whether a live request from the chat runs at once or waits for the person. Reading
 /// always runs. Under Ask every command waits; under Edits project and view commands run while
-/// saving, replacing the project and closing windows wait; All runs everything. A scope the
-/// person always allowed for this agent runs too, as does a headless-only command, which the
-/// editor refuses at once rather than after asking. The editor's own refusals still apply after.
+/// saving, replacing the project, closing windows, deleting arrangements and previewing host
+/// STEP files wait; All runs everything. A scope the person always allowed for this agent runs
+/// too, as does a headless-only command, which the editor refuses at once rather than after
+/// asking. The editor's own refusals still apply after.
 pub(crate) fn gate(mode: Mode, method: &str, command: Option<&str>, params: &Value, always: impl Fn(&str) -> bool) -> Verdict {
     let Some(command) = command.filter(|_| method == "engine.execute") else {
         return Verdict::Run;
     };
-    if matches!(command, "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel") {
+    if matches!(
+        command,
+        "ui.inspect" | "ui.handles" | "ui.at" | "ui.project" | "ui.window" | "ui.screenshot" | "ui.cancel" | "app.inspect_step"
+    ) {
         return Verdict::Run;
     }
     let scope = approval_scope(command, params);
@@ -171,7 +175,7 @@ fn asks_under_edits(command: &str) -> bool {
     command.starts_with("file.")
         || command.starts_with("ui.")
         || pcbcraft_engine::replaces_project(command)
-        || matches!(command, "window.close" | "arrangement.delete")
+        || matches!(command, "window.close" | "arrangement.delete" | "app.preview_step")
 }
 
 /// The chat: its backend, conversation, the agent's own options and pending approvals.
@@ -949,6 +953,7 @@ mod tests {
             "project.new",
             "window.close",
             "arrangement.delete",
+            "app.preview_step",
             "ui.click",
             "ui.key",
             "ui.text",
@@ -961,8 +966,9 @@ mod tests {
             assert_eq!(run(Mode::All, command), Verdict::Run, "{command}");
         }
         assert_eq!(gate(Mode::Ask, "engine.execute", Some("file.save"), &empty, |scope| scope == "file.save"), Verdict::Run);
-        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel"] {
-            assert_eq!(run(Mode::Ask, command), Verdict::Run);
+        for command in ["ui.inspect", "ui.handles", "ui.at", "ui.project", "ui.window", "ui.screenshot", "ui.cancel", "app.inspect_step"] {
+            assert_eq!(run(Mode::Ask, command), Verdict::Run, "{command}");
+            assert_eq!(run(Mode::Edits, command), Verdict::Run, "{command}");
         }
         // The editor refuses a headless-only command at once; asking first would be for nothing.
         for mode in [Mode::Ask, Mode::Edits] {

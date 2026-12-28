@@ -2086,4 +2086,123 @@ mod chat_tests {
         assert!(!workdir.exists(), "{} was left behind", workdir.display());
         Ok(())
     }
+
+    /// Under the default Auto-allow project edits mode, `app.preview_step` waits for human
+    /// approval before touching any host file, while read-only `app.inspect_step` runs without
+    /// asking and tracks an approved STEP import to completion.
+    #[test]
+    fn preview_step_waits_for_approval_under_default_edits_mode_while_inspect_step_runs() -> Result<(), Box<dyn std::error::Error>> {
+        let (mut harness, _script, endpoint) = harness_with_agent()?;
+        assert_eq!(harness.state().assistant.settings.agents.ai_permissions, craft_agents::agents::Mode::Edits);
+        {
+            let session = &mut harness.state_mut().session;
+            session.apply("pcb.create_board", &json!({"expected_revision": session.revision()}))?;
+            session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 2, "expected_revision": session.revision()}))?;
+            let project = session.project().ok_or("project")?;
+            let board = project.board_view(project.board_target().ok_or("board")?).ok_or("board view")?;
+            let outline_layer = board
+                .layers()
+                .into_iter()
+                .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+                .ok_or("outline layer")?
+                .id;
+            let points = [[0, 0], [50_000_000, 0], [50_000_000, 30_000_000], [0, 30_000_000]]
+                .into_iter()
+                .map(|[x_nm, y_nm]| json!({"x_nm": x_nm, "y_nm": y_nm}))
+                .collect::<Vec<_>>();
+            session.apply(
+                pcbcraft_engine::ADD_DRAWING,
+                &json!({"layer": outline_layer, "points": points, "closed": true, "stroke_nm": 250_000, "expected_revision": session.revision()}),
+            )?;
+        }
+        let ctx = harness.ctx.clone();
+        harness.state_mut().place_render(&ctx, pcbcraft_chrome::workspace::Placement::Beside)?;
+        let view = harness.state().views.active.id().0;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let inspection = crate::window_commands::inspect_editor(harness.state());
+            let ready = inspection["views"]
+                .as_array()
+                .and_then(|views| views.iter().find(|entry| entry["id"] == view))
+                .is_some_and(|entry| entry["render"]["status"] == "ready");
+            if ready {
+                break;
+            }
+            assert!(Instant::now() < deadline, "3D render preview did not become ready");
+            harness.step();
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let dir = tempfile::tempdir()?;
+        let step_path = dir.path().join("enclosure.step");
+        let body = pcbcraft_geometry::Body::cuboid("Enclosure", [0, 0, 0], [10_000_000, 10_000_000, 5_000_000])?;
+        std::fs::write(&step_path, pcbcraft_geometry::write_step("Enclosure", &[body])?)?;
+        let text_path = dir.path().join("secret.txt");
+        std::fs::write(&text_path, b"not a STEP file")?;
+
+        open_turn(&mut harness);
+
+        // Read-only `app.inspect_step` runs without prompting under default Edits mode.
+        let initial = call(&mut harness, &endpoint, "app.inspect_step", json!({"view": view}), None)?;
+        assert_eq!(initial["step_reference"]["view"], view);
+        assert_eq!(initial["step_reference"]["pending"], false);
+        assert!(initial["step_reference"]["request_id"].is_null());
+
+        // Under default Edits mode, `app.preview_step` waits for approval; Deny refuses before
+        // any file access or worker launch.
+        let denied = thread::scope(|scope| {
+            let request = json!({"command": "app.preview_step", "params": {"view": view, "path": &step_path}, "inspect": false});
+            let endpoint = &endpoint;
+            let worker = scope.spawn(move || {
+                let mut remote = Remote::from_token_file(endpoint.0, &endpoint.1)?.with_wait(30);
+                remote.call("engine.execute", request)
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while harness.state().assistant.chat.approvals.is_empty() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            harness.run_steps(2);
+            harness.get_by_label("Allow `app.preview_step`?");
+            click(&mut harness, "Deny");
+            while !worker.is_finished() && Instant::now() < deadline {
+                harness.run_steps(1);
+                thread::sleep(Duration::from_millis(2));
+            }
+            harness.run_steps(2);
+            worker.join().unwrap_or_else(|_| Err("worker panicked".into()))
+        })
+        .unwrap_err();
+        assert_eq!(denied.code(), "denied");
+        let after_deny = call(&mut harness, &endpoint, "app.inspect_step", json!({"view": view}), None)?;
+        assert_eq!(after_deny["step_reference"]["pending"], false);
+        assert!(after_deny["step_reference"]["request_id"].is_null());
+        assert!(after_deny["step_reference"]["source"].is_null());
+
+        // Even when approved, a non-STEP path is rejected before reading the file.
+        let bad_suffix = call(&mut harness, &endpoint, "app.preview_step", json!({"view": view, "path": &text_path}), Some("Allow")).unwrap_err();
+        assert!(bad_suffix.message().contains("Choose a .step or .stp file."), "{bad_suffix}");
+        let after_bad = call(&mut harness, &endpoint, "app.inspect_step", json!({"view": view}), None)?;
+        assert!(after_bad["step_reference"]["request_id"].is_null());
+
+        // Approving a valid `.step` path starts the import and `app.inspect_step` tracks completion.
+        let started = call(&mut harness, &endpoint, "app.preview_step", json!({"view": view, "path": &step_path}), Some("Allow"))?;
+        let request_id = started["step_reference"]["request_id"].as_u64().ok_or("missing request_id")?;
+        assert_eq!(started["step_reference"]["pending"], true);
+        let settle_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let polled = call(&mut harness, &endpoint, "app.inspect_step", json!({"view": view}), None)?;
+            let status = &polled["step_reference"];
+            assert_eq!(status["view"], view);
+            assert_eq!(status["request_id"], request_id);
+            if status["pending"] == false {
+                assert!(status["error"].is_null(), "{status}");
+                assert_eq!(status["occurrences"], 1);
+                break;
+            }
+            assert!(Instant::now() < settle_deadline, "approved STEP preview did not settle");
+            thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
 }

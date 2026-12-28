@@ -519,9 +519,9 @@ fn timing_member_bytes(value: &Value, has_other_members: bool) -> usize {
 }
 
 /// Encode a successful inspected edit, an array apply with its own potentially large report, or an
-/// inspected window command that carries a compact start acknowledgment (`app.preview_step`). The
-/// socket worker uses the resulting bytes directly, so a normal reply is serialized once.
-/// Takes the response when returning Some, leaving other replies untouched.
+/// inspected STEP window command carrying a compact `step_reference` payload (`app.preview_step`
+/// or `app.inspect_step`). The socket worker uses the resulting bytes directly, so a normal reply
+/// is serialized once. Takes the response when returning Some, leaving other replies untouched.
 /// Command-specific pre-publication refusals and standalone reads stay on their own paths.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut Value) -> Option<io::Result<Vec<u8>>> {
@@ -530,7 +530,7 @@ pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut 
     if method != "engine.execute" || !result["revision"].is_u64() {
         return None;
     }
-    if id == "app.preview_step" && result["step_reference"].is_object() {
+    if matches!(id, "app.preview_step" | "app.inspect_step") && result["step_reference"].is_object() {
         return Some(encode_window_ack_frame(response.take(), MAX_REPLY_BYTES));
     }
     if (id != pcbcraft_engine::PLACE_FOOTPRINT_ARRAY && (result.get("project").is_none() || result.get("footprint_catalog").is_none()))
@@ -543,9 +543,9 @@ pub fn inspected_edit_frame(method: &str, command: Option<&str>, response: &mut 
     Some(encode_edit_frame(response.take(), MAX_REPLY_BYTES))
 }
 
-/// Keep a window command's compact start acknowledgment (`step_reference`) inside the live wire
-/// budget if full editor inspection exceeds `limit`, so accepted background work is never answered
-/// with `no_reply`.
+/// Keep a STEP window command's compact `step_reference` payload inside the live wire budget if
+/// full editor inspection exceeds `limit`, so `app.preview_step` and `app.inspect_step` are never
+/// answered with `no_reply`.
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_window_ack_frame(mut response: Value, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(&response)?;
@@ -2509,12 +2509,29 @@ mod reply_size_tests {
             fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), Failure> {
                 Ok(())
             }
+            /// Return a synthetic `step_reference` start ack for `app.preview_step` (advancing
+            /// `next_id`), a settled status payload for `app.inspect_step`, and `None` for other
+            /// window commands.
             fn run_window_command_result(&mut self, id: &str, params: &Value) -> Result<Option<Value>, Failure> {
                 if id == "app.preview_step" {
                     let request_id = self.next_id;
                     self.next_id += 1;
                     return Ok(Some(json!({
                         "step_reference": {"view": params["view"], "request_id": request_id, "pending": true}
+                    })));
+                }
+                if id == "app.inspect_step" {
+                    return Ok(Some(json!({
+                        "step_reference": {
+                            "view": params["view"],
+                            "source": null,
+                            "occurrences": null,
+                            "bounds": null,
+                            "request_id": self.next_id.saturating_sub(1),
+                            "pending": false,
+                            "progress": null,
+                            "error": null,
+                        }
                     })));
                 }
                 Ok(None)
@@ -2541,11 +2558,24 @@ mod reply_size_tests {
         assert_eq!(full["step_reference"], json!({"view": 3, "request_id": 42, "pending": true}));
         assert!(full["views"].is_array());
 
-        // Frame encoding keeps normal replies intact and compacts oversized inspections.
+        // Compact polling with app.inspect_step returns revision + step_reference without views.
+        let inspect_compact = call_editor(
+            &mut editor,
+            &json!({"method": "engine.execute", "params": {"command": "app.inspect_step", "inspect": false, "params": {"view": 3}}}),
+        )
+        .unwrap();
+        assert_eq!(inspect_compact["revision"], rev);
+        assert_eq!(inspect_compact["step_reference"]["view"], 3);
+        assert_eq!(inspect_compact["step_reference"]["request_id"], 42);
+        assert_eq!(inspect_compact["step_reference"]["pending"], false);
+        assert!(inspect_compact.get("views").is_none());
+
+        // Frame encoding keeps normal replies intact and compacts oversized inspections for both
+        // app.preview_step and app.inspect_step.
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        for command in ["app.preview_step", "app.inspect_step"] {
             let mut small = json!({"result": full.clone()});
-            let small_bytes = inspected_edit_frame("engine.execute", Some("app.preview_step"), &mut small).unwrap().unwrap();
+            let small_bytes = inspected_edit_frame("engine.execute", Some(command), &mut small).unwrap().unwrap();
             let decoded: Value = serde_json::from_slice(&small_bytes).unwrap();
             assert_eq!(decoded["result"]["step_reference"], json!({"view": 3, "request_id": 42, "pending": true}));
             assert!(decoded["result"].get("inspection_omitted").is_none());
@@ -2558,7 +2588,7 @@ mod reply_size_tests {
                 },
                 "warnings": [{"message": "notice"}],
             });
-            let bytes = inspected_edit_frame("engine.execute", Some("app.preview_step"), &mut oversized).unwrap().unwrap();
+            let bytes = inspected_edit_frame("engine.execute", Some(command), &mut oversized).unwrap().unwrap();
             assert!(bytes.len() <= MAX_REPLY_BYTES);
             let decoded: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(
@@ -2580,7 +2610,7 @@ mod reply_size_tests {
                 },
                 "warnings": [{"message": "w".repeat(MAX_REPLY_BYTES)}],
             });
-            let bytes = inspected_edit_frame("engine.execute", Some("app.preview_step"), &mut oversized_warnings).unwrap().unwrap();
+            let bytes = inspected_edit_frame("engine.execute", Some(command), &mut oversized_warnings).unwrap().unwrap();
             assert!(bytes.len() <= MAX_REPLY_BYTES);
             let decoded: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(

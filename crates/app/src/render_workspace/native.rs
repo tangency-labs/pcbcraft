@@ -733,6 +733,7 @@ pub(crate) struct Worker {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for Worker {
+    /// Signal cancellation to any active STEP preview worker without waiting for it to exit.
     fn drop(&mut self) {
         if let Some(job) = &self.enclosure {
             job.cancel();
@@ -1377,6 +1378,11 @@ impl PcbApp {
         if !matches!(self.dialog, Dialog::None) || self.files.busy() || self.project_action_pending() {
             return Err("Finish the current project operation before previewing a STEP file.".into());
         }
+        if let Some(path) = path.as_deref()
+            && !enclosure::is_step_path(path)
+        {
+            return Err("Choose a .step or .stp file.".into());
+        }
         let host = self.views.owner(view).ok_or("Choose a 3D render pane.")?;
         let opening_changed = {
             let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
@@ -1415,6 +1421,28 @@ impl PcbApp {
         self.render_worker.enclosure = Some(job);
         self.repaint_editors(ctx);
         Ok(request_id)
+    }
+
+    /// Return the compact temporary STEP reference state for 3D pane `view` (`app.inspect_step`),
+    /// polling finished workers first so live clients can track completion without full
+    /// `inspect_editor` replies.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn inspect_step(&mut self, ctx: &Context, view: ViewId) -> Result<serde_json::Value, String> {
+        let opening_changed = {
+            let state = self.views.view_mut(view).and_then(|view| view.render.as_mut()).ok_or("Choose a 3D render pane.")?;
+            state.sync_opening(&self.session)
+        };
+        if opening_changed {
+            self.render_worker.cancel_enclosure_for_view(view);
+        }
+        self.poll_enclosure(ctx);
+        let state = self.views.view(view).and_then(|view| view.render.as_ref()).ok_or("Choose a 3D render pane.")?;
+        let pending = self.render_worker.active_enclosure().filter(|job| state.enclosure_request(view).as_ref() == Some(&job.request));
+        let mut status = state.inspect_enclosure(pending);
+        if let Some(fields) = status.as_object_mut() {
+            fields.insert("view".into(), serde_json::json!(view.0));
+        }
+        Ok(status)
     }
 
     /// Remove the temporary STEP reference and its last error from 3D pane `view` and cancel its
@@ -3024,17 +3052,44 @@ mod tests {
             ("app.preview_step", json!({"view": view, "path": "enclosure.step"})),
             ("app.preview_step", json!({"view": view})),
             ("app.preview_step", json!({"view": other, "path": path})),
+            ("app.inspect_step", json!({"view": other})),
             ("app.clear_step", json!({"view": other})),
         ] {
             assert!(h.state_mut().run_window_command(&ctx, command, &params).is_err(), "{command} {params}");
         }
+        // Non-STEP suffixes fail immediately before spawning a worker or touching the filesystem.
+        for bad_name in ["notes.txt", "no_extension", "enclosure.step.bak"] {
+            let bad = dir.path().join(bad_name);
+            let error = h.state_mut().run_window_command_result(&ctx, "app.preview_step", &json!({"view": view, "path": bad})).unwrap_err();
+            assert_eq!(error, "Choose a .step or .stp file.", "{bad_name}");
+            assert_eq!(reference(&h), empty);
+            assert!(h.state().render_worker.enclosure.is_none());
+        }
+        let initial_inspect = h.state_mut().run_window_command_result(&ctx, "app.inspect_step", &json!({"view": view})).unwrap().unwrap();
+        let mut expected_initial = empty.clone();
+        expected_initial["view"] = json!(view);
+        assert_eq!(initial_inspect, json!({"step_reference": expected_initial}));
 
         let ack = h.state_mut().run_window_command_result(&ctx, "app.preview_step", &load).unwrap().unwrap();
         assert_eq!(reference(&h)["pending"], true);
         let first = reference(&h)["request_id"].as_u64().unwrap();
         assert_eq!(ack, json!({"step_reference": {"view": view, "request_id": first, "pending": true}}));
-        let loaded = settle(&mut h);
+        // Poll completion through `app.inspect_step` without relying on full `inspect_editor`.
+        let loaded = {
+            let until = Instant::now() + Duration::from_secs(30);
+            loop {
+                let status = h.state_mut().run_window_command_result(&ctx, "app.inspect_step", &json!({"view": view})).unwrap().unwrap();
+                let step = status["step_reference"].clone();
+                assert_eq!(step["view"], view);
+                if step["pending"] == false {
+                    break step;
+                }
+                assert!(Instant::now() < until, "STEP import did not settle via app.inspect_step");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
         assert_eq!(loaded["request_id"], first);
+        assert_eq!(reference(&h)["request_id"], first);
         assert!(loaded["error"].is_null(), "{loaded}");
         assert_eq!(loaded["source"]["size_bytes"], bytes.len());
         assert_eq!(loaded["source"]["sha256"].as_str().unwrap().len(), 64);
