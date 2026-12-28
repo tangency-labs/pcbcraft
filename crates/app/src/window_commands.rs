@@ -6,6 +6,8 @@
 use egui::Context;
 
 use crate::PcbApp;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use live::fit_counterpart_reports;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
 
@@ -2668,6 +2670,24 @@ mod live {
         })
     }
 
+    /// The share of one editor reply that all views' counterpart reports may take together.
+    const COUNTERPART_REPORT_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
+
+    /// Leave the counterpart reports out of an editor reply that does not fit its live reply
+    /// frame with them, so optional detail never costs the editor state, a window command's
+    /// acknowledgement or a pin remap preview. A reply that carries no report is not measured.
+    pub(crate) fn fit_counterpart_reports(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
+        let reported = |view: &Value| view.get("inspection_counterparts").is_some_and(|report| !report.is_null());
+        if !inspection["views"].as_array().is_some_and(|views| views.iter().any(reported)) || fits(inspection) {
+            return;
+        }
+        for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(report) = view.get_mut("inspection_counterparts") {
+                *report = Value::Null;
+            }
+        }
+    }
+
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
     /// take. Parked views of a collapsed split are not listed; they return when it reopens.
     /// Report inline text editing, dialogs and file operations that can hold live commands.
@@ -2712,7 +2732,7 @@ mod live {
                 })
             })
             .collect();
-        let views: Vec<Value> = app
+        let (ids, mut views): (Vec<_>, Vec<Value>) = app
             .views
             .hosts
             .iter()
@@ -2811,9 +2831,12 @@ mod live {
                 entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
-                Some(entry)
+                Some((id, entry))
             })
-            .collect();
+            .unzip();
+        for (view, report) in views.iter_mut().zip(app.views.inspect_counterparts(&ids, &app.session, COUNTERPART_REPORT_BYTES)) {
+            view["inspection_counterparts"] = report;
+        }
         let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
@@ -2856,6 +2879,7 @@ mod live {
         {
             inspection["dialog"] = Value::Null;
         }
+        fit_counterpart_reports(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
         inspection
     }
 
@@ -3308,6 +3332,8 @@ mod live {
                     }
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
+                    // An inspected land this hides leaves the inspection before the reply reports it.
+                    self.views.sync(&self.session);
                 }
                 ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
                 ("view.save_preset", Some((view, _)), _) => {
