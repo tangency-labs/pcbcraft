@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     ADD_TRACKS, ASSIGN_FOOTPRINT, CONNECT_PINS, INITIALIZE_BOARD_SETUP, PLACE_ASSIGNED_FOOTPRINT, PLACE_RESISTOR, SET_FOOTPRINT_TRANSFORM,
-    board::{drc::tests::outline, padstack::LandGeometry, track::tests::view, update::INITIALIZE_BASELINE},
+    board::{drc::tests::outline, geometry::Contour, padstack::LandGeometry, track::tests::view, update::INITIALIZE_BASELINE},
     nets::{Anchor, AnchorKind, ClassTarget},
 };
 use serde_json::json;
@@ -135,39 +135,67 @@ fn a_two_footprint_board_writes_every_key_section() {
     assert_eq!(track["count"], 1);
 }
 
-/// In every direction, the outline of a rounded or stroked pad reaches the edge of the copper and
-/// passes it by at most 8.5 % of the corner radius.
+/// The outline of a rounded or stroked pad covers all of its copper, apart from coordinate
+/// rounding, and passes a round corner by at most 8.5 % of the radius.
 #[test]
 fn rounded_and_stroked_pads_are_outlined_around_their_copper() {
     let at = |x_nm, y_nm| Point { x_nm, y_nm };
-    let rectangle = |x, y| vec![at(-x, -y), at(x, -y), at(x, y), at(-x, y)];
-    let triangle = vec![at(-300_000, 200_000), at(0, -400_000), at(300_000, 200_000)];
-    let reversed: Vec<_> = triangle.iter().rev().copied().collect();
-    // Copper is these corner points grown by a radius, turned by whole degrees.
-    let cases = [
-        (true, rectangle(225_000, 250_000), 225_000, 0),
-        (true, rectangle(225_000, 250_000), 225_000, 30),
+    let rounded = |width_nm, height_nm, corner_radius_nm, rotation| LandGeometry {
+        width_nm,
+        height_nm,
+        rotation,
+        shape: PadShape::RoundedRectangle,
+        corner_radius_nm,
+    };
+    let stroked = |points: &[Point], rotation| LandGeometry {
+        width_nm: 1_000_000,
+        height_nm: 1_000_000,
+        rotation,
+        shape: PadShape::Polygon { points: points.into(), stroke_nm: 200_000 },
+        corner_radius_nm: 0,
+    };
+    let pads = [
+        rounded(900_000, 950_000, 225_000, 0),
+        rounded(900_000, 950_000, 225_000, 30),
         // The ends are round. Turned, their corner points round to different nanometres.
-        (true, rectangle(650_000, 0), 150_000, 6),
-        (false, triangle, 100_000, 0),
-        (false, reversed, 100_000, 17),
+        rounded(1_600_000, 300_000, 150_000, 6),
+        stroked(&[at(-300_000, 200_000), at(0, -400_000), at(300_000, 200_000)], 0),
+        stroked(&[at(300_000, 200_000), at(0, -400_000), at(-300_000, 200_000)], 17),
+        // The tips turn by so nearly 180 degrees that the angle alone does not give the direction.
+        stroked(&[at(99_999_999, 99_999_998), at(0, 0), at(-100_000_000, -99_999_999)], 0),
+        stroked(&[at(-100_000_000, -99_999_999), at(0, 0), at(99_999_999, 99_999_998)], 0),
+        // A turn can round a one nanometre edge the wrong way, so that the corners are not convex.
+        stroked(&[at(-269_530, -51_005), at(-260_231, -131_512), at(-260_232, -131_512), at(224_145, -32_167)], 0),
     ];
-    for (rounded, core, radius, rotation) in cases {
-        let shape = if rounded { PadShape::RoundedRectangle } else { PadShape::Polygon { points: core.clone().into(), stroke_nm: 2 * radius } };
-        let (width_nm, height_nm) = (2 * (core[2].x_nm.abs() + radius), 2 * (core[2].y_nm.abs() + radius));
-        let geometry = LandGeometry { width_nm, height_nm, rotation, shape, corner_radius_nm: if rounded { radius } else { 0 } };
-        let written = land_shape(&geometry.place(at(0, 0), &|point| point), at(0, 0), "Top").unwrap();
-        let outline = written.strip_prefix("(polygon Top 0 ").and_then(|rest| rest.strip_suffix(')')).expect(&written);
-        let outline: Vec<f64> = outline.split(' ').map(|value| value.parse().unwrap()).collect();
-        for degree in 0..360 {
-            let (sin, cos) = f64::from(degree).to_radians().sin_cos();
-            let (pad_sin, pad_cos) = f64::from(degree - i32::from(rotation)).to_radians().sin_cos();
-            let reach = outline.chunks(2).map(|point| point[0] * cos + point[1] * sin).fold(f64::MIN, f64::max);
-            let copper = core.iter().map(|p| p.x_nm as f64 * pad_cos - p.y_nm as f64 * pad_sin).fold(f64::MIN, f64::max) + radius as f64;
-            let past = reach - copper / 1_000.;
-            assert!((-0.1..=0.085 * radius as f64 / 1_000. + 0.1).contains(&past), "{degree} degrees: {past} um past the copper in {written}");
+    for pad in pads {
+        let land = pad.place(at(0, 0), &|point| point);
+        let written = land_shape(&land, at(0, 0), "Top").unwrap();
+        let numbers = written.strip_prefix("(polygon Top 0 ").and_then(|rest| rest.strip_suffix(')')).expect(&written);
+        let numbers: Vec<f64> = numbers.split(' ').map(|number| number.parse().unwrap()).collect();
+        let vertices: Vec<_> = numbers.chunks(2).map(|xy| grid([xy[0] * 1_000., -xy[1] * 1_000.])).collect();
+        let (core, radius) = land.rounded_core();
+        for vertex in &vertices {
+            let past = -land.contour().boundary_margin_nm(*vertex);
+            assert!(past <= 0.085 * radius + 100., "{vertex:?} is {past} nm past the copper of {pad:?}");
+        }
+        let outline = Contour::polygon(vertices.into(), 0);
+        for (corner, degree) in core.iter().flat_map(|corner| (0..360).map(move |degree| (corner, f64::from(degree)))) {
+            let (sin, cos) = degree.to_radians().sin_cos();
+            let copper = grid([corner.x_nm as f64 + radius * cos, corner.y_nm as f64 + radius * sin]);
+            let covered = outline.boundary_margin_nm(copper);
+            assert!(covered >= -100., "{copper:?} is {} nm outside {written} for {pad:?}", -covered);
         }
     }
+}
+
+/// Two corners a nanometre apart can meet when the pad turns, which leaves a stroked line.
+#[test]
+fn a_stroked_pad_whose_corners_meet_is_a_path() {
+    let points = [(1, 0), (2, 0), (0, 1_000_000)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
+    let shape = PadShape::Polygon { points: points.into(), stroke_nm: 200_000 };
+    let geometry = LandGeometry { width_nm: 1_200_000, height_nm: 1_200_000, rotation: 45, shape, corner_radius_nm: 0 };
+    let origin = Point { x_nm: 0, y_nm: 0 };
+    assert_eq!(land_shape(&geometry.place(origin, &|point| point), origin, "Top").unwrap(), "(path Top 200 0 0 707.1 -707.1)");
 }
 
 /// The same board gives the same bytes: twice in one session and again after reopening its

@@ -12,6 +12,7 @@ use super::{
     class_rules::NetRules,
     definition::PadShape,
     fabrication::{Output, file_part},
+    geometry::polygon::convex_hull,
     setup::{CopperRole, LayerPurpose, Stratum},
     user_artwork::CopperOwner,
     view::{BoardView, CopperLayers, PadLand},
@@ -20,7 +21,7 @@ use crate::{CommandError, Session, net_classes::Property, schematic::Point};
 use pcbcraft_geometry::planar::Edge;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -139,21 +140,21 @@ fn grid(point: [f64; 2]) -> Point {
 
 /// Outline convex copper, given as its `core` corners grown by `radius`, with straight lines.
 /// Some routers ignore a polygon's aperture width, so the outline itself must cover the copper.
-/// It passes a round corner by at most 8.5 % of `radius`. The core needs three or more corners.
+/// It passes a round corner by at most 8.5 % of `radius`. The core is a [`convex_hull`] with an area.
 fn tangent_outline(core: &[Point], radius: f64) -> Vec<Point> {
     let heading = |from: Point, to: Point| ((to.y_nm - from.y_nm) as f64).atan2((to.x_nm - from.x_nm) as f64);
-    let outward = if doubled_area(core) > 0 { -FRAC_PI_2 } else { FRAC_PI_2 };
     let mut outline = Vec::with_capacity(2 * core.len());
     for (i, &corner) in core.iter().enumerate() {
         let arriving = heading(core[(i + core.len() - 1) % core.len()], corner);
         let leaving = heading(corner, core[(i + 1) % core.len()]);
-        let turn = (leaving - arriving + PI).rem_euclid(TAU) - PI;
+        // A hull turns by 0 to 180 degrees. The offset keeps rounding away from both ends.
+        let turn = (leaving - arriving + FRAC_PI_2).rem_euclid(TAU) - FRAC_PI_2;
         // One vertex per 45 degrees. The slack absorbs the rounding of the corners to nanometres.
         let vertices = (turn.abs() / FRAC_PI_4 - 0.01).ceil().max(1.);
         let step = turn / vertices;
         let reach = radius / (step / 2.).cos();
         outline.extend((0..vertices as usize).map(|vertex| {
-            let angle = arriving + outward + step * (vertex as f64 + 0.5);
+            let angle = arriving - FRAC_PI_2 + step * (vertex as f64 + 0.5);
             grid([corner.x_nm as f64 + reach * angle.cos(), corner.y_nm as f64 + reach * angle.sin()])
         }));
     }
@@ -230,12 +231,11 @@ fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'stati
             Ok(path(end(-1.), end(1.), short))
         }
         PadShape::RoundedRectangle if land.corner_radius_nm.min(w.min(h) / 2) <= 0 => Ok(rectangle()),
-        PadShape::RoundedRectangle => {
-            let (mut core, radius) = land.rounded_core();
-            core.dedup();
-            if core.len() > 1 && core.first() == core.last() {
-                core.pop();
-            }
+        PadShape::Polygon { points, stroke_nm: 0 } => Ok(polygon(&points[..], 0)),
+        PadShape::RoundedRectangle | PadShape::Polygon { .. } => {
+            let (core, radius) = land.rounded_core();
+            // Both cores are convex until a turn rounds their corners to whole nanometres.
+            let core = convex_hull(&core);
             let diameter = (2. * radius).round() as i64;
             Ok(match core.as_slice() {
                 [] => return Err("its rounded outline could not be resolved"),
@@ -244,9 +244,6 @@ fn land_shape(land: &PadLand, pin: Point, layer: &str) -> Result<String, &'stati
                 points => polygon(&tangent_outline(points, radius), 0),
             })
         }
-        PadShape::Polygon { points, stroke_nm: 0 } => Ok(polygon(&points[..], 0)),
-        // A polygon with a stroke is always convex.
-        PadShape::Polygon { points, stroke_nm } => Ok(polygon(&tangent_outline(points, *stroke_nm as f64 / 2.), 0)),
         PadShape::Compound { .. } | PadShape::ChamferedRectangle { .. } | PadShape::Trapezoid { .. } => Err("its shape could not be resolved"),
     }
 }

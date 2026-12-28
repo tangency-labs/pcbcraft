@@ -66,8 +66,8 @@ relative to the pin:
 | Chamfered, trapezoid or compound pad with straight edges only | `polygon` with zero aperture |
 
 Every `polygon` has zero aperture, because some routers ignore the aperture width.
-Straight lines replace each round corner. The lines stay outside the copper, by at
-most 8.5 % of the corner radius.
+Straight lines replace each round corner. The lines are outside the copper by at
+most 8.5 % of the corner radius. Coordinate rounding can move them by up to 0.1 µm.
 
 A pad whose copper has curved edges outside these shapes, an opening or several
 separate regions is not exported and is reported as `unsupported_pad_shape`.
