@@ -1143,15 +1143,16 @@ impl<'a> Search<'a> {
                     return Ok(false);
                 }
                 let contour = Contour::capsule(leg[0], leg[1], track.width_nm as f64 / 2.);
-                let result = query.probe_membership_excluding(&contour, &[track.layer], nets, |i| replaced.contains(&chains.owner[i]))?;
+                let result = query.probe_membership_excluding(&contour, &[track.layer], nets, |i| replaced.contains(&self.owner[i]))?;
                 for hit in result.decisions {
                     let other = &query.objects()[hit.second];
+                    let other_source = self.source.map_or(hit.second, |source| source[hit.second]);
                     // Bridges, mechanical copper and copper off the contact list keep their own checks.
                     if hit.gap_nm < hit.clearance_nm as f64
                         && !other.mechanical
                         && !query.is_tie_bridge(hit.second)
                         && chain.contacts.contains(&other.name)
-                        && !keeps_local_contact(chains, query.objects(), member, hit.second, &contour, &other.contour, hit.clearance_nm as f64)
+                        && !keeps_local_contact(chains, query.objects(), member, other_source, &contour, &other.contour, hit.clearance_nm as f64)
                     {
                         *blocker = Some(other.name.clone());
                         return Ok(false);
