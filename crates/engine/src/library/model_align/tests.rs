@@ -1344,7 +1344,7 @@ fn align_helpers_refuse_no_body_without_mutating_shared_footprint_default() {
 }
 
 /// F5 regression test: a 4×1 mm rectangular pad rotated 60° spans ~2.866×3.964 mm (long axis
-/// along Y); `footprint_definition_model_bounds` and `model.align_auto` must use the rotated
+/// along Y); `placed_model_bounds` and `model.align_auto` must use the rotated
 /// pad bounds and select the 90° orientation rather than treating the pad as unrotated.
 #[test]
 fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
@@ -1389,7 +1389,7 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     pad.pad_stack = None;
     fp_def.pads = vec![pad];
 
-    let (bounds, _) = footprint_definition_model_bounds(&fp_def).unwrap();
+    let bounds = placed_model_bounds(&fp_def, &candidate.board.footprints()[0]).unwrap();
     let width_nm = bounds.max_x_nm - bounds.min_x_nm;
     let height_nm = bounds.max_y_nm - bounds.min_y_nm;
     // 4*cos(60°) + 1*sin(60°) = 2.866025 mm; 4*sin(60°) + 1*cos(60°) = 3.964102 mm.
@@ -1417,13 +1417,7 @@ fn align_auto_uses_rotated_pad_bounds_for_oblique_rectangular_pad() {
     assert_eq!(reply["rotation_deg"], 90, "expected 90° rotation for 60° oblique pad: {reply}");
 }
 
-/// Preview and draft use the same pin-one target with inferred or explicit bounds:
-/// an explicit landmark, then the assembly orientation, then conventional pad numbers.
-#[test]
-fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
-    use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
-    use crate::schematic::Point as BoardPoint;
-
+fn bound_resistor_0603() -> (Session, String) {
     const BOX: &[u8] = include_bytes!("../../../../geometry/tests/fixtures/step/box.step");
 
     let mut session = Session::default();
@@ -1492,6 +1486,17 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
     session.apply(crate::PLACE_ASSIGNED_FOOTPRINT, &json!({"component": comp, "x_nm": 0, "y_nm": 0, "expected_revision": rev})).unwrap();
     let fp_id = format!("footprint-{}", session.project().unwrap().board.footprints()[0].id);
 
+    (session, fp_id)
+}
+
+/// Preview and draft use the same pin-one target with inferred or explicit bounds:
+/// an explicit landmark, then the assembly orientation, then conventional pad numbers.
+#[test]
+fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
+    use crate::board::definition::{FootprintDefinition, PadShape, RectPad};
+    use crate::schematic::Point as BoardPoint;
+
+    let (mut session, fp_id) = bound_resistor_0603();
     // Replace pads with symmetric 4×2 mm bounds centered at origin: pad 1 at (-1, 0) mm, pad 2 at (+1, 0) mm.
     let mut candidate = session.project().unwrap().clone();
     let fp_key = candidate.board.footprints()[0].key().unwrap();
@@ -1510,7 +1515,9 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
         p
     };
     fp_def.pads = vec![make_pad("1", -1_000_000), make_pad("2", 1_000_000)];
-    let (inferred_bounds, inferred_pad1) = footprint_definition_model_bounds(&fp_def).unwrap();
+    let placed = &candidate.board.footprints()[0];
+    let inferred_bounds = placed_model_bounds(&fp_def, placed).unwrap();
+    let inferred_pad1 = placed_pin1(&fp_def, placed);
     assert_eq!(inferred_bounds, FootprintBounds { min_x_nm: -2_000_000, max_x_nm: 2_000_000, min_y_nm: -1_000_000, max_y_nm: 1_000_000 });
     assert_eq!(inferred_pad1, Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
     Arc::make_mut(&mut candidate.board).definitions.insert(fp_key.clone(), Arc::new(fp_def));
@@ -1624,9 +1631,10 @@ fn align_auto_preserves_placed_pad1_polarity_with_explicit_footprint_bounds() {
     fp_no_pad1.orientation = None;
     fp_no_pad1.pads[0].number = "A1".into();
     fp_no_pad1.pads[1].number = "1".into();
-    assert_eq!(footprint_definition_pad1(&fp_no_pad1), Some(Point2dNm { x_nm: 1_000_000, y_nm: 0 }));
+    let placed = &candidate_no_pad1.board.footprints()[0];
+    assert_eq!(placed_pin1(&fp_no_pad1, placed), Some(Point2dNm { x_nm: 1_000_000, y_nm: 0 }));
     fp_no_pad1.pads[1].number = "B1".into();
-    assert_eq!(footprint_definition_pad1(&fp_no_pad1), Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
+    assert_eq!(placed_pin1(&fp_no_pad1, placed), Some(Point2dNm { x_nm: -1_000_000, y_nm: 0 }));
     fp_no_pad1.pads[0].number = "A".into();
     fp_no_pad1.pads[1].number = "B".into();
     Arc::make_mut(&mut candidate_no_pad1.board).definitions.insert(fp_key, Arc::new(fp_no_pad1));
@@ -2737,6 +2745,107 @@ fn align_two_points_pads_uses_mounting_land_for_smd_and_hole_anchor_for_through_
         .unwrap();
     assert_eq!(slot_draft["applied"], true);
     assert_eq!(slot_draft["draft"]["record"]["packages"]["0603"]["model"]["alignment"], slot_preview["alignment"]);
+}
+
+#[test]
+fn alignment_uses_board_local_pad_edits_for_registration_bounds_and_landmarks() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+
+    let (mut session, fp_id) = bound_resistor_0603();
+    let board = &session.project().unwrap().board;
+    let pads = board.definition_for(&board.footprints()[0]).unwrap().pads.clone();
+    let edit = |session: &mut Session, pad: &RectPad, properties: Option<&RectPad>| {
+        let params = json!({"footprint": fp_id, "pad": pad.number, "properties": properties, "expected_revision": session.revision()});
+        session.apply(SET_PAD_PROPERTIES, &params).unwrap();
+    };
+    let pins = json!([{"x_nm": -750_000, "y_nm": 0, "z_nm": 0}, {"x_nm": 750_000, "y_nm": 0, "z_nm": 0}]);
+    let named = json!({"footprint": fp_id, "model_points": pins, "pads": ["1", "2"]});
+    let auto = json!({
+        "footprint": fp_id,
+        "model_bounds": {
+            "min_nm": {"x_nm": -200_000, "y_nm": -200_000, "z_nm": 0},
+            "max_nm": {"x_nm": 200_000, "y_nm": 200_000, "z_nm": 500_000}
+        },
+        "model_pin1_nm": {"x_nm": 130_000, "y_nm": 100_000, "z_nm": 0}
+    });
+    let run = |session: &mut Session, command: &str, mut params: Value, dry_run: bool| {
+        let revision = session.revision();
+        params["dry_run"] = json!(dry_run);
+        if !dry_run {
+            params["expected_revision"] = json!(revision);
+        }
+        let result = session.execute(command, &params);
+        assert_eq!(session.revision(), revision);
+        if let Ok(reply) = &result {
+            assert_eq!(reply["applied"], !dry_run);
+            if !dry_run {
+                assert_eq!(reply["draft"]["record"]["packages"]["0603"]["model"]["alignment"], reply["alignment"]);
+            }
+        }
+        result
+    };
+
+    // Keep the original anchors. Shift only the mounting copper, using the same edit as Pad Properties.
+    for default in &pads {
+        let mut pad = default.clone();
+        pad.shape = PadShape::Rectangle;
+        pad.corner_radius_nm = 0;
+        pad.width_nm = 400_000;
+        pad.height_nm = 400_000;
+        let land = OffsetLand { geometry: pad.land(), offset: Point { x_nm: 0, y_nm: 600_000 } };
+        pad.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Shape { land } }],
+            ..PadStack::default()
+        }));
+        edit(&mut session, default, Some(&pad));
+    }
+    for dry_run in [true, false] {
+        let registered = run(&mut session, ALIGN_TWO_POINTS, named.clone(), dry_run).unwrap();
+        assert_eq!(registered["residuals_nm"], json!([0, 0]));
+        let offset = Some(PointNm { x_nm: 0, y_nm: -600_000, z_nm: 0 });
+        assert_eq!(parse_alignment(&registered).unwrap().offset, offset);
+        let inferred = run(&mut session, ALIGN_AUTO, auto.clone(), dry_run).unwrap();
+        assert_eq!(inferred["footprint_bounds_nm"], json!({"min_x_nm": -950_000, "max_x_nm": 950_000, "min_y_nm": -800_000, "max_y_nm": -400_000}));
+        assert_eq!(parse_alignment(&inferred).unwrap().offset, offset);
+        // Relative to the new centre the landmark is due west; the old anchor would select 90°.
+        assert_eq!(inferred["rotation_deg"], 180);
+        let mut explicit = auto.clone();
+        explicit["footprint_bounds"] = inferred["footprint_bounds_nm"].clone();
+        assert_eq!(run(&mut session, ALIGN_AUTO, explicit, dry_run).unwrap()["alignment"], inferred["alignment"]);
+    }
+
+    let mut mask_only = pads[0].clone();
+    let land = OffsetLand { geometry: mask_only.land(), offset: Point { x_nm: 0, y_nm: 0 } };
+    mask_only.pad_stack = Some(Box::new(PadStack {
+        copper: vec![CopperOverride { layer: CopperSelector::Mounting, feature: LayerFeature::Omitted }],
+        mounting_mask: Some(LayerFeature::Shape { land }),
+        ..PadStack::default()
+    }));
+    edit(&mut session, &pads[0], Some(&mask_only));
+    for dry_run in [true, false] {
+        let err = run(&mut session, ALIGN_TWO_POINTS, named.clone(), dry_run).unwrap_err();
+        assert_eq!(err.code(), crate::error_codes::ErrorCode::InvalidParams);
+        let targets = json!({"footprint": fp_id, "model_points": pins, "target_points": pins});
+        assert!(run(&mut session, ALIGN_TWO_POINTS, targets, dry_run).unwrap()["alignment"].is_null());
+        let inferred = run(&mut session, ALIGN_AUTO, auto.clone(), dry_run).unwrap();
+        assert_eq!(parse_alignment(&inferred).unwrap().offset, Some(PointNm { x_nm: 750_000, y_nm: -600_000, z_nm: 0 }));
+        assert_eq!(inferred["rotation_deg"], 0);
+        let mut explicit = auto.clone();
+        explicit["footprint_bounds"] = inferred["footprint_bounds_nm"].clone();
+        assert_eq!(run(&mut session, ALIGN_AUTO, explicit.clone(), dry_run).unwrap()["rotation_deg"], 0);
+        explicit["footprint_pin1_nm"] = json!({"x_nm": 550_000, "y_nm": -600_000});
+        assert_eq!(run(&mut session, ALIGN_AUTO, explicit, dry_run).unwrap()["rotation_deg"], 180);
+    }
+    for pad in &pads {
+        edit(&mut session, pad, None);
+    }
+    assert!(run(&mut session, ALIGN_TWO_POINTS, named, false).unwrap()["alignment"].is_null());
+    let original = run(&mut session, ALIGN_AUTO, auto, true).unwrap();
+    assert_eq!(original["rotation_deg"], 180);
+    assert_eq!(parse_alignment(&original).unwrap().offset, None);
 }
 
 #[test]

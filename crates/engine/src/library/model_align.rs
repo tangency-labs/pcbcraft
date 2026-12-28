@@ -901,7 +901,7 @@ fn align_two_points(
             let find_pad = |name: &str| -> Result<PointNm, CommandError> {
                 let pad =
                     def.pads.iter().find(|p| p.number == name).ok_or_else(|| CommandError::NotFound(format!("pad `{name}` not found on {fp_id}")))?;
-                pad_registration_target(pad, fp_id)
+                pad_registration_target(effective_pad(placed, pad), fp_id)
             };
             [find_pad(&pad_a)?, find_pad(&pad_b)?]
         }
@@ -1027,18 +1027,13 @@ fn align_auto(
         explicit_model_bounds.map(|b| ([b.min_nm.x_nm, b.min_nm.y_nm, b.min_nm.z_nm], [b.max_nm.x_nm, b.max_nm.y_nm, b.max_nm.z_nm]));
 
     if let (Some(project), Some(placed), Some(fp_id)) = (project, placed, footprint_id.as_deref()) {
+        let definition = project.board.definition_for(placed);
         if resolved_fp_bounds.is_none() {
-            let def = project
-                .board
-                .definition_for(placed)
-                .ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no pinned footprint definition")))?;
-            let (bounds, pad1) = footprint_definition_model_bounds(def)?;
-            resolved_fp_bounds = Some(bounds);
-            if fp_pin1.is_none() {
-                fp_pin1 = pad1;
-            }
-        } else if model_pin1.is_some() && fp_pin1.is_none() {
-            fp_pin1 = project.board.definition_for(placed).and_then(footprint_definition_pad1);
+            let def = definition.ok_or_else(|| CommandError::Unavailable(format!("footprint {fp_id} has no pinned footprint definition")))?;
+            resolved_fp_bounds = Some(placed_model_bounds(def, placed)?);
+        }
+        if model_pin1.is_some() && fp_pin1.is_none() {
+            fp_pin1 = definition.and_then(|def| placed_pin1(def, placed));
         }
         if resolved_model_bounds.is_none() && model_ref.is_none() {
             let (record, bytes) = resolve_footprint_step_bytes(project, board_id.as_deref(), fp_id, libraries)?;
@@ -1227,6 +1222,12 @@ fn resolve_alignment_target<'a>(
     Ok(AlignmentTarget { placed, definition, record, storage })
 }
 
+// Board-local replacements are already in footprint coordinates. Do not apply the
+// placement transform here or copy the replacement into the library draft.
+fn effective_pad<'a>(placed: &'a Footprint, default: &'a RectPad) -> &'a RectPad {
+    placed.pad_overrides.get(&default.number).unwrap_or(default)
+}
+
 fn pad_registration_target(pad: &RectPad, fp_id: &str) -> Result<PointNm, CommandError> {
     let center = match pad.copper {
         CopperBinding::ComponentSide => {
@@ -1253,13 +1254,14 @@ fn pad_model_center(pad: &RectPad) -> Option<Point2dNm> {
     Some(Point2dNm { x_nm: center.x_nm, y_nm: center.y_nm.saturating_neg() })
 }
 
-fn footprint_definition_pad1(def: &FootprintDefinition) -> Option<Point2dNm> {
+fn placed_pin1(def: &FootprintDefinition, placed: &Footprint) -> Option<Point2dNm> {
     // Match the assembly pin-one convention used by IPC-2581, even when a pad numbered 1 exists.
     let authored = def.orientation.as_ref().and_then(|orientation| orientation.pin_1.as_deref());
-    authored.into_iter().chain(["1", "A1"]).find_map(|key| def.pads.iter().find(|pad| pad.number == key)).and_then(pad_model_center)
+    let pad = authored.into_iter().chain(["1", "A1"]).find_map(|key| def.pads.iter().find(|pad| pad.number == key))?;
+    pad_model_center(effective_pad(placed, pad))
 }
 
-fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(FootprintBounds, Option<Point2dNm>), CommandError> {
+fn placed_model_bounds(def: &FootprintDefinition, placed: &Footprint) -> Result<FootprintBounds, CommandError> {
     if def.pads.is_empty() {
         return Err(CommandError::InvalidParams("footprint definition has no pads to align against".into()));
     }
@@ -1275,7 +1277,8 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
         max_y = max_y.max(y1);
         has_geometry = true;
     };
-    for pad in &def.pads {
+    for default in &def.pads {
+        let pad = effective_pad(placed, default);
         let Some(offset_land) = pad.mounting_land() else {
             if pad.copper == CopperBinding::AllCopper {
                 if let Some(diameter_nm) = pad.drill_nm {
@@ -1318,7 +1321,7 @@ fn footprint_definition_model_bounds(def: &FootprintDefinition) -> Result<(Footp
     if !has_geometry {
         return Err(CommandError::InvalidParams("footprint definition has no mounting copper or hole geometry to align against".into()));
     }
-    Ok((FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y }, footprint_definition_pad1(def)))
+    Ok(FootprintBounds { min_x_nm: min_x, max_x_nm: max_x, min_y_nm: min_y, max_y_nm: max_y })
 }
 
 fn read_model_record_bytes(

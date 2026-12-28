@@ -79,6 +79,14 @@ and, unless `dry_run: true`, apply it to a **returned editor draft**:
   uses the pad named by `orientation.pin_1`, then pad `1` or `A1` in that order.
   Without a target the first matching quarter turn wins.
 
+Pad targets use the selected placement’s Pad Properties overrides in local
+footprint coordinates. Named pads and the pin-one landmark use the mounting
+land centre for surface-mount pads and the drill or slot centre for through-hole
+pads. Automatic bounds use mounting copper contours, or the hole extents when
+through-hole mounting copper is omitted. A surface-mount pad without mounting
+copper supplies neither bounds nor a landmark and is refused as a named target.
+Pad overrides are not copied into the library draft.
+
 Use `dry_run: true` to preview a different `source_frame` or, for automatic
 alignment, a different `model`. Applying an alignment changes neither field,
 so supplied values must match the footprint’s bound model record.
