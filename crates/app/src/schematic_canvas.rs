@@ -1478,9 +1478,14 @@ pub(crate) fn show(
         && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
-        // A lone sheet, hierarchical label or sheet pin from the selection moves through the
-        // same group command.
-        if selected.len() > 1 || !selected.sheets.is_empty() || !selected.hierarchical_labels.is_empty() || !selected.sheet_pins.is_empty() {
+        // A lone sheet, net label, hierarchical label or sheet pin from the selection moves
+        // through the same group command.
+        if selected.len() > 1
+            || !selected.sheets.is_empty()
+            || !selected.net_labels.is_empty()
+            || !selected.hierarchical_labels.is_empty()
+            || !selected.sheet_pins.is_empty()
+        {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
         if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {

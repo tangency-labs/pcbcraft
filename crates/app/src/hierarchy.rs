@@ -38,6 +38,18 @@ impl Kind {
         }
     }
 
+    /// The item selection holding only the object of this kind with numeric `id`.
+    pub(super) fn selection(self, id: u64) -> pcbcraft_engine::selection::Selection {
+        let mut items = pcbcraft_engine::selection::Selection::default();
+        let set = match self {
+            Self::Sheet => &mut items.sheets,
+            Self::Label => &mut items.hierarchical_labels,
+            Self::SheetPin => &mut items.sheet_pins,
+        };
+        set.insert(self.object_id(id));
+        items
+    }
+
     /// The `selected_hierarchy` kind name in editor inspection.
     pub(super) fn name(self) -> &'static str {
         match self {
@@ -905,6 +917,16 @@ pub(super) fn input(
     let acting = hovered.filter(|(kind, id, _)| !grouped(*kind, *id));
     let target = acting.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)));
     if let Some((kind, id)) = target {
+        // Grab picks a lone label or sheet up with its wires, through the group move; the pointer
+        // gives the move origin. Sheet pins keep their own pickup, and a larger selection its own.
+        if kind != Kind::SheetPin
+            && group.len() <= 1
+            && let Some(pointer) = response.hover_pos()
+            && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
+        {
+            let items = kind.selection(id);
+            return Some(Some(Click::MoveItems { items, origin: camera.snap(pointer, rect), pickup: true, disconnect: false }));
+        }
         let action = if acting.is_some() && kind == Kind::Sheet && !modified && response.double_clicked() {
             Some(Action::Enter)
         } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {
