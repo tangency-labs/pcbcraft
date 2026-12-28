@@ -390,7 +390,7 @@ impl Document {
             button(Icon::Mirror, "Mirror X", selected),
             button(Icon::Delete, "Delete", selected),
         ];
-        let extra = [button(Icon::Mirror, "Mirror Y", selected), button(Icon::Fit, "Set origin", enabled && self.selected.is_some())];
+        let extra = [button(Icon::MirrorVertical, "Mirror Y", selected), button(Icon::Fit, "Set origin", enabled && self.selected.is_some())];
         if let Some(index) = workspace::ribbon_group_with_menu(ui, "Modify", &tools, &extra) {
             match index {
                 0 => self.begin_move(),

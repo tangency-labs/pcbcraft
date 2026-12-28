@@ -1340,7 +1340,7 @@ pub(crate) fn show(
                 ),
                 (
                     "Mirror Vertically",
-                    ToolIcon::Mirror,
+                    ToolIcon::MirrorVertical,
                     mirror_y_key.as_str(),
                     SymbolAction::Mirror(pcbcraft_engine::schematic::MirrorAxis::Vertical),
                 ),
