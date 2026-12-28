@@ -517,13 +517,16 @@ occurrence IDs. Inspect the project again after every successful save, even when
 the revision is unchanged. `file.open` replaces the project and `file.close`
 unloads it, ending its undo history. The separate
 `ui.` input commands described below can invoke authored edits. Call `inspect_editor` for the window,
-view and arrangement IDs they take, with each view's workspace, selection, zoom, center and grid:
+view and arrangement IDs they take, with each view's workspace, selection, zoom, center and grid.
+A pane lists every document it keeps, such as each schematic sheet it has shown; each view's
+`displayed_view` is the ID of the one its pane displays now:
 
 | Commands | Matching control |
 |---|---|
 | `view.focus`, `view.split`, `view.open_beside`, `view.close`, `view.open_window`, `view.detach`, `view.dock` | Project and definition pane headers and **View → Split / Detach / New window**. `view.open_beside` takes optional `beside` and `side` to open source `view` inside a destination pane. `view.open_window` opens a new window laid out like the one holding `view`, with the same panes, split and cameras as independent views, focused on `view`'s pane or on the window's focused pane when `view` is a cached document; a pane header's **Open in new window** opens that pane alone. `view.dock` accepts source `view`, destination `beside` and optional `side` (`top`, `bottom`, `left`, `right`) for an explicit move within or across windows; `scope: "window"` splits the entire destination window. |
 | `view.fit`, `view.center`, `view.zoom` | **Fit** works in 3D Render and keeps the current orientation. Centering and percentage zoom apply to 2D canvases. |
 | `view.zoom_to_selection` | **View → Zoom to selection**: frames the view's selected schematic or board objects, or in 3D Render the parts the pane outlines (its board's PCB Layout or schematic selection); fails when the view has nothing selected |
+| `view.reveal_counterpart` | **Analyze → Reveal highlighted counterpart**, for any schematic or PCB view by ID: pans the view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row. A schematic view may show the first sheet that holds a match, as another view ID that the addressed view's `displayed_view` then names. A cached document's ID addresses the document its pane displays. Zoom, focus, selections and history stay as they were. With no counterpart nothing moves and the command still succeeds; an inspected pin or pad without one puts its state in `message` |
 | `view.open_sheet` | A sheet row in the Browser; takes the view ID and sheet UUID |
 | `app.set_workspace` | Choose a workspace in an addressed pane, here, beside it or in a native window. Use `render` for the desktop board preview. |
 | `app.set_render_board` | **Browse…** in 3D Render. Takes the view ID and a board UUID from the open project. |

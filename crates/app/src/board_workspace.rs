@@ -1071,12 +1071,7 @@ impl PcbApp {
             menu_check: None,
         }];
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
-            let id = self.views.active.id();
-            // A received pin without exact lands reveals nothing; say why instead of moving.
-            if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, self.views.probe_inspection(id, &self.session)) {
-                self.message = Some(status);
-            }
-            self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
+            self.reveal_counterpart(self.views.active.id());
         }
         workspace::ribbon_separator(ui);
         let reports = [

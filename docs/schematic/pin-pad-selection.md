@@ -58,6 +58,43 @@ selection or the receiving view changes. When the counterpart is unavailable,
 nothing moves and no owner is framed instead; Reveal shows the state in the
 status bar, as above. Detached windows remain open #398 work.
 
+## Reveal from live MCP
+
+`view.reveal_counterpart` runs **Reveal highlighted counterpart** on the view
+it addresses, through the handler the ribbon button uses. It takes only the
+numeric view ID from `inspect_editor`, and the view need not be focused. The
+ID of a cached document addresses the document its pane displays:
+
+```json
+{"view": 1}
+```
+
+A PCB view pans to the lands of the pin inspected in another view, or to the
+footprints of the symbols selected there. A schematic view pans to the pins or
+symbols of the other view's pads or footprints, and shows the first sheet that
+holds them when its own sheet has none. Zoom, focus, every selection and
+inspection, the project revision and Undo/Redo stay as they were. When the
+view highlights nothing, or the counterpart is unavailable, the command
+succeeds and nothing moves; for an inspected pin or pad the reply's `message`
+carries the same state as the status bar. A closed or unknown view ID is
+refused, as is a 3D Render, Manufacturing or library pane.
+
+The reply does not say what moved; `inspect_editor` does. A schematic pane
+shows another sheet as another view ID and keeps the addressed view as a
+cached document with its own camera, so the addressed view's `center` alone
+can stay the same after a successful reveal. Read the addressed view's
+`displayed_view`, the ID of the document its pane displays, before and after:
+
+- `displayed_view` changed: the pane shows another sheet. Address that ID from
+  now on; its `sheet_id` names the sheet. Its pan to the counterpart lands
+  with the sheet's next paint, so read its `center` from a later inspection.
+  A `view.center` or `view.fit` that reaches that view before the paint drops
+  the pan. A successful `view.zoom_to_selection` drops it too; a refused one
+  leaves the pan queued.
+- `displayed_view` is the same and that view's `center` changed: the view
+  panned.
+- Neither changed: nothing moved.
+
 ## Live commands
 
 `view.select_inspection` uses the same handler as canvas and Browser picks. It is

@@ -6,6 +6,8 @@ use pcbcraft_engine::{
     board::correspondence::{PadTarget, Source, TerminalTarget},
 };
 
+mod reveal_command;
+
 /// Apply a revision-bound fixture command through the shared dispatcher.
 fn edit(h: &mut Harness<'_, PcbApp>, command: &str, mut params: Value) {
     params["expected_revision"] = json!(h.state().session.revision());
