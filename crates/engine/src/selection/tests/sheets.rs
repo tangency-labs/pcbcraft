@@ -133,7 +133,8 @@ fn copy_and_cut_take_selected_sheets_and_mirror_refuses_them() {
     f.s.apply(CUT, &json!({"sheet":f.parent.id(),"items":f.items(false),"expected_revision":f.s.revision()})).unwrap();
     assert!(f.parent().sheet_symbols().is_empty());
     f.s.apply("edit.undo", &Value::Null).unwrap();
-    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    // Undo restores the content; the child sheet comes back as a rebuilt projection.
+    crate::assert_same_content(&before, &f.s.snapshot().unwrap());
 }
 
 /// The optional `sheets` list parses canonical sheet symbol IDs only, and an unknown sheet
