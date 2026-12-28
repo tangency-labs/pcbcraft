@@ -158,12 +158,13 @@ fn conflicting_pad_nets_use_the_rounded_contact_boundary_at_zero_clearance() {
     }
 }
 
-/// Short detection must not suppress the existing clearance finding on unnamed overlapping pads.
+/// Overlapping pads of two pins without a net are a short, as for named nets, and short
+/// detection does not suppress their existing clearance finding.
 #[test]
 fn overlapping_pads_without_intended_nets_retain_their_clearance_finding() {
     let s = fixture(PadShape::Circle, 600_000, 600_000, p(0, 200_000), 60_000);
     let report = view(&s).check_design(Rules::default());
-    assert_eq!(report.counts.get(&Kind::Short), None);
+    assert_eq!(report.counts.get(&Kind::Short), Some(&1));
     assert_eq!(report.counts.get(&Kind::Clearance), Some(&1));
 }
 

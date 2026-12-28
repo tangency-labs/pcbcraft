@@ -192,19 +192,40 @@ other parts excluded from the board, or from both the BOM and position files, ha
 row. A part a build does not fit keeps its row and reads **Not fitted**.
 Each build shows effective population (including when inherited from Base), field
 overrides and any substitute with its mapping check and electrical suitability.
+A value override reads as in that build's BOM, such as `Value=4.7 kΩ`.
 Hover over a shortened cell to see its full text. Click a row to locate its units
 and footprints in open views. **Export matrix CSV** writes all columns and rows in
 the BOM's natural reference order (R2 before R10), regardless of table sorting, using
 the BOM's CSV quoting rules.
 
-In the schematic, choose **Schematic preview** to mark not-fitted parts and
-substitutes on that canvas. The build name stays on the canvas until you choose
-**Base**. Preview is not saved and does not set the BOM or placement build.
+Drag the left, right or bottom edge of the dialog, or a bottom corner, to resize it;
+the title bar moves it. The table takes the room the dialog gains, and the size is kept
+for the session. When the matrix still has more rows or builds than fit, the
+headings stay above the scrolling rows and **Reference** stays at the left edge while
+the other columns scroll sideways.
 
-Choose **Variant** to target population edits. Type a name and choose **Create
-variant** or **Rename variant**, or **Delete variant**. Select rows (Shift and
-Ctrl/Command select several) and choose **Mark fitted**, **Mark not fitted** or
-**Follow Base**. Each of these that changes the project is one undo step.
+The dialog has two separate build choices, and the table puts a badge beside the
+heading of the column each one names. The badge is apart from the build's name, so a
+build called `Lite (editing)` still reads as its own name:
+
+- **Edit variant** is the variant your edits go to. Its column has the **editing** badge
+  and scrolls into view when you choose it. Type a name and choose **Create variant** or
+  **Rename variant**, or **Delete variant**. Select rows (Shift and Ctrl/Command select
+  several) and choose **Mark fitted**, **Mark not fitted** or **Follow Base**. Each of
+  these that changes the project is one undo step.
+- **Preview on schematic**, in the schematic, marks not-fitted parts and substitutes of
+  one build on that canvas. Its column has the **preview** badge (**editing, preview**
+  when it is also the variant you edit). The build name stays on the
+  canvas until you choose **Base**. Preview is not saved.
+
+Neither choice sets the other, and neither changes the BOM table's **Build**, its
+placement columns or any export.
+
+For live UI automation the dialog publishes `dialog:variants:variant` (and
+`dialog:variants:variant:<UUID>`), `dialog:variants:preview` (and
+`dialog:variants:preview:<UUID>`), the resize grips
+`dialog:variants:resize:left|right|bottom|bottom_left|bottom_right` (drag them with
+`ui.drag`) and `dialog:variants:close`.
 
 In the BOM table, choose the variant as the **Build**. Base is chosen the first time the
 table opens; reopened in the same session, the table keeps the build chosen last. In a variant's table and files, a part the variant does not fit is handled as a
@@ -434,6 +455,37 @@ header and first 5 placed parts produced by the placement file serializer, `show
 `placement_preview` without rendering the full export files; the preview bytes are a
 byte-for-byte prefix of the written placement CSV. It is a read command: read-only
 sessions may run it, and `inspect: false` keeps the result.
+
+Pass `format: "zip"` to receive the three files as one archive instead: the ZIP the BOM
+table's **Export assembly ZIP** saves for the same board revision, `variant`, `recipe` and
+columns, with the same member names and contents and the same `manifest.json`. No dialog
+opens and nothing is written on the machine that runs PCBcraft. `execute` then returns
+`revision` and `assembly.file`: the suggested `name` (`<stem>-assembly.zip`, with the
+stem of the member files), `encoding` (always `base64`, standard with padding),
+`contents`, and the `size_bytes` and lowercase hexadecimal `sha256` of the decoded
+archive. `zip` is the only format, and it is refused together with `dry_run: true`. An
+archive over 8 MiB (8,388,608 bytes) before encoding is refused as `cap_exceeded`; the
+limit and the encoding are those of the
+[fabrication ZIP](fabrication-mcp.md#get-the-fabrication-zip), in the open editor and in
+a headless session.
+
+This call asks for the archive of the example project, in a session started with
+`pcbcraft-cli mcp --read-only --project examples/dual-led.pc`:
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"execute","arguments":{
+  "command":"pcb.export_assembly","params":{"format":"zip"},"inspect":false}}}
+```
+
+The text of the reply, with `contents` shortened:
+
+```json
+{"assembly":{"file":{"contents":"UEsDBBQAAAAIAAAAIQAy2AB8...","encoding":"base64","name":"Dual_LED___transistor_flasher-assembly.zip","sha256":"806281013d5b245855e3cec6db0fdaef4386bcbf635e141b2d4b9daa6cd22729","size_bytes":1934}},"revision":144}
+```
+
+Decode `contents` and write the bytes to `name`. The archive holds `<stem>-BOM.csv`,
+`<stem>-BOM_Grouped.csv`, `<stem>-Placement.csv` and `manifest.json`, which records each
+file's size and SHA-256.
 
 | Command | Does |
 | --- | --- |

@@ -133,7 +133,7 @@ pub(crate) fn validate(project: &Project) -> Result<(), String> {
         if occupied.contains(&record.id) || !sites.insert((record.via, record.track)) {
             return Err("duplicate teardrop attachment or copper identity".into());
         }
-        record.on(board.target).derive(board).map_err(|error| format!("invalid teardrop {}: {error:?}", record.id))?;
+        record.on(board.target).derive(board).map_err(|error| format!("invalid teardrop {}: {}", record.id, reason_name(error)))?;
     }
     Ok(())
 }
@@ -147,6 +147,12 @@ pub struct StraightCopper {
     /// A strictly convex, clockwise quad in board coordinates (Y down), with no repeated close point.
     /// Recompute from the current view rather than reusing these vertices after an edit.
     pub vertices: [Point; 4],
+}
+
+/// The stable snake_case name of a teardrop shape error or rule, as reports spell
+/// it, for refusal messages; empty if the value does not serialize to a string.
+pub(crate) fn reason_name(value: impl Serialize) -> String {
+    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_owned)).unwrap_or_default()
 }
 
 /// Reasons the local record or straight-via contour could not be constructed.
