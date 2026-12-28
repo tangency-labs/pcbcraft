@@ -408,6 +408,48 @@ fn pair_rejects_contacts_near_a_projected_arc_end() -> Result<(), CommandError> 
     Ok(())
 }
 
+#[test]
+fn pair_distinguishes_crossings_from_departures_at_translated_oblique_joints() -> Result<(), CommandError> {
+    let canceled = AtomicBool::new(false);
+    for shift in [0, 600_000_000, -600_000_000] {
+        let at = |x: i64, y: i64| (shift + x, shift + y);
+        let joint = at(3_000_000, 4_000_000);
+        let first = make_arc(at(0, 0), at(0, 5_000_001), joint, Direction::Counterclockwise)?;
+        // The circular end is 1 nm beyond the joint. These lines straddle its ray
+        // (3 dy - 4 dx = ±1); the arcs leave along it but bend to opposite sides.
+        let crossing_line = line(joint, at(17_999_999, 23_999_999));
+        let departing_line = line(joint, at(18_000_001, 24_000_001));
+        let crossing_arc = make_arc(at(-77_000_000, 64_000_000), joint, at(16_600_000, 28_800_000), Direction::Clockwise)?;
+        let departing_arc = make_arc(at(83_000_000, -56_000_000), joint, at(23_000_000, 24_000_000), Direction::Counterclockwise)?;
+        for (next, crosses) in [(crossing_line, true), (departing_line, false), (crossing_arc, true), (departing_arc, false)] {
+            assert_eq!(adjacent_touches(first, next), crosses);
+            assert_eq!(adjacent_touches(next.reversed(), first.reversed()), crosses);
+            let a = [first, next];
+            let b = [line(at(0, 40_000_000), (next.ends().1.x_nm, shift + 40_000_000))];
+            assert_eq!(run(outer_sides(&a, &b, &canceled)).is_err(), crosses);
+            assert_eq!(run(outer_sides(&reverse_chain(&a), &reverse_chain(&b), &canceled)).is_err(), crosses);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_sweep_uses_the_exact_side_of_nearly_parallel_rays() -> Result<(), CommandError> {
+    // Even a local f64 cross product loses this unit determinant between large vectors.
+    let r = 300_000_000;
+    let joint = (r, r + 1);
+    for direction in [Direction::Counterclockwise, Direction::Clockwise] {
+        let arc = make_arc((0, 0), (-r - 1, r + 1), joint, direction)?;
+        for sign in [-1, 1] {
+            let next = line(joint, (2 * r - sign, 2 * r + 2 - sign));
+            let crosses = (sign > 0) == (direction == Direction::Counterclockwise);
+            assert_eq!(adjacent_touches(arc, next), crosses);
+            assert_eq!(adjacent_touches(next.reversed(), arc.reversed()), crosses);
+        }
+    }
+    Ok(())
+}
+
 /// Adjacent pair-boundary curves may share only their joint; additional intersections between
 /// line-arc, arc-arc, closing-link, or folded-back curves are rejected while valid corners pass.
 #[test]

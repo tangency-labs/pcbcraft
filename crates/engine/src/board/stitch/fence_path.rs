@@ -303,17 +303,41 @@ fn adjacent_line_line_touches(joint: Point, p: Point, q: Point) -> bool {
     crate::board::geometry::point_distance(p, joint, q) <= JOIN_EPSILON_NM || crate::board::geometry::point_distance(q, joint, p) <= JOIN_EPSILON_NM
 }
 
-/// The start defines the circle; a rounded authored end can be up to 1 nm off it.
-fn joint_on_circle(joint: Point, arc: ArcGeometry) -> bool {
-    joint == arc.start_point() || !arc.has_off_circle_end()
-}
-
-/// For a known point on the circle, factor out t = 0 from |radial + t * direction|² = |radial|².
-/// Reconstructing that root from a rounded radius can move it past the joint tolerance near
-/// tangency. Both vectors are differences of integer board coordinates, so keep the dot exact.
-fn other_chord_parameter(radial: XY, direction: XY) -> f64 {
-    let dot = radial.0 as i128 * direction.0 as i128 + radial.1 as i128 * direction.1 as i128;
-    -2.0 * dot as f64 / direction.dot(direction)
+/// Test a circle/chord root against the two authored rays without rounding it to a board
+/// point or even an angle. In center-relative coordinates the chord is `2 n·p = h`;
+/// `branch` is the sign along n.right() from its midpoint (zero for the foot).
+fn sweep_contains_root(arc: ArcGeometry, n: (i128, i128), h: i128, branch: i128) -> bool {
+    let (cx, cy) = arc.center();
+    let radial = |p: Point| (i128::from(p.x_nm) - cx as i128, i128::from(p.y_nm) - cy as i128);
+    let start = radial(arc.start_point());
+    let end = radial(arc.end_point());
+    let squared = |(x, y): (i128, i128)| (x * x + y * y) as u128;
+    // Each factor before squaring is at most 16e18 on a ±1 m board. The square fits
+    // u128, but its product with a squared length needs both words, high word first.
+    let scaled_square = |v: i128, scale: u128| {
+        let (lo, hi) = v.unsigned_abs().pow(2).widening_mul(scale);
+        (hi, lo)
+    };
+    let side = |ray: (i128, i128)| {
+        // 2 |n|² (ray × p) = h (ray × n) + branch sqrt(4 R² |n|² - h²) (ray · n).
+        // For opposing signs compare magnitudes by squaring and cancelling |n|².
+        let cross = ray.0 * n.1 - ray.1 * n.0;
+        let dot = ray.0 * n.0 + ray.1 * n.1;
+        let a = h.signum() * cross.signum();
+        let b = branch * dot.signum();
+        if a == 0 || a != -b {
+            return a + b;
+        }
+        match scaled_square(h, squared(ray)).cmp(&scaled_square(2 * dot, squared(start))) {
+            std::cmp::Ordering::Greater => a,
+            std::cmp::Ordering::Less => b,
+            std::cmp::Ordering::Equal => 0,
+        }
+    };
+    let direction = if arc.direction() == Direction::Clockwise { 1 } else { -1 };
+    let after_start = direction * side(start) >= 0;
+    let before_end = direction * side(end) <= 0;
+    if direction * (start.0 * end.1 - start.1 * end.0) < 0 { after_start || before_end } else { after_start && before_end }
 }
 
 /// Exact integer squared-distance residual `|point - center|² - |start - center|²`.
@@ -328,11 +352,17 @@ fn circle_residual(point: Point, arc: ArcGeometry) -> i128 {
     sq(point) - sq(arc.start_point())
 }
 
-/// Stable roots of `a * t² + 2 * b * t + c = 0` for `a > 0` and `disc = b² - a * c >= 0`.
+/// Stable roots in increasing order along the chord, for `a * t² + 2 * b * t + c = 0`, `a > 0`, `disc = b² - a * c >= 0`.
 fn quad_roots(a: f64, b: f64, c: f64, disc: f64) -> (f64, f64) {
     let s = disc.sqrt();
     let q = if b >= 0.0 { -(b + s) } else { -(b - s) };
-    if q == 0.0 { (0.0, 0.0) } else { (q / a, c / q) }
+    if q == 0.0 {
+        (0.0, 0.0)
+    } else if b >= 0.0 {
+        (q / a, c / q)
+    } else {
+        (c / q, q / a)
+    }
 }
 
 /// Authored and circular positions of the end opposite the joint. At the joint itself
@@ -404,35 +434,34 @@ fn segment_hits_sweep(origin: Point, d: XY, limit: f64, joint: Point, arc: ArcGe
     let (cx, cy) = arc.center();
     let center = XY(cx, cy);
     let p0 = origin_xy.minus(center);
-    let intersects = |t: f64| {
+    let (p0x, p0y) = (p0.0 as i128, p0.1 as i128);
+    let (dx, dy) = (d.0 as i128, d.1 as i128);
+    let intersects = |t: f64, branch: i128| {
         if t < 0.0 || t > limit {
             return false;
         }
-        let q = origin_xy.plus(d.times(t));
-        if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM {
-            return false;
-        }
-        let rel = q.minus(center);
-        (rel.norm() - arc.radius()).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle())
+        let offset = d.times(t);
+        origin_xy.minus(joint_xy).plus(offset).norm() > JOIN_EPSILON_NM
+            && (p0.plus(offset).norm() - arc.radius()).abs() <= JOIN_EPSILON_NM
+            && sweep_contains_root(arc, (dy, -dx), 2 * (p0x * dy - p0y * dx), branch)
     };
-    let c_i = circle_residual(origin, arc);
-    if c_i == 0 {
-        return intersects(0.0) || intersects(other_chord_parameter(p0, d));
-    }
-    let (p0x, p0y) = (p0.0 as i128, p0.1 as i128);
-    let (dx, dy) = (d.0 as i128, d.1 as i128);
     let a_i = dx * dx + dy * dy;
     let b_i = p0x * dx + p0y * dy;
+    let c_i = circle_residual(origin, arc);
     let (a_f, b_f, c_f) = (a_i as f64, b_i as f64, c_i as f64);
+    if c_i == 0 {
+        // Factor out the known root; the other lies across the chord midpoint.
+        return intersects(0.0, b_i.signum()) || intersects(-2.0 * b_f / a_f, -b_i.signum());
+    }
     let disc = match (b_i.checked_mul(b_i), a_i.checked_mul(c_i)) {
         (Some(bb), Some(ac)) => bb.checked_sub(ac).map_or(b_f * b_f - a_f * c_f, |v| v as f64),
         _ => b_f * b_f - a_f * c_f,
     };
-    if disc < 0.0 {
-        return intersects(-b_f / a_f);
+    if disc <= 0.0 {
+        return intersects(-b_f / a_f, 0);
     }
     let (t1, t2) = quad_roots(a_f, b_f, c_f, disc);
-    intersects(t1) || intersects(t2)
+    intersects(t1, -1) || intersects(t2, 1)
 }
 
 /// Return whether two consecutive circular arcs sharing `joint` (`a -> joint -> b`) overlap,
@@ -491,24 +520,6 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
         return false;
     }
 
-    let away_from_joint = |p: XY| p.minus(joint_xy).norm() > JOIN_EPSILON_NM;
-    let on_both = |p: XY| {
-        let ra_vec = p.minus(ca);
-        let rb_vec = p.minus(cb);
-        (ra_vec.norm() - ra).abs() <= JOIN_EPSILON_NM
-            && (rb_vec.norm() - rb).abs() <= JOIN_EPSILON_NM
-            && a.contains_angle(ra_vec.angle())
-            && b.contains_angle(rb_vec.angle())
-    };
-
-    if joint_on_circle(joint, a) && joint_on_circle(joint, b) {
-        // The common chord is perpendicular to the line of centers. Its other endpoint
-        // is the reflection of the joint across that line (the joint itself at tangency).
-        let chord = delta.right();
-        let other = joint_xy.plus(chord.times(other_chord_parameter(joint_xy.minus(ca), chord)));
-        return away_from_joint(other) && on_both(other);
-    }
-
     let (acx_i, acy_i) = (acx as i128, acy as i128);
     let (bcx_i, bcy_i) = (bcx as i128, bcy as i128);
     let dx = bcx_i - acx_i;
@@ -523,6 +534,17 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
     let b_i = -pax * dy + pay * dx;
     let d2_f = d2_i as f64;
     let b_f = b_i as f64;
+    // The common chord has the same normal and branch ordering for both circles.
+    // Translate its equation, not its floating-point roots, between their centers.
+    let h = 2 * pa_dot_d + de;
+    let on_both = |offset: XY, branch: i128| {
+        offset.norm() > JOIN_EPSILON_NM && sweep_contains_root(a, (dx, dy), h, branch) && sweep_contains_root(b, (dx, dy), h - 2 * d2_i, branch)
+    };
+    let perp = delta.right();
+    if ea == 0 && eb == 0 {
+        // Reflect the known joint across the line of centers.
+        return on_both(perp.times(-2.0 * b_f / d2_f), -b_i.signum());
+    }
     let alpha = de as f64 / (2.0 * d2_f);
     let c_num_i = d2_i
         .checked_mul(4)
@@ -534,30 +556,25 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
         (Some(bb4), Some(c_num)) => bb4.checked_sub(c_num).map_or(b_f * b_f - d2_f * c_f, |v| v as f64 / 4.0),
         _ => b_f * b_f - d2_f * c_f,
     };
-    let perp = delta.right();
     if disc >= 0.0 {
         let (beta1, beta2) = quad_roots(d2_f, b_f, c_f, disc);
-        let base = joint_xy.plus(delta.times(alpha));
-        let p1 = base.plus(perp.times(beta1));
-        let p2 = base.plus(perp.times(beta2));
-        if (on_both(p1) && away_from_joint(p1)) || (on_both(p2) && away_from_joint(p2)) {
+        let base = delta.times(alpha);
+        let branch = i128::from(disc > 0.0);
+        if on_both(base.plus(perp.times(beta1)), -branch) || on_both(base.plus(perp.times(beta2)), branch) {
             return true;
         }
     }
     if disc < 0.0 || disc.sqrt() / dist_c <= JOIN_EPSILON_NM {
-        let theta_ab = delta.angle();
-        let theta_ba = XY(-delta.0, -delta.1).angle();
-        for (ta, tb, gap) in [
-            (theta_ab, theta_ba, (dist_c - r_sum).abs()),
-            (theta_ab, theta_ab, (dist_c + rb - ra).abs()),
-            (theta_ba, theta_ba, (dist_c + ra - rb).abs()),
-        ] {
-            if gap <= JOIN_EPSILON_NM && a.contains_angle(ta) && b.contains_angle(tb) {
-                let (pax, pay) = a.point_at_angle(ta);
-                let (pbx, pby) = b.point_at_angle(tb);
-                if away_from_joint(XY(pax, pay)) && away_from_joint(XY(pbx, pby)) {
-                    return true;
-                }
+        // Near tangency the two closest points are on the center line. Only the
+        // sign of h matters for the angular test of a chord midpoint (branch 0).
+        for (sa, sb, gap) in [(1, -1, (dist_c - r_sum).abs()), (1, 1, (dist_c + rb - ra).abs()), (-1, -1, (dist_c + ra - rb).abs())] {
+            if gap <= JOIN_EPSILON_NM
+                && sweep_contains_root(a, (dx, dy), sa, 0)
+                && sweep_contains_root(b, (dx, dy), sb, 0)
+                && ca.minus(joint_xy).plus(delta.times(sa as f64 * ra / dist_c)).norm() > JOIN_EPSILON_NM
+                && cb.minus(joint_xy).plus(delta.times(sb as f64 * rb / dist_c)).norm() > JOIN_EPSILON_NM
+            {
+                return true;
             }
         }
     }
