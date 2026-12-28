@@ -2395,7 +2395,7 @@ mod chat_tests {
             }
             harness.run_steps(2);
             harness.get_by_label("Allow `app.preview_step`?");
-            let expected_detail = format!("STEP file: {long_step_str}\nView {view}, Y-up");
+            let expected_detail = format!("STEP file: {long_step_str:?}\nView {view}, Y-up");
             assert_eq!(harness.state().assistant.chat.approvals[0].detail, expected_detail);
             harness.get_by_label(&expected_detail);
             if let Some(panel) = harness.state().assistant.panel_rect {

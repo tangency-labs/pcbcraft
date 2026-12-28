@@ -2598,7 +2598,8 @@ impl PcbApp {
 
 /// Format the approval card detail for a held Assistant tool request.
 /// Complete `app.preview_step` paths up to `Kind::Path`'s 4,096-character limit are preserved
-/// without truncation so the person sees the exact file PCBCraft will read.
+/// without truncation as quoted debug strings (escaping backslashes, quotes, and non-printable
+/// characters) so the person sees the exact file PCBCraft will read.
 fn approval_detail(command: &str, params: &Value, has_setup_upload: bool) -> String {
     const MAX_STEP_PATH_CHARS: usize = 4096;
     if has_setup_upload {
@@ -2614,18 +2615,8 @@ fn approval_detail(command: &str, params: &Value, has_setup_upload: bool) -> Str
         let char_count = path.chars().count();
         let mut detail = if char_count > MAX_STEP_PATH_CHARS {
             format!("Invalid STEP path ({char_count} characters; exceeds the {MAX_STEP_PATH_CHARS}-character limit)")
-        } else if path.chars().any(char::is_control) {
-            let mut escaped = String::with_capacity(path.len());
-            for ch in path.chars() {
-                if ch.is_control() {
-                    escaped.extend(ch.escape_default());
-                } else {
-                    escaped.push(ch);
-                }
-            }
-            format!("STEP file: {escaped}")
         } else {
-            format!("STEP file: {path}")
+            format!("STEP file: {path:?}")
         };
         if let Some(view) = params["view"].as_u64() {
             detail.push_str(&format!("\nView {view}"));
@@ -3789,8 +3780,8 @@ mod copper_tests {
 
         let detail_a = approval_detail("app.preview_step", &json!({"view": 3, "path": path_a, "y_up": true}), false);
         let detail_b = approval_detail("app.preview_step", &json!({"view": 3, "path": path_b, "y_up": true}), false);
-        assert_eq!(detail_a, format!("STEP file: {path_a}\nView 3, Y-up"));
-        assert_eq!(detail_b, format!("STEP file: {path_b}\nView 3, Y-up"));
+        assert_eq!(detail_a, format!("STEP file: {path_a:?}\nView 3, Y-up"));
+        assert_eq!(detail_b, format!("STEP file: {path_b:?}\nView 3, Y-up"));
         assert_ne!(detail_a, detail_b);
 
         let too_long = format!("{path_a}z");
@@ -3798,8 +3789,17 @@ mod copper_tests {
         assert!(over_limit.contains("4097 characters"), "{over_limit}");
         assert!(over_limit.contains("4096-character limit"), "{over_limit}");
 
-        let with_control = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/a\nb.step"}), false);
-        assert_eq!(with_control, "STEP file: /tmp/a\\nb.step\nView 3");
+        let with_newline = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/a\nb.step", "y_up": true}), false);
+        let with_backslash_n = approval_detail("app.preview_step", &json!({"view": 3, "path": r"/tmp/a\nb.step", "y_up": true}), false);
+        assert_eq!(with_newline, "STEP file: \"/tmp/a\\nb.step\"\nView 3, Y-up");
+        assert_eq!(with_backslash_n, "STEP file: \"/tmp/a\\\\nb.step\"\nView 3, Y-up");
+        assert_ne!(with_newline, with_backslash_n);
+
+        let with_quote = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/a\"b.step"}), false);
+        assert_eq!(with_quote, "STEP file: \"/tmp/a\\\"b.step\"\nView 3");
+
+        let with_c1_and_bidi = approval_detail("app.preview_step", &json!({"view": 3, "path": "/tmp/\u{0085}\u{202e}b.step"}), false);
+        assert_eq!(with_c1_and_bidi, "STEP file: \"/tmp/\\u{85}\\u{202e}b.step\"\nView 3");
     }
 
     /// Existing commands provide a board and front copper for top-side pads. The layer
