@@ -1361,7 +1361,13 @@ an optional category and its primary quantity field. Fixed parameters use the ca
 an entered value, Reset value restores it, and applying an empty field removes
 that fixed requirement. Each package selects an exact footprint revision. When a symbol is present,
 explicitly assign every physical pad to a symbol terminal or to Unconnected.
-Several pads can belong to one terminal. Selecting a mapping row highlights its
+Several pads can belong to one terminal. When a pad's menu lists more than twelve
+choices, it opens with a filter field: type part of a terminal number or name to
+narrow the list. Matches at the start of a number or name come first, then
+matches inside one. Up and Down move the highlight, Enter assigns the
+highlighted terminal, and Escape clears the typed text before it closes the
+menu. Unassigned and Unconnected stay at the top and match their own names.
+Selecting a mapping row highlights its
 pad and corresponding terminal, including a terminal on another symbol unit.
 Units are read-only here and remain editable in the Symbol Editor. Package
 details bind the package to an exact 3D model revision, mark it as having no

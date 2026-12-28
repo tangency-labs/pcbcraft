@@ -4776,6 +4776,51 @@ fn named_pin_map_terminal_rows_and_released_pad_controls_work_through_ui_handles
     assert!(!h.state().library_editors.parts[&id].has_pending_pin_map());
 }
 
+/// Each pad's terminal menu in the part editor is a live target, and so is each of its choices,
+/// keyed by terminal ID or `unassigned` and `unconnected`; a named pick edits the mapping.
+#[test]
+fn named_pad_terminal_menu_and_choices_work_through_ui_handles() {
+    use pcbcraft_engine::library::parts::{Package, Reference};
+    let mut h = ready();
+    h.set_size(egui::vec2(1600.0, 1400.0));
+    let ctx = h.ctx.clone();
+    let symbol = h.state().session.libraries().latest_symbol("basic-components", "connector").unwrap();
+    let symbol = Reference { library: symbol.library.clone(), id: symbol.id.clone(), revision: symbol.revision() };
+    let id = h.state_mut().new_part_document(&ctx, Some(symbol)).unwrap();
+    let mut record = h.state().library_editors.parts[&id].session.record().clone();
+    let pcbcraft_engine::part_authoring::Record::Part(part) = &mut record else { panic!() };
+    part.packages.insert(
+        "header".into(),
+        Package {
+            model: None,
+            name: "Header".into(),
+            footprint: Reference { library: "basic-components".into(), id: "header-1x02-254".into(), revision: 3 },
+            mapping: std::collections::BTreeMap::from([("1".into(), vec!["1".into()]), ("2".into(), vec!["2".into()])]),
+            unconnected_pads: Vec::new(),
+        },
+    );
+    let revision = h.state().library_editors.parts[&id].session.revision();
+    h.state_mut().replace_part_document(id, revision, record).unwrap();
+    h.run();
+    let names = |h: &mut Harness<'_, PcbApp>, prefix: &str| -> Vec<String> {
+        let handles = command(h, "ui.handles", json!({"window":0,"prefix":prefix})).unwrap();
+        handles["handles"].as_array().unwrap().iter().filter_map(|row| row["name"].as_str().map(str::to_owned)).collect()
+    };
+
+    let pad = format!("part_document:{id}:package:header:pad:1");
+    assert!(names(&mut h, &pad).contains(&pad), "missing {pad}");
+    click_handle(&mut h, &pad);
+    let options = names(&mut h, &format!("{pad}:option:"));
+    for key in ["unassigned", "unconnected", "1", "2"] {
+        let handle = format!("{pad}:option:{key}");
+        assert!(options.contains(&handle), "missing {handle} in {options:?}");
+    }
+    click_handle(&mut h, &format!("{pad}:option:unconnected"));
+    let pcbcraft_engine::part_authoring::Record::Part(part) = h.state().library_editors.parts[&id].session.record() else { panic!() };
+    assert_eq!(part.packages["header"].unconnected_pads, ["1"]);
+    assert!(!part.packages["header"].mapping.contains_key("1"));
+}
+
 /// Route › Pair is a live target: the Route menu row arms the tool, its width and gap are named
 /// ribbon fields that take typed values, the pair canvas menu names its Finish and Switch layer
 /// rows, and its Cancel disarms the tool without editing the project.

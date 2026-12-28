@@ -305,7 +305,10 @@ mapping options use the table's zero-based source column index.
 Part documents use `part_document:DOCUMENT_ID`. Reference rows add
 `:symbol`, `:category` or `:generic_part`, then `:browse` or `:clear`.
 A package's controls use `:package:PACKAGE_ID`, with `:footprint:browse`
-and `:details`. Its 3D model row adds `:model` with `:browse`, `:clear`,
+and `:details`. Each pad's terminal menu adds `:pad:PAD`; open it to discover
+its choices as `:pad:PAD:option:KEY`, where `KEY` is the terminal ID,
+`unassigned` or `unconnected`. A menu with more than twelve choices also
+publishes its filter field as `:pad:PAD:filter`. Its 3D model row adds `:model` with `:browse`, `:clear`,
 `:no_body`, the alignment fields `:offset_x` to `:rotation_z`, `:apply`
 and `:reset`. The reference chooser publishes `part_reference_picker:search`,
 `:older`, `:primary` and `:cancel`, and each result row as
