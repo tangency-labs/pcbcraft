@@ -670,10 +670,13 @@ impl PartsBrowser {
 
     /// A new library choice drops the selected row and its part as a new search text does, so
     /// the next paint selects among that library's results, and a library that holds nothing for
-    /// the search text leaves no part of the earlier row behind.
+    /// the search text leaves no part of the earlier row behind. The library the catalog already
+    /// shows changes nothing, so a picked row stays, whichever control or command chose it.
     fn collection_changed(&mut self, collection: Collection) {
-        self.collection = collection;
-        self.query_changed();
+        if self.collection != collection {
+            self.collection = collection;
+            self.query_changed();
+        }
     }
 
     /// The stable key of the library both presentations show, kept while the catalog is closed:

@@ -124,8 +124,8 @@ fn the_command_leaves_the_catalog_as_choosing_a_library_does() {
 }
 
 /// The controls and the command edit one choice: each reads what the other chose. Sending the
-/// library the catalog already shows changes nothing, so a row the person picked stays
-/// selected; another library selects among its own parts.
+/// library the catalog already shows, or clicking its **Libraries** row, changes nothing, so a
+/// row the person picked stays selected; another library selects among its own parts.
 #[test]
 fn the_command_and_the_library_controls_share_one_choice() {
     let mut h = catalog(false);
@@ -144,6 +144,10 @@ fn the_command_and_the_library_controls_share_one_choice() {
     assert!(picked.is_some() && picked != first, "the person picked another row than the first");
     send(&mut h, BASIC).unwrap();
     assert_eq!(h.state().parts.selected, picked, "the same library keeps the picked row");
+    let kept = browsing(&h);
+    choose(&mut h, false, "Basic components");
+    assert_eq!(h.state().parts.selected, picked, "the row of the library already shown keeps the picked row");
+    assert_eq!(browsing(&h), kept, "and everything else the catalog shows");
     send(&mut h, POWER).unwrap();
     assert_eq!(inspected(&h), POWER);
     assert!(h.state().parts.selected.is_some() && h.state().parts.selected != picked, "another library selects among its own parts");
