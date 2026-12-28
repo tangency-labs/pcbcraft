@@ -906,6 +906,38 @@ fn port_direction_uses_the_selected_alternate_pin_function() {
     assert_eq!(port_direction(&mut s), json!("output"));
 }
 
+/// A moved pin wired to the outside in two directions, as a power symbol often is, gives one
+/// port with two cut wires. Both lead to the same label on the child, so only one wire is kept
+/// there instead of two identical ones, and the split succeeds with the netlist unchanged.
+#[test]
+fn split_keeps_one_wire_when_two_cut_wires_leave_one_pin() -> Result<(), CommandError> {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({}))?;
+    let row = 10 * GRID_NM;
+    let moved = resistor(&mut s, 0, 0);
+    // Straight up and down from pin 1, so neither wire crosses another pin.
+    let [left, right] = [resistor(&mut s, 0, -row), resistor(&mut s, 0, row)];
+    let sheet = s.open_project()?.sheet_target();
+    route(&mut s, sheet, terminal(&moved, "1"), terminal(&left, "1"));
+    route(&mut s, sheet, terminal(&moved, "1"), terminal(&right, "1"));
+    let params = json!({"items":{"symbols":[moved],"wires":[]},"name":"Moved","expected_revision":s.revision()});
+    let report = s.execute(PREVIEW, &params)?;
+    assert_eq!(report["split_preview"]["ports"].as_array().map(Vec::len), Some(1), "{report}");
+    assert_eq!(report["split_preview"]["cut_wires"].as_array().map(Vec::len), Some(2), "{report}");
+    s.apply(SPLIT, &params)?;
+    let Some(child) = s.open_project()?.for_sheet(sheet_named(&s, "Moved")) else { panic!("expected the new child sheet") };
+    let [port] = child.hierarchical_labels() else { panic!("expected one port") };
+    let to_port: Vec<_> = child.wires.iter().filter(|wire| wire.endpoints.contains(&WireEndpoint::Label(port.id))).collect();
+    assert_eq!(to_port.len(), 1, "{:?}", child.wires);
+    // The split itself refuses any netlist change; the parent side still joins both neighbours
+    // to the sheet pin.
+    let net = net_of(&s, terminal(&left, "1"));
+    assert!(net.is_some());
+    assert_eq!(net, net_of(&s, terminal(&right, "1")));
+    assert_eq!(net, net_of(&s, WireEndpoint::SheetPin(port.id)));
+    Ok(())
+}
+
 /// The wires a split adds between sheet pins and the parts left outside are stored in the
 /// loader's endpoint order, so save → reopen → save gives the same documents.
 #[test]
