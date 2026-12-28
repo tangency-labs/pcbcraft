@@ -465,6 +465,9 @@ enum ParamKind {
     /// Board Outline tie record (`{pullback_nm}`) or `null` to break the tie.
     OutlineTie,
     ZonePoints,
+    /// A shape to cut from a zone: the simple-polygon rules of [`Self::ZonePoints`] without the
+    /// zone minimum area, since the shape itself is never stored.
+    ZoneMask,
     ZoneHoles,
     ZoneIds,
     /// One to 64 unique copper layer UUIDs of one zone.
@@ -1012,7 +1015,7 @@ impl ParamKind {
             Self::ZoneOptions => board::zones::options_schema(),
             Self::OutlinePullback => board::zones::pullback_schema(),
             Self::OutlineTie => board::zones::outline_tie_schema(),
-            Self::ZonePoints => {
+            Self::ZonePoints | Self::ZoneMask => {
                 let mut schema = board::drawing::geometry_schema(board::drawing::MAX_POINTS);
                 schema["minItems"] = json!(3);
                 schema
@@ -1978,6 +1981,9 @@ impl ParamKind {
                     board::zones::validate_outline(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon that encloses at least 1 µm²")
                 })
             }
+            Self::ZoneMask => serde_json::from_value::<Vec<schematic::Point>>(value.clone()).map_err(|_| "must contain bounded zone vertices").and_then(|points| {
+                board::zones::validate_simple_polygon(&points).map_err(|_| "must contain 3–256 distinct vertices forming a simple bounded polygon")
+            }),
             Self::ZoneHoles => value
                 .as_array()
                 .filter(|holes| holes.len() <= board::zones::MAX_POINTS / 3)
@@ -5556,7 +5562,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 name: "points",
                 required: true,
                 summary: "3–256 vertices of the shape to remove; closure is implicit",
-                kind: ParamKind::ZonePoints,
+                kind: ParamKind::ZoneMask,
             },
         ],
     },

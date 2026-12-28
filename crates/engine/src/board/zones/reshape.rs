@@ -4,7 +4,10 @@
 //! are combined by the planar kernel and rounded back to whole nanometres; a corner that the
 //! cut creates on a slanted edge can therefore lie up to a nanometre beside that edge, and
 //! [`tidy`] removes it again when the pieces are merged. Fills are derived from the new outlines.
-use super::{MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline, validate_outline_edges};
+use super::{
+    MAX_LAYERS, MAX_POINTS, MAX_ZONES, Zone, intersects, material, orient, validate, validate_outline, validate_outline_edges,
+    validate_simple_polygon,
+};
 use crate::{CommandError, Project, Session, schematic::Point};
 use pcbcraft_geometry::planar::{Edge, Operation, Regions};
 use serde_json::{Value, json};
@@ -297,7 +300,7 @@ fn divided(shape: &Shape, line: &[Point]) -> Result<Vec<Shape>, CommandError> {
 
 /// What is left of `shape` without the area inside `cut`, largest piece first.
 fn remainder(shape: &Shape, cut: &[Point]) -> Result<Vec<Shape>, CommandError> {
-    validate_outline(cut).map_err(|_| invalid("The shape needs 3–256 distinct corners and an outline that does not cross itself."))?;
+    validate_simple_polygon(cut).map_err(|_| invalid("The shape needs 3–256 distinct corners and an outline that does not cross itself."))?;
     let whole = material(&shape.points, &shape.holes).map_err(invalid)?;
     let left = whole.boolean(&polygon(cut)?, Operation::Difference).map_err(|error| invalid(error.to_string()))?;
     let kept: Vec<_> = std::iter::once(&shape.points).chain(&shape.holes).collect();

@@ -78,7 +78,9 @@ pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
         {
             return Err(format!("Invalid footprint rule area {:?}.", area.id));
         }
-        zones::material(&area.boundary, &area.holes)?;
+        // Footprint-local rings keep the simple-polygon rules without the zone minimum area, so a
+        // saved footprint revision that met them still opens.
+        zones::projected_material(&area.boundary, &area.holes)?;
     }
     Ok(())
 }
