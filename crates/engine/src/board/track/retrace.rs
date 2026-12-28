@@ -1924,6 +1924,127 @@ async fn recover_growth(
     Ok(best)
 }
 
+/// Retry exact candidates that were excluded by a prefix gate check against the surviving safe
+/// plan (including any later shrinks), checking local clearance/contacts, parallel runs and full
+/// design rules before accepting each candidate. Each capped row is tried at most once.
+async fn recover_exact(
+    overlay: &mut Overlay<'_>,
+    around: &Surroundings<'_>,
+    (rows, holds): (&mut [Row], &mut [Hold]),
+    targets: &[Option<Target>],
+    policy: &Policy<'_>,
+    (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
+    mut best: Option<Arc<Project>>,
+) -> Result<Option<Arc<Project>>, CommandError> {
+    for i in ordered_rows(rows, |row| row.cap.is_some()) {
+        if holds[i] == Hold::Permanent {
+            continue;
+        }
+        let Some(target) = &targets[i] else { continue };
+        if target.pad_stop.is_some() {
+            continue;
+        }
+        let row = &rows[i];
+        let trial = row.preferred;
+        if row.width_nm == trial {
+            continue;
+        }
+        yield_unit().await;
+        let probe = row.probe(overlay, around);
+        if probe.clearance(trial, &row.contacts)?.is_some() {
+            continue;
+        }
+        if trial < row.track.width_nm && probe.shrink_stop(trial, &row.contacts).is_some() {
+            continue;
+        }
+        if let Some(guard) = guard
+            && guard.trial_stop(rows, i, trial).await?.is_some()
+        {
+            continue;
+        }
+        let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { rows[j].width_nm })?
+            .ok_or_else(|| CommandError::Unavailable("Missing exact retrace trial.".into()))?;
+        if gate.new_findings(&next).await?.is_empty() {
+            let row = &mut rows[i];
+            row.install(overlay, trial)?;
+            row.retraced_nm = trial;
+            if row.fixed.is_some() {
+                row.fixed = None;
+                holds[i] = Hold::Recovered;
+            }
+            row.cap = None;
+            row.narrowed = None;
+            row.stop = None;
+            best = Some(next);
+        }
+    }
+    Ok(best)
+}
+
+/// Distinguish exact local rivals that are independently blocked by parallel-run or whole-board
+/// design rules against the surviving safe set. Any such rival is permanently fixed with its
+/// genuine stop so genuinely viable neighbours can be replanned, while symmetric refusal is
+/// preserved when all rivals are independently viable. Checks at most `rows.len()` rows.
+async fn prune_blocked_rivals(
+    overlay: &Overlay<'_>,
+    around: &Surroundings<'_>,
+    (rows, holds): (&mut [Row], &mut [Hold]),
+    targets: &[Option<Target>],
+    policy: &Policy<'_>,
+    (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
+) -> Result<bool, CommandError> {
+    let mut blocked = Vec::new();
+    for i in ordered_rows(rows, |row| row.fixed.is_none() && row.width_nm != row.preferred) {
+        if holds[i] == Hold::Permanent {
+            continue;
+        }
+        let Some(target) = &targets[i] else { continue };
+        if target.pad_stop.is_some() {
+            continue;
+        }
+        yield_unit().await;
+        let row = &rows[i];
+        let trial = row.preferred;
+        let probe = row.probe(overlay, around);
+        if probe.clearance(trial, &row.contacts)?.is_some() {
+            continue;
+        }
+        if trial < row.track.width_nm && probe.shrink_stop(trial, &row.contacts).is_some() {
+            continue;
+        }
+        let stop = if let Some(guard) = guard
+            && let Some(reason) = guard.trial_stop(rows, i, trial).await?
+        {
+            Some(reason)
+        } else {
+            let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { rows[j].width_nm })?
+                .ok_or_else(|| CommandError::Unavailable("Missing exact rival trial.".into()))?;
+            if let Some(finding) = gate.new_findings(&next).await?.first() {
+                let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+                Some(finding_stop(view, rows, i, finding))
+            } else {
+                None
+            }
+        };
+        if let Some(stop) = stop {
+            blocked.push((i, stop));
+        }
+    }
+    if blocked.is_empty() {
+        return Ok(false);
+    }
+    for (i, stop) in blocked {
+        let width_nm = rows[i].track.width_nm;
+        rows[i].limit(width_nm, stop, targets[i].as_ref(), true);
+        holds[i] = match holds[i] {
+            Hold::Initial | Hold::Released => Hold::Fixed,
+            Hold::Recovered => Hold::Permanent,
+            other => other,
+        };
+    }
+    Ok(true)
+}
+
 /// Plan all rows until nothing objects. A row without a legal width keeps its original one, a row
 /// that breaks a whole-board rule gets a cap or keeps its original width too, and the others are
 /// planned again from the start around it. Provisional shared-growth attachment holds are
@@ -2037,14 +2158,26 @@ async fn plan(
             None => Vec::new(),
         };
         if limits.is_empty() {
-            let best = if policy.partial && limit_passes > 1 {
-                let recovered = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?;
-                if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
+            let best = if policy.partial {
+                if limit_passes > 1 {
+                    let recovered = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?;
+                    if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
+                        continue;
+                    }
+                    recovered
+                } else {
+                    next
+                }
+            } else {
+                let recovered = if limit_passes > 1 {
+                    recover_exact(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), next).await?
+                } else {
+                    next
+                };
+                if prune_blocked_rivals(overlay, around, (rows, &mut holds), targets, policy, (guard, gate)).await? {
                     continue;
                 }
                 recovered
-            } else {
-                next
             };
             for row in rows.iter_mut() {
                 row.retraced_nm = row.width_nm;

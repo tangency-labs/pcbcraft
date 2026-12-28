@@ -1574,6 +1574,97 @@ fn retrace_optional_step_does_not_sacrifice_preferred_width_across_zone_bridge()
     }
 }
 
+/// When two opposing sites can sever the same zone bridge, prefix isolation may initially omit
+/// a later compensating shrink. Retrying exact candidates against the surviving safe set lets
+/// the compensated growth reach preferred width on the first apply while only the uncompensated
+/// site stops on `zone_connectivity`.
+#[test]
+fn retrace_exact_recovers_compensated_growth_across_dual_zone_necks() {
+    for reverse in [false, true] {
+        let (mut s, b, front, _back, vias) = zone_bridge_fixture(700_000);
+        let zone = view(&s).zones()[0].id;
+        let g10 = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
+        let s10 = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+        let g15 = add(&mut s, b, front, 200_000, &[(15_000_000, 35_000_000), (15_000_000, 39_950_000)])[0];
+        let s15 = add(&mut s, b, front, 1_400_000, &[(15_000_000, 45_000_000), (15_000_000, 41_250_000)])[0];
+        let joined = |s: &Session| {
+            let fill = crate::board::fill::compute(view(s)).unwrap();
+            fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+        };
+        assert!(joined(&s));
+        let before_drc = s.execute(crate::CHECK_DESIGN, &json!({"board": b})).unwrap()["design_check"]["counts"].clone();
+        let history = (s.revision(), s.undo.len());
+        let order = if reverse { [g15, s10, g10] } else { [g10, s10, g15] };
+        let params = json!({"board": b, "tracks": order, "match_preferred": true});
+
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changed"], true, "order {reverse}: {shown}");
+        assert_eq!(segment(&shown, g10)["new_width_nm"], 700_000, "{shown}");
+        assert_eq!(segment(&shown, s10)["new_width_nm"], 700_000, "{shown}");
+        assert_eq!(segment(&shown, g15)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, g15)["stop"], json!({"reason": "zone_connectivity", "blocker": zone}), "{shown}");
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 2, "{shown}");
+
+        let applied = apply(&mut s, &params, &shown["changes"]).unwrap();
+        assert_eq!(applied, shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert_eq!([g10, s10, g15, s15].map(|id| track(&s, id).width_nm), [700_000, 700_000, 200_000, 1_400_000]);
+        assert!(joined(&s));
+        assert_eq!(s.execute(crate::CHECK_DESIGN, &json!({"board": b})).unwrap()["design_check"]["counts"], before_drc);
+
+        let repeat = preview(&mut s, &params);
+        assert_eq!(repeat["changed"], false, "{repeat}");
+        assert_eq!(repeat["changes"], json!({}));
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([g10, s10, g15, s15].map(|id| track(&s, id).width_nm), [200_000, 1_400_000, 200_000, 1_400_000]);
+        assert!(joined(&s));
+    }
+}
+
+/// An exact local rival that would independently sever a zone bridge must be settled as
+/// zone-blocked rather than blocking its otherwise legal neighbour via joint clearance.
+#[test]
+fn retrace_exact_keeps_legal_neighbour_beside_zone_blocked_rival() {
+    for reverse in [false, true] {
+        let (mut s, b, front, _back, vias) = zone_bridge_fixture(800_000);
+        let zone = view(&s).zones()[0].id;
+        let a = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 40_500_000)])[0];
+        let b_id = add(&mut s, b, front, 200_000, &[(10_750_000, 35_000_000), (10_750_000, 37_000_000)])[0];
+        let joined = |s: &Session| {
+            let fill = crate::board::fill::compute(view(s)).unwrap();
+            fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+        };
+        assert!(joined(&s));
+        let before_drc = s.execute(crate::CHECK_DESIGN, &json!({"board": b})).unwrap()["design_check"]["counts"].clone();
+        let history = (s.revision(), s.undo.len());
+        let order = if reverse { [b_id, a] } else { [a, b_id] };
+        let params = json!({"board": b, "tracks": order});
+
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changed"], true, "order {reverse}: {shown}");
+        assert_eq!(segment(&shown, b_id)["new_width_nm"], 800_000, "{shown}");
+        assert_eq!(segment(&shown, a)["new_width_nm"], 200_000, "{shown}");
+        assert_eq!(segment(&shown, a)["stop"], json!({"reason": "zone_connectivity", "blocker": zone}), "{shown}");
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 1, "{shown}");
+
+        let applied = apply(&mut s, &params, &shown["changes"]).unwrap();
+        assert_eq!(applied, shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert_eq!([a, b_id].map(|id| track(&s, id).width_nm), [200_000, 800_000]);
+        assert!(joined(&s));
+        assert_eq!(s.execute(crate::CHECK_DESIGN, &json!({"board": b})).unwrap()["design_check"]["counts"], before_drc);
+
+        let repeat = preview(&mut s, &params);
+        assert_eq!(repeat["changed"], false, "{repeat}");
+        assert_eq!(repeat["changes"], json!({}));
+
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([a, b_id].map(|id| track(&s, id).width_nm), [200_000, 200_000]);
+        assert!(joined(&s));
+    }
+}
+
 /// A foreign track that cuts a narrow zone neck keeps its width when narrowing it would join two
 /// previously separate same-net vias, with or without partial fits and through the browser
 /// worker. Once an alternate path already connects those vias, narrowing succeeds in one Undo step.
