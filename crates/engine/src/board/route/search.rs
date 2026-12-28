@@ -52,20 +52,19 @@ pub(super) async fn walk(
     }
 }
 
-/// Project prior track replacements and through-via moves into a read-only obstacle view
-/// so walkaround and highlight legs avoid moved copper without hitting stale ghost positions.
-fn project_displaced(
-    query: &ClearanceQuery,
+/// Project prior track replacements and through-via moves onto captured copper objects.
+pub(crate) fn project_objects(
+    objects: &[crate::board::clearance::Object],
     replacements: &[crate::board::track::replacements::Replacement],
     via_moves: &[ViaMove],
-) -> Result<ClearanceQuery, CommandError> {
+) -> Vec<crate::board::clearance::Object> {
     use crate::board::{clearance::ObjectKind, geometry::Contour};
     use std::collections::BTreeMap;
 
     let tracks: BTreeMap<Uuid, &[Point]> = replacements.iter().map(|r| (r.track, r.points.as_slice())).collect();
     let vias: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
-    let mut items = Vec::with_capacity(query.objects().len() + replacements.iter().map(|r| r.points.len().saturating_sub(2)).sum::<usize>());
-    for object in query.objects() {
+    let mut items = Vec::with_capacity(objects.len() + replacements.iter().map(|r| r.points.len().saturating_sub(2)).sum::<usize>());
+    for object in objects {
         match object.kind {
             ObjectKind::Track => {
                 if let Ok(id) = Uuid::parse_str(&object.name)
@@ -96,7 +95,17 @@ fn project_displaced(
         }
         items.push(object.clone());
     }
-    query.with_objects(items)
+    items
+}
+
+/// Project prior track replacements and through-via moves into a read-only obstacle view
+/// so walkaround and highlight legs avoid moved copper without hitting stale ghost positions.
+fn project_displaced(
+    query: &ClearanceQuery,
+    replacements: &[crate::board::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<ClearanceQuery, CommandError> {
+    query.with_objects(project_objects(query.objects(), replacements, via_moves))
 }
 
 /// Select a read-only solver for inputs already validated by the caller.

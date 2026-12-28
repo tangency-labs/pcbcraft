@@ -233,6 +233,18 @@ fn validate_displaced(
         return Ok(());
     }
     let view = query.authority().view().ok_or_else(|| CommandError::Unavailable("The captured board is no longer available.".into()))?;
+    validate_displaced_view(view, replacements, via_moves)
+}
+
+/// Validate prior displacements against a board view before projecting copper.
+fn validate_displaced_view(
+    view: super::BoardView<'_>,
+    replacements: &[super::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<(), CommandError> {
+    if replacements.is_empty() && via_moves.is_empty() {
+        return Ok(());
+    }
     let mut by_track = std::collections::BTreeMap::new();
     if replacements.len() > super::track::MAX_TRACKS {
         return Err(CommandError::InvalidParams("Name each replacement track once, within board limits.".into()));
@@ -334,10 +346,6 @@ impl Session {
         let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
         let (head, goal, layer): (Point, Point, Uuid) = (field(params, "from")?, field(params, "to")?, field(params, "layer")?);
         let explicit_width: Option<i64> = params.get("width_nm").map(|_| field(params, "width_nm")).transpose()?;
-        let width_nm = match view.route_rules_at(head, Some(layer))?.filter(|policy| policy.has_dimensions()) {
-            Some(policy) => policy.track_width(explicit_width)?,
-            None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
-        };
         let posture: Posture = params.get("posture").map(|_| field(params, "posture")).transpose()?.unwrap_or_default();
         let flipped = params.get("flipped").and_then(Value::as_bool).unwrap_or(false);
         let previous: Vec<Point> = params.get("previous").map(|_| field(params, "previous")).transpose()?.unwrap_or_default();
@@ -347,6 +355,11 @@ impl Session {
         let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
         let replacements = params.get("replacements").map(super::track::replacements::parse).transpose()?.unwrap_or_default();
         let via_moves = params.get("via_moves").map(super::track::replacements::via_moves).transpose()?.unwrap_or_default();
+        validate_displaced_view(view, &replacements, &via_moves)?;
+        let width_nm = match view.route_rules_at_displaced(head, Some(layer), &replacements, &via_moves)?.filter(|policy| policy.has_dimensions()) {
+            Some(policy) => policy.track_width(explicit_width)?,
+            None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
+        };
         let origin = fixed.iter().find_map(FixedCopper::origin);
         let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
         let request =
