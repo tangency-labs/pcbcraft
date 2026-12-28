@@ -1286,7 +1286,7 @@ impl PcbApp {
     }
 
     /// Clear a placement advisory only when it belongs to the currently active view.
-    pub(super) fn clear_active_placement_notice(&mut self) {
+    fn clear_active_placement_notice(&mut self) {
         if self.placement_notice.as_ref().is_some_and(|(_, view, _)| *view == self.views.active.id()) {
             self.placement_notice = None;
         }
