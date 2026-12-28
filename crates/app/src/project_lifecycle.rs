@@ -814,14 +814,17 @@ mod tests {
             assert_eq!(h.state().session.revision(), rev);
             assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, detached_view, notice.clone())));
 
-            // An idle non-owning schematic window must not display another view's placement notice.
+            // An idle non-owning schematic window must not display another view's placement notice:
+            // only the owning detached window renders it while open, and closing that host leaves
+            // the idle main window without the advisory.
             h.state_mut().views.active.schematic.tool = None;
             h.run();
             assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, detached_view, notice.clone())));
-            assert!(h.query_by_label(notice.as_str()).is_none());
+            assert_eq!(h.query_all_by_label(notice.as_str()).count(), 1);
 
             h.state_mut().views.close_host(detached_host);
             h.run();
+            assert!(h.query_by_label(notice.as_str()).is_none());
         }
 
         // 1. Repeat placement shows the advisory while keeping Tool::PlaceSymbol armed, and
