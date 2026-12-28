@@ -256,3 +256,34 @@ fn cut_metadata_requires_an_explicit_relocation_choice() {
     assert_eq!(project.components().count(), 2);
     assert_eq!(project.parent_sheet(child), None);
 }
+
+/// Pasting two sheet symbols and nothing else selects both, so the next move or delete acts on
+/// the whole paste.
+#[test]
+fn pasting_only_sheet_symbols_selects_all_of_them() {
+    let mut h = harness();
+    h.set_size(egui::vec2(1400., 900.));
+    let app = h.state_mut();
+    app.run("project.new", &json!({"name":"Two sheets"}));
+    let root = app.session.project().unwrap().sheet_target();
+    for (name, x) in [("A", 0), ("B", 20 * GRID_NM)] {
+        let revision = app.session.revision();
+        app.run(model::CREATE_CHILD, &json!({"sheet":root.id(),"name":name,"x_nm":x,"y_nm":0,"expected_revision":revision}));
+        assert_eq!(app.message, None);
+    }
+    app.browser.open = false;
+    let sheets: std::collections::BTreeSet<_> =
+        app.session.project().unwrap().sheet_symbols().iter().map(|s| format!("sheet-symbol-{}", s.id)).collect();
+    app.select(pcbcraft_engine::selection::Selection { sheets: sheets.clone(), ..Default::default() });
+    h.run();
+    let text = copy(&mut h, false);
+    h.event(Event::Paste(text));
+    h.run();
+    place(&mut h);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.project().unwrap().sheet_symbols().len(), 4);
+    let schematic = &h.state().views.active.schematic;
+    assert_eq!((schematic.selection.len(), schematic.selection.sheets.len()), (2, 2));
+    assert!(schematic.selection.sheets.is_disjoint(&sheets));
+    assert_eq!(schematic.selected_hierarchy, None);
+}

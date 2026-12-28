@@ -927,6 +927,19 @@ pub(super) fn input(
             let items = kind.selection(id);
             return Some(Some(Click::MoveItems { items, origin: camera.snap(pointer, rect), pickup: true, disconnect: false }));
         }
+        // M over a sheet or label the item selection holds alone moves it as M does with the
+        // pointer elsewhere: as a selection move that leaves attached wires in place.
+        let lone = match kind {
+            Kind::Sheet => group.single_sheet() == Some(id),
+            Kind::Label => group.single_hierarchical_label() == Some(id),
+            Kind::SheetPin => false,
+        };
+        if lone
+            && let Some(pointer) = response.hover_pos()
+            && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE)
+        {
+            return Some(Some(Click::MoveItems { items: group.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: true }));
+        }
         let action = if acting.is_some() && kind == Kind::Sheet && !modified && response.double_clicked() {
             Some(Action::Enter)
         } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {

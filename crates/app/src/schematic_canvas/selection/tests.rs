@@ -764,3 +764,62 @@ fn box_selected_hierarchical_labels_rotate_and_mirror_from_keys_and_the_ribbon()
     }
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// M on a sheet the item selection holds alone leaves the unselected wire on its pin in place, whether
+/// the pointer is over the sheet or over empty canvas, and the ribbon's Move does the same.
+#[test]
+fn moving_a_lone_selected_sheet_disconnects_from_every_entry() {
+    use pcbcraft_engine::schematic::WireEndpoint;
+    for entry in ["over the sheet", "over empty canvas", "ribbon"] {
+        let (mut h, block, out) = sheet_harness();
+        h.state_mut().select(crate::Selection { sheets: std::collections::BTreeSet::from([block]), ..Default::default() });
+        h.run();
+        assert!(h.state().views.active.schematic.selection.single_sheet().is_some(), "{entry}");
+        let before = h.state().session.snapshot().unwrap();
+        let revision = h.state().session.revision();
+        let at = if entry == "over empty canvas" { point(&h, 0, -8) } else { point(&h, 0, 15) };
+        h.hover_at(at);
+        h.run();
+        if entry == "ribbon" {
+            crate::tests::click_tab(&mut h, "Capture");
+            click(&mut h, "Move selected object (M)");
+        } else {
+            h.key_press(Key::M);
+            h.run();
+        }
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { disconnect: true, pickup: true, .. })), "{entry}");
+        let drop = point(&h, 3, 17);
+        h.hover_at(drop);
+        h.run();
+        click_with(&mut h, drop, Modifiers::NONE);
+        assert_eq!(h.state().session.revision(), revision + 1, "{entry}: {:?}", h.state().message);
+        let p = h.state().session.project().unwrap();
+        assert_ne!(p.sheet_symbols()[0].at, before.sheet_symbols()[0].at, "{entry}");
+        assert!(p.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))), "{entry}: the wire stays behind");
+        assert_eq!(p.wire_path(&p.wires()[0]), before.wire_path(&before.wires()[0]), "{entry}");
+    }
+}
+
+/// M over a hierarchical label the item selection holds alone starts the same disconnected move
+/// as M over empty canvas and the ribbon's Move.
+#[test]
+fn moving_a_lone_selected_label_disconnects_from_every_entry() {
+    for entry in ["over the label", "over empty canvas", "ribbon"] {
+        let (mut h, child, out) = label_harness();
+        show_child(&mut h, child);
+        h.state_mut()
+            .select(crate::Selection { hierarchical_labels: std::collections::BTreeSet::from([format!("label-{out}")]), ..Default::default() });
+        h.run();
+        let at = if entry == "over empty canvas" { point(&h, 0, -8) } else { point(&h, 3, 0) };
+        h.hover_at(at);
+        h.run();
+        if entry == "ribbon" {
+            crate::tests::click_tab(&mut h, "Capture");
+            click(&mut h, "Move selected object (M)");
+        } else {
+            h.key_press(Key::M);
+            h.run();
+        }
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { disconnect: true, pickup: true, .. })), "{entry}");
+    }
+}
