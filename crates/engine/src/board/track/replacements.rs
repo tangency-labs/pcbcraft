@@ -964,7 +964,7 @@ fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64
 /// Establish that actual copper contact between segment `[at, end]` and `arc`
 /// consists only of connected components attached to `at` (t = 0) or an
 /// independently authorized `end` (t = 1).
-fn arc_contact_attached_to_endpoints(arc: &crate::board::arc::ArcGeometry, at: Point, end: Point, contact_radius: f64, end_authorized: bool) -> bool {
+fn arc_contact_attached_to_endpoints(arc: &crate::board::arc::geometry::ArcGeometry, at: Point, end: Point, contact_radius: f64, end_authorized: bool) -> bool {
     let a = (at.x_nm as f64, at.y_nm as f64);
     let d = ((end.x_nm - at.x_nm) as f64, (end.y_nm - at.y_nm) as f64);
     let len_sq = d.0 * d.0 + d.1 * d.1;
@@ -1052,7 +1052,7 @@ fn local_track_joint(shape: &PadContour, other: &PadContour, at: Point, clearanc
     };
     let end = if a == at { b } else { a };
     let end_authorized = other.touches(&PadContour::capsule(end, end, 0.));
-    let contact_radius = shape.radius + other.radius + crate::board::arc::CONTACT_TOLERANCE_NM;
+    let contact_radius = shape.radius + other.radius + crate::board::arc::geometry::CONTACT_TOLERANCE_NM;
     if !arc_contact_attached_to_endpoints(arc, at, end, contact_radius, end_authorized) {
         return false;
     }
