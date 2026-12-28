@@ -548,6 +548,11 @@ impl Session {
         let target = ClassTarget::parse(params.get("target").ok_or_else(|| CommandError::InvalidParams("A scoped net target is required.".into()))?)?;
         let (membership, persistent) = resolve_net_membership(project, view, &target)?;
         let source = pad_name(params, "source")?;
+        let supply = if params.get("source_voltage").is_some() {
+            Some((quantity_value(params, "source_voltage", Quantity::Voltage)?, "request"))
+        } else {
+            persistent.and_then(|id| project.net_dc_volts(id)).map(|volts| (volts, "net_intent"))
+        };
         let rise_k = quantity_value(params, "temperature_rise", Quantity::Temperature)?;
         if rise_k <= 0. {
             return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
@@ -652,11 +657,15 @@ impl Session {
                                 "detail": {"drop_v": {"optimistic": low, "pessimistic": high}, "limit_v": limit}
                             }));
                         }
-                        drop_rows.push(json!({
+                        let mut row = json!({
                             "target": {"footprint": pad.split(':').next().unwrap_or_default(), "pad": pad.split(':').nth(1).unwrap_or_default()},
                             "current": {"value": format!("{current}"), "unit": "A", "provenance": "request"},
                             "drop_v": {"optimistic": {"value": format!("{low}"), "unit": "V"}, "pessimistic": {"value": format!("{high}"), "unit": "V"}}
-                        }));
+                        });
+                        if let Some((volts, _)) = supply {
+                            row["sink_voltage_v"] = sink_voltage(volts, low, high);
+                        }
+                        drop_rows.push(row);
                     }
                     let edge_rows: Vec<Value> = graph
                         .edges
@@ -706,7 +715,7 @@ impl Session {
         let listed_vias = total_vias.min(MAX_LISTED);
         let vias_omitted = total_vias - listed_vias;
 
-        Ok(json!({
+        let mut reply = json!({
             "revision": self.revision(),
             "voltage_drop": {
                 "version": if uniform_plating_scenarios_only { SCENARIO_REPORT_VERSION } else { DROP_REPORT_VERSION },
@@ -765,8 +774,20 @@ impl Session {
                 "finding_total": total_findings,
                 "findings_omitted": findings_omitted
             }
-        }))
+        });
+        if let Some((volts, provenance)) = supply {
+            reply["voltage_drop"]["source_voltage"] = json!({"value": volts.to_string(), "unit": "V", "provenance": provenance});
+        }
+        Ok(reply)
     }
+}
+
+/// Pair each voltage with its drop endpoint: the smaller drop gives the higher voltage.
+fn sink_voltage(source: f64, low_drop: f64, high_drop: f64) -> Value {
+    json!({
+        "optimistic": {"value": (source - low_drop).to_string(), "unit": "V"},
+        "pessimistic": {"value": (source - high_drop).to_string(), "unit": "V"}
+    })
 }
 
 /// Branch current can increase with thicker plating. Keep voltage and current

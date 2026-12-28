@@ -43,6 +43,8 @@ pub(crate) mod board_pair_route;
 mod board_properties;
 mod board_ratsnest;
 mod board_ratsnest_nets;
+mod board_reference_settings;
+mod board_technical_curves;
 mod board_test_points;
 mod board_track_group;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,6 +56,8 @@ pub(super) mod board_views;
 mod board_waivers;
 mod board_zones;
 #[cfg(not(target_arch = "wasm32"))]
+mod browser_folds;
+#[cfg(not(target_arch = "wasm32"))]
 mod cli_open;
 // Command search runs through the live MCP dispatcher, which the browser build has not.
 #[cfg(not(target_arch = "wasm32"))]
@@ -63,6 +67,7 @@ mod copy_layout;
 mod designator_locks;
 #[cfg(not(target_arch = "wasm32"))]
 mod detached_editors;
+mod dialog_footers;
 mod display_units;
 #[cfg(not(target_arch = "wasm32"))]
 mod easyeda_import;
@@ -78,6 +83,8 @@ mod grid_snap;
 mod grid_spacing;
 mod group_grab;
 pub(super) mod hierarchy;
+#[cfg(not(target_arch = "wasm32"))]
+mod home_gerber_viewer;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
@@ -89,11 +96,14 @@ mod mirror;
 mod multiple_sheets;
 mod multiunit;
 mod net_appearance;
+#[cfg(not(target_arch = "wasm32"))]
+mod net_inspector_query;
 mod net_labels;
 mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod power_tree;
 mod preview_style;
 mod project_template;
 mod rating_rules;
@@ -114,6 +124,7 @@ mod split_editors;
 mod symbol_alignment;
 mod symbol_overlap;
 mod tool_modes;
+mod unit_swap;
 mod wire_cleanup;
 mod zoom;
 
@@ -1268,6 +1279,49 @@ fn narrow_preferences_keep_theme_filters_reachable() {
     h.get_by_role_and_label(button, "High contrast").click();
     h.run();
     assert!(h.query_by_role_and_label(egui::accesskit::Role::RadioButton, "Light").is_none(), "the High contrast filter hides the plain Light theme");
+}
+
+/// The layout switch shows the theme cards in one row or several. The selected card stays in
+/// view, a filter and the theme in use stay as they were, and both buttons fit a narrow window.
+#[test]
+fn theme_cards_switch_between_carousel_and_grid() {
+    let mut h = harness();
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    let targets = |h: &Harness<'_, PcbApp>| pcbcraft_chrome::automation::targets(&h.ctx);
+    let rows = |h: &Harness<'_, PcbApp>| {
+        let cards = targets(h)
+            .into_iter()
+            .filter(|target| target.name.starts_with("preferences:theme:") && !target.name.ends_with(":remove") && target.rect.is_positive());
+        cards.map(|card| card.rect.top().round() as i32).collect::<std::collections::BTreeSet<_>>().len()
+    };
+    let shown = |h: &Harness<'_, PcbApp>, id: &str| targets(h).iter().any(|target| target.name == format!("preferences:theme:{id}"));
+    let switch = |h: &mut Harness<'_, PcbApp>, name: &str| {
+        let name = format!("preferences:theme_layout:{name}");
+        let at = targets(h).into_iter().find(|target| target.name == name).unwrap_or_else(|| panic!("no {name}")).rect.center();
+        h.hover_at(at);
+        h.drag_at(at);
+        h.drop_at(at);
+        h.run();
+    };
+    assert!(rows(&h) > 1, "the grid is the default");
+    switch(&mut h, "carousel");
+    assert_eq!(rows(&h), 1);
+    assert!(shown(&h, "dark"), "the selected theme stays in view");
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Dark").click();
+    h.run();
+    switch(&mut h, "grid");
+    assert!(rows(&h) > 1 && shown(&h, "dark") && !shown(&h, "light"), "the Dark filter still applies");
+    assert_eq!(h.state().preferences().theme, ThemeChoice::Dark);
+
+    h.set_size(egui::vec2(340.0, 800.0));
+    h.run();
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Carousel").scroll_to_me();
+    h.run();
+    for label in ["Carousel", "Grid"] {
+        let rect = h.get_by_role_and_label(egui::accesskit::Role::Button, label).rect();
+        assert!(rect.width() > 0.0 && rect.left() >= 0.0 && rect.right() <= 340.0, "{label} at {rect:?}");
+    }
 }
 
 /// Clear filters scrolls the selected theme back into view, as choosing a filter does: the cards
@@ -2519,6 +2573,7 @@ mod live_mcp {
     mod describe_commands;
     mod file_commands;
     mod net_names_lost;
+    mod pin_pad_counterparts;
     mod sheet_pins;
 
     use std::{

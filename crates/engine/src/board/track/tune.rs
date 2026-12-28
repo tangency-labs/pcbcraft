@@ -638,10 +638,13 @@ pub(crate) fn plan(source: &crate::board::work::Source, params: &Value) -> Resul
     let touching: BTreeSet<usize> =
         query.probe(&source.contour, &source.layers, Some(index))?.decisions.iter().filter(|d| d.touches).map(|d| d.second).collect();
     let outline = view.outline_edges();
-    let edge_clearance = query.authority().rules().values.edge_clearance_nm;
+    let baseline = query.authority().rules().values;
     for pair in plan.points.windows(2).filter(|pair| !on_line(track.start, track.end, pair)) {
         let contour = PadContour::capsule(pair[0], pair[1], track.width_nm as f64 / 2.);
-        let decisions = query.probe(&contour, &[track.layer], Some(index))?.decisions;
+        let probe = query.probe(&contour, &[track.layer], Some(index))?;
+        // The edge clearance is the net class's when it has one, as in DRC.
+        let edge_clearance = probe.probe_rules.as_ref().map_or(baseline, |applied| applied.hard_values(baseline)).edge_clearance_nm;
+        let decisions = probe.decisions;
         if let Some(decision) = blocking(&query, &decisions, &source.intended_nets) {
             return Err(CommandError::InvalidParams(format!(
                 "the meander would {}, inside the {} nm clearance; lower amplitude_max_nm, change side, set from_nm and to_nm or tune another segment",
