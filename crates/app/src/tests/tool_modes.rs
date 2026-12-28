@@ -181,6 +181,79 @@ fn wire_mode_stays_armed_for_independent_routes_until_cancelled() {
     assert_eq!(h.state().session.project().unwrap().wires().len(), 2);
 }
 
+/// With no tool active, W over an unconnected pin starts the wire there exactly as a click on
+/// the pin would: the next click places the first corner and Enter commits a wire from that pin.
+/// Over empty canvas, or while the Wire tool is already active, W only arms the tool.
+#[test]
+fn w_over_a_pin_starts_the_wire_there_and_elsewhere_only_arms() {
+    use pcbcraft_engine::schematic::{GRID_NM, Point, WireEndpoint};
+    let mut h = editor();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let screen = |h: &Harness<'_, PcbApp>, point: Point| h.state().views.active.camera.screen(point, canvas);
+
+    // Empty canvas: W arms the tool and the first click still chooses the start.
+    h.hover_at(canvas.center() + egui::vec2(-400., -250.));
+    h.run();
+    h.key_press(Key::W);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+    h.key_press(Key::Escape);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+
+    let before = h.state().session.snapshot().unwrap();
+    let symbol = &before.symbols()[0];
+    let (terminal, pin) = (symbol.terminals()[0], symbol.pins()[0]);
+    // Leave the pin away from the body, then turn, so the route never crosses the symbol.
+    let (dx, dy) = ((pin.x_nm - symbol.position.x_nm).signum(), (pin.y_nm - symbol.position.y_nm).signum());
+    let corner = Point { x_nm: pin.x_nm + dx * 4 * GRID_NM, y_nm: pin.y_nm + dy * 4 * GRID_NM };
+    let end = if dx != 0 { Point { y_nm: corner.y_nm - 4 * GRID_NM, ..corner } } else { Point { x_nm: corner.x_nm - 4 * GRID_NM, ..corner } };
+
+    // Over the pin, W starts the wire at that pin without an extra click or a document edit.
+    h.hover_at(screen(&h, pin));
+    h.run();
+    h.key_press(Key::W);
+    h.run();
+    assert!(
+        matches!(&h.state().views.active.schematic.tool,
+            Some(Tool::Wire { start: Some(pcbcraft_engine::wire::Anchor::Existing(WireEndpoint::Terminal(at))), .. }) if *at == terminal),
+        "{:?}",
+        h.state().views.active.schematic.tool
+    );
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    // The next click places the first corner; Enter commits a wire that starts at the pin.
+    let corner_at = screen(&h, corner);
+    click_canvas_at(&mut h, corner_at);
+    assert!(h.state().session.project().unwrap().wires().is_empty());
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: Some(_), .. })));
+    h.hover_at(screen(&h, end));
+    h.run();
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().message, None);
+    let project = h.state().session.snapshot().unwrap();
+    let [wire] = project.wires() else { panic!("one wire is committed: {:?}", project.wires().len()) };
+    assert!(wire.endpoints().contains(&WireEndpoint::Terminal(terminal)), "{:?}", wire.endpoints());
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+
+    // With the Wire tool already active, W over the other open pin keeps today's arming.
+    h.hover_at(screen(&h, symbol_pin(&h, 1)));
+    h.run();
+    h.key_press(Key::W);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Wire { start: None, .. })));
+    assert!(Arc::ptr_eq(&project, &h.state().session.snapshot().unwrap()));
+}
+
+/// The model position of pin `index` on the first placed symbol.
+fn symbol_pin(h: &Harness<'_, PcbApp>, index: usize) -> pcbcraft_engine::schematic::Point {
+    h.state().session.project().unwrap().symbols()[0].pins()[index]
+}
+
 /// A context menu opened in the second split starts and cancels only that pane's tool.
 #[test]
 fn tool_context_actions_belong_to_their_split_pane() {

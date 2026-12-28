@@ -97,7 +97,7 @@ focus — still apply.
 | --- | --- | --- |
 | A | Add symbol | Focuses the parts search (`parts.focus_search`); the catalog offers symbols to place |
 | P | Place power/ground | Focuses the power-symbol collection of the parts panel (`parts.focus_power`) — a different target from A |
-| W | Draw wire | `begin_wire` resets the draft and replaces any active tool; click to place vertices |
+| W | Draw wire | With no active tool and the pointer where a click would start a wire (pin lead, open wire end or label anchor): starts the wire there, so the next click places the first corner. Elsewhere, or with another tool active: `begin_wire` resets the draft and replaces any active tool; click to place vertices |
 | T | Place text | `begin_text` clears the selection and opens the Place text form; **Place** then follows the pointer and a click places the note. See [text notes](sheet-text.md) |
 | L | Place local label | `begin_net_label` clears the selection and tool, then opens the net-label form for a wire-local name |
 | Ctrl+L (desktop) | Place global label | In a browser use L and set Scope to Global; Ctrl/Cmd+L belongs to the address bar |
@@ -151,7 +151,7 @@ listed beside it.
 | Grid (N, Shift+N) | `PcbApp::shortcuts` → `cycle_grid` | `tests/grid_spacing.rs` (`grid_keys_step_through_the_presets`) |
 | Units (Ctrl+U) | `PcbApp::shortcuts` → `preferences.units.toggled` | `tests/display_units.rs` |
 | A, P | `PcbApp::shortcuts` → `parts.focus_search` / `parts.focus_power` (`parts_browser.rs`) | — |
-| W | `PcbApp::shortcuts` → `begin_wire` (replaces the tool) | `tests/tool_modes.rs` (`wire_mode_stays_armed_for_independent_routes_until_cancelled`) |
+| W | `PcbApp::shortcuts` → `begin_wire` (replaces the tool), flagging `Draft::start_requested` from idle; `schematic_canvas.rs` → `Click::StartWire` over a click-to-wire target | `tests/tool_modes.rs` (`wire_mode_stays_armed_for_independent_routes_until_cancelled`, `w_over_a_pin_starts_the_wire_there_and_elsewhere_only_arms`) |
 | L, Ctrl+L | `PcbApp::shortcuts` → `begin_net_label` (`net_labels.rs`) | `tests/net_labels.rs` |
 | H, S | `PcbApp::shortcuts` → `begin_hierarchy` (`hierarchy.rs`) | `tests/hierarchy.rs` |
 | M | `PcbApp::shortcuts` → `schematic.move_requested`, applied in the canvas block as `Click::MoveItems`/`SymbolAction::DisconnectMove`; labels and sheets route through `net_labels.rs`/`hierarchy.rs` `Action::Move` | `tests/selection_move.rs` (`group_m_…`, `selected_wire_m_…`) |

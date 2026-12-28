@@ -47,6 +47,10 @@ pub(crate) struct Draft {
     appearance_cache: RefCell<AppearanceCache>,
     pub(crate) horizontal_first: bool,
     pub(crate) finish_requested: bool,
+    /// Set for one frame when the Draw wire shortcut armed the tool with no tool active. The
+    /// canvas then starts the wire at the hovered pin lead, open wire end or label anchor, as a
+    /// click there would; elsewhere the tool just stays armed. The owner clears it after the frame.
+    pub(crate) start_requested: bool,
 }
 
 /// One view's derived wire appearances, tied to the immutable snapshot they came from. Keeping
@@ -68,6 +72,7 @@ impl Default for Draft {
             corners: Vec::new(),
             horizontal_first: true,
             finish_requested: false,
+            start_requested: false,
         }
     }
 }

@@ -3238,6 +3238,7 @@ impl PcbApp {
             })
             .inner;
         self.views.active.schematic.wire_draft.finish_requested = false;
+        self.views.active.schematic.wire_draft.start_requested = false;
         if let (Some(source), Some(click)) = (source, click) {
             self.view_click(source, click);
             if matches!(self.dialog, Dialog::Hierarchy(_) | Dialog::Sheet(_)) {
@@ -3415,7 +3416,8 @@ impl PcbApp {
             (Some(Tool::Wire { revision, start: None }), Click::WirePoint(anchor, _)) => {
                 self.views.active.schematic.tool = Some(Tool::Wire { revision, start: Some(anchor) });
             }
-            (None, Click::StartWire(anchor)) => {
+            // A click with no tool, or the Draw wire shortcut that just armed the tool over a target.
+            (None | Some(Tool::Wire { start: None, .. }), Click::StartWire(anchor)) => {
                 self.begin_wire();
                 self.views.active.schematic.tool = Some(Tool::Wire { revision: self.session.revision(), start: Some(anchor) });
             }
@@ -4124,7 +4126,11 @@ impl PcbApp {
                 self.parts.focus_search();
             }
             if self.session.available(CONNECT_PINS) && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_WIRE) {
+                let idle = self.views.active.schematic.tool.is_none();
                 self.begin_wire();
+                // From idle, the canvas starts the wire at a hovered wire start, as a click would.
+                self.views.active.schematic.wire_draft.start_requested =
+                    idle && matches!(self.views.active.schematic.tool, Some(Tool::Wire { start: None, .. }));
             }
         }
         // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.

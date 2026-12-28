@@ -1430,20 +1430,24 @@ pub(crate) fn show(
             .and_then(|pointer| crate::no_connect::preview(&painter, project, camera, rect, pointer, selected, display.hatch_unconfirmed_previews));
         return response.clicked().then(|| target.map_or(Click::InvalidNoConnect, |target| Click::NoConnect(target, true)));
     }
+    // The Draw wire shortcut armed the tool from idle this frame: over a spot where a plain click
+    // would start a wire, start it there instead so the next click places the first corner.
+    if matches!(tool, Some(Tool::Wire { start: None, .. }))
+        && draft.start_requested
+        && response.contains_pointer()
+        && !ui.ctx().egui_wants_keyboard_input()
+        && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
+        && let Some(pointer) = response.hover_pos()
+        && let Some((anchor, _)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected)
+    {
+        return Some(Click::StartWire(anchor));
+    }
     if tool.is_none()
         && response.hovered()
         && !ui.ctx().egui_wants_keyboard_input()
         && !ui.input(|input| input.modifiers.shift || input.modifiers.ctrl || input.modifiers.command)
         && let Some(pointer) = response.hover_pos()
-        && !(filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
-        && !(filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
-        && (!filters.symbols || fields::at(ui, project, camera, rect, pointer, sources).is_none())
-        && !crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
-        && let Some(anchor) = wires::node_at(project, camera, rect, pointer, draft, revision)
-        && let Some(point) = anchor.position(project)
-        && (!filters.symbols
-            || symbol_at(project, camera, rect, pointer).is_none()
-            || camera.screen(point, rect).distance(pointer) <= theme::SCHEMATIC_PIN_RADIUS.min(camera.unit_step() / 2.))
+        && let Some((_, point)) = click_wire_start(ui, project, camera, rect, pointer, filters, sources, draft, revision, selected)
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::None);
         pcbcraft_chrome::cursor::wire(&painter, pointer, screen(point), true);
@@ -1666,6 +1670,40 @@ fn join_row(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, join: w
         wires::paint_join_preview(painter, rect, camera, &join);
     }
     response.clicked().then_some(Click::JoinWires(join))
+}
+
+/// The wire start a plain primary click at `pointer` offers with no tool active, with its sheet
+/// point. This is the decision behind the click-to-wire cursor hint and the Draw wire shortcut
+/// over a target.
+///
+/// Returns `None` where a click would do something else first: inspect a pin (when pins are
+/// selectable), select a no-connect marker or a symbol field, or select a sheet pin. It also
+/// returns `None` when no pin lead, open wire end or label anchor is under the pointer, or when the
+/// anchor lies inside a selectable symbol body but farther than the pin radius from the pointer.
+#[allow(clippy::too_many_arguments)]
+fn click_wire_start(
+    ui: &Ui,
+    project: &Project,
+    camera: &Camera,
+    rect: Rect,
+    pointer: Pos2,
+    filters: crate::selection_filters::Filters,
+    sources: &fields::SourceLabels,
+    draft: &Draft,
+    revision: u64,
+    selected: &Selection,
+) -> Option<(Anchor, Point)> {
+    if (filters.pins && crate::no_connect::pin_at(project, camera, rect, pointer, selected).is_some())
+        || (filters.no_connects && crate::no_connect::marker_at(project, camera, rect, pointer).is_some())
+        || (filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some())
+        || crate::hierarchy::selects_pin(project, camera, ui.ctx(), rect, pointer, filters)
+    {
+        return None;
+    }
+    let anchor = wires::node_at(project, camera, rect, pointer, draft, revision)?;
+    let point = anchor.position(project)?;
+    let near_anchor = camera.screen(point, rect).distance(pointer) <= theme::SCHEMATIC_PIN_RADIUS.min(camera.unit_step() / 2.);
+    (!filters.symbols || symbol_at(project, camera, rect, pointer).is_none() || near_anchor).then_some((anchor, point))
 }
 
 /// Preserve the chosen stacked symbol under the press, otherwise pick the nearest body.
