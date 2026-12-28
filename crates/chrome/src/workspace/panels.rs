@@ -1276,11 +1276,12 @@ mod tests {
                 for _ in 0..3 {
                     let mut strip = canvas;
                     let mut rect = Rect::NOTHING;
-                    let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         style.publish(ui.ctx());
                         strip.min.y = canvas.bottom() - panel.lower_strip(canvas, 344., true).unwrap();
                         rect = panel.show_responsive(ui, id, "DRC", canvas, canvas, true, 344., "collapse", None, &summary, |_| {}).0;
                     });
+                    output.textures_delta.clear();
                     assert!(rect.is_positive() && strip.contains_rect(rect), "{style:?}: {rect:?} outside {strip:?}");
                     visible = false;
                     for clipped in &output.shapes {
