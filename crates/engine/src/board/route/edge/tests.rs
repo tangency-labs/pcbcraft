@@ -839,8 +839,7 @@ fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
 }
 
-#[test]
-fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave_pad() {
+fn concave_pad_fixture(inner_y: i64, arm_y: i64) -> (Session, Value) {
     use crate::board::{
         definition::PadShape,
         padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
@@ -867,10 +866,10 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
         p(200_000, -200_000),
         p(200_000, 1_200_000),
         p(-4_200_000, 1_200_000),
-        p(-4_200_000, -200_000),
-        p(-3_800_000, -200_000),
-        p(-3_800_000, 800_000),
-        p(-200_000, 800_000),
+        p(-4_200_000, arm_y),
+        p(-3_800_000, arm_y),
+        p(-3_800_000, inner_y),
+        p(-200_000, inner_y),
     ];
     let mut properties = view(&session).pad_properties(&footprint, "1").unwrap().effective.clone();
     let geometry = LandGeometry {
@@ -891,44 +890,50 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
         .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
         .unwrap();
 
-    // Full 10 mm track meets the pad at x=0 and crosses its second arm at x=-4 mm.
-    let before = session.snapshot().unwrap();
-    let state = (session.revision(), session.undo.len(), session.redo.len());
-    for reversed in [false, true] {
-        let mut req = params.clone();
-        if reversed {
-            req["from"] = json!(p(0, -20_000_000));
-            req["to"] = json!(p(-10_000_000, -20_000_000));
-        }
-        req["expected_revision"] = json!(session.revision());
-        let points = if reversed { [p(0, -19_400_000), p(-10_000_000, -19_400_000)] } else { [p(-10_000_000, -19_400_000), p(0, -19_400_000)] };
-        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
-            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
-        assert!(
-            matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
-            "concave pad crossing reversed={reversed}"
-        );
-        assert!(
-            matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
-            "concave pad crossing place reversed={reversed}"
-        );
-        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
-    }
+    (session, params)
+}
 
-    // Shortening to stop in the clear notch (x=-2 mm to 0) allows the intended pickup in both orders.
-    for reversed in [false, true] {
-        let mut req = params.clone();
-        let (from, to) = if reversed { (p(0, -20_000_000), p(-2_000_000, -20_000_000)) } else { (p(-2_000_000, -20_000_000), p(0, -20_000_000)) };
-        req["from"] = json!(from);
-        req["to"] = json!(to);
-        req["expected_revision"] = json!(session.revision());
-        let points = if reversed { [p(0, -19_400_000), p(-2_000_000, -19_400_000)] } else { [p(-2_000_000, -19_400_000), p(0, -19_400_000)] };
-        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
-            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
-        let plan = session.execute(PLAN, &req).unwrap();
-        assert_eq!(plan["edge_route_plan"]["placement"], placement);
-        session.apply(ADD_TRACKS, &placement).unwrap();
-        session.apply("edit.undo", &json!({})).unwrap();
+#[test]
+fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave_pad() {
+    for (inner_y, arm_y, extent, allowed) in [
+        // The remote arm at x=-4 mm is a crossing, a clear-notch pickup, or a second authorized endpoint.
+        (800_000, -200_000, -10_000_000, false),
+        (800_000, -200_000, -2_000_000, true),
+        (800_000, -200_000, -4_000_000, true),
+        // The 200 µm clearance envelope bridges this notch, but the 100 µm track radius does not.
+        (200_000, -200_000, -10_000_000, false),
+        (200_000, 100_000, -10_000_000, false),
+        // A detached face at exactly the required clearance is legal, unlike actual copper tangency.
+        (800_000, 299_999, -10_000_000, false),
+        (800_000, 300_000, -10_000_000, true),
+        (800_000, 300_001, -10_000_000, true),
+    ] {
+        let (mut session, mut req) = concave_pad_fixture(inner_y, arm_y);
+        for reversed in [false, true] {
+            let case = format!("inner_y={inner_y} arm_y={arm_y} extent={extent} reversed={reversed}");
+            let [from, to] = if reversed { [0, extent] } else { [extent, 0] };
+            req["from"] = json!(p(from, -20_000_000));
+            req["to"] = json!(p(to, -20_000_000));
+            req["expected_revision"] = json!(session.revision());
+            let points = [p(from, -19_400_000), p(to, -19_400_000)];
+            let placement = json!({"board":req["board"],"expected_revision":session.revision(),"layer":req["layer"],
+                "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+            let before = session.snapshot().unwrap();
+            let state = (session.revision(), session.undo.len(), session.redo.len());
+            let plan = session.execute(PLAN, &req);
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{case}");
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state, "{case}");
+            if allowed {
+                assert_eq!(plan.unwrap_or_else(|e| panic!("{case}: {e:?}"))["edge_route_plan"]["placement"], placement, "{case}");
+                session.apply(ADD_TRACKS, &placement).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                session.apply("edit.undo", &json!({})).unwrap();
+            } else {
+                assert!(matches!(plan, Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "plan: {case}");
+                let placed = session.apply(ADD_TRACKS, &placement);
+                assert!(matches!(placed, Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")), "place: {case}");
+                assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{case}");
+                assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state, "{case}");
+            }
+        }
     }
 }

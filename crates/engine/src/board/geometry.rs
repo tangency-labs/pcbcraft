@@ -228,16 +228,28 @@ impl Contour {
             .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
     }
 
-    /// Separate parameter intervals on `leg` where a track with `expansion` lies within
-    /// `self.radius + expansion` of this simple polygon (including its interior).
-    pub(super) fn polygon_proximity_intervals(&self, leg: [Point; 2], expansion: f64) -> Vec<(f64, f64)> {
+    /// Parameter intervals for closed copper contact, or strictly subminimum gaps
+    /// when a positive clearance is supplied. Include the polygon interior in both.
+    pub(super) fn polygon_proximity_intervals(&self, leg: [Point; 2], track_radius: f64, clearance: f64) -> Vec<(f64, f64)> {
         let mut intervals = Vec::new();
-        let radius = self.radius + expansion;
+        let radius = self.radius + track_radius + clearance;
+        let squared = ((2. * radius) as i128).pow(2);
         let (ax, ay) = (leg[0].x_nm as f64, leg[0].y_nm as f64);
         let (dx, dy) = ((leg[1].x_nm - leg[0].x_nm) as f64, (leg[1].y_nm - leg[0].y_nm) as f64);
         let mut splits = vec![0.0_f64, 1.0_f64];
         for (c, d) in self.edges() {
-            if let Some(span) = proximity_interval(leg, [c, d], radius) {
+            // Each edge capsule is convex. Its closed span bounds a strict interval
+            // only if the leg enters it: a tangent cap or a parallel face exactly
+            // at the rule distance contributes no clearance violation.
+            // Use exact half-nm comparisons even for a rotated face. For these
+            // nearby pairs the cross product is bounded by the leg length times
+            // (radius + pad span), or pad span times (radius + leg length).
+            let [a, b] = leg;
+            if let Some(span) = proximity_interval(leg, [c, d], radius)
+                && (clearance == 0.
+                    || polygon::intersect(a, b, c, d)
+                    || [(a, c, d), (b, c, d), (c, a, b), (d, a, b)].into_iter().any(|(p, x, y)| cmp_local_segment_distance(p, x, y, squared).is_lt()))
+            {
                 intervals.push(span);
             }
             let (cx, cy) = (c.x_nm as f64, c.y_nm as f64);

@@ -964,14 +964,26 @@ fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64
     (lo <= hi).then_some((lo, hi))
 }
 
-/// Merge touching intervals and verify every connected component is attached to
-/// `t = 0` or an independently authorized `t = 1`.
-fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorized: bool) -> bool {
+enum IntervalKind {
+    ArcContact,
+    PolygonContact,
+    ClearanceViolation,
+}
+
+/// Verify every component is attached to `t = 0` or an independently authorized
+/// `t = 1`. Clearance violations are open: two spans meeting only at a point
+/// exactly at minimum clearance are separate. Copper contact includes tangency.
+fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorized: bool, kind: IntervalKind) -> bool {
+    let overlaps = |lo, hi| match kind {
+        IntervalKind::ArcContact => lo <= hi + 1e-9,
+        IntervalKind::PolygonContact => lo <= hi,
+        IntervalKind::ClearanceViolation => lo < hi,
+    };
     intervals.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
     let mut merged: Vec<(f64, f64)> = Vec::with_capacity(intervals.len());
     for (lo, hi) in intervals {
         if let Some(last) = merged.last_mut()
-            && lo <= last.1 + 1e-9
+            && overlaps(lo, last.1)
         {
             last.1 = last.1.max(hi);
         } else {
@@ -996,8 +1008,13 @@ fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance
     let Some([a, b]) = shape.track_centerline() else { return false };
     let end = if a == at { b } else { a };
     let end_authorized = old.contour.touches(&PadContour::capsule(end, end, 0.));
-    let intervals = old.contour.polygon_proximity_intervals([at, end], shape.radius + clearance);
-    intervals_attached_to_endpoints(intervals, end_authorized)
+    // Clearance can bridge a notch that physically separates two contacts.
+    // Check actual copper first, then look for any detached clearance violations.
+    let attached = |gap, kind| {
+        let intervals = old.contour.polygon_proximity_intervals([at, end], shape.radius, gap);
+        intervals_attached_to_endpoints(intervals, end_authorized, kind)
+    };
+    attached(0., IntervalKind::PolygonContact) && (clearance == 0. || attached(clearance, IntervalKind::ClearanceViolation))
 }
 
 /// Establish that actual copper contact between segment `[at, end]` and `arc`
@@ -1072,7 +1089,7 @@ fn arc_contact_attached_to_endpoints(
             }
         }
     }
-    intervals_attached_to_endpoints(intervals, end_authorized)
+    intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ArcContact)
 }
 
 /// A legal endpoint joint must not authorize a second crossing of the same source
