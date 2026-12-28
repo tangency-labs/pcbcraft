@@ -37,6 +37,7 @@ pub(crate) struct GroupCheck {
     done: usize,
     lengths: BTreeMap<Member, MemberLength>,
     fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+    workers: usize,
     /// The prepared copper, or why it could not be prepared, and the net correspondence;
     /// `None` until the first step.
     inputs: Option<(Result<PreparedCopper, CommandError>, NetCounterparts)>,
@@ -64,7 +65,7 @@ impl GroupCheck {
             return true;
         }
         let Some((prepared, counterparts)) = self.inputs.take() else {
-            let (copper, counterparts) = report::prepare_inputs(view, &report::ZoneFill::Captured(self.fill.clone()));
+            let (copper, counterparts) = report::prepare_inputs_with_workers(view, &report::ZoneFill::Captured(self.fill.clone()), self.workers);
             self.inputs = Some((copper.map(BoardCopper::detach), counterparts));
             return false;
         };
@@ -115,23 +116,37 @@ impl BoardView<'_> {
     /// captured (`None`: no completed fill, so zones take part by their authored outlines). A
     /// board without groups returns `None` and prepares no copper.
     pub(crate) fn matching_group_check(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<GroupCheck> {
+        self.matching_group_check_with_workers(fill, crate::board::parallel::default_worker_count())
+    }
+
+    /// [`Self::matching_group_check`] using at most `workers` native threads when preparing board
+    /// copper.
+    pub(crate) fn matching_group_check_with_workers(
+        self,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Option<GroupCheck> {
         let groups = &self.project().board.matching_groups;
         if groups.is_empty() {
             return None;
         }
         let mut seen = BTreeSet::new();
         let members = groups.iter().flat_map(|group| group.members.iter().copied()).filter(|member| seen.insert(*member)).collect();
-        Some(GroupCheck { members, done: 0, lengths: BTreeMap::new(), fill, inputs: None })
+        Some(GroupCheck { members, done: 0, lengths: BTreeMap::new(), fill, workers, inputs: None })
     }
 }
 
 impl<'a> BoardView<'a> {
     /// Evaluate every matching group on this board as `pcb.matching_group_report` does, but
-    /// against the zone `fill` the caller captured, in one call: [`Self::matching_group_check`]
+    /// against the zone `fill` the caller captured, in one call: [`Self::matching_group_check_with_workers`]
     /// stepped without a limit. A board without groups returns `None` and prepares no copper;
-    /// otherwise the copper is prepared once for all groups.
-    pub(crate) fn matching_group_evaluation(self, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Option<Evaluation<'a>> {
-        let mut check = self.matching_group_check(fill)?;
+    /// otherwise the copper is prepared once for all groups using at most `workers` native threads.
+    pub(crate) fn matching_group_evaluation_with_workers(
+        self,
+        fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
+        workers: usize,
+    ) -> Option<Evaluation<'a>> {
+        let mut check = self.matching_group_check_with_workers(fill, workers)?;
         while !check.step(self, usize::MAX) {}
         Some(check.finish(self))
     }

@@ -301,3 +301,52 @@ fn parallel_drc_respects_board_waivers() {
     assert_eq!(serial["waived"].as_array().unwrap().len(), 1);
     assert_eq!(serde_json::to_string(&parallel).unwrap(), serde_json::to_string(&serial).unwrap());
 }
+
+/// Matching-group preparation during synchronous DRC must honor the caller's worker ceiling,
+/// including the secondary `BoardCopper` geometry build, and match multi-worker output.
+#[test]
+fn parallel_drc_matching_groups_respect_worker_ceiling() {
+    let mut session = crate::board::matching_groups::report::tests::report_board();
+    let board = session.project().unwrap().board_target().unwrap();
+    let front = session
+        .project()
+        .unwrap()
+        .board_view(board)
+        .unwrap()
+        .layers()
+        .iter()
+        .find(|layer| layer.purpose == LayerPurpose::Copper && layer.side == Some(Side::Front))
+        .unwrap()
+        .id;
+
+    // Add 576 straight tracks (16 columns x 36 segments) away from the matching-group nets
+    // so both geometry builds exceed the 512-item parallel island threshold.
+    for column in 0..16_i64 {
+        let x = 100 * MM + column * 2 * MM;
+        let points: Vec<_> = (0..37_i64).map(|step| Point { x_nm: x, y_nm: step * MM }).collect();
+        apply(
+            &mut session,
+            ADD_TRACKS,
+            json!({
+                "board": board.board,
+                "layer": front,
+                "width_nm": 200_000,
+                "points": points,
+            }),
+        );
+    }
+
+    assert!(session.project().unwrap().board_view(board).unwrap().tracks().len() >= 512);
+    let params = json!({"board": board.board});
+
+    let (report_1, requests_1) = crate::board::clearance::capture_geometry_worker_requests(|| session.check_design_with_workers(&params, 1).unwrap());
+    assert_eq!(requests_1, vec![1, 1], "1-worker DRC must pass workers=1 to both geometry builds");
+    let counts = report_1["counts"].as_object().unwrap();
+    assert!(counts.get("matching_group_length").and_then(Value::as_u64).unwrap_or(0) > 0);
+    assert!(counts.get("matching_group_pair_skew").and_then(Value::as_u64).unwrap_or(0) > 0);
+    assert!(counts.get("matching_group_unchecked").and_then(Value::as_u64).unwrap_or(0) > 0);
+
+    let (report_4, requests_4) = crate::board::clearance::capture_geometry_worker_requests(|| session.check_design_with_workers(&params, 4).unwrap());
+    assert_eq!(requests_4, vec![4, 4], "4-worker DRC must pass workers=4 to both geometry builds");
+    assert_eq!(serde_json::to_string(&report_4).unwrap(), serde_json::to_string(&report_1).unwrap());
+}

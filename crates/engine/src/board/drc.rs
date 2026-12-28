@@ -1171,8 +1171,8 @@ impl BoardView<'_> {
     /// Stream the board's matching group findings into `found`, measured against the checker's
     /// zone `fill` (`None`: no completed fill, so zones take part by their authored outlines).
     /// See [`Self::push_matching_group_findings`].
-    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, found: &mut Findings) {
-        if let Some(evaluation) = self.matching_group_evaluation(fill) {
+    fn check_matching_groups(self, fill: Option<std::sync::Arc<super::fill::Fill>>, workers: usize, found: &mut Findings) {
+        if let Some(evaluation) = self.matching_group_evaluation_with_workers(fill, workers) {
             Self::push_matching_group_findings(&evaluation, found);
         }
     }
@@ -1281,7 +1281,7 @@ impl BoardView<'_> {
         let mut parallel = parallel::ParallelCheck::new(self, &geometry, class_rules.as_ref(), &effective.parallel_runs);
         while !parallel.step(self, &geometry, 4096, &mut found) {}
         self.decoupling_violations().into_iter().for_each(|finding| found.push(finding));
-        self.check_matching_groups(fill, &mut found);
+        self.check_matching_groups(fill, workers, &mut found);
 
         (found.finish(self, effective, class_rules), connectivity)
     }

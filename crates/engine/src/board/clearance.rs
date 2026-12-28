@@ -1068,6 +1068,31 @@ mod tie_clearance_tests {
 #[cfg(test)]
 thread_local! {
     pub(in crate::board) static FORBID_SYNCHRONOUS_GEOMETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static GEOMETRY_WORKER_REQUESTS: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_geometry_workers(workers: usize) {
+    GEOMETRY_WORKER_REQUESTS.with(|requests| {
+        if let Some(log) = requests.borrow_mut().as_mut() {
+            log.push(workers);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(in crate::board) fn capture_geometry_worker_requests<R>(f: impl FnOnce() -> R) -> (R, Vec<usize>) {
+    struct Reset(Option<Vec<usize>>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            GEOMETRY_WORKER_REQUESTS.with(|requests| *requests.borrow_mut() = self.0.take());
+        }
+    }
+    let previous = GEOMETRY_WORKER_REQUESTS.with(|requests| requests.borrow_mut().replace(Vec::new()));
+    let _reset = Reset(previous);
+    let output = f();
+    let recorded = GEOMETRY_WORKER_REQUESTS.with(|requests| requests.borrow_mut().take().unwrap_or_default());
+    (output, recorded)
 }
 
 impl BoardGeometry {
@@ -1095,7 +1120,10 @@ impl BoardGeometry {
     /// Keep legacy clearance islands separate from direct-pad contact traversal used for shorts.
     fn from_linear_lands(view: BoardView<'_>, load_lands: impl FnOnce() -> Vec<Land>, workers: usize) -> Self {
         #[cfg(test)]
-        assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+        {
+            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            record_geometry_workers(workers);
+        }
         let lands = load_lands();
         let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
         Self::from_islands(view, lands, copper, members, workers)
@@ -1103,10 +1131,16 @@ impl BoardGeometry {
 
     /// Prepare arcs once and retain the existing projection for boards containing straight copper.
     pub(super) fn try_with_arcs(view: BoardView<'_>) -> Result<Self, String> {
+        Self::try_with_arcs_with_workers(view, super::parallel::default_worker_count())
+    }
+
+    /// [`Self::try_with_arcs`] using at most `workers` native threads (`0` requests available
+    /// cores, capped at 16; WebAssembly targets always run single-threaded).
+    pub(super) fn try_with_arcs_with_workers(view: BoardView<'_>, workers: usize) -> Result<Self, String> {
         if Self::uses_linear_projection(view) {
-            return Ok(Self::new(view));
+            return Ok(Self::new_with_workers(view, workers));
         }
-        Self::try_with_physical_islands(view).map(|(geometry, _, _)| geometry)
+        Self::try_with_physical_islands_with_workers(view, workers).map(|(geometry, _, _)| geometry)
     }
 
     /// [`Self::try_with_arcs`] using at most `workers` native threads, also returning the routed
@@ -1115,7 +1149,10 @@ impl BoardGeometry {
     pub(super) fn try_with_arcs_and_copper_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper), String> {
         if Self::uses_linear_projection(view) {
             #[cfg(test)]
-            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            {
+                assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+                record_geometry_workers(workers);
+            }
             let lands = lands(view);
             let (copper, members) = islands_with_workers(&lands, view.tracks(), view.vias(), workers);
             let merged = with_logical_pad_contacts_with_workers(&lands, &copper, members.clone(), &DirectPadTies::capture(view), workers);
@@ -1153,7 +1190,10 @@ impl BoardGeometry {
     /// native threads (`0` requests available cores, capped at 16; WebAssembly runs single-threaded).
     pub(super) fn try_with_physical_islands_with_workers(view: BoardView<'_>, workers: usize) -> Result<(Self, Copper, Vec<Vec<usize>>), String> {
         #[cfg(test)]
-        assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+        {
+            assert!(!FORBID_SYNCHRONOUS_GEOMETRY.get(), "an over-capacity command started synchronous board geometry");
+            record_geometry_workers(workers);
+        }
         Self::physical_islands_from_lands(view, || lands(view), workers)
     }
 
