@@ -387,6 +387,24 @@ fn pair_rejects_contacts_near_a_projected_arc_end() -> Result<(), CommandError> 
         assert!(!adjacent_touches(first, next));
         assert!(!adjacent_touches(next.reversed(), first.reversed()));
     }
+
+    // Preceding line or arc joining at the arc's exact start (0, r) can still cross the
+    // interior of the opposite off-circle end link (r - 1, 0)..(r, 0).
+    let start_joint = (0, r);
+    let far_line = line((2 * r - 1, -r), start_joint);
+    let far_arc = make_arc((-r, 1 - r), start_joint, (r - 1, 1 - 2 * r), Direction::Counterclockwise)?.reversed();
+    for (prev, py) in [(far_line, -r), (far_arc, 1 - 2 * r)] {
+        assert!(adjacent_touches(prev, first));
+        assert!(adjacent_touches(first.reversed(), prev.reversed()));
+        let a = [prev, first];
+        let b = [
+            line((15_000_000, py), (15_000_000, 10_000_000)),
+            line((15_000_000, 10_000_000), (-5_000_000, 10_000_000)),
+            line((-5_000_000, 10_000_000), (-5_000_000, -2_000_000)),
+        ];
+        assert!(run(outer_sides(&a, &b, &canceled)).is_err());
+        assert!(run(outer_sides(&reverse_chain(&a), &reverse_chain(&b), &canceled)).is_err());
+    }
     Ok(())
 }
 

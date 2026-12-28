@@ -274,6 +274,25 @@ fn point_to_segment_distance(p: XY, a: XY, b: XY) -> f64 {
     p.minus(a.plus(d.times(t))).norm()
 }
 
+/// Shortest Euclidean distance between two closed floating-point segments `a0..a1` and `b0..b1`.
+fn segment_segment_distance(a0: XY, a1: XY, b0: XY, b1: XY) -> f64 {
+    let da = a1.minus(a0);
+    let db = b1.minus(b0);
+    let denom = da.cross(db);
+    if denom.abs() > 0.0 {
+        let diff = b0.minus(a0);
+        let t = diff.cross(db) / denom;
+        let u = diff.cross(da) / denom;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            return 0.0;
+        }
+    }
+    point_to_segment_distance(a0, b0, b1)
+        .min(point_to_segment_distance(a1, b0, b1))
+        .min(point_to_segment_distance(b0, a0, a1))
+        .min(point_to_segment_distance(b1, a0, a1))
+}
+
 /// Return whether two straight boundary legs sharing `joint` (`p -> joint -> q`) fold back or
 /// touch anywhere beyond `joint`.
 fn adjacent_line_line_touches(joint: Point, p: Point, q: Point) -> bool {
@@ -328,19 +347,20 @@ fn opposite_arc_end(joint: Point, arc: ArcGeometry) -> (XY, XY) {
     }
 }
 
-/// The winding boundary includes the radial link from a rounded joint to its projection.
-/// Keep its direction integral for the intersection solver, and compute the parameter
-/// limit by rationalizing the difference of radii (the link is at most 1 nm long).
-fn joint_link(joint: Point, arc: ArcGeometry) -> Option<(XY, f64)> {
-    if joint_on_circle(joint, arc) {
+/// The winding boundary includes the radial link from a rounded authored end to its
+/// circular projection. Keep its direction integral for the intersection solver, and
+/// compute the parameter limit by rationalizing the difference of radii (at most 1 nm).
+fn end_link(arc: ArcGeometry) -> Option<(Point, XY, f64)> {
+    if !arc.has_off_circle_end() {
         return None;
     }
+    let origin = arc.end_point();
     let (cx, cy) = arc.center();
-    let radial = XY::from_point(joint).minus(XY(cx, cy));
-    let residual = circle_residual(joint, arc);
+    let radial = XY::from_point(origin).minus(XY(cx, cy));
+    let residual = circle_residual(origin, arc);
     let distance = radial.norm();
     let length = residual.abs() as f64 / (distance + arc.radius());
-    (length > JOIN_EPSILON_NM).then_some((radial.times(-residual.signum() as f64), length / distance))
+    (length > JOIN_EPSILON_NM).then_some((origin, radial.times(-residual.signum() as f64), length / distance))
 }
 
 /// Two nonzero integer directions from the joint overlap only on the same ray.
@@ -365,35 +385,44 @@ fn adjacent_line_arc_touches(joint: Point, line_other: Point, arc: ArcGeometry) 
     }
 
     let d = other_xy.minus(joint_xy);
-    joint == line_other || joint_link(joint, arc).is_some_and(|(link, _)| same_ray(link, d)) || segment_hits_sweep(joint, d, 1.0, arc)
+    let hits_link = end_link(arc).is_some_and(|(origin, link_d, limit)| {
+        if origin == joint {
+            same_ray(link_d, d)
+        } else {
+            let link_start = XY::from_point(origin);
+            segment_segment_distance(joint_xy, other_xy, link_start, link_start.plus(link_d.times(limit))) <= JOIN_EPSILON_NM
+        }
+    });
+    joint == line_other || hits_link || segment_hits_sweep(joint, d, 1.0, joint, arc)
 }
 
-/// Test `joint + t * d`, `0 < t <= limit`, against the closed sweep. Both a straight
-/// leg and a radial end link use integer directions, even for a fractional limit.
-fn segment_hits_sweep(joint: Point, d: XY, limit: f64, arc: ArcGeometry) -> bool {
+/// Test `origin + t * d`, `0 <= t <= limit`, against the closed sweep, exempting only
+/// `joint`. Both a straight leg and a radial end link use integer directions.
+fn segment_hits_sweep(origin: Point, d: XY, limit: f64, joint: Point, arc: ArcGeometry) -> bool {
+    let origin_xy = XY::from_point(origin);
     let joint_xy = XY::from_point(joint);
     let (cx, cy) = arc.center();
     let center = XY(cx, cy);
-    let p0 = joint_xy.minus(center);
+    let p0 = origin_xy.minus(center);
     let intersects = |t: f64| {
-        if t <= 0.0 || t > limit {
+        if t < 0.0 || t > limit {
             return false;
         }
-        let q = joint_xy.plus(d.times(t));
+        let q = origin_xy.plus(d.times(t));
         if q.minus(joint_xy).norm() <= JOIN_EPSILON_NM {
             return false;
         }
         let rel = q.minus(center);
         (rel.norm() - arc.radius()).abs() <= JOIN_EPSILON_NM && arc.contains_angle(rel.angle())
     };
-    if joint_on_circle(joint, arc) {
-        return intersects(other_chord_parameter(p0, d));
+    let c_i = circle_residual(origin, arc);
+    if c_i == 0 {
+        return intersects(0.0) || intersects(other_chord_parameter(p0, d));
     }
     let (p0x, p0y) = (p0.0 as i128, p0.1 as i128);
     let (dx, dy) = (d.0 as i128, d.1 as i128);
     let a_i = dx * dx + dy * dy;
     let b_i = p0x * dx + p0y * dy;
-    let c_i = circle_residual(joint, arc);
     let (a_f, b_f, c_f) = (a_i as f64, b_i as f64, c_i as f64);
     let disc = match (b_i.checked_mul(b_i), a_i.checked_mul(c_i)) {
         (Some(bb), Some(ac)) => bb.checked_sub(ac).map_or(b_f * b_f - a_f * c_f, |v| v as f64),
@@ -421,12 +450,21 @@ fn adjacent_arc_arc_touches(joint: Point, a: ArcGeometry, a_rev: bool, b: ArcGeo
         return true;
     }
 
-    // Links can overlap or cut the other sweep even when the circles do not cross.
-    let a_link = joint_link(joint, a);
-    let b_link = joint_link(joint, b);
-    if a_link.zip(b_link).is_some_and(|((u, _), (v, _))| same_ray(u, v))
-        || a_link.is_some_and(|(d, limit)| segment_hits_sweep(joint, d, limit, b))
-        || b_link.is_some_and(|(d, limit)| segment_hits_sweep(joint, d, limit, a))
+    // Off-circle end links (at the joint or opposite end) can overlap or cut the other sweep.
+    let a_link = end_link(a);
+    let b_link = end_link(b);
+    let links_touch = a_link.zip(b_link).is_some_and(|((ao, ad, al), (bo, bd, bl))| {
+        if ao == joint && bo == joint {
+            same_ray(ad, bd)
+        } else {
+            let a0 = XY::from_point(ao);
+            let b0 = XY::from_point(bo);
+            segment_segment_distance(a0, a0.plus(ad.times(al)), b0, b0.plus(bd.times(bl))) <= JOIN_EPSILON_NM
+        }
+    });
+    if links_touch
+        || a_link.is_some_and(|(origin, d, limit)| segment_hits_sweep(origin, d, limit, joint, b))
+        || b_link.is_some_and(|(origin, d, limit)| segment_hits_sweep(origin, d, limit, joint, a))
     {
         return true;
     }
