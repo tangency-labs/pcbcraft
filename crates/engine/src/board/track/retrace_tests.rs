@@ -1622,6 +1622,51 @@ fn retrace_exact_recovers_compensated_growth_across_dual_zone_necks() {
     }
 }
 
+/// The branch can shrink only when the compensated growth comes back. Its endpoint is
+/// 0.60 mm from the trunk: the contact spans 0.70 mm before and after, but just 0.45 mm
+/// while the growth is held by a prefix check that omitted the compensating shrink.
+#[test]
+fn retrace_exact_replans_dependent_shrink_after_zone_recovery() {
+    use crate::board::geometry::Contour;
+    let (mut s, b, front, _, vias) = zone_bridge_fixture(700_000);
+    let zone = view(&s).zones()[0].id;
+    let branch = add(&mut s, b, front, 1_200_000, &[(7_000_000, 36_000_000), (9_400_000, 36_000_000)])[0];
+    let grow = add(&mut s, b, front, 200_000, &[(10_000_000, 35_000_000), (10_000_000, 39_950_000)])[0];
+    let shrink = add(&mut s, b, front, 1_400_000, &[(10_000_000, 45_000_000), (10_000_000, 41_250_000)])[0];
+    let blocked = add(&mut s, b, front, 200_000, &[(15_000_000, 35_000_000), (15_000_000, 39_950_000)])[0];
+    add(&mut s, b, front, 1_400_000, &[(15_000_000, 45_000_000), (15_000_000, 41_250_000)]);
+    let copper = |t: Track| Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.);
+    let contact = |s: &Session| copper(track(s, branch)).touches(&copper(track(s, grow)));
+    let joined = |s: &Session| {
+        let fill = crate::board::fill::compute(view(s)).unwrap();
+        fill.copper.vias[&vias[0]] == fill.copper.vias[&vias[1]]
+    };
+    assert!(contact(&s) && joined(&s));
+    assert!(!contact(&with_width(&s, branch, 700_000)));
+    let before = view(&s).tracks().to_vec();
+    let drc = counts(&mut s, b);
+    for ids in [[branch, grow, shrink, blocked], [blocked, shrink, grow, branch]] {
+        let params = json!({"board":b,"tracks":ids,"match_preferred":true});
+        let history = (s.revision(), s.undo.len());
+        let shown = preview(&mut s, &params);
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 3, "{shown}");
+        for id in [branch, grow, shrink] {
+            assert_eq!(segment(&shown, id)["new_width_nm"], 700_000, "{shown}");
+            assert_eq!(segment(&shown, id)["stop"]["reason"], "last_step", "{shown}");
+        }
+        assert_eq!(segment(&shown, blocked)["stop"], json!({"reason":"zone_connectivity","blocker":zone}), "{shown}");
+        assert_eq!(apply(&mut s, &params, &shown["changes"]).unwrap(), shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert_eq!([branch, grow, shrink, blocked].map(|id| track(&s, id).width_nm), [700_000, 700_000, 700_000, 200_000]);
+        assert!(contact(&s) && joined(&s));
+        assert_eq!(counts(&mut s, b), drc);
+        assert_eq!(preview(&mut s, &params)["changes"], json!({}));
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+        assert!(contact(&s) && joined(&s));
+    }
+}
+
 /// An exact local rival that would independently sever a zone bridge must be settled as
 /// zone-blocked rather than blocking its otherwise legal neighbour via joint clearance.
 #[test]
