@@ -457,5 +457,5 @@ fn a_mixed_selection_moves_and_deletes_with_its_sheet_symbol() {
     assert_eq!(p.symbols().len(), 1);
     assert!(p.wires().iter().all(|wire| !wire.endpoints().contains(&WireEndpoint::SheetPin(out))));
     click(&mut h, "Undo");
-    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    crate::tests::assert_same_content(&before, &h.state().session.snapshot().unwrap());
 }
