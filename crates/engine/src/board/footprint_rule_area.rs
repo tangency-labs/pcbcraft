@@ -52,6 +52,14 @@ pub enum Restriction {
     Footprints,
 }
 
+/// Check a footprint's local rule areas: the count and point totals, distinct valid IDs, names,
+/// restrictions, layers, offsets within the footprint range, and simple rings. Rings follow
+/// the simple-polygon rules of [`zones::projected_material`] but not the 1 µm² minimum of
+/// stored board zones, so a saved footprint revision that met the earlier rules still opens.
+///
+/// # Errors
+///
+/// Names the geometry limit, the invalid area, or the ring rule a boundary or hole breaks.
 pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     if areas.len() > MAX_AREAS || areas.iter().map(point_count).sum::<usize>() > zones::MAX_TOTAL_POINTS {
