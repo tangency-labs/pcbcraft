@@ -2835,7 +2835,7 @@ fn align_auto_skips_omitted_smd_mounting_lands_and_declines_empty_geometry() {
         pad.width_nm = 400_000;
         pad.height_nm = 400_000;
         pad.rotation = 0;
-        pad.shape = PadShape::Rect;
+        pad.shape = PadShape::Rectangle;
         pad.copper = CopperBinding::ComponentSide;
         pad.corner_radius_nm = 0;
         pad.drill_nm = None;
