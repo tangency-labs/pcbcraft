@@ -315,7 +315,9 @@ impl Session {
     /// built it, so it is the project the same importer gives the desktop and the command line.
     /// When the open project is the same document, as after importing the same files before, the
     /// adopted copy keeps the session's reserved ID watermark, so a later save cannot give a
-    /// retired ID out again; an unrelated project is adopted unchanged.
+    /// retired ID out again; an unrelated project is adopted unchanged. Either way the snapshot
+    /// is marked as a project replacement, as the other imports mark theirs, so a host that
+    /// saves in place asks for Save As until Undo returns to the opened project.
     /// A read-only session refuses with `out_of_scope` and keeps its project. Nothing else can
     /// fail, so a host that could not read or convert the files never reaches this call and the
     /// open project, its revision and its history stay as they were.
@@ -325,6 +327,8 @@ impl Session {
         }
         let highest = imported.project.highest_id();
         self.adopt_change(Arc::clone(&imported.project), highest);
+        // After the publish, so Undo restores the flag the opened project had.
+        self.project_replaced = true;
         self.erc = None;
         // The paths stay out of recovery records; the adopted project carries the result.
         self.report_committed(IMPORT_FILES, &json!({}));

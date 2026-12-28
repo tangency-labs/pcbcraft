@@ -489,3 +489,35 @@ fn the_import_and_the_design_comparison_share_one_session() {
     assert_eq!(replies[2].ok()["project"]["name"], "Kept");
     assert_eq!(std::fs::read(&archive).unwrap(), saved);
 }
+
+/// Importing the files the opened project came from replaces that project too: `file.save`
+/// refuses, the edit saved before stays on disk, and Undo gives the save location back.
+#[test]
+fn a_repeated_import_does_not_save_over_the_opened_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = project(&dir.path().join("kicad"));
+    let opened = dir.path().join("Opened");
+    cli_import(None, &manifest, &opened);
+    let save = || execute("file.save", json!({}));
+    let replies = session(
+        &["--project".as_ref(), opened.as_os_str()],
+        &[
+            execute("project.rename", json!({"name": "Edited"})),
+            save(),
+            import(&manifest),
+            inspect(),
+            save(),
+            execute("edit.undo", json!({})),
+            save(),
+        ],
+    );
+    replies[1].ok();
+    replies[2].ok();
+    assert_eq!(replies[3].ok()["project"]["name"], "Divider");
+    assert!(replies[4].0.is_err(), "file.save wrote the import over the saved project: {:?}", replies[4]);
+    assert_eq!(replies[4].code(), "unavailable");
+    assert!(replies[4].message().contains("file.save_as"), "{:?}", replies[4]);
+    replies[6].ok();
+    let reopened = session(&["--project".as_ref(), opened.as_os_str()], &[inspect()]);
+    assert_eq!(reopened[0].ok()["project"]["name"], "Edited");
+}

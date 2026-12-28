@@ -865,8 +865,9 @@ schematic and reports `matching KiCad board file not found`.
 
 The import is one edit, so `edit.undo` returns to the project that was open. The
 session's saved location does not change: write the imported project with
-`file.save_as`, because `file.save` refuses a project other than the one the
-session opened. Model files are linked, not embedded, as `import-kicad` does
+`file.save_as`. `file.save` refuses after an import, also when the import gives
+the same document the session opened, so it never writes over the opened
+project; after `edit.undo` back to that project it works again. Model files are linked, not embedded, as `import-kicad` does
 without `--models`.
 
 Importing the same files again replaces the project with the same document: the
@@ -889,8 +890,8 @@ link while the import runs is refused, not read from outside that folder. Nothin
 is written or locked. The import fails as a whole, and
 the open project, its revision and its Undo history stay as they were, when:
 
-- `path` or `board` is missing, relative or longer than 4096 characters, or another
-  parameter is sent: `invalid_params`.
+- `path` is missing, `path` or a given `board` is relative or longer than 4096
+  characters, or another parameter is sent: `invalid_params`. `board` is optional.
 - The input or the same-name schematic of a project file is missing, or a project
   file or a board may not be read or is not a regular file, such as a folder or a
   pipe: `unavailable`, with the file and the reason. A pipe is refused without

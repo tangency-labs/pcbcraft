@@ -2137,3 +2137,24 @@ fn electrical_variables_check_the_finished_name_and_marker_kind() {
     let error = import_with_settings(&mixed, "Expressions", Some(&settings)).unwrap_err();
     assert!(error.to_string().contains("different kinds of electrical marker"), "{error}");
 }
+
+/// A file import marks the project as replaced also when it gives the document the session
+/// opened, so a host that saves in place asks for Save As. Undo gives the opened project back
+/// with its save location, and Redo marks the replacement again.
+#[test]
+fn a_file_import_over_the_opened_project_is_a_replacement() {
+    let imported = import(DIVIDER, "Divider").unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(Arc::clone(&imported.project));
+    session.apply("project.rename", &json!({"name": "Edited"})).unwrap();
+    assert!(!session.project_was_replaced());
+
+    session.adopt_kicad_import(&imported).unwrap();
+    assert!(session.snapshot().unwrap().same_document(&imported.project));
+    assert!(session.project_was_replaced(), "the import replaced the opened project");
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.snapshot().unwrap().name, "Edited");
+    assert!(!session.project_was_replaced());
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert!(session.project_was_replaced());
+}
