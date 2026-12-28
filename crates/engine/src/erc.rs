@@ -554,8 +554,7 @@ pub fn run_with(project: &Project, revision: u64, severities: Severities) -> Rep
         .collect::<Vec<_>>();
     let total_findings = rules.iter().map(|run| run.total_findings).sum();
     let (waived, stale_waivers) = screen.finish();
-    let mut report =
-        Report { project: project.id(), revision, severities, rules, total_findings, waived, waived_truncated: false, stale_waivers };
+    let mut report = Report { project: project.id(), revision, severities, rules, total_findings, waived, waived_truncated: false, stale_waivers };
     budget::fit(&mut report, budget::MAX_FRAME_BYTES);
     report
 }

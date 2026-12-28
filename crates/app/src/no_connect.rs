@@ -813,8 +813,7 @@ impl PcbApp {
                     ui.horizontal(|ui| {
                         // A stale waiver has no finding to show.
                         let show = input.is_some() && !positions.is_empty();
-                        let clicked =
-                            if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL | label_names::LONE_GLOBAL)) {
+                        let clicked = if matches!(issue, Some(label_names::CASE_ONLY | label_names::LOCAL_GLOBAL | label_names::LONE_GLOBAL)) {
                             let text = format!("Show {label}");
                             let response = controls::bounded_button(ui, ("show_label", index), &text, 260., show)
                                 .on_hover_text(&text)

@@ -388,12 +388,7 @@ fn a_single_global_label_is_ignored_by_default_and_reported_when_raised() {
     assert_eq!(s.project().unwrap().check_label_names().total_findings, 0);
     let ran = s.execute(RUN, &json!({})).unwrap();
     fn label_rule(ran: &Value) -> &Value {
-        ran["erc_report"]["rules"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|rule| rule["rule"] == erc::LABEL_NAMES.id)
-            .unwrap()
+        ran["erc_report"]["rules"].as_array().unwrap().iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap()
     }
     assert_eq!(label_rule(&ran)["total_findings"], 0);
     assert_eq!(ran["erc_report"]["severities"], json!({"lone_global_label":"ignore"}));
