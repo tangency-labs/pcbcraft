@@ -659,7 +659,7 @@ fn do_not_populate_part_is_dimmed_crossed_and_tagged() {
 
     let fitted = session.snapshot().unwrap();
     let reference = fitted.component(&fitted.symbols()[0]).unwrap().reference().to_owned();
-    let (shapes, body) = paint(&*fitted);
+    let (shapes, body) = paint(&fitted);
     assert!(crosses(&shapes, body).is_empty(), "a fitted part is not crossed");
     assert!(texts(&shapes).iter().all(|(shown, ..)| shown != dnp::TAG), "a fitted part has no tag");
     assert!(texts(&shapes).iter().any(|(shown, color, _)| *shown == reference && *color == text), "a fitted reference keeps its ink");
@@ -675,7 +675,7 @@ fn do_not_populate_part_is_dimmed_crossed_and_tagged() {
         )
         .unwrap();
     let unfitted = session.snapshot().unwrap();
-    let (shapes, body) = paint(&*unfitted);
+    let (shapes, body) = paint(&unfitted);
     let mut cross = crosses(&shapes, body);
     cross.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
     assert_eq!(cross, vec![[body.left_top(), body.right_bottom()], [body.left_bottom(), body.right_top()]], "a cross over the body");
