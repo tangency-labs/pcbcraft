@@ -926,9 +926,14 @@ present, `path` and a given `board` are absolute and at most 4096 characters, an
 other parameter is sent. It does not check a file's name or type first. The suffix of
 `path` selects how the file is read, in any letter case: `.kicad_pro` as project
 settings, `.kicad_pcb` as a standalone board and every other name, with or without a
-suffix, as a root schematic. `board` is read as a board whatever its name. A file that
-is not what it is read as is refused by its content after it was read, with
-`invalid_params`; a board that is not UTF-8 text returns `unavailable`. So a mistyped
+suffix, as a root schematic. `board` is read as a board whatever its name.
+
+Each reader then checks the content only as far as it needs it, after the file was
+read. A schematic or a board that does not parse as one returns `invalid_params`, and
+a board that is not UTF-8 text returns `unavailable`. Project settings need only be a
+JSON object: other JSON returns `invalid_params`, but a `.kicad_pro` that holds an
+unrelated JSON object is accepted, and the import goes on with the same-name
+schematic and the settings the object does not give left at their defaults. So a mistyped
 path can make the session read another file the process may read, up to the size
 limit of the kind it is read as.
 

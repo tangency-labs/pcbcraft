@@ -610,8 +610,10 @@ fn oversize_inputs_keep_the_code_of_the_reader_that_refuses_them() {
 
 /// Only the suffix of `path` selects how it is read, in any letter case: `.kicad_pro` as project
 /// settings, `.kicad_pcb` as a standalone board and any other name as a root schematic. `board`
-/// is read as a board whatever it is called. Neither suffix is checked before the file is read,
-/// so a file that is not what it is read as is refused by its content.
+/// is read as a board whatever it is called. Neither suffix is checked before the file is read.
+/// Each reader then checks the content only as far as it needs it: a schematic or a board that
+/// does not parse is refused, while project settings need only be a JSON object, so unrelated
+/// JSON is accepted and the same-name schematic imports.
 #[test]
 fn the_suffix_of_the_path_selects_how_a_file_is_read() {
     let dir = tempfile::tempdir().unwrap();
@@ -625,6 +627,8 @@ fn the_suffix_of_the_path_selects_how_a_file_is_read() {
     let layout = write("layout.txt", ROUTED_BOARD);
     let junk = write("junk.txt", "not a KiCad file");
     let settings = write("Sheet.kicad_pro", DIVIDER);
+    let unrelated = write("Other.kicad_pro", r#"{"unrelated":true}"#);
+    write("Other.kicad_sch", DIVIDER);
     let pair = |path: &Path, board: &Path| execute(IMPORT, json!({"path": path, "board": board}));
     let replies = session(
         &[],
@@ -638,6 +642,8 @@ fn the_suffix_of_the_path_selects_how_a_file_is_read() {
             import(&junk),
             pair(&sheet, &junk),
             import(&settings),
+            inspect(),
+            import(&unrelated),
             inspect(),
         ],
     );
@@ -653,4 +659,7 @@ fn the_suffix_of_the_path_selects_how_a_file_is_read() {
         assert!(refused.message().contains(named), "{refused:?}");
     }
     assert_eq!(replies[9].ok()["revision"], paired, "the refusals left the paired import open");
+    let report = replies[10].ok()["report"].as_array().unwrap();
+    assert!(report.iter().any(|entry| entry["what"] == "matching KiCad board file not found"), "{report:?}");
+    assert_eq!(replies[11].ok()["project"]["name"], "Other");
 }
