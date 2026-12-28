@@ -1,0 +1,379 @@
+//! Group rotate and mirror: one pipeline that turns or reflects a selection about its
+//! grid-snapped center, shared by Rotate Selected Items and Mirror Selected Items.
+
+use super::{Selection, group_changed, reflected};
+use crate::{
+    CommandError, Project, Session,
+    schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, WireEndpoint},
+};
+use serde_json::Value;
+use std::{collections::BTreeSet, sync::Arc};
+
+/// How a group rotate or mirror maps the selection.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Repose {
+    /// Reflect across one screen axis through `doubled`, twice the pivot coordinate.
+    Mirror { axis: MirrorAxis, doubled: i64 },
+    /// Turn a quarter turn counterclockwise on screen (positive y points down) about the
+    /// point whose doubled coordinates are `doubled`. Both are whole grid steps of the same
+    /// parity, so grid points turn onto grid points even when the pivot is a half step.
+    Turn { doubled: (i64, i64) },
+}
+
+impl Repose {
+    /// The image of `point`, with checked arithmetic and the individual-edit bounds.
+    fn point(self, point: Point) -> Result<Point, CommandError> {
+        match self {
+            Self::Mirror { axis, doubled } => reflected(point, axis, doubled),
+            Self::Turn { doubled } => turned(point, doubled),
+        }
+    }
+
+    /// A placed symbol's pose after the transform: a mirror composes with the pose as Mirror
+    /// Symbol does; a turn adds one counterclockwise quarter turn, as Rotate Symbol does,
+    /// keeping the mirror flag.
+    fn pose(self, turns: u8, mirrored: bool) -> (u8, bool) {
+        match self {
+            Self::Mirror { axis, .. } => crate::schematic::mirror_pose(turns, mirrored, axis),
+            Self::Turn { .. } => ((turns + 1) % 4, mirrored),
+        }
+    }
+
+    /// A net label's counterclockwise text angle in degrees after the transform: a horizontal
+    /// mirror gives 180 − angle, a vertical one 360 − angle, and a turn adds 90.
+    fn label_degrees(self, degrees: u16) -> u16 {
+        match self {
+            Self::Mirror { axis: MirrorAxis::Horizontal, .. } => (540 - degrees % 360) % 360,
+            Self::Mirror { axis: MirrorAxis::Vertical, .. } => (360 - degrees % 360) % 360,
+            Self::Turn { .. } => (degrees % 360 + 90) % 360,
+        }
+    }
+
+    /// A note at its new anchor `at`: a mirror swaps its alignment along the mirrored axis as
+    /// Mirror on a note does; a turn adds a counterclockwise quarter turn, as Rotate does.
+    fn text(self, text: &crate::sheet_text::Text, at: Point) -> crate::sheet_text::Text {
+        match self {
+            Self::Mirror { axis, .. } => text.mirrored(at, axis),
+            Self::Turn { .. } => crate::sheet_text::Text { at, rotation: (text.rotation % 360 + 90) % 360, ..text.clone() },
+        }
+    }
+
+    /// A bus entry's direction after the transform, so its wire end stays the image of the old one.
+    fn bus(self, direction: crate::buses::Direction) -> crate::buses::Direction {
+        match self {
+            Self::Mirror { axis, .. } => direction.mirrored(axis),
+            Self::Turn { .. } => direction.rotated(),
+        }
+    }
+
+    /// Which way a hierarchical label's glyph extends from its anchor after the transform. A
+    /// horizontal mirror swaps left and right, a vertical one up and down, and a turn goes
+    /// right → up → left → down → right, as R on a symbol does.
+    fn facing(self, facing: PinOrientation) -> PinOrientation {
+        use PinOrientation::{Down, Left, Right, Up};
+        match (self, facing) {
+            (Self::Mirror { axis: MirrorAxis::Horizontal, .. }, Right) => Left,
+            (Self::Mirror { axis: MirrorAxis::Horizontal, .. }, Left) => Right,
+            (Self::Mirror { axis: MirrorAxis::Vertical, .. }, Up) => Down,
+            (Self::Mirror { axis: MirrorAxis::Vertical, .. }, Down) => Up,
+            (Self::Mirror { .. }, unchanged) => unchanged,
+            (Self::Turn { .. }, Right) => Up,
+            (Self::Turn { .. }, Up) => Left,
+            (Self::Turn { .. }, Left) => Down,
+            (Self::Turn { .. }, Down) => Right,
+        }
+    }
+
+    /// The word that starts this transform's refusals.
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Mirror { .. } => "Mirroring",
+            Self::Turn { .. } => "Rotating",
+        }
+    }
+}
+
+/// Turn `point` a quarter turn counterclockwise on screen about the pivot whose doubled
+/// coordinates are `doubled`: x′ = y + (Px − Py) / 2 and y′ = (Px + Py) / 2 − x. Both halves
+/// are exact when the doubled coordinates are grid steps of the same parity. Checked
+/// arithmetic and the individual-edit bounds refuse an overflowing result.
+fn turned(point: Point, doubled: (i64, i64)) -> Result<Point, CommandError> {
+    let (px, py) = doubled;
+    let next = px.checked_sub(py).zip(px.checked_add(py)).and_then(|(difference, sum)| {
+        let x_nm = point.y_nm.checked_add(difference / 2)?;
+        let y_nm = (sum / 2).checked_sub(point.x_nm)?;
+        Some(Point { x_nm, y_nm })
+    });
+    next.filter(crate::wire::valid_point).ok_or_else(|| CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned()))
+}
+
+/// Round a doubled coordinate to a whole grid step, ties to an even step, so a reflected
+/// group's doubled center, which lies as far past the pivot as the original lay before it,
+/// rounds to the same step.
+pub(super) fn round_doubled(sum: i64) -> Result<i64, CommandError> {
+    let (steps, rest) = (sum.div_euclid(GRID_NM), sum.rem_euclid(GRID_NM));
+    let steps = if 2 * rest > GRID_NM || (2 * rest == GRID_NM && steps % 2 != 0) { steps + 1 } else { steps };
+    steps.checked_mul(GRID_NM).ok_or_else(|| CommandError::InvalidParams("pivot exceeds schematic coordinate bounds".to_owned()))
+}
+
+impl Selection {
+    /// The points whose bounding box centers a group rotate or mirror: symbol origins,
+    /// named-net anchors, selected wire vertices, note anchors, drawing points, bus points,
+    /// both ends of selected bus entries, hierarchical label anchors and loose selected sheet
+    /// pins (those whose sheet symbol is not selected).
+    pub(super) fn pivot_points(&self, project: &Project) -> Vec<Point> {
+        let symbols = project.symbols().iter().filter(|symbol| self.symbols.contains(&symbol.id())).map(|symbol| symbol.position);
+        let labels = project.net_labels().iter().filter(|label| self.net_labels.contains(&label.object_id())).map(|label| label.at);
+        let routes = project.wires().iter().filter(|wire| self.wires.contains(&wire.id())).flat_map(|wire| project.wire_path(wire));
+        let texts = project.texts().iter().filter(|text| self.texts.contains(&text.object_id())).map(|text| text.at);
+        let graphics =
+            project.graphics().iter().filter(|graphic| self.graphics.contains(&graphic.object_id())).flat_map(|graphic| graphic.shape.points());
+        let buses = project.buses().iter().filter(|bus| self.buses.contains(&bus.object_id())).flat_map(|bus| bus.points.iter().copied());
+        let entries =
+            project.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).flat_map(|entry| [entry.at, entry.wire_end()]);
+        let ids = self.hierarchical_label_ids();
+        let hierarchical = project.hierarchical_labels().iter().filter(|label| ids.contains(&label.id)).map(|label| label.at);
+        let mut points: Vec<Point> =
+            symbols.chain(labels).chain(routes).chain(texts).chain(graphics).chain(buses).chain(entries).chain(hierarchical).collect();
+        let loose = self.loose_sheet_pins(project);
+        if !loose.is_empty() {
+            for block in project.sheet_symbols() {
+                points.extend(project.sheet_pins(block).filter(|pin| loose.contains(&pin.label.id)).map(|pin| pin.at));
+            }
+        }
+        points
+    }
+
+    /// `low + high` of `coordinate` over `points`: twice the group's exact center on that axis.
+    ///
+    /// # Errors
+    /// `InvalidParams` when `points` is empty or the sum overflows.
+    pub(super) fn doubled_span(points: &[Point], coordinate: impl Fn(Point) -> i64) -> Result<i64, CommandError> {
+        let (low, high) = points
+            .iter()
+            .map(|&point| coordinate(point))
+            .fold(None, |span: Option<(i64, i64)>, value| Some(span.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
+            .ok_or_else(|| {
+                CommandError::InvalidParams(
+                    "a group rotate or mirror needs a selected symbol, wire, named-net anchor, text, drawing, bus, hierarchical label or sheet pin"
+                        .to_owned(),
+                )
+            })?;
+        low.checked_add(high).ok_or_else(|| CommandError::InvalidParams("pivot exceeds schematic coordinate bounds".to_owned()))
+    }
+
+    /// The grid point nearest the center of the group's [`Self::pivot_points`], for picking up
+    /// a group from outside the canvas so that point follows the pointer and the group stays on
+    /// the grid. `None` for a selection with no placed points in `project` or a center outside
+    /// the coordinate range.
+    pub fn grid_center(&self, project: &Project) -> Option<Point> {
+        let points = self.pivot_points(project);
+        let center = |coordinate: fn(Point) -> i64| {
+            let half = Self::doubled_span(&points, coordinate).ok()?.div_euclid(2);
+            half.checked_add(GRID_NM / 2)?.div_euclid(GRID_NM).checked_mul(GRID_NM)
+        };
+        Some(Point { x_nm: center(|point| point.x_nm)?, y_nm: center(|point| point.y_nm)? })
+    }
+
+    /// Twice the rotation pivot: the grid point, or the point half a step off the grid on both
+    /// axes, nearest the group's center ([`Self::pivot_points`]). Either kind turns grid points
+    /// onto grid points. Each axis first rounds as a mirror's pivot does
+    /// ([`round_doubled`]), so one symbol keeps its origin as Rotate Symbol does; when that
+    /// leaves one axis on a whole step and the other on a half step, the candidate a step away
+    /// on either axis nearest the exact center wins, the first in left, right, up, down order
+    /// on a tie. A group whose center is already such a point keeps it as its pivot, so four
+    /// turns restore it exactly.
+    ///
+    /// # Errors
+    /// `InvalidParams` for a selection with no placed points or an overflowing pivot.
+    fn doubled_turn_pivot(&self, project: &Project) -> Result<(i64, i64), CommandError> {
+        let points = self.pivot_points(project);
+        let (sx, sy) = (Self::doubled_span(&points, |point| point.x_nm)?, Self::doubled_span(&points, |point| point.y_nm)?);
+        let (px, py) = (round_doubled(sx)?, round_doubled(sy)?);
+        if (px.div_euclid(GRID_NM) - py.div_euclid(GRID_NM)).rem_euclid(2) == 0 {
+            return Ok((px, py));
+        }
+        let error = |(x, y): (i64, i64)| (i128::from(x) - i128::from(sx)).abs() + (i128::from(y) - i128::from(sy)).abs();
+        [
+            px.checked_sub(GRID_NM).map(|x| (x, py)),
+            px.checked_add(GRID_NM).map(|x| (x, py)),
+            py.checked_sub(GRID_NM).map(|y| (px, y)),
+            py.checked_add(GRID_NM).map(|y| (px, y)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|&candidate| error(candidate))
+        .ok_or_else(|| CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned()))
+    }
+
+    /// Turn the group a quarter turn counterclockwise on screen about its grid-snapped center
+    /// ([`Self::doubled_turn_pivot`]), as R turns one symbol. Every item follows the shared
+    /// pipeline described in [`Self::reposed`]: symbols add a quarter turn to their pose,
+    /// named-net anchors and notes turn their text, hierarchical labels turn their anchor and
+    /// facing, loose sheet pins land on the outline grid point nearest their turned position,
+    /// and buses and entries turn rigidly. Sheet symbols have no turned form, so a selection
+    /// holding one is refused.
+    pub fn rotated(&self, project: &Project, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
+        self.validate(project)?;
+        if !self.sheets.is_empty() {
+            return Err(CommandError::InvalidParams("Sheet symbols cannot be rotated. Deselect them and rotate the rest.".into()));
+        }
+        self.validate_marker_owners(project)?;
+        let doubled = self.doubled_turn_pivot(project)?;
+        self.reposed(project, Repose::Turn { doubled }, revision, landing)
+    }
+
+    /// Apply a group rotate or mirror `repose` to a validated selection without sheet symbols.
+    /// Symbols take the new pose through the Rotate/Mirror Symbol pose path, named-net anchors
+    /// turn or flip their text, selected routes whose ends all move with the group (or sit on a
+    /// fixed point of the transform) transform their authored bends, and every other wire keeps
+    /// its bends and follows its pins, as attached wires do under Rotate or Mirror Symbol.
+    /// Keeping those bends makes a mirror its own inverse even when an end stays fixed. An
+    /// unselected wire that passed a fixed label or power pin instead keeps its old route to it,
+    /// as in a move, so the label stays on its net. Selected buses and bus entries transform
+    /// rigidly, entries turning or flipping their direction. Hierarchical labels transform their
+    /// anchor, which their wires follow, and store their new facing when it changes. Loose
+    /// selected sheet pins land on their outline as [`Self::place_sheet_pins`] places them, and
+    /// are then refused on other established nets as a move refuses them.
+    /// Refuse to move a label off a directly contacted pin or a selected route off a power pin
+    /// outside the selection, refuse to leave an unselected net or hierarchical label on another
+    /// pin of a transformed symbol, and refuse when a wire following its pins would run over a
+    /// label, power pin or pin of another net, or along another net's wire.
+    pub(super) fn reposed(&self, project: &Project, repose: Repose, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
+        let map = |point: Point| repose.point(point);
+        let fixed_pins: BTreeSet<_> = if self.net_labels.is_empty() {
+            BTreeSet::new()
+        } else {
+            project
+                .symbols()
+                .iter()
+                .filter(|symbol| !self.symbols.contains(&symbol.id()))
+                .flat_map(|symbol| symbol.pins())
+                .map(|pin| (pin.x_nm, pin.y_nm))
+                .collect()
+        };
+        // A bus label touches no pin, so moving it away from one disconnects nothing.
+        for label in project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id())) {
+            if fixed_pins.contains(&(label.at.x_nm, label.at.y_nm)) && map(label.at)? != label.at {
+                return Err(CommandError::InvalidParams(format!(
+                    "{} would disconnect label {} from an unselected pin. Select the symbol too.",
+                    repose.verb(),
+                    label.name
+                )));
+            }
+        }
+        let mut poses = Vec::new();
+        for (index, symbol) in project.symbols().iter().enumerate() {
+            if self.symbols.contains(&symbol.id()) {
+                let (rotation, mirrored) = repose.pose(symbol.rotation, symbol.mirrored);
+                poses.push((index, map(symbol.position)?, rotation, mirrored));
+            }
+        }
+        // Symbols take the Rotate/Mirror Symbol pose path, so offset naming terminals keep their contacts.
+        let junctions = self.route_junctions(project);
+        let hierarchical = self.hierarchical_label_ids();
+        // A bent route whose endpoints transform with the group keeps its implicit contacts.
+        // Capturing those contacts would split the route before its bends can be transformed.
+        let transformed_routes = project
+            .wires()
+            .iter()
+            .filter(|wire| self.wires.contains(&wire.id()) && wire.bends().is_some())
+            .filter(|wire| {
+                wire.endpoints().into_iter().all(|end| {
+                    let moves = match end {
+                        WireEndpoint::Terminal(pin) => self.symbols.contains(&crate::schematic::symbol_id(pin.symbol)),
+                        WireEndpoint::NetLabel(id) => self.net_labels.contains(&format!("net-label-{id}")),
+                        WireEndpoint::Label(id) => hierarchical.contains(&id),
+                        WireEndpoint::Junction(id) => junctions.contains(&id),
+                        _ => false,
+                    };
+                    moves || project.endpoint_position(end).is_some_and(|at| map(at).ok() == Some(at))
+                })
+            })
+            .map(|wire| wire.ordinal())
+            .collect();
+        let base = project.retained_symbol_poses(&poses, revision, &transformed_routes)?;
+        let mut next = base.clone();
+        for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
+            if self.net_labels.contains(&label.object_id()) {
+                label.at = map(label.at)?;
+                label.rotation = repose.label_degrees(label.rotation);
+            }
+        }
+        for text in Arc::make_mut(&mut next.sheet_mut().texts) {
+            if self.texts.contains(&text.object_id()) {
+                *text = repose.text(text, map(text.at)?);
+                text.validate().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        for graphic in Arc::make_mut(&mut next.sheet_mut().graphics) {
+            if self.graphics.contains(&graphic.object_id()) {
+                graphic.shape = graphic.shape.mapped(map)?;
+                graphic.validate().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        if !hierarchical.is_empty() {
+            for label in Arc::make_mut(&mut next.sheet_mut().labels) {
+                if hierarchical.contains(&label.id) {
+                    label.at = map(label.at)?;
+                    // Store a facing only when it changes, so a label that keeps the facing its
+                    // direction gives stays without an explicit one.
+                    let facing = repose.facing(label.orientation());
+                    if facing != label.orientation() {
+                        label.orientation = Some(facing);
+                    }
+                }
+            }
+            next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
+        }
+        self.place_sheet_pins(project, &mut next, map, repose.verb())?;
+        self.map_buses(&mut next, map, |direction| repose.bus(direction))?;
+        let junctions = self.route_junctions(&base);
+        for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
+            if junctions.contains(id) {
+                *point = map(*point)?;
+            }
+        }
+        self.check_entry_attachments(project, &next)?;
+        next.sheet_mut().connectivity = Arc::default();
+        next.named_graph = Arc::default();
+        for (index, wire) in base.wires().iter().enumerate() {
+            // Routes without authored bends are derived from their ends, which already transform.
+            let (true, Some(bends)) = (self.wires.contains(&wire.id()), wire.bends()) else { continue };
+            let mut ends = wire.endpoints().into_iter().map(|end| (project.endpoint_position(end), next.endpoint_position(end)));
+            if !ends.all(|(old, new)| old.zip(new).is_some_and(|(old, new)| map(old).is_ok_and(|old| old == new))) {
+                continue;
+            }
+            let bends = bends.iter().map(|&point| map(point)).collect::<Result<Vec<_>, _>>()?;
+            Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(bends);
+        }
+        // Unselected wires that follow the transformed pins keep the fixed labels they passed.
+        let next = next.kept_anchor_routes_except(project, &self.wires)?;
+        let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
+        // `base` already has the transformed symbols, so their pins land against the original sheet.
+        let transformed = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
+        let next = next.linked_where_moved(project, &transformed, revision, landing)?;
+        self.check_stationary_power_contacts(project, &next, repose.verb())?;
+        next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels, landing)?;
+        next.check_followed_wires(project, &self.wires, landing)?;
+        next.check_followed_crossings(project, &self.wires)?;
+        if !self.sheet_pins.is_empty() {
+            next.review_sheet_pins(project, landing)?;
+        }
+        Ok(next)
+    }
+}
+
+impl Session {
+    /// Validate and publish one group rotation. A group that maps onto itself publishes nothing.
+    pub(crate) fn rotate_items(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let items = Selection::parse_partial(&params["items"]).ok_or_else(|| CommandError::InvalidParams("invalid selection".to_owned()))?;
+        let project = self.open_project()?;
+        let next = items.rotated(project, self.revision(), crate::wire::Landing::from_params(params))?;
+        if group_changed(project, &next) {
+            self.change(next)?;
+        }
+        Ok(())
+    }
+}

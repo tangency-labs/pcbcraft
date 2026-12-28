@@ -270,8 +270,14 @@ takes) across `axis` as one revision-checked undo step. The pivot is the center 
 the selected symbol origins, net-label anchors, wire vertices and bus points, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
+`schematic.rotate_items` turns the same kind of selection a quarter turn
+counterclockwise, as R turns one symbol, about that center snapped to a grid point
+(or to a point half a step off the grid on both axes), so grid points stay on the
+grid. Both take hierarchical labels, which turn or flip their facing, and sheet pins,
+which land back on their sheet outline; both refuse sheet symbols. See
+[hierarchical sheets](schematic/hierarchical-sheets.md).
 `schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,
-`schematic.move_items` and `schematic.mirror_items` add a `net_changes` report of
+`schematic.move_items`, `schematic.rotate_items` and `schematic.mirror_items` add a `net_changes` report of
 the nets they split, join or rename and the persistent net IDs they retire or add, at most
 64 KiB with total counts and a `truncated` flag. `dry_run: true` returns that report without changing the project.
 See [net changes from schematic moves](automation/headless-mcp.md#net-changes-from-schematic-moves).

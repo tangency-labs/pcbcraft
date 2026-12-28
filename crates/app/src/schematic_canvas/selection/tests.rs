@@ -655,3 +655,89 @@ fn a_group_with_a_hierarchical_label_moves_and_deletes() {
     click(&mut h, "Undo");
     assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
+
+/// Two box-selected hierarchical labels turn and mirror as one group: X flips their facing in
+/// place, Y swaps them top to bottom and R turns them about their center, each one undo step.
+/// The ribbon's Move, Rotate, Mirror X and Mirror Y buttons are enabled for the group and do the
+/// same, Move picking up the group's center so a click places it.
+#[test]
+fn box_selected_hierarchical_labels_rotate_and_mirror_from_keys_and_the_ribbon() {
+    use pcbcraft_engine::{
+        hierarchy::ADD_LABEL,
+        schematic::PinOrientation::{Down, Left, Right},
+    };
+    let (mut h, child, out) = label_harness();
+    let app = h.state_mut();
+    let revision = app.session.revision();
+    app.session
+        .apply(ADD_LABEL, &json!({"sheet":child.id(),"name":"OUT B","direction":"output","x_nm":0,"y_nm":6*GRID_NM,"expected_revision":revision}))
+        .unwrap();
+    let second = app.session.project().unwrap().for_sheet(child).unwrap().hierarchical_labels().iter().find(|l| l.name == "OUT B").unwrap().id;
+    show_child(&mut h, child);
+    // A window box around both labels leaves the resistor out.
+    let (from, to) = (point(&h, -4, -8), point(&h, 14, 9));
+    start(&mut h, from, to, PointerButton::Primary, Modifiers::NONE);
+    release(&mut h, to, PointerButton::Primary, Modifiers::NONE);
+    let selection = &h.state().views.active.schematic.selection;
+    assert_eq!((selection.len(), selection.hierarchical_labels.len()), (2, 2));
+    let labels = |h: &Harness<'_, PcbApp>| {
+        let c = h.state().session.project().unwrap().for_sheet(child).unwrap();
+        [out, second].map(|id| {
+            let label = c.hierarchical_labels().iter().find(|label| label.id == id).unwrap();
+            (label.at, label.orientation())
+        })
+    };
+    let at = |x: i64, y: i64| Point { x_nm: x * GRID_NM, y_nm: y * GRID_NM };
+    assert_eq!(labels(&h), [(at(0, 0), Right), (at(0, 6), Right)]);
+    let before = h.state().session.snapshot().unwrap();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    h.hover_at(canvas.left_top() + vec2(40., 40.));
+    h.run();
+    for (key, expected) in [
+        (Key::X, [(at(0, 0), Left), (at(0, 6), Left)]),
+        (Key::Y, [(at(0, 6), Left), (at(0, 0), Left)]),
+        // About the center (0, 3): right of it is up, so a left facing turns down.
+        (Key::R, [(at(3, 3), Down), (at(-3, 3), Down)]),
+    ] {
+        let revision = h.state().session.revision();
+        h.key_press(key);
+        h.run();
+        assert!(h.state().message.is_none(), "{key:?}: {:?}", h.state().message);
+        assert_eq!(h.state().session.revision(), revision + 1, "{key:?}");
+        assert_eq!(labels(&h), expected, "{key:?}");
+        assert_eq!(h.state().views.active.schematic.selection.len(), 2, "{key:?} keeps the selection");
+    }
+
+    crate::tests::click_tab(&mut h, "Capture");
+    for label in
+        ["Move selected object (M)", "Rotate selected object", "Mirror selected symbol left to right (X)", "Mirror selected symbol top to bottom (Y)"]
+    {
+        assert!(!h.get_by_label(label).accesskit_node().is_disabled(), "{label} is enabled for the labels");
+    }
+    for (button, expected) in [
+        ("Rotate selected object", [(at(0, 0), Right), (at(0, 6), Right)]),
+        ("Mirror selected symbol left to right (X)", [(at(0, 0), Left), (at(0, 6), Left)]),
+        ("Mirror selected symbol top to bottom (Y)", [(at(0, 6), Left), (at(0, 0), Left)]),
+    ] {
+        let revision = h.state().session.revision();
+        click(&mut h, button);
+        assert!(h.state().message.is_none(), "{button}: {:?}", h.state().message);
+        assert_eq!(h.state().session.revision(), revision + 1, "{button}");
+        assert_eq!(labels(&h), expected, "{button}");
+    }
+    // Move picks the group up by its center, (0, 3), and a click puts that point down.
+    let revision = h.state().session.revision();
+    click(&mut h, "Move selected object (M)");
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { pickup: true, .. })));
+    let drop = point(&h, 5, 3);
+    h.hover_at(drop);
+    h.run();
+    click_with(&mut h, drop, Modifiers::NONE);
+    assert_eq!(h.state().session.revision(), revision + 1, "{:?}", h.state().message);
+    assert_eq!(labels(&h), [(at(5, 6), Left), (at(5, 0), Left)]);
+    // Seven edits, seven undo steps.
+    for _ in 0..7 {
+        click(&mut h, "Undo");
+    }
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+}

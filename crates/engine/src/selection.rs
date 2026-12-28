@@ -3,7 +3,7 @@
 use crate::{
     CommandError, Project, Session,
     schematic::{
-        GRID_NM, MAX_SYMBOLS, MirrorAxis, Point, WireEndpoint,
+        MAX_SYMBOLS, MirrorAxis, Point, WireEndpoint,
         wiring::{MAX_WIRES, parse_id},
     },
 };
@@ -436,7 +436,7 @@ impl Selection {
     /// as Move Sheet moves one, so wires attached to those pins follow; a sheet that would leave
     /// the schematic bounds refuses the move. Selected hierarchical labels translate as named-net
     /// anchors do. Selected sheet pins slide along their outline as described in
-    /// [`Self::slide_sheet_pins`]. Any invalid item rejects all.
+    /// [`Self::place_sheet_pins`]. Any invalid item rejects all.
     pub fn moved(&self, project: &Project, delta: Point) -> Result<Project, CommandError> {
         self.validate(project)?;
         self.validate_marker_owners(project)?;
@@ -466,7 +466,7 @@ impl Selection {
             }
             next.validate_hierarchy().map_err(CommandError::InvalidParams)?;
         }
-        self.slide_sheet_pins(project, &mut next, delta)?;
+        self.place_sheet_pins(project, &mut next, |point| translated(point, delta), "Moving")?;
         for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
             if self.net_labels.contains(&label.object_id()) {
                 label.at = translated(label.at, delta)?;
@@ -551,14 +551,22 @@ impl Selection {
     }
 
     /// Move each loose selected sheet pin (one whose sheet symbol is not selected) to the grid
-    /// point on its outline nearest its translated position, as a direct pin drag places it
+    /// point on its outline nearest the image of its position under `map` (a translation,
+    /// rotation or reflection of the group), as a direct pin drag places it
     /// ([`Project::sheet_pin_target`]): it slides along its edge, or jumps to another edge when
     /// that edge is nearer, and never lands on a corner. A pin moved straight away from its sheet
     /// therefore stays where it is. Attached wires keep the pin's endpoint and follow it. As in
     /// Move Sheet Pin, the pin becomes an explicit parent pin, and a sheet symbol whose size the
     /// moved pins would change keeps its old size so no other pin moves. Two pins of one symbol
-    /// landing on one point refuse the move.
-    fn slide_sheet_pins(&self, project: &Project, next: &mut Project, delta: Point) -> Result<(), CommandError> {
+    /// landing on one point refuse the edit; `verb` (such as "Moving") starts that refusal. A
+    /// failing `map` refuses it too. `project` is the source of the pins; only `next` changes.
+    fn place_sheet_pins(
+        &self,
+        project: &Project,
+        next: &mut Project,
+        map: impl Fn(Point) -> Result<Point, CommandError>,
+        verb: &str,
+    ) -> Result<(), CommandError> {
         let loose = self.loose_sheet_pins(project);
         if loose.is_empty() {
             return Ok(());
@@ -570,7 +578,7 @@ impl Selection {
             for pin in project.sheet_pins(block) {
                 let mut at = pin.at;
                 if loose.contains(&pin.label.id) {
-                    let target = project.sheet_pin_target(block, translated(pin.at, delta)?).ok_or_else(|| {
+                    let target = project.sheet_pin_target(block, map(pin.at)?).ok_or_else(|| {
                         CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into())
                     })?;
                     if target != pin.at {
@@ -582,7 +590,7 @@ impl Selection {
                 }
                 if !occupied.insert((at.x_nm, at.y_nm)) {
                     return Err(CommandError::InvalidParams(format!(
-                        "Moving would put sheet pin {} on another pin of the same sheet symbol.",
+                        "{verb} would put sheet pin {} on another pin of the same sheet symbol.",
                         pin.label.name
                     )));
                 }
@@ -732,14 +740,15 @@ impl Selection {
     }
 
     /// Twice the group's center along the mirrored coordinate, rounded to a whole grid step with
-    /// ties to an even step. The center spans symbol origins, named-net anchors and selected wire
-    /// vertices, so one symbol keeps its origin as Mirror Symbol does. Doubling keeps an odd span
-    /// exact. A reflected group's doubled center lies as far past the pivot as the original lay
-    /// before it, so a tie on one side is a tie on the other and both round to the same even
-    /// step: a repeated mirror reuses the pivot even for half-grid positions. A lone note
-    /// mirrors about its exact anchor, so the lettering flips sides and the anchor stays put, and
-    /// a lone drawing mirrors about its exact center, so it flips in place even off the grid.
-    /// Selected bus points and both ends of selected entries count toward the center too.
+    /// ties to an even step. The center spans the group's [`Self::pivot_points`]: symbol
+    /// origins, named-net anchors, selected wire vertices, hierarchical labels and loose sheet
+    /// pins among them, so one symbol keeps its origin as Mirror Symbol does. Doubling keeps an
+    /// odd span exact. A reflected group's doubled center lies as far past the pivot as the
+    /// original lay before it, so a tie on one side is a tie on the other and both round to the
+    /// same even step: a repeated mirror reuses the pivot even for half-grid positions. A lone
+    /// note mirrors about its exact anchor, so the lettering flips sides and the anchor stays
+    /// put, and a lone drawing mirrors about its exact center, so it flips in place even off the
+    /// grid.
     fn doubled_pivot(&self, project: &Project, axis: MirrorAxis) -> Result<i64, CommandError> {
         let coordinate = |point: Point| match axis {
             MirrorAxis::Horizontal => point.x_nm,
@@ -752,167 +761,34 @@ impl Selection {
                 .checked_mul(2)
                 .ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()));
         }
-        let symbols = project.symbols().iter().filter(|symbol| self.symbols.contains(&symbol.id())).map(|symbol| symbol.position);
-        let labels = project.net_labels().iter().filter(|label| self.net_labels.contains(&label.object_id())).map(|label| label.at);
-        let routes = project.wires().iter().filter(|wire| self.wires.contains(&wire.id())).flat_map(|wire| project.wire_path(wire));
-        let texts = project.texts().iter().filter(|text| self.texts.contains(&text.object_id())).map(|text| text.at);
-        let graphics =
-            project.graphics().iter().filter(|graphic| self.graphics.contains(&graphic.object_id())).flat_map(|graphic| graphic.shape.points());
-        let buses = project.buses().iter().filter(|bus| self.buses.contains(&bus.object_id())).flat_map(|bus| bus.points.iter().copied());
-        let entries =
-            project.bus_entries().iter().filter(|entry| self.bus_entries.contains(&entry.object_id())).flat_map(|entry| [entry.at, entry.wire_end()]);
-        let (low, high) = symbols
-            .chain(labels)
-            .chain(routes)
-            .chain(texts)
-            .chain(graphics)
-            .chain(buses)
-            .chain(entries)
-            .map(coordinate)
-            .fold(None, |span: Option<(i64, i64)>, value| Some(span.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
-            .ok_or_else(|| CommandError::InvalidParams("mirror needs a selected symbol, wire, named-net anchor, text, drawing or bus".to_owned()))?;
-        let sum = low.checked_add(high).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))?;
+        let sum = Self::doubled_span(&self.pivot_points(project), coordinate)?;
         if self.single_graphic().is_some() {
             return Ok(sum);
         }
-        let (steps, rest) = (sum.div_euclid(GRID_NM), sum.rem_euclid(GRID_NM));
-        let steps = if 2 * rest > GRID_NM || (2 * rest == GRID_NM && steps % 2 != 0) { steps + 1 } else { steps };
-        steps.checked_mul(GRID_NM).ok_or_else(|| CommandError::InvalidParams("mirror exceeds schematic coordinate bounds".to_owned()))
+        repose::round_doubled(sum)
     }
 
-    /// Reflect the group across one screen axis about its grid-snapped center, so grid points
-    /// stay on the grid and the same mirror twice restores it. Symbols compose the reflection with
-    /// their pose as Mirror Symbol does, named-net anchors flip their text direction, selected
-    /// routes whose ends both move with the group reflect their authored bends, and every other
-    /// wire keeps its bends and follows its pins, as attached wires do under Mirror Symbol.
-    /// Keeping those bends makes the mirror its own inverse even when an end stays fixed. An
-    /// unselected wire that passed a fixed label or power pin instead keeps its old route to it,
-    /// as in a move, so the label stays on its net. Selected buses and bus entries reflect
-    /// rigidly, entries flipping their direction.
-    /// Refuse to move a label off a directly contacted pin or a selected route off a power pin outside the selection,
-    /// refuse to leave an unselected net or hierarchical label on another pin of a mirrored symbol,
-    /// and refuse when a wire following its pins would run over a label, power pin or pin of
-    /// another net, or along another net's wire. Sheet symbols, hierarchical labels and sheet
-    /// pins have no group mirror, so a selection holding one is refused.
+    /// Reflect the group across one screen axis about its grid-snapped center
+    /// ([`Self::doubled_pivot`]), so grid points stay on the grid and the same mirror twice
+    /// restores it. Symbols compose the reflection with their pose as Mirror Symbol does,
+    /// named-net anchors flip their text direction, hierarchical labels flip their facing
+    /// across the axis, loose sheet pins land on the outline grid point nearest their reflected
+    /// position, and buses and entries reflect rigidly; wires and refusals follow
+    /// [`Self::reposed`]. Sheet symbols have no mirrored form, so a selection holding one is
+    /// refused.
     pub fn mirrored(&self, project: &Project, axis: MirrorAxis, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         self.validate(project)?;
         if !self.sheets.is_empty() {
             return Err(CommandError::InvalidParams("Sheet symbols cannot be mirrored. Deselect them and mirror the rest.".into()));
         }
-        if !self.hierarchical_labels.is_empty() || !self.sheet_pins.is_empty() {
-            return Err(CommandError::InvalidParams(
-                "Hierarchical labels and sheet pins cannot be mirrored. Deselect them and mirror the rest.".into(),
-            ));
-        }
         self.validate_marker_owners(project)?;
         let doubled = self.doubled_pivot(project, axis)?;
-        let reflect = |point: Point| reflected(point, axis, doubled);
-        let fixed_pins: BTreeSet<_> = if self.net_labels.is_empty() {
-            BTreeSet::new()
-        } else {
-            project
-                .symbols()
-                .iter()
-                .filter(|symbol| !self.symbols.contains(&symbol.id()))
-                .flat_map(|symbol| symbol.pins())
-                .map(|pin| (pin.x_nm, pin.y_nm))
-                .collect()
-        };
-        // A bus label touches no pin, so reflecting it away from one disconnects nothing.
-        for label in project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id())) {
-            if fixed_pins.contains(&(label.at.x_nm, label.at.y_nm)) && reflect(label.at)? != label.at {
-                return Err(CommandError::InvalidParams(format!(
-                    "Mirroring would disconnect label {} from an unselected pin. Select the symbol too.",
-                    label.name
-                )));
-            }
-        }
-        let mut poses = Vec::new();
-        for (index, symbol) in project.symbols().iter().enumerate() {
-            if self.symbols.contains(&symbol.id()) {
-                let (rotation, mirrored) = crate::schematic::mirror_pose(symbol.rotation, symbol.mirrored, axis);
-                poses.push((index, reflect(symbol.position)?, rotation, mirrored));
-            }
-        }
-        // Symbols take the Mirror Symbol pose path, so offset naming terminals keep their contacts.
-        let junctions = self.route_junctions(project);
-        // A bent route whose endpoints reflect with the group keeps its implicit contacts.
-        // Capturing those contacts would split the route before its bends can be reflected.
-        let reflected_routes = project
-            .wires()
-            .iter()
-            .filter(|wire| self.wires.contains(&wire.id()) && wire.bends().is_some())
-            .filter(|wire| {
-                wire.endpoints().into_iter().all(|end| {
-                    let moves = match end {
-                        WireEndpoint::Terminal(pin) => self.symbols.contains(&crate::schematic::symbol_id(pin.symbol)),
-                        WireEndpoint::NetLabel(id) => self.net_labels.contains(&format!("net-label-{id}")),
-                        WireEndpoint::Junction(id) => junctions.contains(&id),
-                        _ => false,
-                    };
-                    moves || project.endpoint_position(end).is_some_and(|at| reflect(at).ok() == Some(at))
-                })
-            })
-            .map(|wire| wire.ordinal())
-            .collect();
-        let base = project.retained_symbol_poses(&poses, revision, &reflected_routes)?;
-        let mut next = base.clone();
-        for label in Arc::make_mut(&mut next.sheet_mut().net_labels) {
-            if self.net_labels.contains(&label.object_id()) {
-                label.at = reflect(label.at)?;
-                label.rotation = match axis {
-                    MirrorAxis::Horizontal => (540 - label.rotation % 360) % 360,
-                    MirrorAxis::Vertical => (360 - label.rotation % 360) % 360,
-                };
-            }
-        }
-        for text in Arc::make_mut(&mut next.sheet_mut().texts) {
-            if self.texts.contains(&text.object_id()) {
-                *text = text.mirrored(reflect(text.at)?, axis);
-                text.validate().map_err(CommandError::InvalidParams)?;
-            }
-        }
-        for graphic in Arc::make_mut(&mut next.sheet_mut().graphics) {
-            if self.graphics.contains(&graphic.object_id()) {
-                graphic.shape = graphic.shape.mapped(reflect)?;
-                graphic.validate().map_err(CommandError::InvalidParams)?;
-            }
-        }
-        self.map_buses(&mut next, reflect, |direction| direction.mirrored(axis))?;
-        let junctions = self.route_junctions(&base);
-        for (id, point) in Arc::make_mut(&mut next.sheet_mut().junctions) {
-            if junctions.contains(id) {
-                *point = reflect(*point)?;
-            }
-        }
-        self.check_entry_attachments(project, &next)?;
-        next.sheet_mut().connectivity = Arc::default();
-        next.named_graph = Arc::default();
-        for (index, wire) in base.wires().iter().enumerate() {
-            // Routes without authored bends are derived from their ends, which already reflect.
-            let (true, Some(bends)) = (self.wires.contains(&wire.id()), wire.bends()) else { continue };
-            let mut ends = wire.endpoints().into_iter().map(|end| (project.endpoint_position(end), next.endpoint_position(end)));
-            if !ends.all(|(old, new)| old.zip(new).is_some_and(|(old, new)| reflect(old).is_ok_and(|old| old == new))) {
-                continue;
-            }
-            let bends = bends.iter().map(|&point| reflect(point)).collect::<Result<Vec<_>, _>>()?;
-            Arc::make_mut(&mut next.sheet_mut().wires)[index].bends = Some(bends);
-        }
-        // Unselected wires that follow the reflected pins keep the fixed labels they passed.
-        let next = next.kept_anchor_routes_except(project, &self.wires)?;
-        let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
-        // `base` already has the reflected symbols, so their pins land against the original sheet.
-        let reflected = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
-        let next = next.linked_where_moved(project, &reflected, revision, landing)?;
-        self.check_stationary_power_contacts(project, &next)?;
-        next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels, landing)?;
-        next.check_followed_wires(project, &self.wires, landing)?;
-        next.check_followed_crossings(project, &self.wires)?;
-        Ok(next)
+        self.reposed(project, repose::Repose::Mirror { axis, doubled }, revision, landing)
     }
 
-    /// Refuse a mirror that removes an unselected naming pin's direct contact with a selected wire.
-    fn check_stationary_power_contacts(&self, before: &Project, after: &Project) -> Result<(), CommandError> {
+    /// Refuse a rotate or mirror that removes an unselected naming pin's direct contact with a
+    /// selected wire; `verb` (such as "Mirroring") starts the refusal.
+    fn check_stationary_power_contacts(&self, before: &Project, after: &Project, verb: &str) -> Result<(), CommandError> {
         if self.wires.is_empty() {
             return Ok(());
         }
@@ -932,7 +808,7 @@ impl Selection {
                     && new_path.as_ref().is_none_or(|path| !crate::wire::path_contains_point(path, *at))
                 {
                     return Err(CommandError::InvalidParams(format!(
-                        "Mirroring would disconnect a selected wire from an unselected {name} power pin. Select the power symbol too."
+                        "{verb} would disconnect a selected wire from an unselected {name} power pin. Select the power symbol too."
                     )));
                 }
             }
@@ -1100,6 +976,8 @@ impl Session {
         Ok(())
     }
 }
+
+mod repose;
 
 #[cfg(test)]
 mod tests;

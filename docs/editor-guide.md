@@ -985,9 +985,14 @@ nearest where the group takes it, as a pin drag does, and stays on the outline;
 **Delete** keeps it, since it belongs to its child label. A selected hierarchical
 label moves like a net label, and **Delete** removes it with its pin on the parent
 sheet, as **Delete Hierarchical Label** does; see
-[hierarchical sheets](schematic/hierarchical-sheets.md). Mirroring and **Move to
-New Sheet** refuse a selection that holds a sheet symbol, hierarchical label or
-sheet pin. **Esc** cancels a drag or clears selection, and a stationary right-click
+[hierarchical sheets](schematic/hierarchical-sheets.md). **R** turns the group a
+quarter turn counterclockwise and **X** or **Y** mirrors it, each about the group's
+grid-snapped center as one undo step; the ribbon's **Move**, **Rotate**, **Mirror X**
+and **Mirror Y** buttons do the same for a selection of two or more items. Labels
+turn or flip their facing with the group, and pins land back on their sheet outline,
+as in a move. Rotating and mirroring refuse a selection that holds a sheet symbol,
+and **Move to New Sheet** refuses one that holds a sheet symbol, hierarchical label
+or sheet pin. **Esc** cancels a drag or clears selection, and a stationary right-click
 still opens the context menu. Selection alone does not modify the project.
 
 Scroll to zoom or drag with the middle mouse button to pan. Use **Fit** to bring

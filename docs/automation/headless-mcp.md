@@ -1081,8 +1081,8 @@ editor contracts; headless project sessions do not host authoring documents.
 
 ### Net changes from schematic moves
 
-`schematic.move_items`, `schematic.mirror_items`, `schematic.move_symbol`,
-`schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
+`schematic.move_items`, `schematic.rotate_items`, `schematic.mirror_items`,
+`schematic.move_symbol`, `schematic.rotate_symbol` and `schematic.mirror_symbol` add `net_changes` to their
 result, also with `inspect: false`. A move keeps its connections by default, but
 some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
 label moved that way leaves its net, and a symbol moved onto another pin joins that
@@ -1131,7 +1131,8 @@ stay unchanged. A dry run allocates IDs only for its plan, so an `added` ID (and
 `successors` entry naming it) differs from the one the edit later allocates. The
 live editor answers the same report.
 
-In `items` for `schematic.move_items` and `schematic.mirror_items`, every list is
+In `items` for `schematic.move_items`, `schematic.rotate_items` and
+`schematic.mirror_items`, every list is
 optional and defaults to empty, so `{"net_labels": ["net-label-4"]}` moves one label.
 Other commands that take `items` still require `symbols` and `wires`.
 

@@ -3315,6 +3315,9 @@ const JOIN_NETS: Param = Param {
 pub const MOVE_ITEMS: &str = "schematic.move_items";
 /// Reflect a group about its grid-snapped center as one revision and undo step.
 pub const MIRROR_ITEMS: &str = "schematic.mirror_items";
+/// Turn a group a quarter turn counterclockwise about its grid-snapped center as one revision
+/// and undo step.
+pub const ROTATE_ITEMS: &str = "schematic.rotate_items";
 /// Delete a group and its incident connections as one revision and undo step.
 pub const DELETE_ITEMS: &str = "schematic.delete_items";
 /// Delete-time choice shared by Delete Symbol and Delete Selected Items. The editor passes the
@@ -5052,8 +5055,14 @@ const CATALOG: &[Command] = &[
     Command {
         id: MIRROR_ITEMS,
         title: "Mirror Selected Items",
-        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors, wire routes, buses and bus entries about the selection center and snaps the axis so grid points stay on the grid. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
+        summary: "Mirror the selection across a horizontal or vertical axis. Reflects symbols, named-net anchors, wire routes, buses, bus entries and hierarchical labels with their facing about the selection center and snaps the axis so grid points stay on the grid; selected sheet pins land on the nearest grid point of their sheet outline. Sheet symbols are refused. Symbols compose the reflection with their rotation; attached wires follow their pins. Nets the mirror splits, joins or renames are reported. One undoable edit.",
         params: &[TRANSFORMED_ITEMS, MIRROR_AXIS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
+    },
+    Command {
+        id: ROTATE_ITEMS,
+        title: "Rotate Selected Items",
+        summary: "Turn the selection a quarter turn counterclockwise about its center, snapped so grid points stay on the grid, as R turns one symbol. Turns symbols, named-net anchors, notes, drawings, wire routes, buses, bus entries and hierarchical labels with their facing; selected sheet pins land on the nearest grid point of their sheet outline. Sheet symbols are refused. Attached wires follow their pins. Nets the rotation splits, joins or renames are reported. One undoable edit.",
+        params: &[TRANSFORMED_ITEMS, EXPECTED_REVISION, CONNECT_TOUCHING_PINS, JOIN_NETS, SCHEMATIC_MOVE_DRY_RUN],
     },
     Command {
         id: schematic::replace_text::REPLACE_TEXT,
@@ -10714,6 +10723,7 @@ impl Session {
             | HEAL_WIRES
             | MOVE_ITEMS
             | MIRROR_ITEMS
+            | ROTATE_ITEMS
             | clipboard::blocks::CAPTURE
             | clipboard::blocks::INSERT
             | schematic::align::ALIGN_SYMBOLS
@@ -12671,6 +12681,7 @@ impl Session {
                 | HEAL_WIRES
                 | MOVE_ITEMS
                 | MIRROR_ITEMS
+                | ROTATE_ITEMS
                 | schematic::align::ALIGN_SYMBOLS
                 | schematic::align::DISTRIBUTE_SYMBOLS
                 | DELETE_ITEMS
@@ -12953,6 +12964,7 @@ impl Session {
             }
             MOVE_ITEMS => self.move_items(params)?,
             MIRROR_ITEMS => self.mirror_items(params)?,
+            ROTATE_ITEMS => self.rotate_items(params)?,
             schematic::align::ALIGN_SYMBOLS | schematic::align::DISTRIBUTE_SYMBOLS => self.arrange_symbols(id, params)?,
             DELETE_ITEMS => self.delete_items(params)?,
             ROTATE_SYMBOL => self.rotate_symbol(params)?,

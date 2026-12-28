@@ -453,6 +453,10 @@ impl Action {
                         || (self == Self::Move && app.views.active.schematic.selection.single_sheet().is_some())
                         || (self == Self::Move && app.views.active.schematic.selection.single_hierarchical_label().is_some())
                         || (self == Self::Move && app.views.active.schematic.selection.single_sheet_pin().is_some())
+                        // A group moves as M moves it; it turns unless it holds a sheet symbol,
+                        // which has no turned form.
+                        || (app.views.active.schematic.selection.len() > 1
+                            && (self == Self::Move || app.views.active.schematic.selection.sheets.is_empty()))
                         || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
@@ -461,11 +465,9 @@ impl Action {
                     && (app.views.active.schematic.selection.single_symbol().is_some()
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
-                        // Sheet symbols, hierarchical labels and sheet pins have no group mirror.
-                        || (app.views.active.schematic.selection.len() > 1
-                            && app.views.active.schematic.selection.sheets.is_empty()
-                            && app.views.active.schematic.selection.hierarchical_labels.is_empty()
-                            && app.views.active.schematic.selection.sheet_pins.is_empty())
+                        // Sheet symbols have no mirrored form; hierarchical labels and sheet pins
+                        // mirror with the group.
+                        || (app.views.active.schematic.selection.len() > 1 && app.views.active.schematic.selection.sheets.is_empty())
                         || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_))))
             }
             Self::Delete => {
@@ -675,7 +677,14 @@ impl PcbApp {
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),
             Action::Move | Action::Rotate => {
-                if action == Action::Rotate
+                // A multi-item selection moves or turns as one group, as M and R do on the canvas.
+                if self.views.active.schematic.selection.len() > 1 {
+                    if action == Action::Move {
+                        self.begin_group_move();
+                    } else {
+                        self.rotate_selected();
+                    }
+                } else if action == Action::Rotate
                     && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus()
                 {
                     self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);

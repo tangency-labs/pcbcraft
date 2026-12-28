@@ -1,11 +1,12 @@
-//! Hierarchical labels and sheet pins in the shared selection (#2123): group moves, deletes,
-//! copies and refusals.
+//! Hierarchical labels and sheet pins in the shared selection (#2123): group moves, rotations,
+//! mirrors, deletes, copies and refusals.
 
 use super::*;
 use crate::{
-    SheetTarget,
+    MIRROR_ITEMS, ROTATE_ITEMS, SheetTarget,
     clipboard::{COPY, CUT, Fragment},
-    hierarchy::{ADD_LABEL, CREATE_CHILD},
+    hierarchy::{ADD_LABEL, CREATE_CHILD, PinEdge},
+    schematic::PinOrientation,
 };
 
 const G: i64 = GRID_NM;
@@ -208,10 +209,10 @@ fn deleting_keeps_sheet_pins_and_refuses_them_alone() {
     assert!(p.endpoint_position(WireEndpoint::SheetPin(f.out)).is_some());
 }
 
-/// Copy takes a selected hierarchical label as naming it in `objects` does; Copy and Cut refuse
-/// a sheet pin without its sheet, and Mirror and Split Sheet refuse both kinds.
+/// Copy takes a selected hierarchical label as naming it in `objects` does, and Copy and Cut
+/// refuse a sheet pin without its sheet.
 #[test]
-fn copy_takes_labels_and_loose_pins_and_mirrors_refuse() {
+fn copy_takes_labels_and_refuses_loose_pins() {
     let mut f = fixture();
     let copied = f.s.execute(COPY, &json!({"sheet":f.child.id(),"items":f.label_items(),"expected_revision":f.s.revision()})).unwrap();
     let fragment = Fragment::from_text(copied["clipboard"].as_str().unwrap()).unwrap();
@@ -226,10 +227,6 @@ fn copy_takes_labels_and_loose_pins_and_mirrors_refuse() {
     with_sheet.sheets.insert(f.block.clone());
     let copied = f.s.execute(COPY, &json!({"sheet":f.parent.id(),"items":with_sheet,"expected_revision":f.s.revision()})).unwrap();
     assert_eq!(Fragment::from_text(copied["clipboard"].as_str().unwrap()).unwrap().hierarchy_counts().0, 1);
-    let mirror = json!({"sheet":f.child.id(),"items":f.label_items(),"axis":"horizontal","expected_revision":f.s.revision()});
-    assert!(f.s.apply(crate::MIRROR_ITEMS, &mirror).is_err());
-    let mirror = json!({"sheet":f.parent.id(),"items":f.pin_items(true),"axis":"horizontal","expected_revision":f.s.revision()});
-    assert!(f.s.apply(crate::MIRROR_ITEMS, &mirror).is_err());
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
 }
 
@@ -255,5 +252,155 @@ fn hierarchy_lists_parse_strictly_and_foreign_ids_refuse() {
     assert!(f.s.apply(MOVE_ITEMS, &params).is_err());
     let params = json!({"sheet":f.child.id(),"items":f.pin_items(false),"dx_nm":G,"dy_nm":0,"expected_revision":f.s.revision()});
     assert!(f.s.apply(MOVE_ITEMS, &params).is_err());
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+impl Fixture {
+    /// The child's `IN` label ID.
+    fn input(&self) -> u64 {
+        self.child().hierarchical_labels().iter().find(|label| label.name == "IN").unwrap().id
+    }
+
+    /// Both child labels, the child resistor and the wire from `OUT` to it.
+    fn child_group(&self) -> Selection {
+        let c = self.child();
+        let mut items = self.label_items();
+        items.hierarchical_labels.insert(format!("label-{}", self.input()));
+        items.wires = c.wires().iter().map(|wire| wire.id()).collect();
+        items
+    }
+
+    /// Each child label's anchor and facing, `OUT` first.
+    fn labels(&self) -> [(Point, PinOrientation); 2] {
+        let c = self.child();
+        [self.out, self.input()].map(|id| {
+            let label = c.hierarchical_labels().iter().find(|label| label.id == id).unwrap();
+            (label.at, label.orientation())
+        })
+    }
+
+    /// Each parent pin's position and edge, `OUT` first.
+    fn pins(&self) -> [(Point, PinEdge); 2] {
+        let (p, input) = (self.parent(), self.input());
+        let block = &p.sheet_symbols()[0];
+        [self.out, input].map(|id| {
+            let pin = p.sheet_pins(block).find(|pin| pin.label.id == id).unwrap();
+            (pin.at, pin.edge)
+        })
+    }
+
+    fn transform(&mut self, sheet: SheetTarget, command: &str, items: &Selection, axis: Option<&str>) -> Result<u64, CommandError> {
+        let mut params = json!({"sheet":sheet.id(),"items":items,"expected_revision":self.s.revision()});
+        if let Some(axis) = axis {
+            params["axis"] = json!(axis);
+        }
+        self.s.apply(command, &params)
+    }
+}
+
+fn at(x: i64, y: i64) -> Point {
+    Point { x_nm: x * G, y_nm: y * G }
+}
+
+/// R on a group with both child labels turns their anchors a quarter turn counterclockwise about
+/// the group's center, (10, 5) grid, as it turns the resistor, and turns their facing with
+/// them; the wire follows the label. It is one undo step, and four turns restore every anchor.
+#[test]
+fn group_rotate_turns_hierarchical_labels_and_their_facing() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let revision = f.s.revision();
+    let (child, items) = (f.child, f.child_group());
+    assert_eq!(f.labels(), [(at(0, 0), PinOrientation::Right), (at(0, 10), PinOrientation::Left)]);
+    f.transform(child, ROTATE_ITEMS, &items, None).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    assert_eq!(f.labels(), [(at(5, 15), PinOrientation::Up), (at(15, 15), PinOrientation::Down)]);
+    let c = f.child();
+    assert_eq!((c.symbols()[0].position, c.symbols()[0].turns()), (at(5, -5), 1));
+    let wire = c.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))).unwrap();
+    assert_eq!(c.wire_path(wire).first(), Some(&at(5, 15)));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    for _ in 0..4 {
+        f.transform(child, ROTATE_ITEMS, &items, None).unwrap();
+    }
+    assert_eq!(f.labels(), [(at(0, 0), PinOrientation::Right), (at(0, 10), PinOrientation::Left)]);
+    assert_eq!(f.child().symbols()[0].position, at(20, 0));
+}
+
+/// X reflects the child labels about the group's center line and swaps left and right facings;
+/// Y swaps their places top to bottom and keeps a left or right facing, storing none that did
+/// not change. Each is one undo step.
+#[test]
+fn group_mirror_reflects_hierarchical_labels_and_their_facing() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let (child, items) = (f.child, f.child_group());
+    let revision = f.s.revision();
+    f.transform(child, MIRROR_ITEMS, &items, Some("horizontal")).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    assert_eq!(f.labels(), [(at(20, 0), PinOrientation::Left), (at(20, 10), PinOrientation::Right)]);
+    assert!(f.child().symbols()[0].is_mirrored());
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    f.transform(child, MIRROR_ITEMS, &items, Some("vertical")).unwrap();
+    assert_eq!(f.labels(), [(at(0, 10), PinOrientation::Right), (at(0, 0), PinOrientation::Left)]);
+    assert!(f.child().hierarchical_labels().iter().all(|label| label.orientation.is_none()));
+    let c = f.child();
+    let wire = c.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))).unwrap();
+    assert_eq!(c.wire_path(wire).first(), Some(&at(0, 10)));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
+/// Two loose sheet pins turn about their center, (8, 4) grid, and land on the nearest outline
+/// grid points: `OUT` on the top edge and `IN` on the bottom edge, where they face. Mirroring
+/// them across X swaps their edges. Each is one undo step and the sheet stays put.
+#[test]
+fn group_rotate_and_mirror_project_loose_sheet_pins_onto_their_outline() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let (parent, input) = (f.parent, f.input());
+    let mut items = f.pin_items(false);
+    items.sheet_pins.insert(format!("label-{input}"));
+    assert_eq!(f.pins(), [(at(16, 4), PinEdge::Right), (at(0, 4), PinEdge::Left)]);
+    let revision = f.s.revision();
+    f.transform(parent, ROTATE_ITEMS, &items, None).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    assert_eq!(f.pins(), [(at(8, 0), PinEdge::Top), (at(8, 10), PinEdge::Bottom)]);
+    assert_eq!(f.parent().sheet_symbols()[0].at, at(0, 0));
+    let p = f.parent();
+    let wire = p.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::SheetPin(f.out))).unwrap();
+    assert_eq!(p.wire_path(wire).first(), Some(&at(8, 0)));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    // Without the wire on `OUT`, which would then run over `IN`, X swaps the two edges.
+    let wire = f.parent().wires()[0].id();
+    f.s.apply(crate::DELETE_WIRE, &json!({"sheet":parent.id(),"wire":wire,"expected_revision":f.s.revision()})).unwrap();
+    let revision = f.s.revision();
+    f.transform(parent, MIRROR_ITEMS, &items, Some("horizontal")).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    assert_eq!(f.pins(), [(at(0, 4), PinEdge::Left), (at(16, 4), PinEdge::Right)]);
+}
+
+/// A rotate or mirror that lands a loose pin on another pin of its sheet is refused, and so is
+/// one holding a sheet symbol; neither changes the project.
+#[test]
+fn group_rotate_and_mirror_refuse_stacked_pins_and_sheet_symbols() {
+    let mut f = fixture();
+    let parent = f.parent;
+    f.s.apply(PLACE_SYMBOL, &json!({"sheet":parent.id(),"definition":"resistor","x_nm":0,"y_nm":20*G,"expected_revision":f.s.revision()})).unwrap();
+    let before = f.s.snapshot().unwrap();
+    // The group spans x 0 to 16 grid, so `OUT` reflects onto `IN` on the left edge.
+    let mut items = f.pin_items(false);
+    items.symbols.insert(f.parent().symbols().iter().find(|symbol| symbol.position == at(0, 20)).unwrap().id());
+    let error = f.transform(parent, MIRROR_ITEMS, &items, Some("horizontal")).unwrap_err();
+    assert!(error.to_string().contains("Mirroring would put sheet pin IN on another pin"), "{error}");
+    let mut items = f.pin_items(true);
+    items.sheets.insert(f.block.clone());
+    let error = f.transform(parent, ROTATE_ITEMS, &items, None).unwrap_err();
+    assert!(error.to_string().contains("cannot be rotated"), "{error}");
+    let error = f.transform(parent, MIRROR_ITEMS, &items, Some("vertical")).unwrap_err();
+    assert!(error.to_string().contains("cannot be mirrored"), "{error}");
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
 }

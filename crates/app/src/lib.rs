@@ -1758,6 +1758,34 @@ impl PcbApp {
         }
     }
 
+    /// Turn a multi-item selection a quarter turn counterclockwise about its center as one
+    /// revision-checked `schematic.rotate_items`, as R turns one symbol. A selection of one item
+    /// or none changes nothing here; a refusal shows in status and keeps the selection.
+    fn rotate_selected(&mut self) {
+        if self.views.active.workspace != Workspace::Schematic || self.views.active.schematic.selection.len() < 2 {
+            return;
+        }
+        self.run(pcbcraft_engine::ROTATE_ITEMS, &json!({"items":self.views.active.schematic.selection,"expected_revision":self.session.revision()}));
+    }
+
+    /// Pick up a multi-item selection for a group move from outside the canvas, as the ribbon's
+    /// Move does: the group's grid-snapped center follows the pointer once it is over the canvas
+    /// and a click places it, cutting contacts outside the selection as M does. Nothing starts
+    /// without an editable schematic view, or when the category filters exclude part of the
+    /// selection, as M declines then too.
+    fn begin_group_move(&mut self) {
+        let (Some(source), Some(project)) = (self.views.active.input(&self.session), self.views.active.snapshot(&self.session)) else {
+            return;
+        };
+        let mut items = self.views.active.schematic.selection.clone();
+        self.views.active.filters.retain(&mut items, Some(&*project));
+        if items.len() < 2 || items != self.views.active.schematic.selection {
+            return;
+        }
+        let Some(origin) = items.grid_center(&project) else { return };
+        self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
+    }
+
     /// Delete the selected segment, or the complete item selection when there is no segment.
     /// Both paths use revision-checked shared commands; failures retain the valid selection.
     fn delete_selection(&mut self) {
@@ -3104,6 +3132,15 @@ impl PcbApp {
                             self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
                         }
                     }
+                    // R on a group turns it about its center; a lone item keeps its own path.
+                    let rotating =
+                        if rotating && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1
+                        {
+                            self.rotate_selected();
+                            false
+                        } else {
+                            rotating
+                        };
                     // X/Y on a group or a lone drawing mirror it about its center; a lone symbol
                     // keeps the hover path.
                     let mirroring = match mirroring {

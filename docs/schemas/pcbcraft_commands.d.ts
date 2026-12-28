@@ -7157,6 +7157,34 @@ export interface CommandSignatures {
     "x_nm": number;
     "y_nm": number;
   }): unknown;
+  "schematic.rotate_items"(options: {
+    "connect_pins"?: boolean;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "items": {
+      "bus_entries"?: Array<string>;
+      "buses"?: Array<string>;
+      "graphics"?: Array<string>;
+      "hierarchical_labels"?: Array<string>;
+      "net_labels"?: Array<string>;
+      "no_connects"?: Array<({
+        "junction"?: never;
+        "part": string;
+        "terminal": string;
+      } | {
+        "junction": string;
+        "part"?: never;
+        "terminal"?: never;
+      })>;
+      "sheet_pins"?: Array<string>;
+      "sheets"?: Array<string>;
+      "symbols"?: Array<string>;
+      "texts"?: Array<string>;
+      "wires"?: Array<string>;
+    };
+    "join_nets"?: boolean;
+    "sheet"?: string;
+  }): unknown;
   "schematic.rotate_symbol"(options: {
     "connect_pins"?: boolean;
     "dry_run"?: boolean;

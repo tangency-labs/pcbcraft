@@ -85,7 +85,10 @@ pins follow; it is one `schematic.move_items` undo step, whose `items.sheets` li
 were, as for symbol pins. **Delete** on such a selection runs `schematic.delete_items`,
 which removes each listed sheet as **Remove Sheet Symbol** does. A drag on a selected
 sheet's corner or pin still resizes that sheet or moves that pin alone.
-`schematic.mirror_items` and the split-sheet commands refuse a selection with sheets.
+A sheet symbol has no turned or mirrored form, so **R**, **X** and **Y** on such a
+selection, the ribbon's **Rotate** and **Mirror** buttons (disabled for it),
+`schematic.rotate_items`, `schematic.mirror_items` and the split-sheet commands refuse a
+selection with sheets.
 
 Hierarchical labels on a child sheet and sheet pins on a parent sheet join the same
 selection. A Window box selects a label or pin whose marker and name are wholly inside
@@ -94,7 +97,8 @@ one; a label or pin picked alone by a plain click joins the next Shift or Ctrl c
 or box. Labels follow the **Labels** selection filter and pins the **Sheets** filter.
 A box that selects a sheet symbol takes its pins with it rather than listing them,
 and **Select All** lists labels but not pins. `schematic.move_items`,
-`schematic.delete_items` and `view.select` take them as `items.hierarchical_labels`
+`schematic.rotate_items`, `schematic.mirror_items`, `schematic.delete_items` and
+`view.select` take them as `items.hierarchical_labels`
 and `items.sheet_pins`, both lists of `label-N` IDs (a pin is addressed by its child
 label's ID).
 
@@ -112,10 +116,24 @@ label's ID).
   pin is never deleted on its own, because it is its child label; the rest of the
   group is deleted and the pin stays, and a selection of nothing but pins is
   refused.
-- **Copy, Cut and Mirror.** `schematic.copy` and `schematic.cut` take selected
+- **Rotate and Mirror.** With two or more items selected, **R** turns the group a
+  quarter turn counterclockwise and **X** or **Y** mirrors it left to right or top to
+  bottom, as `schematic.rotate_items` and `schematic.mirror_items`; the ribbon's
+  **Move**, **Rotate**, **Mirror X** and **Mirror Y** buttons act on the same group, and
+  each edit is one undo step. The pivot is the group's center snapped as for
+  symbols, so grid points stay on the grid. A label's anchor turns or reflects about
+  that center, its wires follow, and its facing turns with it (right, up, left, down)
+  or flips across the mirror line; a facing along the mirror line is kept. A pin
+  turns or reflects about the center and then lands on the grid point of its sheet
+  outline nearest that position, as in a group move, so it may change edge and then
+  faces the new edge. A rotate or mirror that puts two pins of one sheet on the same
+  point is refused, and so is one that lands a pin on another net unless `join_nets`
+  is true. A group holding a sheet symbol is refused, since a sheet has no turned or
+  mirrored form.
+- **Copy and Cut.** `schematic.copy` and `schematic.cut` take selected
   labels as if listed in `objects`. They refuse a sheet pin unless its sheet symbol is
-  selected too, and then the pin travels with the sheet. `schematic.mirror_items`
-  and the split-sheet commands refuse a selection with labels or pins.
+  selected too, and then the pin travels with the sheet. The split-sheet commands
+  refuse a selection with labels or pins.
 
 Moving or resizing a sheet symbol, or moving one of its pins, asks before a pin joins
 another net, as [moving a part does](../editor-guide.md#wires): a pin that lands on a net label
