@@ -500,7 +500,8 @@ impl Panel {
         }
         Some(if collapsed {
             let header = super::card_header_height();
-            self.collapsed_height.unwrap_or(header).clamp(header, (canvas.height() * 0.4).max(header)) + 2. * FLOATING_GAP
+            // A wrapped summary has no scroll area. Reserve its measured height, even on short canvases.
+            (self.collapsed_height.unwrap_or(header).max(header) + 2. * FLOATING_GAP).min(canvas.height().max(0.))
         } else {
             self.lower_height.unwrap_or(320.).min(canvas.height() * 0.6)
         })
@@ -736,6 +737,7 @@ impl Panel {
         let body_height = body_height.min((bounds.bottom() - at.y - margins.y - FLOATING_HEADER - Tokens::get().space_8).max(0.0));
         let t = Tokens::get();
         let scope = format!("panel:{title}");
+        let collapsed_strip = self.lower && collapsed && !floating;
         let shown = egui::Area::new(id)
             .enabled(ui.is_enabled())
             .order(egui::Order::Middle)
@@ -744,6 +746,11 @@ impl Panel {
             .constrain(false)
             .fade_in(false)
             .show(ui.ctx(), |ui| {
+                // Measure the whole summary, but keep its paint inside this frame's reservation
+                // until relayout catches up with a new summary or a change in wrapping.
+                if collapsed_strip {
+                    ui.shrink_clip_rect(area);
+                }
                 if !collapsed {
                     ui.set_max_height(height);
                 }
@@ -929,7 +936,8 @@ impl Panel {
         if close {
             self.cancel_drag();
         }
-        (shown.response.rect, shown.inner, close)
+        let rect = if collapsed_strip { shown.response.rect.intersect(area) } else { shown.response.rect };
+        (rect, shown.inner, close)
     }
 }
 
@@ -1250,6 +1258,47 @@ mod tests {
         let (reset_rect, _) = step(&mut panel, Vec::new());
         assert_eq!(panel.lower_height, None);
         assert!((reset_rect.height() - 320.).abs() <= 1., "expected lower strip to return to default height: {reset_rect:?}");
+    }
+
+    /// A wrapped summary can exceed 40% of a short pane. It must not cover the board above
+    /// the reserved strip or paint into the next pane while its new height is being measured.
+    #[test]
+    fn responsive_collapsed_summary_stays_in_short_lower_strip() {
+        for style in [PanelStyle::Compact, PanelStyle::Floating] {
+            let ctx = egui::Context::default();
+            crate::install(&ctx);
+            let mut panel = Panel::new(Position::Right);
+            let id = Id::unique("short");
+            let summary = ["Check canceled · Not passed · incomplete · 0 matches · 15 total · 12 errors · 3 warnings".to_owned()];
+            for width in [600., 240.] {
+                let canvas = Rect::from_min_size(pos2(40., 80.), vec2(width, 160.));
+                let mut visible = false;
+                for _ in 0..3 {
+                    let mut strip = canvas;
+                    let mut rect = Rect::NOTHING;
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        style.publish(ui.ctx());
+                        strip.min.y = canvas.bottom() - panel.lower_strip(canvas, 344., true).unwrap();
+                        rect = panel.show_responsive(ui, id, "DRC", canvas, canvas, true, 344., "collapse", None, &summary, |_| {}).0;
+                    });
+                    output.textures_delta.clear();
+                    assert!(rect.is_positive() && strip.contains_rect(rect), "{style:?}: {rect:?} outside {strip:?}");
+                    visible = false;
+                    for clipped in &output.shapes {
+                        if let egui::Shape::Text(text) = &clipped.shape
+                            && text.galley.text() == summary[0]
+                        {
+                            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                            assert!(strip.contains_rect(bounds.intersect(clipped.clip_rect)));
+                            visible = !text.galley.elided && clipped.clip_rect.contains_rect(bounds) && rect.contains_rect(bounds);
+                        }
+                    }
+                }
+                assert!(visible, "{style:?}: missing settled summary at {width}");
+                assert!(panel.lower_strip(canvas, 344., true).unwrap() >= panel.collapsed_height.unwrap() + 2. * FLOATING_GAP);
+            }
+            assert!(panel.collapsed_height.unwrap() > 160. * 0.4);
+        }
     }
 
     #[test]
