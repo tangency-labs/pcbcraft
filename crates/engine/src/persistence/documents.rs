@@ -807,7 +807,7 @@ struct ProjectDocument {
     /// Project/75 and later: true when the Simulation setup document exists, otherwise omitted.
     #[serde(default, deserialize_with = "present")]
     simulation_setup: Option<bool>,
-    /// Project/86 only, which requires a nonempty list: saved print sets.
+    /// Project/90 only, which requires a nonempty list: saved print sets.
     #[serde(default, deserialize_with = "crate::board::print_set::stored_print_sets")]
     print_sets: Option<Vec<crate::board::print_set::PrintSet>>,
     sheets: Vec<SheetReference>,
