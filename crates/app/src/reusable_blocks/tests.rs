@@ -559,6 +559,53 @@ fn block_dialog_automation_cancels_before_ready_result() {
     }
 }
 
+/// An issued Cancel must still hold a ready insertion if the deadline expires between
+/// raw input injection and the paint pass that delivers it.
+#[test]
+fn block_dialog_issued_cancel_holds_across_deadline_boundary() {
+    use crate::ui_automation::test_command;
+    use pcbcraft_engine::clipboard::blocks::CAPTURE;
+
+    for escape in [false, true] {
+        let mut h = harness_with_snapshot(colliding_destination_snapshot("Issued cancel deadline"));
+        let ctx = h.ctx.clone();
+        let view = h.state().views.active.id();
+        let sheet = h.state().session.project().unwrap().sheet_target();
+        let revision = h.state().session.revision();
+        let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Cancel","expected_revision":revision})).unwrap();
+        let params = json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0,"dry_run":true});
+        search_block(&mut h, format!("schematic.insert_block {params}"));
+        wait_for_block_job(&mut h);
+        click_handle_step(&mut h, &format!("insert_block:{}:{}:ok", view.0, sheet.id()));
+        let release = hold_block_result(h.state_mut());
+        for _ in 0..4 {
+            h.step();
+        }
+        let dialog = crate::window_commands::inspect_editor(h.state())["dialog"].clone();
+        let handle = dialog["dismiss"].as_str().unwrap();
+        if escape {
+            test_command(&mut h, "ui.key", json!({"window":dialog["window"],"key":"Escape"})).unwrap();
+        } else {
+            test_command(&mut h, "ui.click", json!({"window":dialog["window"],"target":{"handle":handle}})).unwrap();
+            // Deliver the hover frame first so the next frame is the Cancel press/release.
+            let mut input = std::mem::take(h.input_mut());
+            h.state_mut().automation_input(&ctx, &mut input);
+            *h.input_mut() = input;
+            h.step();
+        }
+        // Inject the dismissal frame, expire the job before paint, then make the insertion ready.
+        let mut input = std::mem::take(h.input_mut());
+        h.state_mut().automation_input(&ctx, &mut input);
+        *h.input_mut() = input;
+        h.state_mut().automation.expire_job_for_test();
+        release();
+        h.step();
+        assert!(matches!(h.state().dialog, Dialog::None), "escape={escape}");
+        assert!(!h.state().reusable_block_busy(), "escape={escape}");
+        assert_eq!(h.state().session.revision(), revision, "escape={escape}");
+    }
+}
+
 /// A clean project's pending Quit must not swallow write or post-publish sync errors.
 #[test]
 fn failed_block_export_cancels_queued_quit() {

@@ -319,9 +319,16 @@ impl Automation {
         self.job.is_some()
     }
 
-    /// Hold publication only until this cancellation is delivered, withdrawn or timed out.
+    /// Hold publication through delivery of an issued cancellation, or until an unissued one times out.
     pub(super) fn cancelling_block(&self, generation: u64) -> bool {
-        self.job.as_ref().is_some_and(|job| job.block_cancel == Some(generation) && Instant::now() < job.deadline)
+        self.job.as_ref().is_some_and(|job| job.block_cancel == Some(generation) && (job.issued || Instant::now() < job.deadline))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_job_for_test(&mut self) {
+        if let Some(job) = &mut self.job {
+            job.deadline = Instant::now() - Duration::from_millis(1);
+        }
     }
 
     /// Only an injected held button (or its pending release) owns an editor pointer gesture.

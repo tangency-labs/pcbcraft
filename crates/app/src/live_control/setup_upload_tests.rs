@@ -104,6 +104,39 @@ fn cancelled_block_holds_upload(app: &PcbApp, params: &Value, observed_cancel: b
     drop(SetupUploadPermit::acquire().unwrap());
 }
 
+/// A ready expanded block result refused by a modal opened after dispatch must drop its
+/// prepared payload and worker permit before `request.answer` frees the upload slot.
+fn refused_ready_block_drops_payload_before_slot_release(app: &mut PcbApp, ctx: &egui::Context, params: &Value) {
+    let body = json!({"method":"engine.execute","params":{"command":pcbcraft_engine::clipboard::blocks::INSERT,"params":params}});
+    let generation = app.live_control.as_ref().unwrap().current();
+    let port = app.live_control.as_ref().unwrap().port();
+    let (mut request, reply) = Request::local(Value::Null, Instant::now() + Duration::from_secs(5), generation);
+    let permit = SetupUploadPermit::acquire().unwrap();
+    *request.authority.setup_upload.lock().unwrap() = Some(SetupUpload::Queued(body, permit));
+    request.body = request.authority.admit_setup_upload().unwrap();
+    let source = pcbcraft_engine::clipboard::blocks::BlockSource::capture(&app.session);
+    let job = app.session.prepare_insert_block(&request.take_command_params()).unwrap();
+    let worker = request.authority.block_worker(job);
+    let ready = worker(&AtomicBool::new(false));
+    let (tx, rx) = mpsc::sync_channel(1);
+    tx.send(ready).unwrap();
+    app.remote_block.pending = Some(PendingBlock {
+        source,
+        command: pcbcraft_engine::clipboard::blocks::INSERT,
+        _cancel: CancelOnDrop(Arc::new(AtomicBool::new(false))),
+        result: rx,
+        request,
+        chat: false,
+        port,
+    });
+    assert!(matches!(SetupUploadPermit::acquire(), Err(error) if error.code() == ErrorCode::Busy.as_str()));
+    app.dialog = crate::Dialog::CommandSearch(crate::command_search::CommandSearchState::default());
+    app.poll_remote_block(ctx);
+    app.dialog = crate::Dialog::None;
+    assert_eq!(reply.try_recv().unwrap()["code"], ErrorCode::Busy.as_str());
+    drop(SetupUploadPermit::acquire().unwrap());
+}
+
 /// Even an insert larger than the authentication frame is a single revision-checked edit.
 fn large_block_preview_and_insert(app: &mut PcbApp, ctx: &egui::Context) {
     use pcbcraft_engine::clipboard::blocks::{CAPTURE, INSERT};
@@ -115,12 +148,14 @@ fn large_block_preview_and_insert(app: &mut PcbApp, ctx: &egui::Context) {
     for observed in [true, false] {
         cancelled_block_holds_upload(app, &params, observed);
     }
+    refused_ready_block_drops_payload_before_slot_release(app, ctx, &params);
     assert_eq!(execute(app, ctx, INSERT, params.clone()).unwrap()["block_preview"]["name"], "Large");
     assert_eq!(app.session.revision(), revision);
     params["dry_run"] = false.into();
     for observed in [true, false] {
         cancelled_block_holds_upload(app, &params, observed);
     }
+    refused_ready_block_drops_payload_before_slot_release(app, ctx, &params);
     execute(app, ctx, INSERT, params).unwrap();
     assert_eq!(app.session.project().unwrap().sheet_symbols().len(), 1);
     app.session.apply("edit.undo", &Value::Null).unwrap();

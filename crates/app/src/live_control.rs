@@ -2384,8 +2384,8 @@ impl PcbApp {
             }
             return;
         }
-        let outcome = match self.remote_block.pending.as_ref().map(|pending| pending.result.try_recv()) {
-            Some(Ok(result)) => Ok(result.outcome),
+        let received = match self.remote_block.pending.as_ref().map(|pending| pending.result.try_recv()) {
+            Some(Ok(result)) => Ok(result),
             Some(Err(mpsc::TryRecvError::Empty)) => {
                 ctx.request_repaint_after(Duration::from_millis(8));
                 return;
@@ -2402,32 +2402,37 @@ impl PcbApp {
         let refusal = (LiveEditor { app: self, ctx }).refusal_failure(command);
         let reply_limit = self.remote_block.reply_limit();
         let inspect = request.body()["params"]["inspect"].as_bool() != Some(false);
-        let result = if request.expired() {
-            Err(Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled, disconnected or stale"))
-        } else if !source.is_current(&self.session) {
-            Err(Failure::new(ErrorCode::StaleRevision, "Reusable block operation canceled, disconnected or stale")
-                .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
-        } else if let Some(failure) = refusal {
-            Err(failure)
-        } else {
-            outcome.and_then(|worker_result| {
-                let prepared =
-                    worker_result.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled"))?;
-                let candidate_reply = prepared.reply(&self.session, inspect);
-                request.warn(&prepared.model_notices());
-                pcbcraft_mcp::live::check_block_reply_with_warnings(
-                    request.body(),
-                    &candidate_reply,
-                    command,
-                    prepared.is_effectful(),
-                    &request.warnings,
-                    reply_limit,
-                )?;
-                if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
-                    return Err(Failure::new(ErrorCode::Cancelled, "Reusable block request expired or disconnected before publication"));
-                }
-                self.session.commit_block(prepared, inspect).map_err(Failure::from)
-            })
+        // Drop any received PreparedBlock (and its worker upload permit share) before
+        // `request.answer` releases the request's final upload slot.
+        let result = {
+            let received = received;
+            if request.expired() {
+                Err(Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled, disconnected or stale"))
+            } else if !source.is_current(&self.session) {
+                Err(Failure::new(ErrorCode::StaleRevision, "Reusable block operation canceled, disconnected or stale")
+                    .with_details(serde_json::Map::from_iter([("current_revision".into(), revision.into())])))
+            } else if let Some(failure) = refusal {
+                Err(failure)
+            } else {
+                received.and_then(|BlockResult { outcome, _upload }| {
+                    let prepared =
+                        outcome.map_err(Failure::from)?.ok_or_else(|| Failure::new(ErrorCode::Cancelled, "Reusable block operation canceled"))?;
+                    let candidate_reply = prepared.reply(&self.session, inspect);
+                    request.warn(&prepared.model_notices());
+                    pcbcraft_mcp::live::check_block_reply_with_warnings(
+                        request.body(),
+                        &candidate_reply,
+                        command,
+                        prepared.is_effectful(),
+                        &request.warnings,
+                        reply_limit,
+                    )?;
+                    if prepared.is_effectful() && !request.authority.grant_commit(request.deadline) {
+                        return Err(Failure::new(ErrorCode::Cancelled, "Reusable block request expired or disconnected before publication"));
+                    }
+                    self.session.commit_block(prepared, inspect).map_err(Failure::from)
+                })
+            }
         };
         if self.session.revision() != revision {
             self.views.sync(&self.session);
