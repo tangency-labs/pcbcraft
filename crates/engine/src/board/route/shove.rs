@@ -438,6 +438,7 @@ fn split_chain(chains: &Chains, source: usize, path: &[Point]) -> Option<Vec<Rep
 /// Borrowed projection metadata mapping projected object indices back to base `chains`.
 #[derive(Clone, Copy)]
 pub(super) struct PriorView<'a> {
+    pub(super) base_objects: Option<&'a [crate::board::clearance::Object]>,
     pub(super) owner: &'a [usize],
     pub(super) source: Option<&'a [usize]>,
     pub(super) frozen: &'a BTreeSet<usize>,
@@ -447,7 +448,7 @@ pub(super) struct PriorView<'a> {
 
 impl<'a> PriorView<'a> {
     pub(super) fn plain(chains: &'a Chains, frozen: &'a BTreeSet<usize>, empty: &'a BTreeSet<usize>) -> Self {
-        Self { owner: &chains.owner, source: None, frozen, replaced_owners: empty, replacements: None }
+        Self { base_objects: None, owner: &chains.owner, source: None, frozen, replaced_owners: empty, replacements: None }
     }
 }
 
@@ -462,8 +463,9 @@ struct ProjectedPrior {
 }
 
 impl ProjectedPrior {
-    fn as_view(&self) -> PriorView<'_> {
+    fn as_view<'a>(&'a self, base_objects: &'a [crate::board::clearance::Object]) -> PriorView<'a> {
         PriorView {
+            base_objects: Some(base_objects),
             owner: &self.owner,
             source: Some(&self.source),
             frozen: &self.frozen,
@@ -598,7 +600,7 @@ pub(super) async fn run(query: &ClearanceQuery, request: &Request, budget: usize
         return Ok(plan);
     }
     let pickup = pickup(&prior.query, request)?;
-    let view = prior.as_view();
+    let view = prior.as_view(query.objects());
     let mut plan = if request.mode == Mode::ShoveVias
         && let Some(plan) = joints::Motion::route(&prior.query, &chains, request, &pickup, budget, progress.clone(), view).await?
     {
@@ -730,6 +732,7 @@ fn continuations(request: &Request) -> Vec<Approach> {
 /// candidate. A failed cascade drops its own overlay before the next candidate is tried.
 struct Search<'a> {
     query: &'a ClearanceQuery,
+    base_objects: &'a [crate::board::clearance::Object],
     chains: &'a Chains,
     owner: &'a [usize],
     source: Option<&'a [usize]>,
@@ -816,6 +819,7 @@ impl<'a> Search<'a> {
         incoming.finish_gesture();
         Ok(Self {
             query,
+            base_objects: prior.base_objects.unwrap_or_else(|| query.objects()),
             chains,
             owner: prior.owner,
             source: prior.source,
@@ -1152,7 +1156,7 @@ impl<'a> Search<'a> {
                         && !other.mechanical
                         && !query.is_tie_bridge(hit.second)
                         && chain.contacts.contains(&other.name)
-                        && !keeps_local_contact(chains, query.objects(), member, other_source, &contour, &other.contour, hit.clearance_nm as f64)
+                        && !keeps_local_contact(chains, self.base_objects, member, other_source, &contour, &other.contour, hit.clearance_nm as f64)
                     {
                         *blocker = Some(other.name.clone());
                         return Ok(false);
@@ -1163,14 +1167,14 @@ impl<'a> Search<'a> {
                     if earlier % PLACED_BATCH == PLACED_BATCH - 1 {
                         super::search::yield_unit().await;
                     }
-                    let other = &query.objects()[*moved];
+                    let other = &self.base_objects[*moved];
                     if !other.layers.contains(&track.layer) {
                         continue;
                     }
                     let clearance = query.membership_clearance(nets, &other.intended_nets) as f64;
                     if !apart(&reach, bounds, clearance)
                         && contour.gap(shape) < clearance
-                        && !keeps_local_contact(chains, query.objects(), member, *moved, &contour, shape, clearance)
+                        && !keeps_local_contact(chains, self.base_objects, member, *moved, &contour, shape, clearance)
                     {
                         *blocker = Some(other.name.clone());
                         return Ok(false);
