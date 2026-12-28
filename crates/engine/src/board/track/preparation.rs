@@ -38,6 +38,7 @@ pub fn is_copper_edit(command: &str) -> bool {
             | crate::board::radius_route::ROUTE_RADIUS
             | crate::board::circular_guide::ROUTE_GUIDE
             | SET_TRACK_WIDTH
+            | SET_PROPERTY
             | SET_VIA_SIZE
             | SET_VIA_SPAN
             | DELETE_TRACKS
@@ -402,7 +403,7 @@ struct PendingRegeneration {
     class_rules: Option<Context>,
 }
 
-/// Bounded final validation before adopting a regenerated copper edit.
+/// Bounded final validation before adopting an edit on a board with teardrops.
 enum FinalCheck {
     /// Full native board byte-limit check (includes budgeted zone validation).
     /// Box its state so the smaller zone-only check need not reserve that space.
@@ -507,10 +508,12 @@ pub struct CopperEditJob {
     tune: Option<(&'static str, Value)>,
 }
 
-/// A cooperative browser job runs on the editor thread. Refuse active intents before
-/// allocating work, rather than doing the final teardrop verification there in one step.
-fn check_teardrop_preparation(has_teardrops: bool, cooperative: bool) -> Result<(), CommandError> {
-    if has_teardrops && cooperative {
+// WASI uses the headless engine, not cooperative preparation on the browser frame thread.
+const COOPERATIVE_BROWSER: bool = cfg!(all(target_arch = "wasm32", target_os = "unknown"));
+
+/// Refuse jobs that could require unsupported browser teardrop regeneration before allocating work.
+fn check_teardrop_preparation(has_teardrops: bool, refuse_regeneration: bool) -> Result<(), CommandError> {
+    if has_teardrops && refuse_regeneration {
         return Err(CommandError::Unavailable("copper edits with active teardrops are not supported in the browser".into()));
     }
     Ok(())
@@ -522,11 +525,21 @@ impl Session {
     /// circular arcs is captured too: supported ordinary track/via edits and radius routes use
     /// mixed-copper validation, while operations lacking that support refuse before contact building.
     pub fn copper_preparation(&self, target: BoardTarget) -> Result<CopperPreparation, CommandError> {
+        self.capture_copper_preparation(target, COOPERATIVE_BROWSER)
+    }
+
+    /// Only a single admitted lock edit can waive the browser gate. Never expose its context
+    /// for reuse with a later geometry command through `prepare_copper_edit_with`.
+    fn copper_edit_context(&self, command: &str, params: &Value, cooperative: bool) -> Result<(&'static str, CopperPreparation), CommandError> {
+        let (command, target) = self.admit_copper_edit(command, params)?;
+        let context = self.capture_copper_preparation(target, cooperative && !property::is_lock_edit(command, params))?;
+        Ok((command, context))
+    }
+
+    fn capture_copper_preparation(&self, target: BoardTarget, refuse_regeneration: bool) -> Result<CopperPreparation, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let view = snapshot.board_view(target).ok_or_else(|| CommandError::NotFound("unknown board target".into()))?;
-        // The browser cooperatively polls on the frame thread. The WASI runner
-        // uses the headless engine and can prepare active intents like native builds.
-        check_teardrop_preparation(!view.teardrops().is_empty(), cfg!(all(target_arch = "wasm32", target_os = "unknown")))?;
+        check_teardrop_preparation(!view.teardrops().is_empty(), refuse_regeneration)?;
         let effective = view.effective_rules();
         let source = Source {
             fill_authority: snapshot.fill_authority(),
@@ -719,16 +732,16 @@ impl Session {
     /// may drain the job; GUI/MCP hosts can schedule the same work and defer publication.
     /// Scope and a stale `expected_revision` are checked before resolving the board.
     pub fn prepare_copper_edit(&self, command: &str, params: &Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, params)?;
-        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params.clone())))
+        let (command, context) = self.copper_edit_context(command, params, COOPERATIVE_BROWSER)?;
+        Ok(Self::copper_job(self.copper_job_policy(), &context, command, Arc::new(params.clone())))
     }
 
     /// Like [`Self::prepare_copper_edit`], taking ownership of `params` so large payloads such
     /// as `pcb.merge_tracks` selections move into the job without deep-cloning on the caller's
     /// thread.
     pub fn prepare_copper_edit_owned(&self, command: &str, params: Value) -> Result<CopperEditJob, CommandError> {
-        let (command, target) = self.admit_copper_edit(command, &params)?;
-        Ok(Self::copper_job(self.copper_job_policy(), &self.copper_preparation(target)?, command, Arc::new(params)))
+        let (command, context) = self.copper_edit_context(command, &params, COOPERATIVE_BROWSER)?;
+        Ok(Self::copper_job(self.copper_job_policy(), &context, command, Arc::new(params)))
     }
 
     /// Prepare a track merge with an explicit report byte budget.
@@ -837,6 +850,7 @@ impl CopperEditJob {
             self.command,
             ESCAPE_PADS
                 | REPLACE_TRACK_PATH
+                | SET_PROPERTY
                 | super::straighten::STRAIGHTEN_TRACKS
                 | super::pair_route::ROUTE_PAIR
                 | super::bundle_route::ROUTE_BUNDLE
@@ -1469,6 +1483,41 @@ impl CopperEditJob {
         self.work = 0;
         Ok(())
     }
+    /// Finalize relations and schedule budgeted document validation on a board with active
+    /// teardrops. Lock edits retain the original records, so the size check must validate them;
+    /// regeneration already checked every surviving intent for a geometry edit.
+    fn start_final_checks(&mut self, mut next: Project, highest: u64, class_rules: Option<Context>, regenerated: bool) -> Result<(), CommandError> {
+        let source = &self.context.source;
+        if !self.capturing_review && self.relation_stage == crate::board::relations::RelationStage::Outer {
+            let relation_groups = self.relation_groups.take();
+            let contacts = self
+                .lands
+                .as_deref()
+                .zip(relation_groups.as_deref())
+                .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
+            let previous = Some(source.snapshot.as_ref()).filter(|p| p.same_document(&next));
+            let disclosure = Session::finalize_relations_with_contacts(
+                previous,
+                &mut next,
+                (source.revision() + 1).max(highest),
+                &crate::board::relations::RelationInput::default(),
+                contacts,
+                true,
+            )?;
+            refuse_relation_loss(self.command, &disclosure)?;
+        }
+        let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
+            FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(!regenerated)))
+        } else {
+            let total = crate::board::zones::ZoneValidationSteps::total(&next);
+            FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
+        };
+        self.finalize = Some(PendingFinalize { project: next, highest, class_rules, final_check });
+        self.phase = 6;
+        self.work = 0;
+        Ok(())
+    }
+
     /// Whether this edit still needs a cleanup pass.
     fn needs_loop_removal(&self) -> bool {
         loop_flags(self.command, &self.params).0 && self.loop_removal.is_none() && !self.allows_copper_collisions()
@@ -1647,6 +1696,7 @@ impl CopperEditJob {
                 | RESHAPE_TRACKS
                 | REPLACE_TRACK_PATH
                 | SET_TRACK_WIDTH
+                | SET_PROPERTY
                 | SET_VIA_SIZE
                 | SET_VIA_SPAN
                 | super::super::via_nets::SET_VIA_NET
@@ -2454,6 +2504,12 @@ impl CopperEditJob {
                             if self.replacement_origins.is_some() {
                                 self.replacement_geometry = Some(geometry.clone());
                             }
+                            if property::is_lock_edit(self.command, &self.params) {
+                                // Locks change no contact or taper. Keep validation and publication
+                                // on the shared path without rebuilding or dropping any intent.
+                                self.start_final_checks(next, highest, class_rules, false)?;
+                                return Ok(false);
+                            }
                             self.regeneration = Some(PendingRegeneration {
                                 state: teardrop::Regeneration::new(next, source.clone(), geometry, rules),
                                 highest,
@@ -2538,37 +2594,7 @@ impl CopperEditJob {
                 let Some(regeneration) = self.regeneration.take() else {
                     return Err(CommandError::Unavailable("teardrop regeneration state is unavailable".into()));
                 };
-                let mut next = regeneration.state.finish();
-                let source = &self.context.source;
-                if !self.capturing_review && self.relation_stage == crate::board::relations::RelationStage::Outer {
-                    let relation_groups = self.relation_groups.take();
-                    let contacts = self
-                        .lands
-                        .as_deref()
-                        .zip(relation_groups.as_deref())
-                        .map(|(lands, groups)| crate::board::relations::islands::Contacts { lands, groups });
-                    let previous = Some(source.snapshot.as_ref()).filter(|p| p.same_document(&next));
-                    let disclosure = Session::finalize_relations_with_contacts(
-                        previous,
-                        &mut next,
-                        (source.revision() + 1).max(regeneration.highest),
-                        &crate::board::relations::RelationInput::default(),
-                        contacts,
-                        true,
-                    )?;
-                    refuse_relation_loss(self.command, &disclosure)?;
-                }
-                let final_check = if Session::needs_board_size_check(Some(&source.snapshot), &next) {
-                    // Regeneration already checked every surviving teardrop invariant and derivation.
-                    FinalCheck::Size(Box::new(crate::persistence::BoardSizeCheck::new(false)))
-                } else {
-                    let total = crate::board::zones::ZoneValidationSteps::total(&next);
-                    FinalCheck::Zones { steps: crate::board::zones::ZoneValidationSteps::new(), completed: 0, total }
-                };
-                self.finalize =
-                    Some(PendingFinalize { project: next, highest: regeneration.highest, class_rules: regeneration.class_rules, final_check });
-                self.phase = 6;
-                self.work = 0;
+                self.start_final_checks(regeneration.state.finish(), regeneration.highest, regeneration.class_rules, true)?;
                 return Ok(false);
             }
             6 => {
@@ -2674,7 +2700,7 @@ fn loop_flags(command: &'static str, params: &Value) -> (bool, bool, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::board::track::tests::{copper_layers, routed_fixture, view};
     use crate::persistence::encode_documents;
@@ -2692,6 +2718,41 @@ mod tests {
                 assert!(result.is_ok());
             }
         }
+    }
+
+    /// Exercise browser admission on native test hosts, including the phase transition which
+    /// keeps the teardrop intact without scheduling regeneration on the frame thread.
+    #[test]
+    fn cooperative_property_locks_skip_regeneration_but_sizes_stay_gated() {
+        let (mut s, intent) = teardrop::tests::regeneration::checked_site();
+        let revision = s.revision();
+        let before = s.snapshot().unwrap();
+        let ids = [intent.track, intent.via];
+        for (id, property, value) in [(intent.track, "width_nm", 120_000), (intent.via, "diameter_nm", 600_000), (intent.via, "drill_nm", 250_000)] {
+            let params = json!({"expected_revision":revision,"ids":[id],"property":property,"value":value});
+            assert!(matches!(s.copper_edit_context(SET_PROPERTY, &params, true), Err(CommandError::Unavailable(_))));
+            assert!(s.copper_edit_context(SET_PROPERTY, &params, false).is_ok());
+        }
+        let params = json!({"expected_revision":revision,"ids":ids,"property":"locked","value":true});
+        let (command, context) = s.copper_edit_context(SET_PROPERTY, &params, true).unwrap();
+        let make_job = || Session::copper_job(s.copper_job_policy(), &context, command, Arc::new(params.clone()));
+        let mut job = make_job();
+        let mut saw_size_check = false;
+        while !job.step(1) {
+            assert!(job.regeneration.is_none());
+            saw_size_check |= job.finalize.is_some();
+        }
+        assert!(saw_size_check);
+        let prepared = job.take_result().unwrap().unwrap();
+        let mut cancelled = make_job();
+        assert!(!cancelled.step(1));
+        cancelled.cancellation().store(true, Ordering::Release);
+        assert!(cancelled.step(1));
+        assert!(cancelled.take_result().unwrap().is_none());
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+        assert_eq!(s.commit_copper_edit(prepared).unwrap(), revision + 1);
+        assert!(view(&s).tracks()[0].locked && view(&s).vias()[0].locked);
+        assert_eq!(view(&s).teardrops(), &[teardrop::Record::from(intent)]);
     }
 
     /// A small off-board segment isolates publication and cancellation from pad geometry.
@@ -2715,7 +2776,7 @@ mod tests {
 
     /// The routed fixture with its first footprint's two pads joined by an authored net-tie
     /// bridge, and the clearance rule set to zero.
-    fn tie_bridge_fixture() -> Session {
+    pub(crate) fn tie_bridge_fixture() -> Session {
         tie_bridge_fixture_with(100_000)
     }
 

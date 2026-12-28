@@ -266,6 +266,14 @@ pub const VERSIONS: &str = "file.versions";
 /// The `file.` command that restores one of them when the host supplies [`ProjectVersions`].
 pub const RESTORE_VERSION: &str = pcbcraft_engine::version_restore::RESTORE_VERSION;
 
+/// The `file.` command that lists the versions earlier saves of the opened project replaced when
+/// the host supplies [`LocalVersions`]. The live editor shows them through `file.versions`.
+pub const LOCAL_VERSIONS: &str = "file.local_versions";
+
+/// The `file.` command that writes one of them as a separate project when the host supplies
+/// [`LocalVersions`], with the live editor's name and parameters.
+pub const RESTORE_LOCAL_VERSION: &str = "file.restore_local_version";
+
 /// The most commits `file.versions` lists, and how many it lists unless told otherwise.
 const MAX_VERSIONS: u64 = 1000;
 const DEFAULT_VERSIONS: u64 = 50;
@@ -328,14 +336,14 @@ fn save_as_descriptor() -> Value {
     })
 }
 
-/// Read the required `path`: absolute and at most [`MAX_PATH_CHARS`] long, else `invalid_params`.
-fn absolute_path(fields: &serde_json::Map<String, Value>) -> Result<PathBuf, Failure> {
+/// Read the required path parameter `key`: absolute and at most [`MAX_PATH_CHARS`] long, else `invalid_params`.
+fn absolute_path(fields: &serde_json::Map<String, Value>, key: &str) -> Result<PathBuf, Failure> {
     fields
-        .get("path")
+        .get(key)
         .and_then(Value::as_str)
         .filter(|path| !path.is_empty() && path.chars().count() <= MAX_PATH_CHARS && Path::new(path).is_absolute())
         .map(PathBuf::from)
-        .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`path` must be an absolute path of at most {MAX_PATH_CHARS} characters")))
+        .ok_or_else(|| Failure::new(ErrorCode::InvalidParams, format!("`{key}` must be an absolute path of at most {MAX_PATH_CHARS} characters")))
 }
 
 /// Read `file.save_as` parameters: an absolute `path` of at most 4096 characters and a `format`
@@ -352,7 +360,7 @@ fn save_as_target(params: &Value) -> Result<(PathBuf, Encoding), Failure> {
     if let Some(key) = fields.keys().find(|key| !matches!(key.as_str(), "path" | "format")) {
         return Err(invalid(format!("`{SAVE_AS}` has no parameter `{key}`")));
     }
-    let mut path = absolute_path(fields)?;
+    let mut path = absolute_path(fields, "path")?;
     let encoding = match fields.get("format").and_then(Value::as_str) {
         Some("folder") => Encoding::Json,
         Some("archive") => Encoding::Zip,
@@ -523,6 +531,113 @@ fn version_descriptors() -> [Value; 2] {
     ]
 }
 
+/// A host's way to list and copy out the versions of the open project that earlier saves
+/// replaced, from the per-user store the desktop's Save records them in. The host checks that the
+/// open project is the one the session opened. Neither side changes the store or the project.
+/// Errors are coded tool failures.
+pub struct LocalVersions {
+    list: Box<LocalVersionList>,
+    write: Box<LocalVersionWriter>,
+}
+
+/// The list behind [`LocalVersions`]: the open project in, its retained versions out, newest first.
+type LocalVersionList = dyn Fn(&Project) -> Result<Value, Failure> + Send;
+/// The writer behind [`LocalVersions`]: the open project, a version ID, an absolute destination
+/// and whether to write a folder whatever the stored format is in; the encoding written out.
+type LocalVersionWriter = dyn Fn(&Project, &str, &Path, bool) -> Result<Encoding, Failure> + Send;
+
+impl LocalVersions {
+    /// Wrap the host's list and writer. Nothing is read or written until an edit-scope session
+    /// runs a command. The writer must refuse a destination that exists or is inside a project.
+    pub fn new(
+        list: impl Fn(&Project) -> Result<Value, Failure> + Send + 'static,
+        write: impl Fn(&Project, &str, &Path, bool) -> Result<Encoding, Failure> + Send + 'static,
+    ) -> Self {
+        Self { list: Box::new(list), write: Box::new(write) }
+    }
+}
+
+impl std::fmt::Debug for LocalVersions {
+    /// The list and writer are opaque; say only that they are installed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LocalVersions(..)")
+    }
+}
+
+/// `file.local_versions` and `file.restore_local_version` as a headless session describes them.
+fn local_version_descriptors() -> [Value; 2] {
+    [
+        json!({
+            "id": LOCAL_VERSIONS,
+            "title": "Local History",
+            "summary": "List the versions of the project this session opened that earlier desktop saves replaced, newest first, kept on this computer without Git. Each has its `id`, `saved_until` (Unix milliseconds when a later save replaced it) and stored `format`, `folder` or `archive`. The list is empty when none are kept. Fails with `unavailable` in a session started without a project file. Edit-scope sessions only.",
+            "params": {"type": "object", "properties": {}, "additionalProperties": false},
+        }),
+        json!({
+            "id": RESTORE_LOCAL_VERSION,
+            "title": "Restore Local Version as Copy",
+            "summary": "Write one version from file.local_versions as a separate project at an unused destination, in its stored format or, with `as_folder`, as a portable project folder. The session's project, revision, Undo history and saved files are not changed. Edit-scope sessions only.",
+            "params": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "pattern": "^[0-9a-f]{64}$", "description": "The version ID from file.local_versions"},
+                    "destination": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": MAX_PATH_CHARS,
+                        "description": "Absolute path of the new project folder or .pc archive; it must not exist yet",
+                    },
+                    "as_folder": {"type": "boolean", "description": "Write a portable project folder even when the version is stored as an archive; defaults to false, which keeps the stored format"},
+                },
+                "required": ["id", "destination"],
+                "additionalProperties": false,
+            },
+        }),
+    ]
+}
+
+/// The project whose local versions a command asks for. A session without one has none.
+fn local_project(session: &Session) -> Result<&Project, Failure> {
+    session.project().ok_or_else(|| {
+        Failure::new(ErrorCode::Unavailable, "No project is open. Start the session with a project file to use its local saved versions.")
+    })
+}
+
+/// List the local versions of the session's project through the host. Scope and parameters are
+/// checked before the host reads anything.
+fn list_local_versions(session: &Session, versions: &LocalVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: LOCAL_VERSIONS }));
+    }
+    known_fields(LOCAL_VERSIONS, params, &[])?;
+    let listed = (versions.list)(local_project(session)?)?;
+    Ok(json!({"versions": listed}))
+}
+
+/// Write one local version as a separate project through the host. Scope is checked before the
+/// parameters and those before the open project, so a read-only session never reaches the writer.
+/// The session stays as it was, whether or not the write succeeds.
+fn restore_local_version(session: &Session, versions: &LocalVersions, params: &Value) -> Result<Value, Failure> {
+    if session.scope() != SessionScope::Edit {
+        return Err(Failure::from(CommandError::OutOfScope { command: RESTORE_LOCAL_VERSION }));
+    }
+    let invalid = |message: &str| Failure::new(ErrorCode::InvalidParams, message);
+    let fields = known_fields(RESTORE_LOCAL_VERSION, params, &["id", "destination", "as_folder"])?;
+    let id = fields
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| id.len() == 64 && id.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| invalid("`id` must be a version ID from `file.local_versions`"))?;
+    let destination = absolute_path(&fields, "destination")?;
+    let as_folder = match fields.get("as_folder") {
+        None => false,
+        Some(value) => value.as_bool().ok_or_else(|| invalid("`as_folder` must be true or false"))?,
+    };
+    let encoding = (versions.write)(local_project(session)?, id, &destination, as_folder)?;
+    let format = if encoding == Encoding::Zip { "archive" } else { "folder" };
+    Ok(json!({"id": id, "path": destination.display().to_string(), "format": format, "revision": session.revision()}))
+}
+
 /// The fields of `params`, which may only be the ones in `known`.
 fn known_fields(command: &str, params: &Value, known: &[&str]) -> Result<serde_json::Map<String, Value>, Failure> {
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
@@ -631,7 +746,7 @@ fn compare_board_descriptor() -> Value {
     json!({
         "id": COMPARE_BOARD,
         "title": "Compare Board",
-        "summary": "Compare the session's board, as it is now, with the same board in another saved copy of the project. `path` is the earlier copy, a project folder or .pc archive, which is only read. Reports added, removed and changed tracks, arcs, vias, teardrops, drawings, zone outlines and placements with their old and new values, matched by ID, and names other board data that differs in `also_changed`. `counts` is complete even when `truncated` says that rows were left out. Changes nothing. Edit-scope sessions only; read-only sessions refuse it, because it opens another project from disk.",
+        "summary": "Compare the session's board, as it is now, with the same board in another saved copy of the project. `path` is the earlier copy, a project folder or .pc archive, which is only read. Reports added, removed and changed tracks, arcs, vias, teardrops, drawings, zone outlines and placements with their old and new values, matched by ID, and names other board data that differs in `also_changed`. `counts` is complete even when `truncated` says that rows were left out. Pass `electrical: true` to also report routed length and connectivity changes per matched net in `electrical` (off by default). Changes nothing. Edit-scope sessions only; read-only sessions refuse it, because it opens another project from disk.",
         "params": {
             "type": "object",
             "properties": {
@@ -643,6 +758,11 @@ fn compare_board_descriptor() -> Value {
                 },
                 "board": {"type": "string", "format": "uuid", "description": "The board to compare; may be left out while a project has one board"},
                 "limit": {"type": "integer", "minimum": 0, "maximum": diff::MAX_REPORTED_CHANGES, "description": "Most changes to list, all 256 by default; 0 gives counts only"},
+                "electrical": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Also report routed length and connectivity changes per matched net in `electrical` (off by default)",
+                },
             },
             "required": ["path"],
             "additionalProperties": false,
@@ -650,7 +770,26 @@ fn compare_board_descriptor() -> Value {
     })
 }
 
-/// Both comparisons use the same path and board constraints; design has fixed category limits.
+/// Map an electrical board-comparison failure to a coded MCP tool error.
+fn electrical_diff_failure(error: diff::electrical::ElectricalDiffError) -> Failure {
+    use diff::electrical::ElectricalDiffError;
+    let (code, message) = match error {
+        ElectricalDiffError::MissingBeforeBoard => {
+            (ErrorCode::InvalidParams, "The project at `path` does not have this board. Choose an earlier copy of the open project.")
+        }
+        ElectricalDiffError::MissingAfterBoard => (ErrorCode::Unavailable, "the requested board is absent from the after revision"),
+        ElectricalDiffError::UnsupportedArcs => (ErrorCode::Unavailable, "Electrical comparison does not support boards with arc tracks."),
+        ElectricalDiffError::UnsupportedTeardrops => (ErrorCode::Unavailable, "Electrical comparison does not support boards with via teardrops."),
+        ElectricalDiffError::UnsupportedPostMachining => {
+            (ErrorCode::Unavailable, "Electrical comparison does not support boards with unsupported post-machining.")
+        }
+        ElectricalDiffError::UnresolvedPadGeometry => (ErrorCode::Unavailable, "Electrical comparison could not resolve pad geometry on the board."),
+    };
+    Failure::new(code, message)
+}
+
+/// Both comparisons use the same path and board constraints; design has fixed category limits
+/// and does not include the board electrical comparison.
 fn compare_design_descriptor() -> Value {
     let mut descriptor = compare_board_descriptor();
     descriptor["id"] = json!(COMPARE_DESIGN);
@@ -661,6 +800,7 @@ fn compare_design_descriptor() -> Value {
     descriptor["params"]["required"] = json!([]);
     if let Some(properties) = descriptor["params"]["properties"].as_object_mut() {
         properties.remove("limit");
+        properties.remove("electrical");
         properties.insert("source".into(), json!({"type":"string","enum":["saved","outstanding"],"default":"saved"}));
         properties["path"]["description"] = json!("Absolute path of the selected project folder or archive");
     }
@@ -676,9 +816,8 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
     }
     let invalid = |message: String| Failure::new(ErrorCode::InvalidParams, message);
     let fields = params.as_object().ok_or_else(|| invalid(format!("`{command}` params must be an object")))?;
-    if let Some(key) =
-        fields.keys().find(|key| !matches!((command, key.as_str()), (_, "path" | "board") | (COMPARE_BOARD, "limit") | (COMPARE_DESIGN, "source")))
-    {
+    let known = |key: &str| matches!((command, key), (_, "path" | "board") | (COMPARE_BOARD, "limit" | "electrical") | (COMPARE_DESIGN, "source"));
+    if let Some(key) = fields.keys().find(|key| !known(key)) {
         return Err(invalid(format!("`{command}` has no parameter `{key}`")));
     }
     let outstanding = match fields.get("source") {
@@ -699,13 +838,17 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
             .filter(|limit| *limit <= diff::MAX_REPORTED_CHANGES)
             .ok_or_else(|| invalid(format!("`limit` must be a whole number from 0 to {}", diff::MAX_REPORTED_CHANGES)))?,
     };
+    let electrical = match fields.get("electrical") {
+        None => false,
+        Some(electrical) => electrical.as_bool().ok_or_else(|| invalid("`electrical` must be a boolean".to_owned()))?,
+    };
     let after = session.snapshot().ok_or_else(|| Failure::new(ErrorCode::Unavailable, "No project is open."))?;
     let target = after.resolve_board(board).map_err(Failure::from)?;
     if outstanding {
         let report = diff::design::outstanding(&after, target).map_err(|message| Failure::new(ErrorCode::Unavailable, message))?;
         return Ok(json!({"source":"outstanding", "revision":session.revision(), "comparison":report}));
     }
-    let path = absolute_path(fields)?;
+    let path = absolute_path(fields, "path")?;
     if command == COMPARE_DESIGN {
         let Some(read_design) = read.design.as_ref() else {
             return Err(Failure::new(
@@ -726,7 +869,13 @@ fn compare_copy(command: &'static str, session: &Session, read: &ReadCopy, param
         error => Failure::new(ErrorCode::Unavailable, error.to_string()),
     })?;
     let report = serde_json::to_value(report).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
-    Ok(json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report}))
+    let mut reply = json!({"path": path.display().to_string(), "revision": session.revision(), "comparison": report});
+    if electrical {
+        let electrical = diff::electrical::compare(&before, &after, target).map_err(electrical_diff_failure)?;
+        let electrical = serde_json::to_value(electrical).map_err(|error| Failure::new(ErrorCode::Unavailable, error.to_string()))?;
+        reply["electrical"] = electrical;
+    }
+    Ok(reply)
 }
 
 /// The host reader is unreachable outside edit scope, even with a valid path.
@@ -793,6 +942,7 @@ pub struct Headless {
     save_as: Option<SaveAs>,
     save: Option<Save>,
     versions: Option<ProjectVersions>,
+    local_versions: Option<LocalVersions>,
     read_copy: Option<ReadCopy>,
     timing_enabled: bool,
     last_timing: Option<PhaseDetails>,
@@ -810,6 +960,7 @@ impl Default for Headless {
             save_as: None,
             save: None,
             versions: None,
+            local_versions: None,
             read_copy: None,
             timing_enabled: false,
             last_timing: None,
@@ -867,6 +1018,15 @@ impl Headless {
         self
     }
 
+    /// Offer `file.local_versions` and `file.restore_local_version` through the host's store of
+    /// replaced saves. Discovery then lists them; an edit-scope session runs them and a read-only
+    /// one refuses them with `out_of_scope`. Without this, they are refused like every other
+    /// window command.
+    pub fn with_local_versions(mut self, versions: LocalVersions) -> Self {
+        self.local_versions = Some(versions);
+        self
+    }
+
     /// Offer `file.compare_board`, and `file.compare_design` when configured via
     /// [`ReadCopy::with_saved_design`], through the host's project reader in edit scope only.
     pub fn with_read_copy(mut self, read: ReadCopy) -> Self {
@@ -899,6 +1059,14 @@ impl Headless {
                 let versions = self.versions.as_ref()?;
                 Some(pinned(RESTORE_VERSION).and_then(|()| restore_version(&mut self.session, versions, params)))
             }
+            LOCAL_VERSIONS => {
+                let versions = self.local_versions.as_ref()?;
+                Some(pinned(LOCAL_VERSIONS).and_then(|()| list_local_versions(&self.session, versions, params)))
+            }
+            RESTORE_LOCAL_VERSION => {
+                let versions = self.local_versions.as_ref()?;
+                Some(pinned(RESTORE_LOCAL_VERSION).and_then(|()| restore_local_version(&self.session, versions, params)))
+            }
             COMPARE_BOARD => {
                 let read = self.read_copy.as_ref()?;
                 Some(pinned(COMPARE_BOARD).and_then(|()| compare_copy(COMPARE_BOARD, &self.session, read, params)))
@@ -917,6 +1085,7 @@ impl Headless {
         commands.extend(self.save.is_some().then(save_descriptor));
         commands.extend(self.save_as.is_some().then(save_as_descriptor));
         commands.extend(self.versions.is_some().then(version_descriptors).into_iter().flatten());
+        commands.extend(self.local_versions.is_some().then(local_version_descriptors).into_iter().flatten());
         commands.extend(self.read_copy.is_some().then(compare_board_descriptor));
         commands.extend(self.read_copy.as_ref().is_some_and(ReadCopy::supports_saved_design).then(compare_design_descriptor));
         commands
@@ -1072,12 +1241,18 @@ impl Backend for Headless {
 
     /// Describe this headless process, the scope it actually enforces and which file commands
     /// its host offers: `file.save`, `file.save_as`,
-    /// `file.versions`, `file.restore_version`, `file.compare_board` and `file.compare_design`.
+    /// `file.versions`, `file.restore_version`, `file.local_versions`,
+    /// `file.restore_local_version`, `file.compare_board` and `file.compare_design`.
     fn describe(&self) -> String {
         let save = if self.save.is_some() { "; file.save writes back to the project this session opened, in edit scope" } else { "" };
         let save_as = if self.save_as.is_some() { "; file.save_as writes a new project copy in edit scope" } else { "" };
         let versions =
             if self.versions.is_some() { "; file.versions and file.restore_version read the project's Git history in edit scope" } else { "" };
+        let local_versions = if self.local_versions.is_some() {
+            "; file.local_versions lists the versions earlier desktop saves replaced and file.restore_local_version writes one as a separate project, in edit scope"
+        } else {
+            ""
+        };
         let compare = match self.read_copy.as_ref() {
             Some(read) if read.supports_saved_design() => "; file.compare_board and file.compare_design read another saved copy in edit scope",
             Some(_) => "; file.compare_board reads another saved copy in edit scope",
@@ -1100,7 +1275,7 @@ impl Backend for Headless {
             })
             .unwrap_or_default();
         format!(
-            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{compare}{duplicates}",
+            "a headless session in this process with scope `{}`, not an open window. Window commands (view., window., arrangement., app. and file.) need a live editor{save}{save_as}{versions}{local_versions}{compare}{duplicates}",
             self.session.scope().as_str()
         )
     }
@@ -1216,6 +1391,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::placement_forces::PLACEMENT_FORCES
                 | pcbcraft_engine::board::placement_report::PLACEMENT_REPORT
                 | pcbcraft_engine::board::statistics::STATISTICS
+                | pcbcraft_engine::board::swap_proposal::PROPOSE_SWAPS
                 | pcbcraft_engine::board::mass::BOARD_MASS
                 | pcbcraft_engine::board::model_states::INSPECT_MODEL_STATES
                 | pcbcraft_engine::board::route_length::MEASURE_ROUTES
@@ -1248,6 +1424,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::INSPECT_LAYER_GROUPS
                 | pcbcraft_engine::board::impedance::CALCULATE_IMPEDANCE
                 | pcbcraft_engine::COMPLETE_PACKAGES
+                | pcbcraft_engine::schematic::swap_units::SWAP_UNITS
                 | pcbcraft_engine::part_instances::SET_FIELDS
                 | pcbcraft_engine::JOIN_WIRES
                 | pcbcraft_engine::schematic::place_fields::PLACE_FIELDS
@@ -1280,6 +1457,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::board::artwork_import::IMPORT_ARTWORK
                 | pcbcraft_engine::SET_OUTLINE_DIMENSION
                 | pcbcraft_engine::REPLACE_TRACK_PATH
+                | pcbcraft_engine::SET_PROPERTY
                 | pcbcraft_engine::STRAIGHTEN_TRACKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::TUNE_PAIR_LENGTH

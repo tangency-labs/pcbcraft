@@ -25,11 +25,13 @@ use std::{collections::BTreeSet, io::Write};
 use uuid::Uuid;
 
 mod commands;
+mod diff;
 mod merge;
 mod plan;
 #[cfg(test)]
 mod tests;
 
+pub use diff::{DiffChange, DiffEntry, DiffMappedBy, DiffMapping, DiffMappingEntry, DiffSummary, FieldDiff, RuleSetDiff, diff};
 pub use merge::{Change, Row, Section};
 pub use plan::{MappedBy, Mapping, MappingEntry, Options, Unresolved};
 
@@ -47,6 +49,8 @@ pub const EXPORT: &str = "rules.export_set";
 pub const PREVIEW: &str = "rules.preview_set_import";
 /// Apply a previewed rule set as one undo step.
 pub const IMPORT: &str = "rules.import_set";
+/// Compare two rule-set documents without editing anything.
+pub const DIFF: &str = "rules.diff";
 
 /// Stands in for the board record's own ID while a document or a preview is checked. The ID is
 /// never exported or reported, and an import replaces it.

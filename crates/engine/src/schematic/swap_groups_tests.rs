@@ -12,7 +12,7 @@ const MANIFEST: &str = r#"{"format":"pcbcraft-library/1","id":"swap-tests","name
 
 /// Create four equivalent amplifier units, with symmetric inputs (not an inverting/non-inverting pair),
 /// one shared supply terminal and an ungrouped auxiliary power unit.
-fn quad_symbol() -> Value {
+pub(super) fn quad_symbol() -> Value {
     let mut terminals = Vec::new();
     let mut units = Vec::new();
     let mut gates = Vec::new();
@@ -56,7 +56,7 @@ fn ungrouped_quad_symbol() -> Value {
 }
 
 /// Load the supplied native file through the shared source command and pin its exact revision when placing.
-fn place(session: &mut Session, symbol: &Value) {
+pub(super) fn place(session: &mut Session, symbol: &Value) {
     session
         .execute(
             "library.load_source",

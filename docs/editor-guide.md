@@ -238,7 +238,9 @@ filter buttons above the cards limit them: **Light** or **Dark**, **Standard** o
 leave with the other filters kept. Click a button again to turn it off. When no
 theme matches, the picker says so; **Clear filters** shows every theme again.
 Filters only change which cards show, never the theme in use, and they are not
-saved.
+saved. The two buttons beside
+the filters show the cards as a **Carousel**, one row with arrows, or as a **Grid**,
+which is the default. That choice lasts while the app runs.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
@@ -247,6 +249,7 @@ the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
 the live targets `preferences:theme:<id>` and `preferences:theme_import`. The
+layout buttons are `preferences:theme_layout:carousel` and `:grid`, and the
 filter buttons are `preferences:theme_filter:light`, `:dark`, `:standard`,
 `:high_contrast` and `:imported`.
 
@@ -455,6 +458,11 @@ Both presentations keep the same library, query, selection, result density and
 custom power name, and reopening uses the last presentation. The compact catalog
 stays open after Place or a drag onto the sheet. **A** focuses its search; **Esc**
 releases search focus before another Escape cancels a canvas tool.
+
+A live MCP client reads each window's search text in `inspect_editor` as
+`catalog_query` and sets it with `window.set_catalog_query`, in either
+presentation. The command leaves the catalog as typing in **Search parts**
+does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
 
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
@@ -1013,7 +1021,10 @@ connected to a pad or set the active layer. The **Layers** panel also controls v
 
 Use the workspace picker to switch editors or select an open view in the title bar.
 Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
-Each tree remembers which branches you expanded. The chevron at the right of the
+Each tree remembers which branches you expanded. A live MCP client reads the
+folding rows a window's Browser shows in `inspect_editor` as `browser_nodes`, and
+expands or folds one with `window.set_browser_node`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). The chevron at the right of the
 Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
@@ -1022,7 +1033,12 @@ the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspec
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
 collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins without changing the project. In PCB Layout the Net Inspector lists the
+pins without changing the project. The search field keeps at most 512 bytes of
+text. A live MCP client reads each window's search
+text in `inspect_editor` as `net_inspector_query` and sets it with
+`window.set_net_inspector_query`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). In PCB Layout the
+Net Inspector lists the
 board's nets alongside Properties. Each eye hides or shows that net's airwires
 in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
@@ -1268,7 +1284,11 @@ To author the default for future placements, edit the definition's reference
 offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
 the selected footprints' default references that cover pads, other references
 or the board edge to the first clear side of the footprint, in one undo step;
-see [Tidy reference text](pcb/tidy-reference-text.md).
+see [Tidy reference text](pcb/tidy-reference-text.md). With two or more footprints
+selected, **Properties** offers their shared reference text settings (visibility,
+font, height, stroke width, rotation and alignment) with **Mixed** values and
+per-setting **Reset**; see
+[Edit the reference text of several footprints](pcb/bulk-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
@@ -1338,7 +1358,14 @@ open path with Enter. Rectangle uses two opposite corners. Both use the grid
 and nearby graphic vertices, with the current Track / line width as the physical
 stroke. Esc cancels unfinished geometry before exiting the tool.
 
-On copper, these tools create conductive linework: a rectangle outline becomes
+**Draw → Circle** takes a center and a point on the rim. **Arc** takes a center, a
+start and an end direction, and keeps the shorter sweep. Both work on **Board
+Outline** and on every other visible layer except copper, with the same grid,
+line width and Esc behavior. Drag the rim of a circle or single arc to resize it,
+drag its center handle to move it, or click its diameter or radius to type an
+exact value.
+
+On copper, lines and rectangles create conductive linework: a rectangle outline becomes
 four connected segments. It participates in connectivity, short checks, DRC and
 fabrication and uses the ordinary copper selection/editing tools. Filled copper
 zones use **Layout → Place → Zone** to draw
@@ -1352,13 +1379,14 @@ remain documentation in the native board.
 
 Select **Board Outline** when drawing the physical boundary. Its centerline
 continues to define the board edge; a closed boundary is required for fabrication.
-Board drawings also support exact circular-arc edges (such as rounded corners or
-two-arc circular cut-outs), authored through MCP or command calls. DRC measures
+Board drawings support exact circular-arc edges, such as rounded corners or
+two-arc circular cut-outs. Draw them with **Circle**, **Arc** or **Corners →
+Round**, or author them through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
-and circles along their curves. Compound paths with arcs still use straight
-chords on the canvas. Moving a curved drawing translates its arc centers.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
+displays and picks arcs along their curves, in circles, single arcs and longer
+paths. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
 a through cutout. If a footprint contributes any outline path, even a closed

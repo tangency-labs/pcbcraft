@@ -637,7 +637,8 @@ fn max_via_count_persistence_format_and_validation() {
     refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/75"), "Class maximum via count requires pcbcraft-project/88");
     refused(&plain, |v| v["format"] = json!("pcbcraft-project/88"), "that format requires it");
     refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/86"), "Class maximum via count requires pcbcraft-project/88");
-    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/87"), "Class maximum via count requires pcbcraft-project/88");
+    // The panel format is refused first: it requires a panel recipe, and this project has none.
+    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/87"), "pcbcraft-project/87 requires at least one panel recipe");
     refused(
         &with_limit,
         |v| v["format"] = json!("pcbcraft-project/89"),

@@ -191,6 +191,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                 let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
                 json!({"board":board,"document":document})
             }
+            crate::rule_set::DIFF => {
+                let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
+                json!({"before":document,"after":document})
+            }
             board::fabrication::review::connectivity::CHECK_CONNECTIVITY => {
                 // A read: both hosts check the same generated files and give the same report.
                 json!({"board":board,"files":control.execute(EXPORT_FABRICATION, &json!({})).unwrap()["fabrication"]["files"].clone()})
@@ -445,9 +449,10 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
             board::statistics::STATISTICS => json!({"board":board}),
             // The same, checked in board::mass::tests.
             board::mass::BOARD_MASS => json!({"board":board}),
-            board::placement_report::PLACEMENT_REPORT | board::placement_forces::PLACEMENT_FORCES => {
+            board::placement_report::PLACEMENT_REPORT | board::placement_forces::PLACEMENT_FORCES | board::swap_proposal::PROPOSE_SWAPS => {
                 // A read: both hosts give the same report or the same refusal, never a scope
-                // refusal. The reported figures are checked in board::placement_report::tests.
+                // refusal. The reported figures are checked in board::placement_report::tests
+                // and board::swap_proposal::tests.
                 let params = json!({"board":board,"limit":5});
                 let outcome = |result: Result<Value, CommandError>| result.map_err(|error| (error.code(), error.to_string()));
                 let expected = outcome(control.execute(id, &params));

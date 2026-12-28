@@ -471,6 +471,13 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
+    /// The search text of `host`'s own Net Inspector, whether or not the host is bound or its
+    /// card is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.net_inspector.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.nets.query()) }
+    }
+
     /// Which contextual panels `host` shows and its ribbon tab, whether or not it is bound.
     /// A host that has not been drawn yet reports the panels it will start with.
     #[cfg(not(target_arch = "wasm32"))]
@@ -504,6 +511,24 @@ impl PcbApp {
             browser_collapsed: panels.browser.collapsed,
             nets_collapsed: panels.nets.collapsed,
             comments_collapsed: panels.comments.collapsed,
+        }
+    }
+
+    /// The search text of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.parts.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.parts.query()) }
+    }
+
+    /// Whether `host`'s own compact catalog shows only its header, bound or not. A host that has
+    /// not been drawn yet starts with the whole catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_header_only(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            self.parts.header_only()
+        } else {
+            self.windows.panels.get(&host).is_some_and(|panels| panels.parts.header_only())
         }
     }
 
@@ -619,6 +644,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::UnitSwap(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::NetJoin(review) => {
@@ -784,6 +812,13 @@ impl PcbApp {
             self.automation_unstage(ctx);
         }
         self.windows.panels.retain(|host, _| self.views.hosts.contains_key(host));
+    }
+
+    /// `host`'s own Browser, whether or not the host is bound. A host that has not been drawn
+    /// yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_browser(&self, host: HostId) -> Option<&crate::project_browser::ProjectBrowser> {
+        if host == self.views.host { Some(&self.browser) } else { self.windows.panels.get(&host).map(|panels| &panels.browser) }
     }
 
     /// Exchange only this host's panels; project, files, dialogs and services stay shared.
