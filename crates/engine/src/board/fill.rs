@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 pub(in crate::board) mod arcs;
 mod batch;
+mod bites;
 mod cache;
 pub(in crate::board) mod coverage;
 mod cuts;
@@ -709,7 +710,9 @@ const OPENING_RETRIES: i64 = 3;
 /// the result to the island so no copper moves toward an obstacle. Necks, slivers and spikes
 /// narrower than the width disappear, and convex corners become arcs of half the width; wider
 /// copper and concave corners are unchanged. A neck's removal can split an island in two.
-/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it.
+/// Where the opening itself would leave a thinner neck, [`necks::cut_apart`] cuts it. Where it
+/// bites a few micrometres out of the copper beside an obstacle's corner, [`bites::restore`]
+/// first puts the island's own copper back.
 /// Islands with no part that wide vanish and are returned as removed, with their area and
 /// bounds before the opening. A width of 0 returns the islands unchanged.
 ///
@@ -740,8 +743,11 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
         let direct = island.try_open_island(radius, || is_canceled(canceled));
         // A stopped offset must never enter the general geometry fallback.
         check_cancel(canceled)?;
+        // Put back the copper bitten out beside corners first, so the neck cut sees the final
+        // boundary.
+        let finish = |opened: Regions| necks::cut_apart(bites::restore(opened, &island, radius, narrowest), radius, narrowest);
         if let Some(opened) = direct {
-            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
+            kept.extend(finish(opened).islands());
             continue;
         }
         let opened = match open_in_parts(&island, radius, canceled)? {
@@ -753,7 +759,7 @@ fn open_to_width(material: &Regions, width_nm: i64, canceled: Option<&AtomicBool
             let bounds_nm = island.bounds_nm().ok_or("Removed island has no bounds.")?;
             removed.push(RemovedIsland { reason: RemovalReason::MinimumWidth, area_nm2, bounds_nm });
         } else {
-            kept.extend(necks::cut_apart(opened, radius, narrowest).islands());
+            kept.extend(finish(opened).islands());
         }
     }
     Ok((kept, removed))

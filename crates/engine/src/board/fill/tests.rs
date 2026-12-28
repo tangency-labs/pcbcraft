@@ -3138,6 +3138,34 @@ fn opening_cuts_a_neck_between_sharp_corners_but_not_a_bulge() {
     assert_eq!(islands[0].contains([2_025_000, 1_980_000]).unwrap(), Some(true));
 }
 
+/// Copper a little narrower than 0.15 mm runs up between a wall and the corner of a cutout, with
+/// wide copper below the corner. Opening alone leaves two round ends that meet in a cusp a few
+/// micrometres from the corner, with an edge of about 2 µm or two edges 0.2–0.6 µm apart that
+/// fabrication export refuses (#855). The copper they bit out of the corner must come back.
+/// These are the board coordinates of a zone with these two holes that the design check refused.
+#[test]
+fn opening_beside_a_cutout_corner_keeps_the_corner() {
+    let (x0, y0) = (-19_800_000, -3_800_000);
+    for (width, probe) in [(148_360, true), (148_500, true), (149_000, false)] {
+        let wall = rectangle(x0 + 500_000, y0 + 500_000, 500_000, 2_000_000);
+        // The cutout's corner, and its left side rising from it at 84°.
+        let corner = [x0 + 1_000_000 + width, y0 + 1_500_000];
+        let top = [corner[0] + 104_528, y0 + 2_494_522];
+        let cutout = Regions::polygon(&[corner, [x0 + 1_800_000, corner[1]], [x0 + 1_800_000, top[1]], top]).unwrap();
+        let material = rectangle(x0, y0, 3_000_000, 3_000_000).subtract_independent_enclosed(&[wall, cutout]).unwrap().unwrap();
+        let (islands, removed) = open_to_width(&material, 150_000, None).unwrap();
+        assert!(removed.is_empty(), "{width}");
+        assert_eq!(islands.len(), 1, "{width}");
+        let checked = super::super::fabrication::check_pour_island(&islands[0], crate::board::origin::Frame::BOARD_ZERO);
+        assert!(checked.is_ok(), "{width}: {:?}", checked.err());
+        if probe {
+            // 1.5 µm above the corner, beside the cutout and outside both round ends: copper only
+            // once the bite is put back. At 0.149 mm the round end above reaches this point.
+            assert_eq!(islands[0].contains([corner[0] - 80, corner[1] + 1_500]).unwrap(), Some(true), "{width}");
+        }
+    }
+}
+
 /// The gap between a round clearance and the outline is exactly twice the opening radius, so the
 /// shrunken hole just touches the shrunken outline. The hole must come back at its own size.
 #[test]
