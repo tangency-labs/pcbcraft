@@ -2121,6 +2121,10 @@ export interface CommandSignatures {
       "footprint": string;
       "pad": string;
     };
+    "source_voltage"?: {
+      "unit": "V";
+      "value": string;
+    };
     "target": ({
       "anchor"?: never;
       "kind": "persistent";

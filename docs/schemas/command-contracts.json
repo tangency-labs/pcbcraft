@@ -11005,6 +11005,29 @@
             ],
             "type": "object"
           },
+          "source_voltage": {
+            "additionalProperties": false,
+            "examples": [
+              {
+                "unit": "V",
+                "value": "0.02"
+              }
+            ],
+            "properties": {
+              "unit": {
+                "const": "V"
+              },
+              "value": {
+                "maxLength": 38,
+                "type": "string"
+              }
+            },
+            "required": [
+              "value",
+              "unit"
+            ],
+            "type": "object"
+          },
           "target": {
             "oneOf": [
               {

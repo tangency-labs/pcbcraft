@@ -7437,6 +7437,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
                 kind: ParamKind::TemperatureKelvin,
             },
             Param {
+                name: "source_voltage",
+                required: false,
+                summary: "DC source voltage in volts; overrides the net's authored DC working voltage",
+                kind: ParamKind::DropLimitVolt,
+            },
+            Param {
                 name: "max_drop",
                 required: false,
                 summary: "Drop limit in volts; findings name optimistic-bound exceedances",
