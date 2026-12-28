@@ -814,7 +814,12 @@ mod tests {
             assert_eq!(h.state().session.revision(), rev);
             assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, detached_view, notice.clone())));
 
+            // An idle non-owning schematic window must not display another view's placement notice.
             h.state_mut().views.active.schematic.tool = None;
+            h.run();
+            assert_eq!(h.state().placement_notice.as_ref(), Some(&(rev, detached_view, notice.clone())));
+            assert!(h.query_by_label(notice.as_str()).is_none());
+
             h.state_mut().views.close_host(detached_host);
             h.run();
         }
