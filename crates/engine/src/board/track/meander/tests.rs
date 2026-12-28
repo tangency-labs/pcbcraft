@@ -193,7 +193,7 @@ fn refuses_what_the_segment_cannot_hold() {
     assert!(plan(&spec(100)).unwrap_err().contains("less than one bump"));
     let mut points = spec(15_000_000);
     points.max_points = 10;
-    assert!(plan(&points).unwrap_err().contains("holds at most 1 bumps"));
+    assert!(plan(&points).unwrap_err().contains("points, so at most 1 bumps"));
     let mut chamfer = spec(1_000_000);
     chamfer.chamfer_nm = Some(250_000);
     assert!(plan(&chamfer).unwrap_err().contains("chamfer_nm"));

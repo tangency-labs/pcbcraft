@@ -317,9 +317,10 @@ fn a_meander_lifting_the_track_off_a_partway_joint_is_refused() {
     let error = tune(&mut s, request).unwrap_err();
     assert!(error.contains(&format!("track {spur}")) && error.contains("joins the segment partway along") && error.contains("from_nm"), "{error}");
     assert_eq!((s.revision(), encode_documents(s.snapshot().unwrap()).unwrap()), (revision, before));
-    // Bumps in the first third leave the joint on straight track.
-    let clear = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
-        "from_nm":0,"to_nm":length / 3,"dry_run":true});
+    // A smaller bump in the first 3 mm leaves the joint, 4 mm along, on straight track.
+    assert!(length >= 8_000_000, "the fixture's segment is {length} nm");
+    let clear = json!({"track":middle,"add_length_nm":1_000_000,"amplitude_max_nm":3_000_000,"layout":"packed","side":away,
+        "spacing_nm":segment.width_nm,"from_nm":0,"to_nm":3_000_000,"dry_run":true});
     tune(&mut s, clear).unwrap();
 }
 
