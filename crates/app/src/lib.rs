@@ -208,7 +208,8 @@ use pcbcraft_chrome::{
 };
 use pcbcraft_engine::selection::Selection;
 use pcbcraft_engine::{
-    CONNECT_PINS, DELETE_SYMBOL, MIRROR_SYMBOL, MOVE_SYMBOL, PLACE_SYMBOL, ROTATE_SYMBOL, Session, command, schematic::SymbolDefinition,
+    CONNECT_PINS, DELETE_SYMBOL, MIRROR_SYMBOL, MOVE_SYMBOL, PLACE_SYMBOL, ROTATE_SYMBOL, Session, command,
+    schematic::{QuarterTurn, SymbolDefinition},
 };
 use serde_json::{Value, json};
 
@@ -1610,7 +1611,9 @@ impl PcbApp {
                     });
                 }
             }
-            SymbolAction::Rotate => self.run(ROTATE_SYMBOL, &json!({"symbol": id, "expected_revision": revision})),
+            SymbolAction::Rotate(turn) => {
+                self.run(ROTATE_SYMBOL, &json!({"symbol": id, "clockwise": turn == QuarterTurn::Clockwise, "expected_revision": revision}))
+            }
             SymbolAction::Mirror(axis) => self.run(MIRROR_SYMBOL, &json!({"symbol": id, "axis": axis.as_str(), "expected_revision": revision})),
             SymbolAction::Delete => {
                 self.run(DELETE_SYMBOL, &json!({"symbol": id, "expected_revision": revision}));
@@ -1758,14 +1761,14 @@ impl PcbApp {
         }
     }
 
-    /// Turn a multi-item selection a quarter turn counterclockwise about its center as one
-    /// revision-checked `schematic.rotate_items`, as R turns one symbol. A selection of one item
+    /// Turn a multi-item selection a quarter turn about its center as one
+    /// revision-checked `schematic.rotate_items`, as R and Shift+R turn one symbol. A selection of one item
     /// or none changes nothing here; a refusal shows in status and keeps the selection.
-    fn rotate_selected(&mut self) {
+    fn rotate_selected(&mut self, turn: QuarterTurn) {
         if self.views.active.workspace != Workspace::Schematic || self.views.active.schematic.selection.len() < 2 {
             return;
         }
-        self.run(pcbcraft_engine::ROTATE_ITEMS, &json!({"items":self.views.active.schematic.selection,"expected_revision":self.session.revision()}));
+        self.run(pcbcraft_engine::ROTATE_ITEMS, &json!({"items":self.views.active.schematic.selection,"clockwise":turn == QuarterTurn::Clockwise,"expected_revision":self.session.revision()}));
     }
 
     /// Pick up a multi-item selection for a group move from outside the canvas, as the ribbon's
@@ -3042,7 +3045,7 @@ impl PcbApp {
     /// for disconnected movement. G grabs a multi-item selection, hovered symbol or wire handle
     /// while retaining external attachments. Pickup stays view-only until a click commits it.
     /// Cancel clears only the local preview, and an unfinished tool cannot be replaced by a queued shortcut.
-    /// R rotates an active symbol/field preview, otherwise targeting hovered text before its body.
+    /// R or Shift+R rotates an active symbol/field preview, otherwise targeting hovered text before its body.
     /// D opens a component's saved datasheet
     /// through the host without publishing an engineering edit.
     fn canvas(&mut self, ui: &mut Ui) {
@@ -3136,26 +3139,30 @@ impl PcbApp {
                     // and Y as one picked by a plain click does.
                     let (rotating, mirroring) = if input_enabled
                         && self.views.active.schematic.tool.is_none()
-                        && (rotating || mirroring.is_some())
+                        && (rotating.is_some() || mirroring.is_some())
                         && let Some((kind, id)) =
                             self.views.active.schematic.lone_hierarchy_selection().filter(|(kind, _)| *kind != hierarchy::Kind::Sheet)
                     {
-                        if let Some(source) = source {
-                            self.hierarchy_action(source, kind, id, mirroring.map_or(hierarchy::Action::Rotate, hierarchy::Action::Mirror));
+                        if let Some(source) = source
+                            && let Some(action) = rotating.map(hierarchy::Action::Rotate).or(mirroring.map(hierarchy::Action::Mirror))
+                        {
+                            self.hierarchy_action(source, kind, id, action);
                         }
-                        (false, None)
+                        (None, None)
                     } else {
                         (rotating, mirroring)
                     };
-                    // R on a group turns it about its center; a lone item keeps its own path.
-                    let rotating =
-                        if rotating && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.schematic.selection.len() > 1
-                        {
-                            self.rotate_selected();
-                            false
-                        } else {
-                            rotating
-                        };
+                    // R or Shift+R on a group turns it about its center; a lone item keeps its own path.
+                    let rotating = if let Some(turn) = rotating
+                        && input_enabled
+                        && self.views.active.schematic.tool.is_none()
+                        && self.views.active.schematic.selection.len() > 1
+                    {
+                        self.rotate_selected(turn);
+                        None
+                    } else {
+                        rotating
+                    };
                     // X/Y on a group or a lone drawing mirror it about its center; a lone symbol
                     // keeps the hover path.
                     let mirroring = match mirroring {
@@ -3170,7 +3177,7 @@ impl PcbApp {
                         }
                         other => other,
                     };
-                    if (moving || rotating || mirroring.is_some())
+                    if (moving || rotating.is_some() || mirroring.is_some())
                         && input_enabled
                         && self.views.active.schematic.tool.is_none()
                         && self.views.active.filters.symbols
@@ -3184,7 +3191,7 @@ impl PcbApp {
                                 .flatten()
                                 .map(|(symbol, _)| symbol.id())
                         });
-                        let field = if rotating {
+                        let field = if rotating.is_some() {
                             snapshot.as_deref().and_then(|project| {
                                 let pointer = ui.input(|i| i.pointer.hover_pos())?;
                                 rect.contains(pointer)
@@ -3194,8 +3201,8 @@ impl PcbApp {
                         } else {
                             None
                         };
-                        if let (Some(field), Some(source)) = (field, source) {
-                            self.view_click(source, Click::RotateField(field));
+                        if let (Some(field), Some(source), Some(turn)) = (field, source, rotating) {
+                            self.view_click(source, Click::RotateField(field, turn));
                         } else {
                             let selected = self.views.active.schematic.selection.single_symbol().map(str::to_owned);
                             let target = if moving { selected.or(hovered) } else { hovered.or(selected) };
@@ -3204,7 +3211,7 @@ impl PcbApp {
                                 let action = match (moving, mirroring) {
                                     (true, _) => SymbolAction::DisconnectMove,
                                     (false, Some(axis)) => SymbolAction::Mirror(axis),
-                                    (false, None) => SymbolAction::Rotate,
+                                    (false, None) => SymbolAction::Rotate(rotating.unwrap_or_default()),
                                 };
                                 self.edit_selected(action);
                             }
@@ -3357,8 +3364,8 @@ impl PcbApp {
             (None, Click::EditField(field)) => {
                 self.begin_inline_text(source, inline_text::Target::Symbol { symbol: field.symbol, field: field.field })
             }
-            (None, Click::RotateField(drag)) => {
-                if let Some(layouts) = self.views.active.snapshot(&self.session).and_then(|p| schematic_canvas::fields::rotated(&p, &drag)) {
+            (None, Click::RotateField(drag, turn)) => {
+                if let Some(layouts) = self.views.active.snapshot(&self.session).and_then(|p| schematic_canvas::fields::rotated(&p, &drag, turn)) {
                     self.select(Selection::one_symbol(drag.symbol.clone()));
                     self.set_field_layout(&drag.symbol, layouts, source.revision);
                 }
@@ -3371,8 +3378,8 @@ impl PcbApp {
             }
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
             (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => self.views.active.schematic.tool = None,
-            (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation)) => {
-                label.rotation = (rotation + 90) % 360;
+            (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation, turn)) => {
+                label.rotation = turn.degrees(rotation);
                 self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false });
             }
             (None, Click::NetLabelDrag(label, offset)) => {
@@ -3383,8 +3390,8 @@ impl PcbApp {
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
             (Some(Tool::Text { .. }), Click::TextCommit(text)) => self.commit_text(source, text),
             (Some(Tool::Text { .. }), Click::TextCancel) => self.views.active.schematic.tool = None,
-            (Some(Tool::Text { mut text, revision }), Click::TextRotate) => {
-                text.rotation = (text.rotation + 90) % 360;
+            (Some(Tool::Text { mut text, revision }), Click::TextRotate(turn)) => {
+                text.rotation = turn.degrees(text.rotation);
                 self.views.active.schematic.tool = Some(Tool::Text { text, revision });
             }
             (None, Click::TextAction(text, action)) => self.text_action(source, text, action),
@@ -3626,9 +3633,9 @@ impl PcbApp {
             ToolAction::FlipWire => {
                 self.views.active.schematic.wire_draft.horizontal_first = !self.views.active.schematic.wire_draft.horizontal_first;
             }
-            ToolAction::Rotate => {
+            ToolAction::Rotate(turn) => {
                 if let Some(Tool::PlaceSymbol { turns, .. }) = &mut self.views.active.schematic.tool {
-                    *turns = (*turns + 1) % 4;
+                    *turns = turn.turns(*turns);
                 }
             }
             ToolAction::Cancel => {
@@ -3725,7 +3732,7 @@ impl PcbApp {
         if view != self.views.active.id() || !ctx.input(|input| input.focused) || self.project_action_pending() {
             return;
         }
-        self.views.active.schematic.rotate_requested = false;
+        self.views.active.schematic.rotate_requested = None;
         self.views.active.schematic.mirror_requested = None;
         self.views.active.schematic.edit_requested = false;
         self.views.active.schematic.datasheet_requested = false;
@@ -4084,6 +4091,7 @@ impl PcbApp {
                         || [
                             keymap::SCHEMATIC_EDIT,
                             keymap::SCHEMATIC_ROTATE,
+                            keymap::SCHEMATIC_ROTATE_CW,
                             keymap::SCHEMATIC_MOVE,
                             keymap::SCHEMATIC_MIRROR_X,
                             keymap::SCHEMATIC_MIRROR_Y,
@@ -4150,16 +4158,16 @@ impl PcbApp {
             if !matches!(self.views.active.schematic.tool, Some(Tool::NetLabel { .. } | Tool::Text { .. }))
                 && (!hierarchy_hovered
                     || matches!(self.views.active.schematic.tool, Some(Tool::PlaceSymbol { .. } | Tool::Move { .. } | Tool::Field { .. })))
-                && self.keymap.consume(ctx, keymap::SCHEMATIC_ROTATE)
+                && let Some(turn) = self.keymap.consume_schematic_turn(ctx)
             {
                 if let Some(Tool::PlaceSymbol { turns, .. }) = &mut self.views.active.schematic.tool {
-                    *turns = (*turns + 1) % 4;
+                    *turns = turn.turns(*turns);
                 } else if let Some(Tool::Field { drag, .. }) = &mut self.views.active.schematic.tool {
-                    drag.rotation = (drag.rotation + 90) % 360;
+                    drag.rotation = turn.degrees(drag.rotation);
                 } else if let Some(Tool::Move { turns, .. }) = &mut self.views.active.schematic.tool {
-                    *turns = (*turns + 1) % 4;
+                    *turns = turn.turns(*turns);
                 } else if self.views.active.schematic.tool.is_none() {
-                    self.views.active.schematic.rotate_requested = true;
+                    self.views.active.schematic.rotate_requested = Some(turn);
                 }
             }
             // X/Y reflect the hovered or selected symbol across its center without changing which

@@ -10,7 +10,7 @@ use pcbcraft_chrome::{MenuItem, Tokens, canvas_text, shell, theme};
 use pcbcraft_engine::{
     Project, SheetTarget,
     hierarchy::{self as engine, Direction, PinEdge},
-    schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, TextAlign, WireEndpoint},
+    schematic::{GRID_NM, MirrorAxis, PinOrientation, Point, QuarterTurn, TextAlign, WireEndpoint},
 };
 use serde_json::json;
 
@@ -63,8 +63,8 @@ pub(super) enum Action {
     Edit,
     Move,
     Delete,
-    /// R: a label turns a quarter turn counterclockwise about its anchor; a sheet pin refuses.
-    Rotate,
+    /// R or Shift+R: a label turns a quarter turn about its anchor; a sheet pin refuses.
+    Rotate(QuarterTurn),
     /// X or Y: a label mirrors its facing; a sheet pin moves to the opposite edge.
     Mirror(MirrorAxis),
 }
@@ -813,6 +813,7 @@ pub(super) fn input(
                 let edit_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_EDIT);
                 let move_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MOVE);
                 let rotate_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE);
+                let rotate_cw_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_ROTATE_CW);
                 let mirror_x_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X);
                 let mirror_y_key = keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y);
                 use pcbcraft_chrome::{menu::MenuIcon, workspace::ToolIcon};
@@ -826,7 +827,11 @@ pub(super) fn input(
                     Kind::Label => vec![
                         (MenuItem::new("Properties…").tool_icon(ToolIcon::Settings).shortcut(&edit_key), Action::Edit),
                         (MenuItem::new("Move").tool_icon(ToolIcon::Move).shortcut(&move_key), Action::Move),
-                        (MenuItem::new("Rotate").tool_icon(ToolIcon::Rotate).shortcut(&rotate_key), Action::Rotate),
+                        (MenuItem::new("Rotate").tool_icon(ToolIcon::Rotate).shortcut(&rotate_key), Action::Rotate(QuarterTurn::Counterclockwise)),
+                        (
+                            MenuItem::new("Rotate Clockwise").tool_icon(ToolIcon::Rotate).shortcut(&rotate_cw_key),
+                            Action::Rotate(QuarterTurn::Clockwise),
+                        ),
                         (MenuItem::new("Mirror X").tool_icon(ToolIcon::Mirror).shortcut(&mirror_x_key), Action::Mirror(MirrorAxis::Horizontal)),
                         (MenuItem::new("Mirror Y").tool_icon(ToolIcon::Mirror).shortcut(&mirror_y_key), Action::Mirror(MirrorAxis::Vertical)),
                         (MenuItem::new("Delete Hierarchical Label").tool_icon(ToolIcon::Delete).shortcut("Del").danger(), Action::Delete),
@@ -915,9 +920,11 @@ pub(super) fn input(
             Some(Action::Move)
         } else if keymap.consume_schematic_delete(ui.ctx()) {
             Some(Action::Delete)
-        } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
+        } else if kind != Kind::Sheet
+            && let Some(turn) = keymap.consume_schematic_turn(ui.ctx())
+        {
             // A sheet symbol has no R, X or Y; labels and sheet pins take them.
-            Some(Action::Rotate)
+            Some(Action::Rotate(turn))
         } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_X) {
             Some(Action::Mirror(MirrorAxis::Horizontal))
         } else if kind != Kind::Sheet && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MIRROR_Y) {
@@ -1011,7 +1018,7 @@ impl PcbApp {
                     &json!({"id":format!("{}-{id}",if kind==Kind::Sheet{"sheet-symbol"}else{"label"}),"expected_revision":source.revision}),
                 );
             }
-            Action::Rotate | Action::Mirror(_) => {
+            Action::Rotate(_) | Action::Mirror(_) => {
                 if kind == Kind::Label {
                     self.turn_hierarchical_label(source, &project, id, action);
                 }
@@ -1019,7 +1026,7 @@ impl PcbApp {
         }
     }
 
-    /// Turn (R) or mirror (X/Y) the hierarchical label `id` about its wire anchor through
+    /// Turn (R/Shift+R) or mirror (X/Y) the hierarchical label `id` about its wire anchor through
     /// `schematic.edit_hierarchical_label` with a new `orientation`, as one undoable edit that
     /// MCP can make the same way. The facing starts from the label's current one, including the
     /// default for its direction when none is stored. Name, direction, anchor and parent pin stay.
@@ -1031,7 +1038,7 @@ impl PcbApp {
         };
         let facing = label.orientation();
         let next = match action {
-            Action::Rotate => engine::turned_orientation(facing),
+            Action::Rotate(turn) => turn.facing(facing),
             Action::Mirror(axis) => engine::mirrored_orientation(facing, axis),
             _ => return,
         };
@@ -1067,7 +1074,7 @@ impl PcbApp {
                 let drag = Box::new(pin_gesture(project, block, &pin, true));
                 self.views.active.schematic.tool = Some(Tool::SheetGesture { drag, revision: source.revision });
             }
-            Action::Rotate => {
+            Action::Rotate(_) => {
                 self.message = Some("A sheet pin faces the edge it sits on: move it to another edge to turn it.".into());
             }
             Action::Mirror(axis) => match project.mirrored_sheet_pin(block, id, axis) {

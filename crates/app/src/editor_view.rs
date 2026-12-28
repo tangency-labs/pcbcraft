@@ -567,7 +567,8 @@ pub(super) struct SchematicState {
     pub(super) whole_wire_drag: bool,
     pub(super) tool: Option<Tool>,
     pub(super) wire_draft: Draft,
-    pub(super) rotate_requested: bool,
+    /// A requested quarter turn of the hovered or selected symbol, field or group.
+    pub(super) rotate_requested: Option<pcbcraft_engine::schematic::QuarterTurn>,
     /// A requested screen-axis reflection of the hovered or selected symbol.
     pub(super) mirror_requested: Option<pcbcraft_engine::schematic::MirrorAxis>,
     pub(super) edit_requested: bool,
@@ -2104,7 +2105,7 @@ impl EditorView {
         self.schematic.tool = None;
         self.schematic.wire_draft = Draft::default();
         self.schematic.preview_cache.clear();
-        self.schematic.rotate_requested = false;
+        self.schematic.rotate_requested = None;
         self.schematic.mirror_requested = None;
         self.schematic.edit_requested = false;
         self.schematic.text_edit = None;

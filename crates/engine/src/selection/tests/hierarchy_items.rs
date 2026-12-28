@@ -328,6 +328,31 @@ fn group_rotate_turns_hierarchical_labels_and_their_facing() {
     assert_eq!(f.child().symbols()[0].position, at(20, 0));
 }
 
+/// `clockwise` turns the group the other way about the same center, as one undo step, and a
+/// counterclockwise turn afterwards restores every position, facing and pose.
+#[test]
+fn clockwise_group_rotate_is_the_inverse_of_the_default() {
+    let mut f = fixture();
+    let before = f.s.snapshot().unwrap();
+    let revision = f.s.revision();
+    let (child, items) = (f.child, f.child_group());
+    let params = json!({"sheet":child.id(),"items":items,"clockwise":true,"expected_revision":revision});
+    f.s.apply(ROTATE_ITEMS, &params).unwrap();
+    assert_eq!(f.s.revision(), revision + 1);
+    assert_eq!(f.labels(), [(at(15, -5), PinOrientation::Down), (at(5, -5), PinOrientation::Up)]);
+    let c = f.child();
+    assert_eq!((c.symbols()[0].position, c.symbols()[0].turns()), (at(15, 15), 3));
+    let wire = c.wires().iter().find(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))).unwrap();
+    assert_eq!(c.wire_path(wire).first(), Some(&at(15, -5)));
+    f.transform(child, ROTATE_ITEMS, &items, None).unwrap();
+    assert_eq!(f.labels(), [(at(0, 0), PinOrientation::Right), (at(0, 10), PinOrientation::Left)]);
+    let c = f.child();
+    assert_eq!((c.symbols()[0].position, c.symbols()[0].turns()), (at(20, 0), 0));
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    f.s.apply("edit.undo", &Value::Null).unwrap();
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+}
+
 /// X reflects the child labels about the group's center line and swaps left and right facings;
 /// Y swaps their places top to bottom and keeps a left or right facing, storing none that did
 /// not change. Each is one undo step.

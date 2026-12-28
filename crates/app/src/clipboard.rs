@@ -488,11 +488,11 @@ impl PcbApp {
             self.views.active.schematic.clipboard.paste = None;
             return false;
         }
-        if input_enabled && self.keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_ROTATE) {
+        if input_enabled && let Some(turn) = self.keymap.consume_schematic_turn(ui.ctx()) {
             if placement.fragment.has_hierarchy() {
                 self.message = Some("Hierarchical sheet symbols and interfaces retain their orientation.".into());
             } else {
-                placement.options.quarter_turns = (placement.options.quarter_turns + 1) % 4;
+                placement.options.quarter_turns = turn.turns(placement.options.quarter_turns);
                 self.views.active.schematic.clipboard.paste = Some(placement.clone());
             }
         }
