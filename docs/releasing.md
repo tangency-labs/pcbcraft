@@ -68,6 +68,13 @@ Linux checks formatting and schemas. Packaging runs its CLI/fixture smoke checks
 and verifies the download checksums. Every test platform and package build must
 pass before the workflow stages or publishes a release.
 
+On forks, desktop previews, Nightly packages and macOS release tests use
+`macos-26` by default. To switch images, set the repository variable
+`CI_RUNNER_MACOS_RELEASE` to a GitHub-hosted Apple Silicon label before starting
+a new build. The packaging job builds natively for ARM64, so an Intel label
+would produce the wrong architecture. Regular CI uses `CI_RUNNER_MACOS` independently.
+Fork Windows release tests have the same 210-minute limit as Windows CI.
+
 Leave **Publish release** unchecked to review the draft and test its downloads.
 Select it to publish in the same run after tests and packaging pass; GitHub creates
 `vX.Y.Z` at the built commit when the draft is published. Existing published
