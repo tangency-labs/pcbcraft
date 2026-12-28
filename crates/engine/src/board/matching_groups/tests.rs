@@ -1507,7 +1507,7 @@ fn schematic_groups_keep_a_class_via_limit() {
     session.execute(crate::net_classes::CREATE, &class).unwrap();
     let saved = save(&session);
     let entry = String::from_utf8(saved[ENTRY_POINT].clone()).unwrap();
-    assert!(entry.contains("\"format\": \"pcbcraft-project/87\""), "{entry}");
+    assert!(entry.contains("\"format\": \"pcbcraft-project/88\""), "{entry}");
     assert_eq!(entry.lines().filter(|line| line.contains("RGMII RX")).count(), 1);
     let archive = decode_packed(&encode_packed(session.snapshot().unwrap()).unwrap()).unwrap();
     assert_eq!(archive.documents, saved);
@@ -1522,7 +1522,7 @@ fn schematic_groups_keep_a_class_via_limit() {
     session.execute(REMOVE, &remove).unwrap();
     let limited = save(&session);
     let entry = String::from_utf8(limited[ENTRY_POINT].clone()).unwrap();
-    assert!(entry.contains("\"format\": \"pcbcraft-project/87\"") && !entry.contains("matching_groups"), "{entry}");
+    assert!(entry.contains("\"format\": \"pcbcraft-project/88\"") && !entry.contains("matching_groups"), "{entry}");
     assert_eq!(save_project(decode_documents(&limited).unwrap()), limited);
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(save(&session), saved);

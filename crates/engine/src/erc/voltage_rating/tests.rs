@@ -30,6 +30,8 @@ fn session() -> Session {
     with_parts(&[("unrated", None), ("rated", Some("6.3"))])
 }
 
+mod chain_timing;
+mod links;
 mod polarity;
 
 /// Build a test session with capacitor definitions in `LIBRARY`, using bundled
@@ -86,9 +88,14 @@ fn with_parts(parts: &[(&str, Option<&str>)]) -> Session {
 
 /// Place a capacitor with its pins on two named nets, and return its component ID.
 fn place(session: &mut Session, definition: &str, x_nm: i64, nets: [&str; 2]) -> String {
+    place_at(session, definition, [x_nm, 0], nets)
+}
+
+/// [`place`] at any point of the sheet.
+fn place_at(session: &mut Session, definition: &str, [x_nm, y_nm]: [i64; 2], nets: [&str; 2]) -> String {
     let resolved = session.execute(sources::RESOLVE_PART, &json!({"library":LIBRARY,"definition":definition,"definition_revision":1})).unwrap();
     let params =
-        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":0});
+        json!({"library":LIBRARY,"definition":definition,"definition_revision":1,"definition_digest":resolved["digest"],"x_nm":x_nm,"y_nm":y_nm});
     apply(session, PLACE_PART, params).unwrap();
     let symbol = session.project().unwrap().symbols().last().unwrap();
     let (component, pins): (_, Vec<Point>) = (format!("component-{}", symbol.component), symbol.pins().to_vec());
@@ -409,6 +416,30 @@ fn a_waiver_accepts_the_compared_voltages() {
     assert_eq!(higher.stale_waivers[0].status, erc::waivers::Stale::Changed);
 }
 
+/// The power tree lists the findings of this rule and nothing else: none without a rule, the same
+/// values as the check with one, and none once the finding is waived.
+#[test]
+fn the_power_tree_lists_the_unwaived_findings() {
+    let mut session = session();
+    let part = place(&mut session, "rated", 0, ["VCC", "GND"]);
+    declare(&mut session, "VCC", "5", "dc", Some("GND"));
+    let tree = |session: &Session| session.project().unwrap().power_tree(session.revision()).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+
+    apply(&mut session, SET, rules(50)).unwrap();
+    let (listed, checked) = (tree(&session), report(&session));
+    assert_eq!((listed.summary.voltage_warnings, listed.voltage_warnings.len()), (1, 1));
+    let (warning, finding) = (&listed.voltage_warnings[0], &checked.findings[0]);
+    assert_eq!((&warning.component, warning.severity, &warning.key), (&part, "warning", &finding.key));
+    assert_eq!([&warning.rating_volts, &warning.limit_volts, &warning.applied_volts], ["6.3", "3.15", "5"]);
+    assert_eq!((&warning.nets, &warning.message), (&finding.nets, &finding.message));
+    assert_eq!(serde_json::to_vec(&listed).unwrap(), serde_json::to_vec(&tree(&session)).unwrap());
+
+    let key = finding.key.clone();
+    apply(&mut session, erc::waivers::WAIVE, json!({"finding":{"key":key},"reason":"Short pulses only"})).unwrap();
+    assert_eq!((tree(&session).summary.voltage_warnings, tree(&session).voltage_warnings.len()), (0, 0));
+}
+
 /// A part over its limit keeps the pair of nets it could not compare, so a waiver of the finding
 /// does not hide that the part was only partly checked. Without a voltage over the limit, the
 /// unknown pair leaves the part unchecked as before.
@@ -421,13 +452,14 @@ fn a_part_over_its_limit_keeps_its_unknown_pair() {
         circular: false,
     };
     let (high, ground, floating) = (net(1, Some("10")), net(2, Some("0")), net(3, None));
-    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap();
+    let highest = |chain: &&Chain, other: &&Chain| chain.highest_to(other);
+    let over = compare(volts("6.3"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap();
     assert!(over.over);
     assert_eq!((over.nets, over.applied), ([0, 1], volts("10")));
     assert_eq!(over.unknown, Some((Reason::VoltageUnknown, vec![0, 2])));
-    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)]).unwrap_err();
+    let within = compare(volts("63"), 100, &[(0, &high), (1, &ground), (2, &floating)], highest).unwrap_err();
     assert_eq!(within, (Reason::VoltageUnknown, vec![0, 2]));
-    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)]).unwrap().unknown.is_none());
+    assert!(compare(volts("6.3"), 100, &[(0, &high), (1, &ground)], highest).unwrap().unknown.is_none());
 }
 
 /// A derated limit keeps the fraction of a quantum that the percentage leaves, and a whole limit
@@ -577,7 +609,7 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     };
     let before = check(&session, "pcbcraft-project/83");
     update(&mut session, json!({}), json!(2));
-    let limited = check(&session, "pcbcraft-project/87");
+    let limited = check(&session, "pcbcraft-project/88");
     let entry: Json = serde_json::from_slice(&limited[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
     // Clearing the limit raises the class revision only: the other records are saved as before.
@@ -595,7 +627,7 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     // A class drill limit shares the via limit header and stays when the via limit is cleared.
     let holes = json!({"min_plated_drill_nm":500_000});
     update(&mut session, holes.clone(), json!(2));
-    let both = check(&session, "pcbcraft-project/87");
+    let both = check(&session, "pcbcraft-project/88");
     let entry: Json = serde_json::from_slice(&both[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["format"], net_classes::VIA_COUNT_FORMAT);
     update(&mut session, holes.clone(), Json::Null);
@@ -603,14 +635,14 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
     let entry: Json = serde_json::from_slice(&holes_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["format"], net_classes::HOLE_FORMAT);
     session.apply("edit.undo", &Json::Null).unwrap();
-    assert_eq!(check(&session, "pcbcraft-project/87"), both);
+    assert_eq!(check(&session, "pcbcraft-project/88"), both);
 
     // A temperature-rise target on the class shares the via limit header. Clearing the via limit
     // leaves the target's own format, and clearing the target instead leaves the via limit's.
     let target = json!({"kind":"net_class","project":session.project().unwrap().id(),"class":id});
     let intent = |rise: Json| json!({"version":1,"target":target,"intent":{"allowed_temperature_rise":rise}});
     apply(&mut session, crate::nets::intent::SET, intent(json!({"value":"10","unit":"K"}))).unwrap();
-    let sized = check(&session, "pcbcraft-project/87");
+    let sized = check(&session, "pcbcraft-project/88");
     let entry: Json = serde_json::from_slice(&sized[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
     assert_eq!(entry["net_classes"]["definitions"][0]["authored_intent"]["rise_k"], "10");
@@ -621,16 +653,16 @@ fn class_via_limit_preserves_ratings_waivers_and_placement_columns() {
         documents.insert(ENTRY_POINT.into(), serde_json::to_vec_pretty(&entry).unwrap());
         decode_documents(&documents).unwrap_err()
     };
-    assert!(with_header("pcbcraft-project/86").contains("Class maximum via count requires pcbcraft-project/87"));
+    assert!(with_header("pcbcraft-project/86").contains("Class maximum via count requires pcbcraft-project/88"));
     update(&mut session, holes.clone(), Json::Null);
     let target_only = check(&session, "pcbcraft-project/86");
     let entry: Json = serde_json::from_slice(&target_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["definitions"][0]["authored_intent"]["rise_k"], "10");
     assert!(entry["net_classes"]["definitions"][0].get("max_via_count").is_none());
     session.apply("edit.undo", &Json::Null).unwrap();
-    assert_eq!(check(&session, "pcbcraft-project/87"), sized);
+    assert_eq!(check(&session, "pcbcraft-project/88"), sized);
     apply(&mut session, crate::nets::intent::SET, intent(Json::Null)).unwrap();
-    let limit_only = check(&session, "pcbcraft-project/87");
+    let limit_only = check(&session, "pcbcraft-project/88");
     let entry: Json = serde_json::from_slice(&limit_only[ENTRY_POINT]).unwrap();
     assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
     assert!(entry["net_classes"]["definitions"][0].get("authored_intent").is_none(), "{entry}");

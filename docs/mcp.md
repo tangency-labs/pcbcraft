@@ -81,11 +81,18 @@ Open **Assistant** from the chat icon next to Preferences or press
 drag the inside edge to resize, or use **Pop out Assistant** to move the chat
 into its own window. **Dock Assistant** returns it to the workspace. The minimized strip shows
 when the agent is working or waiting for your approval.
+While a task runs, the status counts its time in the panel and on the minimized strip, also while
+it waits for your approval. When the
+task completes, is stopped or fails, the conversation keeps how long it ran.
 Minimize folds the panel into the bottom-right strip. Close hides the panel
 and keeps the conversation available when you reopen it.
 
 Right-click the draft to cut or copy selected text, or paste at the cursor.
 Right-click a message or reply to copy its full text, including Markdown formatting.
+Each message and reply shows the local time it was sent or began and has a **Copy** button,
+which Tab reaches and Enter or Space presses. **Copy** takes the same full text as the
+right-click action, without times, status labels or controls. Drag across text to copy only
+that part.
 
 [![The native Assistant panel with the agent chooser and Connect button.](book/images/assistant.png)](book/images/assistant.png)
 
@@ -255,10 +262,12 @@ composes with its quarter-turn rotation, keeps attached wires on their terminals
 and is one undoable revision-checked edit. Applying the same axis twice restores
 the original pose; inspection publishes `mirrored` on each affected symbol.
 Rotating or mirroring in place keeps an attached wire on a net label or power pin
-it passed, by keeping its old route to that point.
+it passed, by keeping its old route to that point. An in-place rotation or mirror
+that would lay an attached wire along another net's wire or across another
+net's pin is refused unchanged; reroute the wire first.
 `schematic.mirror_items` mirrors an `items` selection (the shape `schematic.move_items`
 takes) across `axis` as one revision-checked undo step. The pivot is the center of
-the selected symbol origins, net-label anchors and wire vertices, snapped so grid
+the selected symbol origins, net-label anchors, wire vertices and bus points, snapped so grid
 points stay on the grid; mirroring twice on the same axis restores the group. An
 empty selection, an unknown ID or an item on another sheet is refused unchanged.
 `schematic.move_symbol`, `schematic.rotate_symbol`, `schematic.mirror_symbol`,

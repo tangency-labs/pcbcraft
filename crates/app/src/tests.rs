@@ -78,6 +78,8 @@ mod grid_snap;
 mod grid_spacing;
 mod group_grab;
 pub(super) mod hierarchy;
+#[cfg(not(target_arch = "wasm32"))]
+mod home_gerber_viewer;
 mod inspection_selection;
 mod issue_report;
 #[cfg(not(target_arch = "wasm32"))]
@@ -94,6 +96,7 @@ mod no_connect;
 mod optional_board;
 mod panel_docking;
 mod pin_pad_counterparts;
+mod power_tree;
 mod preview_style;
 mod project_template;
 mod rating_rules;

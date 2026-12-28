@@ -77,6 +77,7 @@ enum Action {
     MirrorVertical,
     Rules,
     Erc,
+    PowerTree,
     Annotate,
     Bom,
     Components,
@@ -301,6 +302,7 @@ const ANALYZE: &[Group] = &[
         title: "Electrical",
         tools: &[
             tool(Action::Erc, "ERC", Icon::Erc, "Run electrical rules check", None),
+            tool(Action::PowerTree, "Power Tree", Icon::Power, "Inspect the schematic power tree", None),
             tool(Action::Rules, "Rules", Icon::Rules, "Edit net classes, assignments and board defaults.", None),
             tool(Action::Annotate, "Annotate", Icon::Annotate, "Annotate schematic references", None),
         ],
@@ -351,6 +353,7 @@ impl Action {
             self,
             Self::NoConnect
                 | Self::Erc
+                | Self::PowerTree
                 | Self::Components
                 | Self::Bom
                 | Self::Variants
@@ -447,7 +450,7 @@ impl Action {
                         || app.views.active.schematic.selection.single_text().is_some()
                         || (self == Self::Move && app.views.active.schematic.selection.single_graphic().is_some())
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
-                        || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_)))))
+                        || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))))
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
@@ -456,13 +459,12 @@ impl Action {
                         || app.views.active.schematic.selection.single_text().is_some()
                         || app.views.active.schematic.selection.single_graphic().is_some()
                         || app.views.active.schematic.selection.len() > 1
-                        || matches!(app.views.active.schematic.selected_bus, Some(crate::bus::Item::Entry(_))))
+                        || matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_))))
             }
             Self::Delete => {
                 schematic
                     && (!app.views.active.schematic.selection.is_empty()
                         || app.views.active.schematic.selected_hierarchy.is_some()
-                        || app.views.active.schematic.selected_bus.is_some()
                         || app.views.active.schematic.selection.single_net_label().is_some())
             }
             Self::Arrange(arrange) => {
@@ -661,12 +663,13 @@ impl PcbApp {
             Action::BusEntry => self.begin_bus_entry(),
             Action::NoConnect => self.begin_no_connect(),
             Action::Erc => self.run_erc(),
+            Action::PowerTree => self.open_power_tree(),
             Action::Components => self.open_component_table(),
             Action::Bom => self.open_bom(),
             Action::Variants => self.open_variants(),
             Action::Move | Action::Rotate => {
                 if action == Action::Rotate
-                    && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus
+                    && let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus()
                 {
                     self.turn_bus_entry(id, pcbcraft_engine::buses::Direction::rotated);
                 } else if action == Action::Move
@@ -721,7 +724,7 @@ impl PcbApp {
                 } else {
                     pcbcraft_engine::schematic::MirrorAxis::Vertical
                 };
-                if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus {
+                if let Some(crate::bus::Item::Entry(id)) = self.views.active.schematic.selected_bus() {
                     self.turn_bus_entry(id, move |direction| direction.mirrored(axis));
                 } else {
                     self.mirror_selected(axis);
@@ -741,7 +744,7 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.hierarchy_action(source, kind, id, crate::hierarchy::Action::Delete);
                     }
-                } else if let Some(item) = self.views.active.schematic.selected_bus {
+                } else if let Some(item) = self.views.active.schematic.selected_bus() {
                     self.delete_bus_item(item);
                 } else {
                     self.delete_selection();

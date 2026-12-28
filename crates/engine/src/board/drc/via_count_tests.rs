@@ -569,7 +569,7 @@ fn arc_leaving_and_reentering_one_pad_is_a_copper_loop() {
     assert!(findings(&report, "via_count_unavailable").is_empty(), "{report}");
 }
 
-/// `max_via_count` selects `pcbcraft-net-classes/8` and `pcbcraft-project/87` only while set,
+/// `max_via_count` selects `pcbcraft-net-classes/8` and `pcbcraft-project/88` only while set,
 /// round-trips losslessly (including alongside class thermal settings), preserves on omitted
 /// update, clears with `null`, and refuses invalid formats/bounds.
 #[test]
@@ -580,11 +580,11 @@ fn max_via_count_persistence_format_and_validation() {
     assert_eq!(document(&plain, ENTRY_POINT)["format"], CURRENT_PROJECT_FORMAT);
     assert_eq!(document(&plain, ENTRY_POINT)["net_classes"]["format"], FORMAT);
 
-    // Setting `max_via_count` switches to project/87 and net-classes/8.
+    // Setting `max_via_count` switches to project/88 and net-classes/8.
     s.apply(net_classes::UPDATE, &json!({"class":class_id,"name":"Clock","rules":{},"max_via_count":2,"expected_revision":s.revision()})).unwrap();
     let with_limit = encode_documents(s.snapshot().unwrap()).unwrap();
     let entry = document(&with_limit, ENTRY_POINT);
-    assert_eq!(entry["format"], "pcbcraft-project/87");
+    assert_eq!(entry["format"], "pcbcraft-project/88");
     assert_eq!(entry["net_classes"]["format"], VIA_COUNT_FORMAT);
     assert_eq!(entry["net_classes"]["definitions"][0]["max_via_count"], 2);
     assert_eq!(encode_documents(decode_documents(&with_limit).unwrap()).unwrap(), with_limit);
@@ -599,14 +599,14 @@ fn max_via_count_persistence_format_and_validation() {
     assert_eq!(s.project().unwrap().net_classes().get(class_id).unwrap().revision, class_rev_before);
     assert_eq!(s.project().unwrap().net_classes().get(class_id).unwrap().max_via_count, Some(2));
 
-    // Coexistence with class thermal settings stays in project/87 and net-classes/8.
+    // Coexistence with class thermal settings stays in project/88 and net-classes/8.
     s.apply(
         net_classes::UPDATE,
         &json!({"class":class_id,"name":"Clock","rules":{},"thermal":{"connection":"solid"},"expected_revision":s.revision()}),
     )
     .unwrap();
     let both = encode_documents(s.snapshot().unwrap()).unwrap();
-    assert_eq!(document(&both, ENTRY_POINT)["format"], "pcbcraft-project/87");
+    assert_eq!(document(&both, ENTRY_POINT)["format"], "pcbcraft-project/88");
     assert_eq!(document(&both, ENTRY_POINT)["net_classes"]["format"], VIA_COUNT_FORMAT);
     assert_eq!(encode_documents(decode_documents(&both).unwrap()).unwrap(), both);
 
@@ -634,13 +634,14 @@ fn max_via_count_persistence_format_and_validation() {
     refused(&with_limit, |v| v["net_classes"]["format"] = json!("pcbcraft-net-classes/6"), "Class maximum via count requires pcbcraft-net-classes/8");
     refused(&plain, |v| v["net_classes"]["format"] = json!(VIA_COUNT_FORMAT), "requires a class maximum via count");
     refused(&with_limit, |v| v["net_classes"]["definitions"][0]["max_via_count"] = json!(1001), "max_via_count must be an integer from 0 to 1000");
-    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/75"), "Class maximum via count requires pcbcraft-project/87");
-    refused(&plain, |v| v["format"] = json!("pcbcraft-project/87"), "that format requires it");
-    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/86"), "Class maximum via count requires pcbcraft-project/87");
+    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/75"), "Class maximum via count requires pcbcraft-project/88");
+    refused(&plain, |v| v["format"] = json!("pcbcraft-project/88"), "that format requires it");
+    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/86"), "Class maximum via count requires pcbcraft-project/88");
+    refused(&with_limit, |v| v["format"] = json!("pcbcraft-project/87"), "Class maximum via count requires pcbcraft-project/88");
     refused(
         &with_limit,
-        |v| v["format"] = json!("pcbcraft-project/88"),
-        "saved by a newer PCBCraft in format pcbcraft-project/88; this version reads formats up to pcbcraft-project/87",
+        |v| v["format"] = json!("pcbcraft-project/89"),
+        "saved by a newer PCBCraft in format pcbcraft-project/89; this version reads formats up to pcbcraft-project/88",
     );
 
     // Command boundary refuses out-of-range and non-integer values.

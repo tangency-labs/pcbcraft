@@ -192,6 +192,7 @@ other parts excluded from the board, or from both the BOM and position files, ha
 row. A part a build does not fit keeps its row and reads **Not fitted**.
 Each build shows effective population (including when inherited from Base), field
 overrides and any substitute with its mapping check and electrical suitability.
+A value override reads as in that build's BOM, such as `Value=4.7 kΩ`.
 Hover over a shortened cell to see its full text. Click a row to locate its units
 and footprints in open views. **Export matrix CSV** writes all columns and rows in
 the BOM's natural reference order (R2 before R10), regardless of table sorting, using
