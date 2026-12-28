@@ -32,7 +32,6 @@ pub(super) struct IpcPreview {
     pub(super) plan_token: String,
     // Keep the original import baseline separate: refreshing edits must not make them replaceable.
     pub(super) staged_setup: serde_json::Value,
-    imported_pruning: PrunedMemberships,
     imported_warning_count: usize,
     reviewed_candidate: Option<Box<Candidate>>,
     pub(super) replacement_params: serde_json::Value,
@@ -397,12 +396,21 @@ pub(super) fn parse_board_setup_preview(board_preview: Option<&serde_json::Value
     (pruned, affected_object_count, can_apply, refusal)
 }
 
-/// Ordinary preview sees an already normalized draft. Carry forward imported removals only
-/// for surviving groups and still-retired copper, counting overlaps with fresh evidence once.
-pub(super) fn refreshed_pruning_count(setup: &BoardSetup, imported: &PrunedMemberships, mut current: PrunedMemberships) -> usize {
+/// Import and subsequent copper resizes both normalize the draft before Refresh. Recover
+/// retired members from the report's pre-edit groups, not just the original import. Exclude
+/// deleted groups and still-present copper, counting overlaps with fresh pruning only once.
+pub(super) fn refreshed_pruning_count(setup: &BoardSetup, affected: &[UserLayerGroup], mut current: PrunedMemberships) -> usize {
     let groups: BTreeSet<_> = setup.stackup().layer_groups.iter().map(|g| g.id).collect();
     let copper: BTreeSet<_> = setup.copper_stack().map(|c| c.layer).collect();
-    current.extend(imported.iter().filter(|(group, layer)| groups.contains(group) && !copper.contains(layer)).copied());
+    for group in affected {
+        if groups.contains(&group.id) {
+            for &layer in &group.layers {
+                if !copper.contains(&layer) {
+                    current.insert((group.id, layer));
+                }
+            }
+        }
+    }
     current.len()
 }
 
@@ -476,9 +484,10 @@ impl PcbApp {
         let board_preview = &reply["board_setup_preview"];
         preview.plan_token = board_preview["plan_token"].as_str().ok_or("IPC-2581 preview did not return a plan token.")?.to_owned();
         let (pruned, affected, can_apply, refusal) = parse_board_setup_preview(Some(board_preview));
+        let report = self.session.board_setup_preview().ok_or("IPC-2581 review is no longer current.")?;
         preview.reviewed_candidate = Some(Box::new(edit.candidate.clone()));
         preview.replacement_params = replacement_params;
-        preview.pruned_membership_count = refreshed_pruning_count(&setup, &preview.imported_pruning, pruned);
+        preview.pruned_membership_count = refreshed_pruning_count(&setup, &report.changes.affected_groups, pruned);
         preview.affected_object_count = affected;
         preview.can_apply = can_apply;
         preview.refusal = refusal;
@@ -577,7 +586,6 @@ impl PcbApp {
                                     plan_token,
                                     staged_setup: setup_value,
                                     imported_warning_count,
-                                    imported_pruning,
                                     reviewed_candidate: Some(Box::new(edit.candidate.clone())),
                                     replacement_params: json!({}),
                                     warnings,

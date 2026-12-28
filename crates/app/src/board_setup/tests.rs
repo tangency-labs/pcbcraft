@@ -1362,12 +1362,14 @@ fn ipc2581_refresh_keeps_group_warning_after_thickness_edit() {
     assert_eq!(edit.candidate.groups[0].layers, [top]);
     // The same pair in both reports counts once. A new pair counts separately; a deleted
     // group and a layer present in the draft do not carry over from an earlier report.
-    let deleted = UserLayerGroup::new().unwrap().id;
-    let imported = BTreeSet::from([(group, inner), (group, top), (deleted, inner)]);
+    let affected = [
+        UserLayerGroup { id: group, name: "Signals".into(), layers: vec![top, inner] },
+        UserLayerGroup { id: UserLayerGroup::new().unwrap().id, name: "Deleted".into(), layers: vec![inner] },
+    ];
     let fresh = BTreeSet::from([(group, second_inner)]);
-    assert_eq!(profiles::refreshed_pruning_count(&edit.candidate.setup, &imported, fresh), 2);
+    assert_eq!(profiles::refreshed_pruning_count(&edit.candidate.setup, &affected, fresh), 2);
     let overlap = BTreeSet::from([(group, inner), (group, second_inner)]);
-    assert_eq!(profiles::refreshed_pruning_count(&edit.candidate.setup, &imported, overlap), 2);
+    assert_eq!(profiles::refreshed_pruning_count(&edit.candidate.setup, &affected, overlap), 2);
     edit.candidate.finished.text = "1.7 mm".into();
     h.run();
     click(&mut h, "Refresh IPC-2581 preview");
@@ -1380,6 +1382,63 @@ fn ipc2581_refresh_keeps_group_warning_after_thickness_edit() {
     assert_eq!(stack.finished_thickness_nm, Some(1_700_000));
     assert_eq!(stack.layer_groups[0].id, group);
     assert_eq!(stack.layer_groups[0].layers, [top]);
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Import retires Inner 1; reducing the unspecified four-layer draft to two also retires
+/// Inner 3. Both memberships are gone before the ordinary preview sees the draft.
+#[test]
+fn ipc2581_refresh_counts_members_retired_by_import_and_layer_resize() {
+    let mut h = harness(1200.);
+    let rev = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers": 6, "expected_revision": rev}));
+    let setup = h.state().session.project().unwrap().board_setup().unwrap();
+    let copper: Vec<_> = setup.copper_stack().map(|c| c.layer).collect();
+    let (top, first, third) = (copper[0], copper[1], copper[3]);
+    let group = UserLayerGroup::new().unwrap().id;
+    let mut grouped = json!(setup);
+    grouped["stackup"]["layer_groups"] = json!([{"id": group, "name": "Signals", "layers": [top, first, third]}]);
+    let rev = h.state().session.revision();
+    h.state_mut().run(SET_BOARD_SETUP, &json!({"setup": grouped, "expected_revision": rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let xml = r#"<IPC-2581 xmlns="http://webstds.ipc.org/2581" revision="C">
+        <Ecad><CadHeader units="MM"/><CadData>
+          <Layer name="Top" layerFunction="CONDUCTOR"/>
+          <Layer name="D1" layerFunction="DIELBASE"/>
+          <Layer name="Inner 3" layerFunction="CONDUCTOR"/>
+          <Layer name="D2" layerFunction="DIELBASE"/>
+          <Layer name="Inner 4" layerFunction="CONDUCTOR"/>
+          <Layer name="D3" layerFunction="DIELBASE"/>
+          <Layer name="Bottom" layerFunction="CONDUCTOR"/>
+          <Stackup name="Four"><StackupGroup name="Laminate">
+            <StackupLayer layerOrGroupRef="Top"/><StackupLayer layerOrGroupRef="D1"/>
+            <StackupLayer layerOrGroupRef="Inner 3"/><StackupLayer layerOrGroupRef="D2"/>
+            <StackupLayer layerOrGroupRef="Inner 4"/><StackupLayer layerOrGroupRef="D3"/>
+            <StackupLayer layerOrGroupRef="Bottom"/>
+          </StackupGroup></Stackup>
+        </CadData></Ecad></IPC-2581>"#;
+    click(&mut h, "Board setup");
+    page(&mut h, "Profiles");
+    h.state_mut().deliver_ipc2581_import_for_test(xml.into());
+    h.run();
+    h.get_by_label("1 layer-group membership will be pruned on Apply.");
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert_eq!(edit.candidate.groups[0].layers, [top, third]);
+    page(&mut h, "Board editor layers");
+    count(&mut h, 2);
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    assert_eq!(edit.candidate.groups[0].layers, [top]);
+    page(&mut h, "Profiles");
+    click(&mut h, "Refresh IPC-2581 preview");
+    h.get_by_label("2 layer-group memberships will be pruned on Apply.");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    let applied = h.state().session.project().unwrap().board_setup().unwrap();
+    assert_eq!(applied.copper_stack().count(), 2);
+    assert_eq!(applied.stackup().layer_groups[0].id, group);
+    assert_eq!(applied.stackup().layer_groups[0].layers, [top]);
     click(&mut h, "Undo");
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
