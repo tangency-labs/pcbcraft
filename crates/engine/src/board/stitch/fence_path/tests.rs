@@ -330,10 +330,8 @@ fn pair_rejects_adjacent_curve_intersections_beyond_shared_endpoint() -> Result<
 
     // Adjacent line-arc recrossing on member A: line (-10, 4) -> (3, 4) meets CW arc centered at
     // (0, 0) from (3, 4) to (0, -5) at their joint (3, 4) and again at (-3, 4).
-    let line_arc_a = [
-        line((-10_000_000, 4_000_000), (3_000_000, 4_000_000)),
-        make_arc((0, 0), (3_000_000, 4_000_000), (0, -5_000_000), Direction::Clockwise)?,
-    ];
+    let line_arc_a =
+        [line((-10_000_000, 4_000_000), (3_000_000, 4_000_000)), make_arc((0, 0), (3_000_000, 4_000_000), (0, -5_000_000), Direction::Clockwise)?];
     let straight_b = [line((-10_000_000, 10_000_000), (10_000_000, 10_000_000))];
     assert!(run(outer_sides(&line_arc_a, &straight_b, &canceled)).is_err());
     assert!(run(align_pair_legs(&line_arc_a, &straight_b, &canceled)).is_err());

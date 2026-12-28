@@ -284,8 +284,7 @@ fn adjacent_line_line_touches(joint: Point, p: Point, q: Point) -> bool {
     if ux * vy == uy * vx && ux * vx + uy * vy > 0 {
         return true;
     }
-    crate::board::geometry::point_distance(p, joint, q) <= JOIN_EPSILON_NM
-        || crate::board::geometry::point_distance(q, joint, p) <= JOIN_EPSILON_NM
+    crate::board::geometry::point_distance(p, joint, q) <= JOIN_EPSILON_NM || crate::board::geometry::point_distance(q, joint, p) <= JOIN_EPSILON_NM
 }
 
 /// Return whether a straight leg (`joint..line_other`) and an adjacent circular arc sharing
@@ -449,9 +448,7 @@ fn adjacent_touches(prev: Leg, next: Leg) -> bool {
         (Leg::Line { .. }, Leg::Line { .. }) => adjacent_line_line_touches(joint, prev_other, next_other),
         (Leg::Line { .. }, Leg::Arc { geometry, .. }) => adjacent_line_arc_touches(joint, prev_other, geometry),
         (Leg::Arc { geometry, .. }, Leg::Line { .. }) => adjacent_line_arc_touches(joint, next_other, geometry),
-        (Leg::Arc { geometry: a, reverse: a_rev }, Leg::Arc { geometry: b, reverse: b_rev }) => {
-            adjacent_arc_arc_touches(joint, a, a_rev, b, b_rev)
-        }
+        (Leg::Arc { geometry: a, reverse: a_rev }, Leg::Arc { geometry: b, reverse: b_rev }) => adjacent_arc_arc_touches(joint, a, a_rev, b, b_rev),
     }
 }
 
