@@ -80,6 +80,9 @@ pub(crate) enum Tool {
         revision: u64,
         /// Moved by a held drag: the release places it. Otherwise a click places it.
         held: bool,
+        /// A new hierarchical label named in its dialog before placement; `None` for a moved
+        /// object and for a new sheet, whose dialog opens after the click.
+        new_label: Option<crate::hierarchy::NewLabel>,
     },
     PlaceSymbol {
         definition: Arc<SymbolDefinition>,
@@ -209,6 +212,8 @@ pub(crate) enum Click {
     FinishSheetGesture(Option<crate::hierarchy::Geometry>),
     SelectHierarchy(crate::hierarchy::Kind, u64),
     HierarchyPlace(Point),
+    /// R, X or Y gave the new hierarchical label preview this facing.
+    HierarchyFacing(pcbcraft_engine::schematic::PinOrientation),
     /// A drag on a hierarchical label picks it up, keeping this pointer-to-anchor offset.
     HierarchyLabelDrag(u64, Vec2),
     HierarchyCancel,

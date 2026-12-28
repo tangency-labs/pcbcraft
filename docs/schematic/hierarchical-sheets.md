@@ -11,9 +11,18 @@ Double-click inside the sheet symbol to enter its child. **Alt+Backspace** retur
 to the parent in the same pane. Browser navigation works in both schematic and
 PCB workspaces, and other panes/windows keep their own document and camera.
 
-Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
-and enter a name and direction. The name starts empty; **OK** and Enter do nothing
-until you type one. The label exposes a matching pin on the parent's
+Inside the child, use **H** or **Sheets → Hierarchical label**, as **L** works for a net
+label: the Hierarchical Label form opens first for the name and direction. The name
+starts empty; **OK** and Enter do nothing until you type one, and a name another label
+on the sheet already has keeps the form open with the reason. **OK** or Enter changes
+nothing yet: the named label follows the pointer, **R** turns it a quarter turn
+counterclockwise and **X** or **Y** mirror it, and a click places it at the snapped
+anchor. The placement is one `schematic.add_hierarchical_label` with the name,
+direction and `orientation`, so it undoes in one step. With **Repeat placement** on (the
+parts panel setting, on by default), the form then opens again for the next label,
+keeping the direction and facing. **Escape** in the form, or while the label follows
+the pointer, places nothing. The form has no facing field; turn the preview instead.
+The label exposes a matching pin on the parent's
 sheet symbol automatically. Placing the child label exactly on a wire end or
 segment connects it without redrawing the wire, and placing it on a symbol pin, or
 a pin on it, connects that pin as a local label would. At a crossing the label joins
