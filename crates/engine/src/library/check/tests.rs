@@ -1995,10 +1995,8 @@ fn paste_coverage_skips_contacting_mounting_paste_text_and_keeps_controls() {
     let mut doc: Value = serde_json::from_str(&fixture.documents[&fixture.footprint_path]).unwrap();
     doc["format"] = json!(CURRENT_FORMAT);
     let mut ep = land("EP", 0, (4_000_000, 4_000_000), PadShape::Rectangle, None);
-    let aperture = OffsetLand {
-        geometry: LandGeometry { width_nm: 1_999_996, height_nm: 4_000_000, ..ep.land() },
-        offset: Point { x_nm: -1_000_000, y_nm: 0 },
-    };
+    let aperture =
+        OffsetLand { geometry: LandGeometry { width_nm: 1_999_996, height_nm: 4_000_000, ..ep.land() }, offset: Point { x_nm: -1_000_000, y_nm: 0 } };
     ep.pad_stack = Some(Box::new(PadStack { mounting_paste: Some(LayerFeature::Shape { land: aperture }), ..PadStack::default() }));
     doc["pads"] = json!([ep]);
     let run = |fixture: &mut Fixture, doc: &Value| {
