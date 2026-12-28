@@ -974,6 +974,16 @@ build that reads format 102, or copy the recovery files to a separate location *
 another project**. **Keep for later** only dismisses the offer. When a desktop recorder starts,
 automatic cleanup can delete unlocked entries older than 14 days or outside the newest 16.
 
+In the browser (with Web Locks available), [browser recovery](#browser-recovery-of-unsaved-work)
+can likewise record an abandoned format 102 entry before Download, even while an earlier
+saved project still opens in an older build. An older build taking over the same browser storage
+refuses to decode that entry without deleting it, and a failed decode does not protect it from
+the next listing. Unlike desktop, listing recovery entries (including at startup) can delete an
+unlocked entry before showing it if it is older than 14 days or outside the newest 8 eligible
+entries. Before downgrading, or while the entry still survives, recover it in a build that reads
+format 102 and keep a verified `.pc` download (reset the limit to 10 first if that download must
+open in a format-101 build); once pruned, only a separately retained download can restore it.
+
 ### Straight-via teardrop intents
 
 Board format `pcbcraft-board/37` requires a copper board setup and a nonempty
