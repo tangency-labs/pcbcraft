@@ -10707,6 +10707,66 @@ fn check_split_prefix(menu_finish: Option<bool>) {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// A shove on Top moves the through-via on Bottom too. A normal Walkaround click at its
+/// old center must place a vertex, not auto-finish against the unedited board snapshot.
+#[test]
+fn adopted_shove_contacts_follow_via_across_layers_and_rollback() {
+    let mut h = routable();
+    let p = |x_nm| Point { x_nm, y_nm: -7_620_000 };
+    let (start, original, head) = (p(2_540_000), p(5_080_000), p(7_620_000));
+    let rev = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::ADD_VIA, &json!({"at": original, "expected_revision": rev}));
+    h.run();
+    let revision = h.state().session.revision();
+    let bottom = layer_named(&h, "Bottom");
+    // Separate the two centers beyond both magnetic pickup and release radii.
+    h.state_mut().views.active.camera.set_zoom(5.0);
+    h.state_mut().views.active.camera.center_on(original);
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, start);
+    click(&mut h, "Shove tracks and vias");
+    click_route(&mut h, start);
+    h.hover_at(at(&h, head));
+    h.run_steps(200);
+    click_route(&mut h, head);
+    h.run_steps(200);
+    via_at(&mut h, head);
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.active_layer.as_deref(), Some(bottom.as_str()));
+    right_click_route(&mut h, head);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    let moved = h.state().views.active.board.tracks.displacements().1[0].at;
+    assert_ne!(moved, original);
+    h.hover_at(at(&h, moved));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((moved, true)));
+    h.hover_at(at(&h, original));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, false)));
+    click_route(&mut h, original);
+    h.run_steps(200);
+    assert_eq!(h.state().session.revision(), revision);
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap().last(), Some(&original));
+
+    // Back through the bottom leg and the layer change. Latch the moved via on Top, then
+    // undo the shove itself without moving the pointer or changing the board revision.
+    for _ in 0..2 {
+        h.key_press(Key::Backspace);
+        h.run();
+    }
+    h.hover_at(at(&h, moved));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((moved, true)));
+    h.key_press(Key::Backspace);
+    h.run_steps(200);
+    assert!(!h.state().views.active.board.tracks.preview_target_for_test().unwrap().1);
+    h.hover_at(at(&h, original));
+    h.run_steps(200);
+    assert_eq!(h.state().views.active.board.tracks.preview_target_for_test(), Some((original, true)));
+}
+
 /// Switching from ShoveVias to Shove and pressing Backspace on a subsequent clean leg preserves
 /// the earlier via move so Shove continues routing and commits without hitting the unmoved via.
 #[test]

@@ -581,6 +581,10 @@ impl PcbApp {
                             if let Some(prefix) = repaired_prefix {
                                 draft.adopt_repaired_prefix(prefix);
                             }
+                            // Adoption can move a latched endpoint without changing the board revision.
+                            if draft.replacements != replacements || draft.via_moves != via_moves {
+                                tracks.snap = None;
+                            }
                             tracks.last_preview = None;
                             self.message = None;
                             match action {
@@ -739,6 +743,7 @@ impl PcbApp {
                     }
                     Err(error) => {
                         if let Some(draft) = tracks.retry_route.take().filter(|d| Some(d.source) == source) {
+                            tracks.snap = None;
                             tracks.draft = Some(draft);
                         }
                         if pair_commit {

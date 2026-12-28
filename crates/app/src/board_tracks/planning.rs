@@ -1109,6 +1109,56 @@ mod tests {
         assert!(draft.preserved_segments.is_empty());
     }
 
+    /// Every leg of the adopted path uses the original track's connectivity, not the old
+    /// centerline. Unassigned routes can still snap to joints but not unrelated bodies.
+    #[test]
+    fn adopted_shove_contacts_use_replacement_legs_and_source_island() {
+        let (mut session, view, mut draft) = fixture();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let old = [p(0, 0), p(10_000_000, 0)];
+        session
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"layer": draft.layer, "width_nm": 250_000, "points": old, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+        let board = session.project().unwrap().board_view(view.board.target.unwrap()).unwrap();
+        let id = board.tracks()[0].id;
+        let conn = Connectivity {
+            copper: board.copper().unwrap(),
+            names_pending: false,
+            nets: Default::default(),
+            net_ids: Vec::new(),
+            net_memberships: Vec::new(),
+            pad_nets: Default::default(),
+        };
+        let path = [p(0, 3_000_000), p(4_000_000, 3_000_000), p(4_000_000, 9_000_000)];
+        draft.adopt_displacements(vec![Replacement { track: id, points: path.to_vec() }], Vec::new());
+        let camera = Camera::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
+        let at = |draft: &Draft, point| {
+            let pointer = camera.screen(point, rect);
+            draft_target(Some(draft), pointer, &camera, rect, board, (&draft.layer, false), Some(&conn)).0
+        };
+        let body = p(4_000_000, 6_000_000);
+        assert!(at(&draft, body).contact.is_none());
+        draft.route_net = RouteNet::from_contact(Some(&RouteContact::Copper(id)), Some(&conn));
+        for point in [old[0], old[1], p(5_000_000, 0)] {
+            assert!(at(&draft, point).contact.is_none());
+        }
+        for point in path {
+            let snap = at(&draft, point);
+            assert_eq!(snap.contact, Some(RouteContact::Copper(id)));
+            assert_eq!(snap.point, point);
+            assert!(!snap.mid_segment);
+        }
+        for point in [p(2_000_000, 3_000_000), body] {
+            let snap = at(&draft, point);
+            assert_eq!(snap.contact, Some(RouteContact::Copper(id)));
+            assert!(snap.mid_segment);
+        }
+    }
+
     /// Guide and body targets both recheck the latch before choosing a net policy.
     #[test]
     fn deferred_contact_rechecks_the_magnetic_latch_for_guide_and_body_hits() {

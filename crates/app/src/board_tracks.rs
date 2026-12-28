@@ -1618,7 +1618,7 @@ impl State {
         {
             return true;
         }
-        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(&draft.route_net), connectivity).contact.is_some()
+        route_target(pointer, camera, rect, view, layer, snap_to_grid, false, Some(draft), connectivity).contact.is_some()
     }
 
     /// Retain compatible nearby point contacts on this layer; body targets slide freely.
@@ -1888,9 +1888,12 @@ fn route_target(
     layer: &str,
     snap_to_grid: bool,
     starting: bool,
-    active_net: Option<&RouteNet>,
+    draft: Option<&Draft>,
     connectivity: Option<&Connectivity>,
 ) -> SnapResult {
+    use std::collections::BTreeMap;
+
+    let active_net = draft.map(|d| &d.route_net);
     let layer = Uuid::try_parse(layer).ok();
     let free = camera.unsnapped(pointer, rect);
     let pads = view.footprints().flat_map(|footprint| {
@@ -1909,16 +1912,25 @@ fn route_target(
             })
         })
     });
-    let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer);
+    // Only adopted copper is a target. The displayed plan may include a speculative tail
+    // that moves again as the pointer moves. Keep source IDs for connectivity on every leg.
+    let paths: BTreeMap<_, _> = draft.into_iter().flat_map(|d| &d.replacements).map(|r| (r.track, r.points.as_slice())).collect();
+    let centers: BTreeMap<_, _> = draft.into_iter().flat_map(|d| &d.via_moves).map(|m| (m.via, m.at)).collect();
+    let tracks = view.tracks().iter().filter(|track| Some(track.layer) == layer).flat_map(|track| {
+        let points = paths.get(&track.id).copied().unwrap_or_default();
+        let original = points.is_empty().then_some(track).cloned();
+        original.into_iter().chain(points.windows(2).map(move |leg| Track { start: leg[0], end: leg[1], ..*track }))
+    });
     let arcs = view.arc_tracks().iter().filter(|arc| Some(arc.layer) == layer).flat_map(|arc| arc_snap_points(arc).map(|point| (point, arc.id)));
     let ends = tracks.clone().flat_map(|track| [(track.start, track.id), (track.end, track.id)]).chain(arcs).filter_map(|(point, id)| {
         let distance = camera.screen(point, rect).distance(pointer);
         (distance <= SNAP_PX).then_some((distance, point, RouteContact::Copper(id)))
     });
     let vias = view.vias().iter().filter_map(|via| {
-        let distance = camera.screen(via.at, rect).distance(pointer);
+        let at = centers.get(&via.id).copied().unwrap_or(via.at);
+        let distance = camera.screen(at, rect).distance(pointer);
         let radius = width_px(camera, rect, via.diameter_nm) / 2.;
-        (distance <= SNAP_PX.max(radius)).then_some((if distance <= radius { 0. } else { distance }, via.at, RouteContact::Copper(via.id)))
+        (distance <= SNAP_PX.max(radius)).then_some((if distance <= radius { 0. } else { distance }, at, RouteContact::Copper(via.id)))
     });
     // Filter before ranking or latching: an ineligible endpoint must not mask a body hit.
     let eligible = pads
@@ -1961,7 +1973,7 @@ fn route_target(
             };
             Point { x_nm: track.start.x_nm, y_nm: axis_y }
         } else {
-            let (along, _) = pcbcraft_engine::board::movement::track_projection(free, track);
+            let (along, _) = pcbcraft_engine::board::movement::track_projection(free, &track);
             let at = |a: i64, b: i64| a + ((b - a) as f64 * along).round() as i64;
             Point { x_nm: at(track.start.x_nm, track.end.x_nm), y_nm: at(track.start.y_nm, track.end.y_nm) }
         };
@@ -2044,7 +2056,7 @@ fn draft_target(
     (layer, snap_to_grid): (&str, bool),
     connectivity: Option<&Connectivity>,
 ) -> (SnapResult, Option<Point>) {
-    let mut target = route_target(pointer, camera, rect, view, layer, snap_to_grid, draft.is_none(), draft.map(|d| &d.route_net), connectivity);
+    let mut target = route_target(pointer, camera, rect, view, layer, snap_to_grid, draft.is_none(), draft, connectivity);
     if target.contact.is_some() || !snap_to_grid || !camera.snap_enabled() {
         return (target, None);
     }
@@ -2763,6 +2775,7 @@ pub(super) fn interact(
             state.planning.cancel();
             state.preparation.cancel();
             state.last_preview = None;
+            state.snap = None; // Rollback can restore a displaced endpoint without a revision change.
             // Undo the most recent step: a via at the last vertex first, then the vertex itself.
             if draft.changes.last().is_some_and(|(at, _)| *at + 1 == draft.points.len()) {
                 draft.changes.pop();
