@@ -935,13 +935,9 @@ impl<'a> BoardCopper<'a> {
 
     /// Build the board geometry and indexes once with the given zone `fill` in place of the
     /// board's current one, so a caller holding a captured fill (the design check) measures
-    /// against the same copper as its other checks. `None` means no completed fill: zones then
-    /// take part by their authored outlines. Refuses a board whose geometry is invalid.
-    pub(crate) fn prepare_with_fill(view: BoardView<'a>, fill: Option<std::sync::Arc<crate::board::fill::Fill>>) -> Result<Self, CommandError> {
-        Self::prepare_with_fill_and_workers(view, fill, crate::board::parallel::default_worker_count())
-    }
-
-    /// [`Self::prepare_with_fill`] using at most `workers` native threads.
+    /// against the same copper as its other checks, using at most `workers` native threads.
+    /// `None` means no completed fill: zones then take part by their authored outlines. Refuses
+    /// a board whose geometry is invalid.
     pub(crate) fn prepare_with_fill_and_workers(
         view: BoardView<'a>,
         fill: Option<std::sync::Arc<crate::board::fill::Fill>>,
