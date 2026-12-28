@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {CLICKS, Devtools, Editor, boards, check, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
+import {CLICKS, Devtools, Editor, boards, check, cleaned, expectedModels, frameIntervals, launch, locate, markdown, parseArgs, publish, replacementMode, serve, summarize, summary, treePssMb, trial as runTrial}
     from '../tools/performance/step_imports.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../tools/performance/step_imports.mjs', import.meta.url));
@@ -420,10 +420,83 @@ test('fixtures and outputs inside the served folder are refused', async t => {
     for (const [extra, message] of refused) await assert.rejects(locate(options(extra)), message, JSON.stringify(extra));
     // A path that cannot be examined is refused, never guessed.
     await assert.rejects(locate(options({out: path.join(other, 'a.json', 'r.json')})), {code: 'ENOTDIR'});
+    // `..` leaves a folder only: the file system refuses it after a file, so it is refused here.
+    await assert.rejects(locate(options({out: `${other}/kept.json/../r.json`})), {code: 'ENOTDIR'});
+    await assert.rejects(locate(options({screenshots: `${other}/kept.json/../shots`})), {code: 'ENOTDIR'});
+    await assert.rejects(locate(options({boards: [{name: 'a', file: `${other}/kept.json/../a.json`}]})), {code: 'ENOTDIR'});
+    await assert.rejects(locate(options({out: `${other}/not-made/../r.json`})), {code: 'ENOENT'});
     await assert.rejects(locate(options({out: path.join(other, 'dangling', 'r.json')})), /--out: .*dangling is a link to nothing/);
     await assert.rejects(locate(options({screenshots: path.join(other, 'dangling')})), /is a link to nothing/);
     await assert.rejects(locate(options({dist: path.join(top, 'missing')})), {code: 'ENOENT'});
     assert.equal(await readFile(path.join(other, 'kept.json'), 'utf8'), 'kept');
+});
+
+test('a report or picture cannot take the place of a fixture, by its name or its target, or of each other', async t => {
+    const top = await realpath(await scratch(t));
+    const dist = path.join(top, 'web'), shots = path.join(top, 'shots');
+    await mkdir(dist);
+    await mkdir(shots);
+    await writeFile(path.join(top, 'a.json'), 'fixture');
+    await symlink(path.join(top, 'a.json'), path.join(top, 'name.json'));
+    await symlink(shots, path.join(top, 'pictures'));
+    await symlink(path.join(top, 'a.json'), path.join(shots, 'a-limit2-layer-off.png'));
+    await symlink(path.join(shots, 'a-limit4-warm.png'), path.join(top, 'to-picture.json'));
+    const options = (extra = {}) => ({dist, out: path.join(top, 'r.json'), imports: [2, 4], trials: 2, screenshots: path.join(top, 'pictures'),
+        boards: [{name: 'a', file: path.join(top, 'name.json')}], ...extra});
+    const located = await locate(options({out: path.join(shots, 'r.json'), markdown: path.join(shots, 'a-limit2-trial1.png')}));
+    assert.deepEqual([located.boards[0].file, located.screenshots], [path.join(top, 'a.json'), shots]);
+    // Without pictures, their names are free.
+    await locate(options({screenshots: undefined, out: path.join(shots, 'a-limit2-cold.png')}));
+    const refused = [
+        // The name a fixture is given by is the name the next run reads.
+        [{out: path.join(top, 'name.json')}, /--out .* is also a --board artifact/],
+        [{markdown: `${top}/pictures/../name.json`}, /--markdown .* is also a --board artifact/],
+        [{out: path.join(top, 'a.json')}, /--out .* is also a --board artifact/],
+        // Every picture the run can write, the failure pictures of every trial included.
+        [{out: path.join(shots, 'a-limit2-cold.png')}, /--out .* is also a picture this run writes/],
+        [{out: path.join(top, 'pictures', 'a-limit4-layer-off.png')}, /--out .* picture/],
+        [{markdown: path.join(shots, 'a-limit4-warm.png')}, /--markdown .* picture/],
+        [{markdown: path.join(shots, 'failed-a-limit2-trial1.png')}, /--markdown .* picture/],
+        [{out: path.join(shots, 'failed-a-limit4-trial2.png')}, /--out .* picture/],
+        [{boards: [{name: 'a', file: path.join(shots, 'a-limit2-cold.png')}]}, /--board .* is also a picture this run writes/],
+        [{boards: [{name: 'a', file: path.join(shots, 'a-limit2-layer-off.png')}]}, /--board .* picture/],
+        // A fixture name that leads to a picture not made yet is a link to nothing.
+        [{boards: [{name: 'a', file: path.join(top, 'to-picture.json')}]}, /--board: .* is a link to nothing/],
+        [{boards: [{name: 'a', file: path.join(top, 'a.json')}, {name: 'b', file: path.join(shots, 'failed-a-limit2-trial2.png')}]}, /--board .* picture/],
+    ];
+    for (const [extra, message] of refused) await assert.rejects(locate(options(extra)), message, JSON.stringify(extra));
+    assert.equal(await readFile(path.join(top, 'name.json'), 'utf8'), 'fixture');
+    assert.deepEqual(await readdir(shots), ['a-limit2-layer-off.png']);
+});
+
+test('a failed cleanup is the error only when the work itself succeeded', async t => {
+    const warnings = t.mock.method(console, 'error', () => {});
+    const broken = async () => {
+        throw new Error('Chrome closed the connection');
+    };
+    let cleanups = 0;
+    assert.equal(await cleaned(async () => 'result', async () => void cleanups++, 'Not removed'), 'result');
+    await assert.rejects(cleaned(async () => 'result', broken, 'Not removed'), /Chrome closed the connection/);
+    assert.equal(warnings.mock.callCount(), 0);
+    await assert.rejects(cleaned(async () => {
+        throw new Error('page crashed');
+    }, async () => void cleanups++, 'Not removed'), /page crashed/);
+    assert.equal(cleanups, 2);
+    assert.equal(warnings.mock.callCount(), 0);
+    await assert.rejects(cleaned(async () => {
+        throw new Error('page crashed');
+    }, broken, 'Not removed'), /page crashed/);
+    assert.match(String(warnings.mock.calls.at(-1).arguments[0]), /Not removed: Chrome closed the connection/);
+
+    // A trial uses it for its browser context.
+    const devtools = {send: async method => {
+        if (method === 'Page.navigate') throw new Error('page crashed');
+        if (method === 'Target.disposeBrowserContext') throw new Error('Target.disposeBrowserContext: Chrome closed the connection');
+        return {browserContextId: 'context', targetId: 'target', sessionId: 'session'};
+    }};
+    await assert.rejects(runTrial(devtools, {child: {pid: 1}}, {timeoutMs: 5000}, {...CLICKS}, 'http://127.0.0.1:1/',
+        {name: 'distinct', pc: 'x.pc', models: 12}, 2, 1), /^Error: page crashed$/);
+    assert.match(String(warnings.mock.calls.at(-1).arguments[0]), /browser context was not removed: Target.disposeBrowserContext: Chrome closed/);
 });
 
 test('a trial that fails keeps its own error when the failure picture cannot be saved', async t => {

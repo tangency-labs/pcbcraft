@@ -1103,8 +1103,12 @@ public build. The script refuses a `--board` artifact, `--out`, `--markdown` or
 system puts each path (links followed, then `..`), checks that place and uses
 only that place. A report is checked as the entry it replaces, so a link at a
 report's name is replaced and never followed. `--out` and `--markdown` must be
-two different files, neither of them a `--board` artifact, and a path that
-cannot be examined stops the run before Chrome starts. It starts Chrome
+two different files. Neither may be a `--board` artifact (the name you give or
+the file that name leads to) or one of the pictures the run can write in the
+`--screenshots` folder (`<board>-limit<N>-cold.png`, `-layer-off.png`,
+`-warm.png` and `failed-<board>-limit<N>-trial<T>.png`), and no picture may be
+a `--board` artifact. `..` after a name that is not a folder is refused. A path
+that cannot be examined stops the run before Chrome starts. It starts Chrome
 headless with an empty profile and drives the editor with real input events at
 1280 × 800. `--timeout-ms` (1000 to 2147483647) also bounds Chrome's startup, the DevTools connection and each
 DevTools command; on every way out,

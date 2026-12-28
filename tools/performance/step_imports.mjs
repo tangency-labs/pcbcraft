@@ -9,7 +9,7 @@
 import {spawn} from 'node:child_process';
 import {createHash, randomBytes} from 'node:crypto';
 import {createServer} from 'node:http';
-import {lstat, mkdtemp, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile} from 'node:fs/promises';
+import {lstat, mkdtemp, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile} from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -551,11 +551,32 @@ export class Editor {
     }
 }
 
+/// The file names of the pictures a run can write: three for the first trial of each board
+/// and limit, and one for each trial that fails.
+const picture = (board, limit, name) => `${board}-limit${limit}-${name}.png`;
+const pictures = options => options.boards.flatMap(board => (options.imports ?? []).flatMap(limit => [
+    ...['cold', 'layer-off', 'warm'].map(name => picture(board.name, limit, name)),
+    ...Array.from({length: options.trials ?? 0}, (_, index) => picture(`failed-${board.name}`, limit, `trial${index + 1}`))]));
+
+/// Run `work`, then `cleanup`. A cleanup that fails is the error only when the work
+/// succeeded: after failed work it is printed as `what`, and the work's own error stays.
+export async function cleaned(work, cleanup, what) {
+    let result;
+    try {
+        result = await work();
+    } catch (error) {
+        await cleanup().catch(missed => console.error(`${what}: ${missed?.message ?? missed}`));
+        throw error;
+    }
+    await cleanup();
+    return result;
+}
+
 /// Run one trial in a new browser context: a cold load with an empty mesh cache, the top
 /// copper layer switched off and on again, then a reload that finds the cached meshes.
 export async function trial(devtools, browser, options, clicks, base, board, limit, number) {
     const {browserContextId} = await devtools.send('Target.createBrowserContext');
-    try {
+    return cleaned(async () => {
         const {targetId} = await devtools.send('Target.createTarget', {url: 'about:blank', browserContextId});
         const {sessionId} = await devtools.send('Target.attachToTarget', {targetId, flatten: true});
         const editor = new Editor(devtools, sessionId, options, clicks);
@@ -567,7 +588,7 @@ export async function trial(devtools, browser, options, clicks, base, board, lim
         const shot = async name => {
             if (!options.screenshots || number !== 1) return;
             const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
-            await publish(path.join(options.screenshots, `${board.name}-limit${limit}-${name}.png`), Buffer.from(data, 'base64'));
+            await publish(path.join(options.screenshots, picture(board.name, limit, name)), Buffer.from(data, 'base64'));
         };
         try {
             await editor.load(base, limit);
@@ -595,7 +616,7 @@ export async function trial(devtools, browser, options, clicks, base, board, lim
             if (options.screenshots) {
                 try {
                     const {data} = await editor.send('Page.captureScreenshot', {format: 'png'});
-                    await publish(path.join(options.screenshots, `failed-${board.name}-limit${limit}-trial${number}.png`), Buffer.from(data, 'base64'));
+                    await publish(path.join(options.screenshots, picture(`failed-${board.name}`, limit, `trial${number}`)), Buffer.from(data, 'base64'));
                 } catch (missed) {
                     console.error(`The failure picture was not saved: ${missed?.message ?? missed}`);
                 }
@@ -609,9 +630,7 @@ export async function trial(devtools, browser, options, clicks, base, board, lim
                 renderer: info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null};
         })()`);
         return {board: board.name, imports: limit, trial: number, load_average: os.loadavg()[0], page, phases};
-    } finally {
-        await devtools.send('Target.disposeBrowserContext', {browserContextId});
-    }
+    }, () => devtools.send('Target.disposeBrowserContext', {browserContextId}), 'The browser context was not removed');
 }
 
 /// Write each artifact's embedded project as the `.pc` archive the editor opens, and take
@@ -651,6 +670,8 @@ async function place(file, entry = false) {
     for (const name of names) {
         if (!name || name === '.') continue;
         if (name === '..') {
+            // The file system allows `..` only from a folder that exists.
+            if (!(await stat(at)).isDirectory()) throw Object.assign(new Error(`ENOTDIR: not a directory, ${at}`), {code: 'ENOTDIR'});
             at = path.dirname(at);
             continue;
         }
@@ -677,9 +698,10 @@ async function place(file, entry = false) {
 /// The options with every path replaced by the place the file system will use, so what is
 /// checked here is what the run reads and writes. Refused: a fixture or an output inside the
 /// served folder, which the loopback server gives to any local client whatever the file's
-/// permissions; the two reports at one place; a report at the place of a fixture; and any
-/// path that cannot be examined. A report is checked as the entry it replaces, a fixture
-/// and the screenshot folder as what their path leads to.
+/// permissions; the two reports at one place; a report or a picture at the place of a
+/// fixture, which is both the name it is given by and the file that name leads to; a report
+/// at the place of a picture; and any path that cannot be examined. A report and a picture
+/// are checked as the entry they replace, the screenshot folder as what its path leads to.
 export async function locate(options) {
     const dist = await realpath(options.dist);
     const inside = file => file === dist || file.startsWith(dist + path.sep);
@@ -692,14 +714,24 @@ export async function locate(options) {
         if (error.code) throw error;
         fail(`${flag}: ${error.message}`);
     });
-    const boards = [];
-    for (const board of options.boards) boards.push({...board, file: refuse('--board', board.file, await placed('--board', board.file))});
+    const boards = [], fixtures = new Map();
+    for (const board of options.boards) {
+        const file = refuse('--board', board.file, await placed('--board', board.file));
+        boards.push({...board, file});
+        // The name must survive too: it is what the next run with these arguments reads.
+        for (const place of [file, refuse('--board', board.file, await placed('--board', board.file, true))]) fixtures.set(place, board.file);
+    }
     const located = {...options, dist, boards, out: refuse('--out', options.out, await placed('--out', options.out, true))};
     if (options.markdown) located.markdown = refuse('--markdown', options.markdown, await placed('--markdown', options.markdown, true));
     if (options.screenshots) located.screenshots = refuse('--screenshots', options.screenshots, await placed('--screenshots', options.screenshots));
     if (located.markdown === located.out) fail('--out and --markdown name the same file');
+    const written = new Set(located.screenshots ? pictures(options).map(name => path.join(located.screenshots, name)) : []);
     for (const flag of ['out', 'markdown']) {
-        if (boards.some(board => board.file === located[flag])) fail(`--${flag} ${options[flag]} is also a --board artifact`);
+        if (fixtures.has(located[flag])) fail(`--${flag} ${options[flag]} is also a --board artifact`);
+        if (written.has(located[flag])) fail(`--${flag} ${options[flag]} is also a picture this run writes`);
+    }
+    for (const [place, given] of fixtures) {
+        if (written.has(place)) fail(`--board ${given} is also a picture this run writes`);
     }
     return located;
 }
