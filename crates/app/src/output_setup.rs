@@ -676,10 +676,9 @@ impl PcbApp {
                 .session
                 .export_fabrication_recipe_archive(&json!({"board": draft.board.board, "recipe": recipe}), true)
                 .map_err(|error| error.to_string())?,
-            Some(recipe) => self
-                .session
-                .export_fabrication_archive(&json!({"board": draft.board.board, "recipe": recipe}))
-                .map_err(|error| error.to_string())?,
+            Some(recipe) => {
+                self.session.export_fabrication_archive(&json!({"board": draft.board.board, "recipe": recipe})).map_err(|error| error.to_string())?
+            }
             None => {
                 let params = if draft.neutral_net_names {
                     json!({"board": draft.board.board, "configuration": content, "neutral_net_names": true})

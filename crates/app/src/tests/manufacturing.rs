@@ -299,10 +299,7 @@ fn output_setup_saved_recipe_neutral_net_names_preserves_headers_and_changes_onl
             if off_line.starts_with("%TF.CreationDate,") && on_line.starts_with("%TF.CreationDate,") {
                 continue;
             }
-            assert!(
-                off_line.starts_with("%TO.N,") && on_line.starts_with("%TO.N,"),
-                "{name}: unexpected diff:\n  off: {off_line}\n  on:  {on_line}"
-            );
+            assert!(off_line.starts_with("%TO.N,") && on_line.starts_with("%TO.N,"), "{name}: unexpected diff:\n  off: {off_line}\n  on:  {on_line}");
             net_changed = true;
         }
         if net_changed {

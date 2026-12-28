@@ -2203,9 +2203,7 @@ impl Session {
     pub fn export_fabrication_recipe_archive(&self, params: &Value, neutral_net_names: bool) -> Result<Archive, CommandError> {
         let recipe =
             requested_recipe(params)?.ok_or_else(|| CommandError::InvalidParams("recipe must identify an output recipe by non-nil UUID".into()))?;
-        self.generate_fabrication_recipe_with_neutral(params, recipe, false, neutral_net_names)?
-            .into_archive()
-            .map_err(CommandError::Unavailable)
+        self.generate_fabrication_recipe_with_neutral(params, recipe, false, neutral_net_names)?.into_archive().map_err(CommandError::Unavailable)
     }
 
     /// Capture and run one saved output recipe for the addressed board without editing or pouring

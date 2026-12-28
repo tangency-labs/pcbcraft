@@ -286,8 +286,13 @@ impl CapturedRun {
         } else {
             super::file_attributes::snapshot_header(&self.project.name, self.project_guid(), self.captured_at_utc(), self.source_revision())?
         };
-        let fabrication =
-            super::job::finish(view.write_fabrication(Selection::recipe(recipe, &header, &self.zone_fill), variant, neutral_net_names, None, |_, _| {}))?;
+        let fabrication = super::job::finish(view.write_fabrication(
+            Selection::recipe(recipe, &header, &self.zone_fill),
+            variant,
+            neutral_net_names,
+            None,
+            |_, _| {},
+        ))?;
         let mut manifest = Manifest::from_outputs(&fabrication.files, true);
         manifest.variant = variant.map(|build| build.id);
         manifest.neutral_net_names = neutral_net_names;
