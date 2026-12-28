@@ -719,8 +719,15 @@ impl PcbApp {
                 } else if action == Action::Move
                     && let Some(id) = self.views.active.schematic.selection.single_sheet()
                 {
-                    if let Some(source) = self.views.active.input(&self.session) {
-                        self.hierarchy_action(source, crate::hierarchy::Kind::Sheet, id, crate::hierarchy::Action::Move);
+                    // As M does: a selection move that leaves attached wires in place.
+                    let origin = self
+                        .views
+                        .active
+                        .snapshot(&self.session)
+                        .and_then(|p| p.sheet_symbols().iter().find(|block| block.id == id).map(|block| block.at));
+                    if let (Some(source), Some(origin)) = (self.views.active.input(&self.session), origin) {
+                        let items = self.views.active.schematic.selection.clone();
+                        self.view_click(source, crate::schematic_canvas::Click::MoveItems { items, origin, pickup: true, disconnect: true });
                     }
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });

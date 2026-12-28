@@ -856,6 +856,15 @@ pub(super) fn input(
     let acting = hovered.filter(|(kind, id, _)| !grouped(*kind, *id));
     let target = acting.map(|(kind, id, _)| (kind, id)).or_else(|| selected.filter(|(kind, id)| kind.allowed(filters) && kind.exists(project, *id)));
     if let Some((kind, id)) = target {
+        // M over a sheet the item selection holds alone moves it as M does with the pointer
+        // elsewhere: as a selection move that leaves attached wires in place.
+        if kind == Kind::Sheet
+            && group.single_sheet() == Some(id)
+            && let Some(pointer) = response.hover_pos()
+            && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_MOVE)
+        {
+            return Some(Some(Click::MoveItems { items: group.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: true }));
+        }
         let action = if acting.is_some() && kind == Kind::Sheet && !modified && response.double_clicked() {
             Some(Action::Enter)
         } else if keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT) {
