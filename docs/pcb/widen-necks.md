@@ -21,7 +21,8 @@ wider copper:
   the same.
 
 When the wider copper reaches a zone, the zones are filled with it as a check.
-If pads or vias that the zones joined would come apart, every widening section
+If pads or vias that the zones joined would come apart, or pads and vias they
+kept apart would join through a zone, every widening section
 near a zone stays narrow, with `zone_connectivity` as its limit. Two sections
 that only clash with each other are taken in track-ID order: the first widens.
 
@@ -39,7 +40,7 @@ A section that stays narrow has a `limit`:
 | `new_contact` | The wider copper would touch the `object`, of its own net, which the track does not touch now |
 | `rule_area` | The named footprint rule `area` forbids tracks there |
 | `board_edge` | The wider copper would be closer to the board edge than `required_nm` |
-| `zone_connectivity` | With the wider copper, the zones would no longer join every pad and via they join now |
+| `zone_connectivity` | With the wider copper, the zones would no longer join every pad and via they join now, or would join pads and vias they keep apart |
 
 ## What is left alone
 
@@ -58,8 +59,10 @@ matters; lock its tracks before widening.
 
 ## Review, then apply
 
-1. Preview with `dry_run: true` for the whole board, for listed `tracks` or for
-   one `target` net. The reply's `revision` is the preview's revision.
+1. Inspect the project for its current revision, then preview with
+   `dry_run: true` and that `expected_revision`, for the whole board, for
+   listed `tracks` or for one `target` net. The reply's `revision` is the
+   preview's revision.
    `sections` lists each narrow track with its `net`, `layer`, ends,
    `length_nm`, `width_nm`, `preferred_width_nm`, `widens` and `limit`;
    `widened` lists the tracks that would take their preferred width.

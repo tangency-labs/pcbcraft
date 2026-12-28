@@ -19,7 +19,7 @@
 //! as are tracks without one known net. A section that could widen along part of its length only
 //! is reported as limited; splitting it is not part of this command.
 use super::{
-    straighten::{Accepted, Reserved, Skip, still_joined},
+    straighten::{Accepted, Reserved, Skip, same_islands},
     *,
 };
 use crate::board::{
@@ -77,7 +77,8 @@ enum Limit {
     RuleArea { area: String },
     /// The wider copper would come closer to the board edge than the net's edge clearance.
     BoardEdge { required_nm: i64 },
-    /// With the wider copper, the zones would no longer join every pad and via they join now.
+    /// With the wider copper, the zones would no longer join every pad and via they join now, or would join
+    /// pads and vias they keep apart.
     ZoneConnectivity,
 }
 
@@ -303,7 +304,8 @@ fn mutual_limits(query: &ClearanceQuery, sections: &mut [Section]) {
                     }
                 } else {
                     let required_nm = query.membership_clearance(&ours.nets, &theirs.nets);
-                    if gap < required_nm as f64 {
+                    // Copper of different nets never touches, even where no clearance applies.
+                    if gap < required_nm as f64 || gap <= 0. {
                         limit = Some(Limit::Clearance { object, kind: "track", net: theirs.net.clone(), gap_nm: gap.round() as i64, required_nm });
                         break;
                     }
@@ -361,7 +363,8 @@ fn widened(project: &Project, sections: &[Section]) -> Result<Option<Project>, C
 }
 
 /// Keep narrow every widening section that reaches a zone when the zones, filled with all the
-/// widened sections, would no longer join every pad and via they join now. A fill that cannot be
+/// widened sections, would no longer join every pad and via they join now, or would join pads and
+/// vias they keep apart (a new contact through a zone). A fill that cannot be
 /// calculated counts as such a loss. Boards without zones near the sections skip the fill.
 ///
 /// # Errors
@@ -389,7 +392,7 @@ fn zone_limits(
         _ => fill(view),
     };
     let after = next.board_view(target).and_then(fill);
-    let joined = matches!((&before, &after), (Some(before), Some(after)) if still_joined(&before.copper, &after.copper));
+    let joined = matches!((&before, &after), (Some(before), Some(after)) if same_islands(&before.copper, &after.copper));
     if !joined {
         for at in reaching {
             sections[at].limit = Some(Limit::ZoneConnectivity);

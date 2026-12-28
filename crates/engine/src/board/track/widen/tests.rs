@@ -188,3 +188,21 @@ fn applying_needs_the_reviewed_tracks() {
     }
     assert_eq!(s.revision(), revision);
 }
+
+/// Zone connectivity counts a merge as a change: two islands that become one, as when a widened
+/// track reaches a separate zone of its own net, are refused like a connection that comes apart.
+#[test]
+fn islands_that_merge_are_not_the_same_islands() {
+    let copper = |pads: &[(&str, usize)], vias: &[(Uuid, usize)]| Copper {
+        pads: pads.iter().map(|&(pad, island)| (("footprint-1".to_owned(), pad.to_owned()), island)).collect(),
+        tracks: BTreeMap::new(),
+        vias: vias.iter().copied().collect(),
+        arcs: BTreeMap::new(),
+    };
+    let via = Uuid::from_u128(7);
+    let before = copper(&[("1", 0), ("2", 1)], &[(via, 1)]);
+    assert!(same_islands(&before, &copper(&[("1", 4), ("2", 9)], &[(via, 9)])), "renumbered islands are the same");
+    assert!(!same_islands(&before, &copper(&[("1", 4), ("2", 4)], &[(via, 4)])), "two islands joined");
+    assert!(!same_islands(&before, &copper(&[("1", 4), ("2", 9)], &[(via, 5)])), "an island split");
+    assert!(!same_islands(&before, &copper(&[("1", 4)], &[(via, 9)])), "a pad lost");
+}

@@ -824,6 +824,17 @@ pub(super) fn still_joined(before: &Copper, after: &Copper) -> bool {
         && before.vias.iter().all(|(via, &island)| keeps(island, after.vias.get(via)))
 }
 
+/// Whether `after` joins exactly the pads and vias that `before` joins: none come apart, and no
+/// two islands of `before` become one, so the change makes no new connection through a zone.
+pub(super) fn same_islands(before: &Copper, after: &Copper) -> bool {
+    let (mut forward, mut backward) = (BTreeMap::new(), BTreeMap::new());
+    let mut keeps = |island: usize, now: Option<&usize>| {
+        now.is_some_and(|&now| *forward.entry(island).or_insert(now) == now && *backward.entry(now).or_insert(island) == island)
+    };
+    before.pads.iter().all(|(pad, &island)| keeps(island, after.pads.get(pad)))
+        && before.vias.iter().all(|(via, &island)| keeps(island, after.vias.get(via)))
+}
+
 /// Whether the zones, filled around the copper of `next`, join everything they join now. A board
 /// whose zones cannot be filled shows nothing, so it counts as a loss. `before` keeps the current
 /// fill for the next call. `host` calculates the fills in the browser.
