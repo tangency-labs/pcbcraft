@@ -86,7 +86,10 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
         assert_eq!(app.session.execute(read, &resolve(target)).unwrap(), result);
     }
     let previous = crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap());
-    app.run_window_command(&ctx, "view.highlight_net", &command(json!({"kind":"copper","id":zone.id}))).unwrap();
+    for copper in [json!(zone.id), result["tracks"][0].clone()] {
+        app.run_window_command(&ctx, "view.highlight_net", &command(json!({"kind":"copper","id":copper}))).unwrap();
+        assert_eq!(json!(app.views.net_probe_for(id, &app.session).unwrap().board_membership), result["membership"]);
+    }
     assert_eq!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()), previous);
     let layer = view.layers().into_iter().find(|layer| layer.id == zone.layers[0]).unwrap();
     let ink = pcbcraft_chrome::board::copper_emphasis(app.board_appearance.color(view, &layer), Some(true)).gamma_multiply(0.32);
@@ -129,6 +132,73 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
     assert!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()).is_empty());
     assert_eq!(app.session.revision(), revision);
     assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A zone and an arc can legally share an ID. Neither may win a bare UUID lookup,
+/// even when the other object contributes no membership to the copper query.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_rejects_ambiguous_copper_without_replacing_selection_or_probe() {
+    use pcbcraft_engine::{CommandError, board::arc::SET_ARCS, board::connectivity_selection::RESOLVE};
+
+    let mut h = board();
+    let ctx = h.ctx.clone();
+    let project = h.state().session.snapshot().unwrap();
+    let board = project.boards().next().unwrap();
+    let original = &board.zones()[0];
+    let layer = original.layers[0];
+    let footprint = board.footprints().next().unwrap();
+    let pad = footprint.pads.iter().find(|pad| pad.number == "2").unwrap();
+    let other = super::board_via_nets::named_net(&mut h, "OTHER", 0);
+    super::board_via_nets::zone_at_placement(&mut h, &other, &layer.to_string());
+    let project = h.state().session.snapshot().unwrap();
+    let label = project.net_labels()[0].object_id();
+    let zone = project.boards().next().unwrap().zones().iter().find(|zone| zone.id != original.id).unwrap();
+    let target = json!({"kind":"copper","id":zone.id});
+    for (joined, active) in [(false, true), (true, true), (true, false)] {
+        let revision = h.state().session.revision();
+        if active {
+            let start = if joined { pad.center } else { Point { x_nm: 30_000_000, y_nm: 0 } };
+            let center = Point { y_nm: start.y_nm + 1_000_000, ..start };
+            let end = Point { x_nm: center.x_nm + 1_000_000, ..center };
+            let arc = json!({"id":zone.id,"layer":layer,"width_nm":200_000,"start":start,"center":center,"end":end,"direction":"clockwise"});
+            h.state_mut().run(SET_ARCS, &json!({"board":board.target.board,"arcs":[arc],"expected_revision":revision}));
+        } else {
+            h.state_mut().run(pcbcraft_engine::net_labels::DELETE, &json!({"id":label,"expected_revision":revision}));
+        }
+        assert_eq!(h.state().message, None);
+        h.run();
+        let app = h.state_mut();
+        let view = app.session.project().unwrap().board_view(board.target).unwrap();
+        let copper = view.copper_presentation_with_fill(true, None).unwrap();
+        assert_eq!(copper.zone_membership(zone.net).is_some(), active);
+        assert_ne!(copper.zone_membership(zone.net), pad.net_membership);
+        assert_eq!(copper.routed_members.get(&zone.id).copied(), joined.then_some(pad.net_membership.unwrap()));
+        let revision = app.session.revision();
+        let opening = app.session.history_root_revision();
+        let id = app.views.active.id();
+        let command = |target: &Value| json!({"view":id.0,"expected_revision":revision,"history_root_revision":opening,"target":target});
+        let prior = command(&json!({"kind":"pad","footprint":footprint.id,"pad":"2"}));
+        app.views.active.filters.pads = true;
+        app.run_window_command(&ctx, "view.select_connectivity", &prior).unwrap();
+        app.run_window_command(&ctx, "view.highlight_net", &prior).unwrap();
+        let items = crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap());
+        assert!(items.zones.contains(&original.id));
+        assert!(!items.zones.contains(&zone.id));
+        assert_eq!(items.arcs.contains(&zone.id), joined);
+        let inspection = app.views.active.inspection.clone();
+        let params = json!({"board":board.target.board,"target":target,"expected_revision":revision});
+        let error = app.session.execute(RESOLVE, &params).unwrap_err();
+        assert!(matches!(error, CommandError::InvalidParams(msg) if msg.contains("Ambiguous copper UUID")));
+        for action in ["view.select_connectivity", "view.highlight_net"] {
+            let error = app.run_window_command(&ctx, action, &command(&target)).unwrap_err();
+            assert!(error.contains("Ambiguous copper UUID"), "{action}: {error}");
+            assert_eq!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()), items);
+            assert_eq!(app.views.active.inspection, inspection);
+            assert_eq!(app.views.net_probe_for(id, &app.session).unwrap().board_membership, pad.net_membership);
+            assert_eq!(app.session.revision(), revision);
+        }
+    }
 }
 
 /// Two rails on the same resistor bank straddle the live inspection limit.

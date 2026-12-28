@@ -320,10 +320,10 @@ impl Request {
             }
             (Self::Copper { id }, DocumentTarget::Board(target)) => {
                 let board = project.board_view(target).ok_or("The source board is unavailable.")?;
-                let zone = board.zones().iter().find(|zone| zone.id == id);
-                let copper = board.copper_presentation(zone.is_some())?;
-                if let Some(zone) = zone {
-                    return Ok(Some(Source::Board(copper.zone_membership(zone.net).ok_or("No active zone net.")?)));
+                let zone_net = board.copper_target_zone_net(id)?;
+                let copper = board.copper_presentation(zone_net.is_some())?;
+                if let Some(net) = zone_net {
+                    return Ok(Some(Source::Board(copper.zone_membership(net).ok_or("No active zone net.")?)));
                 }
                 let index = copper.copper.island_for(&id).ok_or("Unknown copper in this pane.")?;
                 Source::Board(copper.net_memberships.get(index).copied().flatten().ok_or("No unambiguous net at the source copper.")?)

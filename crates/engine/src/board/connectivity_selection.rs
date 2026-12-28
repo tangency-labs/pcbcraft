@@ -83,6 +83,22 @@ impl ResolveError {
 }
 
 impl BoardView<'_> {
+    /// Disambiguate a bare copper UUID before looking up connectivity. Routed objects share
+    /// one ID namespace; zones have their own. An inactive zone or an isolated route still
+    /// owns its ID. Return the authored net for a zone and `None` for a routed object.
+    pub fn copper_target_zone_net(self, id: Uuid) -> Result<Option<Uuid>, &'static str> {
+        let zone = self.zones().iter().find(|zone| zone.id == id);
+        let routed = self.tracks().iter().any(|track| track.id == id)
+            || self.arc_tracks().iter().any(|arc| arc.id == id)
+            || self.vias().iter().any(|via| via.id == id);
+        match (zone, routed) {
+            (Some(_), true) => Err("Ambiguous copper UUID."),
+            (Some(zone), false) => Ok(Some(zone.net)),
+            (None, true) => Ok(None),
+            (None, false) => Err("Unknown copper UUID."),
+        }
+    }
+
     /// Select by accepted membership, never a display name. Use authored contacts like board
     /// queries, so a pending, suppressed or completed pour selects the same authored objects.
     pub fn resolve_connectivity(self, target: Target) -> Result<Selection, String> {
@@ -104,6 +120,10 @@ impl BoardView<'_> {
         } else {
             None
         };
+        let zone_net = match &target {
+            Target::Copper { id } => self.copper_target_zone_net(*id).map_err(invalid)?,
+            _ => None,
+        };
         let intent = self.project().accepted_net_memberships();
         let routed = self.copper_query_memberships(&intent).map_err(ResolveError::Unavailable)?;
         let member = match target {
@@ -113,18 +133,12 @@ impl BoardView<'_> {
                 }
                 index
             }
-            Target::Copper { id } => {
-                let mut matches = routed
-                    .get(&id)
-                    .copied()
-                    .into_iter()
-                    .chain(self.zones().iter().filter(|zone| zone.id == id).filter_map(|zone| intent.ids.get(&zone.net).copied()));
-                let index = matches.next().ok_or_else(|| invalid("Unknown copper or no unambiguous net."))?;
-                if matches.next().is_some() {
-                    return Err(invalid("Ambiguous copper UUID."));
-                }
-                index
+            Target::Copper { id } => match zone_net {
+                Some(net) => intent.ids.get(&net),
+                None => routed.get(&id),
             }
+            .copied()
+            .ok_or_else(|| invalid("Unknown copper or no unambiguous net."))?,
             Target::Pad { .. } => pad_member.ok_or_else(|| invalid("Unknown pad."))?,
         };
         result.membership = Some(member);
