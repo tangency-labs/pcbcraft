@@ -101,6 +101,9 @@ impl Reach {
 /// Decide one spoke. `None`: it joins the fill. Otherwise it does not, and the value tells
 /// whether it leaves a stub that can be omitted.
 ///
+/// A spoke that starts outside its pad's gap has already left the gap where the spokes cross, so
+/// it joins the fill as far as the cuts say.
+///
 /// Another pad's opened spoke that crosses this one counts as a way into the fill, since that
 /// spoke may be the connection. Two dead ends that cross each other are therefore both kept.
 ///
@@ -116,6 +119,11 @@ fn examine(
     canceled: Option<&AtomicBool>,
 ) -> Result<Option<bool>, String> {
     let part = |from: i64, beyond: i64, beside: i64| thermal.arm(direction, from, beyond, beside);
+    let root = thermal.root(direction, EDGE_RESERVE_NM, BAND_NM)?;
+    let bounds = root.bounds_nm().ok_or("A thermal spoke has no material.")?;
+    if !thermal.gap().covers_box(bounds).map_err(|e| e.to_string())? && !clip(&root, thermal.gap(), Operation::Difference)?.is_empty() {
+        return Ok(None);
+    }
     let window = part(EDGE_RESERVE_NM - reach.window, reach.window, reach.window)?;
     let bounds = window.bounds_nm().ok_or("A thermal spoke has no surroundings.")?;
     let window = if stock.covers_box(bounds).map_err(|e| e.to_string())? { window } else { clip(stock, &window, Operation::Intersection)? };
@@ -124,7 +132,6 @@ fn examine(
     let copper = cuts.subtract_zone_clearances(window, canceled)?;
     let (copper, _) = open_to_width(&copper, rules.min_width_nm, canceled)?;
     let probe = part(EDGE_RESERVE_NM, reach.probe, reach.probe)?;
-    let root = thermal.root(direction, EDGE_RESERVE_NM, BAND_NM)?;
     let own = part(0, reach.fill, reach.fill)?;
     let mut stubs = Vec::new();
     for island in copper {
@@ -139,6 +146,11 @@ fn examine(
             stubs.push(piece);
         }
     }
+    if stubs.is_empty() {
+        return Ok(Some(false));
+    }
+    // Without any spoke, the copper where they cross goes too.
+    stubs.push(thermal.crossing()?);
     for stub in &stubs {
         for object in rules.own {
             if island_contacts_copper(stub, object)? && !intersects_copper(thermal.body(), &object.contour, 0)? {
@@ -146,7 +158,7 @@ fn examine(
             }
         }
     }
-    Ok(Some(!stubs.is_empty()))
+    Ok(Some(true))
 }
 
 #[cfg(test)]

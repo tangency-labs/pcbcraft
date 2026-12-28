@@ -251,6 +251,17 @@ impl Thermal {
         &self.body
     }
 
+    /// The pad's relief gap, its own copper included.
+    pub(super) fn gap(&self) -> &Regions {
+        &self.gap
+    }
+
+    /// The square in which the pad's four spokes cross. A wide spoke makes it larger than the pad.
+    pub(super) fn crossing(&self) -> Result<Regions, String> {
+        let half = self.pad.spokes.half();
+        self.pad.spokes.along(0, [-half, half], half)
+    }
+
     /// See [`Spokes::arm`].
     pub(super) fn arm(&self, direction: usize, from: i64, beyond: i64, beside: i64) -> Result<Regions, String> {
         self.pad.spokes.arm(direction, from, beyond, beside)
@@ -929,6 +940,41 @@ mod tests {
             let track = Contour::capsule(point(track_x, 2_000_000), point(track_x, 8_000_000), 100_000.);
             let (_, joined) = thermal_cuts(&stock, clearances(&[track]), &thermals, &rules, &memo, None).unwrap();
             assert_eq!(joined.counts, [2 + usize::from(joins), 2 + usize::from(joins)], "track at {track_x}");
+        }
+    }
+
+    /// Spokes wider than their pad cover some of the gap where they cross. Other copper of the net
+    /// can touch the pad's copper only there, so the crossing stays although all four spokes end at
+    /// the pour's edge.
+    #[test]
+    fn copper_that_only_the_crossing_of_dead_spokes_joins_keeps_it() {
+        let memo = Memo::default();
+        let pad = rectangle([5_000_000, 5_000_000], [200_000, 200_000]);
+        let stock = Regions::polygon(&[[3_850_000, 3_850_000], [6_150_000, 3_850_000], [6_150_000, 6_150_000], [3_850_000, 6_150_000]]).unwrap();
+        let near = rectangle([5_350_000, 5_350_000], [100_000, 100_000]);
+        for (own, kept) in [(vec![&pad, &near], true), (vec![&pad], false)] {
+            let thermals = [Thermal::new(&pad, 1_000_000, 1_000_000, 0, &memo).unwrap()];
+            let rules = dead_ends::Rules { min_width_nm: 250_000, own: &own };
+            let (cuts, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &rules, &memo, None).unwrap();
+            let copper = cuts.subtract(stock.clone(), None).unwrap();
+            assert_eq!(copper.contains([5_250_000, 5_250_000]).unwrap(), Some(kept), "other copper near: {kept}");
+            assert_eq!(joined.counts, [0], "other copper near: {kept}");
+        }
+    }
+
+    /// Spokes much wider than their pad already leave its gap where they cross, before any single
+    /// spoke starts. The surroundings of one spoke then cannot show that it is a dead end.
+    #[test]
+    fn a_spoke_that_leaves_the_gap_within_the_crossing_counts() {
+        let memo = Memo::default();
+        let pad = rectangle([5_000_000, 5_000_000], [200_000, 200_000]);
+        for angle_mdeg in [0, 45_000] {
+            for edge in [5_210_000, 5_220_000, 5_600_000] {
+                let stock = Regions::polygon(&[[0, 0], [edge, 0], [edge, 10_000_000], [0, 10_000_000]]).unwrap();
+                let thermals = [Thermal::new(&pad, 1_000_000, 100_000, angle_mdeg, &memo).unwrap()];
+                let (_, joined) = thermal_cuts(&stock, Vec::new(), &thermals, &PLAIN, &memo, None).unwrap();
+                assert_eq!(joined.counts, [4], "edge at {edge}, spokes turned by {angle_mdeg}");
+            }
         }
     }
 
