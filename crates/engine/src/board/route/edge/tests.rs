@@ -991,10 +991,7 @@ fn edge_route_endpoint_contact_accepts_convex_chamfered_and_equivalent_polygon_l
         p(-200_000, -120_000),
     ];
     for (encoding, shape) in [
-        (
-            "chamfered_rectangle",
-            PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 },
-        ),
+        ("chamfered_rectangle", PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 }),
         ("polygon", PadShape::Polygon { points: octagon.into(), stroke_nm: 0 }),
     ] {
         let mut session = Session::default();
