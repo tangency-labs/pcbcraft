@@ -17,6 +17,7 @@ pub struct SurfaceMicrostrip {
 }
 
 impl ImpedanceSolver for SurfaceMicrostrip {
+    /// The [`microstrip`] method, with the scope and deviation `pcb.estimate_impedance` reports.
     fn method(&self) -> MethodBlock {
         let owned = |lines: &[&str]| lines.iter().map(|line| (*line).to_owned()).collect();
         MethodBlock {

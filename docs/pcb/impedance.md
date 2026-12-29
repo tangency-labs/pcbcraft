@@ -124,7 +124,8 @@ The report-level `width_nm` and `band` below are estimate-specific.
 `pcb.calculate_impedance` puts trial dimensions in `trial`, adds `qualified`
 and `external` states and reports `missing_inputs` for missing data. Unsupported
 stack geometry yields no `cross_section`; an unsupported method for a complete
-section returns that section for reuse.
+section returns that section for reuse, except for an
+[outer-layer trace over hatched copper](board-materials.md#outer-layer-microstrip).
 
 For `pcb.estimate_impedance` specifically, `impedance` can carry:
 
