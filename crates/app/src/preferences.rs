@@ -107,6 +107,14 @@ impl Navigation {
     }
 }
 
+/// Whether this build can tell a trackpad from a wheel at all. A browser reports pixels for
+/// both, so `trackpad_pan` would promise a two-finger gesture it can never recognize there; the
+/// Preferences row and hint, the Shortcuts page's gesture wording, and the camera's own untagged-
+/// scroll guess all gate on this, so the three cannot drift apart.
+pub(crate) fn trackpad_detected() -> bool {
+    cfg!(not(target_arch = "wasm32"))
+}
+
 /// Which views may pan to reveal a selection. The serialized names retain compatibility with
 /// the original two-view settings; secondary now means every view except the primary role.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2204,7 +2212,9 @@ fn interface_scale(ui: &mut Ui, scale: &mut u16, pending: &mut Option<u16>) {
     }
 }
 
-/// How the scroll wheel and pointer move around the schematic.
+/// How the scroll wheel and pointer move around the schematic. The two-finger scroll row only
+/// draws where [`trackpad_detected`] is true: a browser build cannot tell a trackpad from a
+/// wheel, so it must not offer a setting it can never honor.
 fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Navigation", "How the mouse and trackpad move around the canvas.");
     let navigation = &mut data.preferences.navigation;
@@ -2212,14 +2222,16 @@ fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::row(ui, "Scrolling", |ui| {
             settings::segmented(ui, &mut navigation.scroll, &[(ScrollAction::Zoom, "Zooms"), (ScrollAction::Pan, "Pans")]);
         });
-        settings::row_with_keywords(ui, "Two-finger scroll pans", &["trackpad", "touchpad", "two-finger", "scroll", "pan"], |ui| {
-            let response = settings::checkbox(ui, "Enabled", "Two-finger scroll pans", &mut navigation.trackpad_pan);
-            pcbcraft_chrome::automation::publish(ui, &response, "prefs:trackpad_pan");
-        });
-        settings::hint(
-            ui,
-            "A trackpad scroll pans and a pinch zooms. Hold Ctrl (Cmd on macOS) and scroll to zoom. Off: a trackpad follows Scrolling.",
-        );
+        if trackpad_detected() {
+            settings::row_with_keywords(ui, "Two-finger scroll pans", &["trackpad", "touchpad", "two-finger", "scroll", "pan"], |ui| {
+                let response = settings::checkbox(ui, "Enabled", "Two-finger scroll pans", &mut navigation.trackpad_pan);
+                pcbcraft_chrome::automation::publish(ui, &response, "prefs:trackpad_pan");
+            });
+            settings::hint(
+                ui,
+                "A trackpad scroll pans and a pinch zooms. Hold Ctrl (Cmd on macOS) and scroll to zoom. Off: a trackpad follows Scrolling.",
+            );
+        }
         if navigation.scroll == ScrollAction::Pan {
             settings::hint(ui, "Hold Ctrl and scroll to zoom.");
         }
@@ -2305,13 +2317,13 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
 }
 
 /// Mouse-wheel, trackpad and pointer gesture hints derived from the current navigation
-/// preferences, shown in the View section of Preferences → Shortcuts. A trackpad is not
-/// detected in a browser, so the two-finger scroll and pinch entries only appear on native
-/// builds, gated on `cfg!(not(target_arch = "wasm32"))` the same way the camera gates the guess.
+/// preferences, shown in the View section of Preferences → Shortcuts. The two-finger scroll and
+/// pinch entries only appear where [`trackpad_detected`] is true, the same gate `fn navigation`
+/// uses to hide the setting and the camera uses for its untagged-scroll guess.
 pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
-    let trackpad = cfg!(not(target_arch = "wasm32")) && navigation.trackpad_pan;
+    let trackpad = trackpad_detected() && navigation.trackpad_pan;
     let mut pan_keys: Vec<&str> = Vec::new();
     if wheel_pans {
         pan_keys.push("mouse wheel");
