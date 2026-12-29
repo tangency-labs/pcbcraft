@@ -201,7 +201,7 @@ A net key is its saved UUID or its JSON derived target. Choose
 `button:Use net` to confirm. With no choice selected, the action is disabled.
 
 New Zone exposes `new_zone:net` with choices under `new_zone:net:NET_KEY`,
-`new_zone:rectangle`, and `button:Draw`. Selected zones use
+`new_zone:rectangle`, and `new_zone:draw`. Selected zones use
 `zone_properties:VIEW_ID:ZONE_ID:KEY`. Discover visible fields with
 `ui.handles`. Examples include `priority`, `layers`, `connection`,
 `clearance_override`, `remove_unconnected_islands`, and
@@ -531,7 +531,9 @@ A direct live connection receives the same fields with the PNG as `png_base64`
 and its `mime_type`.
 
 Requests are refused at once for an unknown or detached window, a minimized
-window, a view that is not visible in the window or has no model canvas (Parts
+window, a view that is closed or never existed (`There is no open view N.
+Inspect the editor for the current view IDs.`, as the `view.*` commands reply),
+a view that is not visible in the window or has no model canvas (Parts
 Library browsing, a 3D render pane or a Manufacturing pane: capture the whole
 window instead), and a `max_side` out of range. Up to four screenshots can be
 in progress at once, counting pictures still being encoded for callers that have

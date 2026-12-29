@@ -52,6 +52,7 @@ fn fill(zones: Vec<ZoneFill>, vias: &[Uuid]) -> Fill {
         copper: Default::default(),
         members: (0..vias.len()).map(|index| vec![index]).collect(),
         island_components: Vec::new(),
+        connectivity: Vec::new(),
     };
     fill.copper.vias.extend(vias.iter().copied().zip(0..));
     join_contacts(&[], |index| index, &mut fill, None).unwrap();

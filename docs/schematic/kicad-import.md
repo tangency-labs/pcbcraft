@@ -18,7 +18,8 @@ and names every problem it finds, so one attempt shows what to fix (see
 - **Desktop:** choose **File → Import…** or **Import…** on Home. Select **Choose file…**
   to open the picker, which lists KiCad projects, schematics and boards. A root `.kicad_sch` imports
   its schematic hierarchy. A `.kicad_pro` also finds its same-name board
-  and imports supported board limits and default routing sizes. If the
+  and imports supported board limits, default routing sizes and
+  [net classes](#net-classes). If the
   schematic is missing, the picker asks where to find it. A standalone
   `.kicad_pcb` opens directly in PCB Layout. During conversion, the progress
   bar counts items in the current stage. Hierarchical imports also show
@@ -67,7 +68,8 @@ touch, so the saved files differ only where the board does
 | Layers, stackup, materials | The copper layers, physical stackup, finished thickness or use of adhesive layers change |
 | Tracks, arcs, vias and zones with a KiCad ID | That KiCad ID changes; older 8-digit IDs count too |
 | Other tracks, arcs, vias and zones; board drawings | That record's own content changes. Identical records are told apart by their order |
-| Nets saved for zones and vias | The pad that identifies the net changes |
+| Nets saved for zones, vias and net classes | The pad that identifies the net changes |
+| Net classes | The project ID or the class name changes; a combined class follows the names it combines and their order |
 | Footprint library pin | Any imported footprint, or the bytes (SHA-256) of a resolved 3D model, changes. Moving a footprint or track does not change it |
 
 A standalone board import derives its project ID from the whole board text, so
@@ -113,7 +115,14 @@ geometry. Paste openings on plated through-hole pads are pinned even when they
 match the copper. Pads on process layers only keep their written shape and size.
 If a clearance closes an opening, the imported pad keeps the opening
 omitted. The report names any non-plated hole or layered copper pad stack whose
-clearance was left out. Unsupported aperture geometry stops import with the
+clearance was left out. Round non-plated holes keep no mask opening of their
+own, so the report also names one whose mask opening, after its resolved mask
+margin, does not fit inside the drill. Circles, ovals, rectangles and rounded
+rectangles are measured by their shape, so a square as wide as the drill is
+named for its corners; chamfered and trapezoid pads are measured by their
+bounding box, and custom outlines are always named. A margin the clearance note
+already names is not reported twice.
+Unsupported aperture geometry stops import with the
 footprint, pad and process layer in the error.
 
 The clearance rules were checked against KiCad 10.0.8 Gerber exports from
@@ -243,6 +252,34 @@ thicknesses if all are known. It retains matching material and electrical
 values and reports any differences, along with omitted coating details and
 manufacturing options. A detailed stack that conflicts with the
 copper layer order is refused. Missing physical dimensions stay unspecified.
+
+### Net classes
+
+Choosing a `.kicad_pro` imports its named net classes and assigns them to the board's nets,
+so the design check applies each class's clearance. A class keeps its clearance, and its
+track width, via diameter and via drill become the preferred routing sizes. Sizes below the
+board's own minimums are raised to them. A clearance or size outside PCBcraft's limits is left
+out, so the class doesn't set it, and the report names it. `Default` becomes the board's default
+rules.
+
+Nets are matched by their KiCad names on the board, from the exact assignments and the
+patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression
+and as a bus name such as `D[0..7]`. The report names a pattern that uses an expression the
+import can't read, such as `(A|B)_.*`, because it may cover more nets than were assigned. It
+also names the classes whose patterns take too much work to compare with the net names.
+Without a board, the classes are created and the report says their nets weren't assigned.
+
+KiCad orders the classes of one net by priority and takes each value from the first class
+that sets it. PCBcraft's classes have no order and the largest clearance applies. When the
+two would differ, the net gets one combined class with the values KiCad uses, named after
+its classes in that order, such as `Hi + Lo`, and the report says so. Later edits to `Hi`
+don't change it. A project that already holds 256 classes has no room for a combined one, so the
+net keeps its separate classes: the largest clearance applies, their routing sizes can conflict,
+and the report says so.
+
+A class clearance below the board default can't loosen it, so those nets keep the default
+and the report names the class. Differential-pair and microvia sizes are left out. A net
+with a single pad and no name can't hold a class and is counted in the report.
 
 ### Project library
 
@@ -450,6 +487,7 @@ file, sheet occurrence, and contact coordinates.
 | Symbols in the file's `lib_symbols`, including ones that `extends` another | Native definitions pinned in the project under a library `kicad-…` named by a digest of the converted symbols (so different imports never claim one identity for different content; the `kicad-` prefix is a naming convention, not reserved), with the library name *Imported from KiCad* and license `NOASSERTION`, since a design's embedded symbols carry their own terms |
 | Units 1 to 32 and the common unit 0 | One native unit per KiCad unit (`main` for single-unit symbols, else `a`, `b`, …), each with the common pins and drawing |
 | Pins, with electrical type, name, number, length, direction and inverted/clock marks | Terminals at their exact coordinates with integrated pin appearance. `free` pins become `unspecified` |
+| Alternate functions of a pin, and the one chosen on a placed part | [Alternate pin functions](../libraries/symbol-schema.md#alternate-pin-functions) with their names and types, and the part's choice, so electrical checks use the chosen type. Up to 16 functions per pin, on pins drawn with a lead; names are trimmed to 32 characters. Other functions are left out and reported, and a part that chose one keeps the pin's own function, reported by part and pin. A part has one function per pin: when its units show a shared pin differently, the first placed unit's function is kept and reported. A project holds 4,096 chosen functions; parts past that keep their own and are reported, as are all functions of a symbol that only exceeds 1 MiB with them |
 | Distinct pins at one connection point within a unit | A shared electrical contact in `pcbcraft-symbol/7`, preserving each terminal ID |
 | Symbols with a pin more than 100 mm from the origin, such as tall single-unit microcontrollers | [`pcbcraft-symbol/8`](../libraries/symbol-schema.md), which holds pins, pin leads and drawings up to 500 mm from the origin. Symbols whose pins fit 100 mm keep their format and its 100 mm reach, so drawings beyond it are left out and reported |
 | Pinless units and symbols | Drawings without electrical terminals. Pinless units and pins outside the legacy grid or offset use [`pcbcraft-symbol/6`](../libraries/symbol-schema.md) |
@@ -529,10 +567,19 @@ What blocks and what is left out:
   with its value. `(body_styles demorgan)`, which KiCad 10 writes for a symbol
   with a De Morgan body, is read: such a symbol imports its normal body while
   every part placed from it shows the normal body (see below).
+- A placed part whose hidden pin is set to a power input alternate function, which
+  KiCad 10 joins to a net named after the pin.
 - Parts that join their own pins: a library symbol with a KiCad 10 jumper pin
   group of two or more pins, or with *duplicate pin numbers are jumpers* set
   (even if no number repeats), including through `extends`. The message names
   the part and the joined pins.
+- A wire end or a pin that lies on another wire's middle with no junction dot
+  or label there. KiCad leaves it unconnected (its netlist keeps it apart and
+  its ERC flags it), while a native wire joins what lands on it. The message
+  names the point, and for a pin its part and number. Adding the dot in KiCad,
+  or moving the end, makes the file importable. Two cases still import: wires
+  that overlap along the same line, and a point where another wire on the
+  crossed wire's line also ends.
 - Bus forms with no exact native counterpart: diagonal buses, buses that
   collapse to one point, bus entries other than 2.54 mm along each axis, labels
   on a bus that aren't vector names such as `D[0..7]` (bus groups like
@@ -552,6 +599,13 @@ What blocks and what is left out:
   kinds isn't confirmed. A local label beside a power symbol of the same name
   imports: KiCad 10.0.9 netlists join the two on that sheet, and keep the label
   a separate net on a sheet without the power symbol.
+- A pin that several units of one part share, wired to differently named nets on
+  those units: say, unit A's copy to `V1` and unit B's to `V2`. KiCad keeps the
+  two nets apart and reports an electrical-rules error, but the part has one such
+  pin, so importing would merge them. The refusal names the part, the pin and
+  both nets. A local label names a different net on each sheet. Units whose nets
+  have a name in common still import. So do those where one net or neither is
+  named, joined into one net although KiCad keeps them apart.
 - In a file that doesn't say it comes from KiCad 8 or later (through its
   `generator_version`), a power symbol whose Value differs from its power pin's
   name: KiCad 6 and 7 name the net after the pin, KiCad 8 and later after the
@@ -574,7 +628,7 @@ What blocks and what is left out:
   and can't be cancelled, so this slice keeps it within seconds, and a sheet holds
   at most 256 named labels and 4,096 wires. Symbols may also take at most
   2,000,000 points of conversion work in all, counting a common part once for each
-  unit it is drawn in: each drawing costs its points, each text and pin one, and
+  unit it is drawn in: each drawing costs its points, each text, pin and alternate pin function one, and
   reading a symbol one per unit and pin it has.
   Drawing beyond a unit's 256 entries is left out unconverted and costs nothing,
   except a long polyline that crosses the limit, which costs all its points.
@@ -590,9 +644,9 @@ Wire runs with more than 64 corners, and closed loops of wire, are drawn as
 several joined native wires.
 
 After building the project, the import works out the nets the file describes,
-from its geometry alone (wire ends and pins on wires join, crossings without a
-dot don't, labels and power symbols join by name, a pin every unit shares is one
-pin) and refuses the result if the native project's connections differ. That
+from its geometry alone (wire ends join where they meet, labels and junction dots
+join anywhere on a wire, crossings without a dot don't, labels and power symbols
+join by name, a pin every unit shares is one pin) and refuses the result if the native project's connections differ. That
 check uses the same reading of the file as the import, including how a placed
 symbol's rotation and mirror move its pins (turned first, then mirrored, as the
 files observed show). The report counts wire ends that touch nothing, which is

@@ -17,11 +17,13 @@ locks remain the supported way to lock and unlock objects interactively.
 
 ## Build and open an example
 
-With Git and Rust 1.95 or later installed, clone a checkout you can edit:
+With Git and [rustup](https://rustup.rs/) installed, clone the repository and
+update to the latest stable Rust (1.101 or later).
 
 ```sh
 git clone https://github.com/tangency-labs/pcbcraft.git
 cd pcbcraft
+rustup update stable
 cargo build --locked -p pcbcraft -p pcbcraft-cli
 cargo run --locked -p pcbcraft
 ```
@@ -921,6 +923,8 @@ contact. Nothing changes until you
 with `pcb.apply_footprint_revision`. Pass the successful unfiltered preview's
 board, instance, revision and acceptance digest plus a complete terminal map.
 Tracks and vias stay in place, so run the board design checks after adoption.
+To apply several reviewed revisions in one Undo step, pass them together to
+`pcb.apply_footprint_revisions`; if any is refused, none is applied.
 
 To find where an exact revision is used in the open project, select that item in
 Parts Library and click **Where used** in Preview. From MCP, pass its exact
@@ -956,6 +960,9 @@ The live editor also offers window commands, including
 `window.set_catalog_mode` with a window ID, `mode` of `expanded` or `compact`,
 and an optional boolean `repeat`.
 It uses the same Dock/Expand handler as the catalog and leaves the project unchanged.
+`window.set_catalog_query` with a window ID and `query` sets the catalog's search
+text as typing in **Search parts** does; an empty `query` clears it, and
+`inspect_editor` reports the text as that window's `catalog_query`.
 Call `inspect_editor` for its window/view IDs, then split the window and switch
 to the light theme:
 

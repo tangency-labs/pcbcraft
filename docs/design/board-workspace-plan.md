@@ -439,7 +439,8 @@ Individual canvas selection shipped for #397. For #398, an inspected pin or pad
 paints its exact counterparts in the other visible views and names unavailable
 states in the status bar. Reveal and Follow selection frame those exact lands or
 pins through the same one-shot reveal handlers as footprints, changing sheet like
-a footprint does; detached hosts and live MCP highlight reporting remain #398.
+a footprint does, and live MCP reports each receiving view's exact addresses and
+unavailable states in `inspect_editor`; detached hosts remain #398.
 Net highlights use membership from a
 specific revision and invalidate after connectivity changes; names or list
 positions cannot preserve identity through arbitrary net splits and merges.
