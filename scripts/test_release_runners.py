@@ -6,13 +6,14 @@ import unittest
 from test_pages_gate import jobs, WORKFLOW, WEB_BUILD
 
 
-def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None):
+def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None, event="push"):
     """Evaluate the workflow's literal or bounded branch/variable runner expression."""
     value = re.search(r"^    runs-on: (.+)$", block, re.MULTILINE)[1]
     if not value.startswith("${{"):
         return value
     expression = value[3:-2].strip().replace("github.ref", repr(ref)).replace("inputs.stage-pages", repr(stage_pages))
     expression = expression.replace("github.repository", repr(repository))
+    expression = expression.replace("github.event_name", repr(event))
     for key, label in (matrix or {}).items():
         expression = expression.replace("matrix." + key, repr(label))
     expression = re.sub(r"vars\.([A-Z_]+)", lambda match: repr(variables.get(match[1], "")), expression)
@@ -83,6 +84,22 @@ class ReleaseRunnerTests(unittest.TestCase):
                 for ref, stage in (("refs/heads/release", False), ("refs/tags/v1.0.0", True)):
                     with self.subTest(workflow=workflow.name, job=name, ref=ref):
                         self.assertEqual(runner(block, ref, {}, stage, "fork/pcbcraft"), expected)
+
+    def test_local_linux_only_for_main_native_push_and_dispatch(self):
+        variables = {"CI_RUNNER_LINUX_NATIVE": "pcbcraft-linux"}
+        for event, ref, expected in (
+            ("push", "refs/heads/main", "pcbcraft-linux"),
+            ("workflow_dispatch", "refs/heads/main", "pcbcraft-linux"),
+            ("workflow_dispatch", "refs/heads/topic", "ubuntu-latest"),
+            ("pull_request", "refs/pull/1/merge", "ubuntu-latest"),
+            ("pull_request", "refs/heads/main", "ubuntu-latest"),
+            ("merge_group", "refs/heads/main", "ubuntu-latest"),
+        ):
+            block = jobs(WORKFLOW)["linux-tests"]
+            self.assertEqual(runner(block, ref, variables, repository="fork/pcbcraft", event=event), expected)
+        for name, block in jobs(WORKFLOW).items():
+            if name != "linux-tests":
+                self.assertNotIn("CI_RUNNER_LINUX_NATIVE", block)
 
     def test_mac_parallelism_controls(self):
         ci = jobs(WORKFLOW)["macos-tests"]
