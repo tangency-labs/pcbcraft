@@ -25,18 +25,21 @@ env:
 jobs:
   package:
     name: Package ${{ matrix.platform }}
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || (matrix.platform == 'macos-aarch64' && vars.CI_RUNNER_MACOS_RELEASE) || matrix.hosted }}
+    timeout-minutes: ${{ github.repository == 'tangency-labs/pcbcraft' && 60 || 150 }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: linux-x86_64
             runner: blacksmith-8vcpu-ubuntu-2204
+            hosted: ubuntu-22.04
           - platform: windows-x64
             runner: blacksmith-8vcpu-windows-2025
+            hosted: windows-2025
           - platform: macos-aarch64
             runner: blacksmith-6vcpu-macos-15
+            hosted: macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -63,6 +66,9 @@ jobs:
           PCBCRAFT_PACKAGED_BUILD: "1"
           PCBCRAFT_BUILD_SHA: ${{ inputs.ref || github.sha }}
           PCBCRAFT_NIGHTLY_REVISION: ${{ steps.nightly.outputs.revision }}
+          # Line tables let the separate Linux debug files resolve frames to source lines. Only this
+          # step sets them: the AppImage packager copies itself into the image as its runtime.
+          CARGO_PROFILE_RELEASE_DEBUG: ${{ matrix.platform == 'linux-x86_64' && 'line-tables-only' || 'false' }}
       - name: Build the Linux AppImage packager
         if: matrix.platform == 'linux-x86_64'
         run: cargo build --locked --release -p pcbcraft-appimage
@@ -77,25 +83,36 @@ jobs:
           mkdir nfpm-bin
           tar -xzf "$archive" -C nfpm-bin nfpm
           echo "$PWD/nfpm-bin" >> "$GITHUB_PATH"
-      - name: Save Linux symbols before stripping the packaged copies
+      - name: Choose how the checked-out packager keeps Linux symbols
         if: matrix.platform == 'linux-x86_64'
+        id: symbols
         shell: bash
         run: |
-          mkdir -p dist/symbols
-          for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
-            objcopy --only-keep-debug "target/release/$program" "dist/symbols/$program.debug"
-          done
+          if python -B scripts/package-desktop.py --help | grep -q -- --symbols; then
+            echo "option=--symbols dist/symbols" >> "$GITHUB_OUTPUT"
+          else
+            # A release commit from before --symbols: save the symbols in the same build ID tree before
+            # its packager strips the copies.
+            for program in pcbcraft pcbcraft-cli pcbcraft-cli-bundle; do
+              id="$(readelf --notes "target/release/$program" | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p')"
+              [[ -n "$id" ]] || { echo "::error::$program has no GNU build ID"; exit 1; }
+              mkdir -p "dist/symbols/.build-id/${id:0:2}"
+              objcopy --only-keep-debug "target/release/$program" "dist/symbols/.build-id/${id:0:2}/${id:2}.debug"
+            done
+          fi
+      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview ${{ steps.symbols.outputs.option }}
+        env:
+          PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: matrix.platform == 'linux-x86_64'
         with:
           name: symbols-${{ inputs.artifact-prefix || 'pcbcraft-preview' }}-${{ matrix.platform }}
-          path: dist/symbols/*
+          path: dist/symbols/
+          # Debuggers look the files up under .build-id, which the upload skips unless asked.
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
           overwrite: true
-      - run: python -B scripts/package-desktop.py ${{ matrix.platform }} --bin-dir target/release --output dist/preview
-        env:
-          PCBCRAFT_PACKAGE_RELEASE: ${{ inputs.nightly && format('0.{0}.{1}', github.run_id, github.run_attempt) || '1' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: ${{ inputs.artifact-prefix || 'pcbcraft-preview' }}-${{ matrix.platform }}

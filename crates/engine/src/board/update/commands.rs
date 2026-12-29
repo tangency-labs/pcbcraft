@@ -2,10 +2,10 @@
 
 use super::{
     Baseline, ChangeChoice, ComponentChange, PartInstanceState, Preview, SourceCapture, apply_candidate, apply_candidate_for_preview,
-    apply_selected_candidate, apply_selected_candidate_for_preview, preview_for_board, relink, require_unlocked_removals, selection::Selection,
+    apply_selected_candidate, apply_selected_candidate_for_preview, relink, require_unlocked_removals, selection::Selection,
 };
 use crate::{
-    CommandError, Project, Session,
+    CommandError, Session,
     board::relations::{self, Base, Choice, Disclosure, Prepared, RelationInput, ReviewSlot},
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
@@ -48,53 +48,15 @@ pub(crate) struct CachedPlan {
     payload: Payload,
 }
 
-/// One native comparison between an accepted board and its current schematic.
-/// It carries no apply authority: Preview adds a token, a post-Apply report does not.
-#[derive(Debug)]
-struct ComparedUpdate {
-    accepted: Arc<Baseline>,
-    proposed: Baseline,
-    recovered: BTreeMap<u64, u64>,
-    changes: Preview,
-}
-
-impl ComparedUpdate {
-    /// Compare current inputs without mutating the project or creating a plan.
-    fn new(project: &Project, source: SourceCapture, relink_by_designator: bool) -> Result<Self, CommandError> {
-        let mut accepted = if let Some(baseline) = &project.board.baseline {
-            Arc::clone(baseline)
-        } else if project.board.footprints().is_empty() {
-            let target = project.board_target().ok_or_else(|| CommandError::Unavailable("no physical board is available".into()))?;
-            Arc::new(Baseline::empty(target.project, target.board, source.clone()).map_err(CommandError::InvalidParams)?)
-        } else {
-            return Err(CommandError::Unavailable(
-                "Initialize the existing board's accepted baseline before previewing changes; its earlier accepted history is unavailable.".into(),
-            ));
-        };
-        let mut desired = Baseline::current_choices(project);
-        let recovered =
-            if relink_by_designator && !accepted.components.is_empty() { relink::pairs(project, &accepted, &mut desired) } else { BTreeMap::new() };
-        let proposed = Baseline::proposed(project, &desired, source).map_err(CommandError::InvalidParams)?;
-        if !recovered.is_empty() {
-            relink::remap(Arc::make_mut(&mut accepted), &recovered);
-        }
-        let mut changes = preview_for_board(&project.board, &accepted, &proposed).map_err(CommandError::InvalidParams)?;
-        changes
-            .components
-            .extend(recovered.iter().map(|(&previous_part_instance, &component)| ComponentChange::Relinked { previous_part_instance, component }));
-        Ok(Self { accepted, proposed, recovered, changes })
-    }
-}
-
 /// The differences left after a successful Apply, detached from the session and
 /// without a plan token or choice IDs.
 #[derive(Debug)]
-pub struct BoardUpdateResidual(ComparedUpdate);
+pub struct BoardUpdateResidual(super::Reconciliation);
 
 impl BoardUpdateResidual {
     /// Borrow the remaining changes and part details as Preview reports them.
     pub fn differences(&self) -> BoardUpdateDifferences<'_> {
-        let ComparedUpdate { accepted, proposed, changes, .. } = &self.0;
+        let super::Reconciliation { accepted, proposed, changes, .. } = &self.0;
         BoardUpdateDifferences::new(accepted, proposed, changes)
     }
 }
@@ -283,6 +245,8 @@ pub struct RemovalSafety {
 }
 
 impl RemovalSafety {
+    /// Count removed parts individually, skipping blocked and preview-excluded groups.
+    /// Boards without a saved override use the fixed default, independent of board size.
     fn new(accepted: &Baseline, changes: &Preview, selection: &Selection, excluded: &BTreeSet<u32>, limit: Option<u32>) -> Self {
         let parts = changes
             .components
@@ -351,7 +315,7 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let limit: u32 = serde_json::from_value(params["limit"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let limit = parse_removal_limit(&params["limit"]).map_err(|message| CommandError::InvalidParams(message.into()))?;
         let setting = (limit != super::DEFAULT_REMOVAL_LIMIT).then_some(limit);
         if project.board.removal_limit == setting {
             return Ok(());
@@ -415,13 +379,12 @@ impl Session {
         let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
         let partial_consent = requested.is_some();
         let excluded = requested.unwrap_or_default();
-        let source = super::capture_source(&snapshot)?;
         let relink_by_designator = match params.get("relink_by_designator") {
             None => false,
             Some(Value::Bool(enabled)) => *enabled,
             Some(_) => return Err(CommandError::InvalidParams("`relink_by_designator` must be a boolean".into())),
         };
-        let ComparedUpdate { accepted, proposed, recovered, changes } = ComparedUpdate::new(&snapshot, source, relink_by_designator)?;
+        let super::Reconciliation { accepted, proposed, changes, recovered } = super::reconcile_with_relinks(&snapshot, relink_by_designator)?;
         let has_relinks = !recovered.is_empty();
         let selection = Selection::new(&accepted, &proposed, &changes).map_err(CommandError::InvalidParams)?;
         #[cfg(test)]
@@ -529,7 +492,8 @@ impl Session {
     /// publishes only its retained candidate; selective subsets and LegacyLazy derive a physical
     /// candidate on Apply. A preview with blockers applies only part of the update, so it
     /// needs `exclude_changes` (even `[]`) on Preview or Apply; without it Apply refuses and
-    /// changes nothing, as an all-or-nothing update would.
+    /// changes nothing, as an all-or-nothing update would. Selected removals above the board's
+    /// limit require `confirm_removals: true`; refusal retains the plan for retry.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -687,7 +651,7 @@ impl Session {
         self.apply(APPLY_UPDATE, params)?;
         Ok(input.zip(self.project()).ok_or_else(|| CommandError::Unavailable("board update comparison inputs are unavailable".into())).and_then(
             |((source, relink_by_designator), project)| {
-                let compared = BoardUpdateResidual(ComparedUpdate::new(project, source, relink_by_designator)?);
+                let compared = BoardUpdateResidual(super::reconcile_with_source(project, source, relink_by_designator)?);
                 serde_json::to_writer(ReportSize { bytes: 0, limit: report_limit }, &compared.differences())
                     .map_err(|_| CommandError::Unavailable(format!("remaining board changes exceed the {report_limit}-byte report budget")))?;
                 Ok(compared)
@@ -751,6 +715,16 @@ fn partial_refusal(changes: &Preview) -> String {
     let message = "Resolve the preview's package blockers and preview again.";
     let reason = changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message));
     format!("{reason} Pass exclude_changes to Preview or Apply (an empty list is enough) to apply only the unblocked changes.")
+}
+
+/// JSON Schema accepts integral floats such as 11.0. Every u32 is exact in f64;
+/// check the range and fraction before converting for both validation and execution.
+pub(crate) fn parse_removal_limit(value: &Value) -> Result<u32, &'static str> {
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+        .ok_or("must be a nonnegative 32-bit integer")
 }
 
 /// Validate an explicit list of unique positive preview-local choice IDs.

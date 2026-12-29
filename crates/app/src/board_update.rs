@@ -1,5 +1,5 @@
 //! Review one captured schematic-to-board change set without granting stale approval authority.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{Dialog, PcbApp, ViewId, ViewInput, editor_view::DocumentTarget};
 use pcbcraft_chrome::{pcb_update as form, shell};
@@ -51,6 +51,8 @@ pub(super) struct Edit {
     residual_summary: Option<String>,
     /// Differences left after Apply; `None` before Apply or when the comparison failed.
     remaining: Option<usize>,
+    /// Deferred relinks still waiting in the post-Apply report: live schematic ID to prior PCB owner.
+    residual_relinks: BTreeMap<u64, u64>,
 }
 
 /// Frozen report text and the part instances it describes, independently of approval.
@@ -106,12 +108,14 @@ impl Edit {
         self.phase == Phase::Applied
     }
 
+    /// A changed or invalid draft needs attention even when the editor is collapsed.
+    fn limit_is_saved(&self, limit: usize) -> bool {
+        self.limit_draft.parse::<u32>().is_ok_and(|value| value as usize == limit)
+    }
+
     /// Only the current selection may use the user's confirmation.
     fn removals_authorized(&self, limit: Option<usize>) -> bool {
-        limit.is_some_and(|limit| {
-            self.limit_draft.parse::<u32>().ok().map(|value| value as usize) == Some(limit)
-                && (self.confirm_removals || self.selected_removals <= limit)
-        })
+        limit.is_some_and(|limit| self.limit_is_saved(limit) && (self.confirm_removals || self.selected_removals <= limit))
     }
 
     /// Replace the reviewed rows with what still differs after Apply. A failed comparison
@@ -125,10 +129,12 @@ impl Edit {
                 let differences = residual.differences();
                 let count = differences.change_count();
                 self.residual_summary = Some(if count == 1 { "1 remaining difference.".into() } else { format!("{count} remaining differences.") });
+                self.residual_relinks = relinked_owners(&differences);
                 self.report = report_entries(&differences, &[]);
             }
             Err(error) => {
                 self.residual_summary = Some(format!("Could not compare the updated PCB: {error}. Choose Review again to retry."));
+                self.residual_relinks.clear();
                 self.report.clear();
             }
         }
@@ -148,6 +154,7 @@ impl Edit {
         }
         self.plan = None;
         self.confirm_removals = false;
+        self.residual_relinks.clear();
     }
 }
 
@@ -187,6 +194,7 @@ impl PcbApp {
             revealed: None,
             residual_summary: None,
             remaining: None,
+            residual_relinks: BTreeMap::new(),
         };
         if edit.phase == Phase::Review {
             edit.error = self.review_board_update(&mut edit).err();
@@ -226,6 +234,7 @@ impl PcbApp {
         edit.revealed = None;
         edit.residual_summary = None;
         edit.remaining = None;
+        edit.residual_relinks.clear();
         edit.report = report_entries(&preview.differences(), preview.change_choices);
         if edit.report.is_empty() {
             edit.report.push(ReportRow::new(form::Kind::Info, "PCB is up to date.".into(), [], None));
@@ -350,15 +359,17 @@ impl PcbApp {
                         if let Some(preview) = preview.as_ref().filter(|_| current_plan) {
                             form::options(ui, &mut edit.place_new_footprints);
                             let safety = preview.removal_safety;
-                            pcbcraft_chrome::controls::collapsing(
+                            pcbcraft_chrome::controls::named_collapsing(
                                 ui,
                                 "removal_limit",
                                 &format!("Removal limit: {}", safety.limit),
                                 false,
                                 None,
+                                "board_update:removal_limit".to_owned(),
                                 |ui| {
-                                    ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
-                                    pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft);
+                                    let label = ui.label("Parts allowed without confirmation (10 by default). Saving starts a new review.");
+                                    let field = pcbcraft_chrome::controls::text(ui, &mut edit.limit_draft).labelled_by(label.id);
+                                    pcbcraft_chrome::automation::publish(ui, &field, "board_update:limit_value");
                                     if let Ok(limit) = edit.limit_draft.parse::<u32>() {
                                         if pcbcraft_chrome::controls::named_button(
                                             ui,
@@ -375,6 +386,9 @@ impl PcbApp {
                                     }
                                 },
                             );
+                            if !edit.limit_is_saved(safety.limit) {
+                                ui.label(format!("Unsaved limit. Open Removal limit to save a new value or re-enter {}.", safety.limit));
+                            }
                             if edit.selected_removals > safety.limit {
                                 ui.label(format!(
                                     "This update would remove {} of {} accepted parts (limit {}). Uncheck removals or confirm to continue.",
@@ -459,9 +473,12 @@ impl PcbApp {
             if (current_plan || (edit.phase == Phase::Applied && source_current))
                 && let (Some(board), Some(row)) = (edit.board, edit.report.get(index))
             {
-                edit.revealed =
-                    project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, preview.as_ref().map(|preview| preview.differences()))));
-                self.views.probe_update_parts(edit.source.view(), board, &row.parts, &self.session);
+                let differences = preview.as_ref().map(|preview| preview.differences());
+                let review_relinks = differences.as_ref().filter(|_| edit.phase == Phase::Review).map(relinked_owners).unwrap_or_default();
+                let relinks = if edit.phase == Phase::Applied { &edit.residual_relinks } else { &review_relinks };
+                let board_parts = board_parts_for(&row.parts, relinks);
+                edit.revealed = project.as_deref().map(|p| (index, affected_parts(p, board, &row.parts, relinks, differences)));
+                self.views.probe_update_parts(edit.source.view(), board, &row.parts, &board_parts, &self.session);
                 self.repaint_editors(ctx);
             }
             self.dialog = Dialog::BoardUpdate(edit);
@@ -773,19 +790,47 @@ fn report_entries(preview: &BoardUpdateDifferences<'_>, choices: &[ChangeChoice]
     rows
 }
 
+/// Map each relinked live component ID to its current physical owner before Apply.
+fn relinked_owners(preview: &BoardUpdateDifferences<'_>) -> BTreeMap<u64, u64> {
+    preview
+        .changes
+        .components
+        .iter()
+        .filter_map(|change| match *change {
+            ComponentChange::Relinked { previous_part_instance, component } => Some((component, previous_part_instance)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolve the current physical owner IDs on the board for a set of report part IDs.
+fn board_parts_for(parts: &BTreeSet<u64>, relinks: &BTreeMap<u64, u64>) -> BTreeSet<u64> {
+    parts.iter().map(|part| relinks.get(part).copied().unwrap_or(*part)).collect()
+}
+
 /// Resolve locations only on a reveal gesture. The modal covers the centered canvas,
 /// so show each affected unit and its current physical placement in the review too.
-fn affected_parts(project: &Project, board: BoardTarget, parts: &BTreeSet<u64>, preview: Option<BoardUpdateDifferences<'_>>) -> Vec<String> {
+fn affected_parts(
+    project: &Project,
+    board: BoardTarget,
+    parts: &BTreeSet<u64>,
+    relinks: &BTreeMap<u64, u64>,
+    preview: Option<BoardUpdateDifferences<'_>>,
+) -> Vec<String> {
     let Some(view) = project.board_view(board) else { return Vec::new() };
     let sheets: std::collections::HashMap<_, _> = project.sheets().map(|sheet| (sheet.target, sheet.name)).collect();
     let coords = |at: pcbcraft_engine::schematic::Point| format!("X {:.2}  Y {:.2} mm", at.x_nm as f64 / 1e6, at.y_nm as f64 / 1e6);
-    let mut placements = std::collections::BTreeMap::new();
-    for id in view.footprints_for_parts(parts) {
+    let board_parts = board_parts_for(parts, relinks);
+    let mut placements = BTreeMap::new();
+    for id in view.footprints_for_parts(&board_parts) {
         if let (Some(part), Some(at)) = (view.footprint_part(&id), view.footprint_anchor(&id)) {
             placements.insert(part, format!("PCB  {}", coords(at)));
         }
     }
-    let location = |part: &u64| placements.get(part).map_or("Not placed on PCB", String::as_str);
+    let location = |part: &u64| {
+        let owner = relinks.get(part).unwrap_or(part);
+        placements.get(owner).map_or("Not placed on PCB", String::as_str)
+    };
     let mut lines = Vec::new();
     let mut missing = parts.clone();
     for (sheet, part, unit) in view.sheet_symbols().filter(|(_, part, _)| parts.contains(part)) {

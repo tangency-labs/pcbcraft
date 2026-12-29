@@ -105,6 +105,13 @@ of parts to allow and choose **Save removal limit**. This is a separate undoable
 board edit and starts a fresh review. Recheck your choices before applying.
 Zero requires confirmation for even one removal. Set 10 to restore the default.
 
+A non-default limit requires [board format 102](../formats/native-project-storage.md#removal-limit),
+even in desktop recovery snapshots or browser recovery entries taken before Save or Download.
+Before switching to an older build, recover and save unsaved work in a compatible build (on
+desktop, or copy the recovery files elsewhere; in the browser, keep a verified `.pc` download).
+**Keep for later** does not protect desktop entries from automatic cleanup, and listing browser
+recovery entries can prune unlocked entries older than 14 days or outside the newest 8.
+
 Above the limit, review each reference and part ID and check **Confirm part
 removals**, or uncheck changes until the count is at or below the limit. Changing
 the selection clears confirmation. A shared choice can remove several parts;

@@ -1082,7 +1082,7 @@ fn candidate_with_via_bends(source: &Source, params: &Value, round_vias: bool, r
                 let gap = a.gap(b);
                 if gap + 1e-3 < between as f64 {
                     let at = a.gap_midpoint(b);
-                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {gap:.0} nm apart") };
+                    let how = if gap <= 0. { "touch".to_owned() } else { format!("come {} nm apart", crate::board::gap_text::whole_nm(gap)) };
                     let what = if a_layer.is_none() || b_layer.is_none() { "copper (a via is involved)" } else { "tracks" };
                     return Err(CommandError::InvalidParams(format!(
                         "the positive and negative {what} would {how} near ({}, {}), inside the {between} nm clearance between them; move the centerline's ends, the pads' approach or the via pair",
@@ -1352,7 +1352,7 @@ fn check_new_drills(
         for (name, contour) in existing.iter().map(|(name, contour)| (format!("hole {name}"), contour)).chain(earlier) {
             let gap = drill.gap(contour);
             if gap <= 0. || gap < limit as f64 {
-                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {gap:.0} nm from") };
+                let how = if gap <= 0. { "overlap or touch".to_owned() } else { format!("come {} nm from", crate::board::gap_text::whole_nm(gap)) };
                 let rule = if limit > 0 { format!(", inside the {limit} nm hole-to-hole rule") } else { String::new() };
                 return Err(CommandError::InvalidParams(format!(
                     "the new {role} via drill at ({}, {}) would {how} {name}{rule}; move the via pair",

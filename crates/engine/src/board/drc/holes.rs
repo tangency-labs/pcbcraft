@@ -244,7 +244,8 @@ impl HoleCheck {
             let (first, second) = if hole.name <= near.name { (hole, near) } else { (near, hole) };
             format!("Vias {} and {} are on the same position, net and layers; remove one of them", first.name, second.name)
         } else if gap > 0. {
-            format!("Hole-to-hole distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            let (shown, rule) = crate::board::gap_text::gap_and_rule_mm(gap, limit as f64);
+            format!("Hole-to-hole distance {shown} is below the {rule} rule")
         } else if self.hole_to_hole.is_some() {
             format!("Drilled holes overlap or touch; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
@@ -323,7 +324,8 @@ impl HoleCheck {
         let message = if gap <= 0. {
             format!("Drilled hole touches copper of another net; distance {} is below the {} rule", mm(0.), mm(limit as f64))
         } else {
-            format!("Hole-to-copper distance {} is below the {} rule", mm(gap), mm(limit as f64))
+            let (shown, rule) = crate::board::gap_text::gap_and_rule_mm(gap, limit as f64);
+            format!("Hole-to-copper distance {shown} is below the {rule} rule")
         };
         violation(
             Kind::HoleToCopper,
@@ -414,7 +416,7 @@ fn nearest_segment_arc_pair(a: (f64, f64), b: (f64, f64), arc: &ArcGeometry) -> 
     let on_circle = |p: (f64, f64)| {
         let (dx, dy) = (p.0 - cx, p.1 - cy);
         let distance = dx.hypot(dy);
-        (distance > 0. && arc.contains_angle(dy.atan2(dx))).then(|| (cx + dx / distance * radius, cy + dy / distance * radius))
+        if distance > 0. && arc.contains_angle(dy.atan2(dx)) { Some((cx + dx / distance * radius, cy + dy / distance * radius)) } else { None }
     };
     let mut candidates = vec![(a, nearest_on_arc(arc, a)), (b, nearest_on_arc(arc, b))];
     for end in [as_f64(arc.start_point()), as_f64(arc.end_point())] {

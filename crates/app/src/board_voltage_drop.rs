@@ -133,13 +133,14 @@ struct Draft {
     source: Option<PadAddress>,
     loads: Vec<Load>,
     rise: String,
+    supply: String,
     budget: String,
 }
 
 impl Draft {
     /// A positive temperature-rise trial is visible and editable; never choose a pad or current.
     fn new(opening: Opening, prepared: Preparation) -> Self {
-        Self { opening, prepared, source: None, loads: vec![], rise: "10 K".into(), budget: String::new() }
+        Self { opening, prepared, source: None, loads: vec![], rise: "10 K".into(), supply: String::new(), budget: String::new() }
     }
 
     /// After an edit re-check the full accepted pad binding and net against the original seed.
@@ -179,6 +180,10 @@ impl Draft {
             "board":self.opening.board.board, "target":context.net.target, "source":source,
             "loads":loads, "temperature_rise":input(Quantity::Temperature, &self.rise, "Trial rise", true)?,
         });
+        if !self.supply.trim().is_empty() {
+            let supply = Quantity::Voltage.parse(&self.supply).map_err(|error| format!("Source voltage: {error}"))?;
+            params["source_voltage"] = json!({"value": supply.value(), "unit": supply.unit()});
+        }
         if !self.budget.trim().is_empty() {
             params["max_drop"] = input(Quantity::Voltage, &self.budget, "Drop limit", true)?;
         }
@@ -217,8 +222,13 @@ struct Volts {
 impl Volts {
     /// A malformed, negative, or nonfinite solver quantity cannot appear as a measured result.
     fn value(&self) -> Option<f64> {
+        self.signed().filter(|number| *number >= 0.)
+    }
+
+    /// A negative rail or a drop exceeding the supply can give a negative pin voltage.
+    fn signed(&self) -> Option<f64> {
         let number: f64 = self.value.parse().ok()?;
-        (self.unit == "V" && number.is_finite() && number >= 0.).then_some(number)
+        (self.unit == "V" && number.is_finite()).then_some(number)
     }
 }
 
@@ -229,6 +239,15 @@ struct DropBounds {
 }
 
 impl DropBounds {
+    fn sink_range(self) -> Result<Range, String> {
+        let low = self.pessimistic.signed().ok_or("Invalid pessimistic sink voltage.")?;
+        let high = self.optimistic.signed().ok_or("Invalid optimistic sink voltage.")?;
+        if high < low {
+            return Err("The analysis returned reversed sink voltages.".into());
+        }
+        Ok(Range { low, high })
+    }
+
     fn runs(self) -> Result<(f64, f64), String> {
         let thick = self.optimistic.value().ok_or("Invalid optimistic voltage drop.")?;
         let thin = self.pessimistic.value().ok_or("Invalid pessimistic voltage drop.")?;
@@ -265,6 +284,9 @@ impl Range {
 
 /// Keep sub-millivolt estimates readable while leaving enough significant figures for comparison.
 fn voltage(value: f64) -> String {
+    if value < 0. {
+        return format!("-{}", voltage(-value));
+    }
     if value == 0. {
         return "0 V".into();
     }
@@ -500,6 +522,14 @@ enum Status {
 struct LoadWire {
     target: PadAddress,
     drop_v: DropBounds,
+    sink_voltage_v: Option<DropBounds>,
+}
+
+#[derive(Debug)]
+struct LoadRow {
+    pad: PadAddress,
+    drop: Range,
+    sink: Option<Range>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -565,7 +595,7 @@ struct Report {
     reasons: Vec<String>,
     budget: Option<f64>,
     uniform_plating_scenarios_only: bool,
-    loads: Vec<(PadAddress, Range)>,
+    loads: Vec<LoadRow>,
     vias: Vec<ViaRow>,
     vias_omitted: usize,
     objects: Vec<ObjectRow>,
@@ -589,7 +619,14 @@ impl Report {
             return Err("The voltage-drop result does not match this trial.".into());
         }
         let budget = report.max_drop.as_ref().map(|value| value.value().ok_or("Invalid reported drop limit.")).transpose()?;
-        let loads = report.loads.into_iter().map(|row| Ok((row.target, row.drop_v.range()?))).collect::<Result<_, String>>()?;
+        let loads = report
+            .loads
+            .into_iter()
+            .map(|row| {
+                let sink = row.sink_voltage_v.map(DropBounds::sink_range).transpose()?;
+                Ok(LoadRow { pad: row.target, drop: row.drop_v.range()?, sink })
+            })
+            .collect::<Result<_, String>>()?;
         let vias = report.vias.into_iter().map(ViaRow::parse).collect::<Result<Vec<_>, String>>()?;
         let objects = object_rows(report.edges, report.edges_omitted != 0)?;
         Ok(Self {
@@ -987,6 +1024,8 @@ fn fields(ui: &mut Ui, draft: &mut Draft, picker: &mut Picker, scope: &str) -> b
         changed = true;
     }
     changed |= properties::named_text(ui, "Trial rise (K)", &mut draft.rise, format!("{scope}:rise")).changed();
+    changed |= properties::named_text(ui, "Source (V)", &mut draft.supply, format!("{scope}:supply")).changed();
+    ui.label(shell::dim("Blank uses the net's DC working voltage, if set."));
     changed |= properties::named_text(ui, "Limit (V)", &mut draft.budget, format!("{scope}:budget")).changed();
     ui.label(shell::dim("Enter a trial current for each chosen load (for example, 300 mA). Trial rise is an assumption, not a prediction. The drop limit is optional."));
     changed
@@ -1096,10 +1135,11 @@ fn results(
         Some(_) => ui.label(shell::dim(format!("Trial drop limit: {}", draft.budget.trim()))),
         None => ui.label(shell::dim("No drop limit set.")),
     };
-    for ((pad, range), load) in report.loads.iter().zip(&draft.loads) {
+    for (row, load) in report.loads.iter().zip(&draft.loads) {
         let current = Quantity::Current.parse(&load.current).map_or_else(|_| load.current.clone(), |value| value.display());
-        ui.label(format!("{} · {}: {}", draft.pad_label(pad), current, range.label()));
-        let assessment = range.assessment(report.budget, report.uniform_plating_scenarios_only);
+        let sink = row.sink.map_or_else(String::new, |range| format!(" · Pin: {}", range.label()));
+        ui.label(format!("{} · {}: {}{sink}", draft.pad_label(&row.pad), current, row.drop.label()));
+        let assessment = row.drop.assessment(report.budget, report.uniform_plating_scenarios_only);
         if !assessment.is_empty() {
             ui.label(shell::dim(assessment));
         }

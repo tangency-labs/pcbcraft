@@ -92,6 +92,11 @@ fn relink_recovers_every_stripped_id_without_additions_or_removals() {
     assert_eq!(report["changes"]["added_nets"], json!([]));
     assert_eq!(report["changes"]["blockers"], json!([]));
     assert_eq!(report["removal_safety"]["parts"], json!([]));
+    // Read-only comparison uses stable IDs, without adopting or replacing the opt-in plan.
+    let snapshot = session.snapshot().unwrap();
+    let comparison = crate::board::diff::design::outstanding(&snapshot, snapshot.board_target().unwrap()).unwrap();
+    assert_eq!(json!(comparison.changes), ordinary["changes"]);
+    assert_eq!(session.board_update_report().unwrap(), report);
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
     let revision = session.revision();
     let replaced = session.apply(APPLY_UPDATE, &json!({"plan_token":ordinary["plan_token"],"expected_revision":revision})).unwrap_err();

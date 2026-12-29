@@ -155,7 +155,9 @@ Without references or unevaluated keywords, the rules are:
   optional, enum values added, a type widened (`integer` to `number`
   included), a bound loosened, a `pattern`, `format`, `const`, `multipleOf`
   or `uniqueItems` dropped, `additionalProperties`, `items` or `propertyNames`
-  loosened, `anyOf` alternatives appended, a `$defs` or `definitions` entry
+  loosened, `anyOf` alternatives appended, an `anyOf` added where one
+  alternative is only a `required` list of names the old schema already
+  required (every old call matches it), a `$defs` or `definitions` entry
   added, `examples` changed, or an equal-length `prefixItems` child loosened;
 - breaking otherwise: a command or parameter removed, a parameter newly
   required, enum values removed, a type narrowed or added, a bound tightened or

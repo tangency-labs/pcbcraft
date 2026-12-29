@@ -256,6 +256,16 @@ pub(crate) struct Publisher {
     /// The summary of the last KiCad symbol import, until the next one starts.
     #[cfg(not(target_arch = "wasm32"))]
     kicad_import: Option<Value>,
+    /// The ticket of the running `app.library_import_model` job, if the running job is one.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) model_job: Option<u64>,
+    /// The last ticket handed out; tickets start at 1.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_model_job: u64,
+    /// The latest finished model import: its ticket and the saved model, or why it was not
+    /// saved. A live request held with `wait: true` takes the outcome whose ticket it holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) model_outcome: Option<(u64, Result<Value, String>)>,
 }
 impl Publisher {
     /// Live inspection exposes retry ownership and portable addresses, never host filesystem paths.
@@ -720,8 +730,22 @@ impl PcbApp {
     /// on the publication worker. While a model import is unconfirmed, only a retry of that
     /// capture (same destination, metadata and file digest) runs, and it verifies the capture;
     /// any other import or uncertain publication refuses until it is verified.
+    ///
+    /// A started import (or verifying retry) gets a ticket in `publisher.model_job`; when it
+    /// finishes, [`Self::poll_library_publication`] records its outcome under that ticket in
+    /// `publisher.model_outcome`, which a live request sent with `wait: true` is answered from.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn import_library_model(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
+        self.start_library_model_import(ctx, params)?;
+        let publisher = &mut self.library_editors.publisher;
+        publisher.last_model_job += 1;
+        publisher.model_job = Some(publisher.last_model_job);
+        Ok(())
+    }
+
+    /// Start the import worker for [`Self::import_library_model`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_library_model_import(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
         use pcbcraft_engine::library::model_import;
         if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
             return Err("Finish the current library operation first.".into());
@@ -1163,12 +1187,29 @@ impl PcbApp {
                         _ => "Publish again to verify the captured revision before retrying.",
                     };
                     self.library_editors.notice_written = true;
-                    self.library_editors.notice = Some(format!("Library publisher stopped unexpectedly. {again}"));
+                    let notice = format!("Library publisher stopped unexpectedly. {again}");
+                    if let Some(job) = self.library_editors.publisher.model_job.take() {
+                        self.library_editors.publisher.model_outcome = Some((job, Err(notice.clone())));
+                    }
+                    self.library_editors.notice = Some(notice);
                     return;
                 }
             };
             self.library_editors.publisher.pending = None;
             let package = self.library_editors.publisher.package.take();
+            // A finished model import keeps what it saved for a live request waiting on it.
+            let model_job = self.library_editors.publisher.model_job.take();
+            let saved_model = match (&model_job, &result) {
+                (Some(_), Ok(Completion::Published(request, _))) => match &request.prepared {
+                    Capture::Model(prepared) => {
+                        let record = prepared.record();
+                        Some(json!({"source":request.source,"library":record.library,"id":record.id,"revision":record.revision,
+                            "name":record.name,"sha256":record.geometry.sha256,"size_bytes":record.geometry.size_bytes}))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
             // Like a save or export result, the publication outcome replaces a shown open error
             // (see `adopt_opened_library`); a cancelled publication writes no notice and keeps it.
             self.library_editors.notice_written = true;
@@ -1315,6 +1356,14 @@ impl PcbApp {
                     }
                 }
             });
+            if let Some(job) = model_job {
+                let notice = self.library_editors.notice.clone().unwrap_or_default();
+                let outcome = match saved_model {
+                    Some(model) => Ok(json!({"state":"saved","model":model,"notice":notice})),
+                    None => Err(notice),
+                };
+                self.library_editors.publisher.model_outcome = Some((job, outcome));
+            }
             self.repaint_editors(ctx);
         }
     }
