@@ -729,6 +729,17 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
             _ => assert_eq!(action, "commit"),
         }
         release();
+        // A root-only logic tick (e.g. covered root window) must not commit a detached insertion
+        // before the owning child viewport can process its queued Escape or Cancel release.
+        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        if action == "closed" {
+            assert!(matches!(h.state().dialog, Dialog::None), "{action}");
+            assert!(!h.state().reusable_block_busy(), "{action}");
+        } else {
+            assert!(h.state().reusable_block_busy(), "{action}");
+        }
+        assert_eq!(h.state().session.revision(), revision, "{action}");
+        assert_eq!(h.state().session.inspect()["project"], before, "{action}");
         h.step();
         assert!(events.borrow().is_empty());
         assert!(matches!(h.state().dialog, Dialog::None), "{action}");

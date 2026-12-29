@@ -4867,8 +4867,9 @@ impl PcbApp {
         self.poll_remote_pair(ctx);
         self.poll_remote_adoption(ctx);
         self.poll_remote_package_completion(ctx);
-        // No editor host will paint on a logic-only pass.
-        self.poll_reusable_block_job(ctx);
+        // No editor host will paint on a logic-only pass; leave detached insertions pending
+        // until their owning viewport can process Escape or Cancel.
+        self.poll_reusable_block_job_logic_only(ctx);
         self.poll_reusable_block_files(ctx);
         self.poll_remote_block(ctx);
         self.poll_remote_netlist_comparison(ctx);
