@@ -112,6 +112,12 @@ fn desktop() -> eframe::Result {
     // Keep the lease through eframe's final storage flush, not just App::drop.
     let lease = pcbcraft_app::GitCacheLease::acquire();
     let app_lease = lease.clone();
+    // Without this, a precision touchpad's two-finger scroll arrives as wheel notches rather
+    // than the precise, per-pixel units it reports on macOS. winit reads this when the event
+    // loop is built, so it must run before `run_native` builds it. SolidCraft's launcher does
+    // the same.
+    #[cfg(target_os = "windows")]
+    winit::platform::windows::set_touchpad_wheels(true);
     eframe::run_native(
         STORAGE_NAME,
         native_options(),
