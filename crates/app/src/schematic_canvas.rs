@@ -367,12 +367,15 @@ pub(crate) enum SymbolAction {
 /// input. Empty canvas offers drawing, selection and navigation actions.
 ///
 /// With canvas input enabled, a primary press during
-/// placement returns `Click::Place` at a valid snapped point. In Wire mode,
+/// placement returns `Click::Place` at a valid snapped point. A queued Enter request
+/// (`Draft::finish_requested`) with the pointer over the canvas places the item that follows it
+/// ([`Tool::places_on_click`]), as a click there does; elsewhere it leaves the item picked up.
+/// Held drags still end on the mouse release. In Wire mode,
 /// primary clicks return `Click::WirePoint` for pins, junctions or snapped free points;
 /// double-click or a queued Enter request marks the route complete.
 /// A browser part dragged over the canvas previews at the snapped pointer position; releasing
 /// it returns `Click::Drop`. Blocked input or an out-of-bounds position suppresses both.
-/// Return `None` for a preview without a valid click, an inactive tool, or
+/// Return `None` for a preview without a valid click or placing Enter, an inactive tool, or
 /// blocked or dragged canvas input when the wire menu did not cancel.
 ///
 /// With no tool, double-click a body for properties or visible text for an in-place editor.
@@ -1776,6 +1779,8 @@ fn valid_position(point: Point) -> bool {
 
 /// Place on the primary press so a fast release or incidental motion cannot discard the click.
 /// Explicit placement owns this press; the following release never places a second symbol.
+/// A queued Enter request (`draft.finish_requested`) also places, while the pointer is over the
+/// canvas. Returns the snapped point in either case, else `None`.
 #[allow(clippy::too_many_arguments)]
 fn placement_preview(
     ui: &mut Ui,
