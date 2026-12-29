@@ -234,14 +234,31 @@ impl ViaCountCheck {
 
         let target_set: BTreeSet<usize> = targets.iter().map(|target| target.membership).collect();
         let mut shorted = BTreeSet::new();
+        // A pad of a pin without a net inherits the net of the copper it touches, so intended
+        // nets alone do not show that short. The short check reads the pin itself; so does this.
+        let own_nets = crate::board::via_nets::node_membership_with_arcs(
+            project,
+            crate::board::track::CopperItems { lands: &geometry.lands, tracks: &[], vias: &[], arcs: &[] },
+            &intent,
+        );
+        let pin_without_net = |node: usize| {
+            matches!(own_nets.get(node), Some(None))
+                && geometry
+                    .lands
+                    .get(node)
+                    .and_then(|land| crate::board::Pad::parse(&land.key.0, &land.key.1))
+                    .is_some_and(|pad| project.board.component_pin_for(pad).is_some())
+        };
         for island in members {
             let mut island_nets = BTreeSet::new();
+            let mut joins_pin_without_net = false;
             for &node in island {
                 if let Some(item) = geometry.items.get(node) {
                     island_nets.extend(item.intended_nets.iter().copied());
                 }
+                joins_pin_without_net |= pin_without_net(node);
             }
-            if island_nets.len() > 1 {
+            if island_nets.len() > 1 || joins_pin_without_net {
                 for net in island_nets {
                     if target_set.contains(&net) {
                         shorted.insert(net);

@@ -383,6 +383,58 @@ fn shorted_net_is_reported_as_not_measured_without_leaking_limit() {
     assert!(!msg.contains(&name_b) || name_a == name_b, "{msg}");
 }
 
+/// A limited net joined by copper to a pin without a net is shorted, as the short check reports
+/// it: its via count is not measured, in the synchronous check and in the resumable job.
+#[test]
+fn net_shorted_to_a_pin_without_a_net_is_not_measured() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"create_board":true})).unwrap();
+    let board = s.project().unwrap().board_target().unwrap().board;
+    s.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"board":board,"copper_layers":2,"expected_revision":s.revision()})).unwrap();
+    let sheet = s.project().unwrap().sheet_target();
+    for index in 0..2 {
+        let x_nm = index * 10_000_000;
+        s.apply(crate::PLACE_RESISTOR, &json!({"x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().id();
+        s.apply(
+            crate::PLACE_FOOTPRINT,
+            &json!({"board":board,"sheet":sheet.id(),"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},
+            "x_nm":x_nm,"y_nm":0,"expected_revision":s.revision()}),
+        )
+        .unwrap();
+    }
+    let first = s.project().unwrap().symbols()[0].terminals()[0];
+    let at = s.project().unwrap().terminal_position(first).unwrap();
+    s.apply(crate::net_labels::ADD, &json!({"name":"A","style":"global","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":s.revision()})).unwrap();
+    s.apply(crate::board::update::INITIALIZE_BASELINE, &json!({"board":board,"expected_revision":s.revision()})).unwrap();
+    super::tests::outline(&mut s);
+    let (netted, copper_id) = view(&s)
+        .footprints()
+        .find_map(|fp| fp.pads.iter().find(|pad| pad.net.is_some()).map(|pad| (pad.center, format!("{}:{}", fp.id, pad.number))))
+        .expect("the first resistor has one pad on net A");
+    let free = view(&s).footprints().find(|fp| fp.pads.iter().all(|pad| pad.net.is_none())).expect("the second resistor has no nets").pads[0].center;
+    let target = json!(view(&s).net_class_target_for_copper(&copper_id).unwrap().unwrap());
+    let class = create_class(&mut s, "NoVias", Some(0));
+    s.apply(nets::SET_CLASSES, &json!({"target":target,"classes":[class],"expected_revision":s.revision()})).unwrap();
+    let clean = s.check_design(&json!({})).unwrap();
+    assert!(findings(&clean, "via_count").is_empty() && findings(&clean, "via_count_unavailable").is_empty(), "{clean}");
+
+    let front = copper_layers(&s)[0];
+    let below = |at: Point| Point { x_nm: at.x_nm, y_nm: at.y_nm + 3_000_000 };
+    let route = [netted, below(netted), below(free), free];
+    s.apply(ADD_TRACKS, &json!({"board":board,"layer":front,"width_nm":200_000,"points":route,"expected_revision":s.revision()})).unwrap();
+    let report = s.check_design(&json!({})).unwrap();
+    assert_eq!(findings(&report, "short").len(), 1, "{report}");
+    assert!(findings(&report, "via_count").is_empty(), "{report}");
+    let unavailable = findings(&report, "via_count_unavailable");
+    assert_eq!(unavailable.len(), 1, "{report}");
+    assert!(unavailable[0]["message"].as_str().unwrap().contains("shorted"), "{report}");
+
+    let mut job = s.design_check_job(&json!({})).unwrap();
+    while !job.step(1) {}
+    assert_eq!(json!(job.take_report().unwrap()), report);
+}
+
 /// Resumable `CheckJob` with budget 1 matches the synchronous `check_design` report byte-for-byte
 /// when both `via_count` and `via_count_unavailable` findings are present.
 #[test]
