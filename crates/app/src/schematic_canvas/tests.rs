@@ -739,6 +739,13 @@ fn the_cross_of_a_symbol_without_a_drawing_stays_off_its_text() {
     output.textures_delta.clear();
     let cross = dnp::cross_rect(&project.symbols()[0], camera.screen(project.symbols()[0].position, rect), camera.unit_step());
     assert!(cross.width() > camera.unit_step() && cross.height() > camera.unit_step(), "the cross stays visible: {cross:?}");
+    for diagonal in [[cross.left_top(), cross.right_bottom()], [cross.left_bottom(), cross.right_top()]] {
+        let painted = output.shapes.iter().any(|clipped| {
+            matches!(&clipped.shape, egui::Shape::LineSegment { points, stroke }
+                if *points == diagonal && stroke.width == theme::SCHEMATIC_DNP_CROSS_STROKE)
+        });
+        assert!(painted, "{diagonal:?} is drawn");
+    }
     for shown in ["U123456789", "Bare value", dnp::TAG] {
         let text = output.shapes.iter().find_map(|clipped| match &clipped.shape {
             egui::Shape::Text(text) if text.galley.job.text == shown => Some(text.visual_bounding_rect()),
