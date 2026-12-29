@@ -35,6 +35,8 @@ PCBcraft 0.4.0 lets you carry a circuit from one project to another, review chan
 
 #### Compatibility
 
+The universal macOS disk image includes Intel and Apple silicon builds of the editor and its bundled CLI. The app requires macOS 11 or later and uses ad-hoc signing without Apple notarization.
+
 Keep a backup before saving projects that must still open in older versions. Features such as review comments, decoupling ties and ERC waivers use newer [project records](docs/formats/native-project-storage.md) that older readers may not recognize.
 
 ## 0.3.0 · 2026-12-18
