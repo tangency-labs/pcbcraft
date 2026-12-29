@@ -37,6 +37,11 @@ const MIN_PITCH_NM: i64 = 10_000_000;
 const MAX_TEXT_SIZE_NM: i64 = 50_000_000;
 /// Zone rows are lettered without I and O, which read like 1 and 0 (ISO 5457).
 const ROW_LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
+/// A title-block text too wide for its room prints no smaller than this share of its size, in
+/// percent, before it is shortened.
+const MIN_FIT_PERCENT: i64 = 60;
+/// Nor smaller than this, unless the template's own size is smaller.
+const MIN_FIT_NM: i64 = 1_000_000;
 
 /// The bundled template documents, parsed once by [`bundled`].
 const BUNDLED: &[&str] = &[include_str!("../../../../libraries/basic-frames/templates/default.r1.json")];
@@ -172,6 +177,90 @@ pub struct FrameText {
     pub text: String,
     /// Byte ranges of `text` that are unresolved references, drawn as typed and marked.
     pub unknown: Vec<Range<usize>>,
+    /// How wide the text may print before it reaches a ruled line or the next text on its row,
+    /// keeping a gap of half its size; see [`FrameText::fit`]. `None` for zone markers and texts
+    /// with nothing beside them.
+    pub room_nm: Option<i64>,
+}
+
+/// A frame text sized and shortened to fit its room, from [`FrameText::fit`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fitted {
+    /// The size to print at, at most the template's size.
+    pub size_nm: i64,
+    /// What to print.
+    pub text: String,
+    /// Whether `text` was shortened, and so is to print as literal characters: markup in the
+    /// original is reduced to its visible characters, and lines too wide end with the ellipsis.
+    pub shortened: bool,
+}
+
+impl FrameText {
+    /// Fit the text into [`Self::room_nm`], with `measure(size_nm, text, literal)` giving the
+    /// printed width in nanometres in the caller's font: of `text` as typed when `literal` is
+    /// false, or of its characters without reading markup when true, as a shortened text prints.
+    /// Either is the width of the widest printed line, so line breaks and empty lines take no room.
+    ///
+    /// A text that fits, or that has no room, keeps its size and characters. A wider text prints
+    /// smaller, down to 60 % of its size or 1 mm, whichever is larger but no larger than its size.
+    /// A text still too wide at that size is shortened line by line: lines that fit stay whole,
+    /// and each wider line keeps as many leading characters as fit followed by `ellipsis`, without
+    /// trailing spaces before it; when not even one character fits, the ellipsis alone. Empty
+    /// lines after the last printed one are dropped. Errors from `measure` are returned unchanged.
+    pub fn fit<E>(&self, ellipsis: &str, mut measure: impl FnMut(i64, &str, bool) -> Result<i64, E>) -> Result<Fitted, E> {
+        let kept = |size_nm| Fitted { size_nm, text: self.text.clone(), shortened: false };
+        let Some(room) = self.room_nm else { return Ok(kept(self.size_nm)) };
+        let mut size = self.size_nm;
+        let floor = (self.size_nm * MIN_FIT_PERCENT / 100).max(MIN_FIT_NM).min(self.size_nm);
+        // Measured widths need not scale exactly with size, as they are rounded up, so a size
+        // just over the room takes another, smaller step.
+        for _ in 0..3 {
+            let width = measure(size, &self.text, false)?;
+            if width <= room {
+                return Ok(kept(size));
+            }
+            if size == floor {
+                break;
+            }
+            size = ((i128::from(size) * i128::from(room) / i128::from(width)) as i64).min(size - 1).max(floor);
+        }
+        let plain: String = if pcbcraft_text::has_markup(&self.text) {
+            pcbcraft_text::runs(&self.text).iter().map(|run| run.text).collect()
+        } else {
+            self.text.clone()
+        };
+        let mut lines = Vec::new();
+        for line in plain.lines() {
+            lines.push(if measure(floor, line, true)? <= room {
+                line.to_owned()
+            } else {
+                shorten_line(line, ellipsis, |text| measure(floor, text, true).map(|width| width <= room))?
+            });
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        Ok(Fitted { size_nm: floor, text: lines.join("\n"), shortened: true })
+    }
+}
+
+/// `line`'s most leading characters for which `fits` holds with `ellipsis` after them, trailing
+/// spaces before the ellipsis dropped; the ellipsis alone when not even one character fits.
+/// `fits` must hold for a prefix whenever it holds for a longer one.
+fn shorten_line<E>(line: &str, ellipsis: &str, mut fits: impl FnMut(&str) -> Result<bool, E>) -> Result<String, E> {
+    let ends: Vec<usize> = line.char_indices().map(|(at, _)| at).collect();
+    let shortened = |count: usize| format!("{}{ellipsis}", line[..ends.get(count).copied().unwrap_or(line.len())].trim_end());
+    // The most leading characters that fit with the ellipsis; widths grow with the count.
+    let (mut fitting, mut too_many) = (0, ends.len());
+    while too_many - fitting > 1 {
+        let middle = fitting + (too_many - fitting) / 2;
+        if fits(&shortened(middle))? {
+            fitting = middle;
+        } else {
+            too_many = middle;
+        }
+    }
+    Ok(shortened(fitting))
 }
 
 /// Read and check a template document. Errors name the first problem found.
@@ -280,6 +369,8 @@ impl Template {
         if let Some(zones) = &self.border.zones {
             add_zones(&mut frame, outer, zones);
         }
+        // Zone markers are centred in their zones and keep their size; item texts get a room.
+        let items = frame.texts.len();
         for item in &self.items {
             match item {
                 Item::Line { anchor, from_nm, to_nm } => frame.lines.push([place(page, *anchor, *from_nm), place(page, *anchor, *to_nm)]),
@@ -296,9 +387,14 @@ impl Template {
                         style: *style,
                         text: resolved.text,
                         unknown: resolved.unknown_spans,
+                        room_nm: None,
                     });
                 }
             }
+        }
+        let rooms: Vec<_> = (items..frame.texts.len()).map(|index| room(&frame, index)).collect();
+        for (text, room) in frame.texts[items..].iter_mut().zip(rooms) {
+            text.room_nm = room;
         }
         frame
     }
@@ -346,6 +442,38 @@ impl Template {
     }
 }
 
+/// The room of `frame.texts[index]`: the distance from its anchor to the nearest obstacle on the
+/// side or sides it extends to, less a gap of half its size, and never negative. Obstacles are
+/// the frame lines that cross the text's mid height, other than horizontal ones, and the anchors
+/// of other texts on its row (within half the larger size) that start, for a left-aligned text,
+/// or end, for a right-aligned one, beyond it. A centred text gets twice the nearer side. `None`
+/// when a side the text extends to has no obstacle.
+fn room(frame: &Frame, index: usize) -> Option<i64> {
+    let text = &frame.texts[index];
+    let Point { x_nm: x, y_nm: y } = text.at;
+    let crossings = frame.lines.iter().filter_map(|&[a, b]| {
+        let (low, high) = (a.y_nm.min(b.y_nm), a.y_nm.max(b.y_nm));
+        (low < high && (low..=high).contains(&y))
+            .then(|| a.x_nm + (i128::from(b.x_nm - a.x_nm) * i128::from(y - a.y_nm) / i128::from(b.y_nm - a.y_nm)) as i64)
+    });
+    let row = frame
+        .texts
+        .iter()
+        .enumerate()
+        .filter(|&(other, neighbour)| other != index && (neighbour.at.y_nm - y).abs() * 2 < neighbour.size_nm.max(text.size_nm));
+    let starts = row.clone().filter(|(_, neighbour)| neighbour.align == Align::Left).map(|(_, neighbour)| neighbour.at.x_nm);
+    let ends = row.filter(|(_, neighbour)| neighbour.align == Align::Right).map(|(_, neighbour)| neighbour.at.x_nm);
+    let right = || crossings.clone().chain(starts.clone()).filter(|&at| at > x).map(|at| at - x).min();
+    let left = || crossings.clone().chain(ends.clone()).filter(|&at| at < x).map(|at| x - at).min();
+    let gap = text.size_nm / 2;
+    let room = match text.align {
+        Align::Left => right()? - gap,
+        Align::Right => left()? - gap,
+        Align::Center => 2 * (right()?.min(left()?) - gap),
+    };
+    Some(room.max(0))
+}
+
 /// An item offset from `anchor`'s paper corner, in sheet coordinates.
 fn place(page: Page, anchor: Anchor, offset: [i64; 2]) -> Point {
     let [min, max] = page.corners();
@@ -373,8 +501,15 @@ fn add_zones(frame: &mut Frame, outer: [Point; 2], zones: &Zones) {
     let [min, max] = outer;
     let band = zones.band_nm;
     frame.lines.extend(edges([Point { x_nm: min.x_nm + band, y_nm: min.y_nm + band }, Point { x_nm: max.x_nm - band, y_nm: max.y_nm - band }]));
-    let label =
-        |at: Point, text: String| FrameText { at, size_nm: zones.size_nm, align: Align::Center, style: TextStyle::Label, text, unknown: Vec::new() };
+    let label = |at: Point, text: String| FrameText {
+        at,
+        size_nm: zones.size_nm,
+        align: Align::Center,
+        style: TextStyle::Label,
+        text,
+        unknown: Vec::new(),
+        room_nm: None,
+    };
     let width = max.x_nm - min.x_nm;
     let columns = zone_count(width, zones.pitch_nm);
     for i in 0..columns {

@@ -17,6 +17,10 @@ use pcbcraft_engine::{
 };
 use std::collections::BTreeSet;
 
+mod warnings;
+use warnings::Pattern;
+pub(super) use warnings::legend;
+
 /// PCB and 3D panes share the board's existing fill owner and worker.
 fn fill_target(view: &crate::editor_view::EditorView) -> Option<BoardTarget> {
     if let Some(render) = &view.render {
@@ -301,11 +305,12 @@ pub(super) fn paint(
     appearance: &crate::board_appearance::Appearance,
     palette: Option<&std::collections::BTreeMap<uuid::Uuid, egui::Color32>>,
     pass: Pass,
-) {
+) -> BTreeSet<Pattern> {
+    let mut patterns = BTreeSet::new();
     let Pass { active, on_active, dim_inactive, highlighted } = pass;
-    let Some(Ok(fill)) = view.filled_zones() else { return };
+    let Some((_, fill)) = view.completed_zone_fill() else { return patterns };
     let layers = view.layers();
-    for zone in &fill.zones {
+    for (z, zone) in fill.zones.iter().enumerate() {
         let on = Some(zone.layer) == active;
         let is_highlighted = highlighted == Some((zone.id, zone.layer));
         if on != on_active || (!is_highlighted && hidden.contains(&zone.layer.to_string())) {
@@ -318,7 +323,13 @@ pub(super) fn paint(
             Some(_) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
             None => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false)),
         };
-        for island in &zone.islands {
+        let dimmed = highlighted.map_or(dim_inactive && !on && active.is_some(), |_| !is_highlighted);
+        let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false)).gamma_multiply(if is_highlighted {
+            0.90
+        } else {
+            0.66
+        });
+        for (i, island) in zone.islands.iter().enumerate() {
             let mut mesh = egui::Mesh::default();
             mesh.vertices = island
                 .mesh
@@ -331,9 +342,17 @@ pub(super) fn paint(
                 })
                 .collect();
             mesh.indices = island.mesh.triangles.iter().flatten().copied().collect();
-            p.add(egui::Shape::mesh(mesh));
+            let status = fill.island_connectivity(z, i).map_or(pcbcraft_engine::board::fill::IslandStatus::Unknown, |info| info.status);
+            if let Some(pattern) = Pattern::for_status(status) {
+                p.add(egui::Shape::mesh(mesh.clone()));
+                pattern.paint(p, mesh, camera.mirrored(), warning_ink);
+                patterns.insert(pattern);
+            } else {
+                p.add(egui::Shape::mesh(mesh));
+            }
         }
     }
+    patterns
 }
 
 #[cfg(test)]

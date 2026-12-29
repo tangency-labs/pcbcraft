@@ -12,12 +12,54 @@ use pcbcraft_engine::{
     Session, SheetTarget,
     board::{
         clipboard::BoardSelection,
-        correspondence::{Source, Status},
+        correspondence::{Counterparts, Source, Status},
         view::{BoardTarget, BoardView},
     },
     schematic::Point,
     selection::Selection,
 };
+
+/// The exact endpoints of one resolver result: its terminals, then its lands. An unavailable
+/// mapping keeps its source side in the result, which is not a counterpart, so it gives none.
+fn exact_endpoints(found: Counterparts) -> impl Iterator<Item = Source> {
+    let resolved = found.status == Status::Resolved;
+    found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
+}
+
+/// One receiving view's counterpart report and its encoded size, or `None` as soon as it would
+/// take more than `share` bytes, so an oversized report is not built to its end. An address
+/// that several inspected targets share is highlighted once.
+#[cfg(not(target_arch = "wasm32"))]
+fn counterpart_report(view: &EditorView, source: &EditorView, session: &Session, share: usize) -> Option<(serde_json::Value, usize)> {
+    let size = |value: &serde_json::Value| serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len());
+    let (mut targets, mut exact, mut seen, mut used) = (Vec::new(), Vec::new(), std::collections::HashSet::new(), 0_usize);
+    for target in &source.inspection {
+        let found = session.resolve_counterparts(*target, session.revision());
+        let status = found.status;
+        let (terminals, pads): (Vec<_>, Vec<_>) = exact_endpoints(found).partition(|endpoint| matches!(endpoint, Source::Terminal(_)));
+        let entry = serde_json::json!({
+            "source": target.inspect(),
+            "status": status,
+            "terminals": crate::inspection_selection::inspect(&terminals),
+            "pads": crate::inspection_selection::inspect(&pads),
+        });
+        used = used.saturating_add(size(&entry));
+        if used > share {
+            return None;
+        }
+        targets.push(entry);
+        // Targets of one logical terminal share their endpoints; the address is their identity.
+        exact.extend(terminals.into_iter().chain(pads).filter(|endpoint| seen.insert(endpoint.inspect().to_string())));
+    }
+    let highlighted = crate::inspection_selection::shown_among(view, session, exact);
+    let report = serde_json::json!({
+        "source_view": source.id().0,
+        "targets": targets,
+        "highlighted": crate::inspection_selection::inspect(&highlighted),
+    });
+    let used = size(&report);
+    (used <= share).then_some((report, used))
+}
 
 /// A physical click whose widget ownership cannot be inferred from egui's shared drag.
 #[derive(Clone, Copy)]
@@ -244,6 +286,20 @@ impl EditorViews {
     #[cfg(test)]
     pub(super) fn pending_reveals(&self) -> usize {
         self.pending_reveal.len()
+    }
+
+    /// The document displayed by the pane holding `id`: `id` itself, or the pane's active
+    /// document while `id` is one of its cached tabs. `None` for a view no window holds.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn displayed(&self, id: ViewId) -> Option<ViewId> {
+        self.hosts.get(&self.owner(id)?)?.layout.group(id)?.visible_views().first().copied()
+    }
+
+    /// Drop the reveal still waiting for `id`'s next paint, so a camera command that reaches
+    /// the view first is not overridden when the view paints.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn drop_pending_reveal(&mut self, id: ViewId) {
+        self.pending_reveal.remove(&id);
     }
 
     /// Every cached document in the pane holding a view, and the one that pane displays.
@@ -486,6 +542,7 @@ impl EditorViews {
         self.hosts.insert(host, ViewHost { layout: group, ..ViewHost::new(focused) });
         self.suspend();
         self.bind_main();
+        self.cancel_hidden_adoption(false);
         Some(host)
     }
 
@@ -559,6 +616,7 @@ impl EditorViews {
         self.suspend();
         self.bind_main();
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -630,6 +688,7 @@ impl EditorViews {
             self.rest.remove(&member);
         }
         self.prune_closed();
+        self.cancel_hidden_adoption(false);
     }
 
     /// Remove selection/navigation references to closed views and choose a surviving primary
@@ -728,7 +787,6 @@ impl EditorViews {
                     local.retain(&current);
                     view.inspection.clear();
                     view.schematic.selected_hierarchy = None;
-                    view.schematic.selected_bus = None;
                     view.schematic.selected_leg = None;
                     // Frame a real unit after layout, not empty space between distant units.
                     if let Some(id) = local.symbols.iter().next() {
@@ -764,7 +822,6 @@ impl EditorViews {
         }
         self.active.inspection.clear();
         self.active.schematic.selected_hierarchy = None;
-        self.active.schematic.selected_bus = None;
         self.active.schematic.selection = selection;
         self.selection_changed(session, policy);
     }
@@ -1031,12 +1088,38 @@ impl EditorViews {
     /// Only identities the resolver returns are used, so an unavailable mapping gives nothing
     /// and no owner or other pad stands in.
     fn inspection_resolved<'a>(&'a self, id: ViewId, session: &'a Session) -> impl Iterator<Item = Source> + 'a {
-        self.probe_inspection(id, session).iter().flat_map(|target| {
-            let found = session.resolve_counterparts(*target, session.revision());
-            // An unavailable mapping keeps its source side in the result: it is not a counterpart.
-            let resolved = found.status == Status::Resolved;
-            found.terminals.into_iter().map(Source::Terminal).chain(found.pads.into_iter().map(Source::Pad)).filter(move |_| resolved)
-        })
+        self.probe_inspection(id, session).iter().flat_map(|target| exact_endpoints(session.resolve_counterparts(*target, session.revision())))
+    }
+
+    /// What each of `views` receives from the latest inspection source, for `inspect_editor`, in
+    /// their order: `null` for a view that is not a schematic or PCB editor pane or receives
+    /// nothing, else the `source_view`, one entry per inspected target with the resolver's
+    /// `status` and its exact `terminals` and `pads` on any sheet or board, and the `highlighted`
+    /// addresses that view paints. Both come from the endpoints the canvases use, so an
+    /// unavailable target lists no address. The reports share `share` encoded bytes: once they
+    /// would pass it, building stops and every report keeps its `source_view` and says `truncated`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn inspect_counterparts(&self, views: &[ViewId], session: &Session, share: usize) -> Vec<serde_json::Value> {
+        let marker = |source: u64| serde_json::json!({"source_view": source, "truncated": true});
+        let mut left = Some(share);
+        let mut reports: Vec<_> = views
+            .iter()
+            .map(|id| {
+                let received = self.view(*id).filter(|view| !view.auxiliary()).zip(self.probe_source(*id, session));
+                let Some((view, (source, _))) = received.filter(|(_, (source, _))| !source.inspection.is_empty()) else {
+                    return serde_json::Value::Null;
+                };
+                let whole = left.and_then(|bytes| counterpart_report(view, source, session, bytes));
+                left = whole.as_ref().zip(left).map(|((_, used), bytes)| bytes.saturating_sub(*used));
+                whole.map_or_else(|| marker(source.id().0), |(report, _)| report)
+            })
+            .collect();
+        if left.is_none() {
+            for report in reports.iter_mut().filter(|report| !report.is_null()) {
+                *report = marker(report["source_view"].as_u64().unwrap_or_default());
+            }
+        }
+        reports
     }
 
     /// Exact pin/pad counterparts of the latest source's inspection that view `id` shows: its
@@ -1511,6 +1594,7 @@ impl EditorViews {
         if self.active.id() == id {
             self.bind(shown);
         }
+        self.cancel_hidden_adoption(false);
         Some(shown)
     }
 
@@ -1564,14 +1648,34 @@ impl EditorViews {
         if let Some(host) = self.hosts.get(&self.host) {
             self.bind(host.focused);
         }
+        self.cancel_hidden_adoption(false);
         Some(id)
     }
 
     /// Cancel every local preview when a modal or Home takes input ownership.
     pub(super) fn cancel_gestures(&mut self) {
+        self.cancel_gestures_with(EditorView::cancel_gesture);
+    }
+
+    pub(super) fn cancel_gestures_with(&mut self, cancel: fn(&mut EditorView)) {
         self.pending_reveal.clear();
         for view in self.all_mut() {
-            view.cancel_gesture();
+            cancel(view);
+        }
+    }
+
+    /// Cancel pending library preparation on any view not currently visible in a shown host.
+    /// Home hides the main editor layout while independent native windows stay visible; collapsing
+    /// a split or switching a pane's document hides its parked or cached views immediately.
+    pub(super) fn cancel_hidden_adoption(&mut self, home: bool) {
+        let visible: BTreeSet<ViewId> =
+            self.hosts.iter().filter(|(host, _)| !(home && **host == self.main)).flat_map(|(_, host)| host.layout.visible_views()).collect();
+        for view in self.all_mut() {
+            if !visible.contains(&view.id())
+                && let Some(library) = view.library.as_mut()
+            {
+                library.cancel_adoption();
+            }
         }
     }
 
@@ -1597,6 +1701,7 @@ impl EditorViews {
             }
         }
         self.bind(id);
+        self.cancel_hidden_adoption(false);
         true
     }
 
@@ -1682,6 +1787,7 @@ impl EditorViews {
             host.rects.clear();
         }
         self.suspend();
+        self.cancel_hidden_adoption(false);
     }
 }
 
@@ -2203,6 +2309,14 @@ impl PcbApp {
             };
         }
         cards[BROWSER] = covered[0];
+        let mut docked_tree = None;
+        if project_focus && !board {
+            let rect = self.power_tree_card(ui, area, &covered);
+            covered.push(rect);
+            if self.power_tree.is_docked() && rect.is_positive() {
+                docked_tree = Some(rect);
+            }
+        }
         // Everything appended after the movable cards is reserved workspace UI.
         let reserved_start = covered.len();
 
@@ -2321,6 +2435,7 @@ impl PcbApp {
         }
         // Floating cards still block canvas input and Fit, but never anchor canvas controls.
         let mut docked = crate::workspace_panels::docked_cards(&slot_panels, &cards).to_vec();
+        docked.extend(docked_tree);
         if let Some((_, rect)) = catalog {
             docked.push(rect);
         }
@@ -2482,11 +2597,14 @@ impl PcbApp {
                         view.camera.frame_bounds(bounds);
                     }
                     #[cfg(not(target_arch = "wasm32"))]
+                    // Selecting a change expands its details on the next frame. Keep the
+                    // object centered as the card and uncovered canvas settle.
                     if let Some((owner, bounds)) = compare_focus
                         && owner == id
                         && let Some(view) = self.views.view_mut(id)
+                        && view.camera.request_frame(bounds)
                     {
-                        view.camera.frame_bounds(bounds);
+                        ui.ctx().request_repaint();
                     }
                     self.board_pane(ui, id);
                 } else if self.views.active.id() == id {
@@ -2556,7 +2674,6 @@ impl PcbApp {
                                     view.schematic.selected_leg.as_ref(),
                                     view.schematic.whole_wire_drag,
                                     view.schematic.selected_hierarchy,
-                                    view.schematic.selected_bus,
                                     &highlight,
                                     net.as_deref(),
                                     &view.inspection,
@@ -2564,6 +2681,8 @@ impl PcbApp {
                                     view.filters,
                                     false,
                                     navigation_enabled,
+                                    &mut view.nav_toggle,
+                                    false,
                                     navigation,
                                     self.preferences.schematic_display(),
                                     self.preferences.auto_heal_wires,
@@ -2601,6 +2720,7 @@ impl PcbApp {
                     if let Some(command) = pane_navigation(ui, self.navigation_blocked(), id, bar, &name, view.any_selected(), sheet) {
                         self.navigate_view(ui.ctx(), id, command);
                     }
+                    self.note_navigation_bar(bar.rect);
                 }
                 // The boardless introduction supplies its own context and occupies the canvas;
                 // an overlaid breadcrumb would collide with its scrollable content in short panes.
@@ -2610,27 +2730,18 @@ impl PcbApp {
                     && let Some(path) = self.views.active.sheet_path(&self.session)
                 {
                     let [left, right] = crate::workspace_panels::heading_edges(&slot_panels, &cards, catalog);
-                    let count = if self.views.active.workspace == Workspace::Board {
-                        format!(
-                            "{} footprints",
-                            self.session
-                                .project()
-                                .and_then(|project| project.board_view(self.views.active.board.target?))
-                                .map_or(0, |board| board.footprint_ids().len())
-                        )
+                    if self.views.active.workspace == Workspace::Board {
+                        // Properties shows the footprint count; the heading names the board only.
+                        let scheme = pcbcraft_chrome::canvas_scheme::active();
+                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, "", [scheme.text; 2], Some(scheme.background));
                     } else {
-                        self.session.project().map_or_else(String::new, |project| {
+                        let count = self.session.project().map_or_else(String::new, |project| {
                             let index = project
                                 .sheets()
                                 .position(|sheet| Some(DocumentTarget::Sheet(sheet.target)) == self.views.active.target())
                                 .unwrap_or(0);
                             format!("{} / {}", index + 1, project.sheets().len())
-                        })
-                    };
-                    if self.views.active.workspace == Workspace::Board {
-                        let scheme = pcbcraft_chrome::canvas_scheme::active();
-                        workspace::canvas_heading(ui.painter(), canvas, left, right, &path, &count, [scheme.text; 2], Some(scheme.background));
-                    } else {
+                        });
                         let backing = self.preferences.schematic_display().appearance.canvas;
                         workspace::sheet_heading(ui.painter(), canvas, left, right, &path, &count, backing);
                     }

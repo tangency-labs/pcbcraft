@@ -6,6 +6,8 @@
 use egui::Context;
 
 use crate::PcbApp;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) use live::fit_counterpart_reports;
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) use live::{check_command, inspect_editor, inspect_editor_with_remap, window_catalog};
 
@@ -96,6 +98,36 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Set the search text of `host`'s Net Inspector as typing in its search field does:
+    /// **Search nets or pins** in a schematic view, **Search nets** in PCB Layout. The window's
+    /// focused view must be a project view, Home must not cover it and the card must be open and
+    /// expanded, as the field is only there to type in; the text must be one line, with no
+    /// control character and no Unicode line or paragraph separator. A refusal changes nothing. Folded
+    /// rows, keyboard focus, the selection, the project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_net_inspector_query(&mut self, host: crate::editor_layout::HostId, query: &str) -> Result<(), String> {
+        if !self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| !view.auxiliary()) {
+            return Err("The Net Inspector is available in a schematic or PCB Layout view.".into());
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).".into());
+        }
+        if query.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
+            return Err("`query` must be one line of text with no control characters, as the Net Inspector's search field holds".into());
+        }
+        let panels = self.host_panels(host);
+        if !panels.nets {
+            return Err("Open the Net Inspector with window.set_panel before setting its search text.".into());
+        }
+        if panels.nets_collapsed {
+            return Err("Expand the Net Inspector with window.set_panel before setting its search text.".into());
+        }
+        self.bind_editor_host(host);
+        self.net_inspector.set_query(query);
+        self.bind_editor_host(self.views.main);
+        Ok(())
+    }
+
     /// Collapse or expand the bound window's card for `panel`, as its header toggle does. Browser
     /// and Properties use the focused view's workspace card; the Net Inspector and Comments belong to
     /// the window. Definition views and the Parts Catalog fail without changing state.
@@ -121,6 +153,54 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Set the search text of `host`'s Parts Catalog as typing in its **Search parts** field
+    /// does, in the expanded chooser or the compact dock. The window's focused view must be a
+    /// schematic and its catalog must be showing, as the field is only there to type in; the
+    /// text must be one line. A Parts Library, Manufacturing or 3D pane taken over the schematic
+    /// hides the catalog, so it is refused as any other view is, and so is the main window while
+    /// Home takes the place of its workspace. A compact dock collapsed to its header shows no
+    /// field either and is refused until it is expanded. A refusal changes nothing.
+    /// Library, category, presentation, keyboard focus, placement, the project and its history
+    /// are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_catalog_query(&mut self, host: crate::editor_layout::HostId, query: &str) -> Result<(), String> {
+        self.catalog_window(host)?;
+        if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.auxiliary()) {
+            return Err("The Parts Catalog is available in a schematic view.".into());
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).".into());
+        }
+        if query.chars().any(char::is_control) {
+            return Err("`query` must be one line of text, as the Search parts field holds".into());
+        }
+        if !self.host_panels(host).parts {
+            return Err("Open the Parts Catalog with window.set_catalog_mode or window.set_panel before setting its search text.".into());
+        }
+        if self.host_catalog_header_only(host) {
+            return Err(
+                "The compact Parts Catalog is collapsed to its header. Expand it with window.set_catalog_mode before setting its search text.".into(),
+            );
+        }
+        self.bind_editor_host(host);
+        self.parts.set_query(query);
+        self.bind_editor_host(self.views.main);
+        Ok(())
+    }
+
+    /// Refuse a window whose focused view is not a project schematic: the Parts Catalog belongs
+    /// to schematic capture, and its commands leave every other view alone.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn catalog_window(&self, host: crate::editor_layout::HostId) -> Result<(), String> {
+        let schematic = self
+            .views
+            .hosts
+            .get(&host)
+            .and_then(|host| self.views.view(host.focused))
+            .is_some_and(|view| view.definition.is_none() && view.workspace == crate::Workspace::Schematic);
+        if schematic { Ok(()) } else { Err("The Parts Catalog is available in a schematic view.".into()) }
+    }
+
     /// Whether the bound window shows `panel`; parked filter choices in definition views are hidden.
     pub(super) fn panel_open(&self, panel: Panel) -> bool {
         match panel {
@@ -133,6 +213,52 @@ impl PcbApp {
             Panel::Properties if self.views.active.workspace == crate::Workspace::Board => !self.views.active.board.properties_panel_hidden,
             Panel::Properties => self.properties_open,
             Panel::Filters => !self.views.active.auxiliary() && self.views.active.filters_open,
+        }
+    }
+
+    /// Whether `host` shows a Browser tree now, or the reason it shows none: a project must be
+    /// open, Home must not cover the main window, the window's focused view must be a schematic
+    /// or PCB Layout view, and the card must be open and expanded. A tree it shows comes with
+    /// what its rows depend on, for the Browser to tell them from the rows of an earlier tree.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn browser_shown(&self, host: crate::editor_layout::HostId) -> Result<Option<crate::project_browser::Shows>, &'static str> {
+        if self.session.project().is_none() {
+            return Err("No project is open. Open or create one first.");
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).");
+        }
+        let Some(view) = self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).filter(|view| !view.auxiliary()) else {
+            return Err("The Browser is available in a schematic or PCB Layout view.");
+        };
+        let panels = self.host_panels(host);
+        if !panels.browser {
+            return Err("Open the Browser with window.set_panel before folding its rows.");
+        }
+        let collapsed = if view.workspace == crate::Workspace::Board { view.board.browser_collapsed } else { panels.browser_collapsed };
+        if collapsed {
+            return Err("Expand the Browser with window.set_panel before folding its rows.");
+        }
+        Ok(view.target().map(|target| (view.id(), target, view.filters.pins, view.filters.pads)))
+    }
+
+    /// Expand or fold one row of `host`'s Browser tree as its disclosure arrow does. `node` is
+    /// the row's address: its `ui.handles` name after `browser:<view>:`. The Browser must show
+    /// the row, so an unknown or stale address, a row of the other workspace and a row under a
+    /// folded parent are refused, also while the window has not drawn since the fold or the
+    /// workspace change. A refusal changes nothing. Keyboard focus, the selection, the project
+    /// and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_browser_node(&mut self, host: crate::editor_layout::HostId, node: &str, open: bool) -> Result<(), String> {
+        let shows = self.browser_shown(host)?;
+        let project = self.session.snapshot();
+        self.bind_editor_host(host);
+        let found = shows.zip(project).is_some_and(|(shows, project)| self.browser.set_row(shows, &project, node, open));
+        self.bind_editor_host(self.views.main);
+        if found {
+            Ok(())
+        } else {
+            Err(format!("The Browser of window {} shows no folding row {node:?}. inspect_editor lists the rows it shows as browser_nodes.", host.0))
         }
     }
 
@@ -246,6 +372,20 @@ impl PcbApp {
             }
         }
         view.board.ratsnest_classes.apply_live(change, board.net_classes())
+    }
+
+    /// Reveal the counterpart that view `id` highlights from another view's selection, inspected
+    /// pin or pad, or report row, as the PCB ribbon's Reveal does. The view pans at its own zoom;
+    /// a schematic pane may show the first sheet holding a match, so the caller repaints the
+    /// editors. A received pin or pad without exact counterparts moves nothing and puts its
+    /// state in the status bar, and a view that highlights nothing is left alone. Focus,
+    /// selections, the project and its history stay unchanged.
+    pub(super) fn reveal_counterpart(&mut self, id: crate::ViewId) {
+        // A received pin without exact lands reveals nothing; say why instead of moving.
+        if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, self.views.probe_inspection(id, &self.session)) {
+            self.message = Some(status);
+        }
+        self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
     }
 
     /// Fit the addressed view to the project on its next paint, clear of every visible card.
@@ -642,7 +782,11 @@ mod live {
                     labels["maxItems"] = json!(pcbcraft_engine::net_labels::MAX_LABELS);
                     let mut graphics = ids.clone();
                     graphics["maxItems"] = json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS);
-                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
+                    let mut buses = ids.clone();
+                    buses["maxItems"] = json!(pcbcraft_engine::buses::MAX_BUSES);
+                    let mut bus_entries = ids.clone();
+                    bus_entries["maxItems"] = json!(pcbcraft_engine::buses::MAX_ENTRIES);
+                    json!({"type": "object", "properties": {"symbols": ids, "wires": ids, "net_labels": labels, "graphics": graphics, "buses": buses, "bus_entries": bus_entries, "no_connects": pcbcraft_engine::selection::Selection::marker_schema()}, "required": ["symbols", "wires"], "additionalProperties": false})
                 }
                 Self::Footprints => ids,
             }
@@ -819,6 +963,19 @@ mod live {
         params: &'static [Param],
     }
 
+    /// `app.library_source` needs `view` for every action except a refresh that names its
+    /// source, which reloads a local folder without a Library pane. Published as the parameters'
+    /// `anyOf`, so the generated client requires `view` for `{action: "remove"}` and for a refresh
+    /// without `source`, matching the handler's refusals. The `view` alternative is a bare
+    /// `required` list (types come from `properties`), which keeps the contract compatible with
+    /// the earlier one that always required `view`.
+    fn library_source_view_rule() -> Value {
+        json!([
+            {"required": ["view"]},
+            {"properties": {"action": {"const": "refresh"}}, "required": ["action", "source"]},
+        ])
+    }
+
     impl WindowCommand {
         /// Describe the command like an engine command, marked as acting on the window.
         fn to_json(self) -> Value {
@@ -837,6 +994,8 @@ mod live {
             let mut params = json!({"type": "object", "properties": properties, "required": required, "additionalProperties": false});
             if self.id == "app.library_pin_remap" {
                 params["oneOf"] = crate::library_editors::remap::phase_schema();
+            } else if self.id == "app.library_source" {
+                params["anyOf"] = library_source_view_rule();
             } else if let Some(object) = params.as_object_mut().filter(|_| self.id == "app.part_pin_map") {
                 object.insert("oneOf".into(), crate::part_documents::pin_map::phase_schema());
             }
@@ -979,9 +1138,14 @@ mod live {
         WindowCommand {
             id: "app.library_source",
             title: "Manage Library Source",
-            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. No project edits.",
+            summary: "Run Library workspace source management. New/add/relocate open native pickers unless path names the folder; export uses a native picker; Delete requires the same folder/count confirmation as the GUI. Refresh with an explicit source needs no Library pane: omit view to reload that source's local folder from disk (a Git connection needs its pane). Refresh reloads in the background and replies when it starts; with wait: true it replies when the source has reloaded (up to 10 minutes), with library_source {source,name,state,symbols,footprints,models,parts,problems}, or fails with the load error. No project edits.",
             params: &[
-                VIEW,
+                Param {
+                    name: "view",
+                    summary: "A Library workspace view ID from inspect_editor; required except for refresh with source",
+                    required: false,
+                    kind: Kind::View,
+                },
                 Param {
                     name: "action",
                     summary: "Source operation",
@@ -1020,6 +1184,12 @@ mod live {
                     summary: "New with path: SPDX license; defaults to the form's MIT OR Apache-2.0",
                     required: false,
                     kind: Kind::Text(128),
+                },
+                Param {
+                    name: "wait",
+                    summary: "Refresh of a registered local folder only (not git, cancel_git or a Git connection): reply when the source has reloaded, with its counts or the load error, instead of when the reload starts",
+                    required: false,
+                    kind: Kind::Bool,
                 },
             ],
         },
@@ -1267,7 +1437,7 @@ mod live {
         WindowCommand {
             id: "app.library_import_model",
             title: "Import 3D Model",
-            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop; the result arrives in library_editors.notice and publication.",
+            summary: "Import a STEP file from a local path into a registered writable native source as a model record plus its geometry file. The file is read and checked off the editor loop. By default the reply returns once the import starts and the result arrives later in library_editors.notice and publication; with wait: true the reply waits for the import (up to 10 minutes) and returns model_import {state:\"saved\", model {source,library,id,revision,name,sha256,size_bytes}, notice}, or fails with the refusal.",
             params: &[
                 Param { name: "source", summary: "Registered writable destination source ID", required: true, kind: Kind::Name },
                 Param { name: "path", summary: "Absolute path of a .step or .stp file of at most 64 MiB", required: true, kind: Kind::Path },
@@ -1279,6 +1449,12 @@ mod live {
                     kind: Kind::Integer { min: 1, max: u32::MAX as i64, step: 1 },
                 },
                 Param { name: "allow_older", summary: "Confirm importing without basing on the latest revision", required: false, kind: Kind::Bool },
+                Param {
+                    name: "wait",
+                    summary: "Reply when the import has finished, with the saved model's id, revision and sha256 or the refusal, instead of when it starts",
+                    required: false,
+                    kind: Kind::Bool,
+                },
             ],
         },
         WindowCommand {
@@ -1544,6 +1720,24 @@ mod live {
             params: &[VIEW],
         },
         WindowCommand {
+            id: crate::keymap::VIEW_PAN_MODE,
+            title: "Pan Mode",
+            summary: "Toggle or set pointer-motion Pan Mode on the addressed view.",
+            params: &[VIEW, Param { name: "on", summary: "Turn Pan Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: crate::keymap::VIEW_ORBIT_MODE,
+            title: "Orbit Mode",
+            summary: "Toggle or set pointer-motion Orbit Mode on the addressed view (no-op on 2D canvases).",
+            params: &[VIEW, Param { name: "on", summary: "Turn Orbit Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
+            id: crate::keymap::VIEW_ZOOM_MODE,
+            title: "Zoom Mode",
+            summary: "Toggle or set pointer-motion Zoom Mode on the addressed view.",
+            params: &[VIEW, Param { name: "on", summary: "Turn Zoom Mode on or off; omit to toggle", required: false, kind: Kind::Bool }],
+        },
+        WindowCommand {
             id: "view.set_render_orientation",
             title: "Orient 3D Render",
             summary: "Set the addressed 3D Render pane's compass orientation. The project and other panes stay unchanged.",
@@ -1563,7 +1757,12 @@ mod live {
             summary: "Collapse or expand a card in the addressed 3D Render pane.",
             params: &[
                 VIEW,
-                Param { name: "card", summary: "Render pane card", required: true, kind: Kind::Choice(&["browser", "layers", "visibility_filters"]) },
+                Param {
+                    name: "card",
+                    summary: "Render pane card",
+                    required: true,
+                    kind: Kind::Choice(&["browser", "layers", "visibility_filters", "models"]),
+                },
                 Param { name: "collapsed", summary: "Whether the card is collapsed", required: true, kind: Kind::Bool },
             ],
         },
@@ -1617,6 +1816,12 @@ mod live {
             id: "view.zoom_to_selection",
             title: "Zoom to Selection",
             summary: "Zoom and pan so selected schematic or board objects fill the view, clear of the visible panels. In a 3D render pane, frame the parts it highlights. Fails when nothing in the view is selected.",
+            params: &[VIEW],
+        },
+        WindowCommand {
+            id: "view.reveal_counterpart",
+            title: "Reveal Highlighted Counterpart",
+            summary: "Pan a schematic or PCB view to the counterpart it highlights from another view's selection, inspected pin or pad, or report row, as Analyze › Reveal highlighted counterpart does. Keeps the zoom, focus, selections and history. A schematic view may show the first sheet with a match as another view ID, which the addressed view's `displayed_view` in `inspect_editor` then names. A cached document's ID addresses the document its pane displays. Nothing moves when the view highlights no counterpart; an inspected pin or pad without one reports its state in `message`.",
             params: &[VIEW],
         },
         WindowCommand {
@@ -2020,6 +2225,20 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_net_inspector_query",
+            title: "Net Inspector Search Text",
+            summary: "Set the Net Inspector's search text as typing in Search nets or pins does (Search nets in PCB Layout); an empty text clears it and shows the rows folded as before. The card must be open and expanded in a schematic or PCB Layout view. Keeps folded rows, keyboard focus and the selection, and leaves the project and its history unchanged. inspect_editor reports each window's net_inspector_query.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "query",
+                    summary: "One line of search text of at most 512 UTF-8 bytes; empty clears it",
+                    required: true,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
             id: "window.set_panel",
             title: "Show Panel",
             summary: "Show, hide, collapse or expand the Browser, Parts Catalog, Net Inspector, Comments, Properties, Selection filters or PCB Layers and Pour Inspector. Give `open`, `collapsed` or both; the Parts Catalog cannot collapse.",
@@ -2041,10 +2260,39 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_catalog_query",
+            title: "Catalog Search Text",
+            summary: "Set the Parts Catalog's search text as typing in Search parts does, in the expanded chooser or the compact dock; an empty text clears it. The catalog must be showing in a schematic view. Keeps its library, category, presentation and keyboard focus, places nothing and leaves the project and its history unchanged. inspect_editor reports each window's catalog_query.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "query",
+                    summary: "One line of search text of at most 512 UTF-8 bytes; empty clears it",
+                    required: true,
+                    kind: Kind::Query,
+                },
+            ],
+        },
+        WindowCommand {
             id: "window.set_ribbon_tab",
             title: "Ribbon Tab",
             summary: "Show a schematic tab (Capture, Sheets, Analyze, Libraries, View) or PCB tab (Layout, Draw, Analyze, Manufacture, Libraries, View). Manage aliases Sheets; Route aliases Layout.",
             params: &[WINDOW, Param { name: "tab", summary: "Which tab", required: true, kind: Kind::Choice(TABS) }],
+        },
+        WindowCommand {
+            id: "window.set_browser_node",
+            title: "Fold Browser Row",
+            summary: "Expand or fold one row of the window's Browser tree as its disclosure arrow does. The Browser must be open and expanded in a schematic or PCB Layout view and must show the row. Keeps keyboard focus and the selection, and leaves the project and its history unchanged. inspect_editor reports the folding rows each window shows as browser_nodes.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "node",
+                    summary: "The row's address from browser_nodes, which is its ui.handles name after browser:<view>:",
+                    required: true,
+                    kind: Kind::Text(128),
+                },
+                Param { name: "open", summary: "true expands the row; false folds it", required: true, kind: Kind::Bool },
+            ],
         },
         WindowCommand {
             id: "window.close",
@@ -2219,7 +2467,7 @@ mod live {
         WindowCommand {
             id: "file.restore_local_version",
             title: "Restore Local Version as Copy",
-            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
+            summary: "Write a version from Local History as a separate project at an unused destination, as Restore as Copy does, or as a portable project folder with `as_folder`. The open project and its files are not changed. Version History shows its Local History tab while the copy is written; poll inspect_editor's `versions.local` until `busy` is false, then read `copied` or `error`. Each listed version's `copy_to` is the destination Restore as Copy would use.",
             params: &[
                 Param {
                     name: "id",
@@ -2232,6 +2480,12 @@ mod live {
                     summary: "Absolute path of the new project folder or .pc archive; it must not exist yet",
                     required: true,
                     kind: Kind::Path,
+                },
+                Param {
+                    name: "as_folder",
+                    summary: "Write a portable project folder even when the version is stored as an archive; defaults to false, which keeps the stored format",
+                    required: false,
+                    kind: Kind::Bool,
                 },
             ],
         },
@@ -2299,7 +2553,7 @@ mod live {
         WindowCommand {
             id: "file.abandon",
             title: "Stop waiting",
-            summary: "Stop waiting for a running open or KiCad import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
+            summary: "Stop waiting for a running open, KiCad import or EasyEDA import, such as one stalled on a slow disk, so other commands can run. Its late result is discarded and the current project is unchanged; file.last reports it abandoned. Saves are refused, since they may still be writing; the person can close PCBCraft without waiting in the editor.",
             params: &[Param {
                 name: "operation",
                 summary: "The file.operation.id inspect_editor reported for the open or import; a different running job is left alone",
@@ -2310,7 +2564,19 @@ mod live {
         WindowCommand {
             id: crate::kicad_import_ui::CLOSE_REPORT,
             title: "Close import report",
-            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no import report is open.",
+            summary: "Close the completed or failed KiCad import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no KiCad import report is open.",
+            params: &[],
+        },
+        WindowCommand {
+            id: "file.import_easyeda",
+            title: "Import EasyEDA Pro Board",
+            summary: "Import an EasyEDA Pro .epru row database or .epro2 archive board into a new unsaved project. Refuses to replace unsaved changes. Track the background result using file.operation.id and file.last in inspect_editor.",
+            params: &[Param { name: "path", summary: "Absolute path of an EasyEDA Pro .epru or .epro2 file", required: true, kind: Kind::Path }],
+        },
+        WindowCommand {
+            id: crate::easyeda_import_ui::CLOSE_REPORT,
+            title: "Close EasyEDA import report",
+            summary: "Close the completed or failed EasyEDA Pro import report, as its Close button does, without UI input or window focus. The imported project, revision and history are unchanged. Refused when no EasyEDA import report is open.",
             params: &[],
         },
     ];
@@ -2581,6 +2847,23 @@ mod live {
 
     /// The header state of a window's collapsible cards, for its focused view as `window.set_panel`
     /// addresses them; null while a definition view has focus.
+    /// The most folding Browser rows `inspect_editor` lists for one window.
+    const BROWSER_NODE_LIMIT: usize = 64;
+
+    /// The folding rows `host`'s Browser shows, top to bottom, as `{node, open}` entries, and
+    /// how many more it shows past [`BROWSER_NODE_LIMIT`]. A window that shows no tree has none,
+    /// and neither has one whose last drawn tree is not the tree it shows now.
+    fn browser_nodes(app: &PcbApp, host: HostId) -> (Vec<Value>, usize) {
+        let Some((browser, shows, project)) =
+            app.browser_shown(host).ok().flatten().and_then(|shows| Some((app.host_browser(host)?, shows, app.session.snapshot()?)))
+        else {
+            return (Vec::new(), 0);
+        };
+        let rows = browser.rows(shows, &project);
+        let omitted = rows.len().saturating_sub(BROWSER_NODE_LIMIT);
+        (rows.take(BROWSER_NODE_LIMIT).map(|(node, open)| json!({"node": node, "open": open})).collect(), omitted)
+    }
+
     fn panels_collapsed(app: &PcbApp, focused: ViewId, panels: &crate::editor_windows::HostPanels) -> Value {
         let Some(view) = app.views.view(focused).filter(|view| !view.auxiliary()) else {
             return Value::Null;
@@ -2595,6 +2878,24 @@ mod live {
             "layers": board && view.board.layers_collapsed,
             "pours": board && view.board.pour_inspector.collapsed,
         })
+    }
+
+    /// The share of one editor reply that all views' counterpart reports may take together.
+    const COUNTERPART_REPORT_BYTES: usize = pcbcraft_mcp::live::MAX_REPLY_BYTES / 16;
+
+    /// Leave the counterpart reports out of an editor reply that does not fit its live reply
+    /// frame with them, so optional detail never costs the editor state, a window command's
+    /// acknowledgement or a pin remap preview. A reply that carries no report is not measured.
+    pub(crate) fn fit_counterpart_reports(inspection: &mut Value, fits: impl Fn(&Value) -> bool) {
+        let reported = |view: &Value| view.get("inspection_counterparts").is_some_and(|report| !report.is_null());
+        if !inspection["views"].as_array().is_some_and(|views| views.iter().any(reported)) || fits(inspection) {
+            return;
+        }
+        for view in inspection.get_mut("views").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(report) = view.get_mut("inspection_counterparts") {
+                *report = Value::Null;
+            }
+        }
     }
 
     /// The editor's windows, visible views, panels and settings, with the IDs window commands
@@ -2620,6 +2921,7 @@ mod live {
             .iter()
             .map(|(id, host)| {
                 let panels = app.host_panels(*id);
+                let (browser_nodes, browser_nodes_omitted) = browser_nodes(app, *id);
                 json!({
                     "id": id.0,
                     "main": *id == app.views.main,
@@ -2630,18 +2932,22 @@ mod live {
                         "layers": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && !view.board.layers_panel_hidden),
                         "pours": app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board && !view.auxiliary() && view.board.pour_inspector.open),
                         "selection_filters": app.views.view(host.focused).is_some_and(|view| !view.auxiliary() && view.filters_open)},
+                    "net_inspector_query": app.host_net_inspector_query(*id),
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
+                    "catalog_query": app.host_catalog_query(*id),
                     "repeat_placement": panels.repeat_placement,
                     "ribbon_tab": app.inspect_library_view(host.focused).map(|v|v["ribbon_tab"].clone()).unwrap_or_else(|| json!(match panels.ribbon {
                         0 if app.views.view(host.focused).is_some_and(|view| view.workspace == Workspace::Board) => "layout",
                         0 => "capture",
                         slot => crate::ribbon::tab_name(slot),
                     })),
+                    "browser_nodes": browser_nodes,
+                    "browser_nodes_omitted": browser_nodes_omitted,
                 })
             })
             .collect();
-        let views: Vec<Value> = app
+        let (ids, mut views): (Vec<_>, Vec<Value>) = app
             .views
             .hosts
             .iter()
@@ -2697,6 +3003,8 @@ mod live {
                 });
                 // Added outside the literal above, which is at serde_json's macro recursion limit.
                 entry["grid_snap"] = json!(view.camera.snap_enabled());
+                // A pane lists its cached documents too; this names the one it displays.
+                entry["displayed_view"] = json!(app.views.displayed(id).map(|shown| shown.0));
                 if let Some(board) = entry["board"].as_object_mut() {
                     board.insert("dim_inactive_layers".into(), json!(view.board.dim_inactive_layers()));
                     board.insert("force_vectors_visible".into(), json!(view.board.force_vectors_visible()));
@@ -2706,16 +3014,18 @@ mod live {
                     board.insert("compare".into(), view.board.compare.inspect());
                 }
                 entry["selected_hierarchy"] = json!(view.schematic.selected_hierarchy.map(|(kind, id)| json!({"kind": kind.name(), "id": kind.object_id(id)})));
-                entry["selected_bus"] = json!(view.schematic.selected_bus.map(crate::bus::Item::object_id));
+                entry["selected_bus"] = json!(view.schematic.selected_bus().map(crate::bus::Item::object_id));
                 if view.workspace == Workspace::Board && !view.auxiliary() {
                     entry["board"]["target"] = json!(view.board.target);
                     // The armed routing tool, as `drawing_tool` names the drawing one: `track`
-                    // (Route › Track), `via`, `pair`, `track_group`, `follow_circle`, `radius` or null.
+                    // (Route › Track), `via`, `pair`, `track_group`, `tune`, `follow_circle`, `radius` or null.
                     let tracks = &view.board.tracks;
                     entry["board"]["route_tool"] = json!(if tracks.pair.tool {
                         Some("pair")
                     } else if tracks.bundle.tool {
                         Some("track_group")
+                    } else if tracks.tune.tool {
+                        Some("tune")
                     } else if tracks.radius.active {
                         Some(if tracks.radius.guided { "follow_circle" } else { "radius" })
                     } else if tracks.via_tool {
@@ -2738,9 +3048,12 @@ mod live {
                 entry["highlighted_net"] = crate::net_highlight::probe_target(view).and_then(|target| {
                     app.views.net_probe_for(id, &app.session).map(|probe| probe.inspect(id, target))
                 }).unwrap_or(Value::Null);
-                Some(entry)
+                Some((id, entry))
             })
-            .collect();
+            .unzip();
+        for (view, report) in views.iter_mut().zip(app.views.inspect_counterparts(&ids, &app.session, COUNTERPART_REPORT_BYTES)) {
+            view["inspection_counterparts"] = report;
+        }
         let mut inspection = json!({
             "revision": app.session.revision(),
             "unsaved": app.files.dirty(&app.session),
@@ -2770,6 +3083,7 @@ mod live {
         inspection["view_presets"] = app.view_presets.inspect();
         #[cfg(not(target_arch = "wasm32"))]
         {
+            inspection["library_sources"] = app.library_sources.folder_status();
             inspection["versions"] = app.inspect_versions();
             inspection["version_restore"] = app.inspect_version_restores();
         }
@@ -2782,12 +3096,13 @@ mod live {
         {
             inspection["dialog"] = Value::Null;
         }
+        fit_counterpart_reports(&mut inspection, |reply| pcbcraft_mcp::live::check_reply_size(reply).is_ok());
         inspection
     }
 
     impl PcbApp {
         /// The window that shows `id`, or a reason naming the stale ID.
-        fn view_window(&self, id: ViewId) -> Result<HostId, String> {
+        pub(crate) fn view_window(&self, id: ViewId) -> Result<HostId, String> {
             self.views.owner(id).ok_or_else(|| format!("There is no open view {}. Inspect the editor for the current view IDs.", id.0))
         }
 
@@ -2853,7 +3168,7 @@ mod live {
         /// the editor thread with the main window bound. The live refusal normally requires no
         /// dialog/file operation; addressed remap and item-deletion phases are modal exceptions.
         /// A refused command changes nothing.
-        pub(crate) fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
+        pub fn run_window_command(&mut self, ctx: &Context, id: &str, params: &Value) -> Result<(), String> {
             let command = CATALOG.iter().find(|command| command.id == id).ok_or_else(|| format!("unknown command `{id}`"))?;
             command.check(params)?;
             if id == "app.compare_board" {
@@ -2923,7 +3238,9 @@ mod live {
             }
             if (id.starts_with("arrangement.")
                 || id == "window.set_panel"
+                || id == "window.set_net_inspector_query"
                 || id == "window.set_catalog_mode"
+                || id == "window.set_catalog_query"
                 || (id.starts_with("view.")
                     && !matches!(
                         id,
@@ -2936,6 +3253,9 @@ mod live {
                             | "view.dock"
                             | "view.close"
                             | "view.fit"
+                            | "view.pan_mode"
+                            | "view.orbit_mode"
+                            | "view.zoom_mode"
                             | "view.set_panel_position"
                     )))
                 && self.session.project().is_none()
@@ -2959,6 +3279,12 @@ mod live {
                 let state = self.views.view(view).ok_or("The addressed view closed")?;
                 if !state.auxiliary() && self.session.project().is_none() {
                     return Err("No project is open.".into());
+                }
+                // A cached document's ID addresses its pane, so the displayed document decides.
+                if id == "view.reveal_counterpart"
+                    && self.views.displayed(view).and_then(|shown| self.views.view(shown)).is_none_or(|shown| shown.auxiliary())
+                {
+                    return Err("Reveal needs a schematic or PCB Layout view. Inspect the editor for one.".into());
                 }
                 let render = state.render.is_some();
                 if render && matches!(id, "view.center" | "view.zoom") {
@@ -2992,6 +3318,9 @@ mod live {
                             | "view.dock"
                             | "view.close"
                             | "view.fit"
+                            | "view.pan_mode"
+                            | "view.orbit_mode"
+                            | "view.zoom_mode"
                             | "view.set_panel_position"
                             | "view.set_workspace"
                     )
@@ -3076,7 +3405,25 @@ mod live {
                     if let Some(document) = self.bind_library_view(view) {
                         self.fit_library_document(document);
                     } else {
+                        // This fit wins over a reveal still waiting for the view's paint.
+                        self.views.drop_pending_reveal(view);
                         self.fit_view(view);
+                    }
+                }
+                (id, Some((view, _)), _) if crate::nav_mode::toggle_mode(id).is_some() => {
+                    if let Some(mode) = crate::nav_mode::toggle_mode(id)
+                        && let Some(view) = self.views.view_mut(view)
+                    {
+                        // The Parts Library browser and the unavailable-document placeholder have no canvas
+                        // to navigate, and `nav_mode_shortcuts` skips both, so Escape could not stop a mode.
+                        if view.library.is_some() {
+                            return Err("Pan, Orbit and Zoom Mode are not available in the Parts Library browser.".into());
+                        }
+                        if view.shows_unavailable_document() {
+                            return Err("Pan, Orbit and Zoom Mode are not available while the view's document is unavailable.".into());
+                        }
+                        let on = params.get("on").and_then(Value::as_bool);
+                        view.nav_toggle.apply_command(mode, on, None);
                     }
                 }
                 (
@@ -3086,9 +3433,17 @@ mod live {
                 ) => {
                     return self.set_render_presentation(ctx, view, id, params);
                 }
-                ("view.zoom_to_selection", Some((view, _)), _) => self.zoom_to_selection(ctx, view)?,
+                ("view.zoom_to_selection", Some((view, _)), _) => {
+                    self.zoom_to_selection(ctx, view)?;
+                    // This framing wins over a reveal still waiting for the view's paint.
+                    self.views.drop_pending_reveal(view);
+                }
+                // Every editor repaints below, which also paints a newly shown sheet.
+                ("view.reveal_counterpart", Some((view, _)), _) => self.reveal_counterpart(self.views.displayed(view).unwrap_or(view)),
                 ("view.center", Some((view, _)), _) => {
                     let at = point(&params["at"]).ok_or("`at` must be a point")?;
+                    // This centering wins over a reveal still waiting for the view's paint.
+                    self.views.drop_pending_reveal(view);
                     if let Some(view) = self.views.view_mut(view) {
                         view.camera.center_on(at);
                     }
@@ -3212,6 +3567,8 @@ mod live {
                     }
                     let layers = board.layers().iter().map(|layer| layer.id.to_string()).collect::<Vec<_>>();
                     self.views.view_mut(view).ok_or("The addressed view closed")?.board.set_layer_visibility(layers, active_only);
+                    // An inspected land this hides leaves the inspection before the reply reports it.
+                    self.views.sync(&self.session);
                 }
                 ("view.apply_preset", Some((view, _)), _) => self.apply_view_preset(view, params["preset"].as_str().unwrap_or_default())?,
                 ("view.save_preset", Some((view, _)), _) => {
@@ -3383,6 +3740,9 @@ mod live {
                     let action = self.arrangement_action(id, params)?;
                     self.queue_arrangement(ctx, action);
                 }
+                ("window.set_net_inspector_query", _, Some(host)) => {
+                    self.set_net_inspector_query(host, params["query"].as_str().ok_or("`query` must be search text")?)?
+                }
                 ("window.set_panel", _, Some(host)) => {
                     let panel = match params["panel"].as_str() {
                         Some("layers") => Panel::Layers,
@@ -3409,21 +3769,16 @@ mod live {
                     result?;
                 }
                 ("window.set_catalog_mode", _, Some(host)) => {
-                    if !self
-                        .views
-                        .hosts
-                        .get(&host)
-                        .and_then(|host| self.views.view(host.focused))
-                        .is_some_and(|view| view.definition.is_none() && view.workspace == Workspace::Schematic)
-                    {
-                        return Err("The Parts Catalog is available in a schematic view.".into());
-                    }
+                    self.catalog_window(host)?;
                     self.in_window(host, |app| {
                         app.parts.set_compact(ctx, params["mode"] == "compact");
                         if let Some(repeat) = params["repeat"].as_bool() {
                             app.parts.set_repeat(repeat);
                         }
                     });
+                }
+                ("window.set_catalog_query", _, Some(host)) => {
+                    self.set_catalog_query(host, params["query"].as_str().ok_or("`query` must be search text")?)?
                 }
                 ("window.set_ribbon_tab", _, Some(host)) => {
                     if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.definition.is_some()) {
@@ -3443,6 +3798,11 @@ mod live {
                     }
                     self.in_window(host, |app| app.ribbon_tab = tab);
                 }
+                ("window.set_browser_node", _, Some(host)) => self.set_browser_node(
+                    host,
+                    params["node"].as_str().ok_or("`node` must be a Browser row address")?,
+                    params["open"].as_bool().ok_or("`open` must be true or false")?,
+                )?,
                 ("window.close", _, Some(host)) => {
                     if self.views.hosts.len() == 1 {
                         return Err("This is the last editor window. Close it in the editor, which asks about unsaved changes.".to_owned());
@@ -3482,7 +3842,8 @@ mod live {
                 ("file.restore_version", _, _) => self.restore_version(params["commit"].as_str().unwrap_or_default(), ctx)?,
                 ("file.restore_local_version", _, _) => {
                     let destination = std::path::PathBuf::from(params["destination"].as_str().unwrap_or_default());
-                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, ctx)?
+                    let as_folder = params["as_folder"].as_bool().unwrap_or(false);
+                    self.restore_local_version(params["id"].as_str().unwrap_or_default(), destination, as_folder, ctx)?
                 }
                 ("file.save", _, _) => {
                     if self.session.project().is_none() {
@@ -3526,6 +3887,13 @@ mod live {
                     let board = params["board"].as_str().map(std::path::PathBuf::from);
                     self.begin_kicad_import(crate::project_files::KiCadInput::Paths { source: path, board }, ctx)?;
                 }
+                ("file.import_easyeda", _, _) => {
+                    if self.files.dirty(&self.session) {
+                        return Err("Save the open project's changes before importing an EasyEDA file.".into());
+                    }
+                    let path = std::path::PathBuf::from(params["path"].as_str().unwrap_or_default());
+                    self.begin_easyeda_import(crate::project_files::EasyedaInput::Paths { source: path }, ctx)?;
+                }
                 ("file.new_from_template", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -3542,6 +3910,7 @@ mod live {
                 }
                 ("file.abandon", _, _) => self.stop_waiting_for_file(params["operation"].as_u64())?,
                 (crate::kicad_import_ui::CLOSE_REPORT, _, _) => self.close_kicad_import_report()?,
+                (crate::easyeda_import_ui::CLOSE_REPORT, _, _) => self.close_easyeda_import_report()?,
                 ("file.open_example", _, _) => {
                     // As with file.open, a live client saves first instead of answering the GUI's question.
                     if self.files.dirty(&self.session) {
@@ -3934,6 +4303,29 @@ mod live {
             true
         }
 
+        /// The published `app.library_source` schema (live discovery and the committed contract
+        /// snapshot) needs `view` except for a refresh that names its source, the same split the
+        /// handler enforces, so generated clients cannot send `{action: "remove"}` without a view.
+        #[test]
+        fn library_source_published_schema_needs_a_view_except_for_refresh_with_source() {
+            let live = window_catalog().into_iter().find(|entry| entry["id"] == "app.library_source").expect("app.library_source in catalog");
+            let snapshot: Value = serde_json::from_str(include_str!("../../../docs/schemas/command-contracts.json")).unwrap();
+            let committed = &snapshot["window_commands"]["app.library_source"];
+            for (origin, schema) in [("window_catalog", &live["params"]), ("command-contracts.json", &committed["params"])] {
+                for refused in [json!({"action": "remove"}), json!({"action": "refresh"}), json!({"action": "add", "source": "lib"})] {
+                    assert!(!schema_accepts(schema, &refused), "{origin} accepted {refused}");
+                }
+                for accepted in [
+                    json!({"action": "refresh", "source": "lib"}),
+                    json!({"action": "refresh", "source": "lib", "wait": true}),
+                    json!({"action": "remove", "view": 3}),
+                    json!({"action": "refresh", "view": 3}),
+                ] {
+                    assert!(schema_accepts(schema, &accepted), "{origin} refused {accepted}");
+                }
+            }
+        }
+
         /// The published `app.library_edit` action schema (both live discovery and the committed
         /// contract snapshot) must reject `generate_courtyard` without `clearance_nm`, accept it
         /// with a valid `clearance_nm`, and not require `clearance_nm` for other operations.
@@ -4241,6 +4633,19 @@ mod live {
             assert_eq!(schema["properties"]["graphics"]["maxItems"], json!(pcbcraft_engine::sheet_graphics::MAX_GRAPHICS));
             let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
             assert!(select.check(&json!({"view":0,"items":{"symbols":[],"wires":[],"graphics":["graphic-1"]}})).is_ok());
+        }
+
+        /// The published selection schema lists buses and bus entries with the limits
+        /// `Selection::parse` enforces, so a client can select them for group edits.
+        #[test]
+        fn selection_schema_lists_buses() {
+            let schema = Kind::Selection.schema();
+            assert_eq!(schema["properties"]["buses"]["maxItems"], json!(pcbcraft_engine::buses::MAX_BUSES));
+            assert_eq!(schema["properties"]["bus_entries"]["maxItems"], json!(pcbcraft_engine::buses::MAX_ENTRIES));
+            let select = CATALOG.iter().find(|command| command.id == "view.select").unwrap();
+            let items = json!({"symbols":[],"wires":[],"buses":["bus-1"],"bus_entries":["bus-entry-2"]});
+            assert!(select.check(&json!({"view":0,"items":items})).is_ok());
+            assert!(pcbcraft_engine::selection::Selection::parse(&items).is_some());
         }
 
         /// Published library commands retain their nonnegative-integer inspection identifiers;

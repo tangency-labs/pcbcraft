@@ -156,9 +156,11 @@ pub(super) struct Validation {
     split_fragments: BTreeMap<String, Vec<usize>>,
     final_origins: Vec<Option<usize>>,
     final_displaced: Vec<bool>,
+    final_joint: Vec<bool>,
     collisions: Option<BTreeSet<String>>,
     direct_drag: bool,
     track_drag: bool,
+    remove_loops: bool,
     allow_clearance: bool,
     allow_overlap: bool,
     clearance_collisions: BTreeSet<String>,
@@ -272,9 +274,11 @@ impl Validation {
             final_geometry,
             final_origins: Vec::new(),
             final_displaced: Vec::new(),
+            final_joint: Vec::new(),
             collisions: None,
             direct_drag,
             track_drag,
+            remove_loops: params.get("remove_loops").and_then(Value::as_bool) == Some(true),
             allow_clearance,
             allow_overlap,
             clearance_collisions: BTreeSet::new(),
@@ -439,7 +443,15 @@ impl Validation {
                 }
                 let moved_via = (object.kind == ObjectKind::Via && self.final_displaced[index])
                     || (other.kind == ObjectKind::Via && self.final_displaced[decision.second]);
-                let retained_only = moved_via || !self.merge_same_net && (self.final_displaced[index] || self.final_displaced[decision.second]);
+                let non_joint_displaced = (self.final_displaced[index] && !self.final_joint[index])
+                    || (self.final_displaced[decision.second] && !self.final_joint[decision.second]);
+                let drag_loop_merge = !self.drag_ends.is_empty()
+                    && self.remove_loops
+                    && !self.allow_overlap
+                    && (self.final_joint[index] || self.final_joint[decision.second])
+                    && !non_joint_displaced;
+                let retained_only =
+                    moved_via || !(self.merge_same_net || drag_loop_merge) && (self.final_displaced[index] || self.final_displaced[decision.second]);
                 let explicit_landing =
                     self.route_landing.into_iter().chain(self.origin.filter(|_| self.route_landing.is_some())).any(|(at, layer, _)| {
                         let point = PadContour::capsule(at, at, 0.);
@@ -648,19 +660,7 @@ impl Validation {
             );
         }
         let Some(chains) = &self.chains else { return false };
-        if chains.same_run(old_a, old_b) {
-            return true;
-        }
-        if !chains.contact(old_a, old_b) {
-            return false;
-        }
-        let (original_a, original_b) = (&source.objects()[old_a].contour, &source.objects()[old_b].contour);
-        if !original_a.touches(original_b) {
-            return false;
-        }
-        (within_source(shape_a, original_a) && within_source(shape_b, original_b))
-            || (within_contact(shape_a, shape_b, original_a, original_b, clearance)
-                && within_contact(shape_b, shape_a, original_b, original_a, clearance))
+        keeps_local_contact(chains, source.objects(), old_a, old_b, shape_a, shape_b, clearance)
     }
 
     /// Nearby portions of a retained source corner may still overlap at a
@@ -783,6 +783,8 @@ impl Validation {
                 None => source_positions.get(item),
             };
             self.final_displaced.push(id.is_some_and(|id| self.origins.contains_key(&id) || self.joints.contains(&id)));
+            self.final_joint
+                .push(id.is_some_and(|id| self.joints.contains(&id) || self.origins.get(&id).is_some_and(|origin| self.joints.contains(origin))));
             if let Some(index) = inherited {
                 let original = &source.objects()[index];
                 self.final_origins.push(Some(index));
@@ -796,6 +798,36 @@ impl Validation {
         }
         source.with_objects(items)
     }
+}
+
+/// Placement's rule for displaced copper that ends within clearance of other copper while
+/// same-net merging is off. `old_a` and `old_b` index the source `objects`; the shapes are their
+/// final contours. Members of one source run pass here because the whole stroke is validated
+/// separately. Copper of another run passes only when the two source objects touched and both
+/// final shapes stay on their sources or depart locally from that original contact. The shove
+/// planner asks the same question before it accepts a displacement.
+pub(crate) fn keeps_local_contact(
+    chains: &super::chains::Chains,
+    objects: &[Object],
+    old_a: usize,
+    old_b: usize,
+    shape_a: &PadContour,
+    shape_b: &PadContour,
+    clearance: f64,
+) -> bool {
+    if chains.same_run(old_a, old_b) {
+        return true;
+    }
+    if !chains.contact(old_a, old_b) {
+        return false;
+    }
+    let (original_a, original_b) = (&objects[old_a].contour, &objects[old_b].contour);
+    if !original_a.touches(original_b) {
+        return false;
+    }
+    (within_source(shape_a, original_a) && within_source(shape_b, original_b))
+        || (within_contact(shape_a, shape_b, original_a, original_b, clearance)
+            && within_contact(shape_b, shape_a, original_b, original_a, clearance))
 }
 
 /// Returning track fragments can clear an unchanged land together while they
