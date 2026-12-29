@@ -588,7 +588,9 @@ visual/caption hold before capturing the next milestone.
 
 A target is either `{"handle":"NAME"}` or `{"x":400,"y":300}`. Coordinates
 and wheel deltas use window-local logical points, independent of desktop origin
-and physical capture resolution. Points must lie inside the addressed window;
+and physical capture resolution. `ui.scroll` is delivered as a mouse wheel, so
+it follows the **Scrolling** navigation setting and never the two-finger
+trackpad-pan setting. Points must lie inside the addressed window;
 wheel deltas are bounded to ±10,000 points per axis. Buttons are `left`, `right`
 or `middle`. Modifier flags are `ctrl`, `shift`, `alt` and `command`; `command`
 means the platform shortcut modifier. Key names include `W`, `Escape`, `Enter`,
