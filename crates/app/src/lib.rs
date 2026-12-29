@@ -2034,11 +2034,12 @@ impl PcbApp {
         self.open_assistant_settings_with_ctx(&egui::Context::default(), request);
     }
 
-    /// A popped-out Assistant bypasses the displaced dialog's close handler. Retire any remap
-    /// review or Detach Branch mark and repaint affected editors through the host context.
+    /// A popped-out Assistant bypasses the displaced dialog's close handler. Retire any remap or
+    /// board setup review or Detach Branch mark and repaint affected editors through the host context.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_assistant_settings_with_ctx(&mut self, ctx: &egui::Context, request: assistant::SettingsRequest) {
         self.dismiss_library_pin_remap();
+        self.dismiss_board_setup();
         self.dismiss_detach_branch(ctx);
         match request {
             assistant::SettingsRequest::Settings => self.open_preferences_with(preferences::PreferencesWindow::at_ai),

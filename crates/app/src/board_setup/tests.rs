@@ -1135,6 +1135,116 @@ fn ipc2581_native_host_close_cancels_only_its_own_review() {
     }
 }
 
+/// Closing the sole native window on a dirty project or unsaved library, or displacing Board setup
+/// from a popped-out Assistant, revokes only that form's preview token and leaves the board intact.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn ipc2581_sole_host_close_and_assistant_settings_cancel_only_own_review() {
+    for (library_unsaved, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut h, xml) = exportable_ipc_harness(1200.);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        if library_unsaved {
+            let record = pcbcraft_engine::part_authoring::Record::new_part(None).unwrap();
+            h.state_mut().library_editors.open_part(record, false, None).unwrap();
+        }
+        click(&mut h, "Board setup");
+        page(&mut h, "Profiles");
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        let ctx = h.ctx.clone();
+        let revision = h.state().session.revision();
+        let original = h.state().session.board_setup_preview().unwrap().plan_token;
+        if replace {
+            let params = json!({"setup": h.state().session.project().unwrap().board_setup().unwrap(), "expected_revision": revision});
+            h.state_mut().session.execute(pcbcraft_engine::PREVIEW_BOARD_SETUP, &params).unwrap();
+        }
+        let current = h.state().session.board_setup_preview().unwrap().plan_token;
+        assert_eq!(original != current, replace);
+        assert_eq!(h.state().views.hosts.len(), 1);
+        assert!(h.state().files.dirty(&h.state().session));
+        h.state_mut().close_editor_host(crate::editor_layout::HostId::ROOT, &ctx);
+        if library_unsaved {
+            assert!(matches!(h.state().dialog, Dialog::LibraryClose(None)));
+        } else {
+            assert!(matches!(h.state().dialog, Dialog::SaveChanges(crate::unsaved::Then::Close)));
+        }
+        assert_eq!(h.state().session.board_setup_preview().map(|p| p.plan_token), replace.then_some(current));
+        h.run();
+        click(&mut h, "Cancel");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert!(!h.state().close_allowed);
+        assert_eq!(h.state().session.board_setup_preview().map(|p| p.plan_token), replace.then_some(current));
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+
+    for (add, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut h, xml) = exportable_ipc_harness(1200.);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        click(&mut h, "Board setup");
+        page(&mut h, "Profiles");
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        let revision = h.state().session.revision();
+        let original = h.state().session.board_setup_preview().unwrap().plan_token;
+        if replace {
+            let params = json!({"setup": h.state().session.project().unwrap().board_setup().unwrap(), "expected_revision": revision});
+            h.state_mut().session.execute(pcbcraft_engine::PREVIEW_BOARD_SETUP, &params).unwrap();
+        }
+        let current = h.state().session.board_setup_preview().unwrap().plan_token;
+        assert_eq!(original != current, replace);
+        h.state_mut().open_assistant_settings(if add {
+            crate::assistant::SettingsRequest::Add(Box::default())
+        } else {
+            crate::assistant::SettingsRequest::Settings
+        });
+        assert!(if add { matches!(h.state().dialog, Dialog::Agent { .. }) } else { matches!(h.state().dialog, Dialog::Preferences(_)) });
+        assert_eq!(h.state().session.board_setup_preview().map(|p| p.plan_token), replace.then_some(current));
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
+/// Save-changes prompts from `unless_unsaved` and `finish_waiting` displace Board setup and revoke
+/// only that form's preview token, even after Cancel leaves the project unchanged.
+#[test]
+fn ipc2581_unsaved_prompts_cancel_only_own_review() {
+    use crate::unsaved::{Then, Waiting};
+
+    for (deferred, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (mut h, xml) = exportable_ipc_harness(1200.);
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        click(&mut h, "Board setup");
+        page(&mut h, "Profiles");
+        h.state_mut().deliver_ipc2581_import_for_test(xml);
+        h.run();
+        let ctx = h.ctx.clone();
+        let revision = h.state().session.revision();
+        let original = h.state().session.board_setup_preview().unwrap().plan_token;
+        if replace {
+            let params = json!({"setup": h.state().session.project().unwrap().board_setup().unwrap(), "expected_revision": revision});
+            h.state_mut().session.execute(pcbcraft_engine::PREVIEW_BOARD_SETUP, &params).unwrap();
+        }
+        let current = h.state().session.board_setup_preview().unwrap().plan_token;
+        assert_eq!(original != current, replace);
+        if deferred {
+            h.state_mut().waiting = Some(Waiting::ToDecide(Then::Close));
+            h.state_mut().finish_waiting(&ctx);
+            assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::Close)));
+        } else {
+            h.state_mut().unless_unsaved(Then::New, &ctx);
+            assert!(matches!(h.state().dialog, Dialog::SaveChanges(Then::New)));
+        }
+        assert_eq!(h.state().session.board_setup_preview().map(|p| p.plan_token), replace.then_some(current));
+        h.run();
+        click(&mut h, "Cancel");
+        assert!(matches!(h.state().dialog, Dialog::None));
+        assert_eq!(h.state().session.board_setup_preview().map(|p| p.plan_token), replace.then_some(current));
+        assert_eq!(h.state().session.revision(), revision);
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A failed refresh must not turn an imported draft into an ordinary edit. Recover with a fresh
 /// review of the corrected physical setup and silkscreen, without allowing import to erase edits.
 #[test]

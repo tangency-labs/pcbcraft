@@ -432,6 +432,16 @@ impl PcbApp {
         }
     }
 
+    /// Displacing an open Board setup dialog retires only its staged IPC-2581 preview token,
+    /// never a replacement review created by another caller.
+    pub(crate) fn dismiss_board_setup(&mut self) {
+        if matches!(self.dialog, Dialog::BoardSetup(_))
+            && let Dialog::BoardSetup(mut edit) = std::mem::replace(&mut self.dialog, Dialog::None)
+        {
+            self.cancel_ipc_preview(&mut edit);
+        }
+    }
+
     /// Name defaults dropped by the desktop reference draft, without relying on the new catalog
     /// to name layers which no longer exist there.
     #[cfg(not(target_arch = "wasm32"))]
