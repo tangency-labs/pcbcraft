@@ -3020,10 +3020,10 @@ impl PcbApp {
     /// D opens a component's saved datasheet
     /// through the host without publishing an engineering edit.
     fn canvas(&mut self, ui: &mut Ui) {
-        let snapshot = self.views.active.snapshot(&self.session);
-        let sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
+        let mut snapshot = self.views.active.snapshot(&self.session);
+        let mut sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
         let label = if self.views.is_split() { format!("Schematic canvas {}", self.views.active.id().0 + 1) } else { "Schematic canvas".to_owned() };
-        let source = self.views.active.input(&self.session);
+        let mut source = self.views.active.input(&self.session);
         // Web wheel events reach the canvas before it gains keyboard focus. Native windows
         // still require OS focus so an inactive host cannot act on canvas input.
         let navigation_enabled = ui.is_enabled()
@@ -3049,7 +3049,14 @@ impl PcbApp {
                         self.pointer_next = Some(point);
                     }
                     // Arrow travel reaches a move in progress before the canvas reads its tool.
+                    // An idle nudge edits the project, so this frame draws and reads the result.
+                    let revision = self.session.revision();
                     self.schematic_nudge(ui, input_enabled);
+                    if self.session.revision() != revision {
+                        snapshot = self.views.active.snapshot(&self.session);
+                        sources = snapshot.as_deref().map(|project| self.views.active.source_labels(project)).unwrap_or_default();
+                        source = self.views.active.input(&self.session);
+                    }
                     let editing = std::mem::take(&mut self.views.active.schematic.edit_requested);
                     if editing && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.filters.symbols {
                         let rect = ui.available_rect_before_wrap();

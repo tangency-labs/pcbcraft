@@ -211,3 +211,55 @@ fn arrows_shift_a_net_label_picked_up_with_m() {
     assert!(h.state().views.active.schematic.tool.is_none());
     assert_eq!(h.state().session.project().unwrap().net_labels()[0].at, shifted(target, -step, 0));
 }
+
+/// Where the last frame drew a schematic text.
+fn drawn_text(h: &Harness<'_, PcbApp>, wanted: &str) -> Vec<egui::Pos2> {
+    fn walk(shape: &egui::Shape, wanted: &str, out: &mut Vec<egui::Pos2>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, wanted, out)),
+            egui::Shape::Text(text) if text.galley.job.text == wanted => out.push(text.pos),
+            _ => {}
+        }
+    }
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let mut out = Vec::new();
+    h.output().shapes.iter().filter(|item| canvas.intersects(item.clip_rect)).for_each(|item| walk(&item.shape, wanted, &mut out));
+    out
+}
+
+/// The frame that takes the arrow already draws the moved symbol, not the one before it.
+#[test]
+fn the_nudging_frame_draws_the_new_position() {
+    let mut h = wired_editor();
+    let project = h.state().session.snapshot().unwrap();
+    let (symbol, name) = (project.symbols()[0].id(), project.reference(&project.symbols()[0]));
+    h.state_mut().select(Selection::one_symbol(symbol));
+    hover_canvas(&mut h);
+    let before = drawn_text(&h, &name);
+    assert!(!before.is_empty());
+    let revision = h.state().session.revision();
+    h.key_down(Key::ArrowDown);
+    h.step();
+    assert_eq!(h.state().session.revision(), revision + 1);
+    let first = drawn_text(&h, &name);
+    h.run();
+    assert_ne!(first, before);
+    assert_eq!(first, drawn_text(&h, &name));
+}
+
+/// While a duplicate follows the pointer, the arrows leave the copied original where it is.
+#[test]
+fn arrows_leave_the_selection_alone_during_a_duplicate_preview() {
+    let mut h = wired_editor();
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    h.state_mut().select(Selection::one_symbol(symbol));
+    hover_canvas(&mut h);
+    h.state_mut().duplicate_schematic_clipboard();
+    h.run();
+    assert!(h.state().views.active.schematic.clipboard.active());
+    let before = h.state().session.snapshot().unwrap();
+    h.key_press(Key::ArrowRight);
+    h.run();
+    assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    assert!(h.state().views.active.schematic.clipboard.active());
+}

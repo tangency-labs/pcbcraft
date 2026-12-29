@@ -38,15 +38,16 @@ impl PcbApp {
     /// repeats included, and keeps the travel until a click places it or Escape cancels it.
     /// Without a tool, the selection moves through `schematic.move_items` with its contacts kept,
     /// as Grab keeps them; a refusal shows its reason (offering the net-join review M offers)
-    /// and ends the burst. Successive repeats
-    /// of the held key extend one undo step. Other tools, a selected wire segment, an empty
-    /// selection and a clicked sheet, hierarchical label or sheet pin leave the arrows alone. Releases always pass through.
+    /// and ends the burst. Successive repeats of the held key extend one undo step. Other tools,
+    /// a paste or duplicate preview, a selected wire segment, an empty selection and a clicked
+    /// sheet, hierarchical label or sheet pin leave the arrows alone. Releases always pass through.
     pub(super) fn schematic_nudge(&mut self, ui: &Ui, input_enabled: bool) {
         let rect = ui.available_rect_before_wrap();
         let eligible = input_enabled
             && ui.rect_contains_pointer(rect)
             && !ui.ctx().egui_wants_keyboard_input()
             && self.views.active.schematic.text_edit.is_none()
+            && !self.views.active.schematic.clipboard.active()
             && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(false))));
         if !eligible {
             self.views.active.schematic.nudge = State::default();
