@@ -11,7 +11,7 @@
 //! are not flooded with false positives. Only wired or named nets qualify; bare shared contacts
 //! stay with `no_connect`. [`super::multiply_driven`] checks contention separately.
 
-use super::waivers::Screen;
+use super::{missing_pull::is_resistor_definition, waivers::Screen};
 use crate::{PartInstance, Project, schematic::ElectricalType};
 use serde::Serialize;
 use std::{cell::OnceCell, collections::BTreeSet};
@@ -67,15 +67,15 @@ pub struct Report {
     pub truncated: bool,
 }
 
-/// Whether a part is a fitted resistor: two passive pins, the reference prefix `R` and not marked
-/// do-not-populate. Other two-pin parts don't hold an input at a level: a capacitor blocks DC and
-/// a switch can be open.
+/// Whether a part is a fitted resistor: two passive pins, a definition [`super::missing_pull`]
+/// recognises as a resistor, and not marked do-not-populate. Other two-pin parts don't hold an
+/// input at a level: a capacitor blocks DC and a switch can be open. A reference prefix is no proof.
 fn is_fitted_resistor(project: &Project, part: &PartInstance) -> bool {
     let pins = part.definition.pins();
-    part.definition.reference_prefix() == "R"
-        && pins.len() == 2
-        && pins.iter().all(|pin| project.effective_pin(part, pin).1 == ElectricalType::Passive)
+    pins.len() == 2
         && !part.metadata.attributes.do_not_populate
+        && pins.iter().all(|pin| project.effective_pin(part, pin).1 == ElectricalType::Passive)
+        && is_resistor_definition(&part.definition)
 }
 
 /// The ordinals of the fitted resistors with an end on a net that a driving pin or a power symbol holds.
