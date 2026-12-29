@@ -898,7 +898,7 @@ fn retrace_largest_fit_refreshes_stale_cap_stop_when_recovery_hits_new_blocker()
                 id: d,
                 layer,
                 width_nm: 500_000,
-                start: Point { x_nm: 29_900_000, y_nm: 10_619_500 },
+                start: Point { x_nm: 29_900_000, y_nm: 10_619_900 },
                 end: Point { x_nm: 29_900_000, y_nm: 12 * MM },
                 locked: false,
             });

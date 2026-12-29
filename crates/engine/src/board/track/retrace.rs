@@ -1971,9 +1971,9 @@ async fn recover_growth(
             trial = (fits + (fails - fits) / 2).max(target.minimum);
         }
         if fits > row.width_nm {
+            rows[i].install(overlay, fits)?;
             let widths = stop_is_design.then(|| rows.iter().map(|row| row.width_nm).collect());
             let row = &mut rows[i];
-            row.install(overlay, fits)?;
             if row.fixed.is_some() {
                 row.fixed = None;
                 holds[i] = Hold::Recovered;
