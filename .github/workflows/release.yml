@@ -76,7 +76,7 @@ jobs:
             jobs: '6'
     env:
       CARGO_INCREMENTAL: '0'
-      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.jobs || '2' }}
+      CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.jobs || (matrix.platform == 'macos' && vars.CI_BUILD_JOBS_MACOS) || '2' }}
       CI_MODE: full
     steps:
       - name: Use Git for Windows checkout line endings
@@ -132,8 +132,10 @@ jobs:
         run: python -X utf8 -B scripts/ci/windows.py --artifacts ci-artifacts
       - name: Limit test concurrency on Intel Macs
         if: matrix.platform == 'macos' && runner.arch == 'X64'
+        env:
+          MAC_TEST_THREADS: ${{ runner.environment == 'self-hosted' && vars.CI_TEST_THREADS_MACOS || '2' }}
         run: |
-          echo 'RUST_TEST_THREADS=2' >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=$MAC_TEST_THREADS" >> "$GITHUB_ENV"
           echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Full macOS workspace tests
         if: matrix.platform == 'macos'

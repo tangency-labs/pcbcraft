@@ -74,10 +74,11 @@ jobs:
           args=()
           if [[ "$RUNNER_OS" == macOS ]]; then
             rustup target add aarch64-apple-darwin x86_64-apple-darwin
-            args+=(--target aarch64-apple-darwin --target x86_64-apple-darwin --jobs 2)
+            args+=(--target aarch64-apple-darwin --target x86_64-apple-darwin --jobs "$MAC_BUILD_JOBS")
           fi
           cargo build --locked --release -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle "${args[@]}"
         env:
+          MAC_BUILD_JOBS: ${{ runner.environment == 'self-hosted' && vars.CI_BUILD_JOBS_MACOS || '2' }}
           MACOSX_DEPLOYMENT_TARGET: '11.0'
           PCBCRAFT_PACKAGED_BUILD: "1"
           PCBCRAFT_BUILD_SHA: ${{ inputs.ref || github.sha }}
