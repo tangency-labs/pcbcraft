@@ -214,6 +214,7 @@ fn arrows_shift_a_net_label_picked_up_with_m() {
 
 /// Where the last frame drew a schematic text.
 fn drawn_text(h: &Harness<'_, PcbApp>, wanted: &str) -> Vec<egui::Pos2> {
+    /// Collect the positions of matching texts, also inside nested shape lists; other shapes are skipped.
     fn walk(shape: &egui::Shape, wanted: &str, out: &mut Vec<egui::Pos2>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| walk(shape, wanted, out)),
@@ -243,6 +244,7 @@ fn the_nudging_frame_draws_the_new_position() {
     assert_eq!(h.state().session.revision(), revision + 1);
     let first = drawn_text(&h, &name);
     h.run();
+    assert_eq!(first.len(), before.len(), "the nudging frame still draws the symbol");
     assert_ne!(first, before);
     assert_eq!(first, drawn_text(&h, &name));
 }
