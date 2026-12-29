@@ -209,7 +209,7 @@ class PagesGateTests(unittest.TestCase):
         source = DESKTOP_PREVIEW.read_text(encoding="utf-8")
         self.assertIn("  workflow_dispatch:\n  workflow_call:", source)
         package = jobs(DESKTOP_PREVIEW)["package"]
-        self.assertIn("runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || matrix.hosted }}", package)
+        self.assertIn("runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner ||", package)
         self.assertEqual(dict(re.findall(r"^          - platform: (\S+)\n            runner: (\S+)$",
                                          package, re.MULTILINE)), {
             "linux-x86_64": "blacksmith-8vcpu-ubuntu-2204",

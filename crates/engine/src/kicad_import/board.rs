@@ -283,6 +283,57 @@ fn resolve_models(
     models
 }
 
+/// Decide whether a round non-plated hole needs the dropped-mask-opening note.
+///
+/// The source opening is the pad's written outline grown by the signed resolved mask margin. It
+/// needs a note only when that opening does not fit inside the drill circle; see
+/// [`mask_opening_fits_round_hole`] for how each pad shape is measured. When the copper path has
+/// already reported the dropped margin, the note is kept only if the written pad alone does not fit
+/// either, so the same margin is not named twice.
+fn round_hole_mask_note_needed(pad: &source::Pad, drill_nm: i64, mask_margin_nm: i64, margin_reported: bool) -> bool {
+    let opening_wider = !mask_opening_fits_round_hole(pad, drill_nm, mask_margin_nm);
+    let pad_wider = !mask_opening_fits_round_hole(pad, drill_nm, 0);
+    opening_wider && (!margin_reported || pad_wider)
+}
+
+/// Whether the pad's outline, grown by `margin_nm` on every side, lies inside a centred round
+/// drill of `drill_nm`.
+///
+/// A margin that closes the opening on either axis fits. A circle fits when its grown diameter
+/// does not exceed the drill and an oval when its grown length does not. Rectangles and rounded
+/// rectangles fit when the farthest point of a grown corner, its corner circle's centre distance
+/// plus its radius, is within the drill radius; the corner radius is the shorter side times the
+/// written rounding ratio, grown by the margin and never negative. Chamfered and trapezoid pads are
+/// measured by their bounding box, a trapezoid's widened by its written delta. Custom outlines and
+/// other altered pads can reach past their anchor size and are never assumed to fit. A rounded
+/// rectangle without a readable ratio is measured as a plain rectangle. Half a nanometre absorbs
+/// floating-point rounding at the exact boundary.
+fn mask_opening_fits_round_hole(pad: &source::Pad, drill_nm: i64, margin_nm: i64) -> bool {
+    let unmeasured = pad.shape == "custom" || pad.custom.is_some() || (pad.altered_shape && pad.straight_corners.is_none());
+    if unmeasured {
+        return false;
+    }
+    let extra_nm = match pad.straight_corners {
+        Some(source::StraightCorners::Trapezoid { delta_nm: [dx, dy] }) => dx.saturating_abs().max(dy.saturating_abs()) as f64,
+        _ => 0.,
+    };
+    let margin = margin_nm as f64;
+    let [width, height] = pad.size_nm.map(|size| size as f64 + extra_nm + 2. * margin);
+    if width <= 0. || height <= 0. {
+        return true;
+    }
+    let shorter = width.min(height);
+    let written_radius = |ratio: f64| (pad.size_nm[0].min(pad.size_nm[1]) as f64 * ratio.clamp(0., 0.5) + margin).clamp(0., shorter / 2.);
+    let corner_radius = match (pad.shape.as_str(), pad.straight_corners) {
+        (_, Some(_)) => 0.,
+        ("circle" | "oval", None) => shorter / 2.,
+        ("roundrect", None) => pad.roundrect_ratio.filter(|ratio| ratio.is_finite()).map_or(0., written_radius),
+        _ => 0.,
+    };
+    let centre = (width / 2. - corner_radius).hypot(height / 2. - corner_radius);
+    centre + corner_radius <= drill_nm as f64 / 2. + 0.5
+}
+
 /// Convert geometry once in any [`Pairing`]. Only paired imports consult schematic terminals;
 /// with [`Pairing::PartsUnknown`] every footprint is checked as if board-only, except that a
 /// pad's net and a footprint's ownership aren't compared with any part, and the checks that need
@@ -306,7 +357,8 @@ fn resolve_models(
 /// IDs also follow the layer stack ([`setup_seed`]); records without a KiCad UUID follow their
 /// kind and content ([`record_ids::RecordIds`]); saved nets follow their own pad; and the
 /// footprint library pin follows the converted definitions and model bytes ([`pin_definitions`]).
-/// Any other ID falls back to a stream seeded by the whole source.
+/// Net class IDs follow the project ID and the class name. Any other ID falls back to a stream
+/// seeded by the whole source.
 /// `resolve_model` is called once per distinct path, in source order.
 ///
 /// A footprint's printed silkscreen reference keeps its source position on the board. A visible
@@ -570,6 +622,9 @@ fn convert(
                     if non_plated_slot && clearances.has_mask_margin() && pad.layers.iter().any(|layer| layer.ends_with(".Mask")) {
                         return Err(pad_error("a solder-mask margin on a non-plated slot cannot be preserved"));
                     }
+                    let masked = pad.layers.iter().any(|layer| layer.ends_with(".Mask"));
+                    // Copper pads report a dropped mask margin below; the round-hole note must not repeat it.
+                    let mask_margin_reported = (pad.kind == PadKind::NonPlated || pad.padstack.is_some()) && masked && clearances.has_mask_margin();
                     if pad.kind == PadKind::NonPlated || pad.padstack.is_some() {
                         if clearances.affects(&pad.layers) {
                             let reference: String = footprint.reference.chars().take(64).collect();
@@ -615,6 +670,21 @@ fn convert(
                         } else {
                             if !machining.is_empty() {
                                 imported.report.note("post-machined non-plated holes retained; clearance and fabrication require machining support");
+                            }
+                            // A round hole keeps no mask opening of its own, so one wider than the
+                            // drill would be printed over without notice.
+                            let mask_margin_nm = process::Clearances::resolve(
+                                source.version,
+                                source.process_clearances,
+                                footprint.process_clearances,
+                                pad.process_clearances,
+                            )
+                            .mask_margin_nm();
+                            if masked && round_hole_mask_note_needed(pad, drill.size_nm[0], mask_margin_nm, mask_margin_reported) {
+                                imported.report.note(&format!(
+                                    "footprint {:?}, pad record {}: mask opening wider than its round non-plated hole was left out",
+                                    footprint.reference, pad.record
+                                ));
                             }
                             definition.non_plated_holes.push(CircularNpth {
                                 center: anchor,
@@ -1052,6 +1122,20 @@ fn convert(
             0
         }
     };
+    // Before the zones, whose refill is compared with KiCad's and keeps each class's clearance.
+    if let Some(settings) = settings
+        && refusals.is_empty()
+        && !parts_unknown
+    {
+        let nets: BTreeMap<_, _> = source_nets
+            .iter()
+            .filter_map(|(net, terminals)| match net {
+                SourceNet::Name(name) => Some((*name, terminal_anchor(&project, terminals.first()?)?)),
+                SourceNet::Code(_) => None,
+            })
+            .collect();
+        super::net_classes::import(&mut project, settings, Some(&nets), &mut imported.report)?;
+    }
     if standalone {
         imported.report.add("standalone copper zones left out; tracks, arcs, vias and pad assignments retained", source.zones.len());
     } else if refusals.is_empty() && !parts_unknown {
@@ -5070,6 +5154,72 @@ mod tests {
             (pad "" smd circle (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask")))
         (footprint "Original:Logo" (attr board_only) (layer "B.Cu") (at 35 25) (property "Reference" "LOGO1")
             (fp_line (start 0 0) (end 1 2) (stroke (width 0.12) (type solid)) (layer "B.SilkS"))))"#;
+
+    /// A round non-plated hole keeps no mask opening of its own: an opening wider than the drill
+    /// is named in the report, while one the drill removes anyway is not.
+    #[test]
+    fn a_mask_opening_wider_than_a_round_hole_is_reported() {
+        let note = |source: &str| {
+            let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), source).unwrap();
+            imported.report.notes().any(|(note, _)| note.contains("mask opening wider than its round non-plated hole"))
+        };
+        assert!(!note(MECHANICAL_BOARD));
+        assert!(note(&MECHANICAL_BOARD.replace("(size 2 2) (drill 2)", "(size 3 3) (drill 2)")));
+        assert!(!note(&MECHANICAL_BOARD.replace("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", "(size 3 3) (drill 2) (layers \"*.Cu\")")));
+    }
+
+    /// Count the wider-mask and dropped-clearance notes after replacing the mounting hole's pad
+    /// size, drill and layers.
+    fn round_hole_mask_notes(hole: &str) -> (usize, usize) {
+        let source = MECHANICAL_BOARD.replace("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", hole);
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), &source).unwrap();
+        let count = |text: &str| imported.report.notes().filter(|(note, _)| note.contains(text)).count();
+        (count("mask opening wider than its round non-plated hole"), count("mask or paste clearance on a non-plated hole left out"))
+    }
+
+    /// Without copper, a positive pad mask margin still widens the dropped opening past the drill.
+    #[test]
+    fn a_copperless_round_hole_with_a_positive_mask_margin_is_reported() {
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Mask\") (solder_mask_margin 0.1)"), (1, 0));
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Mask\")"), (0, 0));
+    }
+
+    /// A negative mask margin that shrinks a wider pad back to the drill leaves nothing to report.
+    #[test]
+    fn a_negative_mask_margin_that_shrinks_the_opening_to_the_drill_is_not_reported() {
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Mask\") (solder_mask_margin -0.5)"), (0, 0));
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin -0.5)"), (0, 1));
+    }
+
+    /// With copper, the clearance note already names a dropped margin, so it is not repeated.
+    #[test]
+    fn a_copper_round_hole_reports_its_dropped_mask_margin_once() {
+        assert_eq!(round_hole_mask_notes("(size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (0, 1));
+        assert_eq!(round_hole_mask_notes("(size 3 3) (drill 2) (layers \"*.Cu\" \"*.Mask\") (solder_mask_margin 0.1)"), (1, 1));
+    }
+
+    /// Count the wider-mask notes after replacing the mounting hole's shape, size, drill and layers.
+    fn shaped_round_hole_mask_notes(hole: &str) -> usize {
+        let source = MECHANICAL_BOARD.replace("circle (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")", hole);
+        let imported = import(super::super::import(MECHANICAL_SCHEMATIC, "Mounting").unwrap(), &source).unwrap();
+        imported.report.notes().filter(|(note, _)| note.contains("mask opening wider than its round non-plated hole")).count()
+    }
+
+    /// A square opening as wide as the drill reaches past it at the corners, while a circle does not.
+    #[test]
+    fn a_rectangular_mask_opening_as_wide_as_a_round_hole_is_reported() {
+        assert_eq!(shaped_round_hole_mask_notes("rect (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 1);
+        assert_eq!(shaped_round_hole_mask_notes("circle (at -2 1 90) (size 2 2) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 0);
+    }
+
+    /// Corner rounding that keeps the opening inside the drill leaves nothing to report, though the
+    /// same square with sharp corners would reach past it.
+    #[test]
+    fn a_rounded_rectangle_mask_opening_inside_a_round_hole_is_not_reported() {
+        let rounded = "roundrect (at -2 1 90) (size 1.6 1.6) (drill 2) (roundrect_rratio 0.25) (layers \"*.Cu\" \"*.Mask\")";
+        assert_eq!(shaped_round_hole_mask_notes(rounded), 0);
+        assert_eq!(shaped_round_hole_mask_notes("rect (at -2 1 90) (size 1.6 1.6) (drill 2) (layers \"*.Cu\" \"*.Mask\")"), 1);
+    }
 
     /// Preserve two independent user layers, private text, solid fills and an ordinary footprint arc.
     #[test]

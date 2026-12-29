@@ -144,6 +144,7 @@ mod path_edit;
 #[cfg(feature = "performance-harness")]
 pub mod performance;
 mod placement_filters;
+mod power_tree;
 mod precision;
 mod preferences;
 mod project_browser;
@@ -185,6 +186,7 @@ mod status_text;
 mod theme_import;
 #[cfg(not(target_arch = "wasm32"))]
 mod ui_automation;
+mod unit_swap;
 mod unsaved;
 mod window_commands;
 mod wire_cleanup;
@@ -467,6 +469,7 @@ enum Dialog {
     ReplaceText(Box<replace_text::Edit>),
     /// Labels for the pins of one symbol, reviewed before they are added.
     LabelPins(Box<label_pins::Edit>),
+    UnitSwap(Box<unit_swap::Edit>),
     NetLabel(Box<net_labels::Edit>),
     Text(Box<sheet_text::Edit>),
     /// Chooses and pins a package independently of board placement.
@@ -620,6 +623,8 @@ pub struct PcbApp {
     library_checks: library_workspace::checks::Checks,
     library_inventory: std::cell::RefCell<library_workspace::project::Cache>,
     manufacturing_files: manufacturing::Files,
+    /// The package read that Home's Gerber Viewer started, until its result has been applied.
+    home_package: Option<manufacturing::HomePackage>,
     manufacturing_checks: manufacturing::Checks,
     render_worker: render_workspace::Worker,
     /// The 3D workspace's latest model state check, shared by its views.
@@ -692,6 +697,7 @@ pub struct PcbApp {
     fabrication_run: Option<fabrication_check::Run>,
     net_inspector: net_inspector::NetInspector,
     comments: comments::Comments,
+    power_tree: power_tree::View,
     parts: parts_browser::PartsBrowser,
     library_preferences: placement_filters::Settings,
     browser: project_browser::ProjectBrowser,
@@ -1613,6 +1619,7 @@ impl PcbApp {
                 }
             }
             SymbolAction::LabelPins => self.begin_label_pins(),
+            SymbolAction::SwapUnit => self.begin_unit_swap(),
             SymbolAction::AssignFootprint => {
                 let component = self
                     .views
@@ -1863,6 +1870,7 @@ impl PcbApp {
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),
                 Dialog::ReplaceText(edit) => self.views.owner(edit.source.view()),
                 Dialog::LabelPins(edit) => self.views.owner(edit.source.view()),
+                Dialog::UnitSwap(edit) => self.views.owner(edit.source.view()),
                 Dialog::ViewPreset(edit) => self.views.owner(edit.view),
                 _ => None,
             })
@@ -2783,6 +2791,15 @@ impl PcbApp {
                         }));
                     }
                     if self.views.active.board.tracks.pair.tool {
+                        if let Some(readout) = self.views.active.board.tracks.pair_readout(
+                            self.views.active.input(&self.session),
+                            self.views.active.board.active_layer.as_deref(),
+                            self.views.active.board.target,
+                            self.session.revision(),
+                            self.preferences.units,
+                        ) {
+                            ui.label(readout);
+                        }
                         ui.label(dim(self.views.active.board.tracks.pair.prompt(&self.keymap)));
                     }
                     if self.views.active.board.tracks.bundle.tool {
@@ -3181,7 +3198,6 @@ impl PcbApp {
                             self.views.active.schematic.selected_leg.as_ref(),
                             self.views.active.schematic.whole_wire_drag,
                             self.views.active.schematic.selected_hierarchy,
-                            self.views.active.schematic.selected_bus,
                             &highlight,
                             net.as_deref(),
                             &self.views.active.inspection,
@@ -3569,8 +3585,9 @@ impl PcbApp {
         }
     }
 
-    /// Select supported items on the focused sheet, respecting its category filters. No model
-    /// data or revision changes; cross-probe highlights never supply editing targets.
+    /// Select supported items on the focused sheet, buses and bus entries included, respecting
+    /// its category filters. No model data or revision changes; cross-probe highlights never
+    /// supply editing targets.
     fn select_all_schematic(&mut self) {
         let Some(project) = self.views.active.snapshot(&self.session) else { return };
         let mut selected = Selection {
@@ -3580,6 +3597,8 @@ impl PcbApp {
             no_connects: project.no_connect_appearances().map(|(target, _)| target).collect(),
             texts: project.texts().iter().map(|text| text.object_id()).collect(),
             graphics: project.graphics().iter().map(|graphic| graphic.object_id()).collect(),
+            buses: project.buses().iter().map(|bus| bus.object_id()).collect(),
+            bus_entries: project.bus_entries().iter().map(|entry| entry.object_id()).collect(),
         };
         self.views.active.filters.retain(&mut selected, Some(&project));
         self.select(selected);
@@ -4327,6 +4346,7 @@ impl PcbApp {
             Dialog::NetJoin(review) => self.net_join_dialog(ctx, review),
             Dialog::ReplaceText(edit) => self.replace_text_dialog(ctx, edit),
             Dialog::LabelPins(edit) => self.label_pins_dialog(ctx, edit),
+            Dialog::UnitSwap(edit) => self.unit_swap_dialog(ctx, edit),
             Dialog::NetLabel(edit) => self.net_label_dialog(ctx, *edit),
             Dialog::Text(edit) => self.text_dialog(ctx, *edit),
             Dialog::SaveChanges(then) => self.save_changes_dialog(ctx, then),
@@ -4813,6 +4833,9 @@ impl PcbApp {
             }
             self.repaint_editors(ctx);
         }
+        // After the project result: a project opened in this tick closes Home first, and the
+        // reason for a dropped package is not cleared with the old status.
+        self.finish_gerber_viewer(ctx);
         #[cfg(not(target_arch = "wasm32"))]
         self.clear_idle_import_loading();
         #[cfg(not(target_arch = "wasm32"))]
