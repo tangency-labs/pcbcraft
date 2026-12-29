@@ -2570,6 +2570,8 @@ mod live {
                 setting("selection_follow", "Which views pan to reveal another view's selection", Kind::Choice(FOLLOW)),
                 setting("scroll", "What the mouse wheel does on the canvas", Kind::Choice(SCROLL)),
                 setting("reverse_zoom", "Reverse the wheel's zoom direction", Kind::Bool),
+                setting("pan_reverse_x", "Reverse horizontal scroll panning", Kind::Bool),
+                setting("pan_reverse_y", "Reverse vertical scroll panning", Kind::Bool),
                 setting("zoom_speed_percent", "Wheel zoom speed", Kind::Integer { min: 50, max: 200, step: 10 }),
                 setting("zoom_around", "The point that stays still while zooming", Kind::Choice(ZOOM_AROUND)),
                 setting("middle_drag_zoom", "Make middle-button drag zoom instead of panning", Kind::Bool),
@@ -2848,6 +2850,8 @@ mod live {
             "selection_follow": follow_name(preferences.selection_follow),
             "scroll": match preferences.navigation.scroll { ScrollAction::Zoom => "zoom", ScrollAction::Pan => "pan" },
             "reverse_zoom": preferences.navigation.reverse_zoom,
+            "pan_reverse_x": preferences.navigation.pan_reverse_x,
+            "pan_reverse_y": preferences.navigation.pan_reverse_y,
             "zoom_speed_percent": preferences.navigation.zoom_speed_percent,
             "zoom_around": match preferences.navigation.zoom_around { ZoomAround::Pointer => "pointer", ZoomAround::Center => "center" },
             "middle_drag_zoom": preferences.navigation.middle_drag_zoom,
@@ -2972,6 +2976,12 @@ mod live {
         }
         if let Some(reverse) = params.get("reverse_zoom").and_then(Value::as_bool) {
             preferences.navigation.reverse_zoom = reverse;
+        }
+        if let Some(reverse) = params.get("pan_reverse_x").and_then(Value::as_bool) {
+            preferences.navigation.pan_reverse_x = reverse;
+        }
+        if let Some(reverse) = params.get("pan_reverse_y").and_then(Value::as_bool) {
+            preferences.navigation.pan_reverse_y = reverse;
         }
         if let Some(speed) = number("zoom_speed_percent").and_then(|n| u16::try_from(n).ok()) {
             preferences.navigation.zoom_speed_percent = speed;
@@ -5141,17 +5151,20 @@ mod live {
             let update = |preferences: &Preferences, params: &Value| updated_preferences(preferences.clone(), params).unwrap();
             let changed = update(
                 &Preferences::default(),
-                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
+                &json!({"theme": "light", "units": "mm", "selection_follow": "both", "scroll": "pan", "zoom_around": "center", "middle_drag_zoom": true, "right_drag_pan": true, "pan_reverse_x": true, "pan_reverse_y": true, "grid_opacity_percent": 40, "board_grid_style": "dots", "panel_style": "compact", "panel_placement": "focused_pane", "schematic_grid_outside_paper": false, "keep_wires_on_delete": false, "schematic_paper_background":"custom", "schematic_canvas_color_dark":"#202832", "schematic_canvas_color_light":"#F0F3F7", "schematic_paper_color_dark":"#303840", "schematic_paper_color_light":"#FFFDF0"}),
             );
             assert_eq!(changed.panel_style, PanelStyle::Compact);
             assert!(!changed.schematic_grid_outside_paper);
             assert!(!changed.keep_wires_on_delete);
             assert!(changed.navigation.middle_drag_zoom && changed.navigation.right_drag_pan);
+            assert!(changed.navigation.pan_reverse_x && changed.navigation.pan_reverse_y);
             let inspected = inspect_preferences(&changed);
             assert_eq!(inspected["panel_style"], "compact");
             assert_eq!(inspected["panel_placement"], "focused_pane");
             assert_eq!(inspected["middle_drag_zoom"], true);
             assert_eq!(inspected["right_drag_pan"], true);
+            assert_eq!(inspected["pan_reverse_x"], true);
+            assert_eq!(inspected["pan_reverse_y"], true);
             assert_eq!(inspected["schematic_grid_outside_paper"], false);
             assert_eq!(inspected["keep_wires_on_delete"], false);
             assert_eq!(inspected["auto_heal_wires"], true);

@@ -2208,6 +2208,15 @@ fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
         if navigation.scroll == ScrollAction::Pan {
             settings::hint(ui, "Hold Ctrl and scroll to zoom. Pinch zooms on a trackpad.");
         }
+        settings::row_with_keywords(ui, "Reverse horizontal pan direction", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Reverse horizontal pan direction", &mut navigation.pan_reverse_x);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_x");
+        });
+        settings::row_with_keywords(ui, "Reverse vertical pan direction", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Reverse vertical pan direction", &mut navigation.pan_reverse_y);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:pan_reverse_y");
+        });
+        settings::hint(ui, "Applies to scrolling that pans. On macOS the system's natural scrolling setting is applied first.");
         settings::row(ui, "Zoom direction", |ui| {
             settings::segmented(ui, &mut navigation.reverse_zoom, &[(false, "Normal"), (true, "Reversed")]);
         });
@@ -2541,6 +2550,20 @@ mod tests {
         adopt_outside_changes(&mut kept, &seen, &now);
         assert_eq!(kept.navigation.zoom_speed_percent, now.navigation.zoom_speed_percent);
         assert_eq!(kept.navigation.reverse_zoom, Preferences::default().navigation.reverse_zoom);
+    }
+
+    /// A pan reversal changed outside the window survives Cancel, while a window edit to
+    /// zoom speed beside it in the same Navigation group still goes back.
+    #[test]
+    fn cancel_adopts_a_pan_reversal_changed_outside_the_window() {
+        let mut kept = Preferences::default();
+        let mut seen = kept.clone();
+        seen.navigation.zoom_speed_percent += 10;
+        let mut now = seen.clone();
+        now.navigation.pan_reverse_x = !kept.navigation.pan_reverse_x;
+        adopt_outside_changes(&mut kept, &seen, &now);
+        assert_eq!(kept.navigation.pan_reverse_x, now.navigation.pan_reverse_x);
+        assert_eq!(kept.navigation.zoom_speed_percent, Preferences::default().navigation.zoom_speed_percent);
     }
 
     use super::*;

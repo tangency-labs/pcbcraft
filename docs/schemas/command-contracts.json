@@ -44502,8 +44502,8 @@
           }
         },
         "required": [
-          "action",
-          "view"
+          "view",
+          "action"
         ],
         "type": "object"
       },
@@ -44524,8 +44524,8 @@
           }
         },
         "required": [
-          "path",
-          "view"
+          "view",
+          "path"
         ],
         "type": "object"
       },
@@ -45194,8 +45194,8 @@
           }
         },
         "required": [
-          "path",
           "source",
+          "path",
           "symbols"
         ],
         "type": "object"
@@ -45741,8 +45741,8 @@
           }
         },
         "required": [
-          "path",
-          "view"
+          "view",
+          "path"
         ],
         "type": "object"
       },
@@ -46090,8 +46090,8 @@
           }
         },
         "required": [
-          "filename",
           "view",
+          "filename",
           "visible"
         ],
         "type": "object"
@@ -46188,6 +46188,12 @@
             "type": "boolean"
           },
           "middle_drag_zoom": {
+            "type": "boolean"
+          },
+          "pan_reverse_x": {
+            "type": "boolean"
+          },
+          "pan_reverse_y": {
             "type": "boolean"
           },
           "panel_placement": {
@@ -46403,8 +46409,8 @@
           }
         },
         "required": [
-          "board",
-          "view"
+          "view",
+          "board"
         ],
         "type": "object"
       },
@@ -46724,8 +46730,8 @@
           }
         },
         "required": [
-          "destination",
-          "id"
+          "id",
+          "destination"
         ],
         "type": "object"
       },
