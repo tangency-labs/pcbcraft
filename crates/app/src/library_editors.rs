@@ -1575,6 +1575,19 @@ impl PcbApp {
                 self.begin_project_close(&ctx);
             }
         }
+        // Menu entries whose shortcut the person cleared run like the buttons above.
+        #[cfg(any(target_os = "macos", test))]
+        for action in std::mem::take(&mut self.menu_unbound) {
+            let intent = match action {
+                crate::keymap::FILE_SAVE if can_save => Intent::Publish,
+                crate::keymap::EDIT_UNDO if can_undo => Intent::Undo,
+                crate::keymap::EDIT_REDO if can_redo => Intent::Redo,
+                _ => continue,
+            };
+            if enabled {
+                intents.borrow_mut().push(intent);
+            }
+        }
         for intent in intents.into_inner() {
             // A strip action or an earlier Documents choice may have changed focus this frame.
             let active = self.library_editors.active;

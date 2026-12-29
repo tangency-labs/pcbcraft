@@ -615,6 +615,9 @@ pub struct PcbApp {
     /// A text field of the focused window has the keyboard, so Undo is the field's.
     #[cfg(any(target_os = "macos", test))]
     menu_typing: bool,
+    /// Menu choices without a key, for the library editor of the window being drawn.
+    #[cfg(any(target_os = "macos", test))]
+    menu_unbound: Vec<&'static str>,
     session: Session,
     library_editors: library_editors::Editors,
     pending_part_navigation: Option<u64>,

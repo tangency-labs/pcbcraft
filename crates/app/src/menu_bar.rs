@@ -201,7 +201,8 @@ fn queue(ctx: &Context, window: ViewportId, action: &'static str) {
 
 /// Hand this window the shortcut actions chosen for it, as the key presses they stand for. Call it
 /// before the window reads its keys. A focused text field gets the chord it knows itself, not the
-/// person's binding. Returns the actions that have no key here.
+/// person's binding. A focused browser row counts as its editor. Returns the actions that have no
+/// key here.
 pub(crate) fn deliver(ctx: &Context, keymap: &keymap::Keymap) -> Vec<&'static str> {
     let window = ctx.viewport_id();
     let actions: Vec<&'static str> = ctx.data_mut(|data| {
@@ -210,7 +211,7 @@ pub(crate) fn deliver(ctx: &Context, keymap: &keymap::Keymap) -> Vec<&'static st
         queue.retain(|(target, _)| *target != window);
         mine
     });
-    let typing = ctx.egui_wants_keyboard_input();
+    let typing = crate::clipboard::clipboard_keyboard_blocked(ctx);
     let mut left = Vec::new();
     for action in actions {
         let chord = if typing {
@@ -223,9 +224,15 @@ pub(crate) fn deliver(ctx: &Context, keymap: &keymap::Keymap) -> Vec<&'static st
             .map(|(key, extra)| (key, command() | extra))
         } else {
             keymap.keys(action).first().and_then(|key| keymap::chord(key)).map(|chord| {
-                let Modifiers { alt, shift, ctrl, .. } = chord.modifiers;
+                let Modifiers { alt, shift, ctrl, mac_cmd, .. } = chord.modifiers;
                 let extra = Modifiers { alt, shift, ..Modifiers::NONE };
-                (chord.logical_key, if ctrl { command() | extra } else { extra })
+                let held = match (ctrl, mac_cmd) {
+                    // Physical Control with Command, which macOS tells apart from Command alone.
+                    (true, true) => Modifiers { ctrl: true, mac_cmd: true, command: true, ..Modifiers::NONE },
+                    (true, false) => command(),
+                    _ => Modifiers::NONE,
+                };
+                (chord.logical_key, held | extra)
             })
         };
         match chord {
@@ -314,7 +321,9 @@ impl PcbApp {
             Entry::Open | Entry::OpenRecent | Entry::Import => ready,
             Entry::ClearRecent => !self.files.recent.entries().is_empty(),
             Entry::ImportArtwork => self.can_import_artwork(),
-            Entry::Save => self.menu_in_definition() || self.can_save_project(),
+            // A library editor does not publish while a text field has the keyboard.
+            Entry::Save if self.menu_in_definition() => !self.menu_typing,
+            Entry::Save => self.can_save_project(),
             Entry::SaveAs => self.can_save_project(),
             Entry::Versions => ready && self.can_show_versions(),
             Entry::ExportPdf => self.can_export_schematic_pdf(),
@@ -400,14 +409,17 @@ impl PcbApp {
         self.message = self.run_window_command(ctx, command.0, &command.1).err();
     }
 
-    /// Give the current window its waiting menu choices. Undo and Redo without a key of their own
-    /// run as the app bar's buttons do.
+    /// Give the current window its waiting menu choices. Save, Undo and Redo without a key of their
+    /// own run as the buttons in the window do; a library editor reads them in its own frame.
     pub(crate) fn deliver_menu_actions(&mut self, ctx: &Context) {
         if ctx.input(|input| input.viewport().focused != Some(false)) {
-            self.menu_typing = ctx.egui_wants_keyboard_input();
+            self.menu_typing = crate::clipboard::clipboard_keyboard_blocked(ctx);
         }
+        self.menu_unbound.clear();
         for action in deliver(ctx, &self.keymap) {
-            if matches!(action, keymap::EDIT_UNDO | keymap::EDIT_REDO) && !self.menu_in_definition() && self.session.available(action) {
+            if self.menu_in_definition() {
+                self.menu_unbound.push(action);
+            } else if matches!(action, keymap::EDIT_UNDO | keymap::EDIT_REDO) && self.session.available(action) {
                 self.run(action, &Value::Null);
                 self.repaint_editors(ctx);
             }
@@ -775,16 +787,76 @@ mod tests {
         choose(&mut h, "edit.redo");
 
         // A focused field takes its own Undo, whatever the binding is; the project keeps its state.
-        h.state_mut().browser.open = true;
-        h.run();
-        h.state_mut().parts.open = true;
-        h.run();
-        let field = h.get_all_by_role(egui::accesskit::Role::TextInput).next().expect("a text field");
-        field.focus();
+        choose(&mut h, "view.nets");
+        let field = |h: &Harness<'_, PcbApp>| h.get_all_by_role(egui::accesskit::Role::TextInput).next().expect("a text field").value();
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().expect("a text field").focus();
         h.run();
         assert!(h.ctx.egui_wants_keyboard_input());
+        let before = field(&h);
+        h.event(Event::Text("abc".into()));
+        h.run();
+        assert_ne!(field(&h), before);
+        assert!(enabled(&mut h, Entry::Undo));
         choose(&mut h, "edit.undo");
+        assert_eq!(field(&h), before, "the field takes back its text");
         assert_eq!(name(&h), "Renamed");
+    }
+
+    /// Physical Control with Command is another chord than Command alone.
+    #[test]
+    fn a_control_command_binding_is_delivered_with_both() {
+        let ctx = Context::default();
+        let mut keymap = keymap::Keymap::default();
+        for (chord, ctrl) in [("Ctrl+Cmd+J", true), ("Ctrl+J", cfg!(not(target_os = "macos")))] {
+            keymap.clear(keymap::EDIT_UNDO).unwrap();
+            keymap.bind(keymap::EDIT_UNDO, chord, true).unwrap();
+            queue(&ctx, ViewportId::ROOT, keymap::EDIT_UNDO);
+            ctx.begin_pass(egui::RawInput::default());
+            assert!(deliver(&ctx, &keymap).is_empty());
+            let sent = ctx.input(|input| input.events.last().cloned());
+            let Some(Event::Key { key, modifiers, .. }) = sent else { panic!("{sent:?}") };
+            assert_eq!((keymap::key_name(key, modifiers).as_str(), modifiers.ctrl), (chord, ctrl));
+            let mut output = ctx.end_pass();
+            output.textures_delta.clear();
+        }
+    }
+
+    /// In a library editor, Save waits while a text field has the keyboard, and Save, Undo and Redo
+    /// also work without a key of their own.
+    #[test]
+    fn a_library_editor_runs_entries_without_a_key() {
+        let mut h = harness();
+        h.state_mut().new_library_item(pcbcraft_engine::authoring::Kind::Symbol);
+        focus(&mut h);
+        let id = h.state().library_editors.active.unwrap();
+        assert!(h.state().menu_in_definition());
+        assert!(enabled(&mut h, Entry::Save));
+        h.get_all_by_role(egui::accesskit::Role::TextInput).next().expect("a text field").focus();
+        h.run();
+        assert!(!enabled(&mut h, Entry::Save), "the editor would not publish now");
+        let focused = h.ctx.memory(|memory| memory.focused()).unwrap();
+        h.ctx.memory_mut(|memory| memory.surrender_focus(focused));
+        h.run();
+        assert!(enabled(&mut h, Entry::Save));
+
+        for action in [keymap::FILE_SAVE, keymap::EDIT_UNDO, keymap::EDIT_REDO] {
+            h.state_mut().keymap.clear(action).unwrap();
+        }
+        let history = |h: &Harness<'_, PcbApp>| {
+            let state = crate::window_commands::inspect_editor(h.state())["library_editors"]["documents"][0]["state"].clone();
+            (state["can_undo"].as_bool().unwrap(), state["can_redo"].as_bool().unwrap())
+        };
+        let ctx = h.ctx.clone();
+        let edit = json!({"document": id, "expected_revision": 0, "action": {"operation": "delete", "objects": [3]}});
+        h.state_mut().run_window_command(&ctx, "app.library_edit", &edit).unwrap();
+        h.run();
+        assert_eq!(history(&h), (true, false));
+        choose(&mut h, "edit.undo");
+        assert_eq!(history(&h), (false, true));
+        choose(&mut h, "edit.redo");
+        assert_eq!(history(&h), (true, false));
+        choose(&mut h, "file.save");
+        assert!(matches!(h.state().dialog, Dialog::LibraryPublish(_)));
     }
 
     #[test]
