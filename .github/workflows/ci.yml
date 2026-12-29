@@ -112,7 +112,7 @@ jobs:
   linux-tests:
     needs: changes
     if: needs.changes.outputs.native == 'true'
-    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && vars.CI_RUNNER_LINUX_NATIVE || vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ needs.changes.outputs.mode == 'full' && 150 || 90 }}
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS_LINUX || vars.CI_BUILD_JOBS || '4' }}
@@ -124,6 +124,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Prepare persistent Linux build directory
+        if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux'
+        run: |
+          python -c 'import tomllib'
+          echo "PCBCRAFT_PERSISTENT_CARGO_HOME=$HOME/.cargo" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"
       - uses: ./.github/actions/rust-build-cache
         with:
           target: native
