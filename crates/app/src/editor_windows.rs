@@ -65,6 +65,9 @@ pub fn desktop_window_chrome(viewport: egui::ViewportBuilder) -> egui::ViewportB
     integrated_window_chrome(viewport, cfg!(target_os = "macos"))
 }
 
+/// The window settings behind [`desktop_window_chrome`]. With `macos`, the system frame and its
+/// window buttons stay, over content that reaches under a hidden title bar. Otherwise the window has
+/// no system decorations, and the integrated title bar draws its own buttons.
 fn integrated_window_chrome(viewport: egui::ViewportBuilder, macos: bool) -> egui::ViewportBuilder {
     if macos {
         // AppKit owns edge resizing. Winit cannot begin a native resize from a client gesture.
