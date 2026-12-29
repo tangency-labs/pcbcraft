@@ -802,7 +802,7 @@ fn outline_board(s: &mut Session) {
     let layer = board.layers().into_iter().find(|l| l.purpose == super::super::setup::LayerPurpose::Outline).unwrap().id;
     let [low, high] = [-5_000_000, 15_000_000];
     let corners = [(low, low), (high, low), (high, high), (low, high)].map(|(x_nm, y_nm)| Point { x_nm, y_nm });
-    edit(s, crate::ADD_DRAWING, json!({"layer":layer,"points":corners,"closed":true,"width_nm":100_000})).unwrap();
+    edit(s, crate::ADD_DRAWING, json!({"layer":layer,"points":corners,"closed":true})).unwrap();
 }
 
 /// A board saved before the minimum area opens with its small rings unchanged, still pours, takes

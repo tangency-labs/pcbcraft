@@ -4813,7 +4813,7 @@ mod tests {
             );
             let imported = import(super::super::import(SCHEMATIC, "Negligible hole").unwrap(), &source).unwrap();
             let notes: Vec<_> = imported.report.notes().map(|(note, _)| note.to_owned()).collect();
-            for name in ["Board area", "Part area"] {
+            for name in ["\"Board area\"", "\"H1\" rule area 1"] {
                 assert!(notes.iter().any(|note| note.contains(name) && note.contains("a hole smaller than 1 µm² was filled in")), "{notes:?}");
                 assert!(!notes.iter().any(|note| note.contains(name) && note.contains("keepout left out")), "{notes:?}");
             }
