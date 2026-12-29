@@ -1279,7 +1279,7 @@ fn scroll_device(source: MouseWheelSource, unit: MouseWheelUnit, guess_precise: 
 fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Wheel {
     let direction = if navigation.reverse_zoom { -1.0 } else { 1.0 };
     let pan_signs = navigation.pan_signs();
-    let guess_precise = crate::preferences::trackpad_detected();
+    let guess_precise = crate::preferences::scroll_guess_precise();
     let mut out = Wheel::default();
     for event in events {
         match event {

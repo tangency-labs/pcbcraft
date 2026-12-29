@@ -107,11 +107,12 @@ impl Navigation {
     }
 }
 
-/// Whether this build can tell a trackpad from a wheel at all. A browser reports pixels for
-/// both, so `trackpad_pan` would promise a two-finger gesture it can never recognize there; the
-/// Preferences row and hint, the Shortcuts page's gesture wording, and the camera's own untagged-
-/// scroll guess all gate on this, so the three cannot drift apart.
-pub(crate) fn trackpad_detected() -> bool {
+/// Whether a scroll event on this build ever carries units precise enough to tell a trackpad
+/// from a wheel without a platform tag: true on every native platform, false in the browser,
+/// where a plain wheel can also report the same precise pixel units. This is the starting value
+/// for the running app's own trackpad-detection capability, and the rule `canvas_camera::wheel`
+/// uses to guess an untagged event's device from its unit alone.
+pub(crate) fn scroll_guess_precise() -> bool {
     cfg!(not(target_arch = "wasm32"))
 }
 
@@ -1279,6 +1280,9 @@ pub(crate) struct PageData<'a> {
     was_searching: bool,
     shortcuts_shown: bool,
     per_net_loop_removal: bool,
+    /// Whether this running app can tell a two-finger trackpad scroll from a wheel scroll right
+    /// now, gating the Navigation page's trackpad row and the Shortcuts page's trackpad wording.
+    trackpad_detection_available: bool,
     pending_scale: &'a mut Option<u16>,
     #[cfg(not(target_arch = "wasm32"))]
     saving: &'a mut Option<(u8, u8)>,
@@ -1422,9 +1426,10 @@ impl PreferencesWindow {
 
     /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings;
     /// Apply keeps them and stays open; Restore page defaults resets the open page only.
-    /// `keymap` drives the interactive Shortcuts page. The AI page saves its
-    /// own settings as they change, so Cancel doesn't undo them, and asking to add an agent
-    /// returns [`Outcome::AddAgent`] with this window left as it was.
+    /// `keymap` drives the interactive Shortcuts page. `trackpad_detection_available` gates the
+    /// Navigation page's trackpad row and the Shortcuts page's trackpad wording. The AI page
+    /// saves its own settings as they change, so Cancel doesn't undo them, and asking to add an
+    /// agent returns [`Outcome::AddAgent`] with this window left as it was.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1432,6 +1437,7 @@ impl PreferencesWindow {
         keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
+        trackpad_detection_available: bool,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
     ) -> Outcome {
         adopt_outside_changes(&mut self.kept, &self.seen, preferences);
@@ -1459,6 +1465,7 @@ impl PreferencesWindow {
             was_searching,
             shortcuts_shown: false,
             per_net_loop_removal: self.per_net_loop_removal,
+            trackpad_detection_available,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -2213,16 +2220,17 @@ fn interface_scale(ui: &mut Ui, scale: &mut u16, pending: &mut Option<u16>) {
 }
 
 /// How the scroll wheel and pointer move around the schematic. The two-finger scroll row only
-/// draws where [`trackpad_detected`] is true: a browser build cannot tell a trackpad from a
-/// wheel, so it must not offer a setting it can never honor.
+/// draws where `data.trackpad_detection_available` is true: a build or platform that cannot
+/// tell a trackpad from a wheel must not offer a setting it can never honor.
 fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Navigation", "How the mouse and trackpad move around the canvas.");
+    let trackpad_detection_available = data.trackpad_detection_available;
     let navigation = &mut data.preferences.navigation;
     settings::section(ui, "Wheel and trackpad", |ui| {
         settings::row(ui, "Scrolling", |ui| {
             settings::segmented(ui, &mut navigation.scroll, &[(ScrollAction::Zoom, "Zooms"), (ScrollAction::Pan, "Pans")]);
         });
-        if trackpad_detected() {
+        if trackpad_detection_available {
             settings::row_with_keywords(ui, "Two-finger scroll pans", &["trackpad", "touchpad", "two-finger", "scroll", "pan"], |ui| {
                 let response = settings::checkbox(ui, "Enabled", "Two-finger scroll pans", &mut navigation.trackpad_pan);
                 pcbcraft_chrome::automation::publish(ui, &response, "prefs:trackpad_pan");
@@ -2318,12 +2326,16 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
 
 /// Mouse-wheel, trackpad and pointer gesture hints derived from the current navigation
 /// preferences, shown in the View section of Preferences → Shortcuts. The two-finger scroll and
-/// pinch entries only appear where [`trackpad_detected`] is true, the same gate `fn navigation`
-/// uses to hide the setting and the camera uses for its untagged-scroll guess.
-pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
+/// pinch entries only appear where `trackpad_detection_available` is true, the same capability
+/// `fn navigation` gates the setting's row on.
+pub(crate) fn navigation_shortcut_rows(
+    ctx: &egui::Context,
+    navigation: Navigation,
+    trackpad_detection_available: bool,
+) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
-    let trackpad = trackpad_detected() && navigation.trackpad_pan;
+    let trackpad = trackpad_detection_available && navigation.trackpad_pan;
     let mut pan_keys: Vec<&str> = Vec::new();
     if wheel_pans {
         pan_keys.push("mouse wheel");
@@ -2362,10 +2374,11 @@ pub(crate) fn supplementary_shortcut_rows(
     routing: RoutingPreferences,
     keymap: &crate::keymap::Keymap,
     section: &str,
+    trackpad_detection_available: bool,
 ) -> Vec<(&'static str, String)> {
     match section {
         "View" => {
-            let mut rows = navigation_shortcut_rows(ctx, navigation);
+            let mut rows = navigation_shortcut_rows(ctx, navigation, trackpad_detection_available);
             rows.push(("Back from Home", "Esc".to_owned()));
             rows
         }
@@ -2462,7 +2475,14 @@ fn shortcuts_page(ui: &mut Ui, data: &mut PageData<'_>) {
         settings::section(ui, "Board routing", |ui| post_placement_shortcut_row(ui, shortcut, data.keymap));
     }
     for &section in crate::keymap::SECTIONS {
-        let mut extra = supplementary_shortcut_rows(ui.ctx(), data.preferences.navigation, data.preferences.routing, data.keymap, section);
+        let mut extra = supplementary_shortcut_rows(
+            ui.ctx(),
+            data.preferences.navigation,
+            data.preferences.routing,
+            data.keymap,
+            section,
+            data.trackpad_detection_available,
+        );
         if !filter.is_empty() && !section.to_lowercase().contains(&filter) {
             extra.retain(|(action, keys)| action.to_lowercase().contains(&filter) || keys.to_lowercase().contains(&filter));
         }
@@ -3366,9 +3386,9 @@ mod tests {
                 let catalog = pcbcraft_engine::library::sources::Catalog::default();
                 host.window.per_net_loop_removal = host.per_net_loop_removal;
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, &mut host.assistant);
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, true, &mut host.assistant);
                 #[cfg(target_arch = "wasm32")]
-                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog);
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, true);
             },
             host,
         );

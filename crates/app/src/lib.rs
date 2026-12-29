@@ -628,6 +628,20 @@ impl Dialog {
 /// The frame-start snapshot [`PcbApp::frame_changed`] compares against.
 type FrameState = (u64, Preferences, std::mem::Discriminant<Dialog>, bool, Vec<(u64, u64, bool)>);
 
+/// Whether this running app can tell a two-finger trackpad scroll from a mouse-wheel scroll right
+/// now. This gates Preferences → Navigation's trackpad row and Preferences → Shortcuts' trackpad
+/// wording, so neither promises a gesture this launch cannot recognize. It defaults to
+/// [`preferences::scroll_guess_precise`], true on every native platform and false in the browser;
+/// [`PcbApp::set_trackpad_detection`] narrows it further for a particular display backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TrackpadDetection(bool);
+
+impl Default for TrackpadDetection {
+    fn default() -> Self {
+        Self(preferences::scroll_guess_precise())
+    }
+}
+
 /// The host owns the project session and independent library authoring documents, each with
 /// its own file/history lifecycle. Its schematic view holds
 /// navigation and unfinished input separately; split panes share the project authority.
@@ -656,6 +670,7 @@ pub struct PcbApp {
     integrated_titlebar: bool,
     /// The OS draws the window buttons over integrated title bars (macOS).
     system_window_buttons: bool,
+    trackpad_detection: TrackpadDetection,
     #[cfg(not(target_arch = "wasm32"))]
     assistant: assistant::Assistant,
     session: Session,
@@ -1014,6 +1029,15 @@ impl PcbApp {
     pub fn set_integrated_titlebar(&mut self, enabled: bool) {
         self.integrated_titlebar = enabled;
         self.system_window_buttons = enabled && cfg!(target_os = "macos");
+    }
+
+    /// Tell the app whether this platform's display backend can distinguish a trackpad scroll
+    /// from a wheel scroll, changing what Preferences → Navigation and → Shortcuts promise about
+    /// a two-finger gesture. The desktop launcher calls this once at startup with `false` only
+    /// for a backend that can never report that distinction even on native hardware, such as
+    /// X11; every other platform keeps its default.
+    pub fn set_trackpad_detection(&mut self, available: bool) {
+        self.trackpad_detection = TrackpadDetection(available);
     }
 
     /// Open `path` through the ordinary project-file worker when this window first draws,
@@ -4501,10 +4525,18 @@ impl PcbApp {
                     &mut self.keymap,
                     &mut self.library_preferences,
                     self.session.libraries(),
+                    self.trackpad_detection.0,
                     &mut self.assistant,
                 );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(ctx, &mut self.preferences, &mut self.keymap, &mut self.library_preferences, self.session.libraries());
+                let outcome = window.show(
+                    ctx,
+                    &mut self.preferences,
+                    &mut self.keymap,
+                    &mut self.library_preferences,
+                    self.session.libraries(),
+                    self.trackpad_detection.0,
+                );
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }

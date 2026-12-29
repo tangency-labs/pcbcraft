@@ -243,7 +243,7 @@ fn shortcut_list_follows_wheel_scroll_mode() {
     let ctx = egui::Context::default();
     ctx.set_os(egui::os::OperatingSystem::Nix);
     let view_row = |navigation: Navigation, action: &str| {
-        crate::preferences::navigation_shortcut_rows(&ctx, navigation).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation, true).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
     };
     let panning = Navigation { scroll: ScrollAction::Pan, middle_drag_zoom: true, trackpad_pan: false, ..Navigation::default() };
     assert_eq!(view_row(panning, "Pan").as_deref(), Some("mouse wheel"));
@@ -263,7 +263,7 @@ fn shortcut_list_names_trackpad_gestures() {
     let ctx = egui::Context::default();
     ctx.set_os(egui::os::OperatingSystem::Nix);
     let view_row = |navigation: Navigation, action: &str| {
-        crate::preferences::navigation_shortcut_rows(&ctx, navigation).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation, true).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
     };
     let on = Navigation { middle_drag_zoom: true, ..Navigation::default() };
     assert!(view_row(on, "Pan").unwrap().contains("two-finger scroll"));
@@ -271,6 +271,21 @@ fn shortcut_list_names_trackpad_gestures() {
     let off = Navigation { middle_drag_zoom: true, trackpad_pan: false, ..Navigation::default() };
     assert_eq!(view_row(off, "Pan"), None);
     assert!(!view_row(off, "Zoom").unwrap().contains("pinch"));
+}
+
+/// With trackpad detection unavailable, such as on X11, the Shortcuts page drops the two-finger
+/// scroll and pinch wording even though `trackpad_pan` itself is still on: the gesture can never
+/// reach this launch, so naming it would be a false promise.
+#[test]
+fn shortcut_list_omits_trackpad_gestures_without_detection() {
+    let ctx = egui::Context::default();
+    ctx.set_os(egui::os::OperatingSystem::Nix);
+    let navigation = Navigation { middle_drag_zoom: true, ..Navigation::default() };
+    let view_row = |action: &str| {
+        crate::preferences::navigation_shortcut_rows(&ctx, navigation, false).into_iter().find(|(row, _)| *row == action).map(|(_, keys)| keys)
+    };
+    assert_eq!(view_row("Pan"), None);
+    assert!(!view_row("Zoom").unwrap().contains("pinch"));
 }
 
 /// Two free wires far apart on a new sheet, drawn through the shared command.

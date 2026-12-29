@@ -2037,6 +2037,47 @@ fn pan_reversal_rows_publish_live_targets() {
     assert!(h.state().preferences().navigation.pan_reverse_x);
 }
 
+/// With trackpad detection off, such as on X11, Navigation hides "Two-finger scroll pans" and
+/// its hint, so the page never promises a gesture this launch cannot recognize, while the
+/// pan-reversal rows beside it stay. `ui.handles` under `prefs:` drops `prefs:trackpad_pan` in
+/// step, since it is the same row's publish call that stops running, and keeps the two reversal
+/// handles a live client still needs.
+#[test]
+fn two_finger_scroll_row_and_live_target_hide_without_trackpad_detection() {
+    let mut h = harness();
+    h.state_mut().set_trackpad_detection(false);
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    click(&mut h, "Preferences");
+    click(&mut h, "Navigation");
+    h.get_by_label("WHEEL AND TRACKPAD");
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::CheckBox, "Two-finger scroll pans").is_none());
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Reverse horizontal pan direction");
+    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Reverse vertical pan direction");
+    let command = |h: &mut Harness<'_, PcbApp>, id: &str, params: Value| -> Value {
+        let ctx = h.ctx.clone();
+        let answer = pcbcraft_mcp::live::call_editor(
+            &mut crate::live_control::LiveEditor { app: h.state_mut(), ctx: &ctx },
+            &json!({"method":"engine.execute","params":{"command":id,"params":params}}),
+        )
+        .unwrap();
+        let live = h.state().live_control.as_ref().unwrap();
+        let owner = live.automation_owner(false, live.current());
+        h.state_mut().automation.authorize(owner);
+        answer
+    };
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"prefs:"}));
+    let handles = targets["handles"].as_array().unwrap();
+    assert!(!handles.iter().any(|target| target["name"] == "prefs:trackpad_pan"), "{targets}");
+    for handle in ["prefs:pan_reverse_x", "prefs:pan_reverse_y"] {
+        assert!(
+            handles.iter().any(|target| target["name"] == handle && target["enabled"] == true),
+            "{handle} is not an enabled live target: {targets}"
+        );
+    }
+}
+
 /// Grid opacity is on Appearance and found by searching "grid". Its slider moves in 5% steps,
 /// Reset returns it to the default, and Cancel puts back what was there when the window opened.
 #[test]

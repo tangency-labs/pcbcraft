@@ -114,8 +114,7 @@ fn desktop() -> eframe::Result {
     let app_lease = lease.clone();
     // Without this, a precision touchpad's two-finger scroll arrives as wheel notches rather
     // than the precise, per-pixel units it reports on macOS. winit reads this when the event
-    // loop is built, so it must run before `run_native` builds it. SolidCraft's launcher does
-    // the same.
+    // loop is built, so it must run before `run_native` builds it.
     #[cfg(target_os = "windows")]
     winit::platform::windows::set_touchpad_wheels(true);
     eframe::run_native(
@@ -137,6 +136,11 @@ fn desktop() -> eframe::Result {
             let mut app = Box::new(PcbApp::new(cc));
             app.set_git_cache_lease(app_lease);
             app.set_integrated_titlebar(true);
+            // winit reports every X11 scroll in line units with an unknown source, so a trackpad
+            // can never be told apart from a wheel there, unlike every other backend above.
+            if backend == "x11" {
+                app.set_trackpad_detection(false);
+            }
             // A launch driven by an MCP client starts straight at the window it will control.
             app.set_launch_splash(startup.connection_file.is_none());
             if let Some(path) = startup.project.take() {

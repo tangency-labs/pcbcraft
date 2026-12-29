@@ -10774,6 +10774,7 @@ fn place_next_section_shortcut_is_listed_and_context_menu_works() {
         h.state().preferences.routing,
         &h.state().keymap,
         "Board",
+        true,
     );
     assert!(
         listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
