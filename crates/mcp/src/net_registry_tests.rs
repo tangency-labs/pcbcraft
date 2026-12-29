@@ -440,9 +440,10 @@ fn oversized_ipc2152_chart_request_is_refused_before_live_dispatch() {
     let reply = crate::tools::call_tool(&mut remote, "execute", &request, None);
     assert_eq!(reply["isError"], true);
     let text = reply["content"][0]["text"].as_str().unwrap();
-    assert!(text.contains("connection_failed"), "{reply}");
     let expected = format!("first control request is {size} bytes, over the 65536-byte limit");
     assert!(text.contains(&expected), "{reply}");
+    let detail: Value = serde_json::from_str(reply["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["error"]["code"], "connection_failed");
     assert!(matches!(listener.accept(Duration::from_secs(1)), Err(error) if error.kind() == ErrorKind::WouldBlock));
 }
 
