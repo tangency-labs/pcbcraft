@@ -24,7 +24,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Stable machine rule identity for the multiple-net-names check.
 pub const RULE_ID: &str = "multiple_net_names";
-/// Stable machine name for the rule that picks [`Finding::net_name`] among authored names.
+/// Stable machine name for the primary alias selection rule among authored names.
+///
+/// Display naming applies project-wide qualification (`<path>::<primary>`, and `~<digest>` when
+/// equal paths also collide) after this rule picks the primary alias.
 pub const RESOLUTION_RULE: &str = "bytewise_smallest_name";
 /// Maximum number of detailed findings kept in one report; totals remain exact.
 pub const MAX_FINDINGS: usize = 256;
@@ -70,9 +73,12 @@ pub struct Finding {
     /// `error` when two power symbol names meet, otherwise `warning`.
     pub severity: &'static str,
     pub net_id: Option<uuid::Uuid>,
-    /// The name the netlist uses for this net.
+    /// The resolved display name the netlist uses for this net: the primary alias chosen by
+    /// [`Self::resolution`], qualified with `<path>::<primary>` (and `~<digest>` if equal paths
+    /// also collide) when another net in the project shares that primary name.
     pub net_name: String,
-    /// Machine name of the rule that chose [`Self::net_name`] (UTF-8 bytewise smallest authored name).
+    /// Machine name of the primary alias selection rule (UTF-8 bytewise smallest authored name),
+    /// applied before any project-wide display qualification on [`Self::net_name`].
     pub resolution: &'static str,
     /// The conflicting names, sorted.
     pub names: Vec<String>,

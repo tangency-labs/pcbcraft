@@ -260,6 +260,37 @@ fn sda_and_i2c_data_report_resolved_name_and_resolution_rule() {
     assert_eq!(anchors, [(AnchorKind::LocalLabel, "I2C_DATA", i2c.as_str(), right_at), (AnchorKind::LocalLabel, "SDA", sda.as_str(), left_at)]);
 }
 
+/// When two sheets resolve to the same primary alias (`BUS`), `resolution` still names the primary
+/// alias selection rule (`bytewise_smallest_name`) and `net_name` shows the qualified display name.
+#[test]
+fn same_primary_name_on_two_sheets_qualifies_display_name_after_resolution() {
+    let mut s = session();
+    let parent = s.project().unwrap().sheet_target();
+    apply(&mut s, CREATE_CHILD, json!({"sheet": parent.id(), "name": "Child", "x_nm": 0, "y_nm": 30 * G}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+
+    let [_, main_left] = resistor(&mut s, parent, 0, 0);
+    let [main_right, _] = resistor(&mut s, parent, 20 * G, 0);
+    wire(&mut s, parent, WireEndpoint::Terminal(main_left), WireEndpoint::Terminal(main_right));
+    label(&mut s, parent, "BUS", "local", main_left);
+    label(&mut s, parent, "Z_BUS", "local", main_right);
+
+    let [_, child_left] = resistor(&mut s, child, 0, 0);
+    let [child_right, _] = resistor(&mut s, child, 20 * G, 0);
+    wire(&mut s, child, WireEndpoint::Terminal(child_left), WireEndpoint::Terminal(child_right));
+    label(&mut s, child, "BUS", "local", child_left);
+    label(&mut s, child, "Y_BUS", "local", child_right);
+
+    let report = check(s.project().unwrap(), s.revision());
+    assert_eq!((report.total_findings, report.total_errors), (2, 0));
+    assert_eq!(report.findings[0].names, ["BUS", "Y_BUS"]);
+    assert_eq!(report.findings[0].net_name, "Main/Child::BUS");
+    assert_eq!(report.findings[0].resolution, RESOLUTION_RULE);
+    assert_eq!(report.findings[1].names, ["BUS", "Z_BUS"]);
+    assert_eq!(report.findings[1].net_name, "Main::BUS");
+    assert_eq!(report.findings[1].resolution, RESOLUTION_RULE);
+}
+
 /// The report lists errors before warnings, so truncating its detail list keeps errors whose
 /// names sort late.
 #[test]
