@@ -6,6 +6,10 @@
 
 PCBcraft 0.4.0 lets you carry a circuit from one project to another, review changes on the schematic and board, and send a populated board to mechanical CAD as a STEP assembly. On the board, you can now see where a copper pour lost its connection and how much of a differential pair runs uncoupled.
 
+#### Trace a net in 3D
+
+Select a net in the schematic, PCB Layout or the [3D Net Inspector](docs/pcb/board-3d-view.md#net-inspector-and-opacity) to highlight it across all three views. In 3D, the rest of the assembly fades so you can follow the gold path through vias and inner copper layers. Adjust the opacity of individual layers or groups of objects to see what’s underneath.
+
 #### Reuse circuits and review changes
 
 - Save a sheet or selection as a [reusable schematic block](docs/schematic/reusable-blocks.md). Insert the `.pcblock` file into another design and edit the copy independently.
