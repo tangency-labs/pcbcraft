@@ -399,7 +399,8 @@ The command checks the record with the normal category rules and then refuses:
 - a record with the same name, license and fields as its base
 
 The result lists the new `revision`, the `base` reference, a `fields` review
-(`added`, `removed` or `changed`, with the field before and after) and the
+(`added` with the field `after`, `removed` with the field `before`, or `changed`
+with both) and the
 `dependents`: parts in the destination that pin the base revision. Those parts
 keep their pin until a new part revision adopts the category revision; the
 command never rewrites them. It returns one new document, such as
