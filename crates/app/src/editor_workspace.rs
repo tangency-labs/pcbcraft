@@ -3012,7 +3012,7 @@ mod tests {
                 )
                 .unwrap();
             let board = session.project().unwrap().board_target().unwrap();
-            let fp = session.project().unwrap().board_view(board).unwrap().footprints().last().unwrap().id().to_owned();
+            let fp = session.project().unwrap().board_view(board).unwrap().footprint_ids().last().unwrap();
             footprints.push(fp);
         }
 
