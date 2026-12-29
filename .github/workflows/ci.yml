@@ -234,10 +234,12 @@ jobs:
           target: native
       - name: Limit concurrent tests on Intel macOS runners
         if: github.repository != 'tangency-labs/pcbcraft' && runner.arch == 'X64'
+        env:
+          MAC_TEST_THREADS: ${{ runner.environment == 'self-hosted' && vars.CI_TEST_THREADS_MACOS || '2' }}
         run: |
           # Live MCP tests use real editor deadlines. Keep the CI profile's optimization
           # and leave CPU time for the editor and its socket worker.
-          echo 'RUST_TEST_THREADS=2' >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=$MAC_TEST_THREADS" >> "$GITHUB_ENV"
           echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Run macOS workspace tests
         run: cargo test --locked --profile ci --workspace

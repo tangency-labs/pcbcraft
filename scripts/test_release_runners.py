@@ -84,6 +84,18 @@ class ReleaseRunnerTests(unittest.TestCase):
                     with self.subTest(workflow=workflow.name, job=name, ref=ref):
                         self.assertEqual(runner(block, ref, {}, stage, "fork/pcbcraft"), expected)
 
+    def test_mac_parallelism_controls(self):
+        ci = jobs(WORKFLOW)["macos-tests"]
+        release = jobs(WORKFLOW.with_name("release.yml"))["tests"]
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        for block in (ci, release):
+            self.assertIn("vars.CI_BUILD_JOBS_MACOS", block)
+            self.assertIn("runner.environment == 'self-hosted' && vars.CI_TEST_THREADS_MACOS || '2'", block)
+            self.assertIn('echo "RUST_TEST_THREADS=$MAC_TEST_THREADS" >> "$GITHUB_ENV"', block)
+        self.assertIn("matrix.platform == 'macos' && vars.CI_BUILD_JOBS_MACOS", release)
+        self.assertIn("runner.environment == 'self-hosted' && vars.CI_BUILD_JOBS_MACOS || '2'", package)
+        self.assertIn('--jobs "$MAC_BUILD_JOBS"', package)
+
     def test_published_browser_build_uses_blacksmith(self):
         block = jobs(WEB_BUILD)["build"]
         self.assertTrue(runner(block, "refs/tags/v0.2.0", {}, stage_pages=True).startswith("blacksmith-"))
