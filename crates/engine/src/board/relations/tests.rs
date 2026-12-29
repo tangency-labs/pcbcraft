@@ -2389,6 +2389,10 @@ fn a_eco_compat_exact_base_command_contracts() {
             crate::hierarchy::MOVE_SHEET | crate::hierarchy::RESIZE_SHEET => {
                 assert_eq!(props.remove("join_nets"), Some(json!({"type": "boolean"})), "{name}");
             }
+            // Optional label facing (#2066); omission keeps the direction's default facing.
+            crate::hierarchy::ADD_LABEL | crate::hierarchy::EDIT_LABEL => {
+                assert_eq!(props.remove("orientation"), Some(json!({"type":"string", "enum":["right", "down", "left", "up"]})), "{name}");
+            }
             // Optional DC trial supply (#1270) has the same quantity schema as the drop limit.
             board::power::VOLTAGE_DROP => {
                 assert_eq!(props.remove("source_voltage"), Some(props["max_drop"].clone()));

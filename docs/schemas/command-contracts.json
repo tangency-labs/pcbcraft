@@ -36660,6 +36660,15 @@
           "name": {
             "type": "string"
           },
+          "orientation": {
+            "enum": [
+              "right",
+              "down",
+              "left",
+              "up"
+            ],
+            "type": "string"
+          },
           "sheet": {
             "format": "uuid",
             "type": "string"
@@ -38517,6 +38526,15 @@
             "type": "string"
           },
           "name": {
+            "type": "string"
+          },
+          "orientation": {
+            "enum": [
+              "right",
+              "down",
+              "left",
+              "up"
+            ],
             "type": "string"
           },
           "sheet": {
