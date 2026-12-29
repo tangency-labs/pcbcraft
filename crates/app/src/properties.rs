@@ -15,6 +15,9 @@ use std::sync::Arc;
 pub(crate) mod fields;
 pub(crate) mod supply_snapshot;
 
+/// The state line under a Do not populate part's reference on the Properties card.
+pub(crate) const DO_NOT_POPULATE: &str = "Do not populate";
+
 #[derive(Debug)]
 pub(super) struct State {
     pub(super) draft: Option<Edit>,
@@ -540,7 +543,10 @@ impl PcbApp {
             width,
             |ui| {
                 chrome::inspector_body(ui);
-                chrome::identity(ui, &edit.reference, &edit.value);
+                // The saved Base attribute that this card edits, not an unapplied draft or the
+                // previewed variant's choice, which the canvas marks show.
+                let fitting = edit.original_metadata.attributes.do_not_populate.then_some(DO_NOT_POPULATE);
+                chrome::identity_with_state(ui, &edit.reference, &edit.value, fitting);
                 if !enabled {
                     return;
                 }
@@ -1193,6 +1199,31 @@ mod tests {
         click(&mut h, "Toggle Properties");
         assert!(!h.state().properties_open);
         assert_eq!(h.state().session.inspect(), before);
+    }
+
+    /// The card names a saved Do not populate state under the reference and value, and a fitted
+    /// part's card has no such line.
+    #[test]
+    fn card_header_shows_do_not_populate() {
+        let mut h = harness();
+        resistor_at_origin(&mut h);
+        h.state_mut().properties_open = true;
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol("symbol-2".into()));
+        h.run();
+        assert!(h.query_by_label(DO_NOT_POPULATE).is_none(), "a fitted part shows no state line");
+        let (reference, value, mut metadata) = {
+            let project = h.state().session.snapshot().unwrap();
+            let part = project.component(&project.symbols()[0]).unwrap();
+            (part.reference().to_owned(), part.value().to_owned(), part.metadata.clone())
+        };
+        metadata.attributes.do_not_populate = true;
+        let revision = h.state().session.revision();
+        let params = json!({"symbol":"symbol-2","reference":reference,"value":value,"metadata":metadata,"expected_revision":revision});
+        h.state_mut().run(SET_SYMBOL_FIELDS, &params);
+        h.run();
+        assert_eq!(h.state().session.revision(), revision + 1);
+        let state = h.get_by_label(DO_NOT_POPULATE).rect();
+        assert!(h.state().views.active.schematic.properties.rect.contains_rect(state), "the state line is on the card: {state:?}");
     }
 
     /// A narrow host stacks Browser and Properties without clipping editable controls.

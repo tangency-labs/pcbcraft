@@ -1,5 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
+mod dnp;
 pub(crate) mod fields;
 pub(crate) mod landing;
 mod overlaps;
@@ -391,12 +392,14 @@ pub(crate) enum SymbolAction {
 /// `filters` restricts item picking, boxes and context menus without disabling explicit drawing tools.
 /// Navigation authority is separate from authoring input, allowing a read-only clipboard ghost
 /// to pan/zoom without enabling picking, tools or model edits.
-/// `library` decides whether a symbol's menu can open its library item; without it the row is left out.
+/// `variant_preview` is the ID of the previewed assembly variant, empty for Base; parts it does not
+/// fit are marked. `library` decides whether a symbol's menu can open its library item; without it the row is left out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn show(
     ui: &mut Ui,
     project: &Project,
     sources: &fields::SourceLabels,
+    variant_preview: &str,
     revision: u64,
     view_id: crate::editor_view::ViewId,
     camera: &mut Camera,
@@ -433,6 +436,7 @@ pub(crate) fn show(
     // Remember the committed snapshot before previews can shadow `project`, so a transient
     // transformed snapshot never reuses or pollutes the appearance cache.
     let base_project = project;
+    let build = variant_preview::variant(project, variant_preview);
     // Keep the canvas from taking keyboard focus away from editor shortcuts.
     let response = ui.allocate_rect(rect, Sense::CLICK | Sense::DRAG);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Pane, true, label));
@@ -682,6 +686,7 @@ pub(crate) fn show(
         net,
         editing,
         sources,
+        build,
         graphic_at: graphic_pointer,
         bus_at: bus_pointer,
         label_at: label_placement,
