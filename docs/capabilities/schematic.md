@@ -24,6 +24,8 @@
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
 - edit references, values, component fields and footprint assignments on several components as
   one undo step, with a dry run listing every change (`part.set_fields`).
+- attach [BOM-only parts](../editor-guide.md#bom-only-parts) such as screws to a component in its
+  Symbol Properties or with `part.set_fields`; they stay out of the netlist and go with the component.
 - a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
