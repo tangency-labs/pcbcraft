@@ -220,6 +220,9 @@ impl Sources {
         self.load_path_inner(source, path, ctx, generation, false)
     }
 
+    /// Start a folder read or reopen a cached Git snapshot unless a read, part fetch or
+    /// mutation is active. On successful spawn, keep the catalog generation, startup flag
+    /// and Git locator with the job so completion can check which request it belongs to.
     #[cfg(not(target_arch = "wasm32"))]
     fn load_path_inner(&mut self, source: String, path: String, ctx: &egui::Context, generation: u64, startup: bool) -> Result<(), String> {
         if !self.can_add() {
@@ -405,6 +408,8 @@ impl Sources {
         self.job.as_ref().is_some_and(|job| job.installing)
     }
 
+    /// A source job or desktop part fetch owns the read slot until polled to completion,
+    /// even after a cancellation request. Mutations are tracked separately.
     pub(super) fn busy(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         if self.fetch.running() {

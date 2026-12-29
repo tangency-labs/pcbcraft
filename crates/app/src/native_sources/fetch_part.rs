@@ -67,12 +67,15 @@ pub(super) struct State {
 }
 
 impl State {
+    /// Signal cooperative cancellation, returning false if there is no worker.
+    /// The next completed poll discards the preview even if the worker already sent it.
     pub(super) fn cancel(&self) -> bool {
         let Some(worker) = &self.worker else { return false };
         worker.cancel.store(true, Ordering::Relaxed);
         true
     }
 
+    /// Whether the fetch still occupies the read slot, including while cancellation drains.
     pub(super) fn running(&self) -> bool {
         self.worker.is_some()
     }
@@ -85,6 +88,9 @@ impl Drop for Worker {
 }
 
 impl Sources {
+    /// Start an exact-commit preview for 1–32 saved Git connections. Reject concurrent
+    /// library work, missing registrations or an unavailable cache lease before spawning.
+    /// Only a successful spawn replaces the previous review; the catalog stays unchanged.
     fn start_part_fetch(&mut self, session: &Session, ctx: &egui::Context) -> Result<(), String> {
         if self.busy() || self.mutating() {
             return Err("Finish the current library operation first".into());
@@ -138,6 +144,9 @@ impl Sources {
         Ok(())
     }
 
+    /// Poll without blocking, retaining the worker until it replies or disconnects.
+    /// Record completed cache checks against their locators, but discard the preview
+    /// on cancellation or registration changes. Report worker failures in the panel.
     pub(super) fn poll_part_fetch(&mut self, ctx: &egui::Context) {
         let Some(worker) = self.fetch.worker.take() else { return };
         let result = match worker.receive.try_recv() {
@@ -167,6 +176,9 @@ impl Sources {
         ctx.request_repaint();
     }
 
+    /// Consume the review, rejecting a busy library, changed registrations, a stale
+    /// catalog or an invalid selection. On success, mark the selected providers available
+    /// in Parts Catalog and clear their pending loads without changing project pins.
     fn accept_part(&mut self, session: &mut Session) -> Result<(), String> {
         let Review { preview, part, .. } = self.fetch.preview.take().ok_or("Fetch again")?;
         if self.busy() || self.mutating() || self.fetch.registrations != self.storage_text() {

@@ -9,6 +9,9 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+/// Run fixture Git with inherited `GIT_*` variables removed and system, global and
+/// ignore files isolated from the user. Feed stdin and return trimmed UTF-8 stdout;
+/// command or I/O failures fail the test.
 pub(in crate::native_sources) fn git(root: &Path, args: &[&str], input: &str) -> String {
     let empty_config = root.parent().unwrap_or(root).join("empty.gitconfig");
     if !empty_config.exists() {
@@ -38,6 +41,8 @@ pub(in crate::native_sources) fn git(root: &Path, args: &[&str], input: &str) ->
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
+/// Stage the native fixture, point `stable` at a commit with the given optional
+/// parent and return its ID so tests can distinguish a saved pin from a later tip.
 pub(in crate::native_sources) fn revision(root: &Path, parent: Option<&str>) -> String {
     git(root, &["add", "native"], "");
     commit_index(root, parent)

@@ -155,6 +155,9 @@ impl PartPreview {
         Ok(self.closure(part)?.1)
     }
 
+    /// Review and acceptance require a placeable symbol and one selected provider with
+    /// valid Git provenance per record. Reject missing or ambiguous dependencies even
+    /// for unselected packages, and return the reviewed records and display rows.
     fn closure(&self, part: &Key) -> Result<(ReviewedPart, Vec<String>), String> {
         if self.parts.binary_search(part).is_err() {
             return Err(format!("Not a fetched part: {}", part.describe()));

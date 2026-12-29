@@ -116,6 +116,7 @@ impl Snapshot {
         Ok(())
     }
 
+    /// Use the snapshot digest as the history filename only if it is 64 hex digits.
     fn history_path(&self, directory: &Path) -> Result<std::path::PathBuf, String> {
         if self.digest.len() != 64 || !oid(&self.digest) {
             return Err("Invalid Git registration".into());
@@ -421,6 +422,11 @@ pub fn fetch_with_cache_status(
     acquire(cache, selection, previous, cancel, progress, previous_cache_verified, None)
 }
 
+/// Follow the selected ref for a new connection or a refresh from `previous`.
+/// With `exact`, fetch the saved commit and require the rebuilt records and history
+/// to match its digest. `previous_cache_verified` starts unset, becomes true on a
+/// verified prior cache and turns false on a non-cancelled failure checking that
+/// cache. Transport failures alone do not invalidate a verified cache.
 fn acquire(
     cache: &Path,
     selection: Selection,

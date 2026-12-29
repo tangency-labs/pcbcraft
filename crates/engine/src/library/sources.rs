@@ -1877,6 +1877,7 @@ pub struct ResolvedPart {
     pub(crate) reviewed_digest: Option<String>,
 }
 impl PartialEq for ResolvedPart {
+    /// Compare definitions, not transient review digests that disappear on project reopen.
     fn eq(&self, other: &Self) -> bool {
         self.definition == other.definition
             && self.symbol == other.symbol
@@ -1914,7 +1915,7 @@ impl ResolvedPart {
         value
     }
 }
-/// Fingerprint exact dependency content, so refreshing a category or footprint invalidates a pending placement.
+/// Bind pending placement to exact dependency content and, for a fetched part, its reviewed Git provenance.
 pub fn part_digest(part: &ResolvedPart) -> String {
     let mut hasher = Sha256::new();
     hasher.update(part.snapshot().to_string().as_bytes());
@@ -2041,6 +2042,8 @@ impl Catalog {
         self.validate_part(part)
     }
 
+    /// Reject a missing or conflicting dependency, or a winner whose provider, Git
+    /// origin, path or content digest differs from the accepted review.
     fn check_reviewed_record(&self, dep_key: &Key, expected: &fetch_part::ReviewedRecord) -> Result<(), String> {
         if self.conflicts.contains(dep_key) {
             return Err(format!("Conflicting {}.", dep_key.describe()));
@@ -2064,7 +2067,9 @@ impl Catalog {
         Ok(())
     }
 
-    /// Resolve only direct symbol/category/footprint dependencies, so cache initialization cannot recurse.
+    /// Resolve direct dependencies without recursively initializing the part cache.
+    /// For reviewed parts, also require the symbol category, bound models and recorded
+    /// Git provenance to match before attaching the review digest.
     fn resolve_part_uncached(&self, reference: &Reference) -> Result<ResolvedPart, String> {
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
         let mut resolved = self.resolve_part_structural(reference)?;
@@ -2088,6 +2093,9 @@ impl Catalog {
         Ok(resolved)
     }
 
+    /// Charge for category and model lookups, record digests and the closure digest.
+    /// A structurally valid part still fails if a reviewed source, Git revision, path
+    /// or digest changed, just as in synchronous resolution.
     async fn resolve_part_uncached_cooperative(&self, reference: &Reference, meter: &WorkMeter) -> Result<ResolvedPart, String> {
         let key = Key { library: reference.library.clone(), kind: Kind::Part, id: reference.id.clone(), revision: reference.revision };
         let part = self.exact(reference, Kind::Part)?.part().ok_or("Expected a part record.")?;
@@ -2524,8 +2532,9 @@ impl Catalog {
         Ok(())
     }
 
+    /// Reject history, record, field or assertion conflicts and invalid part dependencies.
+    /// Share structural checks across this source's generic parts and orderable variants.
     fn validate_git(&self, source: &NativeSource) -> Result<(), CommandError> {
-        // Share structural checks across this source's generic parts and orderable variants.
         let mut parts = GitParts::new(self);
         // A revision can move between folders after the first folder has already dropped it.
         for (peer_id, peer) in &self.sources {

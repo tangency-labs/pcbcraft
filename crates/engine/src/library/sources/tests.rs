@@ -94,6 +94,8 @@ thread_local! {
     pub(super) static STRUCTURAL_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The 128 variants share two structural evaluations per catalog, not placement
+/// cache entries. Cache broken roots too, but still reject a variant's bad package.
 #[test]
 fn git_validation_resolves_each_exact_part_once_per_catalog_pass() {
     let mut docs = resistor_documents();
@@ -139,6 +141,8 @@ fn git_validation_resolves_each_exact_part_once_per_catalog_pass() {
     assert!(error.contains("declared package variant"), "{error}");
 }
 
+/// Two four-record reviews fill the test budget even after disconnect. Replacing
+/// one fits; a third must fail without evicting the first review's provider checks.
 #[test]
 fn part_fetch_review_limit_survives_disconnects_and_counts_replacements_once() {
     let mut session = Session::default();
@@ -185,6 +189,8 @@ fn part_fetch_review_limit_survives_disconnects_and_counts_replacements_once() {
     assert!(session.libraries().placement_parts("parts-demo").is_empty());
 }
 
+/// With one work unit per poll, cooperative resolution must cache the same reviewed
+/// digest as synchronous resolution and reject an identical but unreviewed symbol source.
 #[test]
 fn resolve_part_cooperative_enforces_reviewed_closure_and_caches_digest() {
     use std::{

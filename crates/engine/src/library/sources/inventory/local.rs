@@ -68,6 +68,9 @@ impl GitPin {
         format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
     }
 
+    /// Require a valid Git origin, commit and snapshot digest, a 64-digit lowercase hex
+    /// definition digest and a native JSON path in the record kind's directory. The saved
+    /// fingerprint must bind that path, repository and digest to this exact key.
     fn valid(&self) -> bool {
         let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
         let directory = match self.key.kind {

@@ -12,6 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Create and select a local Git provider with the requested symbol, two-package
+/// part or both. Return the registered commit after breaking the branch's manifest
+/// so a fetch that follows the tip cannot pass.
 fn register(manager: &mut Sources, root: &Path, id: &str, symbol: bool, part: bool) -> String {
     let repo = root.join(id);
     fs::create_dir(&repo).unwrap();
@@ -49,6 +52,8 @@ fn register(manager: &mut Sources, root: &Path, id: &str, symbol: bool, part: bo
     commit
 }
 
+/// Start a fetch and drain its result without accepting it. For cancellation cases,
+/// check that the worker excludes other reads before requesting cancellation.
 fn run_fetch(manager: &mut Sources, session: &Session, cancel: bool) {
     let ctx = egui::Context::default();
     manager.start_part_fetch(session, &ctx).unwrap();
@@ -59,6 +64,7 @@ fn run_fetch(manager: &mut Sources, session: &Session, cancel: bool) {
     finish_fetch(manager, &ctx);
 }
 
+/// Poll until the worker releases its slot, failing the test if still busy at 30 seconds.
 fn finish_fetch(manager: &mut Sources, ctx: &egui::Context) {
     let start = Instant::now();
     while manager.fetch.running() {
@@ -68,6 +74,8 @@ fn finish_fetch(manager: &mut Sources, ctx: &egui::Context) {
     }
 }
 
+/// Scrolling a short pane must expose the accept action and its result without
+/// recomputing the worker's dependency rows during repaints.
 #[test]
 fn part_fetch_review_scrolls_to_accept_in_a_short_split_pane() {
     let dir = tempfile::tempdir().unwrap();
@@ -121,17 +129,20 @@ fn part_fetch_review_scrolls_to_accept_in_a_short_split_pane() {
     assert!(pane.contains_rect(h.get_by_label(message).rect()));
 }
 
+/// Rebuild a single provider's snapshot with retained history and reopen the placed part offline.
 #[test]
 fn same_repository_part_fetch() {
     round_trip(false);
 }
 
+/// Recover from a missing symbol provider and preserve both repositories' pins offline.
 #[test]
 fn split_repository_part_fetch() {
     round_trip(true);
 }
 
-// Refresh A -> B, dropping a record, then move the branch to an unusable C.
+/// Register commit B after it drops A's old footprint, store the removed history
+/// outside the cache, then break the manifest at C. Return B for pin checks.
 fn refresh_removing_record(manager: &mut Sources, root: &Path) -> String {
     let repo = root.join("parts");
     let cache = root.join("cache");
@@ -153,6 +164,7 @@ fn refresh_removing_record(manager: &mut Sources, root: &Path) -> String {
     b
 }
 
+/// Place the generic resistor through Parts Catalog and return the UI for snapshot checks.
 fn place_resistor(app: PcbApp) -> Harness<'static, PcbApp> {
     let mut h = Harness::builder().with_size(egui::vec2(1400., 1000.)).with_max_steps(40).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
@@ -165,6 +177,9 @@ fn place_resistor(app: PcbApp) -> Harness<'static, PcbApp> {
     h
 }
 
+/// Delete the cache after advancing one repository or a separate symbol provider.
+/// Retry missing history or provider failures, cancellation and a stale catalog;
+/// verify placement pins the saved commits and reopens identically without the repos.
 fn round_trip(split: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -229,6 +244,8 @@ fn round_trip(split: bool) {
     assert_eq!(encode_documents(decode_documents(&saved).unwrap()).unwrap(), saved);
 }
 
+/// Preserve completed cache checks across later failures, without treating cancellation
+/// as corruption or applying a stale failure to a replacement registration.
 #[test]
 fn loaded_provider_cache_outcomes_follow_checked_locators_even_on_failure() {
     let dir = tempfile::tempdir().unwrap();
@@ -284,6 +301,8 @@ fn loaded_provider_cache_outcomes_follow_checked_locators_even_on_failure() {
     assert!(Arc::ptr_eq(&project, &session.snapshot().unwrap()));
 }
 
+/// Cache the missing-symbol diagnostic until the selection changes. Reject the
+/// footprint-only revision but allow the second revision with a schematic symbol.
 #[test]
 fn footprint_only_revision_cannot_be_offered_for_schematic_placement() {
     let dir = tempfile::tempdir().unwrap();
@@ -338,6 +357,8 @@ fn footprint_only_revision_cannot_be_offered_for_schematic_placement() {
     assert_eq!(candidates.iter().map(|part| part.revision).collect::<Vec<_>>(), [2]);
 }
 
+/// With a newer revision using another footprint, selecting the reviewed older row
+/// must match MCP's project library and resolve to the same part and footprint offline.
 #[test]
 fn reviewed_historical_revision_places_the_same_part_and_pins_as_mcp() {
     let dir = tempfile::tempdir().unwrap();
@@ -429,6 +450,8 @@ fn reviewed_historical_revision_places_the_same_part_and_pins_as_mcp() {
     assert_eq!(offline["footprints"], resolved["footprints"]);
 }
 
+/// Reject unsupported geometry or a missing alternate footprint even when unused,
+/// and reject a conflicting symbol provider without publishing or editing the project.
 #[test]
 fn missing_or_unsupported_unselected_footprint_and_conflicting_sources_do_not_publish() {
     let dir = tempfile::tempdir().unwrap();
@@ -472,6 +495,8 @@ fn missing_or_unsupported_unselected_footprint_and_conflicting_sources_do_not_pu
     assert!(Arc::ptr_eq(&before, &app.session.snapshot().unwrap()));
 }
 
+/// Require the symbol's separate category provider, reject removal or substitution,
+/// then restore it and verify both category definitions and commits offline.
 #[test]
 fn symbol_category_needs_its_own_selected_provider() {
     let dir = tempfile::tempdir().unwrap();
@@ -580,8 +605,8 @@ fn symbol_category_needs_its_own_selected_provider() {
     }
 }
 
-// A standalone symbol already owns drawing r1. A later part must not silently reuse a
-// different schema at that address, or repin an identical schema to a newer commit.
+/// Place a standalone symbol first. A later part must reject a changed drawing schema
+/// at the same revision and keep the original pin when only the commit changed.
 fn check_existing_drawing(manager: &mut Sources, original: &Session, root: &Path, commit: &str) {
     let mut standalone = Session::default();
     standalone.open_snapshot(original.snapshot().unwrap());
@@ -638,6 +663,8 @@ fn check_existing_drawing(manager: &mut Sources, original: &Session, root: &Path
     manager.registered[2].path = path;
 }
 
+/// Reject duplicate symbol providers, then invalidate the single-provider preview
+/// when its registration disappears before acceptance.
 #[test]
 fn ambiguous_part_fetch_requires_one_provider_and_rejects_changed_registration() {
     let dir = tempfile::tempdir().unwrap();
@@ -656,6 +683,8 @@ fn ambiguous_part_fetch_requires_one_provider_and_rejects_changed_registration()
     assert!(manager.start_part_fetch(&session, &egui::Context::default()).unwrap_err().contains("Missing Git connection"));
 }
 
+/// Retained history belongs under the app's absolute storage directory when available,
+/// not under the disposable cache. Check the acquired lease when one can be opened.
 #[test]
 fn cache_lease_uses_app_storage_dir_for_git_history() {
     assert_eq!(crate::STORAGE_NAME, "PCBCraft");
@@ -666,6 +695,8 @@ fn cache_lease_uses_app_storage_dir_for_git_history() {
     }
 }
 
+/// Even with a project copy, a conflicting catalog category or field type must block
+/// resolution and placement without advancing the project revision.
 #[test]
 fn placement_rejects_conflicting_catalog_symbol_category() {
     let dir = tempfile::tempdir().unwrap();
@@ -757,6 +788,8 @@ fn placement_rejects_conflicting_catalog_symbol_category() {
     }
 }
 
+/// A shadowed part or missing alternate model blocks live placement of the default
+/// package. Restoring the providers must also pin the alternate model for offline drafts.
 #[test]
 fn alternate_package_model_provider_removal_refuses_until_restored() {
     let dir = tempfile::tempdir().unwrap();
@@ -904,16 +937,21 @@ fn alternate_package_model_provider_removal_refuses_until_restored() {
     }
 }
 
+/// Adding an unrelated footprint to the shared repository invalidates the old review.
 #[test]
 fn same_repository_fast_forward_refresh_requires_re_review() {
     fast_forward_refresh(false);
 }
 
+/// Advancing only the symbol repository still invalidates the part's review.
 #[test]
 fn split_provider_fast_forward_refresh_requires_re_review() {
     fast_forward_refresh(true);
 }
 
+/// Fast-forward the shared or symbol-only provider. Block stale placement until
+/// re-review refreshes the open catalog, then check that an existing project keeps
+/// its pins while a fresh project takes the reviewed commit.
 fn fast_forward_refresh(split: bool) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -1097,6 +1135,8 @@ fn fast_forward_refresh(split: bool) {
     }
 }
 
+/// Accepting already loaded sources must refresh the open catalog's selection so
+/// placement uses the reviewed digest and pins the correct provider for each record.
 #[test]
 fn accepting_already_loaded_providers_refreshes_open_parts_catalog() {
     let dir = tempfile::tempdir().unwrap();
@@ -1184,6 +1224,8 @@ fn accepting_already_loaded_providers_refreshes_open_parts_catalog() {
     }
 }
 
+/// Reapplying the same reviewed substitute after reopen must leave the revision and
+/// saved bytes unchanged even though review digests are session-only.
 #[test]
 fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     let dir = tempfile::tempdir().unwrap();
