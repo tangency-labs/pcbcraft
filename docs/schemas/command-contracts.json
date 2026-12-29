@@ -44502,8 +44502,8 @@
           }
         },
         "required": [
-          "view",
-          "action"
+          "action",
+          "view"
         ],
         "type": "object"
       },
@@ -44524,8 +44524,8 @@
           }
         },
         "required": [
-          "view",
-          "path"
+          "path",
+          "view"
         ],
         "type": "object"
       },
@@ -45194,8 +45194,8 @@
           }
         },
         "required": [
-          "source",
           "path",
+          "source",
           "symbols"
         ],
         "type": "object"
@@ -45741,8 +45741,8 @@
           }
         },
         "required": [
-          "view",
-          "path"
+          "path",
+          "view"
         ],
         "type": "object"
       },
@@ -46090,8 +46090,8 @@
           }
         },
         "required": [
-          "view",
           "filename",
+          "view",
           "visible"
         ],
         "type": "object"
@@ -46409,8 +46409,8 @@
           }
         },
         "required": [
-          "view",
-          "board"
+          "board",
+          "view"
         ],
         "type": "object"
       },
@@ -46730,8 +46730,8 @@
           }
         },
         "required": [
-          "id",
-          "destination"
+          "destination",
+          "id"
         ],
         "type": "object"
       },
