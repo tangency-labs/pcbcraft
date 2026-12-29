@@ -38,7 +38,7 @@ both PCB Layout and the 3D viewer for that layer.
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangles, Board Outline circles and arcs, corner rounds and chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
+| Draw | Active-layer lines and rectangles, circles and arcs on any layer except copper, corner rounds and chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends, circular arc ends and midpoints, and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
@@ -79,6 +79,14 @@ whole shape, select it and drag its center handle or press **M**.
 For an open chain, click a segment to edit its length. Its second point
 moves along the segment and the next segment shares that point. Separate
 drawings do not stay connected when you resize them.
+
+**Circle** and **Arc** work the same way on every visible layer except copper,
+including silkscreen, mechanical, fabrication and user layers. The new shape uses
+the current line width and stays selected, so you can click its diameter or radius
+or drag its rim straight away. Unlike a Board Outline cut-out, a technical drawing
+may cross the board edge or another graphic. It does not change the board edge,
+clearance to the edge or copper zones. On a copper or hidden layer both tools are unavailable, and
+switching to one cancels an unfinished shape.
 
 **Track / line width** sets the stroke for new drawings. To change an
 existing path, select it and edit **Properties → Line width**. This changes
@@ -195,6 +203,17 @@ and save the package. Open the **Manufacturing** workspace and choose **Open ZIP
 to inspect the package you saved. Toggle layers separately to review copper,
 silkscreen, the board outline, drill hits and the assembly layers.
 
+For a bare-board panel, leave assembly layers off and choose **Repeat board in a panel**.
+Set rows, columns and gap, then expand **Copy rotations** for clockwise quarter turns
+in reading order. **Rails and registration** adds edge strips, top-side fiducials
+and non-plated tooling holes. Measure their centres right and down from the panel's
+top left. Include Board Outline, top copper, top mask and drill to see all these features.
+Check the displayed minimum gap before generating. **Save recipe** records the layout
+as one undoable project edit. Reopening the recipe and generating again uses the
+current board, not a frozen copy. The profile contains closed contours; it does not
+add breakaway tabs or scoring. **Check connectivity** in Manufacturing reports a panel
+of several copies as unsupported.
+
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 
 ## Preview the board in 3D
@@ -309,6 +328,7 @@ use the open board geometry, including edits before Save.
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
 - <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
 - <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
+- <a name="bulk-reference-text"></a>[Edit the reference text of several footprints](pcb/bulk-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)

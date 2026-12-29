@@ -1275,6 +1275,41 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
     assert!(h.query_by_label(short_label).is_none());
 }
 
+/// A collapsed limit draft explains why Apply is disabled. Use the same named controls as live MCP.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn removal_limit_draft_stays_visible_until_saved() {
+    use super::assembly_export::live_click;
+
+    let mut h = fixture(true);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    open(&mut h);
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    let toggle = "board_update:removal_limit";
+    live_click(&mut h, toggle);
+    live_click(&mut h, "board_update:limit_value");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.event(egui::Event::Text("20".into()));
+    h.run();
+    live_click(&mut h, toggle);
+    let warning = "Unsaved limit. Open Removal limit to save a new value or re-enter 10.";
+    h.get_by_label(warning);
+    assert!(h.query_by_label("Save removal limit").is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.cached_board_update().unwrap().removal_safety.limit, 10);
+    live_click(&mut h, toggle);
+    live_click(&mut h, "board_update:save_limit");
+    assert_eq!(h.state().session.cached_board_update().unwrap().removal_safety.limit, 20);
+    assert!(h.query_by_label(warning).is_none());
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
 /// Require explicit confirmation in a short host and clear it after changing checked rows.
 #[test]
 fn over_limit_removals_require_fresh_dialog_confirmation() {

@@ -458,3 +458,27 @@ fn the_tuning_job_plans_off_the_session_and_refuses_a_stale_publication() {
     }
     assert_eq!(report["tune_track_length"], direct["tune_track_length"]);
 }
+
+/// The meander keeps the edge clearance of the net's class, as DRC checks it, not only the
+/// board's own: a tuning that fits 6 mm above the board edge is refused once the net's class
+/// asks for 5 mm, and nothing changes.
+#[test]
+fn a_meander_keeps_its_net_class_edge_clearance() {
+    let (mut s, target, _, _, middle, away) = tunable();
+    let segment = view(&s).tracks().iter().find(|t| t.id == middle).cloned().unwrap();
+    let (bottom_mm, left_mm) = ((segment.start.y_nm + 6_000_000) / 1_000_000, segment.start.x_nm.min(segment.end.x_nm) / 1_000_000 - 20);
+    crate::board::drc::tests::outline_square(&mut s, left_mm, bottom_mm - 100, 100);
+    let params = json!({"track":middle,"add_length_nm":2_000_000,"amplitude_max_nm":3_000_000,"side":away,"dry_run":true});
+    tune(&mut s, params.clone()).expect("the board's own edge clearance is met");
+    let run = |s: &mut Session, command: &str, mut params: Value| {
+        params["expected_revision"] = json!(s.revision());
+        s.execute(command, &params).unwrap();
+    };
+    run(&mut s, crate::net_classes::CREATE, json!({"name":"Strict","rules":{"edge_clearance_nm":5_000_000}}));
+    let class = s.project().unwrap().net_classes().definitions[0].id;
+    run(&mut s, crate::nets::SET_CLASSES, json!({"target":target,"classes":[class]}));
+    let revision = s.revision();
+    let error = tune(&mut s, params).unwrap_err();
+    assert!(error.contains("within the 5000000 nm edge clearance"), "{error}");
+    assert_eq!(s.revision(), revision);
+}

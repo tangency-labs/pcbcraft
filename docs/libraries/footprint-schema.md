@@ -393,6 +393,15 @@ override. The whole edit validates and commits as one transaction. Physical prin
 appearance requires a native footprint definition. The legacy marker's editor
 annotation retains its earlier offset-only behavior.
 
+`pcb.set_footprint_reference_settings` takes the board target, a `footprints`
+list, `expected_revision` and a `set` object, a `reset` list or both. It writes
+the same `reference_text` fields on every listed placement, except `text`, and
+never the offset. `height_nm` and `stroke_width_nm` are set separately; the
+stored `size` pair takes the other value from the placement. The whole edit
+validates and commits as one transaction, and a refusal names each placement
+that cannot take the result. See
+[Edit the reference text of several footprints](../pcb/bulk-reference-text.md).
+
 ## Placement output conventions
 
 The Base [placement file](../manufacturing/bom-and-placement.md) writes one row

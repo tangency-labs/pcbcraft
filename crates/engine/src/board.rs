@@ -71,6 +71,7 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod panel;
 pub mod placement_forces;
 pub mod placement_report;
 pub mod plane_zone;
@@ -102,6 +103,7 @@ pub mod spacing_tables;
 pub mod specctra;
 pub mod statistics;
 pub mod stitch;
+pub mod swap_proposal;
 pub mod teardrop;
 pub mod test_point_report;
 pub mod test_points;
@@ -597,9 +599,9 @@ pub(crate) struct Board {
     by_component: BTreeMap<u64, usize>,
 }
 impl Board {
-    /// Return whether two boards have identical physical state. Three authored records are not
-    /// physical copper and are ignored: reference-only `relations`, `reference_intent` (plane
-    /// defaults and profiles) and `waivers`, so editing one alone never counts as a physical change.
+    /// Return whether two boards have identical physical state. Ignore nonphysical records:
+    /// `relations`, `dimension_follow`, `removal_limit`, `reference_intent` (plane defaults
+    /// and profiles) and `waivers`.
     /// Exhaustively destructures `Board` so new physical fields are never missed.
     pub(crate) fn same_physical(&self, other: &Self) -> bool {
         let Self {

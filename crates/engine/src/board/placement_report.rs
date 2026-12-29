@@ -2,7 +2,7 @@
 //!
 //! The report summarises the airwires [`BoardView::ratsnest`] draws, so an agent can compare two
 //! placements before routing: total airwire length, proper crossings between airwires, and
-//! per-net and per-footprint totals with the longest airwires. It never builds a second
+//! per-net, per-net-class and per-footprint totals with the longest airwires. It never builds a second
 //! connection model; a different display approximation changes these figures with it.
 
 use super::{
@@ -64,6 +64,33 @@ pub struct NetRow {
     pub crossings: usize,
 }
 
+/// Which nets one [`ClassRow`] adds up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClassGroup {
+    /// The nets of one net class.
+    Class,
+    /// Nets without a net class.
+    Unclassified,
+    /// Board nets that no current schematic net matches, such as one waiting for Update PCB, so
+    /// their classes are not known.
+    Unresolved,
+}
+
+/// Totals for the nets of one net class. A net with several classes counts in each of them, so
+/// rows can add up to more than the board totals.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ClassRow {
+    pub group: ClassGroup,
+    /// The class's ID and name; `None` for the two groups that are not a class.
+    pub class: Option<uuid::Uuid>,
+    pub name: Option<String>,
+    /// Nets with at least one listed airwire.
+    pub nets: usize,
+    pub airwires: usize,
+    pub length_nm: i64,
+}
+
 /// Totals for one placed footprint: every airwire with at least one end on it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct FootprintRow {
@@ -121,6 +148,8 @@ pub struct PlacementReport {
     pub crossings_incomplete_reason: Option<String>,
     pub missing_endpoints: usize,
     pub nets: Ranked<NetRow>,
+    /// Totals per net class, longest first.
+    pub net_classes: Ranked<ClassRow>,
     pub footprints: Ranked<FootprintRow>,
     pub crossing_net_pairs: Ranked<NetPairRow>,
     pub longest_airwires: Ranked<LongAirwire>,
@@ -294,7 +323,7 @@ pub type RetiredSymbol<'a> = &'a dyn Fn(&super::update::PartInstanceState) -> Op
 impl BoardView<'_> {
     /// Summarise the airwires the ratsnest draws on this board. `footprints` keeps only
     /// airwires with an end on one of those placements and lists only those placements;
-    /// `None` reports the whole board. Each ranked list keeps `limit` rows: nets and
+    /// `None` reports the whole board. Each ranked list keeps `limit` rows: nets, net classes and
     /// footprints by length, longest first; net pairs by crossings, most first; ties by
     /// name or ID, so the same placement always gives the same report. The ratsnest's own
     /// errors, such as a board without accepted connectivity, are `unavailable`; crossings
@@ -366,6 +395,7 @@ impl BoardView<'_> {
             )));
         }
 
+        let class_rows = self.net_class_rows(&nets);
         let mut net_rows: Vec<NetRow> =
             nets.into_iter().map(|(net, (airwires, length_nm, crossings))| NetRow { net: net_name(net), airwires, length_nm, crossings }).collect();
         net_rows.sort_by(|a, b| b.length_nm.cmp(&a.length_nm).then_with(|| a.net.cmp(&b.net)));
@@ -421,6 +451,7 @@ impl BoardView<'_> {
             }),
             missing_endpoints,
             nets: Ranked::cut(net_rows, limit),
+            net_classes: Ranked::cut(class_rows, limit),
             footprints: Ranked::cut(part_rows.into_iter().map(|(_, row)| row).collect(), limit),
             crossing_net_pairs: Ranked::cut(rank_net_pairs(pairs, net_name), limit),
             longest_airwires: Ranked { omitted: lines.len() - longest.len(), rows: longest_rows },
@@ -428,6 +459,42 @@ impl BoardView<'_> {
             decoupling_complete: decoupling_incomplete.is_none(),
             decoupling_incomplete_reason: decoupling_incomplete,
         })
+    }
+
+    /// Add up `nets`, keyed by accepted-net index with (airwires, length, crossings), per net
+    /// class: longest first, then by name and class ID, with the groups that are not a class last
+    /// among equals. A board net takes the classes of the current schematic net its terminals
+    /// match; one without such a net is [`ClassGroup::Unresolved`], never guessed by name.
+    fn net_class_rows(self, nets: &BTreeMap<usize, (usize, i64, usize)>) -> Vec<ClassRow> {
+        let counterparts = self.net_counterparts();
+        let registered = super::route_length::signal_path::persistent_nets(self.project(), &counterparts);
+        let mut totals = BTreeMap::<(ClassGroup, Option<uuid::Uuid>), (usize, usize, i64)>::new();
+        for (net, &(airwires, length_nm, _)) in nets {
+            // Only a net that still matches the schematic has known classes. An older project can
+            // match without a persistent record, and then it has none.
+            let matched = matches!(counterparts.board_to_schematic(*net), super::view::NetCounterpart::Matched(_));
+            let classes = registered.get(net).map(|&id| self.net_class_ids(id)).unwrap_or_default();
+            let groups: Vec<_> = match (matched, classes.is_empty()) {
+                (false, _) => vec![(ClassGroup::Unresolved, None)],
+                (true, true) => vec![(ClassGroup::Unclassified, None)],
+                (true, false) => classes.into_iter().map(|class| (ClassGroup::Class, Some(class))).collect(),
+            };
+            for group in groups {
+                let total = totals.entry(group).or_default();
+                total.0 += 1;
+                total.1 += airwires;
+                total.2 += length_nm;
+            }
+        }
+        let mut rows: Vec<ClassRow> = totals
+            .into_iter()
+            .map(|((group, class), (nets, airwires, length_nm))| {
+                let name = class.and_then(|class| self.net_class_name(class)).map(str::to_owned);
+                ClassRow { group, class, name, nets, airwires, length_nm }
+            })
+            .collect();
+        rows.sort_by(|a, b| b.length_nm.cmp(&a.length_nm).then_with(|| (a.group, &a.name, a.class).cmp(&(b.group, &b.name, b.class))));
+        rows
     }
 
     /// Distances from capacitor pads to the ICs they may decouple, farthest first. A supply net

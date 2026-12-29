@@ -1533,7 +1533,9 @@ impl BoardView<'_> {
     }
 
     /// Shared island short detection used by both [`Self::copper_shorts`] and DRC. `intent` is
-    /// the snapshot's `board_intent_memberships`, captured once by the caller. When
+    /// the snapshot's `board_intent_memberships`, captured once by the caller. An island is a
+    /// short when it joins two of: distinct intended nets, and pads of distinct pins that have
+    /// no net (each such pin counts on its own; pads without a pin do not count). When
     /// `include_jumpers` is true (full DRC), also reports internal footprint jumper groups whose
     /// pads span distinct intended nets.
     fn collect_shorts<'a>(
@@ -1575,19 +1577,29 @@ impl BoardView<'_> {
             .collect();
         for island in members {
             let mut nets = BTreeMap::<usize, Vec<TerminalKey>>::new();
+            // Pads of pins without a net, by pin: each is apart from every other net and pin,
+            // so copper joining one to anything else connects what the schematic keeps apart.
+            let mut netless = BTreeMap::<TerminalKey, String>::new();
             for &node in island {
-                if let Some(net) = intrinsic[node] {
-                    let terminals = nets.entry(net).or_default();
-                    if let Some(Some(terminal)) = memberships.get(node) {
-                        terminals.push(terminal.clone());
+                match (intrinsic[node], memberships.get(node)) {
+                    (Some(net), terminal) => {
+                        let terminals = nets.entry(net).or_default();
+                        if let Some(Some(terminal)) = terminal {
+                            terminals.push(terminal.clone());
+                        }
                     }
+                    (None, Some(Some(terminal))) => {
+                        netless.entry(terminal.clone()).or_insert_with(|| item_info(node).0);
+                    }
+                    (None, _) => {}
                 }
             }
-            if nets.len() < 2 {
+            if nets.len() + netless.len() < 2 {
                 continue;
             }
             let nets = short_nets(nets);
-            let names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            let mut names: Vec<_> = nets.iter().map(|net| format!("{} (net {})", net.name, net.net + 1)).collect();
+            names.extend(netless.values().map(|pad| format!("pad {pad} (no net)")));
             let at = island.first().map(|&node| item_info(node).1);
             let mut names_of_items: Vec<_> = island.iter().map(|&node| item_info(node).0).collect();
             names_of_items.sort();
@@ -1595,7 +1607,11 @@ impl BoardView<'_> {
                 found.push(Violation {
                     origin: Origin::Standard,
                     kind: Kind::Short,
-                    message: format!("Copper island connects intended nets {}", names.join(", ")),
+                    message: if netless.is_empty() {
+                        format!("Copper island connects intended nets {}", names.join(", "))
+                    } else {
+                        format!("Copper island connects {}, which the schematic keeps apart", names.join(", "))
+                    },
                     at,
                     items: names_of_items,
                     clearance: None,
@@ -2425,6 +2441,12 @@ impl Outline {
         self.ambiguous.iter().any(|(_, drawings)| drawings.contains(&drawing))
     }
 
+    /// The outline edges [`Self::allows_copper`] measures one contour against: none when it
+    /// answers without a scan, for a failed cut-out profile or no closed outline.
+    pub(super) fn copper_scan_edges(&self) -> usize {
+        if self.cutout_error.is_some() || self.polygons.is_empty() { 0 } else { self.edges.len() }
+    }
+
     /// Closed outlines constrain copper placement and enforce the effective edge clearance.
     pub(super) fn allows_copper(&self, contour: &Contour, clearance_nm: i64) -> bool {
         if self.cutout_error.is_some() {
@@ -2767,12 +2789,20 @@ impl Session {
             overrides = json!({});
         }
         if let Some(fields) = overrides.as_object_mut() {
-            for name in ["board", "offset", "after", "limit", "fingerprint"] {
+            for name in ["board", "offset", "after", "limit", "fingerprint", "fabrication_profile"] {
                 fields.remove(name);
             }
         }
         let page = Page::from_params(params)?;
-        Ok((view, view.resolve_rules(&overrides)?, page))
+        let mut effective = view.resolve_rules(&overrides)?;
+        if let Some(document) = params.get("fabrication_profile") {
+            let profile = capability::profile(document).map_err(|error| CommandError::InvalidParams(format!("fabrication_profile: {error}")))?;
+            tighten_minimums(&mut effective, &profile);
+            if view.authored_rules().is_some() {
+                effective.values.validate_via_bounds().map_err(CommandError::InvalidParams)?;
+            }
+        }
+        Ok((view, effective, page))
     }
 }
 
@@ -2826,6 +2856,28 @@ mod job;
 pub use job::{CheckJob, CheckProgress, CheckSource, CompletedCheck};
 
 pub mod capability;
+
+/// Apply only the profile entries that correspond to hard design-rule minimums.
+fn tighten_minimums(effective: &mut super::rules::Effective, profile: &super::fabrication_profile::FabricationProfile) {
+    use capability::{Limit, Wanted};
+    let rules = &mut effective.values;
+    for (field, minimum, entry) in [
+        ("clearance_nm", &mut rules.clearance_nm, Limit::CopperSpacing),
+        ("min_track_width_nm", &mut rules.min_track_width_nm, Limit::TraceWidth),
+        ("edge_clearance_nm", &mut rules.edge_clearance_nm, Limit::CopperToEdge),
+        ("min_via_diameter_nm", &mut rules.min_via_diameter_nm, Limit::ViaLand),
+        ("min_annular_ring_nm", &mut rules.min_annular_ring_nm, Limit::AnnularRing),
+    ] {
+        if let Some(Wanted::Length(limit)) = entry.of(profile)
+            && limit > *minimum
+        {
+            *minimum = limit;
+            effective
+                .sources
+                .insert(field.into(), super::rules::Source::FabricationProfile { profile: profile.id, revision: profile.revision, entry });
+        }
+    }
+}
 
 pub mod dirty;
 pub use dirty::{ChangeKind, DirtyRegion, EditDelta, ObjectChange, RegionFootprint};

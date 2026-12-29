@@ -25,6 +25,24 @@ and stays in the list until removed. Empty and unavailable previews have
 placeholders; previews load in the background without opening or changing a project. Browser uploads have no reusable local path,
 so recent projects are desktop-only. Home does not automatically reopen a project.
 
+**Quick tools** holds tools that need no project. **Gerber Viewer** shows the
+fabrication ZIP picker of the Manufacturing workspace straight from Home. It opens
+fabrication ZIPs exported by PCBcraft, which carry a manifest with the size and
+SHA-256 hash of each file. Single Gerber or drill files, and ZIPs made by other
+tools, are not supported yet: they are refused with the reason in the status bar.
+Home stays up until the package has loaded, so cancelling the picker or choosing a
+file that cannot be read changes nothing. If you leave Home or open a project before
+the package has loaded, it is not opened and the status bar says so: choose
+**Gerber Viewer** again. A valid package opens in Manufacturing
+without creating a project, a recent-project entry or a save question. It takes the
+place of a saved fabrication ZIP that was waiting to open in Manufacturing when you
+chose the card. **Last export** then opens the file that is at that ZIP's path now,
+without comparing it with what was exported. An open
+project keeps its unsaved edits and Undo history, and the package is not attached
+to it; choose its workspace from the workspace picker to go back. The house button
+returns to Home. For automation the card is the live target
+`home:gerber_viewer_tile`.
+
 **Example projects** shows the bundled demos, the sensor node and the dual LED
 flasher described in [`examples/`](../examples/README.md), with a schematic
 preview and a one-line description. Home previews prefer a 3D board view when
@@ -220,7 +238,9 @@ filter buttons above the cards limit them: **Light** or **Dark**, **Standard** o
 leave with the other filters kept. Click a button again to turn it off. When no
 theme matches, the picker says so; **Clear filters** shows every theme again.
 Filters only change which cards show, never the theme in use, and they are not
-saved.
+saved. The two buttons beside
+the filters show the cards as a **Carousel**, one row with arrows, or as a **Grid**,
+which is the default. That choice lasts while the app runs.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
@@ -229,6 +249,7 @@ the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
 the live targets `preferences:theme:<id>` and `preferences:theme_import`. The
+layout buttons are `preferences:theme_layout:carousel` and `:grid`, and the
 filter buttons are `preferences:theme_filter:light`, `:dark`, `:standard`,
 `:high_contrast` and `:imported`.
 
@@ -438,6 +459,11 @@ custom power name, and reopening uses the last presentation. The compact catalog
 stays open after Place or a drag onto the sheet. **A** focuses its search; **Esc**
 releases search focus before another Escape cancels a canvas tool.
 
+A live MCP client reads each window's search text in `inspect_editor` as
+`catalog_query` and sets it with `window.set_catalog_query`, in either
+presentation. The command leaves the catalog as typing in **Search parts**
+does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
+
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
 collapses it to its header, and **×** closes it. Returning from the large form
@@ -479,9 +505,9 @@ The move and disconnection share one undo step; placing a replacement at the vac
 pins connects it to the preserved wire ends.
 
 With multiple items selected, **M** moves the selection while disconnecting contacts
-to unselected objects. Selected symbols, wire routes and named-net labels move
-together; connections within the selection remain intact, and no-connect markers
-follow their selected owners. Unselected wires stay in place. **G** grabs the group
+to unselected objects. Selected symbols, wire routes, named-net labels, buses and
+bus entries move together; connections within the selection remain intact, and
+no-connect markers follow their selected owners. Unselected wires stay in place. **G** grabs the group
 while keeping external wires connected, as ordinary group dragging does. Click to
 place, or press **Esc** or right-click to cancel; placement is one undo step.
 A wire that stretches keeps any unselected label or power pin along its route: the
@@ -528,9 +554,16 @@ dialog hides its rows and says the schematic changed until you choose **Run agai
 MCP reads the same report. ERC checks no-connect markers and open endpoints,
 [bus names and entries](schematic/net-labels.md#bus-wires-and-entries),
 [hierarchical labels on sheets without a parent placement](schematic/hierarchical-sheets.md),
-undriven inputs, conflicting drivers and [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
+undriven inputs, conflicting drivers, open-collector or open-emitter nets without a pull resistor,
+[pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
+For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
+symbol with a resistor simulation model connecting the net to a power symbol or a net with a
+`power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
+Resistor arrays and other custom symbols without a resistor simulation model still warn, and rail
+polarity and do-not-populate are not checked; use **Show** to navigate to an open pin and
+**Waive…** to accept the finding.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
@@ -539,6 +572,9 @@ the severity, conflicting types, net, endpoint count and reason; hover over it f
 The report also includes the participating pins or interfaces. Parent sheet-pin
 mismatch, boundary direction and power-driver checks are not part of this report.
 See the [identity and storage contract](schematic/no-connect-markers.md).
+
+**Analyze → Power Tree** opens a card that follows each supply through its converters to
+its loads. Click a part in it to find it on the schematic. See [Power tree](schematic/power-tree.md).
 
 ### Wires
 
@@ -615,7 +651,10 @@ net with its authored names and terminal count. Applying also returns the new ju
 to the segment when its ends are anchored. It uses the same
 geometry as the canvas preview and commits one undo step. Optional `connect_ends` names
 up to two of that wire’s degree-one junction IDs to join to exact stationary pin or wire contacts;
-ordinary geometry-only commands omit it. These commands are available in
+ordinary geometry-only commands omit it. A leg or corner move (`schematic.move_wire_segment`,
+`schematic.move_wire_corner`) that would heal the wire onto another net's wire is refused with a
+`joins_nets` error listing the nets, and changes nothing; draw a wire between them to connect
+them on purpose. These commands are available in
 headless MCP and through the live desktop connection.
 
 Right-click a junction dot, or a wire leg that ends at a junction where two or more wire
@@ -903,7 +942,10 @@ The center is snapped so pins and wire corners stay on the grid; symbols
 mirror as above, wires and net labels are reflected, and wires to unselected
 parts stay on their pins. A move, rotation or mirror that would run such a
 following wire through a net label or power symbol of another net is refused
-with a message instead of joining the two nets; reroute that wire first. With a
+with a message instead of joining the two nets; reroute that wire first. A
+rotation or mirror that would lay a following wire along a wire of another net,
+or across a pin of another net, is refused the same way, since healing would
+later join the overlapping wires. With a
 symbol selected, **E** opens its expanded properties and **Delete** removes it.
 Each attached wire stays and ends where the symbol's pin was, still connected at
 its other end, so a replacement can be placed without redrawing the wiring.
@@ -979,7 +1021,10 @@ connected to a pad or set the active layer. The **Layers** panel also controls v
 
 Use the workspace picker to switch editors or select an open view in the title bar.
 Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
-Each tree remembers which branches you expanded. The chevron at the right of the
+Each tree remembers which branches you expanded. A live MCP client reads the
+folding rows a window's Browser shows in `inspect_editor` as `browser_nodes`, and
+expands or folds one with `window.set_browser_node`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). The chevron at the right of the
 Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
@@ -988,7 +1033,12 @@ the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspec
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
 collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins without changing the project. In PCB Layout the Net Inspector lists the
+pins without changing the project. The search field keeps at most 512 bytes of
+text. A live MCP client reads each window's search
+text in `inspect_editor` as `net_inspector_query` and sets it with
+`window.set_net_inspector_query`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). In PCB Layout the
+Net Inspector lists the
 board's nets alongside Properties. Each eye hides or shows that net's airwires
 in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
@@ -1234,7 +1284,11 @@ To author the default for future placements, edit the definition's reference
 offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
 the selected footprints' default references that cover pads, other references
 or the board edge to the first clear side of the footprint, in one undo step;
-see [Tidy reference text](pcb/tidy-reference-text.md).
+see [Tidy reference text](pcb/tidy-reference-text.md). With two or more footprints
+selected, **Properties** offers their shared reference text settings (visibility,
+font, height, stroke width, rotation and alignment) with **Mixed** values and
+per-setting **Reset**; see
+[Edit the reference text of several footprints](pcb/bulk-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
@@ -1304,7 +1358,14 @@ open path with Enter. Rectangle uses two opposite corners. Both use the grid
 and nearby graphic vertices, with the current Track / line width as the physical
 stroke. Esc cancels unfinished geometry before exiting the tool.
 
-On copper, these tools create conductive linework: a rectangle outline becomes
+**Draw → Circle** takes a center and a point on the rim. **Arc** takes a center, a
+start and an end direction, and keeps the shorter sweep. Both work on **Board
+Outline** and on every other visible layer except copper, with the same grid,
+line width and Esc behavior. Drag the rim of a circle or single arc to resize it,
+drag its center handle to move it, or click its diameter or radius to type an
+exact value.
+
+On copper, lines and rectangles create conductive linework: a rectangle outline becomes
 four connected segments. It participates in connectivity, short checks, DRC and
 fabrication and uses the ordinary copper selection/editing tools. Filled copper
 zones use **Layout → Place → Zone** to draw
@@ -1318,13 +1379,14 @@ remain documentation in the native board.
 
 Select **Board Outline** when drawing the physical boundary. Its centerline
 continues to define the board edge; a closed boundary is required for fabrication.
-Board drawings also support exact circular-arc edges (such as rounded corners or
-two-arc circular cut-outs), authored through MCP or command calls. DRC measures
+Board drawings support exact circular-arc edges, such as rounded corners or
+two-arc circular cut-outs. Draw them with **Circle**, **Arc** or **Corners →
+Round**, or author them through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
-and circles along their curves. Compound paths with arcs still use straight
-chords on the canvas. Moving a curved drawing translates its arc centers.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
+displays and picks arcs along their curves, in circles, single arcs and longer
+paths. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
 a through cutout. If a footprint contributes any outline path, even a closed
@@ -1558,7 +1620,8 @@ chosen User layer. **Export DXF** beside Output Setup saves chosen layers and th
 holes as a [DXF drawing](manufacturing/dxf-export.md) for mechanical CAD.
 
 Choose **Manufacturing** from the workspace picker, or from **Manufacture →
-Fabrication** in PCB Layout. In Manufacturing, **Open ZIP** opens a PCBcraft
+Fabrication** in PCB Layout. **Gerber Viewer** under **Quick tools** on Home opens
+the same review with no project. In Manufacturing, **Open ZIP** opens a PCBcraft
 fabrication archive and verifies each member against the sizes and SHA-256
 hashes in its manifest. On desktop, the **Generate ZIP** save dialog and
 **Open ZIP** start in the saved project’s folder, or beside its `.pc` archive.

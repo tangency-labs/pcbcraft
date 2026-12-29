@@ -654,10 +654,11 @@ footprints. Leave it off for ordinary updates and recheck your choices after
 changing it.
 Review **Changes to Be Applied** and uncheck anything that should wait. Related
 rows are checked together. Missing packages and pad-override conflicts skip only
-the related choices;
-uncheck the removal of a locked footprint, or Update PCB refuses and names it. If more than 10 parts are checked for removal,
-review the references and IDs and confirm, or uncheck changes. Change the board's
-[removal limit](pcb/single-board-update.md#confirming-removals) in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
+the related choices; uncheck the removal of a locked footprint, or Update PCB
+refuses and names it. If the checked changes remove more parts than the board's
+[removal limit](pcb/single-board-update.md#confirming-removals) (10 by default),
+review the references and IDs and confirm, or uncheck changes. You can change
+the limit in this dialog. Choose **Update PCB** to accept the remaining checked changes; reopen
 the review to see what is still pending. The PCB opens with accepted new footprints on the cursor;
 click to place the group, **R**/**Shift+R** to rotate or **Esc**/right-click to cancel.
 Cancellation retains accepted assignments; reopen Update PCB and choose
@@ -966,6 +967,9 @@ The live editor also offers window commands, including
 `window.set_catalog_mode` with a window ID, `mode` of `expanded` or `compact`,
 and an optional boolean `repeat`.
 It uses the same Dock/Expand handler as the catalog and leaves the project unchanged.
+`window.set_catalog_query` with a window ID and `query` sets the catalog's search
+text as typing in **Search parts** does; an empty `query` clears it, and
+`inspect_editor` reports the text as that window's `catalog_query`.
 Call `inspect_editor` for its window/view IDs, then split the window and switch
 to the light theme:
 

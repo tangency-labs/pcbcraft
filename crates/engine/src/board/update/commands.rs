@@ -203,6 +203,8 @@ pub struct RemovalSafety {
 }
 
 impl RemovalSafety {
+    /// Count removed parts individually, skipping blocked and preview-excluded groups.
+    /// Boards without a saved override use the fixed default, independent of board size.
     fn new(accepted: &Baseline, changes: &Preview, selection: &Selection, excluded: &BTreeSet<u32>, limit: Option<u32>) -> Self {
         let parts = changes
             .components
@@ -271,7 +273,7 @@ impl Session {
         self.check_revision(params)?;
         let project = self.open_project()?;
         project.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let limit: u32 = serde_json::from_value(params["limit"].clone()).map_err(|e| CommandError::InvalidParams(e.to_string()))?;
+        let limit = parse_removal_limit(&params["limit"]).map_err(|message| CommandError::InvalidParams(message.into()))?;
         let setting = (limit != super::DEFAULT_REMOVAL_LIMIT).then_some(limit);
         if project.board.removal_limit == setting {
             return Ok(());
@@ -447,7 +449,8 @@ impl Session {
     /// publishes only its retained candidate; selective subsets and LegacyLazy derive a physical
     /// candidate on Apply. A preview with blockers applies only part of the update, so it
     /// needs `exclude_changes` (even `[]`) on Preview or Apply; without it Apply refuses and
-    /// changes nothing, as an all-or-nothing update would.
+    /// changes nothing, as an all-or-nothing update would. Selected removals above the board's
+    /// limit require `confirm_removals: true`; refusal retains the plan for retry.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -615,6 +618,16 @@ fn partial_refusal(changes: &Preview) -> String {
     let message = "Resolve the preview's package blockers and preview again.";
     let reason = changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message));
     format!("{reason} Pass exclude_changes to Preview or Apply (an empty list is enough) to apply only the unblocked changes.")
+}
+
+/// JSON Schema accepts integral floats such as 11.0. Every u32 is exact in f64;
+/// check the range and fraction before converting for both validation and execution.
+pub(crate) fn parse_removal_limit(value: &Value) -> Result<u32, &'static str> {
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+        .ok_or("must be a nonnegative 32-bit integer")
 }
 
 /// Validate an explicit list of unique positive preview-local choice IDs.

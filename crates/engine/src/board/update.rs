@@ -33,7 +33,7 @@ pub(crate) use codec::BaselineEncoding;
 #[cfg(test)]
 pub(crate) use commands::MAX_PREVIEW_BYTES;
 pub use commands::{APPLY_UPDATE, BoardUpdatePreview, CANCEL_UPDATE, PREVIEW_UPDATE, RemovalPart, RemovalSafety};
-pub(crate) use commands::{CachedPlan, parse_exclude_changes};
+pub(crate) use commands::{CachedPlan, parse_exclude_changes, parse_removal_limit};
 mod relink;
 mod selection;
 pub use selection::ChangeChoice;
