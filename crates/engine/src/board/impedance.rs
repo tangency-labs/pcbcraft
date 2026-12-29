@@ -39,6 +39,7 @@ mod tests;
 mod command;
 mod edge_coupled;
 pub mod microstrip;
+mod routed;
 mod stripline;
 mod surface;
 
@@ -49,6 +50,12 @@ pub use surface::SurfaceMicrostrip;
 pub use command::ESTIMATE_IMPEDANCE;
 pub(crate) use command::{
     cover_schema, error_bound_schema, section_schema, target_schema, validate_cover, validate_error_bound, validate_section, validate_target,
+};
+pub use routed::{
+    DEFAULT_GROUP_LIMIT, MAX_GROUP_LIMIT, MAX_GROUP_SEGMENT_IDS, MAX_REPLY_BYTES, RoutedImpedanceJob, RoutedImpedanceReport, SOLVE_ROUTED_NET,
+};
+pub(crate) use routed::{
+    coupling_search_schema, group_limit_schema, routed_mode_schema, validate_coupling_search, validate_group_limit, validate_routed_mode,
 };
 
 /// Read-only command evaluating trace impedance inputs and invoking the registered solver.
@@ -773,11 +780,9 @@ pub trait ImpedanceSolver {
     fn solve(&self, section: &CrossSection, trial: &Trial) -> SolverOutput;
 }
 
-/// Select the built-in model without treating the caller's preference as provenance. A surface
-/// trace over copper known to be hatched gets a model that refuses it.
-fn command_solver(topology: Topology, hatched_reference: bool) -> &'static dyn ImpedanceSolver {
+/// Select the built-in model without treating the caller's preference as provenance.
+pub(super) fn command_solver(topology: Topology) -> &'static dyn ImpedanceSolver {
     match topology {
-        Topology::SurfaceMicrostrip if hatched_reference => &SurfaceMicrostrip { hatched_reference: true },
         Topology::SurfaceMicrostrip => &SurfaceMicrostrip { hatched_reference: false },
         Topology::SymmetricStripline | Topology::AsymmetricStripline => &Stripline,
         Topology::EdgeCoupledStripline => &EdgeCoupledStripline,
@@ -785,9 +790,9 @@ fn command_solver(topology: Topology, hatched_reference: bool) -> &'static dyn I
     }
 }
 
-/// Whether a surface request's trace lies over a layer where every zone is hatched.
+/// Whether a single-ended surface request's trace lies over a layer where every zone is hatched.
 fn hatched_below(view: BoardView<'_>, request: &ImpedanceRequest) -> bool {
-    let Some(setup) = view.setup().filter(|_| request.topology.is_surface()) else { return false };
+    let Some(setup) = view.setup().filter(|_| request.topology == Topology::SurfaceMicrostrip) else { return false };
     let side = match copper_stratum_index(setup, request.signal_layer) {
         Some(0) => Side::Front,
         Some(index) if index + 1 == setup.stackup().strata.len() => Side::Back,
@@ -1235,7 +1240,7 @@ fn resolve_material_dk<'a>(
 }
 
 /// Locate the physical stratum index of a copper layer in the stackup.
-fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
+pub(super) fn copper_stratum_index(setup: &BoardSetup, layer_id: Uuid) -> Option<usize> {
     setup.stackup().strata.iter().position(|stratum| matches!(stratum, Stratum::Copper { layer, .. } if *layer == layer_id))
 }
 
@@ -1962,7 +1967,7 @@ impl Session {
                     "{name} cannot be combined with cross_section, which already fixes the stack inputs"
                 )));
             }
-            let mut result = calculate_cross_section(&section, &trial, command_solver(section.topology, false))?;
+            let mut result = calculate_cross_section(&section, &trial, command_solver(section.topology))?;
             result.requested_model = parsed.model;
             result
         } else {
@@ -1983,8 +1988,10 @@ impl Session {
                 uncoated: parsed.uncoated.unwrap_or(false),
             };
             let hatched = project.board_view(target).is_some_and(|view| hatched_below(view, &request));
-            let mut result = calculate_impedance(project.board_setup(), &request, command_solver(request.topology, hatched))?;
-            if hatched && request.topology == Topology::SurfaceMicrostrip {
+            let solver: &dyn ImpedanceSolver =
+                if hatched { &SurfaceMicrostrip { hatched_reference: true } } else { command_solver(request.topology) };
+            let mut result = calculate_impedance(project.board_setup(), &request, solver)?;
+            if hatched {
                 // A section can't say its plane is hatched, so another trial of it would get a number.
                 result.cross_section = None;
             }

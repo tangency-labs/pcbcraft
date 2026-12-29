@@ -1597,3 +1597,156 @@ fn a_swap_that_loses_a_gap_can_be_previewed() {
     relations::run(&mut s, commands::APPLY, json!({"token":preview["token"],"accept_loss":losses,"confirm_remaps":[]})).unwrap();
     assert_eq!(s.project().unwrap().board.footprints()[1].rotation, 90);
 }
+
+/// A track end on a pad centre stays exactly on the rounded pad centre through rotations by
+/// angles that are not quarter turns, however many such rotations came before (#1972).
+#[test]
+fn odd_angle_rotations_keep_a_centred_track_end_on_the_pad_centre() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (pad, owner) = (line.from.position, line.from.footprint.clone());
+    let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 2_000_000 };
+    route(&mut s, front, &[pad, free]).unwrap();
+    let stub = view(&s).tracks()[0].id;
+    let start = |s: &Session| view(s).tracks().iter().find(|t| t.id == stub).map(|t| t.start).unwrap();
+    let pad_center =
+        |s: &Session| view(s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.number == number).unwrap().center;
+    let origin = view(&s).footprints().find(|f| f.id == owner).unwrap().position;
+    let mut turned = 0;
+    for rotation in [37_u16].into_iter().chain(1..60).chain([45]) {
+        let params = json!({"footprint":owner,"x_nm":origin.x_nm,"y_nm":origin.y_nm,"rotation":rotation,"expected_revision":s.revision()});
+        // Some angles swing another net's pad onto the stub; those are refused and skipped.
+        if s.apply(SET_FOOTPRINT_TRANSFORM, &params).is_ok() {
+            turned += 1;
+            assert_eq!(start(&s), pad_center(&s), "after turning to {rotation}°");
+        }
+    }
+    assert!(turned > 30, "only {turned} rotations were accepted");
+}
+
+/// Placing a footprint reports the courtyard overlaps it causes with the design check's findings,
+/// with and without inspection, for a single, an assigned and a group placement. The placement is
+/// made anyway, in one undo step, and a clear one reports none.
+#[test]
+fn footprint_placements_report_courtyard_overlaps_like_the_design_check() {
+    use crate::{ASSIGN_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINT, PLACE_ASSIGNED_FOOTPRINTS};
+    let (mut s, first, _) = two_0402(5_000_000, 0);
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    let overlaps = |list: Value| json!({"board":board,"count":list.as_array().unwrap().len(),"truncated":false,"overlaps":list});
+    let place = |s: &mut Session, command: &str, mut params: Value, inspect: bool| {
+        params["expected_revision"] = json!(s.revision());
+        let revision = s.revision();
+        let reply = if inspect { s.execute(command, &params) } else { s.execute_without_inspection(command, &params) }.unwrap();
+        assert!(s.revision() > revision, "an overlap warns and does not refuse the placement");
+        assert!(reply.get("dragged_tracks").is_none());
+        assert_eq!(reply.get("project").is_some(), inspect);
+        reply["courtyard_overlaps"].clone()
+    };
+    let resistor = |s: &mut Session, index: i64| {
+        s.apply(PLACE_RESISTOR, &json!({"x_nm":index * 5_080_000,"y_nm":20_320_000,"expected_revision":s.revision()})).unwrap();
+        let symbol = s.project().unwrap().symbols().last().unwrap().clone();
+        (symbol.id(), symbol.component_id())
+    };
+
+    let (symbol, _) = resistor(&mut s, 0);
+    let mapping = json!({"1":"1","2":"2"});
+    let near = json!({"symbol":symbol,"definition":"resistor-0402","mapping":mapping,"x_nm":300_000,"y_nm":1_000_000});
+    let reported = place(&mut s, PLACE_FOOTPRINT, near.clone(), true);
+    let expected = design_check_courtyards(&s);
+    assert_eq!(expected.as_array().unwrap().len(), 1);
+    assert_eq!(expected[0]["items"][0], json!(first));
+    assert_eq!(reported, overlaps(expected));
+    s.apply("edit.undo", &json!({})).unwrap();
+    let mut clear = near;
+    clear["y_nm"] = json!(9_000_000);
+    assert_eq!(place(&mut s, PLACE_FOOTPRINT, clear, false), overlaps(json!([])));
+
+    let definition = crate::board::definition::basic_components("resistor-0402").unwrap();
+    let parts: Vec<_> = (1..4).map(|index| resistor(&mut s, index).1).collect();
+    for part in &parts {
+        let assignment = json!({"component":part,"library":definition.library,"definition":definition.id,
+            "definition_revision":definition.revision,"mapping":mapping,"expected_revision":s.revision()});
+        s.apply(ASSIGN_FOOTPRINT, &assignment).unwrap();
+    }
+    let assigned = json!({"component":parts[0],"x_nm":-300_000,"y_nm":-1_000_000});
+    let reported = place(&mut s, PLACE_ASSIGNED_FOOTPRINT, assigned, false);
+    let single = design_check_courtyards(&s);
+    assert_eq!((reported["count"].clone(), reported["overlaps"].clone()), (json!(1), single.clone()));
+
+    // The group overlaps the second footprint. The earlier pair is not reported again.
+    let group = json!({"components":[parts[1], parts[2]],"x_nm":5_300_000,"y_nm":1_000_000});
+    let reported = place(&mut s, PLACE_ASSIGNED_FOOTPRINTS, group, true);
+    let all = design_check_courtyards(&s);
+    let added: Vec<_> = all.as_array().unwrap().iter().filter(|entry| !single.as_array().unwrap().contains(entry)).cloned().collect();
+    assert!(!added.is_empty() && added.len() < all.as_array().unwrap().len());
+    assert_eq!(reported, overlaps(json!(added)));
+}
+
+/// `drag_tracks: false` leaves every track as drawn and names the ends that lose their pad. The
+/// dry run reports the same, a small move that keeps contact detaches nothing, moving back
+/// reconnects, and a pad may still not land on another net.
+#[test]
+fn a_move_can_leave_tracks_in_place() {
+    use crate::board::track::tests::{copper_layers, route, routed_fixture, view};
+    let mut s = routed_fixture();
+    let front = copper_layers(&s)[0];
+    let board = json!(s.project().unwrap().board_target().unwrap().board);
+    let line = view(&s).ratsnest().unwrap().lines[0].clone();
+    let (pad, owner) = (line.from.position, line.from.footprint.clone());
+    let number = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.center == pad).unwrap().number;
+    let free = Point { x_nm: pad.x_nm, y_nm: pad.y_nm.max(line.to.position.y_nm) + 2_000_000 };
+    route(&mut s, front, &[pad, free]).unwrap();
+    let stub = view(&s).tracks()[0].id;
+    let (origin, rotation) = view(&s).footprints().find(|f| f.id == owner).map(|f| (f.position, f.rotation)).unwrap();
+    let tracks = |s: &Session| view(s).tracks().to_vec();
+    let before = (tracks(&s), s.snapshot().unwrap());
+    let request = |s: &Session, dx: i64, dy: i64| json!({"footprint":owner,"x_nm":origin.x_nm + dx,"y_nm":origin.y_nm + dy,"rotation":rotation,"drag_tracks":false,"expected_revision":s.revision()});
+    let left = json!({"board":board,"count":1,"truncated":false,
+        "ends":[{"track":stub,"end":"start","at":pad,"footprint":owner,"pad":number}]});
+    let none = json!({"board":board,"count":0,"truncated":false,"ends":[]});
+
+    let mut plan = request(&s, 1_000_000, -5_000_000);
+    plan["dry_run"] = json!(true);
+    let planned = s.execute(SET_FOOTPRINT_TRANSFORM, &plan).unwrap();
+    assert_eq!((&planned["detached_tracks"], &planned["dragged_tracks"]["count"]), (&left, &json!(0)));
+    assert!(std::sync::Arc::ptr_eq(&before.1, &s.snapshot().unwrap()));
+
+    let moved = request(&s, 1_000_000, -5_000_000);
+    let moved = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &moved).unwrap();
+    assert_eq!((&moved["detached_tracks"], &moved["dragged_tracks"]["count"]), (&left, &json!(0)));
+    assert_eq!(tracks(&s), before.0, "the copper stays as drawn");
+    let back = request(&s, 0, 0);
+    let back = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &back).unwrap();
+    assert_eq!(back["detached_tracks"], none);
+    let repeated = request(&s, 0, 0);
+    let revision = s.revision();
+    assert_eq!(s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &repeated).unwrap()["detached_tracks"], none);
+    assert_eq!(s.revision(), revision, "an unchanged transform is no edit");
+    let nudge = request(&s, 1_000, 0);
+    assert_eq!(s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &nudge).unwrap()["detached_tracks"], none);
+    assert_eq!(tracks(&s), before.0);
+    for _ in 0..3 {
+        s.apply("edit.undo", &json!({})).unwrap();
+    }
+
+    // Dragging stays the default, and its reply has no list of detached ends.
+    let mut drag = request(&s, 1_000_000, -5_000_000);
+    drag.as_object_mut().unwrap().remove("drag_tracks");
+    let dragged = s.execute_without_inspection(SET_FOOTPRINT_TRANSFORM, &drag).unwrap();
+    assert_eq!(dragged["dragged_tracks"]["count"], 1);
+    assert!(dragged.get("detached_tracks").is_none());
+    s.apply("edit.undo", &json!({})).unwrap();
+
+    // Routed on to the other part, the copper keeps its net when this part leaves, so the pad on
+    // the other net may not land on it.
+    route(&mut s, front, &[free, Point { x_nm: line.to.position.x_nm, y_nm: free.y_nm }, line.to.position]).unwrap();
+    let routed = tracks(&s);
+    let other = view(&s).footprints().find(|f| f.id == owner).unwrap().pads.into_iter().find(|p| p.number != number).unwrap().center;
+    let short = request(&s, free.x_nm - other.x_nm, free.y_nm - other.y_nm);
+    let error = s.execute(SET_FOOTPRINT_TRANSFORM, &short).unwrap_err().to_string();
+    assert!(error.contains("this move would connect nets"), "{error}");
+    assert_eq!(tracks(&s), routed);
+}

@@ -12,6 +12,8 @@ pub struct SchematicPastePreview {
     junctions: BTreeSet<u64>,
     labels: BTreeSet<u64>,
     blocks: BTreeSet<u64>,
+    /// The destination's no-connect marks, which pasted bus entries must not land on.
+    existing_marks: crate::no_connect::WireAttachments,
 }
 impl Fragment {
     /// Prepare the complete logical candidate once with stable transient sheet and object IDs.
@@ -19,11 +21,12 @@ impl Fragment {
     pub fn preview(&self, destination: &Project, first_id: u64, options: &PasteOptions) -> Result<SchematicPastePreview, CommandError> {
         let mut policy = options.clone();
         policy.quarter_turns = 0;
-        let (project, selected) = self.placed(destination, self.anchor, first_id, &policy)?;
+        let (project, selected) = self.placed_unchecked(destination, self.anchor, first_id, &policy)?;
         let junctions = project.junctions.keys().filter(|id| !destination.junctions.contains_key(id)).copied().collect();
         let labels = project.labels.iter().filter(|l| !destination.labels.iter().any(|old| old.id == l.id)).map(|l| l.id).collect();
         let blocks = project.subsheets.iter().filter(|b| !destination.subsheets.iter().any(|old| old.id == b.id)).map(|b| b.id).collect();
-        Ok(SchematicPastePreview { project: Arc::new(project), anchor: self.anchor, selected, junctions, labels, blocks })
+        let existing_marks = destination.wire_attachment_policy();
+        Ok(SchematicPastePreview { project: Arc::new(project), anchor: self.anchor, selected, junctions, labels, blocks, existing_marks })
     }
 }
 impl SchematicPastePreview {
@@ -37,6 +40,8 @@ impl SchematicPastePreview {
     }
     /// Translate/rotate introduced root geometry only, retaining cached child sheets, IDs and
     /// package/reference choices. Sheet symbols retain their model-supported orientation.
+    /// Refuses a position where a pasted bus entry's wire end lands on a no-connect mark already
+    /// in the destination, as the paste command would.
     pub fn at(&self, at: Point, turns: u8) -> Result<Arc<Project>, CommandError> {
         if (!self.blocks.is_empty() || !self.labels.is_empty()) && !turns.is_multiple_of(4) {
             return Err(invalid("hierarchical sheet symbols and interfaces retain their orientation"));
@@ -83,6 +88,16 @@ impl SchematicPastePreview {
                 transform_graphic(graphic, self.anchor, at, turns)?;
             }
         }
+        for bus in Arc::make_mut(&mut sheet.buses) {
+            if self.selected.buses.contains(&bus.object_id()) {
+                transform_bus(bus, self.anchor, at, turns)?;
+            }
+        }
+        for entry in Arc::make_mut(&mut sheet.bus_entries) {
+            if self.selected.bus_entries.contains(&entry.object_id()) {
+                transform_bus_entry(entry, self.anchor, at, turns)?;
+            }
+        }
         for wire in Arc::make_mut(&mut sheet.wires) {
             if self.selected.wires.contains(&wire.id()) {
                 wire.bends =
@@ -91,6 +106,7 @@ impl SchematicPastePreview {
         }
         sheet.connectivity = Arc::default();
         next.named_graph = Arc::default();
+        check_pasted_entries(&self.existing_marks, &next, &self.selected)?;
         next.validate_hierarchy().map_err(invalid)?;
         Ok(Arc::new(next))
     }
