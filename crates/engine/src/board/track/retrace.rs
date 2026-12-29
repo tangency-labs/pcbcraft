@@ -2264,9 +2264,10 @@ async fn reconsider_exact(
     if released || blocked.is_empty() {
         return Ok(released);
     }
+    let widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
     for (i, stop) in blocked {
         let width_nm = rows[i].track.width_nm;
-        rows[i].limit(width_nm, stop, targets[i].as_ref(), true);
+        rows[i].limit(width_nm, stop, targets[i].as_ref(), true, widths.clone());
         holds[i] = match holds[i] {
             Hold::Initial | Hold::Released => Hold::Fixed,
             Hold::Recovered => Hold::Permanent,
