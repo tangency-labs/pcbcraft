@@ -2096,11 +2096,16 @@ fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
         let pad4 = fp.pads.iter().find(|pad| pad.number == "4").unwrap().center;
         let bridge_via2 = p(at2.x_nm, at2.y_nm + 250_000);
 
-        // feeder connects member pad -> pad 3 (raw island 1); route_a connects pad 4 -> bridge_via2 (raw island 2).
-        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [lead2, pad3]}));
-        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [pad4, bridge_via2]}));
+        // feeder connects member pad -> pad on same side (raw island 1); route_a connects the
+        // touching unassigned pad on the opposite side -> bridge_via2 (raw island 2).
+        let side = if lead2.x_nm >= at2.x_nm { 1 } else { -1 };
+        let (pad_feeder, pad_route) = if (pad3.x_nm - at2.x_nm) * side > 0 { (pad3, pad4) } else { (pad4, pad3) };
+        let feeder_tap = p(pad_feeder.x_nm + side * 300_000, pad_feeder.y_nm);
+        let route_tap = p(pad_route.x_nm - side * 300_000, pad_route.y_nm);
+        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [lead2, feeder_tap]}));
+        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [route_tap, bridge_via2]}));
         let feeder2 = view(&s2).tracks().iter().find(|t| t.start == lead2 || t.end == lead2).unwrap().id;
-        let route_a = view(&s2).tracks().iter().find(|t| t.start == pad4 || t.end == pad4).unwrap().id;
+        let route_a = view(&s2).tracks().iter().find(|t| t.start == route_tap || t.end == route_tap).unwrap().id;
         let q2 = query(&s2);
         let idx_f = q2.objects().iter().position(|o| o.name == feeder2.to_string()).unwrap();
         let idx_a = q2.objects().iter().position(|o| o.name == route_a.to_string()).unwrap();
