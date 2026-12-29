@@ -1925,7 +1925,7 @@ mod substitution {
             ];
             for refusal in refusals {
                 let refusal = refusal.to_string();
-                for part in ["Variant Lite", &reference, &component, "-1000 Ohm", "cannot be negative", SET_VARIANT_OVERRIDES] {
+                for part in ["Variant Lite", reference, &component, "-1000 Ohm", "cannot be negative", SET_VARIANT_OVERRIDES] {
                     assert!(refusal.contains(part), "{part}: {refusal}");
                 }
             }
