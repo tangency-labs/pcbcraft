@@ -50,12 +50,15 @@ class ReleaseRunnerTests(unittest.TestCase):
                                      ("release.yml", "tests", "ubuntu-24.04")):
             block = jobs(WORKFLOW.with_name(filename))[job]
             rows = re.findall(r"platform: (\S+)\n +runner: (\S+)\n +hosted: (\S+)", block)
-            expected = {"linux": linux, "windows": "windows-2025", "macos": "macos-15"}
+            expected = {"linux": linux, "windows": "windows-2025", "macos": "macos-26"}
             self.assertEqual({platform.split("-")[0] for platform, _, _ in rows}, set(expected))
             for platform, label, hosted in rows:
-                matrix = {"runner": label, "hosted": hosted}
-                for ref in ("refs/heads/release", "refs/heads/topic"):
-                    self.assertEqual(runner(block, ref, {}, matrix=matrix), label)
+                matrix = {"platform": platform, "runner": label, "hosted": hosted}
+                overrides = {"CI_RUNNER_MACOS_RELEASE": "macos-15", "CI_RUNNER_MACOS": "macos-26-intel"}
+                for ref in ("refs/heads/main", "refs/heads/release", "refs/heads/topic"):
+                    self.assertEqual(runner(block, ref, overrides, matrix=matrix), label)
+                    self.assertEqual(runner(block, ref, overrides, repository="fork/pcbcraft", matrix=matrix),
+                                     "macos-15" if platform.startswith("macos") else hosted)
                     self.assertEqual(runner(block, ref, {}, repository="fork/pcbcraft", matrix=matrix),
                                      expected[platform.split("-")[0]])
 
