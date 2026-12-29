@@ -913,6 +913,7 @@ impl Drc {
         ran.report.violations.get(index.checked_sub(ran.report.offset)?).map(|_| ran.generation)
     }
 
+    /// Replace the draft filter and start a design check in tests.
     #[cfg(test)]
     pub(super) fn run_filtered(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, filter: Filter) -> Result<(), String> {
         self.draft = filter;
