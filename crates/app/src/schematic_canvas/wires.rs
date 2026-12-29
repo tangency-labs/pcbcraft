@@ -46,6 +46,7 @@ pub(crate) struct Draft {
     /// Last wire-appearance derivation, reused across camera-only repaints of the same snapshot.
     appearance_cache: RefCell<AppearanceCache>,
     pub(crate) horizontal_first: bool,
+    /// Enter was pressed this frame: finish the wire, or place the item that follows the pointer.
     pub(crate) finish_requested: bool,
 }
 

@@ -2890,12 +2890,12 @@ impl PcbApp {
                         Tool::Hierarchy { .. } => dim("Hierarchical sheet or label · Esc to cancel"),
                         Tool::PlaceSymbol { definition, .. } => dim(format!("Place {} · R rotate · Esc to cancel", definition.name)),
                         Tool::Move { disconnect: true, .. } => dim("Disconnect and move symbol · R rotate · Esc cancel"),
-                        Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click to place · Esc cancel"),
+                        Tool::Move { pickup: true, .. } => dim("Grab symbol · R rotate · Click or Enter to place · Esc cancel"),
                         Tool::Move { .. } => dim("Move symbol · R rotate · Esc cancel"),
-                        Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click to place · Esc cancel"),
-                        Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click to place · Esc cancel"),
+                        Tool::MoveItems { pickup: true, disconnect: true, .. } => dim("Move selection · Click or Enter to place · Esc cancel"),
+                        Tool::MoveItems { pickup: true, .. } => dim("Grab selection · Click or Enter to place · Esc cancel"),
                         Tool::MoveItems { .. } => dim("Grab selection · Esc to cancel"),
-                        Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click to place · Esc cancel"),
+                        Tool::Reshape { drag, .. } if drag.pickup => dim("Grab wire · Click or Enter to place · Esc cancel"),
                         Tool::Reshape { .. } => dim("Reshape wire · Esc to cancel"),
                         Tool::BoxSelect { .. } => dim("Select items · Esc to cancel"),
                         Tool::Wire { start: None, .. } => dim("Wire · Click a start point"),
@@ -3045,6 +3045,11 @@ impl PcbApp {
                         && let Some(point) = pointer_on_canvas(ui, &self.views.active.camera)
                     {
                         self.pointer_next = Some(point);
+                    }
+                    // The view sync after the shortcuts resets the draft unless a wire is being
+                    // drawn, so the placing Enter joins it here.
+                    if std::mem::take(&mut self.views.active.schematic.place_requested) {
+                        self.views.active.schematic.wire_draft.finish_requested = true;
                     }
                     let editing = std::mem::take(&mut self.views.active.schematic.edit_requested);
                     if editing && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.filters.symbols {
@@ -3670,6 +3675,7 @@ impl PcbApp {
         self.views.active.schematic.edit_requested = false;
         self.views.active.schematic.datasheet_requested = false;
         self.views.active.schematic.move_requested = false;
+        self.views.active.schematic.place_requested = false;
         self.views.active.board.move_requested = false;
         self.views.active.board.rotate_requested = 0;
         self.views.active.board.flip_requested = false;
@@ -4064,6 +4070,21 @@ impl PcbApp {
                     Some(_) => self.message = None,
                     None => self.select(Selection::default()),
                 }
+            }
+            // Enter places the item that follows the pointer. Read here, before any dialog, so the
+            // Enter that confirms a form cannot also place; repeats of a held key are dropped.
+            if self.views.active.schematic.tool.as_ref().is_some_and(Tool::places_on_click) {
+                self.views.active.schematic.place_requested = ctx.input_mut(|i| {
+                    let mut fresh = false;
+                    i.events.retain(|event| match event {
+                        egui::Event::Key { key: Key::Enter, pressed: true, repeat, modifiers, .. } if modifiers.is_none() => {
+                            fresh |= !repeat;
+                            false
+                        }
+                        _ => true,
+                    });
+                    fresh
+                });
             }
             if let Some(Tool::Wire { start, .. }) = &mut self.views.active.schematic.tool {
                 if ctx.input_mut(|i| i.consume_key(wire_keys, Key::Space)) {

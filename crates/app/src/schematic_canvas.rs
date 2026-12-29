@@ -142,6 +142,20 @@ pub(crate) enum Tool {
 }
 
 impl Tool {
+    /// Whether an item follows the pointer until a click places it, so Enter places it too. False
+    /// for held drags, which end on release, and for drawing tools, which give Enter their own use.
+    pub(crate) fn places_on_click(&self) -> bool {
+        match self {
+            Self::Move { pickup, .. } | Self::MoveItems { pickup, .. } => *pickup,
+            Self::Reshape { drag, .. } => drag.pickup,
+            Self::SheetGesture { drag, .. } => drag.pickup,
+            Self::Hierarchy { held, .. } => !held,
+            Self::NetLabel { drag, .. } => drag.is_none(),
+            Self::Text { .. } | Self::PlaceSymbol { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Return the revision used to reject stale canvas actions.
     pub(crate) fn revision(&self) -> u64 {
         match self {
@@ -867,6 +881,9 @@ pub(crate) fn show(
         return (input_enabled && valid_position(point)).then(|| Click::Drop(PartDrag::clone(&drag), point));
     }
 
+    // Enter places the item that follows the pointer, as a click there does. Off the canvas it
+    // does nothing: finishing without a position would cancel the move.
+    let place = draft.finish_requested && response.contains_pointer() && tool.as_ref().is_some_and(Tool::places_on_click);
     if let Some(click) = crate::net_labels::input(
         ui,
         &response,
@@ -880,17 +897,41 @@ pub(crate) fn show(
         label_placement,
         filters,
         keymap,
+        place,
     ) {
         return click;
     }
-    if let Some(click) =
-        crate::sheet_text::input(ui, &response, view_id, rect, camera, project, tool.as_ref(), input_enabled, selected, text_pointer, filters, keymap)
-    {
+    if let Some(click) = crate::sheet_text::input(
+        ui,
+        &response,
+        view_id,
+        rect,
+        camera,
+        project,
+        tool.as_ref(),
+        input_enabled,
+        selected,
+        text_pointer,
+        filters,
+        keymap,
+        place,
+    ) {
         return click;
     }
-    if let Some(click) =
-        crate::hierarchy::input(ui, &response, view_id, project, camera, rect, tool.as_ref(), input_enabled, selected_hierarchy, filters, keymap)
-    {
+    if let Some(click) = crate::hierarchy::input(
+        ui,
+        &response,
+        view_id,
+        project,
+        camera,
+        rect,
+        tool.as_ref(),
+        input_enabled,
+        selected_hierarchy,
+        filters,
+        keymap,
+        place,
+    ) {
         return click;
     }
     // Only a right-click needs the drawing under the pointer, resolved with every object's
@@ -990,7 +1031,7 @@ pub(crate) fn show(
             return Some(Click::FinishReshape(None));
         }
         if if drag.pickup {
-            response.clicked_by(egui::PointerButton::Primary)
+            response.clicked_by(egui::PointerButton::Primary) || place
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
@@ -1003,7 +1044,7 @@ pub(crate) fn show(
             return Some(Click::FinishItems(None));
         }
         if if *pickup {
-            response.clicked_by(egui::PointerButton::Primary)
+            response.clicked_by(egui::PointerButton::Primary) || place
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
@@ -1394,7 +1435,7 @@ pub(crate) fn show(
     if symbol_move && (lost_focus || response.secondary_clicked()) {
         return Some(Click::FinishMove(None));
     }
-    if (pickup && response.clicked_by(egui::PointerButton::Primary))
+    if (pickup && (response.clicked_by(egui::PointerButton::Primary) || place))
         || (symbol_move && !pickup && response.drag_stopped_by(egui::PointerButton::Primary))
     {
         return Some(Click::FinishMove(
@@ -1772,12 +1813,13 @@ fn placement_preview(
     );
     landing::paint_placement(&ui.painter_at(rect), rect, camera, project, &preview, point);
     overlaps.preview(ui, camera, rect, preview.unit_definition(), turns, false, point);
-    let pressed = response.contains_pointer() && response.ctx.input(|input| input.pointer.primary_pressed());
+    let hovered = response.contains_pointer();
+    let pressed = hovered && response.ctx.input(|input| input.pointer.primary_pressed());
     if pressed && response.ctx.input(|input| input.pointer.primary_down()) {
         response.ctx.data_mut(|data| data.insert_temp(response.id.with("placed_on_press"), true));
     }
     response.on_hover_cursor(egui::CursorIcon::Crosshair);
-    pressed.then_some(point)
+    (pressed || (draft.finish_requested && hovered)).then_some(point)
 }
 
 /// Preview the selected drawing with the same fields and geometry as its committed placement.

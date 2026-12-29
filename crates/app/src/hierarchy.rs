@@ -633,6 +633,7 @@ pub(super) fn input(
     selected: Option<(Kind, u64)>,
     filters: crate::selection_filters::Filters,
     keymap: &crate::keymap::Keymap,
+    enter: bool,
 ) -> Option<Option<Click>> {
     if let Some(Tool::SheetGesture { drag, .. }) = tool {
         let lost = ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::WindowFocused(false))));
@@ -640,7 +641,7 @@ pub(super) fn input(
             return Some(Some(Click::FinishSheetGesture(None)));
         }
         if if drag.pickup {
-            response.clicked_by(egui::PointerButton::Primary)
+            response.clicked_by(egui::PointerButton::Primary) || enter
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
@@ -676,7 +677,7 @@ pub(super) fn input(
                     (-pcbcraft_engine::schematic::MAX_CENTER_NM..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&p.x_nm)
                         && (-pcbcraft_engine::schematic::MAX_CENTER_NM..=pcbcraft_engine::schematic::MAX_CENTER_NM).contains(&p.y_nm)
                 })
-                .filter(|_| response.clicked())
+                .filter(|_| response.clicked() || enter)
                 .map(Click::HierarchyPlace),
         );
     }
