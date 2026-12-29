@@ -1051,7 +1051,9 @@ pub(crate) fn show(
         } else {
             ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary))
         } {
-            return Some(Click::FinishItems(group_delta.filter(|_| input_enabled && response.contains_pointer() && group_preview.is_some())));
+            // Without a preview the engine refuses this move. It is sent all the same, so the
+            // command reports the reason instead of the pickup ending in silence.
+            return Some(Click::FinishItems(group_delta.filter(|_| input_enabled && response.contains_pointer())));
         }
         return None;
     }

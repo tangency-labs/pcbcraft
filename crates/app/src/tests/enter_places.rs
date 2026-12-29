@@ -157,3 +157,48 @@ fn enter_off_the_canvas_keeps_the_item_picked_up() {
     assert_eq!(h.state().session.revision(), revision);
     assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { .. })));
 }
+
+/// A group move the engine refuses ends the pickup with its reason, by Enter and by a click,
+/// and leaves the project as it was.
+#[test]
+fn a_refused_group_move_shows_its_reason() {
+    for enter in [true, false] {
+        let mut h = empty_editor();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            pcbcraft_engine::DRAW_WIRE,
+            &json!({"from":{"x_nm":0,"y_nm":0},"to":{"x_nm":20 * GRID_NM,"y_nm":0},"bends":[],"expected_revision":revision}),
+        );
+        // The first label sits along the wire, which is not selected; the second is loose.
+        for (name, at) in [("SIG", grid(10, 0)), ("LOOSE", grid(10, 10))] {
+            let revision = h.state().session.revision();
+            h.state_mut().run(net_labels::ADD, &json!({"name":name,"style":"local","x_nm":at.x_nm,"y_nm":at.y_nm,"expected_revision":revision}));
+        }
+        h.run();
+        assert_eq!(h.state().message, None);
+        let before = h.state().session.snapshot().unwrap();
+        let net_labels = before.net_labels().iter().map(|label| label.object_id()).collect();
+        h.state_mut().select(Selection { net_labels, ..Default::default() });
+        h.hover_at(screen(&h, grid(10, 10)));
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::MoveItems { pickup: true, .. })));
+        let target = screen(&h, grid(10, 16));
+        h.hover_at(target);
+        h.run();
+        if enter {
+            h.key_press(Key::Enter);
+        } else {
+            for pressed in [true, false] {
+                h.event(egui::Event::PointerButton { pos: target, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                h.step();
+            }
+        }
+        h.run();
+        let message = h.state().message.clone().map(|message| format!("{message:?}")).unwrap_or_default();
+        assert!(message.contains("Select the wire too"), "enter {enter}: {message}");
+        assert!(h.state().views.active.schematic.tool.is_none());
+        assert!(std::sync::Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+    }
+}
