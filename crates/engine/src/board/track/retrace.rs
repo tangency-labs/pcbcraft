@@ -2043,17 +2043,21 @@ async fn reconsider_minima(
         let minimum = target.minimum;
         let row = &rows[i];
         let stop = match row.probe(overlay, around).clearance(minimum, &row.contacts)? {
-            Some(stop) => Some(stop),
-            None => design_stop(rows, i, minimum, policy, guard, gate).await?,
+            // Another rival's growth can release a held shrink and clear this minimum.
+            // Keep it in the rival set for the next safe plan, without forcing a retry.
+            Some(stop) => stop,
+            None => {
+                let Some(stop) = design_stop(rows, i, minimum, policy, guard, gate).await? else {
+                    viable.push((i, minimum));
+                    continue;
+                };
+                // Keep the independent cause, not the clearance lost when its rival grows.
+                *hold = Hold::Permanent;
+                stop
+            }
         };
-        if let Some(stop) = stop {
-            // Keep the independent cause, not the clearance lost when its rival grows.
-            *hold = Hold::Permanent;
-            rows[i].fixed = Some(stop.clone());
-            rows[i].stop = Some(stop);
-        } else {
-            viable.push((i, minimum));
-        }
+        rows[i].fixed = Some(stop.clone());
+        rows[i].stop = Some(stop);
     }
     for &(i, minimum) in &viable {
         yield_unit().await;
