@@ -358,7 +358,16 @@ impl References<'_> {
                     message: format!("Class membership needs net {}, which is missing or inactive in this project.", entry.net),
                 });
             }
-            let class = self.reference(entry.class, Section::ClassMemberships, None, "class");
+            let class = self.class_id(entry.class);
+            if class.is_none() {
+                self.unresolved.push(Unresolved {
+                    section: Section::ClassMemberships,
+                    name: None,
+                    field: "class",
+                    reference: entry.class,
+                    message: format!("Class membership for net {} names net class {}, which has no match.", entry.net, entry.class),
+                });
+            }
             if active && let Some(class) = class {
                 translated.entry(entry.net).or_default().insert(class);
             }

@@ -433,6 +433,23 @@ fn rules_csv_export_preview_and_import_round_trip_with_memberships() {
     assert!(!path("out.pc").exists());
     assert_eq!(fs::read(path("target.pc")).unwrap(), target_bytes);
 
+    // Membership-only CSV referencing an active destination net and a missing class is refused
+    // with a diagnostic naming both the net and the missing class (not board rules).
+    let target_board = target.project().unwrap().board_target().unwrap().board;
+    let missing_class = "00000000-0000-0000-0000-000000008888";
+    let missing_class_csv = format!(
+        "record_type,id,name,field,value,length_nm,priority,enabled_live,enabled_full,scope_boards,scope_net_classes,scope_nets\r\n\
+         meta,{target_board},Memberships,format,pcbcraft-rules-csv/1,,,,,,,\r\n\
+         meta,,,sections,class_memberships,,,,,,,\r\n\
+         class_membership,{target_net},,,{missing_class},,,,,,,\r\n"
+    );
+    fs::write(path("missing-class.csv"), &missing_class_csv).unwrap();
+    let missing_class_preview = run(dir.path(), &["rules", "preview", "target.pc", "missing-class.csv", "--csv"]);
+    assert_eq!(missing_class_preview.status.code(), Some(3), "{}", text(&missing_class_preview.stderr));
+    let missing_class_out = text(&missing_class_preview.stdout);
+    assert!(missing_class_out.contains(&format!("Class membership for net {target_net} names net class {missing_class}")), "{missing_class_out}");
+    assert!(!missing_class_out.to_lowercase().contains("board"), "{missing_class_out}");
+
     // Invalid CSV fails with exit code 1 and leaves target untouched.
     fs::write(path("bad.csv"), "not,a,valid,csv\r\n").unwrap();
     let bad = run(dir.path(), &["rules", "import", "target.pc", "bad.csv", "out.pc", "--csv"]);
