@@ -15,7 +15,7 @@ later input mode.
 
 ## Method
 
-Capacity is calculated with the published IPC-2221 relationship
+Omit `method` or pass `{"name":"ipc2221_v1"}` to use the published IPC-2221 relationship
 `I = k · ΔT^0.44 · A^0.725`, where `A` is the cross-section in square mils and
 `k` is `0.048` for outer copper layers and `0.024` for inner layers. The chart
 behind this relationship is published as figure 6-4 of IPC-2221B and reproduced
@@ -43,6 +43,50 @@ Coverage limits are explicit, never silent:
   assumption in the method block.
 - A request exactly equal to the calculated capacity is within it, matching the
   clearance convention that an exact match passes.
+
+## Using your own IPC-2152 chart
+
+To use a chart instead of the formula, add the following `method` object to
+`params`. Read your JSON file on the client and place its parsed contents in
+`chart_file`, not a path. These rows are invented to show the format; **do not
+use them for design**. No chart is bundled. Selecting `ipc2152_v1` without a
+file returns an error, never an IPC-2221 fallback.
+
+```json
+{
+  "name": "ipc2152_v1",
+  "chart_file": {
+    "source": "fictional-example-only",
+    "rise_k": "10",
+    "rows": [
+      {"layer_class":"outer", "thickness_nm":35000, "width_nm":190000, "capacity_a":"1"},
+      {"layer_class":"outer", "thickness_nm":35000, "width_nm":210000, "capacity_a":"2.123"}
+    ]
+  }
+}
+```
+
+Identify the chart and conditions in `source` (1–128 characters). Supply
+1–4096 rows at one `rise_k` matching the request exactly. Use positive
+canonical decimal strings for kelvin and amperes and positive integer
+nanometres for dimensions. For each `inner` or `outer` class and finished
+thickness, widths must be unique and capacity must not decrease with width.
+
+The lookup matches class and thickness exactly. At a listed width it uses
+that row; between widths it uses the narrower row. Missing curves and widths
+outside the supplied range return `outside_chart` with null capacity, not a
+pass. The report names the supplied source. The caller must choose data
+appropriate to the board and cooling conditions. This comparison neither
+verifies ampacity nor certifies compliance, and it does not change authored
+targets or the IPC-2221A minimum-width rule.
+
+Over live MCP, the complete request — including the envelope and token — must
+fit the 64 KiB (65,536-byte) first control frame. A larger chart (up to the
+4,096-row limit) is refused before reaching the editor with
+`connection_failed`, reporting the request size and the 65,536-byte limit. For
+larger charts, run headless analysis on a saved copy of the project instead of
+splitting the chart, because splitting changes the lookup (rows outside a
+subset become `outside_chart` or change bounding widths).
 
 ## Commands
 
@@ -79,7 +123,9 @@ update is refused until the update is reviewed, and a net with no board
 presence is refused rather than approximated.
 
 The command is read-only: it changes no document, revision, dirty state or
-history, returns the same result headless and live, and keeps its report when
+history, returns the same result headless and live when the request fits live
+MCP's 64 KiB first frame (use headless analysis on a saved copy for larger
+charts), and keeps its report when
 MCP suppresses ordinary project inspection. Boards with stored circular arcs
 are analyzed like any other board; boards with teardrops are refused, because
 the copper presentation does not resolve them. A graphical results view is not

@@ -711,7 +711,9 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 
 `pcb.analyze_track_capacity` checks every routed track of one addressed net
 against a requested current and an allowed temperature rise with the published
-IPC-2221 relationship. The request takes a scoped net target, persistent or
+IPC-2221 relationship by default. Select `method.name: ipc2152_v1` and supply
+parsed JSON in `method.chart_file` for chart lookup instead. Missing data never
+falls back to the formula. The request takes a scoped net target, persistent or
 derived as the net-class chooser accepts, a current in exact amperes and a
 temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
 copper thickness with basis, outer or inner class, typed capacity and status —
@@ -721,7 +723,11 @@ shared segment-and-finding listing budget truncates a very large net. Vias, pads
 named as not checked, unknown copper thickness stays unknown, and branch
 currents are not resolved, so every segment is checked against the full
 requested current. The command is read-only, works headless and live, and
-keeps its report with `inspect: false`. See
+keeps its report with `inspect: false`. Charts whose live request (including
+the envelope and token) exceeds the 64 KiB (65,536-byte) first-frame limit are
+refused before reaching the editor with `connection_failed`; run headless
+analysis on a saved copy instead of splitting the chart, because splitting
+changes the lookup. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
 

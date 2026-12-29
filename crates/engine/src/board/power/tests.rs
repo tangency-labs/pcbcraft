@@ -441,6 +441,55 @@ pub(crate) mod command {
         assert_eq!(report["findings_omitted"], 0);
     }
 
+    /// Invented values exercise chart selection, exact comparison and the read-only command path.
+    #[test]
+    fn ipc2152_chart_uses_only_supplied_coverage() {
+        let mut session = routed_net();
+        let before = crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap();
+        let default = query(&mut session, "1");
+        let mut params = json!({
+            "target":default["track_capacity"]["net"]["target"], "current":{"value":"1","unit":"A"},
+            "temperature_rise":{"value":"10","unit":"K"}, "method":{"name":"ipc2221_v1"}
+        });
+        assert_eq!(session.execute(TRACK_CAPACITY, &params).unwrap(), default);
+        params["method"] = json!({"name":"ipc2152_v1"});
+        assert!(session.execute(TRACK_CAPACITY, &params).unwrap_err().to_string().contains("chart_file"));
+        params["method"]["chart_file"] = json!({"source":"invented", "rise_k":"10", "rows":[
+            {"layer_class":"outer","thickness_nm":35000,"width_nm":210000,"capacity_a":"2.123"},
+            {"layer_class":"outer","thickness_nm":35000,"width_nm":190000,"capacity_a":"1"}
+        ]});
+        let reply = session.execute(TRACK_CAPACITY, &params).unwrap();
+        let report = &reply["track_capacity"];
+        assert_eq!(report["method"]["name"], "ipc2152_v1");
+        assert_eq!(report["method"]["sources"], json!(["invented"]));
+        assert_eq!(report["segments"][0]["capacity"]["value"], "1");
+        assert_eq!(report["segments"][0]["status"], "within");
+        params["current"]["value"] = json!("1.000000000000000001");
+        let reply = session.execute(TRACK_CAPACITY, &params).unwrap();
+        assert_eq!(reply["track_capacity"]["segments"][0]["status"], "exceeded");
+        assert_eq!(reply["track_capacity"]["finding_total"], 1);
+        assert_eq!(
+            reply["track_capacity"]["findings"][0]["message"],
+            "Requested 1.000000000000000001 A exceeds the 1 A user-supplied IPC-2152 chart capacity of a routed track."
+        );
+        for (key, value) in [("layer_class", json!("inner")), ("thickness_nm", json!(12345)), ("width_nm", json!(199999))] {
+            let mut uncovered = params.clone();
+            uncovered["method"]["chart_file"]["rows"][0][key] = value;
+            let reply = session.execute(TRACK_CAPACITY, &uncovered).unwrap();
+            let segment = &reply["track_capacity"]["segments"][0];
+            assert_eq!(segment["status"], "outside_chart");
+            assert!(segment["capacity"].is_null());
+        }
+        for (key, value) in [("capacity_a", json!("0")), ("capacity_a", json!("0.9")), ("width_nm", json!(190000)), ("layer_class", json!("other"))] {
+            let mut invalid = params.clone();
+            invalid["method"]["chart_file"]["rows"][0][key] = value;
+            assert!(session.execute(TRACK_CAPACITY, &invalid).is_err());
+        }
+        params["method"]["chart_file"]["rise_k"] = json!("10.000000000000000001");
+        assert!(session.execute(TRACK_CAPACITY, &params).is_err());
+        assert_eq!(before, crate::persistence::encode_documents(session.snapshot().unwrap()).unwrap());
+    }
+
     /// A current above the capacity produces an exceeded status and one
     /// finding that names the segment.
     #[test]
@@ -454,6 +503,9 @@ pub(crate) mod command {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0]["kind"], json!("track_capacity"));
         assert_eq!(findings[0]["items"][0], segment["id"]);
+        // The default method keeps its original wording: the requested current and a four-decimal capacity.
+        let capacity: f64 = segment["capacity"]["value"].as_str().unwrap().parse().unwrap();
+        assert_eq!(findings[0]["message"], format!("Requested 1 A exceeds the {capacity:.4} A IPC-2221 capacity of a routed track."));
         let detail = &findings[0]["detail"];
         assert_eq!(detail["capacity"]["unit"], json!("A"));
         assert_eq!(detail["layer_class"], json!("outer"));
@@ -599,6 +651,7 @@ pub(crate) mod command {
         let finding_text = finding["detail"]["capacity"]["value"].as_str().unwrap();
         let finding_parsed: f64 = finding_text.parse().unwrap();
         assert!((finding_parsed - 0.7446092505049391).abs() < 1e-9, "finding capacity was {finding_parsed}");
+        assert_eq!(finding["message"], "Requested 0.7447 A exceeds the 0.7446 A IPC-2221 capacity of a routed track.");
     }
 
     /// A board with active teardrops refuses the analysis: the copper presentation
