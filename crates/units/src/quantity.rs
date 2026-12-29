@@ -32,7 +32,7 @@ impl Quantity {
         };
         let value = normalized_decimal(number, shift)?;
         if value.starts_with('-') && !self.signed() {
-            return Err(format!("A {} cannot be negative.", self.noun()));
+            return Err(format!("The {} cannot be negative.", self.noun()));
         }
         CanonicalQuantity::new(value, self.unit())
     }

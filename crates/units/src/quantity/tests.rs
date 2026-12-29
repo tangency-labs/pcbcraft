@@ -156,7 +156,7 @@ fn atto_through_exa_inputs_preserve_precision_and_scientific_notation() {
 fn unsigned_quantities_refuse_a_negative_value() {
     for (quantity, input) in [(Quantity::Resistance, "-5"), (Quantity::Capacitance, "-1k"), (Quantity::Inductance, "-10 µH")] {
         let refusal = quantity.parse(input).unwrap_err();
-        assert!(refusal.ends_with("cannot be negative."), "{input}: {refusal}");
+        assert!(refusal.starts_with("The ") && refusal.ends_with("cannot be negative."), "{input}: {refusal}");
     }
     assert_eq!(Quantity::Resistance.parse("-0 Ω").unwrap().value(), "0");
     for (quantity, input) in [(Quantity::Voltage, "-5"), (Quantity::Current, "-1 mA"), (Quantity::Temperature, "-40")] {
