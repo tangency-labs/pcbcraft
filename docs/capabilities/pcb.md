@@ -318,8 +318,9 @@
   against a requested current and allowed temperature rise with the published IPC-2221
   relationship by default, or with an IPC-2152 chart the caller supplies in the request; no chart
   data is bundled. Vias, pads and zones are named as not checked, unknown copper thickness stays
-  unknown, and the read-only report is identical headless and live; see
-  [Track current capacity](../pcb/track-capacity.md).
+  unknown, and the read-only report is identical headless and live for requests within live MCP's
+  64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
+  chart); see [Track current capacity](../pcb/track-capacity.md).
 - `pcb.analyze_current_necks` scans every net with authored current intent and reports routed
   tracks, arcs, entered pads and filled zones narrower than the IPC-2221A width that intent
   requires, with actual and required widths. Conflicts, split nets, unavailable fill and unknown

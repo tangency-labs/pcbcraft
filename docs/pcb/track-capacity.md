@@ -183,6 +183,14 @@ appropriate to the board and cooling conditions. This comparison neither
 verifies ampacity nor certifies compliance, and it does not change authored
 targets or the IPC-2221A minimum-width rule.
 
+Over live MCP, the complete request — including the envelope and token — must
+fit the 64 KiB (65,536-byte) first control frame. A larger chart (up to the
+4,096-row limit) is refused before reaching the editor with
+`connection_failed`, reporting the request size and the 65,536-byte limit. For
+larger charts, run headless analysis on a saved copy of the project instead of
+splitting the chart, because splitting changes the lookup (rows outside a
+subset become `outside_chart` or change bounding widths).
+
 ## Commands
 
 The request takes an addressed board, one scoped net target — persistent or
@@ -218,7 +226,9 @@ update is refused until the update is reviewed, and a net with no board
 presence is refused rather than approximated.
 
 The command is read-only: it changes no document, revision, dirty state or
-history, returns the same result headless and live, and keeps its report when
+history, returns the same result headless and live when the request fits live
+MCP's 64 KiB first frame (use headless analysis on a saved copy for larger
+charts), and keeps its report when
 MCP suppresses ordinary project inspection. Boards with stored circular arcs
 are analyzed like any other board; boards with teardrops are refused, because
 the copper presentation does not resolve them. A graphical results view is not
