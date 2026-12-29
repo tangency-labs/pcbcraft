@@ -25,6 +25,7 @@ const NARROW_PANE_HINT: &str = "Narrow view: collapse or move panels to frame th
 /// The last check this view ran, with the revision and board it describes.
 #[derive(Debug)]
 struct Ran {
+    generation: u64,
     source: CheckSource,
     report: Report,
     /// The `next` cursors that led from the first page to this one; empty on the first page.
@@ -633,7 +634,7 @@ impl Drc {
                     }
                     self.reset_scroll = true;
                     let trail = std::mem::take(&mut self.requested);
-                    self.result = Some(Ran { source: completion.source, report, trail });
+                    self.result = Some(Ran { generation: completion.id, source: completion.source, report, trail });
                     self.notice = None;
                 }
                 Ok(None) => {
@@ -901,6 +902,21 @@ impl Drc {
             return None;
         }
         Some(&ran.report.violations.get(index.checked_sub(ran.report.offset)?)?.items)
+    }
+
+    /// Generation of the current report for `board`, if `index` is on its listed page.
+    pub(super) fn finding_generation(&self, session: &pcbcraft_engine::Session, board: BoardTarget, index: usize) -> Option<u64> {
+        let ran = self.result.as_ref()?;
+        if !ran.current(session, Some(board)) {
+            return None;
+        }
+        ran.report.violations.get(index.checked_sub(ran.report.offset)?).map(|_| ran.generation)
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_filtered(&mut self, session: &pcbcraft_engine::Session, target: BoardTarget, filter: Filter) -> Result<(), String> {
+        self.draft = filter;
+        self.run(session, target)
     }
 
     /// Global match index when the card is open and a finding has focus, even if collapsed.

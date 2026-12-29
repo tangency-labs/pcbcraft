@@ -77,7 +77,7 @@ pub(super) struct EditorViews {
 #[derive(Debug)]
 struct ReportProbe {
     source: ViewInput,
-    drc_finding: Option<usize>,
+    drc_finding: Option<(u64, usize)>,
     board: BoardTarget,
     schematic: HashMap<SheetTarget, (Point, Arc<Selection>)>,
     first_sheet: Option<SheetTarget>,
@@ -899,9 +899,15 @@ impl EditorViews {
     /// views still reveal the linked parts.
     pub(super) fn probe_drc_finding(&mut self, source: ViewId, board: BoardTarget, index: usize, session: &Session) {
         let Some(view) = session.project().and_then(|project| project.board_view(board)) else { return };
-        let Some(items) = self.view(source).and_then(|view| view.board.drc.finding_items(session, board, index)) else { return };
+        let Some((generation, items)) = self.view(source).and_then(|view| {
+            let generation = view.board.drc.finding_generation(session, board, index)?;
+            let items = view.board.drc.finding_items(session, board, index)?;
+            Some((generation, items))
+        }) else {
+            return;
+        };
         let (parts, footprints) = Self::resolve_drc_items(items, view);
-        self.show_report_probe(source, board, &parts, footprints, view, session, Some(index));
+        self.show_report_probe(source, board, &parts, footprints, view, session, Some((generation, index)));
     }
 
     /// Recognize DRC footprint and pad addresses, not track/via IDs, text or coordinates.
@@ -930,7 +936,7 @@ impl EditorViews {
         footprints: BTreeSet<String>,
         project: BoardView<'_>,
         session: &Session,
-        drc_finding: Option<usize>,
+        drc_finding: Option<(u64, usize)>,
     ) {
         let Some(input) = self.view(source).and_then(|view| view.input(session)) else { return };
         if self.owner(source).is_none() {
@@ -976,14 +982,16 @@ impl EditorViews {
         }
     }
 
-    /// Do not paint a captured report after an edit, reopen or change of source document.
+    /// Do not paint a captured report after an edit, reopen, report replacement or change of source document.
     fn probe_is_current(&self, probe: &ReportProbe, session: &Session) -> bool {
         let source = probe.source.view();
         self.owner(source).is_some()
             && self.view(source).is_some_and(|view| {
                 // Fill authority can change without advancing the view's revision.
                 view.accepts(probe.source, session)
-                    && probe.drc_finding.is_none_or(|index| view.board.drc.finding_items(session, probe.board, index).is_some())
+                    && probe
+                        .drc_finding
+                        .is_none_or(|(generation, index)| view.board.drc.finding_generation(session, probe.board, index) == Some(generation))
             })
     }
 
@@ -2979,5 +2987,90 @@ mod tests {
             let PaintHighlight::Shared(highlight) = views.board_paint_highlight(pcb, &session) else { panic!("must reuse report placements") };
             assert!(Arc::ptr_eq(&highlight, &report.footprints));
         }
+    }
+
+    /// Filtering out the focused DRC finding so another finding moves into row 0 without editing
+    /// the board must clear the linked pane's stale highlight until the new finding is probed.
+    #[test]
+    fn drc_report_replacement_clears_stale_linked_pane_highlight_at_same_index() {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision})).unwrap();
+        // Place R1 outside the board outline (OutsideBoard) and R2/R3 overlapping inside
+        // (CourtyardOverlap) so filtering between the two kinds moves a different finding into row 0.
+        let mut footprints = Vec::new();
+        for (sym_x, fp_x) in [(0, -50_000_000), (15_000_000, 15_000_000), (30_000_000, 15_000_000)] {
+            let revision = session.revision();
+            session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":sym_x,"y_nm":0,"expected_revision":revision})).unwrap();
+            let symbol = session.project().unwrap().symbols().last().unwrap().id();
+            let revision = session.revision();
+            session
+                .apply(
+                    pcbcraft_engine::PLACE_FOOTPRINT,
+                    &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":fp_x,"y_nm":0,"expected_revision":revision}),
+                )
+                .unwrap();
+            let board = session.project().unwrap().board_target().unwrap();
+            let fp = session.project().unwrap().board_view(board).unwrap().footprints().last().unwrap().id().to_owned();
+            footprints.push(fp);
+        }
+
+        let board = session.project().unwrap().board_target().unwrap();
+        let mut views = EditorViews::default();
+        views.bind_opened_project(&session);
+        let schematic = views.active.id();
+        let pcb = views.open_beside(schematic).unwrap();
+        views.switch_workspace(pcb, Workspace::Board, &session);
+
+        // Run unfiltered DRC on the board pane and wait for completion.
+        let run_and_poll = |views: &mut EditorViews, session: &Session| {
+            let started = std::time::Instant::now();
+            while views.view_mut(pcb).unwrap().board.drc.poll(session, Some(board)) {
+                assert!(started.elapsed() < std::time::Duration::from_secs(10), "DRC did not finish");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        views.view_mut(pcb).unwrap().board.drc.run(&session, board).unwrap();
+        run_and_poll(&mut views, &session);
+
+        // Find the kind of row 0 and a different kind present in the report so filtering to the
+        // second kind moves a different finding into row 0 without editing the board.
+        let first_items = views.view(pcb).unwrap().board.drc.finding_items(&session, board, 0).unwrap().to_vec();
+        views.probe_drc_finding(pcb, board, 0, &session);
+        let first_sym_highlight = views.schematic_paint_highlight(schematic, &session).symbols.clone();
+        let first_fp_highlight = views.board_paint_highlight(pcb, &session).clone();
+        assert!(!first_sym_highlight.is_empty(), "row 0 should highlight linked schematic symbol(s)");
+        assert!(!first_fp_highlight.is_empty(), "row 0 should highlight board footprint(s)");
+
+        // Filter to a kind that excludes row 0 so a different finding moves into row 0.
+        let filter_kind = if first_items.iter().any(|item| item.starts_with(&footprints[0])) {
+            pcbcraft_engine::board::drc::Kind::CourtyardOverlap
+        } else {
+            pcbcraft_engine::board::drc::Kind::OutsideBoard
+        };
+        let mut filter = pcbcraft_engine::board::drc::Filter::default();
+        filter.kinds.insert(filter_kind);
+        let rev_before = session.revision();
+        views.view_mut(pcb).unwrap().board.drc.run_filtered(&session, board, filter).unwrap();
+        run_and_poll(&mut views, &session);
+        assert_eq!(session.revision(), rev_before, "filtering must not edit the board");
+
+        let second_items = views.view(pcb).unwrap().board.drc.finding_items(&session, board, 0).unwrap().to_vec();
+        assert_ne!(first_items, second_items, "row 0 must now be a different finding");
+
+        // Before probing the new row 0, the linked pane must no longer keep the old finding's highlight.
+        assert!(views.schematic_paint_highlight(schematic, &session).symbols.is_empty());
+        assert!(views.board_paint_highlight(pcb, &session).is_empty());
+        views.sync(&session);
+        assert!(views.report_probe.is_none());
+
+        // Probing the new row 0 binds the linked pane to the new finding.
+        views.probe_drc_finding(pcb, board, 0, &session);
+        let second_sym_highlight = views.schematic_paint_highlight(schematic, &session).symbols.clone();
+        let second_fp_highlight = views.board_paint_highlight(pcb, &session).clone();
+        assert!(!second_sym_highlight.is_empty());
+        assert_ne!(second_sym_highlight, first_sym_highlight);
+        assert_ne!(second_fp_highlight, first_fp_highlight);
     }
 }
