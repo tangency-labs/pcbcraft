@@ -501,6 +501,7 @@ fn zone_outlines_contain_interior_and_edge_points_only() {
         points: vec![p(0, 0), p(10, 0), p(10, 10), p(5, 5), p(0, 10)],
         holes: vec![vec![p(3, 1), p(6, 1), p(6, 4), p(3, 4)]],
         options: Options::default(),
+        outline_tie: None,
     };
     for (at, inside) in [(p(2, 2), true), (p(5, 0), true), (p(10, 10), true), (p(5, 8), false), (p(11, 5), false), (p(-1, 0), false), (p(8, 6), true)]
     {
@@ -688,7 +689,7 @@ fn stored_zone_layer_lists_are_canonical() {
     }
     let min_width = decode(&multi, &multi_board, &|b: &mut Value| b["format"] = json!("pcbcraft-board/69"));
     let error = min_width.unwrap_err();
-    assert!(error.contains("layers list requires board format 70, 75 or 79–100"), "format 69 keeps one layer per zone: {error}");
+    assert!(error.contains("layers list requires board format 70, 75 or 79–101"), "format 69 keeps one layer per zone: {error}");
 }
 
 /// Whether a command's published top-level `required`, `oneOf` and `not` accept `params`.
@@ -767,4 +768,19 @@ fn zone_layer_selectors_match_the_published_schema() {
     let original = s.snapshot().unwrap();
     assert!(matches!(edit(&mut s, SET_ZONE, refused), Err(CommandError::InvalidParams(_))));
     assert!(Arc::ptr_eq(&original, &s.snapshot().unwrap()));
+}
+
+#[test]
+fn crossing_holes_are_refused_in_zone_terms() {
+    let p = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let square = |x0: i64, y0: i64, x1: i64, y1: i64| vec![p(x0, y0), p(x1, y0), p(x1, y1), p(x0, y1)];
+    let exterior = square(0, 0, 20, 20);
+    // The third hole crosses the edge from a first vertex outside the zone.
+    let cases = [vec![square(2, 2, 8, 8), square(6, 6, 12, 12)], vec![square(15, 5, 25, 10)], vec![vec![p(25, 5), p(25, 10), p(15, 10), p(15, 5)]]];
+    for holes in cases {
+        let error = material(&exterior, &holes).unwrap_err();
+        assert_eq!(error, "Zone holes cannot cross or touch each other or the zone edge.");
+    }
+    assert!(material(&exterior, &[square(2, 2, 8, 8), square(10, 10, 15, 15)]).is_ok());
+    assert_eq!(material(&exterior, &[square(30, 30, 35, 35)]).unwrap_err(), "Zone holes must be strictly inside the exterior.");
 }

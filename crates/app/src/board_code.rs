@@ -227,19 +227,19 @@ impl PcbApp {
     }
 
     /// Show the New QR Code form. Place hands the code to the canvas, where a click adds it.
-    pub(super) fn code_dialog(&mut self, ctx: &egui::Context, mut edit: Box<Edit>) {
+    pub(super) fn code_dialog(&mut self, ctx: &egui::Context, edit: Box<Edit>) {
         let current = self.views.view(edit.source.view()).is_some_and(|view| view.control_input(&self.session) == Some(edit.source));
         let Some(project) = self.session.snapshot() else { return };
         let target = self.views.view(edit.source.view()).and_then(|view| view.board.target);
         let Some(view) = target.and_then(|target| project.board_view(target)) else { return };
         let layers = layers(view);
-        let (mut place, mut cancel, mut ready) = (false, false, None);
-        let closing = shell::dialog_width(ctx, "board_code", "New QR Code", 420.0, |ui| {
+        let (mut place, mut cancel) = (false, false);
+        let body = |ui: &mut egui::Ui, (edit, ready): &mut (Box<Edit>, Option<Code>)| {
             let options: Vec<_> = layers.iter().map(|(id, name, _)| (id.as_str(), name.clone())).collect();
             let id = ui.scope_id().with("layer");
             properties::named_choice(ui, "Layer", id, &mut edit.layer, &options, "board_code:layer");
-            ready = form(ui, &mut edit.draft, view, None, edit.unit, "board_code");
-            if let Some(code) = &ready {
+            *ready = form(ui, &mut edit.draft, view, None, edit.unit, "board_code");
+            if let Some(code) = ready {
                 let shown = view.resolved_code(code, None);
                 let ink = shown.ink(ORIGIN);
                 properties::preview(ui, |painter, rect| {
@@ -252,12 +252,15 @@ impl PcbApp {
             if !current {
                 ui.label(shell::error("The board changed. Cancel and open this form again."));
             }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                place = controls::named_button(ui, current && ready.is_some(), "Place", "board_code:place").clicked();
-                cancel = controls::named_button(ui, true, "Cancel", dialog_target!("board_code", "cancel")).clicked();
+        };
+        let mut state = (edit, None);
+        let closing = shell::form_dialog_width(ctx, "board_code", "New QR Code", 420.0, &mut state, body, |ui, (_, ready)| {
+            controls::footer_row(ui, |ui| {
+                place = controls::footer_action(ui, current && ready.is_some(), "Place", true, "board_code:place").clicked();
+                cancel = controls::footer_action(ui, true, "Cancel", false, dialog_target!("board_code", "cancel")).clicked();
             });
         });
+        let (edit, ready) = state;
         let chosen = layers.iter().find(|(id, ..)| *id == edit.layer).and_then(|(id, _, back)| Some((id.parse().ok()?, *back)));
         if place
             && current

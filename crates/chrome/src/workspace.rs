@@ -1124,7 +1124,7 @@ fn browser_pointer_focus(ui: &Ui, response: &Response, clicked: bool) {
 }
 
 /// Lay out one line of text no wider than `width`, ending in an ellipsis when it is cut short.
-fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
+pub(crate) fn elided(p: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> std::sync::Arc<egui::Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width);
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
@@ -1406,6 +1406,21 @@ pub fn ribbon_field_with_extra_width(
     result
 }
 
+/// Show a panel body's scroll area with the theme's floating scrollbar in its own space beside
+/// the content, so the bar never covers a control, not even at its full width under the pointer.
+/// The space is taken only while the content overflows. Scroll areas inside the content keep
+/// the theme's own style.
+fn show_beside_scrollbar<R>(ui: &mut Ui, area: ScrollArea, add: impl FnOnce(&mut Ui) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let style = ui.spacing().scroll;
+    ui.spacing_mut().scroll.floating_allocated_width = style.bar_width + style.bar_outer_margin;
+    let output = area.show(ui, |ui| {
+        ui.spacing_mut().scroll = style;
+        add(ui)
+    });
+    ui.spacing_mut().scroll = style;
+    output
+}
+
 /// Tell assistive technology which part of a scroll area's content is on screen. Call it first
 /// thing inside `ScrollArea::show`: the content `ui`'s accessibility node gets the visible
 /// viewport, its clip rectangle, as its bounds and is marked as clipping its children. egui
@@ -1488,6 +1503,7 @@ pub fn info_strip(ui: &mut egui::Ui, icon: ToolIcon, text: &str) -> egui::Respon
 /// With `backing`, each text gets a rounded patch of that colour first, so grid marks and
 /// drawing beneath never run through it; pass the canvas fill the ink was chosen for.
 /// Without it, the text is painted straight onto the canvas, for views without a grid.
+/// An empty `count` paints nothing on the right and leaves the title the whole width between the panels.
 #[allow(clippy::too_many_arguments)]
 pub fn canvas_heading(
     p: &egui::Painter,
@@ -1507,7 +1523,9 @@ pub fn canvas_heading(
     let right = if right_panel.y_range().contains(y) { right_panel.left() - FLOATING_GAP } else { canvas.right() - FLOATING_GAP };
     let count_galley = p.layout_no_wrap(count.to_owned(), FontId::proportional(t.font_body), ink[1]);
     let count_width = count_galley.size().x;
-    let width = (right - count_width - t.space_24 - left).max(0.0);
+    // The gap keeps the title off the count; with no count the title takes that width too.
+    let gap = if count.is_empty() { 0.0 } else { t.space_24 };
+    let width = (right - count_width - gap - left).max(0.0);
     let galley = elided(p, title, FontId::proportional(t.font_button + 1.0), ink[0], width);
     let back = |rect: Rect| {
         if let Some(fill) = backing.filter(|_| rect.width() > 0.0) {
@@ -1724,7 +1742,11 @@ fn floating_card_body(
                 }
                 if !collapsed && body_height > 0.0 {
                     ui.separator();
-                    ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, add);
+                    show_beside_scrollbar(
+                        ui,
+                        ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]),
+                        add,
+                    );
                 }
                 (response.clicked(), close)
             });
@@ -1825,7 +1847,7 @@ fn card_contents(ui: &mut Ui, title: &str, max_body_height: f32, closable: bool,
         })
         .inner;
     ui.separator();
-    ScrollArea::vertical().max_height(max_body_height).auto_shrink([false, true]).show(ui, add);
+    show_beside_scrollbar(ui, ScrollArea::vertical().max_height(max_body_height).auto_shrink([false, true]), add);
     close
 }
 
@@ -2060,23 +2082,14 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
             }
         }
         ToolIcon::Tune => {
+            // Straight leads in ink and the meander between them in the accent, as Pair and
+            // Track group mark their second track, centred on the glyph's middle.
+            line(&[(6.0, 42.0), (14.0, 42.0)], stroke(4.0, ink));
+            line(&[(50.0, 42.0), (58.0, 42.0)], stroke(4.0, ink));
             line(
-                &[
-                    (6.0, 44.0),
-                    (14.0, 44.0),
-                    (14.0, 20.0),
-                    (24.0, 20.0),
-                    (24.0, 44.0),
-                    (34.0, 44.0),
-                    (34.0, 20.0),
-                    (44.0, 20.0),
-                    (44.0, 44.0),
-                    (58.0, 44.0),
-                ],
-                stroke(4.0, ink),
+                &[(14.0, 42.0), (14.0, 22.0), (23.0, 22.0), (23.0, 42.0), (32.0, 42.0), (32.0, 22.0), (41.0, 22.0), (41.0, 42.0), (50.0, 42.0)],
+                stroke(4.0, accent),
             );
-            p.circle_filled(at(6.0, 44.0), 4.0 * size / 64.0, accent);
-            p.circle_filled(at(58.0, 44.0), 4.0 * size / 64.0, accent);
         }
         ToolIcon::Drc => {
             line(&[(10.0, 10.0), (54.0, 10.0), (54.0, 54.0), (10.0, 54.0), (10.0, 10.0)], stroke(4.0, ink));
@@ -2414,6 +2427,37 @@ mod heading_tests {
         }
         let (fills, texts) = heading_shapes(None);
         assert_eq!((fills.len(), texts.len()), (0, 2));
+    }
+
+    /// Paint a heading on a canvas `slack` points wider than its title and count laid end to
+    /// end, and return whether the title was cut short.
+    fn title_is_elided(count: &str, slack: f32) -> bool {
+        const TITLE: &str = "Untitled › Main";
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        let t = Tokens::get();
+        let mut texts = 0.0;
+        let mut measure = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let width = |text: &str, size: f32| ui.painter().layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE).size().x;
+            texts = width(TITLE, t.font_button + 1.0) + width(count, t.font_body);
+        });
+        measure.textures_delta.clear();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(texts + 2.0 * FLOATING_GAP + slack, 400.));
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+            let painter = ui.ctx().layer_painter(egui::LayerId::background());
+            canvas_heading(&painter, screen, Rect::NOTHING, Rect::NOTHING, TITLE, count, [Color32::WHITE; 2], None);
+        });
+        output.textures_delta.clear();
+        output.shapes.iter().any(|clipped| matches!(&clipped.shape, Shape::Text(text) if text.galley.elided))
+    }
+
+    /// The gap before the count is held only when there is a count: a heading without one gives
+    /// its whole width to the title, and a heading with one still keeps the two apart.
+    #[test]
+    fn heading_without_a_count_gives_the_gap_to_the_title() {
+        let slack = Tokens::get().space_24 / 2.0;
+        assert!(!title_is_elided("", slack), "the title fits once no gap is held for an empty count");
+        assert!(title_is_elided("1 / 2", slack), "the gap before a count stays");
     }
 }
 
