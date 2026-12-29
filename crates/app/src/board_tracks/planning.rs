@@ -843,6 +843,7 @@ impl Planning {
                                 changes: r.key.changes.len(),
                                 segment_widths: r.key.prefix_widths.unwrap_or_else(|| vec![r.key.sizes.0; segs]),
                                 via_sizes: (r.key.sizes.1, r.key.sizes.2),
+                                shove_mode: r.key.request.mode.shoves().then_some(r.key.request.mode),
                                 replacements: r.plan.replacements,
                                 via_moves: r.plan.via_moves,
                             }
@@ -2289,6 +2290,47 @@ mod tests {
         assert_eq!(draft.changes.len(), 1);
         assert!(draft.via_moves.is_empty());
         assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+
+        // After two clear narrow Shove adoptions, switching to Walkaround, widening, and
+        // Backspacing must retain the originating Shove repair policy without changing draft.mode.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.mode = Mode::Walkaround;
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.mode, Mode::Walkaround);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+
+        // Same for a clear ShoveVias prefix with a fixed via, switched to Walkaround before
+        // resizing the via and Backspacing.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.changes.push((1, "back".into()));
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.mode = Mode::Walkaround;
+        draft.back_vertex();
+        draft.rollback_displacements(big_via);
+        assert_eq!(draft.mode, Mode::Walkaround);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+
+        // A purely non-shoving (Walkaround) prefix must never be granted shove repair on resize.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Walkaround;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.mode, Mode::Walkaround);
+        assert_eq!(draft.shove_prefix_dirty, None);
     }
 
     /// A failed dirty-prefix repair must not overwrite `draft.mode` or `state.mode`:

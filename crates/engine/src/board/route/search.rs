@@ -58,34 +58,40 @@ pub(crate) fn project_objects(
     replacements: &[crate::board::track::replacements::Replacement],
     via_moves: &[ViaMove],
 ) -> Vec<crate::board::clearance::Object> {
-    project_objects_with_unchanged(objects, replacements, via_moves).0
+    project_objects_with_unchanged(objects, replacements, via_moves, |_| None).0
 }
 
 /// Project prior displacements and return a parallel flag marking unchanged source objects
-/// (`true`) versus displaced copper and routed tracks/vias on displaced islands (`false`).
+/// (`true`) versus displaced copper and routed tracks/vias on displaced raw or logical
+/// components (`false`).
 fn project_objects_with_unchanged(
     objects: &[crate::board::clearance::Object],
     replacements: &[crate::board::track::replacements::Replacement],
     via_moves: &[ViaMove],
+    logical_island: impl Fn(usize) -> Option<usize>,
 ) -> (Vec<crate::board::clearance::Object>, Vec<bool>) {
     use crate::board::{clearance::ObjectKind, geometry::Contour};
     use std::collections::{BTreeMap, BTreeSet};
 
     let tracks: BTreeMap<Uuid, &[Point]> = replacements.iter().map(|r| (r.track, r.points.as_slice())).collect();
     let vias: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
-    let displaced_islands: BTreeSet<usize> = objects
-        .iter()
-        .filter(|object| match object.kind {
+    let mut displaced_islands = BTreeSet::new();
+    let mut displaced_logical = BTreeSet::new();
+    for (index, object) in objects.iter().enumerate() {
+        let displaced = match object.kind {
             ObjectKind::Track => Uuid::parse_str(&object.name).is_ok_and(|id| tracks.contains_key(&id)),
             ObjectKind::Via => Uuid::parse_str(&object.name).is_ok_and(|id| vias.contains_key(&id)),
             _ => false,
-        })
-        .map(|object| object.island)
-        .collect();
+        };
+        if displaced {
+            displaced_islands.insert(object.island);
+            displaced_logical.extend(logical_island(index));
+        }
+    }
     let capacity = objects.len() + replacements.iter().map(|r| r.points.len().saturating_sub(2)).sum::<usize>();
     let mut items = Vec::with_capacity(capacity);
     let mut unchanged = Vec::with_capacity(capacity);
-    for object in objects {
+    for (index, object) in objects.iter().enumerate() {
         match object.kind {
             ObjectKind::Track => {
                 if let Ok(id) = Uuid::parse_str(&object.name)
@@ -116,9 +122,10 @@ fn project_objects_with_unchanged(
             }
             _ => {}
         }
-        let route_on_displaced_island = matches!(object.kind, ObjectKind::Track | ObjectKind::Via) && displaced_islands.contains(&object.island);
+        let route_on_displaced = matches!(object.kind, ObjectKind::Track | ObjectKind::Via)
+            && (displaced_islands.contains(&object.island) || logical_island(index).is_some_and(|logical| displaced_logical.contains(&logical)));
         items.push(object.clone());
-        unchanged.push(!route_on_displaced_island);
+        unchanged.push(!route_on_displaced);
     }
     (items, unchanged)
 }
@@ -131,7 +138,7 @@ fn project_displaced(
     replacements: &[crate::board::track::replacements::Replacement],
     via_moves: &[ViaMove],
 ) -> Result<ClearanceQuery, CommandError> {
-    let (items, unchanged) = project_objects_with_unchanged(query.objects(), replacements, via_moves);
+    let (items, unchanged) = project_objects_with_unchanged(query.objects(), replacements, via_moves, |index| query.tie_logical_island(index));
     query.with_projected_objects(items, unchanged)
 }
 

@@ -634,6 +634,7 @@ fn project_prior(
     let mut items = query.objects().to_vec();
     let mut unchanged = vec![true; base_len];
     let mut displaced_islands = BTreeSet::new();
+    let mut displaced_logical = BTreeSet::new();
     let mut owner = chains.owner.clone();
     let mut source: Vec<usize> = (0..base_len).collect();
     let mut frozen = BTreeSet::new();
@@ -650,6 +651,7 @@ fn project_prior(
                     items[i].contour = Contour::capsule(at, at, items[i].contour.radius);
                     unchanged[i] = false;
                     displaced_islands.insert(items[i].island);
+                    displaced_logical.extend(query.tie_logical_island(i));
                     frozen.insert(chains.owner[i]);
                 }
             }
@@ -672,6 +674,7 @@ fn project_prior(
                     items[i].contour = Contour::capsule(first[0], first[1], radius);
                     unchanged[i] = false;
                     displaced_islands.insert(items[i].island);
+                    displaced_logical.extend(query.tie_logical_island(i));
                     for leg in replacement.points.windows(2).skip(1) {
                         let mut extra = items[i].clone();
                         extra.at = Point { x_nm: leg[0].x_nm.midpoint(leg[1].x_nm), y_nm: leg[0].y_nm.midpoint(leg[1].y_nm) };
@@ -686,9 +689,12 @@ fn project_prior(
             _ => {}
         }
     }
-    if !displaced_islands.is_empty() {
+    if !displaced_islands.is_empty() || !displaced_logical.is_empty() {
         for i in 0..base_len {
-            if matches!(items[i].kind, ObjectKind::Track | ObjectKind::Via) && displaced_islands.contains(&items[i].island) {
+            if matches!(items[i].kind, ObjectKind::Track | ObjectKind::Via)
+                && (displaced_islands.contains(&items[i].island)
+                    || query.tie_logical_island(i).is_some_and(|logical| displaced_logical.contains(&logical)))
+            {
                 unchanged[i] = false;
             }
         }

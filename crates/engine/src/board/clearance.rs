@@ -503,6 +503,10 @@ impl ClearanceQuery {
     pub(super) fn is_tie_bridge(&self, index: usize) -> bool {
         self.geometry.is_tie_bridge(index)
     }
+    /// Logical contact-graph component of source object `index` when net-tie bridges exist.
+    pub(super) fn tie_logical_island(&self, index: usize) -> Option<usize> {
+        self.geometry.tie_clearance.logical_island(index)
+    }
 
     /// The closest pair of copper objects on a shared layer that clearance applies to, as its
     /// gap, the position design checks mark and the two object names. Copper of one net or one

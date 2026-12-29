@@ -69,14 +69,15 @@ const GRID_SNAP_PX: f32 = 8.;
 /// Minimum screen half-width used to pick a thin track or small via.
 const PICK_PX: f32 = 4.;
 
-/// Adopted displacements captured at one exact prefix geometry and effective copper dimensions
-/// `(points, changes.len(), segment_widths, via_sizes)`.
+/// Adopted displacements captured at one exact prefix geometry, effective copper dimensions, and
+/// originating shove policy `(points, changes.len(), segment_widths, via_sizes, shove_mode)`.
 #[derive(Clone, Debug)]
 struct DisplacementSnapshot {
     points: Vec<Point>,
     changes: usize,
     segment_widths: Vec<i64>,
     via_sizes: (i64, i64),
+    shove_mode: Option<Mode>,
     replacements: Vec<Replacement>,
     via_moves: Vec<ViaMove>,
 }
@@ -84,7 +85,24 @@ struct DisplacementSnapshot {
 impl DisplacementSnapshot {
     /// Create the initial empty snapshot anchored at the route's origin vertex.
     fn origin(point: Point) -> Self {
-        Self { points: vec![point], changes: 0, segment_widths: Vec::new(), via_sizes: (0, 0), replacements: Vec::new(), via_moves: Vec::new() }
+        Self {
+            points: vec![point],
+            changes: 0,
+            segment_widths: Vec::new(),
+            via_sizes: (0, 0),
+            shove_mode: None,
+            replacements: Vec::new(),
+            via_moves: Vec::new(),
+        }
+    }
+}
+
+/// Combine two optional shove policies, preferring `ShoveVias` over `Shove`.
+fn combine_shove_mode(a: Option<Mode>, b: Option<Mode>) -> Option<Mode> {
+    match (a, b) {
+        (Some(Mode::ShoveVias), _) | (_, Some(Mode::ShoveVias)) => Some(Mode::ShoveVias),
+        (Some(Mode::Shove), _) | (_, Some(Mode::Shove)) => Some(Mode::Shove),
+        _ => None,
     }
 }
 
@@ -430,6 +448,7 @@ impl Draft {
             changes: shape.1,
             segment_widths: self.effective_segment_widths(sizes.0),
             via_sizes: (sizes.1, sizes.2),
+            shove_mode: self.mode.shoves().then_some(self.mode),
             replacements,
             via_moves,
         });
@@ -460,6 +479,7 @@ impl Draft {
         }
         let current_widths = self.effective_segment_widths(sizes.0);
         let mut dims_invalidated = false;
+        let mut invalidated_mode: Option<Mode> = None;
         while let Some(entry) = self.displacement_history.last() {
             let prefix_ok = (entry.points.len(), entry.changes) <= shape && self.points.starts_with(&entry.points);
             let dims_ok = current_widths.starts_with(&entry.segment_widths) && (entry.changes == 0 || entry.via_sizes == (sizes.1, sizes.2));
@@ -468,6 +488,7 @@ impl Draft {
             }
             if prefix_ok && !dims_ok {
                 dims_invalidated = true;
+                invalidated_mode = combine_shove_mode(invalidated_mode, entry.shove_mode);
             }
             self.displacement_history.pop();
         }
@@ -478,9 +499,9 @@ impl Draft {
             self.via_moves = snapshot.via_moves.clone();
             if snapshot.points == self.points && snapshot.changes == shape.1 {
                 self.shove_prefix_dirty = None;
-            } else if vias_changed || self.shove_prefix_dirty == Some(Mode::ShoveVias) {
+            } else if vias_changed || self.shove_prefix_dirty == Some(Mode::ShoveVias) || invalidated_mode == Some(Mode::ShoveVias) {
                 self.shove_prefix_dirty = Some(Mode::ShoveVias);
-            } else if tracks_changed || self.shove_prefix_dirty.is_some() {
+            } else if tracks_changed || self.shove_prefix_dirty.is_some() || invalidated_mode.is_some() {
                 self.shove_prefix_dirty = Some(Mode::Shove);
             } else if dims_invalidated && self.mode.shoves() {
                 self.shove_prefix_dirty = Some(self.mode);
@@ -488,7 +509,7 @@ impl Draft {
         } else {
             self.replacements.clear();
             self.via_moves.clear();
-            self.shove_prefix_dirty = self.mode.shoves().then_some(self.mode);
+            self.shove_prefix_dirty = invalidated_mode.or_else(|| self.mode.shoves().then_some(self.mode));
         }
     }
 

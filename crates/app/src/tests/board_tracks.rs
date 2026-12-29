@@ -11110,6 +11110,45 @@ fn width_increase_then_backspace_repairs_shove_prefix_on_finish() {
     h.state_mut().run("edit.undo", &json!({}));
     h.run();
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+
+    // Two clear 0.25 mm Shove adoptions, switch to Walkaround, widen to 0.50 mm, then Backspace
+    // to v1: both snapshots have empty moves and current mode is Walkaround, so the originating
+    // Shove policy must still repair the widened prefix on Enter.
+    let v2_clear = p(1_270_000, -5_800_000);
+    h.key_press(Key::X);
+    h.run();
+    right_click_route(&mut h, v0);
+    click(&mut h, "Shove tracks");
+    h.state_mut().views.active.board.tracks.width_nm = 250_000;
+    click_route(&mut h, v0);
+    h.hover_at(at(&h, v1));
+    h.run_steps(200);
+    click_route(&mut h, v1);
+    h.run_steps(200);
+    h.hover_at(at(&h, v2_clear));
+    h.run_steps(200);
+    click_route(&mut h, v2_clear);
+    h.run_steps(200);
+    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "both narrow adoptions must be clear");
+
+    right_click_route(&mut h, v2_clear);
+    click(&mut h, "Walk around obstacles");
+    h.run();
+    h.state_mut().views.active.board.tracks.width_nm = 500_000;
+    h.key_press(Key::Backspace);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+    assert_eq!(h.state().views.active.board.tracks.policy().0, pcbcraft_engine::board::route::Mode::Walkaround);
+    h.key_press(Key::Enter);
+    h.run_steps(200);
+    assert_eq!(h.state().message, None);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened Shove prefix must still repair after switching to Walkaround");
+    assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
+
+    h.state_mut().run("edit.undo", &json!({}));
+    h.run();
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
 /// Check cross-probing and follow preferences across editors and a four-layer render without edits.

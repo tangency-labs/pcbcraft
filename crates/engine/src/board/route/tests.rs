@@ -2057,6 +2057,71 @@ fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
         let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
         assert!(result.start_blocked, "{mode:?} must reject bridge contact backed only by displaced copper: {result:?}");
     }
+
+    // Two-raw-island logical component regression: two touching unassigned pads join unchanged
+    // route_a to feeder on separate raw islands. Severing feeder removes bridge authority for
+    // route_a in both Walkaround/Highlight and Shove projections.
+    {
+        let mut s2 = crate::board::track::preparation::tests::tie_bridge_fixture();
+        outline(&mut s2);
+        let mut project = s2.snapshot().unwrap();
+        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let key = board.footprints()[0].key().unwrap();
+        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let template = definition.pads[0].clone();
+        let pad_a = crate::board::definition::RectPad {
+            number: "3".into(),
+            center: p(-400_000, 1_500_000),
+            width_nm: 1_000_000,
+            height_nm: 500_000,
+            ..template.clone()
+        };
+        let pad_b = crate::board::definition::RectPad {
+            number: "4".into(),
+            center: p(400_000, 1_500_000),
+            width_nm: 1_000_000,
+            height_nm: 500_000,
+            ..template
+        };
+        definition.pads.push(pad_a);
+        definition.pads.push(pad_b);
+        s2.open_snapshot(project);
+
+        let layers2 = copper_layers(&s2);
+        let (front2, back2) = (layers2[0], layers2[1]);
+        let fp = view(&s2).footprints().next().unwrap();
+        let at2 = fp.position;
+        let lead2 = fp.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+        let pad3 = fp.pads.iter().find(|pad| pad.number == "3").unwrap().center;
+        let pad4 = fp.pads.iter().find(|pad| pad.number == "4").unwrap().center;
+        let bridge_via2 = p(at2.x_nm, at2.y_nm + 250_000);
+
+        // feeder connects member pad -> pad 3 (raw island 1); route_a connects pad 4 -> bridge_via2 (raw island 2).
+        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [lead2, pad3]}));
+        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [pad4, bridge_via2]}));
+        let feeder2 = view(&s2).tracks().iter().find(|t| t.start == lead2 || t.end == lead2).unwrap().id;
+        let route_a = view(&s2).tracks().iter().find(|t| t.start == pad4 || t.end == pad4).unwrap().id;
+        let q2 = query(&s2);
+        let idx_f = q2.objects().iter().position(|o| o.name == feeder2.to_string()).unwrap();
+        let idx_a = q2.objects().iter().position(|o| o.name == route_a.to_string()).unwrap();
+        assert_ne!(q2.objects()[idx_f].island, q2.objects()[idx_a].island, "feeder and route_a must be on separate raw islands");
+        assert_eq!(q2.tie_logical_island(idx_f), q2.tie_logical_island(idx_a), "touching unassigned pads must merge logical islands");
+
+        let severed = crate::board::track::replacements::Replacement {
+            track: feeder2,
+            points: vec![p(at2.x_nm - 5_000_000, at2.y_nm + 5_000_000), p(at2.x_nm - 3_000_000, at2.y_nm + 5_000_000)],
+        };
+        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove] {
+            let mut req = request(&s2, bridge_via2, p(at2.x_nm, at2.y_nm + 3_000_000));
+            req.mode = mode;
+            req.layer = back2;
+            req.origin = Some((bridge_via2, front2));
+            req.fixed = vec![FixedCopper::Via { at: bridge_via2, diameter_nm: VIA }];
+            req.replacements = vec![severed.clone()];
+            let result = s2.plan_route(&q2, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert!(result.start_blocked, "{mode:?} must reject bridge contact after severing sole feeder across logical component: {result:?}");
+        }
+    }
 }
 
 /// A front-only (SMD) pad is no obstacle on back copper. A back probe over its centre meets
