@@ -511,13 +511,21 @@ impl Session {
     }
 
     /// Answer both ERC commands from the kept report. Only a current report carries findings;
-    /// a stale one names the revision it ran on and the rerun command, and nothing else.
+    /// a stale one names the revision it ran on, whether it ran in strict mode, and the rerun
+    /// command and parameters needed to repeat that mode, and nothing else.
     pub(crate) fn erc_reply(&self) -> Result<Value, CommandError> {
         self.open_project()?;
         Ok(match self.erc_report() {
             None => json!({"revision": self.revision(), "status": "not_run", "rerun": RUN}),
             Some((report, Status::Stale)) => {
-                json!({"revision": self.revision(), "status": Status::Stale, "report_revision": report.revision, "rerun": RUN})
+                json!({
+                    "revision": self.revision(),
+                    "status": Status::Stale,
+                    "report_revision": report.revision,
+                    "strict": report.strict,
+                    "rerun": RUN,
+                    "rerun_params": {"strict": report.strict},
+                })
             }
             Some((report, Status::Current)) => json!(budget::current(&report)),
         })

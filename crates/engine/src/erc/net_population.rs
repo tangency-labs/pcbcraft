@@ -46,6 +46,10 @@ fn is_contact(pin: &net_pins::LogicalPin<'_>) -> bool {
 }
 
 impl Check {
+    /// Evaluate `single_pin_net` or opt-in strict `passive_only_net` over wired or named nets.
+    /// Returns an empty disabled report when `Passive { strict: false }` is requested. Excludes
+    /// power-symbol supply terminals and `no_connect` pins from counted contacts and detail lists
+    /// (while keeping them in waiver fingerprints) and filters matched findings through `screen`.
     pub(super) fn run(self, project: &Project, revision: u64, screen: &mut Screen) -> Report {
         let (rule, enabled) = match self {
             Self::Single => (super::SINGLE_PIN_NET.id, true),

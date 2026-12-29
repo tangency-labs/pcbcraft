@@ -83,12 +83,16 @@ finding listed earlier.
 `waived`, each with its `id`, `reason` and the `finding`, and stale waivers in `stale_waivers`,
 each with its `status` and `waiver`. Both lists are omitted when empty. When a report is too
 large for one reply, `waived` is shortened last, and `waived_truncated` is then true. `pcbcraft-cli check` uses
-the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
+the same default (non-strict) report, so a waived finding does not fail it; `single_pin_net` runs in the CLI,
+while `passive_only_net` and its waivers are opt-in and only evaluated in strict mode (`schematic.run_erc` with
+`{"strict":true}` or **Strict (passive-only nets)** in the ERC dialog). `schematic.check_no_connects` runs only the
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
 hierarchy, driver, pin conflict, voltage rating, capacitor polarity, net name, missing pull resistor,
-single-pin net or passive-only net rules. For a count of every rule that ignores waivers, use
-`schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
+single-pin net or passive-only net rules. For a count of every registered rule (including `single_pin_net` and
+`passive_only_net`) that ignores waivers, run `schematic.run_erc` with `{"strict":true}` and add the entries in
+`waived` to `total_findings`, unless `waived_truncated` is true; on a default (`strict: false`) run,
+`passive_only_net` reports `enabled: false` (disabled, not zero findings) and omits its findings and waivers.
 
 In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a
 bus finding, `@` and the sheet's UUID follow the key.

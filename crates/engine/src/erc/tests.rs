@@ -216,7 +216,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale = json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":RUN});
+    let stale = json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
@@ -236,13 +236,60 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_ne!(s.revision(), after_edit, "Redo must not reuse the original edit revision");
     assert_eq!(
         s.execute(REPORT, &json!({})).unwrap(),
-        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"rerun":RUN}),
+        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}}),
         "Redo keeps the last run but no longer exposes its findings"
     );
 
     s.open_snapshot(before);
     assert!(s.erc_report().is_none());
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+}
+
+/// A strict run that becomes stale reports `strict: true` and `rerun_params: {"strict": true}`
+/// so a caller following the stale handoff preserves passive-only checking on rerun.
+#[test]
+fn stale_strict_report_preserves_strict_mode_for_rerun() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let strict_rev = s.revision();
+    let ran = s.execute(RUN, &json!({"strict": true})).unwrap();
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["strict"], true);
+    assert_eq!(s.erc_report().unwrap().0.passive_only_net().unwrap().total_findings, 1);
+
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
+    let stale = s.execute(REPORT, &json!({})).unwrap();
+    assert_eq!(
+        stale,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": strict_rev,
+            "strict": true,
+            "rerun": RUN,
+            "rerun_params": {"strict": true},
+        })
+    );
+    assert!(stale.get("erc_report").is_none());
+
+    let rerun_cmd = stale["rerun"].as_str().unwrap();
+    let rerun_params = &stale["rerun_params"];
+    let refreshed = s.execute(rerun_cmd, rerun_params).unwrap();
+    assert_eq!(refreshed["status"], "current");
+    assert_eq!(refreshed["erc_report"]["revision"], s.revision());
+    assert_eq!(refreshed["erc_report"]["strict"], true);
+    let passive = s.erc_report().unwrap().0.passive_only_net().unwrap().clone();
+    assert!(passive.enabled);
+    assert_eq!(passive.total_findings, 1);
 }
 
 /// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
@@ -307,7 +354,10 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
 
     s.apply("edit.redo", &json!({}))?;
     assert_eq!(s.project().unwrap().id(), second_id);
-    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
+    assert_eq!(
+        s.execute(REPORT, &json!({}))?,
+        json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}})
+    );
     Ok(())
 }
 

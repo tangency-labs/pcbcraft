@@ -1293,7 +1293,10 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let revision = h.state().session.revision();
     call(&mut h, "project.rename", json!({"name":"Changed"})).unwrap();
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
-    assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    assert_eq!(
+        stale,
+        json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+    );
     let source = h.state().views.active.input(&h.state().session).unwrap();
     h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();

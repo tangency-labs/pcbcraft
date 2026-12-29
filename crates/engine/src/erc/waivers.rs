@@ -92,6 +92,7 @@ pub enum Finding {
     MultipleNetNames(super::multiple_net_names::Finding),
     /// A net with open-collector or open-emitter pins that lacks a pull resistor or other drive.
     MissingPull(super::missing_pull::Finding),
+    /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
     NetPopulation(super::net_population::Finding),
 }
 

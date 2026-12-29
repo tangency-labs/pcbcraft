@@ -3532,7 +3532,7 @@ const CATALOG: &[Command] = &[
     Command {
         id: erc::REPORT,
         title: "ERC Report",
-        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings until schematic.run_erc runs again.",
+        summary: "Read the latest ERC report. A report from an older revision is stale and returns no findings, along with the previous strict mode and rerun_params, until schematic.run_erc runs again.",
         params: &[],
     },
     Command {

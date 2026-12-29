@@ -482,8 +482,10 @@ Two runs in the same mode on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
-In both cases `rerun` names the command to run next. Closing, opening,
+Redo it returns `status: "stale"`, `report_revision`, `strict` (the previous
+run's mode), and `rerun_params` (`{"strict": ...}`), with no findings.
+In both cases `rerun` names the command to run next; pass `rerun_params` on a
+stale report to repeat the previous mode. Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.
