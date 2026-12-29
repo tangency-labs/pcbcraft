@@ -953,7 +953,7 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
-    /// Whether the current frame carries a physical Escape or pointer click/release that could
+    /// Whether the current frame carries a physical Escape or pointer hold/release/click that could
     /// dismiss an open block dialog before `poll_reusable_block_job` commits a ready result.
     fn pending_physical_block_cancel(&self, ctx: &Context) -> bool {
         let Some(job) = self.reusable_block_files.job.as_ref() else {
@@ -967,7 +967,7 @@ impl PcbApp {
             (Dialog::CommandSearch(search), PendingJobKind::Search { .. }) => search.block_generation == generation,
             _ => false,
         };
-        owns_dialog && ctx.input(|input| input.key_pressed(Key::Escape) || input.pointer.primary_released() || input.pointer.any_click())
+        owns_dialog && ctx.input(|i| i.key_pressed(Key::Escape) || i.pointer.any_down() || i.pointer.primary_released() || i.pointer.any_click())
     }
 
     /// A logic-only tick leaves root input queued for the next paint and never reads child input.
@@ -1007,7 +1007,9 @@ impl PcbApp {
             return;
         }
         if self.pending_physical_block_cancel(ctx) {
-            ctx.request_repaint();
+            if !ctx.input(|i| i.pointer.any_down()) {
+                ctx.request_repaint();
+            }
             return;
         }
         let Some((generation, kind, result)) = self.reusable_block_files.poll_job(ctx) else {
