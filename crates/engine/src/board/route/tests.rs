@@ -2057,75 +2057,82 @@ fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
         let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
         assert!(result.start_blocked, "{mode:?} must reject bridge contact backed only by displaced copper: {result:?}");
     }
+}
 
-    // Two-raw-island logical component regression: two touching unassigned pads join unchanged
-    // route_a to feeder on separate raw islands. Severing feeder removes bridge authority for
-    // route_a in both Walkaround/Highlight and Shove projections.
-    {
-        let mut s2 = crate::board::track::preparation::tests::tie_bridge_fixture();
-        outline(&mut s2);
-        let mut project = s2.snapshot().unwrap();
-        let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
-        let key = board.footprints()[0].key().unwrap();
-        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
-        let template = definition.pads[0].clone();
-        let pad_a = crate::board::definition::RectPad {
-            number: "3".into(),
-            center: p(-400_000, 1_500_000),
-            width_nm: 1_000_000,
-            height_nm: 500_000,
-            ..template.clone()
-        };
-        let pad_b = crate::board::definition::RectPad {
-            number: "4".into(),
-            center: p(400_000, 1_500_000),
-            width_nm: 1_000_000,
-            height_nm: 500_000,
-            ..template
-        };
-        definition.pads.push(pad_a);
-        definition.pads.push(pad_b);
-        s2.open_snapshot(project);
+/// Touching unassigned pads join two raw islands. Replacing the only feeder invalidates
+/// the other track's inherited net, so it can no longer authorize a fixed via at a bridge.
+#[test]
+fn a_fixed_via_on_a_net_tie_loses_proof_when_a_logical_feeder_moves() {
+    const VIA: i64 = 400_000;
+    let mut s2 = crate::board::track::preparation::tests::tie_bridge_fixture();
+    outline(&mut s2);
+    let mut project = s2.snapshot().unwrap();
+    let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
+    let key = board.footprints()[0].key().unwrap();
+    let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+    let template = definition.pads[0].clone();
+    let pad_a = crate::board::definition::RectPad {
+        number: "3".into(),
+        center: p(-400_000, 1_500_000),
+        width_nm: 1_000_000,
+        height_nm: 500_000,
+        ..template.clone()
+    };
+    let pad_b =
+        crate::board::definition::RectPad { number: "4".into(), center: p(400_000, 1_500_000), width_nm: 1_000_000, height_nm: 500_000, ..template };
+    definition.pads.push(pad_a);
+    definition.pads.push(pad_b);
+    s2.open_snapshot(project);
 
-        let layers2 = copper_layers(&s2);
-        let (front2, back2) = (layers2[0], layers2[1]);
-        let fp = view(&s2).footprints().next().unwrap();
-        let at2 = fp.position;
-        let lead2 = fp.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
-        let pad3 = fp.pads.iter().find(|pad| pad.number == "3").unwrap().center;
-        let pad4 = fp.pads.iter().find(|pad| pad.number == "4").unwrap().center;
-        let bridge_via2 = p(at2.x_nm, at2.y_nm + 250_000);
+    let layers2 = copper_layers(&s2);
+    let (front2, back2) = (layers2[0], layers2[1]);
+    let fp = view(&s2).footprints().next().unwrap();
+    let at2 = fp.position;
+    let lead2 = fp.pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+    let pad3 = fp.pads.iter().find(|pad| pad.number == "3").unwrap().center;
+    let pad4 = fp.pads.iter().find(|pad| pad.number == "4").unwrap().center;
+    let bridge_via2 = p(at2.x_nm, at2.y_nm + 250_000);
 
-        // feeder connects member pad -> pad on same side (raw island 1); route_a connects the
-        // touching unassigned pad on the opposite side -> bridge_via2 (raw island 2).
-        let side = if lead2.x_nm >= at2.x_nm { 1 } else { -1 };
-        let (pad_feeder, pad_route) = if (pad3.x_nm - at2.x_nm) * side > 0 { (pad3, pad4) } else { (pad4, pad3) };
-        let feeder_tap = p(pad_feeder.x_nm + side * 300_000, pad_feeder.y_nm);
-        let route_tap = p(pad_route.x_nm - side * 300_000, pad_route.y_nm);
-        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [lead2, feeder_tap]}));
-        add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [route_tap, bridge_via2]}));
-        let feeder2 = view(&s2).tracks().iter().find(|t| t.start == lead2 || t.end == lead2).unwrap().id;
-        let route_a = view(&s2).tracks().iter().find(|t| t.start == route_tap || t.end == route_tap).unwrap().id;
-        let q2 = query(&s2);
-        let idx_f = q2.objects().iter().position(|o| o.name == feeder2.to_string()).unwrap();
-        let idx_a = q2.objects().iter().position(|o| o.name == route_a.to_string()).unwrap();
-        assert_ne!(q2.objects()[idx_f].island, q2.objects()[idx_a].island, "feeder and route_a must be on separate raw islands");
-        assert_eq!(q2.tie_logical_island(idx_f), q2.tie_logical_island(idx_a), "touching unassigned pads must merge logical islands");
+    // feeder connects member pad -> pad on same side (raw island 1); route_a connects the
+    // touching unassigned pad on the opposite side -> bridge_via2 (raw island 2).
+    let side = if lead2.x_nm >= at2.x_nm { 1 } else { -1 };
+    let (pad_feeder, pad_route) = if (pad3.x_nm - at2.x_nm) * side > 0 { (pad3, pad4) } else { (pad4, pad3) };
+    let feeder_tap = p(pad_feeder.x_nm + side * 300_000, pad_feeder.y_nm);
+    let route_tap = p(pad_route.x_nm - side * 300_000, pad_route.y_nm);
+    add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [lead2, feeder_tap]}));
+    add(&mut s2, ADD_TRACKS, json!({"layer": front2, "width_nm": WIDTH, "points": [route_tap, bridge_via2]}));
+    let feeder2 = view(&s2).tracks().iter().find(|t| t.start == lead2 || t.end == lead2).unwrap().id;
+    let route_a = view(&s2).tracks().iter().find(|t| t.start == route_tap || t.end == route_tap).unwrap().id;
+    let q2 = query(&s2);
+    let idx_f = q2.objects().iter().position(|o| o.name == feeder2.to_string()).unwrap();
+    let idx_a = q2.objects().iter().position(|o| o.name == route_a.to_string()).unwrap();
+    assert_ne!(q2.objects()[idx_f].island, q2.objects()[idx_a].island, "feeder and route_a must be on separate raw islands");
+    assert!(q2.tie_logical_island(idx_f).is_some());
+    assert_eq!(q2.tie_logical_island(idx_f), q2.tie_logical_island(idx_a), "touching unassigned pads must merge logical islands");
+    let via = Contour::capsule(bridge_via2, bridge_via2, VIA as f64 / 2.);
+    let hits = q2.probe(&via, &layers2, None).unwrap();
+    let contacts: Vec<_> = hits.decisions.iter().filter(|d| d.touches).collect();
+    assert_eq!(contacts.len(), 2);
+    assert!(contacts.iter().any(|d| d.second == idx_a));
+    assert!(contacts.iter().any(|d| q2.is_tie_bridge(d.second) && !d.clearance_violation));
 
-        let severed = crate::board::track::replacements::Replacement {
-            track: feeder2,
-            points: vec![p(at2.x_nm - 5_000_000, at2.y_nm + 5_000_000), p(at2.x_nm - 3_000_000, at2.y_nm + 5_000_000)],
-        };
-        for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove] {
-            let mut req = request(&s2, bridge_via2, p(at2.x_nm, at2.y_nm + 3_000_000));
-            req.mode = mode;
-            req.layer = back2;
-            req.origin = Some((bridge_via2, front2));
-            req.fixed = vec![FixedCopper::Via { at: bridge_via2, diameter_nm: VIA }];
-            req.replacements = vec![severed.clone()];
-            let result = s2.plan_route(&q2, &req, mode.default_probe_budget(), &|| false).unwrap();
-            assert!(result.start_blocked, "{mode:?} must reject bridge contact after severing sole feeder across logical component: {result:?}");
+    let severed = crate::board::track::replacements::Replacement {
+        track: feeder2,
+        points: vec![p(at2.x_nm - 5_000_000, at2.y_nm + 5_000_000), p(at2.x_nm - 3_000_000, at2.y_nm + 5_000_000)],
+    };
+    for mode in [Mode::Walkaround, Mode::Highlight, Mode::Shove, Mode::ShoveVias] {
+        let mut req = request(&s2, bridge_via2, p(at2.x_nm, at2.y_nm + 3_000_000));
+        req.mode = mode;
+        req.layer = back2;
+        req.origin = Some((bridge_via2, front2));
+        req.fixed = vec![FixedCopper::Via { at: bridge_via2, diameter_nm: VIA }];
+        if !mode.shoves() {
+            let original = s2.plan_route(&q2, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert_eq!(original.outcome, Outcome::Reached, "{mode:?} before moving the feeder: {original:?}");
         }
+        req.replacements = vec![severed.clone()];
+        let result = s2.plan_route(&q2, &req, mode.default_probe_budget(), &|| false).unwrap();
+        assert!(result.start_blocked, "{mode:?} must reject bridge contact after severing sole feeder across logical component: {result:?}");
     }
 }
 

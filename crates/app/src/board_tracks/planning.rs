@@ -2320,17 +2320,55 @@ mod tests {
         assert_eq!(draft.mode, Mode::Walkaround);
         assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
 
-        // A purely non-shoving (Walkaround) prefix must never be granted shove repair on resize.
-        let (_, _, mut draft) = fixture();
+        // Neither a new policy nor moves belonging only to the removed leg authorize shove
+        // for an entirely non-shoving prefix.
+        for initial in [Mode::Walkaround, Mode::Highlight] {
+            let (_, _, mut draft) = fixture();
+            draft.mode = initial;
+            draft.adopt_path(vec![p0, p1], narrow.0, None);
+            draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+            draft.mode = Mode::ShoveVias;
+            draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
+            draft.adopt_displacements(vec![rail.clone()], vec![via_move], narrow);
+            draft.back_vertex();
+            draft.rollback_displacements(wide);
+            assert_eq!(draft.mode, Mode::ShoveVias);
+            assert_eq!(draft.shove_prefix_dirty, None);
+            assert!(draft.via_moves.is_empty() && draft.replacements.is_empty());
+        }
+    }
+
+    /// A repaired boundary keeps the original policy when a later resize invalidates it.
+    #[test]
+    fn rollback_displacements_after_repair_uses_the_original_policy() {
+        let (session, view, mut draft) = fixture();
+        let sizes = (250_000, 600_000, 300_000);
+        let (origin, head, end) = (pt(0, 0), pt(2_000_000, 0), pt(4_000_000, 0));
+        draft.mode = Mode::ShoveVias;
+        draft.adopt_path(vec![origin, head, end], sizes.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), sizes);
         draft.mode = Mode::Walkaround;
-        draft.adopt_path(vec![p0, p1], narrow.0, None);
-        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
-        draft.adopt_path(vec![p0, p1, p2], narrow.0, None);
-        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
         draft.back_vertex();
-        draft.rollback_displacements(wide);
+        draft.rollback_displacements(sizes);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
+        let mut planning = Planning::default();
+        let click = Action::Vertex { finish: false, remove_loops_modifier: false };
+        planning.request(&draft, view.board.target.unwrap(), end, Bend::default(), sizes, Some(click));
+        let step = (0..1000)
+            .find_map(|_| {
+                planning.mark_preparation_requested();
+                planning.poll(&session, view.input(&session), Some(&draft.layer), sizes, Some(Ok(())))
+            })
+            .unwrap()
+            .unwrap();
+        draft.adopt_path(step.points, sizes.0, step.narrowed);
+        draft.adopt_repaired_prefix(step.repaired_prefix.unwrap());
+        draft.adopt_displacements(step.replacements, step.via_moves, sizes);
+        draft.back_vertex();
+        draft.rollback_displacements((500_000, sizes.1, sizes.2));
+        assert_eq!(draft.points, [origin, head]);
         assert_eq!(draft.mode, Mode::Walkaround);
-        assert_eq!(draft.shove_prefix_dirty, None);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
     }
 
     /// A failed dirty-prefix repair must not overwrite `draft.mode` or `state.mode`:

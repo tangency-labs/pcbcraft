@@ -441,6 +441,13 @@ impl Draft {
         let shape = (self.points.len(), self.changes.len());
         self.replacements = replacements.clone();
         self.via_moves = via_moves.clone();
+        // A head-only repair adds no new leg. Do not overwrite its policy with the selected
+        // continuation mode if the same boundary is recorded again (e.g. on a retry).
+        let shove_mode = self
+            .displacement_history
+            .last()
+            .filter(|entry| entry.points == self.points && entry.changes == shape.1)
+            .map_or_else(|| self.mode.shoves().then_some(self.mode), |entry| entry.shove_mode);
         self.shove_prefix_dirty = None;
         self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && self.points.starts_with(&entry.points));
         self.displacement_history.push(DisplacementSnapshot {
@@ -448,7 +455,7 @@ impl Draft {
             changes: shape.1,
             segment_widths: self.effective_segment_widths(sizes.0),
             via_sizes: (sizes.1, sizes.2),
-            shove_mode: self.mode.shoves().then_some(self.mode),
+            shove_mode,
             replacements,
             via_moves,
         });
@@ -469,8 +476,8 @@ impl Draft {
     /// and its current effective copper dimensions. Landing on an exact adoption boundary
     /// (matching coordinates, via count, effective fixed segment widths, and via dimensions when
     /// fixed vias exist) restores its snapshot cleanly; splitting a multi-segment adoption or
-    /// backing up onto a slid or resized prefix pops mismatched snapshots, rolls back to the
-    /// prior valid snapshot, and retains the shove mode required to recompute the retained prefix.
+    /// backing up onto a slid or resized prefix uses the prior valid displacements. Keep the
+    /// policy of resized boundaries for subsequent Backspaces, not the selected continuation mode.
     fn rollback_displacements(&mut self, sizes: (i64, i64, i64)) {
         let shape = (self.points.len(), self.changes.len());
         if shape.0 <= 1 {
@@ -478,39 +485,31 @@ impl Draft {
             return;
         }
         let current_widths = self.effective_segment_widths(sizes.0);
-        let mut dims_invalidated = false;
-        let mut invalidated_mode: Option<Mode> = None;
+        let mut repair = self.shove_prefix_dirty;
         while let Some(entry) = self.displacement_history.last() {
-            let prefix_ok = (entry.points.len(), entry.changes) <= shape && self.points.starts_with(&entry.points);
-            let dims_ok = current_widths.starts_with(&entry.segment_widths) && (entry.changes == 0 || entry.via_sizes == (sizes.1, sizes.2));
-            if prefix_ok && dims_ok {
+            if (entry.points.len(), entry.changes) <= shape && self.points.starts_with(&entry.points) {
+                if (entry.points.len(), entry.changes) == shape {
+                    // The removed step contributes no copper, even if it moved a track or via.
+                    repair = None;
+                }
                 break;
             }
-            if prefix_ok && !dims_ok {
-                dims_invalidated = true;
-                invalidated_mode = combine_shove_mode(invalidated_mode, entry.shove_mode);
-            }
+            // Inside a split adoption the remaining legs still belong to that adoption.
+            repair = entry.shove_mode;
             self.displacement_history.pop();
         }
-        if let Some(snapshot) = self.displacement_history.last() {
-            let tracks_changed = self.replacements != snapshot.replacements;
-            let vias_changed = self.via_moves != snapshot.via_moves;
-            self.replacements = snapshot.replacements.clone();
-            self.via_moves = snapshot.via_moves.clone();
-            if snapshot.points == self.points && snapshot.changes == shape.1 {
-                self.shove_prefix_dirty = None;
-            } else if vias_changed || self.shove_prefix_dirty == Some(Mode::ShoveVias) || invalidated_mode == Some(Mode::ShoveVias) {
-                self.shove_prefix_dirty = Some(Mode::ShoveVias);
-            } else if tracks_changed || self.shove_prefix_dirty.is_some() || invalidated_mode.is_some() {
-                self.shove_prefix_dirty = Some(Mode::Shove);
-            } else if dims_invalidated && self.mode.shoves() {
-                self.shove_prefix_dirty = Some(self.mode);
+        for entry in self.displacement_history.iter().rev() {
+            if current_widths.starts_with(&entry.segment_widths) && (entry.changes == 0 || entry.via_sizes == (sizes.1, sizes.2)) {
+                self.replacements.clone_from(&entry.replacements);
+                self.via_moves.clone_from(&entry.via_moves);
+                self.shove_prefix_dirty = repair;
+                return;
             }
-        } else {
-            self.replacements.clear();
-            self.via_moves.clear();
-            self.shove_prefix_dirty = invalidated_mode.or_else(|| self.mode.shoves().then_some(self.mode));
+            repair = combine_shove_mode(repair, entry.shove_mode);
         }
+        self.replacements.clear();
+        self.via_moves.clear();
+        self.shove_prefix_dirty = repair;
     }
 
     /// Remove a clicked vertex and its automatic split vertices as a single routing step.

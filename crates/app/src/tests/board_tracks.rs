@@ -11049,106 +11049,77 @@ fn same_mode_slide_then_backspace_and_walkaround_finish_repairs_slid_prefix() {
 /// Enter repairs and displaces the adjacent rail instead of failing final validation.
 #[test]
 fn width_increase_then_backspace_repairs_shove_prefix_on_finish() {
-    let mut h = routable();
-    let p = |x_nm, y_nm| Point { x_nm, y_nm };
-    let layer = layer_named(&h, "Top");
-    let rev = h.state().session.revision();
-    // Place a horizontal rail 0.50 mm below the route: at 0.25 mm width the 0.25 mm gap clears
-    // the 0.20 mm rule without displacement, while at 0.50 mm width the 0.125 mm gap needs shove.
-    let rail_pts = [p(-2_000_000, -6_850_000), p(12_000_000, -6_850_000)];
-    h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
-    h.run();
-    assert_eq!(h.state().message, None);
-    let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
-    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
-    let revision = h.state().session.revision();
+    for switch_first in [false, true] {
+        let mut h = routable();
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let layer = layer_named(&h, "Top");
+        let rev = h.state().session.revision();
+        // Place a horizontal rail 0.50 mm below the route: at 0.25 mm width the 0.25 mm gap clears
+        // the 0.20 mm rule without displacement, while at 0.50 mm width the 0.125 mm gap needs shove.
+        let rail_pts = [p(-2_000_000, -6_850_000), p(12_000_000, -6_850_000)];
+        h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer": layer, "width_nm": 250_000, "points": rail_pts, "expected_revision": rev}));
+        h.run();
+        assert_eq!(h.state().message, None);
+        let rail = tracks(&h).into_iter().find(|t| t.start == rail_pts[0] && t.end == rail_pts[1]).unwrap();
+        let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+        let revision = h.state().session.revision();
 
-    // Keep the pickup well above the rail so widening the route never fails pickup clearance;
-    // at v1 the route sits 0.50 mm above the rail, clear at 0.25 mm width (0.25 mm gap) and
-    // needing shove at 0.50 mm width (0.125 mm gap < 0.20 mm rule).
-    let v0 = p(1_270_000, -5_080_000);
-    let v1 = p(1_270_000, -6_350_000);
-    let v2 = p(6_350_000, -6_350_000);
+        // Keep the pickup well above the rail so widening the route never fails pickup clearance;
+        // at v1 the route sits 0.50 mm above the rail, clear at 0.25 mm width (0.25 mm gap) and
+        // needing shove at 0.50 mm width (0.125 mm gap < 0.20 mm rule).
+        let v0 = p(1_270_000, -5_080_000);
+        let v1 = p(1_270_000, -6_350_000);
+        let v2 = p(6_350_000, -6_350_000);
 
-    h.key_press(Key::X);
-    h.run();
-    right_click_route(&mut h, v0);
-    click(&mut h, "Shove tracks");
-    h.state_mut().views.active.board.tracks.width_nm = 250_000;
-    click_route(&mut h, v0);
+        h.key_press(Key::X);
+        h.run();
+        right_click_route(&mut h, v0);
+        click(&mut h, "Shove tracks");
+        h.state_mut().views.active.board.tracks.width_nm = 250_000;
+        click_route(&mut h, v0);
 
-    // Step 1: adopt a 0.25 mm Shove prefix that needs no displacement.
-    h.hover_at(at(&h, v1));
-    h.run_steps(200);
-    click_route(&mut h, v1);
-    h.run_steps(200);
-    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
-    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "0.25 mm prefix should not displace the rail");
+        // Step 1: adopt a 0.25 mm Shove prefix that needs no displacement.
+        h.hover_at(at(&h, v1));
+        h.run_steps(200);
+        click_route(&mut h, v1);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+        assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "0.25 mm prefix should not displace the rail");
 
-    // Step 2: increase width to 0.50 mm and adopt a continuation that displaces the rail beside the widened prefix.
-    h.state_mut().views.active.board.tracks.width_nm = 500_000;
-    h.hover_at(at(&h, v2));
-    h.run_steps(200);
-    click_route(&mut h, v2);
-    h.run_steps(200);
-    assert!(
-        h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id),
-        "0.50 mm continuation must displace the rail beside the widened prefix"
-    );
+        // Widen before adoption, or keep both adoptions clear and widen after the switch.
+        if !switch_first {
+            h.state_mut().views.active.board.tracks.select_width(500_000);
+        }
+        h.hover_at(at(&h, v2));
+        h.run_steps(200);
+        click_route(&mut h, v2);
+        h.run_steps(200);
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1, v2]);
+        if switch_first {
+            assert!(h.state().views.active.board.tracks.displacements().0.is_empty());
+            right_click_route(&mut h, v2);
+            click(&mut h, "Walk around obstacles");
+            h.run();
+            h.state_mut().views.active.board.tracks.select_width(500_000);
+        } else {
+            assert!(h.state().views.active.board.tracks.displacements().0.iter().any(|r| r.track == rail.id));
+        }
 
-    // Step 3: Backspace back to v1 and press Enter: Finish must repair the widened prefix and commit cleanly.
-    h.key_press(Key::Backspace);
-    h.run();
-    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
-    h.key_press(Key::Enter);
-    h.run_steps(200);
-    assert_eq!(h.state().message, None);
-    assert_eq!(h.state().session.revision(), revision + 1);
-    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened prefix repair must displace the rail");
-    assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
+        // Step 3: Backspace back to v1 and press Enter: Finish must repair the widened prefix and commit cleanly.
+        h.key_press(Key::Backspace);
+        h.run();
+        assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
+        h.key_press(Key::Enter);
+        h.run_steps(200);
+        assert_eq!(h.state().message, None);
+        assert_eq!(h.state().session.revision(), revision + 1);
+        assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened prefix repair must displace the rail");
+        assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
 
-    h.state_mut().run("edit.undo", &json!({}));
-    h.run();
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-
-    // Two clear 0.25 mm Shove adoptions, switch to Walkaround, widen to 0.50 mm, then Backspace
-    // to v1: both snapshots have empty moves and current mode is Walkaround, so the originating
-    // Shove policy must still repair the widened prefix on Enter.
-    let v2_clear = p(1_270_000, -5_800_000);
-    h.key_press(Key::X);
-    h.run();
-    right_click_route(&mut h, v0);
-    click(&mut h, "Shove tracks");
-    h.state_mut().views.active.board.tracks.width_nm = 250_000;
-    click_route(&mut h, v0);
-    h.hover_at(at(&h, v1));
-    h.run_steps(200);
-    click_route(&mut h, v1);
-    h.run_steps(200);
-    h.hover_at(at(&h, v2_clear));
-    h.run_steps(200);
-    click_route(&mut h, v2_clear);
-    h.run_steps(200);
-    assert!(h.state().views.active.board.tracks.displacements().0.is_empty(), "both narrow adoptions must be clear");
-
-    right_click_route(&mut h, v2_clear);
-    click(&mut h, "Walk around obstacles");
-    h.run();
-    h.state_mut().views.active.board.tracks.width_nm = 500_000;
-    h.key_press(Key::Backspace);
-    h.run();
-    assert_eq!(h.state().views.active.board.tracks.fixed_route_points().unwrap(), &[v0, v1]);
-    assert_eq!(h.state().views.active.board.tracks.policy().0, pcbcraft_engine::board::route::Mode::Walkaround);
-    h.key_press(Key::Enter);
-    h.run_steps(200);
-    assert_eq!(h.state().message, None);
-    assert_eq!(h.state().session.revision(), revision + 1);
-    assert_ne!(tracks(&h).iter().find(|t| t.id == rail.id).unwrap(), &rail, "widened Shove prefix must still repair after switching to Walkaround");
-    assert!(tracks(&h).iter().any(|t| t.width_nm == 500_000 && ((t.start == v0 && t.end == v1) || (t.start == v1 && t.end == v0))));
-
-    h.state_mut().run("edit.undo", &json!({}));
-    h.run();
-    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+        h.state_mut().run("edit.undo", &json!({}));
+        h.run();
+        assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    }
 }
 
 /// Check cross-probing and follow preferences across editors and a four-layer render without edits.
