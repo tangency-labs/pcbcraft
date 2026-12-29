@@ -622,6 +622,75 @@ fn retrace_largest_fit_releases_minimum_rival_after_mask_bridge_exclusion() {
     }
 }
 
+/// Branch D touches B at 0.330 mm and needs B to reach 0.370 mm before D can shrink from
+/// 0.500 mm to 0.370 mm. Once A's mask bridge removes the joint-minimum rivalry and B grows
+/// during ordinary replanning, D's Fixed attachment hold must release in the same apply.
+#[test]
+fn retrace_largest_fit_releases_dependent_shrink_after_rival_recovery() {
+    use crate::board::geometry::Contour;
+    let mut s = side_by_side();
+    let [a, b] = long_tracks(&s);
+    let layer = copper_layers(&s)[0];
+    let before_ids: Vec<_> = view(&s).tracks().iter().map(|track| track.id).collect();
+    apply(
+        &mut s,
+        ADD_TRACKS,
+        json!({"layer":layer,"width_nm":500_000,"points":[{"x_nm":30 * MM,"y_nm":10_580_000},{"x_nm":30 * MM,"y_nm":12 * MM}]}),
+    );
+    let d = view(&s).tracks().iter().find(|track| !before_ids.contains(&track.id)).unwrap().id;
+    let board = view(&s).target.board;
+    let rules = Values { clearance_nm: 90_000, min_track_width_nm: 365_000, preferred_track_width_nm: 370_000, ..Values::default() };
+    apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"parallel_runs":[]}));
+    let capsule = |s: &Session, id: Uuid, width_nm: i64| {
+        let track = view(s).tracks().iter().find(|track| track.id == id).unwrap();
+        Contour::capsule(track.start, track.end, width_nm as f64 / 2.)
+    };
+    let contact = |s: &Session| capsule(s, b, width(s, b)).touches(&capsule(s, d, width(s, d)));
+    assert!(contact(&s));
+    assert!(!capsule(&s, b, WIDTH).touches(&capsule(&s, d, 370_000)));
+    assert!(capsule(&s, b, 370_000).touches(&capsule(&s, d, 370_000)));
+    for ids in [[a, b, d], [d, b, a]] {
+        let shown = retrace(&mut s, json!({"tracks":ids,"match_preferred":true,"largest_fit":true}), None).unwrap();
+        let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
+        assert_eq!(shown["changes"], json!({}), "{shown}");
+        assert_eq!(segment(a)["stop"]["reason"], "clearance", "{shown}");
+        assert_eq!(segment(b)["stop"]["reason"], "clearance", "{shown}");
+        assert_eq!(segment(d)["stop"], json!({"reason":"attachment","blocker":b}), "{shown}");
+    }
+    let mask = mask_above_first_track(&mut s);
+    let mut expected = s.check_design(&json!({})).unwrap()["counts"].clone();
+    let errors = expected["track_width"].as_u64().unwrap();
+    assert!(errors >= 2, "{expected}");
+    expected["track_width"] = json!(errors - 1);
+    for ids in [[a, b, d], [d, b, a]] {
+        let params = json!({"tracks":ids,"match_preferred":true,"largest_fit":true});
+        let history = (s.revision(), s.undo.len());
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 2, "{shown}");
+        assert_eq!(segment(a)["stop"], mask, "{shown}");
+        assert_eq!(segment(a)["new_width_nm"], WIDTH, "{shown}");
+        assert_eq!(segment(b)["stop"]["reason"], "last_step", "{shown}");
+        assert_eq!(segment(b)["narrowed"], false, "{shown}");
+        assert_eq!(shown["changes"][b.to_string()]["new_width_nm"], 370_000, "{shown}");
+        assert_eq!(segment(d)["stop"]["reason"], "last_step", "{shown}");
+        assert_eq!(segment(d)["narrowed"], true, "{shown}");
+        assert_eq!(shown["changes"][d.to_string()]["new_width_nm"], 370_000, "{shown}");
+        assert_eq!(shown["narrowed"], json!([{"track":a,"preferred_nm":370_000,"retrace_width_nm":WIDTH,"stop":mask}]), "{shown}");
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        assert_eq!([width(&s, a), width(&s, b), width(&s, d)], [WIDTH, 370_000, 370_000]);
+        assert!(contact(&s));
+        assert_eq!(s.check_design(&json!({})).unwrap()["counts"], expected);
+        let repeat = retrace(&mut s, params, None).unwrap();
+        assert_eq!(repeat["changed"], false, "{repeat}");
+        assert_eq!(repeat["changes"], json!({}), "{repeat}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!([width(&s, a), width(&s, b), width(&s, d)], [WIDTH, WIDTH, 500_000]);
+        assert!(contact(&s));
+    }
+}
+
 /// Either track alone meets the parallel limit. A cannot grow into B's pad opening, so
 /// the joint parallel veto must not survive as a stop on B's otherwise legal growth.
 #[test]

@@ -1790,28 +1790,51 @@ struct Policy<'a> {
     target: BoardTarget,
 }
 
-/// Recheck conditionally held rows against the settled overlay. Rows that still cannot fit
-/// refresh their stop from the settled neighbours; rows that now fit are released, and any
-/// unfixed selected contacts of a released shrinking row retain at least their settled width
-/// as a floor when remaining room is redistributed.
+/// Recheck conditionally held rows against the settled overlay, and once whole-board checks
+/// pass, also recheck Fixed attachment holds whose named blocking contact has grown and Fixed
+/// clearance holds whose named blocking track has shrunk through ordinary replanning or cap
+/// recovery. Rows that still cannot fit refresh their stop from the settled neighbours; rows
+/// that now fit are released, and any unfixed selected contacts of a released shrinking row
+/// retain at least their settled width as a floor when remaining room is redistributed.
 async fn release_conditional(
     overlay: &Overlay<'_>,
     around: &Surroundings<'_>,
     rows: &mut [Row],
     targets: &[Option<Target>],
-    holds: &mut [Hold],
-    floors: &mut [i64],
+    (holds, floors): (&mut [Hold], &mut [i64]),
+    reconsider_fixed: bool,
 ) -> Result<bool, CommandError> {
-    // A whole-board cap can make a contact loss look mandatory even at the solo ceiling.
-    // Until this pass settles, retraced_nm still records the width before growth recovery.
-    let recovered: BTreeSet<_> = rows.iter().filter(|row| row.width_nm > row.retraced_nm).map(|row| row.source).collect();
+    // A whole-board cap or rival hold can make an attachment or clearance loss look mandatory
+    // before its supporting contact grows or blocking neighbour shrinks through ordinary
+    // replanning or cap recovery. Only recheck Fixed holds whose named blocker actually moved in
+    // the relieving direction, so symmetric mutual shrink-vs-shrink or growth pairs stay intact.
+    let (grown, shrunk): (BTreeSet<&str>, BTreeSet<&str>) = if reconsider_fixed {
+        let mut grown = BTreeSet::new();
+        let mut shrunk = BTreeSet::new();
+        for row in rows.iter() {
+            if let Some(object) = around.query.objects().get(row.source) {
+                if row.width_nm > row.track.width_nm {
+                    grown.insert(object.name.as_str());
+                } else if row.width_nm < row.track.width_nm {
+                    shrunk.insert(object.name.as_str());
+                }
+            }
+        }
+        (grown, shrunk)
+    } else {
+        (BTreeSet::new(), BTreeSet::new())
+    };
     let mut to_release = Vec::new();
     for i in 0..rows.len() {
         yield_unit().await;
-        let supported = holds[i] == Hold::Fixed
-            && rows[i].fixed.as_ref().is_some_and(|stop| stop.reason == "attachment")
-            && rows[i].contacts.sources.iter().any(|source| recovered.contains(source));
-        if holds[i] != Hold::Conditional && !supported {
+        let relieved = reconsider_fixed
+            && holds[i] == Hold::Fixed
+            && rows[i].fixed.as_ref().is_some_and(|stop| match (stop.reason, stop.blocker.as_deref()) {
+                ("attachment", Some(name)) => grown.contains(name),
+                ("clearance", Some(name)) => shrunk.contains(name),
+                _ => false,
+            });
+        if holds[i] != Hold::Conditional && !relieved {
             continue;
         }
         let Some(mut goal) = targets[i].clone() else {
@@ -1829,10 +1852,11 @@ async fn release_conditional(
             continue;
         }
         let probe = rows[i].probe(overlay, around);
+        let mut width = goal.capped;
         let blocker = match probe.clearance(goal.minimum, &rows[i].contacts)? {
             Some(stop) => Some(stop),
             None => {
-                let (width, _) = probe.largest_clear(goal.minimum, goal.capped, &rows[i].contacts)?;
+                width = probe.largest_clear(goal.minimum, goal.capped, &rows[i].contacts)?.0;
                 probe.retain_contacts(width, &rows[i].contacts)
             }
         };
@@ -1841,7 +1865,7 @@ async fn release_conditional(
                 rows[i].fixed = Some(stop.clone());
                 rows[i].stop = Some(stop);
             }
-            None => to_release.push((i, goal.capped < rows[i].track.width_nm)),
+            None => to_release.push((i, width < rows[i].track.width_nm)),
         }
     }
     if to_release.is_empty() {
@@ -2182,7 +2206,7 @@ async fn plan(
             for row in rows.iter_mut() {
                 row.retraced_nm = row.width_nm;
             }
-            if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
+            if release_conditional(overlay, around, rows, targets, (&mut holds, &mut floors), false).await? {
                 continue;
             }
         } else {
@@ -2218,9 +2242,9 @@ async fn plan(
                 let mut best = next;
                 if limit_passes > 1 {
                     best = recover_growth(overlay, around, (rows, &mut holds), targets, policy, (guard, gate), best).await?;
-                    if release_conditional(overlay, around, rows, targets, &mut holds, &mut floors).await? {
-                        continue;
-                    }
+                }
+                if release_conditional(overlay, around, rows, targets, (&mut holds, &mut floors), true).await? {
+                    continue;
                 }
                 if reconsider_minima(overlay, around, (rows, &mut holds), targets, policy, (guard, gate)).await? {
                     continue;
