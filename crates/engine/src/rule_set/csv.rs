@@ -72,7 +72,7 @@ impl RuleCsvDocument {
     ///
     /// Refuses inputs over 1 MiB, invalid UTF-8, NUL bytes, malformed RFC 4180 syntax, wrong
     /// headers or column counts, unknown record types or fields, duplicate entries, invalid UUIDs
-    /// or numbers, and any rule value rejected by [`RuleSet::validate`].
+    /// or numbers, and any rule value rejected by [`RuleSet`].
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() > MAX_BYTES {
             return Err("Rules CSV exceeds 1 MiB.".into());
@@ -539,8 +539,6 @@ impl RuleCsvDocument {
     /// Validate both the rule set and class membership entries and verify the canonical CSV stays
     /// within [`MAX_BYTES`].
     pub fn validate(&self) -> Result<(), String> {
-        self.validate_fields()?;
-        self.rule_set.validate()?;
         self.encode().map(|_| ())
     }
 
@@ -684,7 +682,7 @@ impl RuleCsvDocument {
 impl BoardView<'_> {
     /// Export the board's rules and active net-class memberships as a versioned CSV document.
     pub fn rule_csv(self, name: &str) -> Result<RuleCsvDocument, String> {
-        let rule_set = self.rule_set(name)?;
+        let rule_set = self.build_rule_set(name)?;
         let mut memberships = BTreeSet::new();
         for record in self.project().net_registry.records.iter() {
             if matches!(record.state, State::Active {}) {

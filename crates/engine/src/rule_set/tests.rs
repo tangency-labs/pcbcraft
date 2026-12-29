@@ -351,8 +351,9 @@ fn template_rejects_project_fields_bad_slots_and_invalid_limits() {
     assert_eq!(bare["template"], json!({"format":TEMPLATE_FORMAT,"net_classes":[],"scoped_rules":[]}));
 }
 
-/// A project whose full rule set exceeds 1 MiB (due to UUIDs and names) can still export a
-/// template when the template itself fits within 1 MiB, while ordinary export still refuses it.
+/// A project whose full rule set exceeds 1 MiB (due to pretty JSON overhead) can still export a
+/// template and round-trip CSV when each stays within 1 MiB, while ordinary JSON export and
+/// oversized CSV export are still refused.
 #[test]
 fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
     let mut session = empty();
@@ -360,6 +361,7 @@ fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
         let name = format!("Net{index}");
         edit(&mut session, crate::net_labels::ADD, json!({"name":name,"style":"local","x_nm":index * 2_540_000,"y_nm":0})).unwrap();
     }
+    let base_snapshot = session.snapshot().unwrap();
     let nets: Vec<Uuid> = session
         .project()
         .unwrap()
@@ -380,6 +382,30 @@ fn template_exports_when_rule_set_exceeds_limit_but_template_fits() {
     let decoded = RuleTemplate::decode(&template_bytes).unwrap();
     assert!(decoded.encode().unwrap().len() <= MAX_BYTES);
     assert_eq!(reply["template"]["scoped_rules"].as_array().unwrap().len(), 81);
+
+    // The same 81-rule board stays well below 1 MiB in CSV, so export, decode, preview and
+    // re-import must all succeed while ordinary JSON export stays refused.
+    let csv_reply = session.execute(EXPORT_CSV, &json!({"name":"Oversized"})).unwrap();
+    let csv = csv_reply["csv"].as_str().unwrap().to_owned();
+    assert!(csv.len() <= MAX_BYTES);
+    let csv_doc = RuleCsvDocument::decode(csv.as_bytes()).unwrap();
+    assert_eq!(csv_doc.encode().unwrap(), csv);
+    assert_eq!(csv_doc.rule_set.scoped_rules.as_ref().unwrap().len(), 81);
+
+    let mut dst = Session::default();
+    dst.open_snapshot(base_snapshot);
+    let review = dst.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
+    assert_eq!((&review["unresolved"], &review["errors"]), (&json!([]), &json!([])));
+    assert!(review["acceptance"].is_string(), "{review}");
+    edit(&mut dst, IMPORT_CSV, json!({"csv":csv,"acceptance":review["acceptance"]})).unwrap();
+    assert_eq!(dst.project().unwrap().design_rules().len(), 81);
+
+    // Adding enough rules to push the canonical CSV past 1 MiB is still refused on CSV export.
+    for index in 81..111 {
+        rule(&mut session, &format!("Rule {index}"), json!({"nets":nets}));
+    }
+    let csv_err = session.execute(EXPORT_CSV, &json!({"name":"Oversized"})).unwrap_err();
+    assert!(matches!(csv_err, CommandError::InvalidParams(ref msg) if msg.contains("1 MiB")), "{csv_err}");
 }
 
 /// Importing the same file again matches every record and adds no undo step.
@@ -1585,17 +1611,53 @@ fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
     // Unresolved missing net, retired net, and unknown class are flagged in preview and refused.
     let missing_net = Uuid::from_u128(0x9999);
     let missing_class = Uuid::from_u128(0x8888);
-    for (bad_net, bad_class, expected_field) in [(missing_net, power, "net"), (retired_net, power, "net"), (active_net, missing_class, "class")] {
+    for (bad_net, bad_class, expected_field, expected_ref) in
+        [(missing_net, power, "net", missing_net), (retired_net, power, "net", retired_net), (active_net, missing_class, "class", missing_class)]
+    {
         let mut doc = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
         doc.class_memberships = Some(vec![ClassMembership { net: bad_net, class: bad_class }]);
         let csv = doc.encode().unwrap();
         let review = session.execute(PREVIEW_CSV, &json!({"csv":csv})).unwrap();
         assert!(review["acceptance"].is_null(), "{review}");
-        assert!(
-            review["unresolved"].as_array().unwrap().iter().any(|entry| entry["section"] == "class_memberships" && entry["field"] == expected_field),
-            "{review}"
-        );
+        let expected_ref = expected_ref.to_string();
+        let entry = review["unresolved"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["section"] == "class_memberships" && entry["field"] == expected_field && entry["reference"] == expected_ref)
+            .unwrap_or_else(|| panic!("missing expected unresolved entry in {review}"));
+        if expected_field == "class" {
+            let msg = entry["message"].as_str().unwrap();
+            assert!(msg.contains("Class membership"), "{msg}");
+            assert!(msg.contains(&active_net.to_string()) && msg.contains(&missing_class.to_string()), "{msg}");
+            assert!(!msg.to_lowercase().contains("board"), "{msg}");
+        }
     }
+
+    // Membership-only CSV referencing an active net and a missing class reports a membership
+    // diagnostic naming both net and class rather than blaming board rules.
+    let membership_only = RuleCsvDocument {
+        rule_set: RuleSet {
+            format: FORMAT.into(),
+            name: "Memberships only".into(),
+            source_board: board(&session),
+            board: None,
+            net_classes: None,
+            scoped_rules: None,
+        },
+        class_memberships: Some(vec![ClassMembership { net: active_net, class: missing_class }]),
+    }
+    .encode()
+    .unwrap();
+    let review = session.execute(PREVIEW_CSV, &json!({"csv":membership_only})).unwrap();
+    assert!(review["acceptance"].is_null(), "{review}");
+    let entry = review["unresolved"].as_array().unwrap().first().unwrap();
+    assert_eq!(entry["section"], "class_memberships");
+    assert_eq!(entry["field"], "class");
+    assert_eq!(entry["reference"], missing_class.to_string());
+    let msg = entry["message"].as_str().unwrap();
+    assert!(msg.contains("Class membership") && msg.contains(&active_net.to_string()) && msg.contains(&missing_class.to_string()), "{msg}");
+    assert!(!msg.to_lowercase().contains("board"), "{msg}");
 
     // Malformed CSV inputs fail decoding cleanly without mutating anything.
     let header = CSV_HEADER.join(",");
