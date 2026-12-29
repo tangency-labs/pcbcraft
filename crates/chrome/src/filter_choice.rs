@@ -13,10 +13,16 @@ use solidcraft_ui_kit as kit;
 /// Lists with more options than this get the filter field; shorter ones stay plain menus.
 pub const FILTER_THRESHOLD: usize = 12;
 
-/// The tallest the toolkit lets a dropdown's contents grow before it scrolls all of them. The
-/// rows scroll within what the filter field leaves of it, so the field always stays in view.
-fn popup_height() -> f32 {
-    crate::Tokens::get().space_24 * 14.0
+/// Room allowed for the popup's own frame, above and below its contents together.
+fn popup_frame() -> f32 {
+    crate::Tokens::get().space_24 * 2.0
+}
+
+/// The tallest the popup's contents may be before the toolkit scrolls all of them: its fixed
+/// dropdown height, or less in a short window. The rows scroll within what the filter field
+/// leaves of it, so the field always stays in view.
+fn popup_height(ctx: &egui::Context) -> f32 {
+    (crate::Tokens::get().space_24 * 14.0).min(ctx.content_rect().height() - popup_frame())
 }
 
 /// One option of a [`FilterChoice`]: a stable key, its display label and the words it matches.
@@ -76,7 +82,7 @@ pub fn rank(options: &[FilterOption], query: &str) -> Vec<usize> {
 fn let_popup_grow(ui: &Ui, popup: egui::Id) {
     let Some(mut area) = egui::containers::AreaState::load(ui.ctx(), popup) else { return };
     if let Some(size) = &mut area.size {
-        size.y = size.y.max(popup_height() + 2.0 * crate::Tokens::get().space_24);
+        size.y = size.y.max(popup_height(ui.ctx()) + popup_frame());
     }
     ui.memory_mut(|memory| memory.areas_mut().set_state(egui::LayerId::new(egui::Order::Foreground, popup), area));
 }
@@ -275,7 +281,8 @@ impl<'a> FilterChoice<'a> {
         if let Some(handle) = self.handle {
             crate::automation::publish(ui, &field, format!("{handle}:filter"));
         }
-        if state.query != before {
+        let filtered = state.query != before;
+        if filtered {
             state.highlight = 0;
             state.navigated = false;
         }
@@ -306,7 +313,7 @@ impl<'a> FilterChoice<'a> {
         if state.grow.is_some() {
             ui.ctx().request_repaint();
         }
-        let room = (popup_height() - ui.min_rect().height() - ui.spacing().item_spacing.y).max(0.0);
+        let room = (popup_height(ui.ctx()) - ui.min_rect().height() - ui.spacing().item_spacing.y).max(0.0);
         egui::ScrollArea::vertical().id_salt("filter_rows").max_height(room).min_scrolled_height(room).auto_shrink([false, true]).show(ui, |ui| {
             if ranked.is_empty() {
                 ui.label(crate::shell::dim("No matches"));
@@ -321,7 +328,7 @@ impl<'a> FilterChoice<'a> {
                 if highlighted {
                     ui.ctx().accesskit_node_builder(field_id, |node| node.set_active_descendant(response.id.accesskit_id()));
                 }
-                if highlighted && (up || down) {
+                if highlighted && (up || down || filtered) {
                     response.scroll_to_me(Some(egui::Align::Center));
                 }
                 if response.clicked() {
@@ -382,6 +389,46 @@ mod tests {
     #[test]
     fn unmatched_query_is_empty() {
         assert!(rank(&options(), "zzz").is_empty());
+    }
+
+    /// In a window too short for the whole popup the arrows scroll only the rows, and typing
+    /// brings the first match back into view.
+    #[test]
+    fn a_short_window_keeps_the_filter_field_and_the_highlighted_row_in_view() {
+        let options: Vec<_> =
+            (0..20).map(|index| FilterOption::new(index.to_string(), format!("{index} · IO{index}"), [format!("IO{index}")])).collect();
+        let ctx = egui::Context::default();
+        let frame = |events: Vec<egui::Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 220.0)));
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                crate::automation::begin(ui.ctx(), true);
+                FilterChoice::new("terminals", &options).width(200.0).current("0").named("pad").show(ui);
+            });
+            output.textures_delta.clear();
+        };
+        let target = |name: &str| crate::automation::targets(&ctx).into_iter().find(|target| target.name == name).map(|target| target.rect);
+        // Enough frames for the popup to settle and a scroll animation to finish.
+        let settle = || (0..40).for_each(|_| frame(vec![]));
+        settle();
+        let pos = target("pad").expect("the trigger is a live target").center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        settle();
+        let field = target("pad:filter").expect("the filter field is in view");
+        assert!(target("pad:option:19").is_none(), "the list is longer than the window");
+
+        for _ in 1..options.len() {
+            frame(vec![egui::Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+        settle();
+        assert!(target("pad:option:19").is_some(), "the arrows bring the last row into view");
+        let moved = target("pad:filter").expect("the filter field is still in view");
+        assert!((moved.top() - field.top()).abs() < 1.0 && (moved.height() - field.height()).abs() < 1.0, "the field stays put: {field} -> {moved}");
+
+        frame(vec![egui::Event::Text("io".to_owned())]);
+        settle();
+        assert!(target("pad:option:0").is_some(), "typing brings the first match into view");
     }
 
     /// Empty terms are dropped so an option without a name matches only by its number.
