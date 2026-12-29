@@ -4,6 +4,7 @@ use super::*;
 // Reviews survive disconnects to guard against a changed provider on reconnect. Bound
 // the total across all roots, counting shared dependencies once per retained closure.
 const MAX_REVIEW_RECORDS: usize = 8192;
+const BASIC_COMPONENTS_SOURCE: &str = "bundled-basic-components";
 pub(super) type ReviewedPart = BTreeMap<Key, ReviewedRecord>;
 
 /// Exact reviewed dependency identity captured when accepting a Git part fetch.
@@ -155,9 +156,21 @@ impl PartPreview {
         Ok(self.closure(part)?.1)
     }
 
+    /// Name the built-in library switch that controls a bundled catalog source.
+    /// The hidden `bundled-starter` compatibility source is toggled with Basic components.
+    fn builtin_provider_name(&self, id: &str) -> Option<&str> {
+        if !self.candidate.builtin.contains(id) {
+            return None;
+        }
+        let source_id = if id == crate::library::compatibility::SOURCE { BASIC_COMPONENTS_SOURCE } else { id };
+        Some(self.candidate.sources.get(source_id).map(|source| source.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(source_id))
+    }
+
     /// Review and acceptance require a placeable symbol and one selected provider with
-    /// valid Git provenance per record. Reject missing or ambiguous dependencies even
-    /// for unselected packages, and return the reviewed records and display rows.
+    /// valid Git provenance per record. Reject missing, ambiguous, unselected, or
+    /// built-in-shadowed dependencies (directing users to disable the conflicting
+    /// built-in provider) even for unselected packages, and return the reviewed
+    /// records and display rows.
     fn closure(&self, part: &Key) -> Result<(ReviewedPart, Vec<String>), String> {
         if self.parts.binary_search(part).is_err() {
             return Err(format!("Not a fetched part: {}", part.describe()));
@@ -202,6 +215,16 @@ impl PartPreview {
                 return Err(format!("Ambiguous connections for {name}; choose just one provider"));
             }
             if !self.selected.contains(id) {
+                if let Some(builtin) = self.builtin_provider_name(id) {
+                    let note = if id == BASIC_COMPONENTS_SOURCE || id == crate::library::compatibility::SOURCE {
+                        " (which also disables the legacy starter compatibility source)"
+                    } else {
+                        ""
+                    };
+                    return Err(format!(
+                        "Built-in {builtin} supplies {name} (catalog source {id}); disable the built-in {builtin} provider in Preferences → Libraries{note} and retry"
+                    ));
+                }
                 return Err(format!("Select the connection for {name} (catalog source {id})"));
             }
             let git = self.candidate.sources[id].git.as_ref().ok_or("Expected Git provenance")?;

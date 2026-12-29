@@ -242,11 +242,12 @@ fn resolve_part_cooperative_enforces_reviewed_closure_and_caches_digest() {
 }
 
 /// A legacy part needs both its authored Git records and the normalized placement
-/// records. An identical folder must not take over the latter after acceptance.
+/// records. With built-in Basic components enabled, preview and acceptance must
+/// give an actionable disable-built-in refusal; once disabled, selecting both Git
+/// providers succeeds and an identical folder must not take over normalized records.
 #[test]
 fn part_fetch_reviews_authored_and_normalized_git_dependencies() {
     let mut session = Session::default();
-    session.set_builtin_library_enabled("basic-components", false).unwrap();
     let subset = |docs: Documents| {
         Documents::from([
             ("library.json".into(), docs["library.json"].clone()),
@@ -265,6 +266,26 @@ fn part_fetch_reviews_authored_and_normalized_git_dependencies() {
     parts.insert("parts/resistor.json".into(), part.to_string());
 
     let target = git(current.clone());
+    // With built-in Basic components enabled, built-in records win over Git connections
+    // and cannot be selected; report an actionable refusal for both bundled sources.
+    for (current_id, expected_source) in [("current", "bundled-basic-components"), ("a-current", "bundled-starter")] {
+        let providers = BTreeMap::from([
+            ("parts".into(), git(parts.clone())),
+            ("legacy".into(), git(legacy.clone())),
+            (current_id.into(), target.clone()),
+        ]);
+        let preview = session.begin_part_fetch().preview(providers).unwrap();
+        let key = preview.parts()[0].clone();
+        let error = preview.records(&key).unwrap_err();
+        assert!(error.contains(expected_source), "{error}");
+        assert!(error.contains("disable the built-in Basic components provider"), "{error}");
+        assert!(error.contains("legacy starter compatibility source"), "{error}");
+        assert!(!error.contains("Select the connection"), "{error}");
+        assert_eq!(session.accept_part_fetch(preview, &key).unwrap_err(), error);
+        assert!(!session.libraries().has_available_source("parts"));
+    }
+
+    session.set_builtin_library_enabled("basic-components", false).unwrap();
     session.install_library_source("current", target.clone()).unwrap();
     let mut providers = BTreeMap::from([("parts".into(), git(parts)), ("legacy".into(), git(legacy))]);
     let preview = session.begin_part_fetch().preview(providers.clone()).unwrap();

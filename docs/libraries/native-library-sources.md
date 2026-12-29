@@ -125,9 +125,16 @@ Select the exact part revision and review the
 records, commits, fingerprints and packages. If two selected sources supply
 the same record, select just the intended provider and retry. If the catalog
 already takes that record from a different source, select that connection or
-disconnect it first. When a legacy `starter` symbol or footprint resolves to
-`basic-components`, the review requires selected Git providers for both the
-original record and the one used for placement. Footprint-only revisions remain
+disconnect it first. If a built-in library takes precedence over a selected Git
+connection, disable that built-in provider in **Preferences → Libraries** (or
+through `app.set_preferences`) and retry, because built-in libraries cannot be
+selected or disconnected as Git connections. When a legacy `starter` symbol or
+footprint resolves to `basic-components`, the review requires selected Git
+providers for both the original record and the one used for placement: disable
+the built-in **Basic components** provider in **Preferences → Libraries**
+(`builtin_basic_components: false`) before retrying, which also disables the
+legacy `starter` compatibility source so the selected Git providers supply both
+sets of reviewed records. Footprint-only revisions remain
 valid in Parts Library, but cannot be accepted for schematic placement without
 a symbol.
 
