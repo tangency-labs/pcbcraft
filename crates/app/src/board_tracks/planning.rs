@@ -159,6 +159,8 @@ impl std::fmt::Debug for Planning {
     }
 }
 impl Planning {
+    /// Clear the latched magnetic snap target and last hovered preview target so contact
+    /// snapping cannot reuse copper positions invalidated by a rollback, repair, or reset.
     pub(super) fn clear_contacts(&mut self) {
         self.snap = None;
         self.last_preview = None;
@@ -537,6 +539,9 @@ impl Planning {
                 && ready.key.request.merge_same_net == draft.merge_same_net
         })
     }
+    /// Return the cached dirty-prefix repair only when it matches `draft`'s dirty shove mode,
+    /// source authority, prefix geometry, `fixed_points`, widths, layer changes, active layer,
+    /// merge policy, and base displacements.
     fn matching_repair(&self, draft: &Draft, width: i64, fixed_points: &[Point]) -> Option<&Ready> {
         self.repaired.as_ref().filter(|r| {
             draft.shove_prefix_dirty == Some(r.key.request.mode)
@@ -827,14 +832,20 @@ impl Planning {
                         .filter(|r| {
                             r.key.prefix == ready.key.prefix
                                 && r.key.fixed_points == ready.key.fixed_points
+                                && r.key.prefix_widths == ready.key.prefix_widths
                                 && r.key.changes == ready.key.changes
                                 && r.key.sizes == sizes
                         })
-                        .map(|r| DisplacementSnapshot {
-                            points: r.key.fixed_points,
-                            changes: r.key.changes.len(),
-                            replacements: r.plan.replacements,
-                            via_moves: r.plan.via_moves,
+                        .map(|r| {
+                            let segs = r.key.fixed_points.len().saturating_sub(1);
+                            DisplacementSnapshot {
+                                points: r.key.fixed_points,
+                                changes: r.key.changes.len(),
+                                segment_widths: r.key.prefix_widths.unwrap_or_else(|| vec![r.key.sizes.0; segs]),
+                                via_sizes: (r.key.sizes.1, r.key.sizes.2),
+                                replacements: r.plan.replacements,
+                                via_moves: r.plan.via_moves,
+                            }
                         }),
                     replacements: ready.plan.replacements.clone(),
                     via_moves: ready.plan.via_moves.clone(),
@@ -1179,7 +1190,7 @@ mod tests {
             pad_nets: Default::default(),
         };
         let path = [p(0, 3_000_000), p(4_000_000, 3_000_000), p(4_000_000, 9_000_000)];
-        draft.adopt_displacements(vec![Replacement { track: id, points: path.to_vec() }], Vec::new());
+        draft.adopt_displacements(vec![Replacement { track: id, points: path.to_vec() }], Vec::new(), (250_000, 600_000, 300_000));
         let camera = Camera::default();
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(1000., 800.));
         let at = |draft: &Draft, point| {
@@ -2153,7 +2164,7 @@ mod tests {
 
         // Step 1 (ShoveVias): single leg moving a via and its follower track.
         draft.adopt_path(vec![p0, p1], sizes.0, None);
-        draft.adopt_displacements(vec![follower.clone()], vec![via_move]);
+        draft.adopt_displacements(vec![follower.clone()], vec![via_move], sizes);
 
         // Step 2 (Shove): 3-segment adoption adding a track replacement.
         let mut state = State { draft: Some(draft), mode: Mode::ShoveVias, ..Default::default() };
@@ -2161,7 +2172,7 @@ mod tests {
         {
             let active = state.draft.as_mut().unwrap();
             active.adopt_path(vec![p0, p1, p2, p3, p4], sizes.0, None);
-            active.adopt_displacements(vec![follower.clone(), rail.clone()], vec![via_move]);
+            active.adopt_displacements(vec![follower.clone(), rail.clone()], vec![via_move], sizes);
         }
 
         // First Backspace splits the 3-segment adoption: rolls back to Step 1's snapshot,
@@ -2169,7 +2180,7 @@ mod tests {
         {
             let active = state.draft.as_mut().unwrap();
             active.back_vertex();
-            active.rollback_displacements();
+            active.rollback_displacements(sizes);
             assert_eq!(active.points, vec![p0, p1, p2, p3]);
             assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
             assert_eq!(active.via_moves, [via_move]);
@@ -2185,7 +2196,7 @@ mod tests {
         {
             let active = state.draft.as_mut().unwrap();
             active.back_vertex();
-            active.rollback_displacements();
+            active.rollback_displacements(sizes);
             assert_eq!(active.points, vec![p0, p1, p2]);
             assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
         }
@@ -2199,7 +2210,7 @@ mod tests {
 
         // Backspace again lands exactly on Step 1's adoption boundary -> clean again.
         active.back_vertex();
-        active.rollback_displacements();
+        active.rollback_displacements(sizes);
         assert_eq!(active.points, vec![p0, p1]);
         assert_eq!(active.shove_prefix_dirty, None);
         assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
@@ -2207,20 +2218,77 @@ mod tests {
 
         // Placing a layer-change via with extra displacement and undoing it restores Step 1 cleanly.
         active.changes.push((1, "back".into()));
-        active.adopt_displacements(vec![follower.clone(), rail], vec![via_move]);
+        active.adopt_displacements(vec![follower.clone(), rail], vec![via_move], sizes);
         active.changes.pop();
-        active.rollback_displacements();
+        active.rollback_displacements(sizes);
         assert_eq!(active.shove_prefix_dirty, None);
         assert_eq!(active.replacements.as_slice(), std::slice::from_ref(&follower));
         assert_eq!(active.via_moves, [via_move]);
 
         // Backspace to the origin clears all displacements cleanly.
         active.back_vertex();
-        active.rollback_displacements();
+        active.rollback_displacements(sizes);
         assert_eq!(active.points, vec![p0]);
         assert_eq!(active.shove_prefix_dirty, None);
         assert!(active.replacements.is_empty());
         assert!(active.via_moves.is_empty());
+    }
+
+    /// Changing global width or via dimensions after adopting a snapshot prevents Backspace from
+    /// treating that snapshot as clean, keeping `shove_prefix_dirty` set so the retained prefix
+    /// is repaired at its current dimensions.
+    #[test]
+    fn rollback_displacements_marks_dirty_when_width_or_via_size_changes() {
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        let narrow = (250_000, 600_000, 300_000);
+        let wide = (500_000, 600_000, 300_000);
+        let p = |x_nm, y_nm| Point { x_nm, y_nm };
+        let (p0, p1, p2) = (p(0, 0), p(2_000_000, 0), p(4_000_000, 0));
+        let rail = Replacement { track: Uuid::from_u128(91), points: vec![p(0, 1_000_000), p(6_000_000, 1_000_000)] };
+
+        // Step 1: adopt a 0.25 mm Shove prefix that needs no displacement.
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+
+        // Step 2: widen to 0.50 mm and adopt a continuation that displaces a rail beside the prefix.
+        draft.adopt_path(vec![p0, p1, p2], wide.0, None);
+        draft.adopt_displacements(vec![rail.clone()], Vec::new(), wide);
+
+        // Backspace to p1 under 0.50 mm: the 0.25 mm snapshot must NOT be treated as clean.
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.points, vec![p0, p1]);
+        assert!(draft.replacements.is_empty());
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+
+        // Even with no displacements in Step 2, widening invalidates Step 1's snapshot.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], wide.0, None);
+        draft.adopt_displacements(Vec::new(), Vec::new(), wide);
+        draft.back_vertex();
+        draft.rollback_displacements(wide);
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
+
+        // Changing via dimensions after placing a layer-change via also invalidates its snapshot.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        let big_via = (250_000, 800_000, 400_000);
+        let via_move = ViaMove { via: Uuid::from_u128(92), at: p(1_000_000, 2_000_000) };
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.changes.push((1, "back".into()));
+        draft.adopt_displacements(Vec::new(), Vec::new(), narrow);
+        draft.adopt_path(vec![p0, p1, p2], big_via.0, None);
+        draft.adopt_displacements(Vec::new(), vec![via_move], big_via);
+        draft.back_vertex();
+        draft.rollback_displacements(big_via);
+        assert_eq!(draft.points, vec![p0, p1]);
+        assert_eq!(draft.changes.len(), 1);
+        assert!(draft.via_moves.is_empty());
+        assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
     }
 
     /// A failed dirty-prefix repair must not overwrite `draft.mode` or `state.mode`:
@@ -2234,13 +2302,13 @@ mod tests {
         let (p0, p1, p2, p3) = (p(0, 0), p(2_000_000, 0), p(4_000_000, 0), p(6_000_000, 0));
         let rail = Replacement { track: Uuid::from_u128(77), points: vec![p(0, 5_000_000), p(8_000_000, 5_000_000)] };
         draft.adopt_path(vec![p0, p1, p2], sizes.0, None);
-        draft.adopt_displacements(vec![rail], Vec::new());
+        draft.adopt_displacements(vec![rail], Vec::new(), sizes);
 
         let mut state = State { draft: Some(draft), mode: Mode::Shove, ..Default::default() };
         {
             let active = state.draft.as_mut().unwrap();
             active.back_vertex();
-            active.rollback_displacements();
+            active.rollback_displacements(sizes);
             assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
         }
         assert!(state.select_mode(Mode::Walkaround));
@@ -2293,9 +2361,9 @@ mod tests {
         draft.mode = Mode::ShoveVias;
         let head = pt(6_000_000, 0);
         draft.adopt_path(vec![pt(0, 0), head, pt(7_000_000, 1_000_000)], 250_000, None);
-        draft.adopt_displacements(Vec::new(), vec![ViaMove { via: id, at: pt(3_000_000, 1_000_000) }]);
+        draft.adopt_displacements(Vec::new(), vec![ViaMove { via: id, at: pt(3_000_000, 1_000_000) }], (250_000, 600_000, 300_000));
         draft.back_vertex();
-        draft.rollback_displacements();
+        draft.rollback_displacements((250_000, 600_000, 300_000));
         assert_eq!(draft.shove_prefix_dirty, Some(Mode::ShoveVias));
         let layer = draft.layer.clone();
         let mut state = State { draft: Some(draft), ..Default::default() };
@@ -2361,9 +2429,9 @@ mod tests {
         let (p0, p1, p2) = (p(0, 0), p(1_000_000, 1_000_000), p(4_000_000, 1_000_000));
         let stale = Replacement { track: rail_id, points: vec![p(-2_000_000, 2_000_000), p(12_000_000, 2_000_000)] };
         draft.adopt_path(vec![p0, p1, p2], sizes.0, None);
-        draft.adopt_displacements(vec![stale], Vec::new());
+        draft.adopt_displacements(vec![stale], Vec::new(), sizes);
         draft.back_vertex();
-        draft.rollback_displacements();
+        draft.rollback_displacements(sizes);
         assert_eq!(draft.shove_prefix_dirty, Some(Mode::Shove));
         assert!(draft.replacements.is_empty());
 

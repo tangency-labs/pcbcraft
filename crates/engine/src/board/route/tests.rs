@@ -2001,32 +2001,61 @@ fn a_gesture_via_takes_the_nets_of_its_connected_gesture() {
 
 /// A gesture via dropped on a net-tie member pad may overlap the tie's bridge: the pad it starts
 /// from proves the via's net is a member, as candidate validation accepts, so the walking modes
-/// reach while a via touching only the bridge stays refused (#1927). The shove planner checks the
-/// via against the bridge again on its own and still refuses it, as before this check existed.
+/// reach (including when carrying an unrelated prior displacement) while a via touching only the
+/// bridge or a displaced track stays refused (#1927). The shove planner checks the via against the
+/// bridge again on its own and still refuses it, as before this check existed.
 #[test]
 fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
     let mut s = crate::board::track::preparation::tests::tie_bridge_fixture();
     outline(&mut s);
     let layers = copper_layers(&s);
     let (front, back) = (layers[0], layers[1]);
+    let at = view(&s).footprints().next().unwrap().position;
+    let lead = view(&s).footprints().next().unwrap().pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
+    // Add an unrelated track far from the net tie so we can test projected prior displacements.
+    add(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [p(0, 20_000_000), p(10_000_000, 20_000_000)]}));
+    let unrelated = view(&s).tracks().iter().find(|t| t.start == p(0, 20_000_000)).unwrap().id;
+    let unrelated_repl =
+        crate::board::track::replacements::Replacement { track: unrelated, points: vec![p(0, 21_000_000), p(10_000_000, 21_000_000)] };
     let q = query(&s);
-    let placed = view(&s);
-    let lead = placed.footprints().next().unwrap().pads.iter().find(|pad| pad.net_membership.is_some()).unwrap().center;
     const VIA: i64 = 400_000;
     // The member pad sits 1 mm from the footprint and its bridge spans ±0.9 mm, so the via overlaps
     // it. The fixture's definition is placed more than once, so look for this footprint's bridge.
     let via = Contour::capsule(lead, lead, VIA as f64 / 2.);
     assert!((0..q.objects().len()).any(|index| q.is_tie_bridge(index) && via.gap(&q.objects()[index].contour) < 0.));
     let target = p(lead.x_nm, lead.y_nm + 3_000_000);
+    for replacements in [Vec::new(), vec![unrelated_repl.clone()]] {
+        for mode in [Mode::Walkaround, Mode::Highlight] {
+            let mut req = request(&s, lead, target);
+            req.mode = mode;
+            req.layer = back;
+            req.origin = Some((lead, front));
+            req.fixed = vec![FixedCopper::Via { at: lead, diameter_nm: VIA }];
+            req.replacements = replacements.clone();
+            let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
+            assert!(!result.start_blocked, "{mode:?} repls={}: {result:?}", replacements.len());
+            assert_eq!(result.outcome, Outcome::Reached, "{mode:?} repls={}: {result:?}", replacements.len());
+            assert_eq!(result.replacements, replacements, "{mode:?}");
+        }
+    }
+    // Add a feeder track on the member net, then displace it onto the bridge away from the pad:
+    // displaced copper must NOT authenticate a fixed via touching only the bridge and that track.
+    let feeder_end = p(lead.x_nm, lead.y_nm + 2_000_000);
+    add(&mut s, ADD_TRACKS, json!({"layer": front, "width_nm": WIDTH, "points": [lead, feeder_end]}));
+    let feeder = view(&s).tracks().iter().find(|t| t.start == lead || t.end == lead).unwrap().id;
+    let q = query(&s);
+    let bridge_via = p(at.x_nm, at.y_nm + 250_000);
+    let displaced_feeder =
+        crate::board::track::replacements::Replacement { track: feeder, points: vec![bridge_via, p(at.x_nm, at.y_nm + 2_000_000)] };
     for mode in [Mode::Walkaround, Mode::Highlight] {
-        let mut req = request(&s, lead, target);
+        let mut req = request(&s, bridge_via, p(at.x_nm, at.y_nm + 3_000_000));
         req.mode = mode;
         req.layer = back;
-        req.origin = Some((lead, front));
-        req.fixed = vec![FixedCopper::Via { at: lead, diameter_nm: VIA }];
+        req.origin = Some((bridge_via, front));
+        req.fixed = vec![FixedCopper::Via { at: bridge_via, diameter_nm: VIA }];
+        req.replacements = vec![displaced_feeder.clone()];
         let result = s.plan_route(&q, &req, mode.default_probe_budget(), &|| false).unwrap();
-        assert!(!result.start_blocked, "{mode:?}: {result:?}");
-        assert_eq!(result.outcome, Outcome::Reached, "{mode:?}: {result:?}");
+        assert!(result.start_blocked, "{mode:?} must reject bridge contact backed only by displaced copper: {result:?}");
     }
 }
 

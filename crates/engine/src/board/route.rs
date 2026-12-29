@@ -355,37 +355,55 @@ impl Session {
         let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
         let replacements = params.get("replacements").map(super::track::replacements::parse).transpose()?.unwrap_or_default();
         let via_moves = params.get("via_moves").map(super::track::replacements::via_moves).transpose()?.unwrap_or_default();
-        validate_displaced_view(view, &replacements, &via_moves)?;
-        let width_nm = match view.route_rules_at_displaced(head, Some(layer), &replacements, &via_moves)?.filter(|policy| policy.has_dimensions()) {
-            Some(policy) => policy.track_width(explicit_width)?,
-            None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
-        };
         let origin = fixed.iter().find_map(FixedCopper::origin);
         let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
-        let request =
-            Request { mode, merge_same_net, fixed, replacements, via_moves, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
         let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
-        let plan = if stale {
-            Plan {
-                adjusted_target: None,
-                start_blocked: false,
-                via_moves: Vec::new(),
-                replacements: Vec::new(),
-                shove: None,
-                points: Vec::new(),
-                narrowed: None,
-                outcome: Outcome::Stale,
-                blocker: None,
-                start_blocker: None,
-                collisions: Default::default(),
-                probes: 0,
-            }
+        let (width_nm, plan) = if stale {
+            (
+                explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
+                Plan {
+                    adjusted_target: None,
+                    start_blocked: false,
+                    via_moves: Vec::new(),
+                    replacements: Vec::new(),
+                    shove: None,
+                    points: Vec::new(),
+                    narrowed: None,
+                    outcome: Outcome::Stale,
+                    blocker: None,
+                    start_blocker: None,
+                    collisions: Default::default(),
+                    probes: 0,
+                },
+            )
         } else {
+            validate_displaced_view(view, &replacements, &via_moves)?;
+            let width_nm = match view.route_rules_at_displaced(head, Some(layer), &replacements, &via_moves)?.filter(|policy| policy.has_dimensions())
+            {
+                Some(policy) => policy.track_width(explicit_width)?,
+                None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
+            };
+            let request = Request {
+                mode,
+                merge_same_net,
+                fixed,
+                replacements,
+                via_moves,
+                head,
+                target: goal,
+                layer,
+                origin,
+                width_nm,
+                posture,
+                flipped,
+                previous,
+            };
             let query = self.clearance_query_with_rules(target, &json!({}))?;
-            match &trace {
+            let plan = match &trace {
                 Some(samples) => self.plan_trace(&query, &request, samples, budget, &|| false)?,
                 None => self.plan_route(&query, &request, budget, &|| false)?,
-            }
+            };
+            (width_nm, plan)
         };
         let mut result = json!({"revision":self.revision(),"route_plan":{
             "board":target.board,"layer":layer,"mode":mode,"merge_same_net":merge_same_net,"width_nm":width_nm,"posture":posture,"flipped":flipped,"budget":budget,

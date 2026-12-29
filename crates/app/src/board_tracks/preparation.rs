@@ -589,7 +589,7 @@ impl PcbApp {
                             self.message = None;
                             match action {
                                 planning::Action::Vertex { finish: true, .. } | planning::Action::CircleEntry { .. } => {
-                                    draft.adopt_displacements(replacements, via_moves);
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     let landing = draft.points.last().copied();
                                     let remove_loops_modifier = action.cleanup_held();
                                     // A later Finish must see the same disabled crossings as if the click
@@ -627,7 +627,7 @@ impl PcbApp {
                                     }
                                 }
                                 planning::Action::Vertex { finish: false, .. } | planning::Action::NextSection { .. } => {
-                                    draft.adopt_displacements(replacements, via_moves);
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     tracks.draft = Some(draft);
                                 }
                                 planning::Action::Via(next) => {
@@ -638,7 +638,7 @@ impl PcbApp {
                                         draft.layer = next.clone();
                                         view.board.active_layer = Some(next);
                                     }
-                                    draft.adopt_displacements(replacements, via_moves);
+                                    draft.adopt_displacements(replacements, via_moves, sizes);
                                     tracks.draft = Some(draft);
                                 }
                             }

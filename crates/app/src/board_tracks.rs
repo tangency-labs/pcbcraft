@@ -69,18 +69,22 @@ const GRID_SNAP_PX: f32 = 8.;
 /// Minimum screen half-width used to pick a thin track or small via.
 const PICK_PX: f32 = 4.;
 
-/// Adopted displacements captured at one exact prefix geometry `(points, changes.len())`.
+/// Adopted displacements captured at one exact prefix geometry and effective copper dimensions
+/// `(points, changes.len(), segment_widths, via_sizes)`.
 #[derive(Clone, Debug)]
 struct DisplacementSnapshot {
     points: Vec<Point>,
     changes: usize,
+    segment_widths: Vec<i64>,
+    via_sizes: (i64, i64),
     replacements: Vec<Replacement>,
     via_moves: Vec<ViaMove>,
 }
 
 impl DisplacementSnapshot {
+    /// Create the initial empty snapshot anchored at the route's origin vertex.
     fn origin(point: Point) -> Self {
-        Self { points: vec![point], changes: 0, replacements: Vec::new(), via_moves: Vec::new() }
+        Self { points: vec![point], changes: 0, segment_widths: Vec::new(), via_sizes: (0, 0), replacements: Vec::new(), via_moves: Vec::new() }
     }
 }
 
@@ -408,15 +412,27 @@ impl Draft {
         }
     }
 
-    /// Record the adopted displacements at the current prefix geometry for exact Backspace rollback,
-    /// invalidating any earlier snapshot whose vertices were moved by `slid_prefix`.
-    fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>) {
+    /// Resolve the effective width of each fixed segment under the current global width.
+    fn effective_segment_widths(&self, width_nm: i64) -> Vec<i64> {
+        self.segment_widths.clone().unwrap_or_else(|| vec![width_nm; self.points.len().saturating_sub(1)])
+    }
+
+    /// Record the adopted displacements at the current prefix geometry and effective dimensions for
+    /// exact Backspace rollback, invalidating any earlier snapshot whose vertices were moved by `slid_prefix`.
+    fn adopt_displacements(&mut self, replacements: Vec<Replacement>, via_moves: Vec<ViaMove>, sizes: (i64, i64, i64)) {
         let shape = (self.points.len(), self.changes.len());
         self.replacements = replacements.clone();
         self.via_moves = via_moves.clone();
         self.shove_prefix_dirty = None;
         self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && self.points.starts_with(&entry.points));
-        self.displacement_history.push(DisplacementSnapshot { points: self.points.clone(), changes: shape.1, replacements, via_moves });
+        self.displacement_history.push(DisplacementSnapshot {
+            points: self.points.clone(),
+            changes: shape.1,
+            segment_widths: self.effective_segment_widths(sizes.0),
+            via_sizes: (sizes.1, sizes.2),
+            replacements,
+            via_moves,
+        });
     }
 
     /// Clear all adopted displacements and reset history to the origin vertex.
@@ -430,22 +446,29 @@ impl Draft {
         self.shove_prefix_dirty = None;
     }
 
-    /// Roll displacements back to the latest snapshot matching a prefix of the retained path.
-    /// Landing on an exact adoption boundary (matching coordinates and via count) restores its
-    /// snapshot cleanly; splitting a multi-segment adoption or backing up onto a slid vertex
-    /// whose displacements changed rolls back to the prior matching snapshot and retains the
-    /// shove mode required to recompute the retained prefix.
-    fn rollback_displacements(&mut self) {
+    /// Roll displacements back to the latest snapshot matching a prefix of the retained path
+    /// and its current effective copper dimensions. Landing on an exact adoption boundary
+    /// (matching coordinates, via count, effective fixed segment widths, and via dimensions when
+    /// fixed vias exist) restores its snapshot cleanly; splitting a multi-segment adoption or
+    /// backing up onto a slid or resized prefix pops mismatched snapshots, rolls back to the
+    /// prior valid snapshot, and retains the shove mode required to recompute the retained prefix.
+    fn rollback_displacements(&mut self, sizes: (i64, i64, i64)) {
         let shape = (self.points.len(), self.changes.len());
         if shape.0 <= 1 {
             self.reset_displacements();
             return;
         }
-        while self
-            .displacement_history
-            .last()
-            .is_some_and(|entry| (entry.points.len(), entry.changes) > shape || !self.points.starts_with(&entry.points))
-        {
+        let current_widths = self.effective_segment_widths(sizes.0);
+        let mut dims_invalidated = false;
+        while let Some(entry) = self.displacement_history.last() {
+            let prefix_ok = (entry.points.len(), entry.changes) <= shape && self.points.starts_with(&entry.points);
+            let dims_ok = current_widths.starts_with(&entry.segment_widths) && (entry.changes == 0 || entry.via_sizes == (sizes.1, sizes.2));
+            if prefix_ok && dims_ok {
+                break;
+            }
+            if prefix_ok && !dims_ok {
+                dims_invalidated = true;
+            }
             self.displacement_history.pop();
         }
         if let Some(snapshot) = self.displacement_history.last() {
@@ -459,6 +482,8 @@ impl Draft {
                 self.shove_prefix_dirty = Some(Mode::ShoveVias);
             } else if tracks_changed || self.shove_prefix_dirty.is_some() {
                 self.shove_prefix_dirty = Some(Mode::Shove);
+            } else if dims_invalidated && self.mode.shoves() {
+                self.shove_prefix_dirty = Some(self.mode);
             }
         } else {
             self.replacements.clear();
@@ -1588,6 +1613,10 @@ impl State {
         (snapped.point, snapped.contact)
     }
 
+    /// Return the active draft paired with its authoritative snapping displacements for the
+    /// current posture and sizes. Returns `None` when no route draft is active; returns `Some`
+    /// with `displacements: None` when a dirty split prefix is still awaiting repair so callers
+    /// suppress displaced-copper snapping instead of falling back to stale geometry.
     fn snap_draft(&self) -> Option<SnapDraft<'_>> {
         let draft = self.draft.as_ref()?;
         let sizes = (self.width_nm, self.via_diameter_nm, self.via_drill_nm);
@@ -2800,7 +2829,7 @@ pub(super) fn interact(
                 }
             }
             if let Some(draft) = &mut state.draft {
-                draft.rollback_displacements();
+                draft.rollback_displacements((state.width_nm, state.via_diameter_nm, state.via_drill_nm));
             }
         }
         if (next_section || action == Some(RouteAction::NextSection)) && state.draft.is_some() {

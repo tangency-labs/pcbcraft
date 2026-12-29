@@ -58,12 +58,33 @@ pub(crate) fn project_objects(
     replacements: &[crate::board::track::replacements::Replacement],
     via_moves: &[ViaMove],
 ) -> Vec<crate::board::clearance::Object> {
+    project_objects_with_unchanged(objects, replacements, via_moves).0
+}
+
+/// Project prior displacements and return a parallel flag marking unchanged source objects
+/// (`true`) versus displaced copper and routed tracks/vias on displaced islands (`false`).
+fn project_objects_with_unchanged(
+    objects: &[crate::board::clearance::Object],
+    replacements: &[crate::board::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> (Vec<crate::board::clearance::Object>, Vec<bool>) {
     use crate::board::{clearance::ObjectKind, geometry::Contour};
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let tracks: BTreeMap<Uuid, &[Point]> = replacements.iter().map(|r| (r.track, r.points.as_slice())).collect();
     let vias: BTreeMap<Uuid, Point> = via_moves.iter().map(|m| (m.via, m.at)).collect();
-    let mut items = Vec::with_capacity(objects.len() + replacements.iter().map(|r| r.points.len().saturating_sub(2)).sum::<usize>());
+    let displaced_islands: BTreeSet<usize> = objects
+        .iter()
+        .filter(|object| match object.kind {
+            ObjectKind::Track => Uuid::parse_str(&object.name).is_ok_and(|id| tracks.contains_key(&id)),
+            ObjectKind::Via => Uuid::parse_str(&object.name).is_ok_and(|id| vias.contains_key(&id)),
+            _ => false,
+        })
+        .map(|object| object.island)
+        .collect();
+    let capacity = objects.len() + replacements.iter().map(|r| r.points.len().saturating_sub(2)).sum::<usize>();
+    let mut items = Vec::with_capacity(capacity);
+    let mut unchanged = Vec::with_capacity(capacity);
     for object in objects {
         match object.kind {
             ObjectKind::Track => {
@@ -76,6 +97,7 @@ pub(crate) fn project_objects(
                         part.contour = Contour::capsule(leg[0], leg[1], radius);
                         part.at = Point { x_nm: leg[0].x_nm / 2 + leg[1].x_nm / 2, y_nm: leg[0].y_nm / 2 + leg[1].y_nm / 2 };
                         items.push(part);
+                        unchanged.push(false);
                     }
                     continue;
                 }
@@ -88,24 +110,29 @@ pub(crate) fn project_objects(
                     moved.at = at;
                     moved.contour = Contour::capsule(at, at, object.contour.radius);
                     items.push(moved);
+                    unchanged.push(false);
                     continue;
                 }
             }
             _ => {}
         }
+        let route_on_displaced_island = matches!(object.kind, ObjectKind::Track | ObjectKind::Via) && displaced_islands.contains(&object.island);
         items.push(object.clone());
+        unchanged.push(!route_on_displaced_island);
     }
-    items
+    (items, unchanged)
 }
 
 /// Project prior track replacements and through-via moves into a read-only obstacle view
-/// so walkaround and highlight legs avoid moved copper without hitting stale ghost positions.
+/// so walkaround and highlight legs avoid moved copper without hitting stale ghost positions,
+/// while preserving net-tie bridge-contact proof for unchanged source copper.
 fn project_displaced(
     query: &ClearanceQuery,
     replacements: &[crate::board::track::replacements::Replacement],
     via_moves: &[ViaMove],
 ) -> Result<ClearanceQuery, CommandError> {
-    query.with_objects(project_objects(query.objects(), replacements, via_moves))
+    let (items, unchanged) = project_objects_with_unchanged(query.objects(), replacements, via_moves);
+    query.with_projected_objects(items, unchanged)
 }
 
 /// Select a read-only solver for inputs already validated by the caller.

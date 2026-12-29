@@ -2705,21 +2705,44 @@ fn plan_route_command_accepts_and_validates_prior_displacements() {
     );
     assert!(matches!(missing_follower, Err(CommandError::InvalidParams(_))));
 
-    // Locked track in replacements is rejected.
+    // Locking the replacement track at R+1 makes a request carrying expected_revision R return
+    // `stale` instead of `InvalidParams`, while a current-revision request still rejects it.
+    let revision_before_lock = s.revision();
     s.apply(SET_COPPER_LOCKED, &json!({"board": view(&s).target.board, "tracks": [neighbor], "locked": true, "expected_revision": s.revision()}))
         .unwrap();
-    let locked = s.execute(
-        PLAN_ROUTE,
-        &json!({
+    let stale = s
+        .execute(
+            PLAN_ROUTE,
+            &json!({
+                "from": p(50, 2),
+                "to": p(80, 10),
+                "layer": layers[0],
+                "width_nm": 250_000,
+                "mode": "walkaround",
+                "replacements": repls,
+                "expected_revision": revision_before_lock
+            }),
+        )
+        .unwrap();
+    assert_eq!(stale["revision"], s.revision());
+    assert_eq!(stale["route_plan"]["outcome"]["kind"], "stale");
+
+    // Current-revision and omitted-revision requests still reject the locked track in replacements.
+    for expected in [None, Some(s.revision())] {
+        let mut params = json!({
             "from": p(50, 2),
             "to": p(80, 10),
             "layer": layers[0],
             "width_nm": 250_000,
             "mode": "walkaround",
             "replacements": repls
-        }),
-    );
-    assert!(matches!(locked, Err(CommandError::InvalidParams(_))));
+        });
+        if let Some(rev) = expected {
+            params["expected_revision"] = json!(rev);
+        }
+        let locked = s.execute(PLAN_ROUTE, &params);
+        assert!(matches!(locked, Err(CommandError::InvalidParams(_))), "expected={expected:?}: {locked:?}");
+    }
 }
 
 /// Both `Shove` and `ShoveVias` seed their obstacle view with prior non-via track replacements:

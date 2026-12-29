@@ -349,10 +349,13 @@ copper in place.
 Router Settings apply to the current PCB pane. The panel can stay open while
 you work, either floating or docked on either side. You can switch **Routing new
 tracks** (including **Shove through vias**) mid-route from **Router Settings** or
-the route context menu; fixed vertices, layer changes, widths and already-adopted
-shove displacements stay in place for the remaining legs, and finish together in
-one undo step. Finish or cancel a held drag or active edit before changing
-**Merge same-net copper** or **Dragging existing tracks**.
+the route context menu; fixed vertices, layer changes and widths stay in place
+for the remaining legs, while already-adopted shove displacements are carried
+forward (previously moved vias and their attached track chains remain frozen,
+while ordinary displaced tracks may move again if a later Shove leg meets them),
+and everything finishes together in one undo step. Finish or cancel a held drag
+or active edit before changing **Merge same-net copper** or **Dragging existing
+tracks**.
 
 - **Highlight collisions** marks existing tracks, pads and vias that block the
   proposal. Clearance warnings allow placement while the copper is still
