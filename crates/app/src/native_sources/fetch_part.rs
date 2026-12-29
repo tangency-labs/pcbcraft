@@ -17,7 +17,44 @@ struct Worker {
 
 struct FetchResult {
     checked: Vec<(String, String, bool)>,
-    preview: Result<sources::PartPreview, String>,
+    preview: Result<Review, String>,
+}
+
+/// Keep just the current selection's rows (or diagnostic) with their immutable preview.
+/// Dropping or consuming the preview also discards the display cache.
+#[derive(Debug)]
+struct Review {
+    preview: sources::PartPreview,
+    part: usize,
+    records: Result<Vec<String>, String>,
+    #[cfg(test)]
+    evaluations: usize,
+}
+
+impl Review {
+    /// The worker prepares the first part; successful previews are nonempty.
+    fn new(preview: sources::PartPreview) -> Self {
+        let records = preview.records(&preview.parts()[0]);
+        Self {
+            preview,
+            part: 0,
+            records,
+            #[cfg(test)]
+            evaluations: 1,
+        }
+    }
+
+    /// Only changing rows in the part list requires another dependency check.
+    fn select(&mut self, part: usize) {
+        if self.part != part {
+            self.records = self.preview.records(&self.preview.parts()[part]);
+            self.part = part;
+            #[cfg(test)]
+            {
+                self.evaluations += 1;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -25,8 +62,7 @@ pub(super) struct State {
     chosen: BTreeSet<String>,
     registrations: String,
     worker: Option<Worker>,
-    preview: Option<sources::PartPreview>,
-    part: usize,
+    preview: Option<Review>,
     message: String,
 }
 
@@ -89,7 +125,7 @@ impl Sources {
                     if flag.load(Ordering::Relaxed) {
                         return Err("Fetch cancelled".into());
                     }
-                    job.preview(providers)
+                    job.preview(providers).map(Review::new)
                 })();
                 let _ = send.send(FetchResult { checked, preview });
                 repaint.request_repaint();
@@ -124,10 +160,7 @@ impl Sources {
             self.fetch.message = "Connections changed; fetch again".into();
         } else {
             match result {
-                Ok(preview) => {
-                    self.fetch.part = 0;
-                    self.fetch.preview = Some(preview);
-                }
+                Ok(preview) => self.fetch.preview = Some(preview),
                 Err(error) => self.fetch.message = error,
             }
         }
@@ -135,11 +168,11 @@ impl Sources {
     }
 
     fn accept_part(&mut self, session: &mut Session) -> Result<(), String> {
-        let preview = self.fetch.preview.take().ok_or("Fetch again")?;
+        let Review { preview, part, .. } = self.fetch.preview.take().ok_or("Fetch again")?;
         if self.busy() || self.mutating() || self.fetch.registrations != self.storage_text() {
             return Err("Connections changed or busy; fetch again".into());
         }
-        let key = preview.parts().get(self.fetch.part).ok_or("Choose a fetched part")?.clone();
+        let key = preview.parts().get(part).ok_or("Choose a fetched part")?.clone();
         session.accept_part_fetch(preview, &key)?;
         for id in &self.fetch.chosen {
             self.deferred.remove(id);
@@ -206,16 +239,18 @@ impl PcbApp {
             {
                 manager.fetch.message = error;
             }
-            if let Some(preview) = &manager.fetch.preview {
-                let parts = preview.parts();
+            if let Some(review) = &mut manager.fetch.preview {
+                let parts = review.preview.parts();
+                let mut part = review.part;
                 let row = ui.text_style_height(&egui::TextStyle::Body);
                 egui::ScrollArea::vertical().id_salt("fetched-parts").max_height(80.).show_rows(ui, row, parts.len(), |ui, range| {
                     for i in range {
                         let key = &parts[i];
-                        ui.selectable_value(&mut manager.fetch.part, i, format!("{}/{} r{}", key.library, key.id, key.revision));
+                        ui.selectable_value(&mut part, i, format!("{}/{} r{}", key.library, key.id, key.revision));
                     }
                 });
-                match preview.records(&parts[manager.fetch.part]) {
+                review.select(part);
+                match &review.records {
                     Err(error) => {
                         ui.label(error);
                     }

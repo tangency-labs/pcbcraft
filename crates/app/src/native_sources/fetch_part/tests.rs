@@ -88,6 +88,9 @@ fn part_fetch_review_scrolls_to_accept_in_a_short_split_pane() {
     manager.git.lease = Some(git::CacheLease::open(root.join("cache")).unwrap());
     run_fetch(manager, &app.session, false);
     assert!(manager.fetch.preview.is_some(), "{}", manager.fetch.message);
+    // A fresh call to PartPreview::records would not produce this display-only marker.
+    let marker = "Cached dependency row";
+    manager.fetch.preview.as_mut().unwrap().records.as_mut().unwrap()[0] = marker.into();
 
     let mut h = Harness::builder().with_size(egui::vec2(1400., 420.)).with_max_steps(64).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
@@ -96,11 +99,20 @@ fn part_fetch_review_scrolls_to_accept_in_a_short_split_pane() {
     let pane = views.hosts[&views.host].rects.iter().find(|(id, _)| *id == views.active.id()).unwrap().1;
     let accept = "Use connections in Parts Catalog";
     assert!(h.get_by_label(accept).rect().bottom() > pane.bottom());
+    // The worker already validated the displayed rows. Repainting and scrolling
+    // the review must not rebuild the selected part's closure on the UI thread.
+    assert_eq!(h.state().library_sources.fetch.preview.as_ref().unwrap().evaluations, 1);
     h.get_by_label(accept).scroll_to_me();
     h.run();
+    for _ in 0..3 {
+        h.step();
+        h.get_by_label(marker);
+        assert_eq!(h.state().library_sources.fetch.preview.as_ref().unwrap().evaluations, 1);
+    }
     assert!(pane.contains_rect(h.get_by_label(accept).rect()));
     h.get_by_label(accept).click();
     h.run();
+    assert!(h.state().library_sources.fetch.preview.is_none());
     assert!(h.state().session.libraries().has_available_source("parts"));
     assert!(h.state().session.libraries().has_available_source("symbols"));
     let message = "parts-demo/resistor r1 available in Parts Catalog";
@@ -298,16 +310,27 @@ fn footprint_only_revision_cannot_be_offered_for_schematic_placement() {
     let (_, snapshot) = fetch(&cache, selection, None, &AtomicBool::new(false), |_| {}).unwrap();
     manager.registered[0].path = format!("git-snapshot:{}", serde_json::to_string(&snapshot).unwrap());
     run_fetch(&mut manager, &session, false);
-    let preview = manager.fetch.preview.as_ref().unwrap();
-    let key = preview.parts()[0].clone();
+    let review = manager.fetch.preview.as_mut().unwrap();
+    let key = review.preview.parts()[0].clone();
     assert_eq!(key.revision, 1);
-    let error = preview.records(&key).unwrap_err();
+    let error = review.records.as_ref().unwrap_err().clone();
     assert!(error.contains("no symbol"));
+    review.select(0);
+    assert_eq!(review.evaluations, 1);
+    review.select(1);
+    review.select(1);
+    assert!(review.records.is_ok());
+    assert_eq!(review.evaluations, 2);
+    review.select(0);
+    assert_eq!(review.records.as_ref().unwrap_err(), &error);
+    assert_eq!(review.evaluations, 3);
     assert_eq!(manager.accept_part(&mut session).unwrap_err(), error);
     assert!(!manager.fetch.message.contains("available"));
     assert!(!session.libraries().has_available_source("parts"));
     run_fetch(&mut manager, &session, false);
-    manager.fetch.part = 1;
+    let review = manager.fetch.preview.as_mut().unwrap();
+    assert_eq!(review.evaluations, 1);
+    review.select(1);
     manager.accept_part(&mut session).unwrap();
     assert!(manager.fetch.message.contains("r2 available"));
     assert!(session.libraries().item(&key).unwrap().part().unwrap().symbol.is_none());
@@ -360,9 +383,8 @@ fn reviewed_historical_revision_places_the_same_part_and_pins_as_mcp() {
     mcp.apply("project.new", &json!({"create_board":true})).unwrap();
     for session in [&mut app.session, &mut mcp] {
         run_fetch(manager, session, false);
-        let preview = manager.fetch.preview.as_ref().unwrap();
-        assert_eq!(preview.parts().iter().map(|key| key.revision).collect::<Vec<_>>(), [1, 2]);
-        manager.fetch.part = 0;
+        let review = manager.fetch.preview.as_ref().unwrap();
+        assert_eq!(review.preview.parts().iter().map(|key| key.revision).collect::<Vec<_>>(), [1, 2]);
         manager.accept_part(session).unwrap();
         let latest = session.libraries().search("parts-demo", Some(sources::Kind::Part));
         assert_eq!(latest.len(), 1);
@@ -488,8 +510,7 @@ fn symbol_category_needs_its_own_selected_provider() {
             assert!(!session.libraries().has_available_source("parts"));
         }
     }
-    let preview = manager.fetch.preview.as_ref().unwrap();
-    let rows = preview.records(&preview.parts()[0]).unwrap();
+    let rows = manager.fetch.preview.as_ref().unwrap().records.as_ref().unwrap();
     assert!(rows.iter().any(|row| row.contains("drawing") && row.contains("categories @")));
     let drawing_commit = git::snapshot_details(&manager.registered[2].path).unwrap().commit;
     manager.accept_part(session).unwrap();
@@ -1204,10 +1225,9 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     let mut session = Session::default();
     session.apply("project.new", &json!({"create_board": true})).unwrap();
     run_fetch(&mut manager, &session, false);
-    manager.fetch.part = 0;
     manager.accept_part(&mut session).unwrap();
     run_fetch(&mut manager, &session, false);
-    manager.fetch.part = 1;
+    manager.fetch.preview.as_mut().unwrap().select(1);
     manager.accept_part(&mut session).unwrap();
 
     let base_resolved =
@@ -1245,7 +1265,7 @@ fn variant_substitution_with_fetched_part_is_noop_after_reopen() {
     let mut reopened = Session::default();
     reopened.open_snapshot(decode_documents(&saved).unwrap());
     run_fetch(&mut manager, &reopened, false);
-    manager.fetch.part = 1;
+    manager.fetch.preview.as_mut().unwrap().select(1);
     manager.accept_part(&mut reopened).unwrap();
     let reopened_alt =
         reopened.execute("library.resolve_part", &json!({"library": "parts-demo", "definition": "resistor-alt", "definition_revision": 1})).unwrap();
