@@ -646,6 +646,14 @@ fn block_dialog_physical_cancel_holds_ready_result() {
             });
         }
         release();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // eframe retains unpainted root events for the next UI pass.
+            let ctx = h.ctx.clone();
+            h.state_mut().native_project_tick(&ctx, Duration::ZERO);
+            assert!(h.state().reusable_block_busy());
+            assert_eq!(h.state().session.revision(), revision);
+        }
         h.step();
         assert!(matches!(h.state().dialog, Dialog::None), "escape={escape}");
         assert!(!h.state().reusable_block_busy(), "escape={escape}");
@@ -662,7 +670,7 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
     use pcbcraft_engine::clipboard::blocks::CAPTURE;
     use std::{cell::RefCell, rc::Rc};
 
-    for action in ["escape", "cancel", "search escape", "commit", "closed"] {
+    for action in ["escape", "cancel", "search escape", "commit", "closed", "search closed"] {
         let mut h = harness_with_snapshot(colliding_destination_snapshot("Detached cancellation"));
         let ctx = h.ctx.clone();
         let main = h.state().views.main;
@@ -690,13 +698,18 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
         let revision = h.state().session.revision();
         let before = h.state().session.inspect()["project"].clone();
         let report = h.state_mut().session.execute(CAPTURE, &json!({"name":"Cancel","expected_revision":revision})).unwrap();
-        let preview = action != "search escape";
+        let preview = !action.starts_with("search");
         let params = json!({"text":report["block"],"x_nm":25_400_000,"y_nm":0,"dry_run":preview});
         h.state_mut().bind_editor_host(child);
         search_block(&mut h, format!("schematic.insert_block {params}"));
         h.state_mut().bind_editor_host(main);
         if preview {
-            wait_for_block_job(&mut h);
+            // A dry run can still finish while the root is covered.
+            let release_preview = hold_block_result(h.state_mut());
+            release_preview();
+            h.state_mut().native_project_tick(&ctx, Duration::ZERO);
+            assert!(!h.state().reusable_block_busy());
+            h.run();
             let Dialog::InsertBlock(draft) = std::mem::replace(&mut h.state_mut().dialog, Dialog::None) else { panic!("missing preview") };
             let point = draft.parsed_point().unwrap();
             h.state_mut().commit_block_at(&ctx, draft, point);
@@ -725,14 +738,14 @@ fn detached_block_dialog_physical_cancel_precedes_ready_result() {
                 h.step();
                 events.borrow_mut().push(button(false));
             }
-            "closed" => h.state_mut().views.close_host(child),
+            "closed" | "search closed" => h.state_mut().views.close_host(child),
             _ => assert_eq!(action, "commit"),
         }
         release();
         // A root-only logic tick (e.g. covered root window) must not commit a detached insertion
         // before the owning child viewport can process its queued Escape or Cancel release.
-        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
-        if action == "closed" {
+        h.state_mut().native_project_tick(&ctx, Duration::ZERO);
+        if action.ends_with("closed") {
             assert!(matches!(h.state().dialog, Dialog::None), "{action}");
             assert!(!h.state().reusable_block_busy(), "{action}");
         } else {

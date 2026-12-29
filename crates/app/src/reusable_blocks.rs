@@ -970,36 +970,20 @@ impl PcbApp {
         owns_dialog && ctx.input(|input| input.key_pressed(Key::Escape) || input.pointer.primary_released() || input.pointer.any_click())
     }
 
-    /// Poll off-thread GUI block jobs during a root-only logic tick. Preserves missing-owner
-    /// cleanup and non-mutating background progress, while leaving detached insertions pending
-    /// until their owning viewport can process Escape or Cancel.
+    /// A logic-only tick leaves root input queued for the next paint and never reads child input.
+    /// Defer GUI edits until their owner can dismiss them, but still poll captures, previews and
+    /// orphaned jobs (whose results must be discarded, not moved to the fallback main window).
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn poll_reusable_block_job_logic_only(&mut self, ctx: &Context) {
-        if self.cleanup_orphaned_block_insert() {
-            return;
+        let kind = self.reusable_block_files.job.as_ref().map(|job| &job.kind);
+        let insert_view = match (&self.dialog, kind) {
+            (Dialog::InsertBlock(draft), Some(PendingJobKind::InsertCommit(_))) => Some(draft.source.view()),
+            (Dialog::CommandSearch(search), Some(PendingJobKind::Search { name: None })) => search.view,
+            _ => None,
+        };
+        if insert_view.and_then(|view| self.views.owner(view)).is_none() {
+            self.poll_reusable_block_job(ctx);
         }
-        let detached_insert = self.dialog_host() != crate::editor_layout::HostId::ROOT
-            && self
-                .reusable_block_files
-                .job
-                .as_ref()
-                .is_some_and(|job| matches!(job.kind, PendingJobKind::InsertCommit(_) | PendingJobKind::Search { name: None }));
-        if detached_insert {
-            return;
-        }
-        self.poll_reusable_block_job(ctx);
-    }
-
-    /// Cancel an active insertion job whose originating view no longer exists.
-    fn cleanup_orphaned_block_insert(&mut self) -> bool {
-        if let Dialog::InsertBlock(draft) = &self.dialog
-            && self.views.owner(draft.source.view()).is_none()
-        {
-            self.reusable_block_files.cancel_job();
-            self.dialog = Dialog::None;
-            return true;
-        }
-        false
     }
 
     /// Adopt completed off-thread GUI capture, preview, or insert-commit `BlockJob`s through
@@ -1008,7 +992,11 @@ impl PcbApp {
     pub(super) fn poll_reusable_block_job(&mut self, ctx: &Context) {
         // A view can disappear without a native close callback. Do not let the fallback main
         // host publish a result for an insertion whose original view no longer exists.
-        if self.cleanup_orphaned_block_insert() {
+        if let Dialog::InsertBlock(draft) = &self.dialog
+            && self.views.owner(draft.source.view()).is_none()
+        {
+            self.reusable_block_files.cancel_job();
+            self.dialog = Dialog::None;
             return;
         }
         // Polling precedes dialog paint. Let an admitted Cancel reach the button (including
