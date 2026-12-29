@@ -453,6 +453,8 @@ struct Row {
     fixed: Option<Stop>,
     /// Provisional whole-board limit. Other widths may still change before the final fit.
     cap: Option<(i64, Stop)>,
+    /// Row widths when `cap` came from a whole-board parallel/design stop.
+    cap_widths: Option<Vec<i64>>,
 }
 
 impl Row {
@@ -494,11 +496,12 @@ impl Row {
 
     /// Allow at most `width_nm` from now on, or keep the original width when that is below the
     /// smallest width `target` accepts or when `last` says that no more passes may lower it.
-    fn limit(&mut self, width_nm: i64, stop: Stop, target: Option<&Target>, last: bool) {
+    fn limit(&mut self, width_nm: i64, stop: Stop, target: Option<&Target>, last: bool, widths: Vec<i64>) {
         if last || target.is_some_and(|target| width_nm < target.minimum) {
             self.fixed = Some(stop.clone());
         }
         self.cap = Some((width_nm, stop));
+        self.cap_widths = Some(widths);
     }
 }
 
@@ -1936,18 +1939,22 @@ async fn recover_growth(
         let mut fits = row.width_nm;
         let mut fails = target.capped + 1;
         let mut stop = target.pad_stop.clone();
-        let mut trial = (fits + 1).max(target.minimum);
+        let first_trial = (fits + 1).max(target.minimum);
+        let mut trial = first_trial;
+        let mut stop_is_design = false;
         while fits < trial && trial < fails {
             yield_unit().await;
             if let Some(reason) = row.probe(overlay, around).clearance(trial, &row.contacts)? {
                 fails = trial;
                 stop = Some(reason);
+                stop_is_design = false;
             } else if let Some(reason) = match guard {
                 Some(guard) => guard.trial_stop(rows, i, trial).await?,
                 None => None,
             } {
                 fails = trial;
                 stop = Some(reason);
+                stop_is_design = true;
             } else {
                 let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { rows[j].width_nm })?
                     .ok_or_else(|| CommandError::Unavailable("Missing retrace trial.".into()))?;
@@ -1955,6 +1962,7 @@ async fn recover_growth(
                     let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
                     fails = trial;
                     stop = Some(finding_stop(view, rows, i, finding));
+                    stop_is_design = true;
                 } else {
                     fits = trial;
                     best = Some(next);
@@ -1963,6 +1971,7 @@ async fn recover_growth(
             trial = (fits + (fails - fits) / 2).max(target.minimum);
         }
         if fits > row.width_nm {
+            let widths = stop_is_design.then(|| rows.iter().map(|row| row.width_nm).collect());
             let row = &mut rows[i];
             row.install(overlay, fits)?;
             if row.fixed.is_some() {
@@ -1970,8 +1979,39 @@ async fn recover_growth(
                 holds[i] = Hold::Recovered;
             }
             row.cap = stop.clone().map(|reason| (fits, reason));
+            row.cap_widths = widths;
             row.narrowed = stop.clone().map(|reason| (fits, reason));
             row.stop = stop;
+        } else if let Some(fresh) = stop
+            && let Some((_, prior)) = &rows[i].cap
+            && *prior != fresh
+        {
+            let keep_prior = if let Some(recorded_widths) = rows[i].cap_widths.clone() {
+                let prior = prior.clone();
+                if let Some(verified) =
+                    design_stop_still_holds(rows, (i, first_trial), (&recorded_widths, &prior), policy, (guard, gate)).await?
+                {
+                    rows[i].cap_widths = Some(verified);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if !keep_prior {
+                let widths = stop_is_design.then(|| rows.iter().map(|row| row.width_nm).collect());
+                let row = &mut rows[i];
+                row.cap = Some((fits, fresh.clone()));
+                row.cap_widths = widths;
+                if row.fixed.is_some() {
+                    row.fixed = Some(fresh.clone());
+                }
+                if row.narrowed.is_some() {
+                    row.narrowed = Some((fits, fresh.clone()));
+                }
+                row.stop = Some(fresh);
+            }
         }
     }
     Ok(best)
@@ -2213,6 +2253,7 @@ async fn reconsider_exact(
             (Hold::Fixed, None) => {
                 rows[i].fixed = None;
                 rows[i].cap = None;
+                rows[i].cap_widths = None;
                 holds[i] = Hold::Recovered;
                 released = true;
             }
@@ -2319,8 +2360,9 @@ async fn plan(
         {
             let limits = guard.partial_limits(rows).await?;
             if !limits.is_empty() {
+                let widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
                 for (i, width_nm, stop) in limits {
-                    rows[i].limit(width_nm, stop, targets[i].as_ref(), last);
+                    rows[i].limit(width_nm, stop, targets[i].as_ref(), last, widths.clone());
                     if rows[i].fixed.is_some() {
                         holds[i] = match holds[i] {
                             Hold::Initial | Hold::Released => Hold::Fixed,
@@ -2364,9 +2406,10 @@ async fn plan(
             };
             return plan_steps(overlay, around, rows, targets, policy, spec, guard, gate, best).await;
         }
+        let widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
         for (i, width_nm, stop) in limits {
             let hold = last || width_nm == rows[i].track.width_nm;
-            rows[i].limit(width_nm, stop, targets[i].as_ref(), hold);
+            rows[i].limit(width_nm, stop, targets[i].as_ref(), hold, widths.clone());
             if rows[i].fixed.is_some() {
                 holds[i] = match holds[i] {
                     Hold::Initial | Hold::Released => Hold::Fixed,
@@ -2630,6 +2673,7 @@ async fn prepare(
             protected: fixed.is_some(),
             fixed,
             cap: None,
+            cap_widths: None,
         };
         // Skipping a shrink is not a safety stop: a later explicit step may still widen this run.
         let target_rule = if row.stop.is_some() || (!allow_shrink && track.width_nm > preferred) {

@@ -874,6 +874,78 @@ fn retrace_largest_fit_rechecks_parallel_blocked_minimum_rival_after_dependent_s
     }
 }
 
+/// When a capped row still cannot grow during recovery because a grown neighbour now blocks it
+/// locally, replace a disappeared board-dependent parallel stop with the current blocker.
+#[test]
+fn retrace_largest_fit_refreshes_stale_cap_stop_when_recovery_hits_new_blocker() {
+    use crate::board::{geometry::Contour, track::Track};
+    use std::sync::Arc;
+    for order in [[1, 2, 3], [3, 2, 1]] {
+        let [b, d, e] = order.map(Uuid::from_u128);
+        let mut s = fixture(2);
+        route(&mut s, 15, &[(8 * MM, 10_250_000), (30 * MM, 10_250_000)]);
+        let layer = copper_layers(&s)[0];
+        let lower = long_tracks(&s)[0];
+        let mut project = s.snapshot().unwrap();
+        let tracks = &mut Arc::make_mut(&mut Arc::make_mut(&mut project).board).tracks;
+        tracks.iter_mut().find(|t| t.id == lower).unwrap().id = b;
+        tracks.push(Track {
+            id: d,
+            layer,
+            width_nm: 500_000,
+            start: Point { x_nm: 29_900_000, y_nm: 10_619_500 },
+            end: Point { x_nm: 29_900_000, y_nm: 12 * MM },
+            locked: false,
+        });
+        tracks.push(Track {
+            id: e,
+            layer,
+            width_nm: WIDTH,
+            start: Point { x_nm: 30_457_000, y_nm: 10_250_000 },
+            end: Point { x_nm: 30_457_000, y_nm: 12 * MM },
+            locked: false,
+        });
+        tracks.sort_by_key(|t| t.id);
+        s.open_snapshot(project);
+        let board = view(&s).target.board;
+        let rules = Values { clearance_nm: 90_000, min_track_width_nm: 365_000, preferred_track_width_nm: 370_000, ..Values::default() };
+        apply(&mut s, SET_RULES, json!({"board":board,"rules":rules,"parallel_runs":[limit([None, None], "same", 125, 1)]}));
+        let params = json!({"tracks":[b, d, e],"match_preferred":true,"largest_fit":true});
+        let before = view(&s).tracks().to_vec();
+        let history = (s.revision(), s.undo.len());
+        let mut expected = s.check_design(&json!({})).unwrap()["counts"].clone();
+        expected["track_width"] = json!(expected["track_width"].as_u64().unwrap() - 1);
+        let shown = retrace(&mut s, params.clone(), None).unwrap();
+        let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
+        let clearance = json!({"reason":"clearance","blocker":b});
+        assert_eq!(segment(e)["stop"], clearance, "{shown}");
+        assert_eq!(segment(e)["new_width_nm"], WIDTH, "{shown}");
+        assert_eq!(shown["narrowed"], json!([{"track":e,"preferred_nm":370_000,"retrace_width_nm":WIDTH,"stop":clearance}]), "{shown}");
+        assert_eq!(shown["changes"].as_object().unwrap().len(), 2, "{shown}");
+        assert_eq!((s.revision(), s.undo.len()), history);
+        assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
+        assert_eq!((s.revision(), s.undo.len()), (history.0 + 1, history.1 + 1));
+        for id in [b, d] {
+            assert_eq!(segment(id)["stop"]["reason"], "last_step", "{shown}");
+            assert_eq!(width(&s, id), 370_000, "{shown}");
+        }
+        assert_eq!(width(&s, e), WIDTH);
+        let copper = |id| {
+            let t = view(&s).tracks().iter().find(|t| t.id == id).unwrap();
+            Contour::capsule(t.start, t.end, t.width_nm as f64 / 2.)
+        };
+        assert!(copper(b).touches(&copper(d)));
+        assert!(findings(&s).is_empty());
+        assert_eq!(s.check_design(&json!({})).unwrap()["counts"], expected);
+        let repeat = retrace(&mut s, params, None).unwrap();
+        assert_eq!(repeat["changes"], json!({}));
+        let repeat_e = repeat["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(e)).unwrap();
+        assert_eq!(repeat_e["stop"], clearance, "{repeat}");
+        s.apply("edit.undo", &json!({})).unwrap();
+        assert_eq!(view(&s).tracks(), before);
+    }
+}
+
 /// Either track alone meets the parallel limit. A cannot grow into B's pad opening, so
 /// the joint parallel veto must not survive as a stop on B's otherwise legal growth.
 #[test]
