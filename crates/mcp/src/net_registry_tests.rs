@@ -400,7 +400,7 @@ fn oversized_assignment_request_is_refused_before_live_dispatch() {
 }
 
 /// An IPC-2152 chart request that exceeds the 64 KiB live MCP first-frame limit is refused
-/// before reaching the editor, pointing callers to headless analysis on a saved copy.
+/// before reaching the editor with `connection_failed` and the byte-limit error.
 #[test]
 fn oversized_ipc2152_chart_request_is_refused_before_live_dispatch() {
     use craft_control::loopback::{Listener, Token};
