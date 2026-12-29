@@ -216,7 +216,8 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale = json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
+    let stale =
+        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
