@@ -5045,6 +5045,9 @@ impl PcbApp {
                 view.cancel_board_pending_frame();
             }
         }
+        if self.views.drop_stale_report_probe(&self.session) {
+            self.repaint_editors(&ctx);
+        }
         self.finish_arrangement_action(&ctx);
         self.checkpoint_arrangements();
         if let Some(notice) = self.arrangements.notice.take() {
