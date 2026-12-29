@@ -68,11 +68,13 @@ Linux checks formatting and schemas. Packaging runs its CLI/fixture smoke checks
 and verifies the download checksums. Every test platform and package build must
 pass before the workflow stages or publishes a release.
 
-On forks, desktop previews, Nightly packages and macOS release tests use
-`macos-26` by default. To switch images, set the repository variable
-`CI_RUNNER_MACOS_RELEASE` to a GitHub-hosted Apple Silicon label before starting
-a new build. The packaging job builds natively for ARM64, so an Intel label
-would produce the wrong architecture. Regular CI uses `CI_RUNNER_MACOS` independently.
+Mac previews, nightlies and releases build one universal DMG for Intel and Apple
+silicon. Forks select the packaging and release test runner with
+`CI_RUNNER_MACOS_RELEASE` and the regular CI runner with `CI_RUNNER_MACOS`.
+Set both to the same dedicated label to queue all Mac jobs on one machine.
+The default release runner for other forks remains `macos-26`. Self-hosted Macs
+need Python 3.12 on PATH, Rust with rustup, and Apple Command Line Tools.
+Use trusted branches only and require approval for every external contributor.
 Fork Windows release tests have the same 210-minute limit as Windows CI.
 
 Leave **Publish release** unchecked to review the draft and test its downloads.

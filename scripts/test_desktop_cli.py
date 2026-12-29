@@ -13,6 +13,25 @@ from unittest.mock import Mock, patch
 
 @unittest.skipUnless(os.name == "posix" and shutil.which("bash"), "requires native Bash")
 class MacCliTests(unittest.TestCase):
+    def test_universal_dmg_stages_both_editor_and_launcher_slices(self):
+        package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["package_macos"]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            target = work / "cargo"
+            for triple in ("x86_64-apple-darwin", "aarch64-apple-darwin"):
+                binaries = target / triple / "release"
+                binaries.mkdir(parents=True)
+                for name in ("pcbcraft", "pcbcraft-cli-bundle"):
+                    (binaries / name).write_text(triple)
+            command = Mock()
+            with patch.dict(package.__globals__, command=command):
+                cli = package(work, work / "artifacts", work / "resources", target)
+            self.assertEqual(command.call_args.args, ("bash", "packaging/macos/package.sh", "--arch", "universal", "--skip-build"))
+            root = Path(command.call_args.kwargs["env"]["CARGO_TARGET_DIR"])
+            for binary in target.glob("*/release/*"):
+                self.assertEqual((root / binary.relative_to(target)).read_text(), binary.read_text())
+            self.assertEqual(cli, root / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli")
+
     def test_only_accepted_zip_joins_verified_dmg(self):
         package = runpy.run_path(str(Path(__file__).with_name("package-desktop.py")))["optional_macos_cli"]
         for outcome in ("adhoc", "sign", "verify", "reject", "smoke", "accept"):
@@ -23,8 +42,21 @@ class MacCliTests(unittest.TestCase):
                 artifacts.mkdir()
                 dmg = artifacts / "verified.dmg"
                 dmg.write_bytes(b"verified")
-                cli = work / "pcbcraft-cli"
-                cli.touch()
+                for triple in package.__globals__["MAC_TARGETS"]:
+                    dest = work / triple / "release"
+                    dest.mkdir(parents=True)
+                    (dest / "pcbcraft-cli").touch()
+                lipo = work / "lipo"
+                lipo.write_text("""#!/bin/bash
+set -eu
+if [[ $1 == -create ]]; then
+  [[ $2 == -output && -f $4 && -f $5 && $4 != "$5" ]]
+  touch "$3"
+else
+  [[ -f $1 && $2 == -verify_arch && $3 == arm64 && $4 == x86_64 ]]
+fi
+""")
+                lipo.chmod(0o755)
                 tools = work / "apple-tools.sh"
                 tools.write_text("""
 codesign() { [[ " $* " != *" --$OUTCOME "* ]]; }
@@ -36,12 +68,12 @@ plutil() {
 }
 spctl() { exit 1; }
 """, encoding="utf-8")
-                env = dict(BASH_ENV=str(tools), OUTCOME=outcome, APPLE_ID="test", APPLE_PASSWORD="test",
+                env = dict(PATH=str(work) + os.pathsep + os.environ["PATH"], BASH_ENV=str(tools), OUTCOME=outcome, APPLE_ID="test", APPLE_PASSWORD="test",
                            APPLE_TEAM_ID="test", MACOS_SIGN_IDENTITY="-" if outcome == "adhoc" else "test")
                 failure = ValueError("smoke failed") if outcome == "smoke" else None
                 with patch.dict(os.environ, env), patch.dict(package.__globals__, smoke_cli=Mock(side_effect=failure)), \
                         redirect_stderr(io.StringIO()) as warnings:
-                    package(work, artifacts, resources, cli, work / "standalone", "1")
+                    package(work, artifacts, resources, work, work / "standalone", "1")
                 self.assertEqual(dmg.read_bytes(), b"verified")
                 archive = artifacts / "standalone.zip"
                 if outcome == "accept":

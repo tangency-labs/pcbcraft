@@ -45,6 +45,17 @@ class ReleaseRunnerTests(unittest.TestCase):
                     else:
                         self.assertTrue(selected.startswith("blacksmith-"), selected)
 
+    def test_dedicated_mac_runner_covers_fork_ci_and_both_matrices(self):
+        variables = dict(CI_RUNNER_MACOS="pcbcraft-mac", CI_RUNNER_MACOS_RELEASE="pcbcraft-mac")
+        for filename, job, platform in (("ci.yml", "macos-tests", None),
+                                        ("release.yml", "tests", "macos"),
+                                        ("desktop-preview.yml", "package", "macos-universal")):
+            block = jobs(WORKFLOW.with_name(filename))[job]
+            matrix = dict(platform=platform, runner="upstream", hosted="macos-26")
+            for branch in ("main", "release"):
+                self.assertEqual(runner(block, "refs/heads/" + branch, variables, repository="fork/pcbcraft", matrix=matrix),
+                                 "pcbcraft-mac")
+
     def test_package_and_test_matrices_select_each_platform(self):
         for filename, job, linux in (("desktop-preview.yml", "package", "ubuntu-22.04"),
                                      ("release.yml", "tests", "ubuntu-24.04")):

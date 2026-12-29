@@ -55,7 +55,7 @@ jobs:
     name: Test ${{ matrix.platform }}
     needs: version
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || (matrix.platform == 'macos' && vars.CI_RUNNER_MACOS_RELEASE) || matrix.hosted }}
-    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && matrix.platform == 'windows' && 210 || 150 }}
+    timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && (matrix.platform == 'macos' && 330 || matrix.platform == 'windows' && 210) || 150 }}
     permissions:
       contents: read
     strategy:
@@ -86,13 +86,21 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
+      - name: Prepare persistent Mac build directory
+        if: runner.os == 'macOS' && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          python -c 'import tomllib'
+          echo "CARGO_TARGET_DIR=$HOME/Library/Caches/pcbcraft-actions/target" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         with:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
         with:
           prefix-key: ci-profile-v2
           shared-key: ${{ matrix.platform }}-native
@@ -122,6 +130,11 @@ jobs:
       - name: Full Windows workspace tests and Clippy
         if: matrix.platform == 'windows'
         run: python -X utf8 -B scripts/ci/windows.py --artifacts ci-artifacts
+      - name: Limit test concurrency on Intel Macs
+        if: matrix.platform == 'macos' && runner.arch == 'X64'
+        run: |
+          echo 'RUST_TEST_THREADS=2' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_CI_DEBUG=0' >> "$GITHUB_ENV"
       - name: Full macOS workspace tests
         if: matrix.platform == 'macos'
         run: cargo test --locked --profile ci --workspace
@@ -157,7 +170,7 @@ jobs:
       - name: Verify checksums and collect release assets
         shell: bash
         run: |
-          for platform in linux-x86_64 windows-x64 macos-aarch64; do
+          for platform in linux-x86_64 windows-x64 macos-universal; do
             (cd "packages/pcbcraft-release-$platform" && sha256sum --check --strict SHA256SUMS.txt)
           done
           mkdir release
@@ -169,10 +182,10 @@ jobs:
             "packages/pcbcraft-release-linux-x86_64/pcbcraft-$RELEASE_VERSION-linux-x86_64-cli.tar.gz" \
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64.zip" \
             "packages/pcbcraft-release-windows-x64/pcbcraft-$RELEASE_VERSION-windows-x64-cli.zip" \
-            "packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64.dmg" \
+            "packages/pcbcraft-release-macos-universal/pcbcraft-$RELEASE_VERSION-macos-universal.dmg" \
             release/
           # Only signed, notarized Mac builds produce this optional ZIP.
-          mac_cli="packages/pcbcraft-release-macos-aarch64/pcbcraft-$RELEASE_VERSION-macos-aarch64-cli.zip"
+          mac_cli="packages/pcbcraft-release-macos-universal/pcbcraft-$RELEASE_VERSION-macos-universal-cli.zip"
           if [[ -f "$mac_cli" ]]; then
             cp -- "$mac_cli" release/
           fi
