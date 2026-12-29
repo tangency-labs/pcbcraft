@@ -409,9 +409,7 @@ fn oversized_ipc2152_chart_request_is_refused_before_live_dispatch() {
     let listener = Listener::bind(0).unwrap();
     listener.set_nonblocking(true).unwrap();
     let mut remote = crate::live::Remote::new(listener.port().unwrap(), token.secret()).unwrap();
-    let rows: Vec<Value> = (1..=4096)
-        .map(|i| json!({"layer_class":"outer","thickness_nm":35_000,"width_nm":i * 1_000,"capacity_a":"1"}))
-        .collect();
+    let rows: Vec<Value> = (1..=4096).map(|i| json!({"layer_class":"outer","thickness_nm":35_000,"width_nm":i * 1_000,"capacity_a":"1"})).collect();
     let request = json!({
         "command": "pcb.analyze_track_capacity",
         "inspect": false,
