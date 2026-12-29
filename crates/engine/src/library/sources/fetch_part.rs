@@ -170,8 +170,19 @@ impl PartPreview {
         let mut add = |kind, r: &Reference| {
             keys.insert(Key { library: r.library.clone(), kind, id: r.id.clone(), revision: r.revision });
         };
-        if let Some(symbol) = &definition.symbol {
-            add(Kind::Symbol, symbol);
+        // Migration can rewrite legacy symbol and footprint addresses. Review both
+        // the authored records and the providers placement will actually use.
+        let normalized = (!Arc::ptr_eq(&definition, &resolved.definition)).then_some(&resolved.definition);
+        for part in std::iter::once(&definition).chain(normalized) {
+            if let Some(symbol) = &part.symbol {
+                add(Kind::Symbol, symbol);
+            }
+            for package in part.packages.values() {
+                add(Kind::Footprint, &package.footprint);
+                if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
+                    add(Kind::Model, model);
+                }
+            }
         }
         if let Some(binding) = resolved.symbol.as_ref().and_then(|symbol| symbol.category.as_ref()) {
             let category = self.candidate.category(&binding.definition)?;
@@ -180,12 +191,6 @@ impl PartPreview {
         }
         if let Some(category) = &definition.category {
             add(Kind::Category, &category.definition);
-        }
-        for package in definition.packages.values() {
-            add(Kind::Footprint, &package.footprint);
-            if let Some(model) = package.model.as_ref().and_then(|m| m.definition()) {
-                add(Kind::Model, model);
-            }
         }
         let mut reviewed = BTreeMap::new();
         let mut rows = Vec::new();

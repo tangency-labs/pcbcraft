@@ -125,8 +125,11 @@ Select the exact part revision and review the
 records, commits, fingerprints and packages. If two selected sources supply
 the same record, select just the intended provider and retry. If the catalog
 already takes that record from a different source, select that connection or
-disconnect it first. Footprint-only revisions remain valid in Parts Library,
-but cannot be accepted for schematic placement without a symbol.
+disconnect it first. When a legacy `starter` symbol or footprint resolves to
+`basic-components`, the review requires selected Git providers for both the
+original record and the one used for placement. Footprint-only revisions remain
+valid in Parts Library, but cannot be accepted for schematic placement without
+a symbol.
 
 **Use connections in Parts Catalog** makes the validated connections available
 together. It doesn't place a part, publish a definition or update any project
