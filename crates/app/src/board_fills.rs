@@ -319,15 +319,17 @@ pub(super) fn paint(
         }
         let Some(layer) = layers.iter().find(|l| l.id == zone.layer) else { continue };
         let base = palette.and_then(|palette| palette.get(&zone.net)).copied().unwrap_or_else(|| appearance.color(view, layer));
+        let inactive = dim_inactive && !on && active.is_some();
         let color = match (highlighted, focus) {
             (Some(_), _) if is_highlighted => pcbcraft_chrome::board::copper_emphasis(base, Some(true)).gamma_multiply(0.58),
             (Some(_), _) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), Some(false)),
-            (None, Some(focus)) => pcbcraft_chrome::board::copper_emphasis(base, Some(focus.contains_zone(zone.net))).gamma_multiply(0.32),
-            (None, None) => {
-                pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), (dim_inactive && !on && active.is_some()).then_some(false))
+            (None, Some(focus)) => {
+                let ink = pcbcraft_chrome::board::copper_emphasis(base, inactive.then_some(false));
+                pcbcraft_chrome::board::copper_emphasis(ink, Some(focus.contains_zone(zone.net))).gamma_multiply(0.32)
             }
+            (None, None) => pcbcraft_chrome::board::copper_emphasis(base.gamma_multiply(0.32), inactive.then_some(false)),
         };
-        let dimmed = highlighted.map_or(dim_inactive && !on && active.is_some(), |_| !is_highlighted);
+        let dimmed = highlighted.map_or(inactive, |_| !is_highlighted);
         let warning_ink = pcbcraft_chrome::board::copper_emphasis(egui::Color32::WHITE, dimmed.then_some(false)).gamma_multiply(if is_highlighted {
             0.90
         } else {

@@ -763,6 +763,8 @@ fn net_rows_are_identical_before_and_after_a_fill_completes() {
     assert_eq!(session.snapshot_census(board).unwrap().census, census.census);
 }
 
+/// Teardrops block the whole board: command dispatch and the direct session handler must
+/// both refuse copper, assigned pads and unassigned pads, including the isolated-pad shortcut.
 #[test]
 fn connectivity_selection_refuses_a_board_with_teardrops() {
     use crate::CommandError;

@@ -68,12 +68,14 @@ enum ResolveError {
 }
 
 impl ResolveError {
+    /// Show the original diagnostic for either an invalid target or unavailable connectivity in the editor.
     fn into_message(self) -> String {
         match self {
             Self::Invalid(msg) | Self::Unavailable(msg) => msg,
         }
     }
 
+    /// Report bad targets as invalid parameters and preserve board or connectivity failures as unavailable.
     fn into_command_error(self) -> CommandError {
         match self {
             Self::Invalid(msg) => CommandError::InvalidParams(msg),
@@ -105,6 +107,9 @@ impl BoardView<'_> {
         self.resolve_connectivity_inner(target).map_err(ResolveError::into_message)
     }
 
+    /// Refuse teardrops board-wide, even before returning an unassigned pad alone. Reject unknown
+    /// or ambiguous targets and copper without a unique net; surface failed copper queries as
+    /// unavailable rather than returning a partial selection.
     fn resolve_connectivity_inner(self, target: Target) -> Result<Selection, ResolveError> {
         self.require_no_teardrops().map_err(ResolveError::Unavailable)?;
         let invalid = |msg: &str| ResolveError::Invalid(msg.into());

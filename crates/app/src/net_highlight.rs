@@ -238,11 +238,17 @@ pub(super) fn reveal_board(view: &mut EditorView, board: BoardView<'_>, member: 
         .filter(|track| belongs(&track.id) && !view.board.hidden_layers.contains(&track.layer.to_string()))
         .map(|track| [track.start, track.end]);
     let vias = board.vias().iter().filter(|via| belongs(&via.id)).map(|via| [via.at; 2]);
+    // Test visibility and nearest points along the sweep, not across its endpoint chord.
+    let tolerance = 0.25 * pcbcraft_engine::schematic::GRID_NM as f64 / f64::from(view.camera.unit_step());
     let arcs = board
         .arc_tracks()
         .iter()
         .filter(|arc| belongs(&arc.id) && !view.board.hidden_layers.contains(&arc.layer.to_string()))
-        .map(|arc| [arc.start, arc.end]);
+        .filter_map(|arc| pcbcraft_engine::board::arc::geometry::ArcGeometry::from_track(arc).ok())
+        .flat_map(|arc| {
+            let points = arc.display_points(tolerance);
+            (1..points.len()).map(move |i| [points[i - 1], points[i]])
+        });
     let zones = board
         .zones()
         .iter()

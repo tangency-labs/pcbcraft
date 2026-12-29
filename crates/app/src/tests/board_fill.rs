@@ -92,13 +92,29 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
     }
     assert_eq!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()), previous);
     let layer = view.layers().into_iter().find(|layer| layer.id == zone.layers[0]).unwrap();
-    let ink = pcbcraft_chrome::board::copper_emphasis(app.board_appearance.color(view, &layer), Some(true)).gamma_multiply(0.32);
-    h.run();
-    assert!(
-        h.output().shapes.iter().any(
+    let other = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper && l.id != layer.id).unwrap();
+    let base = app.board_appearance.color(view, &layer);
+    let bright = pcbcraft_chrome::board::copper_emphasis(base, Some(true));
+    let faded = pcbcraft_chrome::board::copper_emphasis(base, Some(false));
+    let dim_focus = pcbcraft_chrome::board::copper_emphasis(faded, Some(true));
+    let key = crate::board_panels::pour_inspector::PourKey { zone: zone.id, layer: layer.id };
+    for (active, dim, inspect, ink) in [
+        (other.id, false, false, bright.gamma_multiply(0.32)),
+        (other.id, true, false, dim_focus.gamma_multiply(0.32)),
+        (other.id, true, true, bright.gamma_multiply(0.58)),
+        (layer.id, true, false, bright.gamma_multiply(0.32)),
+    ] {
+        let board = &mut h.state_mut().views.active.board;
+        board.active_layer = Some(active.to_string());
+        board.set_dim_inactive_layers(dim);
+        board.pour_inspector.set_open(inspect);
+        board.pour_inspector.highlighted = inspect.then_some(key);
+        h.run();
+        assert!(h.output().shapes.iter().any(
             |shape| matches!(&shape.shape, egui::Shape::Mesh(mesh) if !mesh.vertices.is_empty() && mesh.vertices.iter().all(|v| v.color == ink))
-        )
-    );
+        ));
+    }
+    h.state_mut().views.active.board.set_dim_inactive_layers(false);
     h.state_mut().views.active.filters.pads = true;
     h.state_mut().run_window_command(&ctx, "view.select_connectivity", &command(pad.clone())).unwrap();
     h.run();
@@ -132,6 +148,69 @@ fn connectivity_selection_includes_pad_two_tracks_via_and_pour() {
     assert!(crate::board_clipboard::selection(&app.views.active.board, app.session.project().unwrap()).is_empty());
     assert_eq!(app.session.revision(), revision);
     assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// A semicircle's chord crosses the empty center, while its apex is visible without either
+/// endpoint. Follow pans only when needed and chooses the nearby sweep over a distant end.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_follow_reveals_the_arc_not_its_chord() {
+    let mut h = super::board_ratsnest::board(true);
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let project = h.state().session.snapshot().unwrap();
+    let board = project.boards().next().unwrap();
+    let layer =
+        board.layers().into_iter().find(|l| l.side == Some(pcbcraft_engine::board::setup::Side::Front) && l.purpose == LayerPurpose::Copper).unwrap();
+    let footprint = board.footprints().next().unwrap();
+    let pad = footprint.pads.iter().find(|pad| pad.number == "2").unwrap();
+    let start = pad.center;
+    let center = Point { y_nm: start.y_nm - 10_000_000, ..start };
+    let end = Point { y_nm: center.y_nm - 10_000_000, ..center };
+    let apex = Point { x_nm: center.x_nm + 10_000_000, ..center };
+    let arc = json!({"id":uuid::Uuid::from_u128(73),"layer":layer.id,"width_nm":200_000,
+        "start":start,"center":center,"end":end,"direction":"counterclockwise"});
+    let params = json!({"board":board.target.board,"arcs":[arc],"expected_revision":h.state().session.revision()});
+    h.state_mut().run(pcbcraft_engine::board::arc::SET_ARCS, &params);
+    assert_eq!(h.state().message, None);
+    h.run();
+    let app = h.state_mut();
+    let board = app.session.project().unwrap().board_view(board.target).unwrap();
+    let view = &mut app.views.active;
+    let source = view.input(&app.session).unwrap();
+    view.camera.set_zoom(64.0);
+    for (at, should_pan) in [(center, true), (apex, false)] {
+        view.camera.center_on(at);
+        let before = view.camera.center();
+        crate::net_highlight::reveal_board(view, board, pad.net_membership.unwrap(), source, &app.board_appearance);
+        assert_eq!(view.camera.center() != before, should_pan);
+        assert_eq!(view.camera.zoom(), 64.0);
+    }
+    view.camera.center_on(Point { x_nm: center.x_nm + 5_000_000, ..center });
+    crate::net_highlight::reveal_board(view, board, pad.net_membership.unwrap(), source, &app.board_appearance);
+    let [min, max] = view.camera.visible_bounds_nm().unwrap();
+    assert!((min.x_nm..=max.x_nm).contains(&apex.x_nm) && (min.y_nm..=max.y_nm).contains(&apex.y_nm));
+}
+
+/// A new named zone after baseline acceptance supplies a synthetic membership even though
+/// the board has no via assignments or local nets to trigger the intent-only lookup.
+#[test]
+fn connectivity_names_include_a_zone_only_membership() {
+    let mut h = board();
+    let layer = super::board_via_nets::copper_layers(&h)[0].0.clone();
+    let target = super::board_via_nets::named_net(&mut h, "ZONE_ONLY", 0);
+    super::board_via_nets::zone_at_placement(&mut h, &target, &layer);
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert!(board.net_intent_names().is_empty());
+    let copper = board.copper_presentation_with_fill(true, None).unwrap();
+    let names = board.net_membership_names();
+    for zone in board.zones() {
+        let member = copper.zone_membership(zone.net).unwrap();
+        assert!(names.contains(&board.net_membership_name(member).unwrap()));
+    }
+    assert!(names.iter().any(|name| name == "ZONE_ONLY"));
+    assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
 }
 
 /// A zone and an arc can legally share an ID. Neither may win a bare UUID lookup,
