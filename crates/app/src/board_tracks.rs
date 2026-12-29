@@ -441,13 +441,15 @@ impl Draft {
         let shape = (self.points.len(), self.changes.len());
         self.replacements = replacements.clone();
         self.via_moves = via_moves.clone();
-        // A head-only repair adds no new leg. Do not overwrite its policy with the selected
-        // continuation mode if the same boundary is recorded again (e.g. on a retry).
+        // A head-only repair adds no new leg. Combine its prior policy with the current mode so a
+        // repair performed in Walkaround retains the prior shove authority while a stronger shove
+        // mode at the same boundary is not discarded.
+        let current_shove = self.mode.shoves().then_some(self.mode);
         let shove_mode = self
             .displacement_history
             .last()
             .filter(|entry| entry.points == self.points && entry.changes == shape.1)
-            .map_or_else(|| self.mode.shoves().then_some(self.mode), |entry| entry.shove_mode);
+            .map_or(current_shove, |entry| combine_shove_mode(entry.shove_mode, current_shove));
         self.shove_prefix_dirty = None;
         self.displacement_history.retain(|entry| (entry.points.len(), entry.changes) < shape && self.points.starts_with(&entry.points));
         self.displacement_history.push(DisplacementSnapshot {
@@ -1107,10 +1109,30 @@ impl State {
             })
         })
     }
+    /// Re-evaluate adopted displacements when copper dimensions change mid-route so a resized
+    /// shoved prefix is repaired under its retained shove policy rather than submitted stale.
+    fn sync_draft_dimensions(&mut self) {
+        let sizes = (self.width_nm, self.via_diameter_nm, self.via_drill_nm);
+        if let Some(draft) = &mut self.draft {
+            let before_dirty = draft.shove_prefix_dirty;
+            let before_replacements = draft.replacements.clone();
+            let before_via_moves = draft.via_moves.clone();
+            draft.rollback_displacements(sizes);
+            if draft.shove_prefix_dirty != before_dirty
+                || draft.replacements != before_replacements
+                || draft.via_moves != before_via_moves
+            {
+                self.planning.cancel();
+                self.preparation.cancel();
+                self.planning.clear_contacts();
+            }
+        }
+    }
     /// Retain an explicit ribbon width across pickups until board/default-rule replacement.
     pub(super) fn select_width(&mut self, width: i64) {
         self.width_nm = width;
         self.width_override = Some(width);
+        self.sync_draft_dimensions();
     }
     /// The current paired via control explicitly chooses both operands independently of width.
     pub(super) fn select_via(&mut self, diameter: i64, drill: i64) {
@@ -1118,6 +1140,7 @@ impl State {
         self.via_drill_nm = drill;
         self.via_diameter_override = Some(diameter);
         self.via_drill_override = Some(drill);
+        self.sync_draft_dimensions();
     }
     /// Adopt the contacted net's defaults once at route pickup, keeping geometry/rule traversal
     /// outside pointer-motion frames. Explicit dimensions retain priority and must meet hard
@@ -2961,6 +2984,8 @@ pub(super) fn interact(
 
         if finish || action == Some(RouteAction::Finish) {
             if let Some(mut draft) = state.draft.take() {
+                let sizes = (state.width_nm, state.via_diameter_nm, state.via_drill_nm);
+                draft.rollback_displacements(sizes);
                 let held = if finish { finish_remove_loops_modifier } else { routing.remove_loops_modifier.matches(click_modifiers) };
                 let remove_loops_modifier = routing.modifier_loop_removal && held;
                 if draft.shove_prefix_dirty.is_some()
@@ -2972,7 +2997,7 @@ pub(super) fn interact(
                         view.target,
                         head,
                         state.bend(),
-                        (state.width_nm, state.via_diameter_nm, state.via_drill_nm),
+                        sizes,
                         Some(planning::Action::Vertex { finish: true, remove_loops_modifier }),
                     );
                     state.draft = Some(draft);

@@ -2336,6 +2336,51 @@ mod tests {
             assert_eq!(draft.shove_prefix_dirty, None);
             assert!(draft.via_moves.is_empty() && draft.replacements.is_empty());
         }
+
+        // Changing width or via size directly via State::select_width / State::select_via
+        // invalidates adopted displacements without requiring Backspace, and restoring the
+        // original dimensions recovers the snapshot cleanly.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::Shove;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.adopt_displacements(vec![rail.clone()], Vec::new(), narrow);
+        let mut state = State {
+            draft: Some(draft),
+            mode: Mode::Shove,
+            width_nm: narrow.0,
+            via_diameter_nm: narrow.1,
+            via_drill_nm: narrow.2,
+            ..Default::default()
+        };
+        assert!(state.select_mode(Mode::Walkaround));
+        state.select_width(wide.0);
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.shove_prefix_dirty, Some(Mode::Shove));
+        assert!(active.replacements.is_empty());
+        state.select_width(narrow.0);
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.shove_prefix_dirty, None);
+        assert_eq!(active.replacements, vec![rail]);
+
+        // Via-size change invalidates a ShoveVias prefix that has a fixed via.
+        let (_, _, mut draft) = fixture();
+        draft.mode = Mode::ShoveVias;
+        draft.adopt_path(vec![p0, p1], narrow.0, None);
+        draft.changes.push((1, "back".into()));
+        draft.adopt_displacements(Vec::new(), vec![via_move], narrow);
+        let mut state = State {
+            draft: Some(draft),
+            mode: Mode::ShoveVias,
+            width_nm: narrow.0,
+            via_diameter_nm: narrow.1,
+            via_drill_nm: narrow.2,
+            ..Default::default()
+        };
+        assert!(state.select_mode(Mode::Walkaround));
+        state.select_via(big_via.1, big_via.2);
+        let active = state.draft.as_ref().unwrap();
+        assert_eq!(active.shove_prefix_dirty, Some(Mode::ShoveVias));
+        assert!(active.via_moves.is_empty());
     }
 
     /// A repaired boundary keeps the original policy when a later resize invalidates it.
