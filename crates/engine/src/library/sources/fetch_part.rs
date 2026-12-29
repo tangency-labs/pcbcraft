@@ -159,10 +159,8 @@ impl PartPreview {
     /// Name the built-in library switch that controls a bundled catalog source.
     /// The hidden `bundled-starter` compatibility source is toggled with Basic components.
     fn builtin_provider_name(&self, id: &str) -> Option<&str> {
-        if !self.candidate.builtin.contains(id) {
-            return None;
-        }
-        let source_id = if id == crate::library::compatibility::SOURCE { BASIC_COMPONENTS_SOURCE } else { id };
+        let builtin = self.candidate.builtin.get(id)?;
+        let source_id = if id == crate::library::compatibility::SOURCE { BASIC_COMPONENTS_SOURCE } else { builtin.as_str() };
         Some(self.candidate.sources.get(source_id).map(|source| source.name.as_str()).filter(|name| !name.is_empty()).unwrap_or(source_id))
     }
 
