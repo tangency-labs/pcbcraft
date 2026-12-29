@@ -8544,6 +8544,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         params: &[BOARD],
     },
     Command {
+        id: board::idf::EXPORT_IDF,
+        title: "Export IDF",
+        summary: "Generate IDF 3.0 board and library files for mechanical tools, in millimetres from the placement origin: outline with cutouts and thickness, drilled holes, keepouts from footprint rule areas, and each part's placement with side and rotation, outline from its courtyard and height from the courtyard's recorded height band. Parts without a recorded height are listed in findings and left out, never given an invented height. Edits nothing; execute returns both files' names and text.",
+        params: &[BOARD],
+    },
+    Command {
         id: board::fabrication::ipc2581::EXPORT_IPC2581,
         title: "Export IPC-2581",
         summary: "Generate the board as one IPC-2581 revision C XML file: layers, stackup, copper, mask, paste, legend, holes, nets, placements and the bill of materials of Base or one assembly variant. Refused when the Gerber files or the BOM would be. Renamed objects and content the file leaves out are listed in findings. Edits nothing; execute returns the file's name and text.",
@@ -10655,6 +10661,7 @@ impl Session {
             | netlist::EXPORT_BOARD_NETLIST
             | board::specctra::EXPORT_SPECCTRA_DSN
             | board::easyeda_export::EXPORT_EASYEDA_PRO
+            | board::idf::EXPORT_IDF
             | board::fabrication::ipc2581::EXPORT_IPC2581
             | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
             | CHECK_OUTPUT_ORIGINS
@@ -11228,6 +11235,10 @@ impl Session {
         if id == board::easyeda_export::EXPORT_EASYEDA_PRO {
             self.validate_project_command(id, params)?;
             return self.easyeda_pro_report(params);
+        }
+        if id == board::idf::EXPORT_IDF {
+            self.validate_project_command(id, params)?;
+            return self.idf_report(params);
         }
         if id == board::fabrication::ipc2581::EXPORT_IPC2581 {
             self.validate_project_command(id, params)?;
@@ -12295,6 +12306,7 @@ impl Session {
                     | board::fabrication::drawing::EXPORT_FABRICATION_DRAWING
                     | board::specctra::EXPORT_SPECCTRA_DSN
                     | board::easyeda_export::EXPORT_EASYEDA_PRO
+                    | board::idf::EXPORT_IDF
                     | board::fabrication::ipc2581::EXPORT_IPC2581
                     | PREVIEW_REFERENCE_RENAME
                     | PREVIEW_REFERENCE_RENUMBER
@@ -12446,6 +12458,7 @@ impl Session {
                 | netlist::EXPORT_BOARD_NETLIST
                 | board::specctra::EXPORT_SPECCTRA_DSN
                 | board::easyeda_export::EXPORT_EASYEDA_PRO
+                | board::idf::EXPORT_IDF
                 | board::fabrication::ipc2581::EXPORT_IPC2581
                 | board::fabrication::review::connectivity::CHECK_CONNECTIVITY
                 | CHECK_OUTPUT_ORIGINS
@@ -13219,6 +13232,9 @@ impl Session {
             }
             board::easyeda_export::EXPORT_EASYEDA_PRO => {
                 self.easyeda_pro_report(params)?;
+            }
+            board::idf::EXPORT_IDF => {
+                self.idf_report(params)?;
             }
             board::fabrication::ipc2581::EXPORT_IPC2581 => {
                 self.ipc2581_report(params)?;
