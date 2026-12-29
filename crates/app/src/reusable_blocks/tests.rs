@@ -613,7 +613,15 @@ fn block_dialog_issued_cancel_holds_across_deadline_boundary() {
 fn block_dialog_physical_cancel_holds_ready_result() {
     use pcbcraft_engine::clipboard::blocks::CAPTURE;
 
-    for mode in ["escape", "same-frame cancel", "held cancel", "held abort"] {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Mode {
+        Escape,
+        SameFrameCancel,
+        HeldCancel,
+        HeldAbort,
+    }
+
+    for mode in [Mode::Escape, Mode::SameFrameCancel, Mode::HeldCancel, Mode::HeldAbort] {
         let mut h = harness_with_snapshot(colliding_destination_snapshot("Physical cancel"));
         let view = h.state().views.active.id();
         let sheet = h.state().session.project().unwrap().sheet_target();
@@ -637,16 +645,16 @@ fn block_dialog_physical_cancel_holds_ready_result() {
             modifiers: egui::Modifiers::NONE,
         };
         match mode {
-            "escape" => {
+            Mode::Escape => {
                 h.key_press(egui::Key::Escape);
                 release();
             }
-            "same-frame cancel" => {
+            Mode::SameFrameCancel => {
                 let target = ui_handles(&mut h).into_iter().find(|(name, _, _)| name == &cancel_handle).unwrap().2;
                 h.input_mut().events.extend([egui::Event::PointerMoved(target), button(target, true), button(target, false)]);
                 release();
             }
-            "held cancel" | "held abort" => {
+            Mode::HeldCancel | Mode::HeldAbort => {
                 let handles = ui_handles(&mut h);
                 let target = handles.iter().find(|(name, _, _)| name == &cancel_handle).unwrap().2;
                 let inside = handles.iter().find(|(name, _, _)| name == &x_handle).unwrap().2;
@@ -661,51 +669,50 @@ fn block_dialog_physical_cancel_holds_ready_result() {
                     {
                         let ctx = h.ctx.clone();
                         h.state_mut().native_project_tick(&ctx, Duration::ZERO);
-                        assert!(h.state().reusable_block_busy(), "{mode}");
-                        assert_eq!(h.state().session.revision(), revision, "{mode}");
+                        assert!(h.state().reusable_block_busy(), "{mode:?}");
+                        assert_eq!(h.state().session.revision(), revision, "{mode:?}");
                     }
                     h.step();
-                    assert!(matches!(h.state().dialog, Dialog::InsertBlock(_)), "{mode}");
-                    assert!(h.state().reusable_block_busy(), "{mode}");
-                    assert_eq!(h.state().session.revision(), revision, "{mode}");
-                    assert_eq!(h.state().session.inspect()["project"], before, "{mode}");
+                    assert!(matches!(h.state().dialog, Dialog::InsertBlock(_)), "{mode:?}");
+                    assert!(h.state().reusable_block_busy(), "{mode:?}");
+                    assert_eq!(h.state().session.revision(), revision, "{mode:?}");
+                    assert_eq!(h.state().session.inspect()["project"], before, "{mode:?}");
                 }
-                if mode == "held cancel" {
+                if mode == Mode::HeldCancel {
                     h.input_mut().events.push(button(target, false));
                 } else {
                     h.input_mut().events.extend([egui::Event::PointerMoved(inside), button(inside, false)]);
                 }
             }
-            _ => unreachable!(),
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             // eframe retains unpainted root events for the next UI pass.
             let ctx = h.ctx.clone();
             h.state_mut().native_project_tick(&ctx, Duration::ZERO);
-            assert!(h.state().reusable_block_busy(), "{mode}");
-            assert_eq!(h.state().session.revision(), revision, "{mode}");
+            assert!(h.state().reusable_block_busy(), "{mode:?}");
+            assert_eq!(h.state().session.revision(), revision, "{mode:?}");
         }
         h.step();
-        if mode == "held abort" {
+        if mode == Mode::HeldAbort {
             // Releasing off Cancel inside the dialog holds the release frame and requests repaint,
             // then publishes on the follow-up frame without getting stuck.
-            assert!(matches!(h.state().dialog, Dialog::InsertBlock(_)), "{mode}");
-            assert!(h.state().reusable_block_busy(), "{mode}");
-            assert_eq!(h.state().session.revision(), revision, "{mode}");
-            assert!(h.ctx.has_requested_repaint(), "{mode}");
+            assert!(matches!(h.state().dialog, Dialog::InsertBlock(_)), "{mode:?}");
+            assert!(h.state().reusable_block_busy(), "{mode:?}");
+            assert_eq!(h.state().session.revision(), revision, "{mode:?}");
+            assert!(h.ctx.has_requested_repaint(), "{mode:?}");
             h.step();
-            assert!(matches!(h.state().dialog, Dialog::None), "{mode}");
-            assert!(!h.state().reusable_block_busy(), "{mode}");
-            assert!(h.state().session.revision() > revision, "{mode}");
+            assert!(matches!(h.state().dialog, Dialog::None), "{mode:?}");
+            assert!(!h.state().reusable_block_busy(), "{mode:?}");
+            assert!(h.state().session.revision() > revision, "{mode:?}");
             assert_eq!(h.state().session.project().unwrap().sheet_symbols().len(), 1);
             h.state_mut().session.apply("edit.undo", &Value::Null).unwrap();
         } else {
-            assert!(matches!(h.state().dialog, Dialog::None), "{mode}");
-            assert!(!h.state().reusable_block_busy(), "{mode}");
-            assert_eq!(h.state().session.revision(), revision, "{mode}");
+            assert!(matches!(h.state().dialog, Dialog::None), "{mode:?}");
+            assert!(!h.state().reusable_block_busy(), "{mode:?}");
+            assert_eq!(h.state().session.revision(), revision, "{mode:?}");
         }
-        assert_eq!(h.state().session.inspect()["project"], before, "{mode}");
+        assert_eq!(h.state().session.inspect()["project"], before, "{mode:?}");
     }
 }
 
