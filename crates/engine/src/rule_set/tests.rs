@@ -1611,11 +1611,9 @@ fn csv_import_refuses_bad_files_unresolved_references_and_read_only_writes() {
     // Unresolved missing net, retired net, and unknown class are flagged in preview and refused.
     let missing_net = Uuid::from_u128(0x9999);
     let missing_class = Uuid::from_u128(0x8888);
-    for (bad_net, bad_class, expected_field, expected_ref) in [
-        (missing_net, power, "net", missing_net),
-        (retired_net, power, "net", retired_net),
-        (active_net, missing_class, "class", missing_class),
-    ] {
+    for (bad_net, bad_class, expected_field, expected_ref) in
+        [(missing_net, power, "net", missing_net), (retired_net, power, "net", retired_net), (active_net, missing_class, "class", missing_class)]
+    {
         let mut doc = RuleCsvDocument::decode(exported.as_bytes()).unwrap();
         doc.class_memberships = Some(vec![ClassMembership { net: bad_net, class: bad_class }]);
         let csv = doc.encode().unwrap();
