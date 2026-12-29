@@ -27,7 +27,7 @@
 - a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
-- mirror a multi-item selection (symbols, wires and net labels) as one undoable edit about the
+- mirror a multi-item selection (symbols, wires, net labels, buses and bus entries) as one undoable edit about the
   selection center, snapped so pins stay on the grid.
 - Independently drag reference/value/custom text with per-unit visibility, name display, physical
   size/alignment/rotation, offsets and automatic-layout reset.
@@ -38,6 +38,8 @@
 - Bus wires and 45° bus entries (Connect → Bus and Bus entry), drawn on the grid, moved, turned
   and deleted through shared GUI/MCP commands, exported to PDF and imported from KiCad. A bus
   joins no net; inspection and ERC report entries whose wire names no single member of the bus.
+  Buses and entries are part of the shared selection, so Select All, boxes, group Move, Mirror,
+  Delete, Copy/Cut/Paste and Move to New Sheet take them along with wires and labels.
   See [bus wires and entries](../schematic/net-labels.md#bus-wires-and-entries).
 - Free text notes on sheets (Capture → Text or T): one line in the symbol stroke font with height,
   quarter-turn rotation and alignment, edited in Properties, moved, rotated, mirrored, deleted,
@@ -63,6 +65,9 @@
   short wire and a local, global or hierarchical label to many pins of one symbol in one undo step.
   Connected, no-connect and blocked pins are left alone and names that join nets are listed. See
   [label pins](../schematic/label-pins.md).
+- **Swap Unit…** in the symbol's context menu and `schematic.swap_units` exchange two units of one
+  component that its symbol declares equivalent, with a preview of the pins and pads that change,
+  in one undo step. Drawings and wires stay in place. See [swap units](../schematic/swap-units.md).
 - `schematic.place_fields` (MCP) moves reference and value text that covers parts, pins, wires,
   labels or other text to a clear spot around its symbol in one undo step, and reports text with no
   clear spot; `dry_run` previews it. See [place symbol fields](../schematic/place-fields.md).
@@ -166,7 +171,7 @@
 
 ### Remaining scope
 
-- Manual unit swapping is not included.
+- Units do not move between two components by hand.
 
 ## Schematic annotation
 
@@ -236,11 +241,16 @@ hover/start is suppressed throughout their magnetic target area. The on-demand E
 without a parent placement. It also warns once per wired or named net with input pins but no
 [driving pin](../automation/board-commands.md#electrical-rules-check), and checks pairs of physical driver types
 against the [default conflict table](../schematic/erc-pin-conflict-table.md), reporting
-one warning or error per conflicting net. Use **Show** to navigate to a receiver
-or a conflicting driver. The `pin_conflict` rule also reports each conflicting type
+one warning or error per conflicting net. It also warns once per wired or named net with an
+open-collector or open-emitter pin that lacks a push-pull driver, rail connection or recognised
+two-pin pull resistor (a bundled resistor or a two-pin passive symbol with a resistor simulation
+model; arrays, other custom symbols, rail polarity and do-not-populate are not checked).
+Use **Show** to navigate to a receiver, conflicting driver or open pin. The `pin_conflict` rule also reports each conflicting type
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
+The read-only [power tree](../schematic/power-tree.md) (**Analyze → Power Tree**, `schematic.power_tree`)
+follows supplies through converters to loads and shows voltage rating findings beside the parts.
 Independent parent sheet-pin mismatch checks, missing power drivers,
 boundary direction checks, duplicate child sheet-name checks, project storage, GUI grid editing
 and incremental scheduling remain follow-up work (#47/#245/#243).

@@ -228,6 +228,20 @@ pub fn bounded_button(ui: &mut Ui, id: impl egui::AsIdSalt, label: &str, width: 
     .inner
 }
 
+/// Lay out a dialog footer's actions from the right edge. Add the primary action first, then the
+/// one that dismisses the dialog, so every dialog ends in the same order.
+pub fn footer_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add).inner
+}
+
+/// One action in a [`footer_row`] with a stable automation `handle`. A disabled action stays
+/// visible and cannot be clicked.
+pub fn footer_action(ui: &mut Ui, enabled: bool, label: &str, primary: bool, handle: impl Into<String>) -> Response {
+    let response = ui.add_enabled(enabled, action(label, primary));
+    crate::automation::publish(ui, &response, handle);
+    response
+}
+
 /// Supply a shared action for sized/enabled layouts, retaining their minimum control height.
 pub fn action(label: &str, primary: bool) -> impl Widget + '_ {
     move |ui: &mut Ui| {
@@ -508,6 +522,18 @@ impl Choice {
     pub fn width(mut self, width: f32) -> Self {
         self.width = Some(width.max(0.0));
         self
+    }
+
+    /// Fit the trigger and its popup to the selected text and the widest of `rows`, so choosing
+    /// another row does not resize the menu. The available width still bounds it; text that needs
+    /// more is truncated, so give it in hover text too.
+    pub fn fit<'a>(self, ui: &Ui, rows: impl IntoIterator<Item = &'a str>) -> Self {
+        let spacing = ui.spacing();
+        let frame = 2.0 * (spacing.button_padding.x + spacing.icon_spacing) + spacing.icon_width;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::PLACEHOLDER).size().x;
+        let widest = rows.into_iter().map(width).fold(width(&self.selected), f32::max);
+        self.width(widest.ceil() + frame)
     }
 
     /// Draw shared dropdown chrome and run the host's rows only while its popup is open.

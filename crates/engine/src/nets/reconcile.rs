@@ -321,14 +321,15 @@ impl Project {
     /// Validate a unit transfer's exact electrical continuation, including connected appearances
     /// of shared pins. Unlike an ordinary wire edit, a transfer may replace every anchor of a
     /// net; identity follows the verified endpoint correspondence, not the old owner number.
-    pub(crate) fn rekey_nets(&mut self, before: &Project, pins: &BTreeMap<Terminal, Terminal>) -> Result<(), CommandError> {
+    /// `action` starts a refusal, such as "Package completion".
+    pub(crate) fn rekey_nets(&mut self, before: &Project, pins: &BTreeMap<Terminal, Terminal>, action: &str) -> Result<(), CommandError> {
         let old = Graph::build(before).map_err(CommandError::InvalidParams)?;
         let new = Graph::build(self).map_err(CommandError::InvalidParams)?;
         let remap = |endpoint| match endpoint {
             WireEndpoint::Terminal(pin) => WireEndpoint::Terminal(pins.get(&pin).copied().unwrap_or(pin)),
             _ => endpoint,
         };
-        let changed = || CommandError::InvalidParams("Completing these packages would change connectivity, including shared terminals.".into());
+        let changed = || CommandError::InvalidParams(format!("{action} would change connectivity, including shared terminals."));
         if old.endpoints.len() != new.endpoints.len() || old.networks.len() != new.networks.len() {
             return Err(changed());
         }
@@ -363,7 +364,7 @@ impl Project {
             .filter_map(|record| old.network(&record.primary))
             .collect();
         if old.networks.iter().enumerate().any(|(index, network)| network.meaningful() && !numbered.contains(&index)) {
-            return Err(CommandError::InvalidParams("Package completion requires persisted net identities and numbers.".into()));
+            return Err(CommandError::InvalidParams(format!("{action} requires persisted net identities and numbers.")));
         }
         for record in Arc::make_mut(&mut registry.records) {
             if matches!(record.state, State::Active {}) {

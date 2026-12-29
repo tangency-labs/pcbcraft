@@ -2029,7 +2029,9 @@ fn via_track_board<'a>() -> (Harness<'a, PcbApp>, Uuid, Uuid, Point, Point) {
 /// Run frames until the released copper edit publishes or is refused, and return whether the
 /// release handed a new edit to copper preparation. A small board's job can start and finish
 /// within one frame, so the view's request count is compared rather than its busy state.
-fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
+/// Step until publication or refusal, panicking after 30 seconds. Return whether the
+/// release started another copper request while settling.
+pub(super) fn settle_copper_release(h: &mut Harness<'_, PcbApp>, revision: u64) -> bool {
     let requests = h.state().views.active.board.tracks.copper_requests();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
@@ -3671,7 +3673,9 @@ fn drc_finding_selects_and_frames_its_objects_in_the_owning_view_only() {
     assert!(footprints.iter().all(|(_, at)| !camera_shows(&h.state().views.active.camera, *at)), "start away from the finding");
     let peer_camera = |h: &Harness<'_, PcbApp>| {
         let camera = &h.state().views.view(peer).unwrap().camera;
-        (camera.center(), camera.zoom())
+        // Where the origin is drawn, not `center()`: that follows the clear area beside the cards,
+        // which changes with the height of the Properties card while the camera stays put.
+        (camera.screen(Point { x_nm: 0, y_nm: 0 }, egui::Rect::ZERO), camera.zoom())
     };
     let peer_before = peer_camera(&h);
     let state = |h: &Harness<'_, PcbApp>| {
@@ -3785,7 +3789,10 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, project.symbols().iter().map(|symbol| symbol.id()).collect());
     assert_eq!(app.views.active.board.selection, project.board_view(board).unwrap().footprint_ids().collect());
     assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
-    h.get_all_by_label_contains("No outline · The board has no closed Board Outline").next().unwrap().click();
+    let outline = "No outline · The board has no closed Board Outline";
+    h.get_all_by_label_contains(outline).next().unwrap().scroll_to_me();
+    h.run();
+    h.get_all_by_label_contains(outline).next().unwrap().click();
     h.run();
     let app = h.state();
     assert!(app.views.board_highlight_for(pcb, &app.session).is_empty());
@@ -6457,6 +6464,34 @@ fn properties_summarize_the_board_when_nothing_is_selected() {
     h.state_mut().run(pcbcraft_engine::ADD_TRACKS, &json!({"layer":top,"width_nm":250_000,"points":path,"expected_revision":revision}));
     h.run();
     assert!(in_row(&h, "Unrouted", "0"), "the next frame uses the new connectivity revision");
+}
+
+/// The PCB canvas heading names the board and leaves the footprint count to Properties, which
+/// shows it beside the canvas. A schematic heading keeps its sheet position.
+#[test]
+fn board_heading_leaves_the_footprint_count_to_properties() {
+    let mut h = routable();
+    h.run();
+    let painted = |h: &Harness<'_, PcbApp>| -> Vec<String> {
+        h.output().shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(t.galley.text().to_owned()) } else { None }).collect()
+    };
+    let path = h.state().views.active.sheet_path(&h.state().session).unwrap();
+    let texts = painted(&h);
+    assert!(texts.contains(&path), "the board path stays in the heading: {texts:?}");
+    let count = h.query_all_by_label("Footprints").any(|label| {
+        let row = label.rect();
+        h.query_all_by_label("2").any(|value| (value.rect().center().y - row.center().y).abs() < 2. && value.rect().left() > row.right())
+    });
+    assert!(count, "Properties shows the footprint count");
+    assert!(!texts.iter().any(|text| text.ends_with("footprints")), "the heading doesn't repeat the count: {texts:?}");
+    let view = h.state().views.active.id();
+    {
+        let app = h.state_mut();
+        app.views.switch_workspace(view, crate::editor_view::Workspace::Schematic, &app.session);
+    }
+    h.run();
+    let texts = painted(&h);
+    assert!(texts.iter().any(|text| text == "1 / 1"), "a schematic heading keeps the sheet position: {texts:?}");
 }
 
 /// Independent track and via filters apply to clicking, marquee and connected selection.
@@ -9538,7 +9573,13 @@ fn place_next_section_handles_single_section_refusals_and_keeps_left_click_uncha
 #[test]
 fn place_next_section_shortcut_is_listed_and_context_menu_works() {
     let mut h = routable();
-    let listed = crate::preferences::supplementary_shortcut_rows(&h.ctx, crate::Navigation::default(), &h.state().keymap, "Board");
+    let listed = crate::preferences::supplementary_shortcut_rows(
+        &h.ctx,
+        crate::Navigation::default(),
+        h.state().preferences.routing,
+        &h.state().keymap,
+        "Board",
+    );
     assert!(
         listed.iter().any(|(action, keys)| *action == "Place next section" && keys == "Shift+Click"),
         "expected Place next section (Shift+Click) in the Board shortcut rows"
