@@ -7,6 +7,7 @@ use crate::{
 use serde_json::Value;
 use std::sync::Arc;
 
+pub mod array;
 pub mod circle;
 
 /// Align or distribute the addressed footprints by their bounds or at a set pitch, in one undo step.
@@ -586,6 +587,7 @@ impl Session {
     /// the placement is locked or moved pads or tracks would join two nets. Mapping, component identity and schematic
     /// geometry are retained; unchanged input creates no history. Returns the tracks whose ends
     /// followed the pads, empty when nothing moved or no track end sat on a moved pad.
+    /// With `drag_tracks: false` no track follows; copper stays as drawn, also circular tracks.
     /// `dry_run: true` plans and refuses the same way but publishes nothing.
     pub(crate) fn set_footprint_transform(&mut self, params: &Value) -> Result<DraggedTracks, CommandError> {
         let planned = self.transformed_footprint(params)?;
@@ -629,9 +631,24 @@ impl Session {
         Arc::make_mut(&mut next.board).footprints[index] = footprint;
         let followers = super::relations::follow(project, &mut next, &std::collections::BTreeSet::from([current.id]))?;
         let moved = std::iter::once(current.id).chain(followers).map(|id| format!("footprint-{id}")).collect();
-        let dragged = super::track::carry_copper(project, &mut next, &moved)?;
+        let dragged =
+            if leaves_tracks(params) { super::track::leave_copper(&next, &moved)? } else { super::track::carry_copper(project, &mut next, &moved)? };
         Ok(PlannedMove { next: Some(next), moved, poses: vec![current.id], dragged })
     }
+
+    /// The `detached_tracks` report of a `planned` move that leaves tracks in place: the track ends
+    /// that lose a moved pad. Empty for a move that changes nothing.
+    pub(crate) fn detached_tracks(&self, planned: &PlannedMove) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.board_target().ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let view = |project| Project::board_view(project, target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()));
+        Ok(super::track::detached_report(view(project)?, view(planned.next.as_ref().unwrap_or(project))?, &planned.moved))
+    }
+}
+
+/// Whether a footprint transform leaves attached tracks in place (`drag_tracks: false`).
+pub(crate) fn leaves_tracks(params: &Value) -> bool {
+    params["drag_tracks"].as_bool() == Some(false)
 }
 
 #[cfg(test)]

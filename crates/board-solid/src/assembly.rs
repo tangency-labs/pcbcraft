@@ -34,6 +34,9 @@ pub struct Binding {
 pub struct PlacedComponent {
     /// The footprint's ID.
     pub footprint: String,
+    /// The occurrence's name in the assembly: the footprint's reference designator (see
+    /// [`occurrence_names`]).
+    pub name: String,
     /// The model placed (index into the models given to [`BoardAssembly::build`]).
     pub model: usize,
     /// The model's pose in the board/1 frame.
@@ -43,6 +46,8 @@ pub struct PlacedComponent {
 /// Why an assembly was not made.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AssemblyError {
+    /// The board has no Board Outline drawing, so there is no board solid to export.
+    NoOutline,
     /// Board Setup declares no finished thickness. Bottom parts sit on the bottom surface, so no
     /// nominal value stands in for it.
     NoFinishedThickness,
@@ -50,16 +55,24 @@ pub enum AssemblyError {
     UnknownFootprint(String),
     /// A binding names a model that was not supplied.
     UnknownModel { footprint: String, model: usize },
+    /// A model selected for export differs from its pinned record.
+    ModelIntegrity(String),
+    /// Requested copper cannot be represented completely.
+    Copper(String),
     /// The board solid or the STEP writer refused.
     Geometry(GeometryError),
 }
 
 impl fmt::Display for AssemblyError {
+    /// Explain missing board data or bindings, label model and copper failures, and pass through geometry errors.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoOutline => f.write_str("the board has no outline; draw a closed Board Outline before exporting the assembly"),
             Self::NoFinishedThickness => f.write_str("declare the finished board thickness in Board Setup before exporting the assembly"),
             Self::UnknownFootprint(id) => write!(f, "a model is bound to {id}, which is not on the board"),
             Self::UnknownModel { footprint, model } => write!(f, "{footprint} is bound to model {model}, which was not supplied"),
+            Self::ModelIntegrity(reason) => write!(f, "STEP model integrity check failed: {reason}"),
+            Self::Copper(reason) => write!(f, "cannot export STEP copper: {reason}"),
             Self::Geometry(e) => fmt::Display::fmt(e, f),
         }
     }
@@ -84,7 +97,7 @@ pub struct BoardAssembly {
     pub components: Vec<PlacedComponent>,
     /// The placed footprints without a binding, in board order. They get no body.
     pub unbound: Vec<String>,
-    /// The AP242 STEP assembly: the board at the identity, then each component at its pose.
+    /// The AP242 STEP assembly, with poses relative to the selected origin.
     pub step: Vec<u8>,
 }
 
@@ -97,14 +110,74 @@ impl BoardAssembly {
     ///
     /// # Errors
     ///
+    /// [`AssemblyError::NoOutline`] for a board without a Board Outline drawing;
     /// [`AssemblyError::NoFinishedThickness`] without a declared finished thickness; a binding to
     /// a footprint the board does not have or to a model not supplied; and the refusals of the
     /// board solid and [`write_step_assembly`].
     pub fn build(board: BoardView<'_>, name: &str, models: &[&Body], bindings: &BTreeMap<String, Binding>) -> Result<Self, AssemblyError> {
-        let Some(thickness_nm) = board.setup().and_then(|setup| setup.stackup().finished_thickness_nm) else {
-            return Err(AssemblyError::NoFinishedThickness);
+        let parts: Vec<AssemblyPart<'_>> = models.iter().map(|body| AssemblyPart { name: body.name(), bodies: std::slice::from_ref(body) }).collect();
+        Self::build_parts(board, name, &parts, bindings, &[])
+    }
+
+    /// [`Self::build`] with models of any number of bodies, each written as one part under its
+    /// own name, and `fixed` parts (copper, say) placed once each in the board frame after the
+    /// board. Bindings index `models`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::build`], and the writer's refusal of a `fixed` part.
+    pub fn build_parts(
+        board: BoardView<'_>,
+        name: &str,
+        models: &[AssemblyPart<'_>],
+        bindings: &BTreeMap<String, Binding>,
+        fixed: &[AssemblyPart<'_>],
+    ) -> Result<Self, AssemblyError> {
+        Self::build_parts_at(board, name, models, bindings, fixed, [0; 3])
+    }
+
+    /// Like [`Self::build_parts`], relative to a point in board/1 coordinates (nm).
+    /// Translate occurrences, not part geometry: the drilled substrate, fixed layers and
+    /// aligned components all move together without changing their orientation.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Self::build_parts`], or if a relative position overflows.
+    pub fn build_parts_at(
+        board: BoardView<'_>,
+        name: &str,
+        models: &[AssemblyPart<'_>],
+        bindings: &BTreeMap<String, Binding>,
+        fixed: &[AssemblyPart<'_>],
+        origin_nm: [i64; 3],
+    ) -> Result<Self, AssemblyError> {
+        Self::build_parts_checked(board, name, models, bindings, fixed, origin_nm, || Ok(()))
+    }
+
+    /// As [`Self::build_parts_at`], with a cancellation checkpoint after building the board.
+    ///
+    /// # Errors
+    /// Propagates assembly errors or the checkpoint error without starting the STEP writer.
+    pub fn build_parts_checked<E: From<AssemblyError>>(
+        board: BoardView<'_>,
+        name: &str,
+        models: &[AssemblyPart<'_>],
+        bindings: &BTreeMap<String, Binding>,
+        fixed: &[AssemblyPart<'_>],
+        origin_nm: [i64; 3],
+        before_write: impl FnOnce() -> Result<(), E>,
+    ) -> Result<Self, E> {
+        let thickness_nm = exportable_thickness(board)?;
+        let relative = |mut pose: Transform| -> Result<Transform, AssemblyError> {
+            for (value, origin) in pose.translation_nm.iter_mut().zip(origin_nm) {
+                *value = value
+                    .checked_sub(origin)
+                    .ok_or_else(|| GeometryError::new(pcbcraft_geometry::ErrorCode::InvalidParams, "STEP export origin is out of range"))?;
+            }
+            Ok(pose)
         };
-        let mut components = Vec::new();
+        let substrate = relative(Transform::IDENTITY)?;
+        let mut placed = Vec::new();
         let mut unbound = Vec::new();
         for footprint in board.footprints() {
             let Some(binding) = bindings.get(&footprint.id) else {
@@ -112,36 +185,87 @@ impl BoardAssembly {
                 continue;
             };
             if binding.model >= models.len() {
-                return Err(AssemblyError::UnknownModel { footprint: footprint.id, model: binding.model });
+                return Err(AssemblyError::UnknownModel { footprint: footprint.id, model: binding.model }.into());
             }
             let transform = component_pose(footprint.position, footprint.rotation, footprint.bottom, thickness_nm, &binding.alignment);
-            components.push(PlacedComponent { footprint: footprint.id, model: binding.model, transform });
+            placed.push((footprint.id, footprint.reference.into_owned(), binding.model, relative(transform)?));
         }
-        if let Some(id) = bindings.keys().find(|id| !components.iter().any(|c| &c.footprint == *id)) {
-            return Err(AssemblyError::UnknownFootprint(id.clone()));
+        if let Some(id) = bindings.keys().find(|id| !placed.iter().any(|(footprint, ..)| footprint == *id)) {
+            return Err(AssemblyError::UnknownFootprint(id.clone()).into());
         }
+        let names = occurrence_names(
+            placed.iter().map(|(footprint, reference, ..)| (footprint.as_str(), reference.as_str())),
+            fixed.iter().map(|part| part.name),
+        );
+        let components: Vec<_> = placed
+            .into_iter()
+            .zip(names)
+            .map(|((footprint, _, model, transform), name)| PlacedComponent { footprint, name, model, transform })
+            .collect();
 
-        let solid = BoardSolid::build(board)?;
+        let solid = BoardSolid::build(board).map_err(AssemblyError::from)?;
         let board_bodies = [&solid.body];
         // Only pass bound models to the STEP writer, in caller order. Keep caller indices in
-        // `components`, and remap only the STEP occurrences (whose part 0 is the board).
+        // `components`, and remap only the STEP occurrences (whose part 0 is the board and whose
+        // fixed parts follow it).
         let mut part_indices: BTreeMap<_, _> = components.iter().map(|c| (c.model, 0)).collect();
-        let model_bodies: Vec<[&Body; 1]> = part_indices
-            .iter_mut()
-            .enumerate()
-            .map(|(i, (&model, part))| {
-                *part = i + 1;
-                [models[model]]
-            })
-            .collect();
         let mut parts = vec![AssemblyPart { name: BOARD_NAME, bodies: &board_bodies }];
-        parts.extend(model_bodies.iter().map(|bodies| AssemblyPart { name: bodies[0].name(), bodies }));
-        let names: Vec<String> = components.iter().map(|c| format!("component:{}", c.footprint)).collect();
-        let mut occurrences = vec![Occurrence { part: 0, name: BOARD_NAME, transform: Transform::IDENTITY }];
-        occurrences.extend(components.iter().zip(&names).map(|(c, name)| Occurrence { part: part_indices[&c.model], name, transform: c.transform }));
-        let step = write_step_assembly(name, &parts, &occurrences)?;
+        parts.extend_from_slice(fixed);
+        for (&model, part) in &mut part_indices {
+            *part = parts.len();
+            parts.push(models[model]);
+        }
+        let mut occurrences = vec![Occurrence { part: 0, name: BOARD_NAME, transform: substrate }];
+        occurrences.extend(fixed.iter().enumerate().map(|(i, part)| Occurrence { part: i + 1, name: part.name, transform: substrate }));
+        occurrences.extend(components.iter().map(|c| Occurrence { part: part_indices[&c.model], name: &c.name, transform: c.transform }));
+        before_write()?;
+        let step = write_step_assembly(name, &parts, &occurrences).map_err(AssemblyError::from)?;
         Ok(Self { target: solid.target, thickness_nm, components, unbound, step })
     }
+}
+
+/// The finished thickness of a board that can be exported as an assembly, checked before any
+/// model is read: the board must have a Board Outline drawing and a declared finished thickness.
+///
+/// # Errors
+///
+/// [`AssemblyError::NoOutline`], then [`AssemblyError::NoFinishedThickness`].
+pub fn exportable_thickness(board: BoardView<'_>) -> Result<i64, AssemblyError> {
+    if board.profile_drawings().is_ok_and(|drawings| drawings.is_empty()) {
+        return Err(AssemblyError::NoOutline);
+    }
+    board.setup().and_then(|setup| setup.stackup().finished_thickness_nm).ok_or(AssemblyError::NoFinishedThickness)
+}
+
+/// The occurrence name of each `(footprint ID, reference designator)`, in the order given: the
+/// reference designator itself unless shared or reserved for [`BOARD_NAME`] or a fixed part.
+/// Those references get the footprint ID in parentheses (`R? (footprint-12)`); an empty one
+/// becomes the footprint ID. Generated labels skip reserved names, references and earlier labels.
+pub fn occurrence_names<'a, 'b>(footprints: impl IntoIterator<Item = (&'a str, &'a str)>, fixed: impl IntoIterator<Item = &'b str>) -> Vec<String> {
+    let footprints: Vec<_> = footprints.into_iter().collect();
+    let mut uses = BTreeMap::<&str, usize>::new();
+    for (_, reference) in &footprints {
+        *uses.entry(reference.trim()).or_default() += 1;
+    }
+    let reserved: std::collections::BTreeSet<_> = std::iter::once(BOARD_NAME).chain(fixed).collect();
+    let mut taken: std::collections::BTreeSet<_> = uses.keys().chain(&reserved).map(|name| (*name).to_owned()).collect();
+    footprints
+        .iter()
+        .map(|(footprint, reference)| {
+            let base = match reference.trim() {
+                "" => (*footprint).to_owned(),
+                name if uses[name] > 1 || reserved.contains(name) => format!("{name} ({footprint})"),
+                name => return name.to_owned(),
+            };
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while !taken.insert(candidate.clone()) {
+                candidate = format!("{base} ({suffix})");
+                suffix += 1;
+            }
+            candidate
+        })
+        .collect()
 }
 
 /// The pose of a model in the board/1 frame for a footprint at board `position`, turned
@@ -176,7 +300,7 @@ pub fn component_pose(position: Point, rotation: u16, bottom: bool, thickness_nm
 
 /// `outer · inner`: `inner` first, then `outer`. The translation is rounded once to the nearest
 /// nanometre.
-fn compose(outer: &Transform, inner: &Transform) -> Transform {
+pub fn compose(outer: &Transform, inner: &Transform) -> Transform {
     let apply = |v: [f64; 3]| -> [f64; 3] {
         let [x, y, z] = outer.axes;
         [0, 1, 2].map(|i| v[0] * x[i] + v[1] * y[i] + v[2] * z[i])

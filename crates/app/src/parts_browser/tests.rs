@@ -7,6 +7,9 @@ use egui::{Key, Modifiers};
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
+#[cfg(not(target_arch = "wasm32"))]
+mod catalog_query;
+
 /// Open the real chooser in explicit one-shot mode for independent catalog interaction cases.
 fn editor(width: f32) -> egui_kittest::Harness<'static, PcbApp> {
     let mut app = PcbApp::default();
