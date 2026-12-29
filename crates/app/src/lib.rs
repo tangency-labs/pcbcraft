@@ -3087,7 +3087,8 @@ impl PcbApp {
                         && self.views.active.schematic.tool.is_none()
                         && (self.views.active.schematic.selection.len() > 1
                             || self.views.active.schematic.selection.single_wire().is_some()
-                            || self.views.active.schematic.selection.single_graphic().is_some())
+                            || self.views.active.schematic.selection.single_graphic().is_some()
+                            || self.views.active.schematic.selected_bus().is_some())
                     {
                         moving = false;
                         let rect = ui.available_rect_before_wrap();
