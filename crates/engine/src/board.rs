@@ -55,6 +55,7 @@ std::thread_local! {
     static PLACEMENT_LOOKUP_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PLACEMENT_GEOMETRY_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+pub mod easyeda_export;
 pub mod mass;
 pub mod matching_groups;
 pub mod matching_objects;
@@ -70,9 +71,11 @@ pub mod pad_groups;
 pub mod pad_process;
 pub mod padstack;
 mod pair_index;
+pub mod panel;
 pub mod placement_forces;
 pub mod placement_report;
 pub mod plane_zone;
+pub(crate) mod plot;
 pub mod post_machining;
 pub mod power;
 pub mod preroute;
@@ -100,6 +103,7 @@ pub mod spacing_tables;
 pub mod specctra;
 pub mod statistics;
 pub mod stitch;
+pub mod swap_proposal;
 pub mod teardrop;
 pub mod test_point_report;
 pub mod test_points;

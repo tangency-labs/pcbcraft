@@ -55,7 +55,12 @@ pub(super) async fn walk(
 /// Select a read-only solver for inputs already validated by the caller.
 async fn run(query: &ClearanceQuery, request: &Request, budget: usize, progress: Arc<AtomicUsize>) -> Result<Plan, CommandError> {
     match request.mode {
-        Mode::Walkaround | Mode::Highlight => walk(query.into(), request, budget, progress).await,
+        Mode::Walkaround | Mode::Highlight => {
+            if let Some(plan) = fixed_via_gate(query.into(), request, budget, progress.clone(), &|_| false).await? {
+                return Ok(plan);
+            }
+            walk(query.into(), request, budget, progress).await
+        }
         Mode::Shove | Mode::ShoveVias => shove::run(query, request, budget, progress).await,
     }
 }
@@ -69,6 +74,9 @@ async fn follow(
     budget: usize,
     progress: Arc<AtomicUsize>,
 ) -> Result<Plan, CommandError> {
+    if let Some(plan) = fixed_via_gate(query, request, budget, progress.clone(), &|_| false).await? {
+        return Ok(plan);
+    }
     let mut walker = walkaround::Walker::new(query, request, budget, progress)?;
     let result = walker.follow(request, guide).await;
     match result {
@@ -82,6 +90,33 @@ async fn follow(
             Ok(plan)
         }
         Err(walkaround::Stop::Exhausted) => Ok(settled(vec![request.head], Outcome::Incomplete, walker.probes())),
+        Err(walkaround::Stop::Failed(error)) => Err(error),
+    }
+}
+
+/// Every mode and trace first refuses a gesture via that breaks clearance, naming what it
+/// meets, so no mode places such a via and none blames a later leg for it. The shove modes
+/// pass the copper they may displace as `may_move`, so the gate leaves it to them. `None` when
+/// the request has no fixed via or every one is legal; an exhausted budget gives an incomplete
+/// plan.
+///
+/// # Errors
+///
+/// Fails when the head cannot be captured or the query fails.
+pub(super) async fn fixed_via_gate(
+    query: crate::board::clearance::RouteObstacles<'_>,
+    request: &Request,
+    budget: usize,
+    progress: Arc<AtomicUsize>,
+    may_move: &(dyn Fn(usize) -> bool + Sync),
+) -> Result<Option<Plan>, CommandError> {
+    if !request.fixed.iter().any(|piece| matches!(piece, FixedCopper::Via { .. })) {
+        return Ok(None);
+    }
+    let mut walker = walkaround::Walker::new(query, request, budget, progress)?;
+    match walker.fixed_via_blocked(request, may_move).await {
+        Ok(plan) => Ok(plan),
+        Err(walkaround::Stop::Exhausted) => Ok(Some(settled(vec![request.head], Outcome::Incomplete, walker.probes()))),
         Err(walkaround::Stop::Failed(error)) => Err(error),
     }
 }
@@ -132,7 +167,7 @@ fn drain(
     progress: &AtomicUsize,
     cancel: &dyn Fn() -> bool,
 ) -> Result<Plan, CommandError> {
-    let mut future = Box::pin(future);
+    let mut future = std::pin::pin!(future);
     let mut cx = Context::from_waker(Waker::noop());
     loop {
         if cancel() {
@@ -162,10 +197,17 @@ impl Search {
     }
     /// Own the drag input across cooperative steps. Cursor drags also check
     /// that their motion did not pass across a stationary trace.
-    pub(in crate::board) fn drag(query: Arc<ClearanceQuery>, ends: Vec<crate::board::track::Ends>, mode: Mode, cursor_drag: bool) -> Self {
+    pub(in crate::board) fn drag(
+        query: Arc<ClearanceQuery>,
+        ends: Vec<crate::board::track::Ends>,
+        mode: Mode,
+        cursor_drag: bool,
+        merge_same_net: bool,
+    ) -> Self {
         let progress = Arc::new(AtomicUsize::new(0));
         let counter = progress.clone();
-        let future = Box::pin(async move { shove::drag(&query, ends, mode, cursor_drag, mode.default_probe_budget(), counter).await });
+        let future =
+            Box::pin(async move { shove::drag(&query, ends, mode, cursor_drag, merge_same_net, mode.default_probe_budget(), counter).await });
         Self { future, progress }
     }
     /// Exact probes completed so far, independent of host scheduling frequency.

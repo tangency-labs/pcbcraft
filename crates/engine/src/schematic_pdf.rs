@@ -151,7 +151,9 @@ fn export_occurrences(project: &Project, records: &[crate::instances::SheetOccur
 
 /// Render the saved paper, frame and geometry with print colours. Project export supplies its
 /// occurrence's one-based page number and page count, and resolved link targets; addressed
-/// export keeps the editor frame values and draws no links.
+/// export keeps the editor frame values and draws no links. A title-block text too wide for its
+/// cell in the PDF font prints smaller, and past a minimum size is shortened with an ellipsis;
+/// the shortened text searches and copies as the whole value.
 ///
 /// With a variant, the frame, symbol fields and text notes resolve part references through that
 /// build's part values. Label and sheet pin names and power marker fields are net names, so they
@@ -181,7 +183,19 @@ fn draw_page(
             Align::Center => TextAlign::Middle,
             Align::Right => TextAlign::End,
         };
-        page.text(text.at, text.size_nm, 0, align, &text.text)?;
+        let fitted = text.fit(ellipsis(), |height, value, literal| page.printed_width(height, value, literal))?;
+        if fitted.shortened {
+            // Search and copy find the whole value: its visible characters when it has markup.
+            let actual: String = if pcbcraft_text::has_markup(&text.text) {
+                pcbcraft_text::runs(&text.text).iter().map(|run| run.text).collect()
+            } else {
+                text.text.clone()
+            };
+            let at = page.point(text.at);
+            page.pdf.text_standing_for(at, pt(fitted.size_nm), 0., align, &fitted.text, &actual)?;
+        } else {
+            page.text(text.at, fitted.size_nm, 0, align, &fitted.text)?;
+        }
     }
     // Drawings are annotations like text notes, so colour print uses the note/label ink. Only
     // sheets that have drawings switch ink, keeping other pages' ink stream unchanged.
@@ -208,6 +222,11 @@ fn draw_page(
     draw_texts(resolver, &mut page)?;
     draw_build(&mut page, paper, print, crossed)?;
     Ok(page.pdf)
+}
+
+/// The mark that ends a shortened title-block text: `…` when the PDF font draws it, else `...`.
+fn ellipsis() -> &'static str {
+    if crate::board::silkscreen::has_stroke_glyph('…') { "…" } else { "..." }
 }
 
 /// Draw buses as heavy lines and bus entries as plain diagonal strokes.
@@ -300,6 +319,20 @@ impl Drawing {
             return Ok(if left <= right { right - left } else { 0 });
         }
         self.literal_text_width(height, text)
+    }
+
+    /// Measure `text` as [`Self::literal_text`] prints it when `literal` is set, else as
+    /// [`Self::text`] does: the widest of its printed lines, so line breaks and empty lines take
+    /// no room. Formatted text is measured whole, as its strokes are.
+    fn printed_width(&mut self, height: i64, text: &str, literal: bool) -> Result<i64, PdfError> {
+        if !literal && pcbcraft_text::has_markup(text) {
+            return self.text_width(height, text);
+        }
+        let mut widest = 0;
+        for line in text.lines() {
+            widest = widest.max(self.literal_text_width(height, line)?);
+        }
+        Ok(widest)
     }
 
     /// Measure `text` as printed characters, without reading markup in it.

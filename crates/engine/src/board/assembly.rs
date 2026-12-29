@@ -255,6 +255,12 @@ impl<'a> ResolvedAssembly<'a> {
         Ok((files, manifest))
     }
 
+    /// Pack the files and their manifest into the one deterministic ZIP the desktop export saves.
+    fn archive(&self) -> Result<Archive, CommandError> {
+        let (files, manifest) = self.files_with_manifest().map_err(CommandError::Unavailable)?;
+        Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
+    }
+
     fn preview_json(&self) -> Value {
         let limit = Some(DEFAULT_PLACEMENT_PREVIEW_ROWS);
         let (contents, shown_rows, total_rows) = self.tables.placement_csv(self.origin, self.profile, &self.columns, limit);
@@ -310,20 +316,30 @@ impl Session {
 
     /// Capture the same files and their manifest in one deterministic ZIP without editing.
     pub fn export_assembly_archive(&self, params: &Value) -> Result<Archive, CommandError> {
-        let (files, manifest) = self.resolve_assembly(params)?.files_with_manifest().map_err(CommandError::Unavailable)?;
-        Archive::with_manifest(&files, &manifest).map_err(CommandError::Unavailable)
+        self.resolve_assembly(params)?.archive()
     }
 
     /// Return the file text, resolved placement origin, ZIP manifest member records and
     /// placement preview. With `dry_run: true`, returns only the file names, findings, origin
-    /// and placement preview without generating full file contents.
+    /// and placement preview without generating full file contents. With `format: "zip"`,
+    /// return instead the archive [`Self::export_assembly_archive`] builds, under the name the
+    /// desktop export suggests; it is refused together with `dry_run: true`, and an archive
+    /// over the reply limit is refused as `cap_exceeded`.
     pub(crate) fn assembly_report(&self, params: &Value) -> Result<Value, CommandError> {
         let dry_run = match params.get("dry_run") {
             None => false,
             Some(Value::Bool(flag)) => *flag,
             Some(_) => return Err(CommandError::InvalidParams("`dry_run` must be a boolean.".into())),
         };
+        let archive = super::fabrication::wants_archive(params);
+        if archive && dry_run {
+            return Err(CommandError::InvalidParams("`format` returns the generated archive; omit it for a `dry_run`.".into()));
+        }
         let resolved = self.resolve_assembly(params)?;
+        if archive {
+            let name = format!("{}-assembly.zip", resolved.stem);
+            return super::fabrication::archive_reply(name, &resolved.archive()?, super::fabrication::MAX_ARCHIVE_REPLY_BYTES);
+        }
         let placement_preview = resolved.preview_json();
         if dry_run {
             let files = [
