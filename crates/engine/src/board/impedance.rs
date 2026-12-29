@@ -1996,6 +1996,7 @@ impl Session {
                     // Supplying what is missing would only lead to this refusal, so give it now.
                     let reasons = vec![microstrip::HATCHED_REFERENCE.to_owned()];
                     let mut refusal = unsupported_stack_result(result.topology, result.trial, solver, result.inputs, reasons);
+                    refusal.method.validity.checked = true;
                     refusal.method.validity.in_range = Some(false);
                     refusal.requested_model = result.requested_model;
                     result = refusal;
