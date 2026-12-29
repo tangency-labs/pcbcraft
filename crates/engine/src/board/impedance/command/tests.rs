@@ -246,11 +246,12 @@ fn a_hatched_plane_below_the_trace_is_unsupported() {
     };
     let hatched = Options { hatch: Some(Hatch { line_width_nm: 250_000, gap_nm: 500_000, angle_mdeg: 0 }), ..Options::default() };
     let undrawn = json!({"side":"front","width_nm":360_000});
-    let calculate = |s: &mut Session| {
+    let calculate_with = |s: &mut Session, selector: Value| {
         let params = json!({"signal_layer":layers[0],"reference_layers":[layers[1]],"topology":"surface_microstrip",
-            "mode":"forward","width_nm":360_000,"selector":{"report_index":0}});
+            "mode":"forward","width_nm":360_000,"selector":selector});
         s.execute(CALCULATE_IMPEDANCE, &params).unwrap()["impedance"].clone()
     };
+    let calculate = |s: &mut Session| calculate_with(s, json!({"report_index":0}));
     zone(&mut s, 50, hatched.clone());
     assert_eq!(estimate(&mut s, json!({"track":track})).unwrap()["status"], "estimated", "the zone is elsewhere");
     assert_eq!(estimate(&mut s, undrawn.clone()).unwrap()["status"], "unsupported", "the layer has only hatched copper");
@@ -258,7 +259,11 @@ fn a_hatched_plane_below_the_trace_is_unsupported() {
     assert_eq!(refused["status"], "unsupported");
     assert!(refused["reasons"][0].as_str().unwrap().contains("hatched") && refused.get("estimate").is_none(), "{refused}");
     assert!(refused.get("cross_section").is_none(), "another width of the section would be estimated: {refused}");
+    let incomplete = calculate_with(&mut s, json!({}));
+    assert_eq!(incomplete["status"], "unsupported", "no missing input would help over hatched copper: {incomplete}");
+    assert_eq!((&incomplete["reasons"], &incomplete["method"]), (&refused["reasons"], &refused["method"]));
     zone(&mut s, 80, Options::default());
+    assert_eq!(calculate_with(&mut s, json!({}))["status"], "missing_input", "the Dk report is not chosen");
     let undrawn = estimate(&mut s, undrawn).unwrap();
     assert_eq!(undrawn["status"], "estimated");
     let calculated = calculate(&mut s);
