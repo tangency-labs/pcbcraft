@@ -77,6 +77,8 @@ fn session_with_pin_library() -> Session {
     session_with_input(one_pin_symbol_json("pin-input", ElectricalType::Input))
 }
 
+/// Create a project and load a library with `input` as the input pin's symbol, a one-pin symbol for
+/// every other pin type and three two-pin parts that differ only in their simulation model.
 fn session_with_input(input: String) -> Session {
     let mut docs = BTreeMap::new();
     docs.insert(
