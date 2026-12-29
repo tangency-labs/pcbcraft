@@ -1421,12 +1421,8 @@ impl<'a> ParallelGuard<'a> {
     /// Whether `recorded` still describes a parallel-run violation when `rows[index]` takes
     /// `width_nm` beside `other`.
     async fn has_trial_stop(&mut self, rows: &[Row], other: &[i64], index: usize, width_nm: i64, recorded: &Stop) -> Result<bool, CommandError> {
-        let widths: Vec<_> = rows
-            .iter()
-            .zip(other)
-            .enumerate()
-            .map(|(j, (row, &other))| (row.track.id, if j == index { width_nm } else { other }))
-            .collect();
+        let widths: Vec<_> =
+            rows.iter().zip(other).enumerate().map(|(j, (row, &other))| (row.track.id, if j == index { width_nm } else { other })).collect();
         let after = self.runs(&widths).await?;
         Ok(worse_runs(&self.before, &after)
             .into_iter()
