@@ -3041,8 +3041,8 @@ mod tests {
             .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
             .unwrap()
             .id;
-        let points = [(0, 0), (40, 0), (40, 40), (0, 40)]
-            .map(|(x, y)| pcbcraft_engine::schematic::Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        let points =
+            [(0, 0), (40, 0), (40, 40), (0, 40)].map(|(x, y)| pcbcraft_engine::schematic::Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
         let revision = session.revision();
         session.apply(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":revision})).unwrap();
 
