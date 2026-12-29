@@ -92,7 +92,7 @@ jobs:
           "$HOME/release-tools/bin/python" -m pip --version
           echo "$HOME/release-tools/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
-          echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"
           echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"
       - name: Prepare persistent Mac build directory
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'

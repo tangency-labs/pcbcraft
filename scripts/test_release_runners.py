@@ -102,6 +102,15 @@ class ReleaseRunnerTests(unittest.TestCase):
             if name != "linux-tests":
                 self.assertNotIn("CI_RUNNER_LINUX_NATIVE", block)
 
+    def test_local_linux_limits_compilation_independently_of_test_threads(self):
+        """Keep the same compiler memory budget for both jobs on pcbcraft-linux."""
+        for workflow, job in ((WORKFLOW, "linux-tests"), (WORKFLOW.with_name("release.yml"), "tests")):
+            with self.subTest(workflow=workflow.name):
+                block = jobs(workflow)[job]
+                step = block.split("runner.name == 'pcbcraft-linux'", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn('echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"', step)
+                self.assertIn('echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"', step)
+
     def test_linux_release_and_nightly_use_separate_persistent_runners(self):
         tests = jobs(WORKFLOW.with_name("release.yml"))["tests"]
         package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
