@@ -745,7 +745,7 @@ impl<'a> Tables<'a> {
     }
 
     /// Refuse ambiguous references in any of the three files before preview or export.
-    fn check_assembly_references(&self) -> Result<(), CommandError> {
+    pub(super) fn check_assembly_references(&self) -> Result<(), CommandError> {
         self.refuse_duplicate_references(self.parts.iter().map(Cow::as_ref).filter(|part| {
             Self::lists_component(part)
                 || !part.bom_parts.is_empty()
