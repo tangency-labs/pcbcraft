@@ -2,14 +2,14 @@
 
 PCBcraft shares SolidCraft’s release versioning scheme. The workspace version is
 set in `[workspace.package].version` in the root `Cargo.toml` and recorded for
-the workspace packages in `Cargo.lock`. A release of version `0.3.0` uses the
-tag `v0.3.0`, the title **PCBcraft v0.3.0**, and versioned assets such as
-`pcbcraft-0.3.0-windows-x64.zip`. The editor’s app bar, About dialog, and CLI use
+the workspace packages in `Cargo.lock`. A release of version `0.4.0` uses the
+tag `v0.4.0`, the title **PCBcraft v0.4.0**, and versioned assets such as
+`pcbcraft-0.4.0-windows-x64.zip`. The editor’s app bar, About dialog, and CLI use
 the same version. About also shows the full source commit for packaged builds
 and builds from a Git checkout. Arch checkout builds use the version as the
 base for `pkgver()`, with a Git revision suffix for development builds.
 
-The current [0.3.0 preparation record](releases/0.3.0.md) tracks the candidate notes
+The current [0.4.0 preparation record](releases/0.4.0.md) tracks the candidate notes
 and qualification evidence.
 
 Linux RPM and DEB packages install the desktop entry, application icons and
@@ -42,7 +42,7 @@ one versioned release entry point, and CI does not stage releases.
   `cargo update --workspace --offline` and verify that the lockfile diff reflects
   the intended workspace version changes. Update the initial `pkgver` in
   `PKGBUILD` to match, with underscores in place of any hyphens for Arch.
-  A release candidate can use a workspace version such as `0.3.0-rc.1`.
+  A release candidate can use a workspace version such as `0.4.0-rc.1`.
 - Summarize the major changes and compatibility notes under `### X.Y.Z highlights`
   in the Unreleased section of [CHANGELOG.md](../CHANGELOG.md). New GitHub drafts
   use that section, including for `X.Y.Z-rc.N` builds. Links starting with `docs/`
@@ -82,7 +82,7 @@ Select it to publish in the same run after tests and packaging pass; GitHub crea
 `vX.Y.Z` at the built commit when the draft is published. Existing published
 releases are not replaced, and a moved release branch or tag stops publication.
 The release workflow runs its own tests rather than waiting for a separate CI
-run, and no job in it uses a GitHub-hosted runner. The real Windows window
+run. Fork builds use standard GitHub-hosted runners. The real Windows window
 presentation smoke test needs a desktop and is not part of this headless release
 path. For broader qualification, use **CI → Run workflow** on `release`; that
 separate run includes browser/WASI and dependency checks, with the Windows
