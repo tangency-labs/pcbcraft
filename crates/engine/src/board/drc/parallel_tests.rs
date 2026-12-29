@@ -935,7 +935,9 @@ fn retrace_largest_fit_refreshes_stale_cap_stop_when_recovery_hits_new_blocker()
             let before = view(&s).tracks().to_vec();
             let history = (s.revision(), s.undo.len());
             let mut expected = s.check_design(&json!({})).unwrap()["counts"].clone();
-            expected["track_width"] = json!(expected["track_width"].as_u64().unwrap() - width_drop);
+            if width_drop > 0 {
+                expected["track_width"] = json!(expected["track_width"].as_u64().unwrap() - width_drop);
+            }
             let shown = retrace(&mut s, params.clone(), None).unwrap();
             let segment = |id: Uuid| shown["segments"].as_array().unwrap().iter().find(|row| row["track"] == json!(id)).unwrap();
             let clearance = json!({"reason":"clearance","blocker":b});
