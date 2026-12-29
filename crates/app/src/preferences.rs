@@ -66,6 +66,10 @@ pub struct Navigation {
     /// Right-button drag pans the canvas instead of starting a selection box. A right-click
     /// without a drag still opens the canvas menu and cancels an active tool.
     pub right_drag_pan: bool,
+    /// Reverses horizontal panning, independently of `pan_reverse_y`.
+    pub pan_reverse_x: bool,
+    /// Reverses vertical panning, independently of `pan_reverse_x`.
+    pub pan_reverse_y: bool,
 }
 
 impl Default for Navigation {
@@ -77,6 +81,8 @@ impl Default for Navigation {
             zoom_around: ZoomAround::Pointer,
             middle_drag_zoom: false,
             right_drag_pan: false,
+            pan_reverse_x: false,
+            pan_reverse_y: false,
         }
     }
 }
@@ -85,6 +91,12 @@ impl Navigation {
     /// The wheel zoom speed as a multiplier.
     pub fn zoom_speed(self) -> f32 {
         f32::from(self.zoom_speed_percent) / 100.0
+    }
+
+    /// The per-axis pan direction, `1.0` or `-1.0`, to multiply a pan delta by.
+    pub fn pan_signs(self) -> egui::Vec2 {
+        let sign = |reversed: bool| if reversed { -1.0 } else { 1.0 };
+        egui::vec2(sign(self.pan_reverse_x), sign(self.pan_reverse_y))
     }
 }
 
@@ -2570,6 +2582,8 @@ mod tests {
                 zoom_around: ZoomAround::Center,
                 middle_drag_zoom: true,
                 right_drag_pan: true,
+                pan_reverse_x: true,
+                pan_reverse_y: true,
             },
             grid_opacity_percent: 35,
             schematic_grid_visible: false,
@@ -2781,6 +2795,15 @@ mod tests {
             let parsed = Preferences::parse(&format!("{{\"board_grid_nm\":{bad},\"grid_opacity_percent\":40}}"));
             assert_eq!(parsed, Preferences::default(), "{bad}");
         }
+    }
+
+    // Settings saved before pan reversal existed keep today's unreversed panning direction.
+    #[test]
+    fn navigation_saved_before_pan_reversal_keeps_today_s_direction() {
+        let older = Preferences::parse(r#"{"navigation":{"scroll":"Pan","reverse_zoom":true}}"#).navigation;
+        assert_eq!((older.scroll, older.reverse_zoom), (ScrollAction::Pan, true));
+        assert!(!older.pan_reverse_x && !older.pan_reverse_y);
+        assert_eq!(Navigation::default().pan_signs(), egui::vec2(1.0, 1.0));
     }
 
     /// Unoffered u8 intervals reset only that setting; unreadable types reset the whole file.
