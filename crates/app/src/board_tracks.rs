@@ -1118,10 +1118,7 @@ impl State {
             let before_replacements = draft.replacements.clone();
             let before_via_moves = draft.via_moves.clone();
             draft.rollback_displacements(sizes);
-            if draft.shove_prefix_dirty != before_dirty
-                || draft.replacements != before_replacements
-                || draft.via_moves != before_via_moves
-            {
+            if draft.shove_prefix_dirty != before_dirty || draft.replacements != before_replacements || draft.via_moves != before_via_moves {
                 self.planning.cancel();
                 self.preparation.cancel();
                 self.planning.clear_contacts();
