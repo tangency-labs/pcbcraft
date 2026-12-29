@@ -695,9 +695,16 @@ impl EditorViews {
         if self.net_probe.is_some() && !self.net_probe_current(session) {
             self.net_probe = None;
         }
+        self.drop_stale_report_probe(session);
+    }
+
+    /// Clear a captured report probe whose source or DRC report is no longer current.
+    pub(super) fn drop_stale_report_probe(&mut self, session: &Session) -> bool {
         if self.report_probe.as_ref().is_some_and(|probe| !self.probe_is_current(probe, session)) {
             self.report_probe = None;
+            return true;
         }
+        false
     }
 
     /// Explicit component navigation addresses all open documents, including parked board tabs.
@@ -2995,28 +3002,54 @@ mod tests {
     fn drc_report_replacement_clears_stale_linked_pane_highlight_at_same_index() {
         let mut session = Session::default();
         session.apply("project.new", &json!({"create_board":true})).unwrap();
-        let revision = session.revision();
-        session.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision})).unwrap();
         // Place R1 outside the board outline (OutsideBoard) and R2/R3 overlapping inside
         // (CourtyardOverlap) so filtering between the two kinds moves a different finding into row 0.
-        let mut footprints = Vec::new();
-        for (sym_x, fp_x) in [(0, -50_000_000), (15_000_000, 15_000_000), (30_000_000, 15_000_000)] {
+        let mut symbols = Vec::new();
+        for (sym_x, fp_x, fp_y) in [(0, -50_000_000, 20_000_000), (15_000_000, 15_000_000, 20_000_000), (30_000_000, 16_950_000, 20_000_000)] {
             let revision = session.revision();
             session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":sym_x,"y_nm":0,"expected_revision":revision})).unwrap();
             let symbol = session.project().unwrap().symbols().last().unwrap().id();
             let revision = session.revision();
-            session
-                .apply(
-                    pcbcraft_engine::PLACE_FOOTPRINT,
-                    &json!({"symbol":symbol,"definition":"generic-through-hole-2","pin_1_pad":1,"x_nm":fp_x,"y_nm":0,"expected_revision":revision}),
-                )
-                .unwrap();
-            let board = session.project().unwrap().board_target().unwrap();
-            let fp = session.project().unwrap().board_view(board).unwrap().footprint_ids().last().unwrap();
-            footprints.push(fp);
+            let params = json!({
+                "symbol": symbol,
+                "definition": "resistor-0402",
+                "mapping": {"1": "2", "2": "1"},
+                "x_nm": fp_x,
+                "y_nm": fp_y,
+                "expected_revision": revision,
+            });
+            session.apply(pcbcraft_engine::PLACE_FOOTPRINT, &params).unwrap();
+            symbols.push(symbol);
         }
+        let revision = session.revision();
+        session
+            .apply(
+                pcbcraft_engine::INITIALIZE_BOARD_SETUP,
+                &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}),
+            )
+            .unwrap();
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":revision})).unwrap();
+        let outline = session
+            .project()
+            .unwrap()
+            .boards()
+            .next()
+            .unwrap()
+            .layers()
+            .into_iter()
+            .find(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Outline)
+            .unwrap()
+            .id;
+        let points = [(0, 0), (40, 0), (40, 40), (0, 40)]
+            .map(|(x, y)| pcbcraft_engine::schematic::Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+        let revision = session.revision();
+        session.apply(pcbcraft_engine::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":revision})).unwrap();
 
         let board = session.project().unwrap().board_target().unwrap();
+        let footprints: Vec<_> = session.project().unwrap().board_view(board).unwrap().footprint_ids().collect();
+        assert_eq!(footprints.len(), 3);
+
         let mut views = EditorViews::default();
         views.bind_opened_project(&session);
         let schematic = views.active.id();
@@ -3034,43 +3067,33 @@ mod tests {
         views.view_mut(pcb).unwrap().board.drc.run(&session, board).unwrap();
         run_and_poll(&mut views, &session);
 
-        // Find the kind of row 0 and a different kind present in the report so filtering to the
-        // second kind moves a different finding into row 0 without editing the board.
-        let first_items = views.view(pcb).unwrap().board.drc.finding_items(&session, board, 0).unwrap().to_vec();
+        // Unfiltered row 0 is R1's OutsideBoard finding; probe it and check linked highlights.
+        let first_report = views.view(pcb).unwrap().board.drc.report().unwrap();
+        assert_eq!(first_report.violations[0].kind, pcbcraft_engine::board::drc::Kind::OutsideBoard);
         views.probe_drc_finding(pcb, board, 0, &session);
-        let first_sym_highlight = views.schematic_paint_highlight(schematic, &session).symbols.clone();
-        let first_fp_highlight = views.board_paint_highlight(pcb, &session).clone();
-        assert!(!first_sym_highlight.is_empty(), "row 0 should highlight linked schematic symbol(s)");
-        assert!(!first_fp_highlight.is_empty(), "row 0 should highlight board footprint(s)");
+        assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, BTreeSet::from([symbols[0].clone()]));
+        assert_eq!(views.board_paint_highlight(pcb, &session).clone(), BTreeSet::from([footprints[0].clone()]));
 
-        // Filter to a kind that excludes row 0 so a different finding moves into row 0.
-        let filter_kind = if first_items.iter().any(|item| item.starts_with(&footprints[0])) {
-            pcbcraft_engine::board::drc::Kind::CourtyardOverlap
-        } else {
-            pcbcraft_engine::board::drc::Kind::OutsideBoard
-        };
+        // Filter to CourtyardOverlap so R2/R3 becomes row 0 without editing the board.
         let mut filter = pcbcraft_engine::board::drc::Filter::default();
-        filter.kinds.insert(filter_kind);
+        filter.kinds.insert(pcbcraft_engine::board::drc::Kind::CourtyardOverlap);
         let rev_before = session.revision();
         views.view_mut(pcb).unwrap().board.drc.run_filtered(&session, board, filter).unwrap();
         run_and_poll(&mut views, &session);
         assert_eq!(session.revision(), rev_before, "filtering must not edit the board");
 
-        let second_items = views.view(pcb).unwrap().board.drc.finding_items(&session, board, 0).unwrap().to_vec();
-        assert_ne!(first_items, second_items, "row 0 must now be a different finding");
+        let second_report = views.view(pcb).unwrap().board.drc.report().unwrap();
+        assert_eq!(second_report.violations[0].kind, pcbcraft_engine::board::drc::Kind::CourtyardOverlap);
 
-        // Before probing the new row 0, the linked pane must no longer keep the old finding's highlight.
+        // Before probing the new row 0, the linked pane must no longer keep R1's stale highlight.
         assert!(views.schematic_paint_highlight(schematic, &session).symbols.is_empty());
         assert!(views.board_paint_highlight(pcb, &session).is_empty());
-        views.sync(&session);
+        assert!(views.drop_stale_report_probe(&session));
         assert!(views.report_probe.is_none());
 
-        // Probing the new row 0 binds the linked pane to the new finding.
+        // Probing the new row 0 binds the linked pane to R2/R3.
         views.probe_drc_finding(pcb, board, 0, &session);
-        let second_sym_highlight = views.schematic_paint_highlight(schematic, &session).symbols.clone();
-        let second_fp_highlight = views.board_paint_highlight(pcb, &session).clone();
-        assert!(!second_sym_highlight.is_empty());
-        assert_ne!(second_sym_highlight, first_sym_highlight);
-        assert_ne!(second_fp_highlight, first_fp_highlight);
+        assert_eq!(views.schematic_paint_highlight(schematic, &session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+        assert_eq!(views.board_paint_highlight(pcb, &session).clone(), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
     }
 }

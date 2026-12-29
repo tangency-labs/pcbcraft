@@ -4818,6 +4818,122 @@ fn drc_shows_and_focuses_an_existing_short() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Selecting row 0 in a PCB pane highlights its counterparts in a linked Schematic pane; when a
+/// filter change replaces the report so a different finding moves into row 0 without editing the
+/// board, the stale linked highlight clears immediately and then follows the new row 0 once focused.
+#[test]
+fn drc_filter_change_clears_and_rebinds_linked_pane_highlight() {
+    use egui::accesskit::Role;
+    use pcbcraft_engine::board::drc::Kind;
+
+    let mut h = harness();
+    h.set_size(egui::vec2(2000., 1000.));
+    h.state_mut().run("project.new", &json!({"create_board":true}));
+    let mut symbols = Vec::new();
+    for (sym_x, fp_x, fp_y) in [(0, -50_000_000, 20_000_000), (15_000_000, 15_000_000, 20_000_000), (30_000_000, 16_950_000, 20_000_000)] {
+        let revision = h.state().session.revision();
+        h.state_mut().run(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":sym_x,"y_nm":0,"expected_revision":revision}));
+        let symbol = h.state().session.project().unwrap().symbols().last().unwrap().id();
+        let revision = h.state().session.revision();
+        h.state_mut().run(
+            PLACE_FOOTPRINT,
+            &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"2","2":"1"},"x_nm":fp_x,"y_nm":fp_y,"expected_revision":revision}),
+        );
+        symbols.push(symbol);
+    }
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}));
+    let revision = h.state().session.revision();
+    h.state_mut().run(INITIALIZE_BASELINE, &json!({"expected_revision":revision}));
+    let outline = layer_named(&h, "Board Outline");
+    let points = [(0, 0), (40, 0), (40, 40), (0, 40)].map(|(x, y)| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 });
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_DRAWING, &json!({"layer":outline,"points":points,"closed":true,"expected_revision":revision}));
+    assert_eq!(h.state().message, None);
+    h.run();
+
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    let pcb = h.state().views.active.id();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Schematic beside current view");
+    let schematic = h.state().views.hosts[&h.state().views.host]
+        .layout
+        .visible_views()
+        .into_iter()
+        .find(|&id| h.state().views.view(id).unwrap().workspace == Workspace::Schematic)
+        .unwrap();
+    let ctx = h.ctx.clone();
+    h.state_mut().activate_editor(&ctx, pcb);
+    h.run();
+
+    let board = h.state().views.active.board.target.unwrap();
+    let footprints: Vec<_> = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().collect();
+    assert_eq!(footprints.len(), 3);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let revision = h.state().session.revision();
+
+    // Run unfiltered DRC: row 0 is R1's OutsideBoard finding.
+    click(&mut h, "Analyze");
+    click(&mut h, "Run design rules check");
+    finish_drc(&mut h);
+    {
+        let report = h.state().views.active.board.drc.report().unwrap();
+        assert_eq!(report.violations[0].kind, Kind::OutsideBoard);
+    }
+
+    // Focus row 0 via keyboard stepping and verify both panes highlight R1.
+    h.key_press(Key::F3);
+    h.run();
+    {
+        let app = h.state();
+        assert_eq!(app.views.active.board.drc.focused(), Some(0));
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), BTreeSet::from([footprints[0].clone()]));
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, BTreeSet::from([symbols[0].clone()]));
+        assert!(app.views.view(schematic).unwrap().schematic.selection.is_empty());
+    }
+
+    // Filter to Courtyard overlap so R2/R3 becomes row 0 without editing the board.
+    click(&mut h, "Finding filters");
+    h.get_by_role_and_label(Role::ComboBox, "Kind").click();
+    h.run();
+    click(&mut h, "Courtyard overlap");
+    click(&mut h, "Apply filters");
+    finish_drc(&mut h);
+    {
+        let app = h.state();
+        assert_eq!(app.session.revision(), revision);
+        let report = app.views.active.board.drc.report().unwrap();
+        assert_eq!(report.violations[0].kind, Kind::CourtyardOverlap);
+        assert_eq!(app.views.active.board.drc.focused(), None);
+        assert!(app.views.highlight_for(schematic, &app.session).is_empty(), "linked schematic pane must clear R1's stale highlight");
+        assert!(app.views.board_highlight_for(pcb, &app.session).is_empty(), "board pane must clear R1's stale highlight");
+    }
+
+    // Stepping to row 0 now binds both panes to R2/R3.
+    h.key_press(Key::F3);
+    h.run();
+    {
+        let app = h.state();
+        assert_eq!(app.views.active.board.drc.focused(), Some(0));
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+    }
+
+    // Rerunning with the same filter restores focus and rebinds the linked highlight to the new report generation.
+    click(&mut h, "Run again");
+    finish_drc(&mut h);
+    h.run();
+    {
+        let app = h.state();
+        assert_eq!(app.views.active.board.drc.focused(), Some(0));
+        assert_eq!(app.views.board_highlight_for(pcb, &app.session), BTreeSet::from([footprints[1].clone(), footprints[2].clone()]));
+        assert_eq!(app.views.highlight_for(schematic, &app.session).symbols, BTreeSet::from([symbols[1].clone(), symbols[2].clone()]));
+        assert_eq!(app.session.revision(), revision);
+        assert_eq!(encode_documents(app.session.snapshot().unwrap()).unwrap(), before);
+    }
+}
+
 /// A pad clearance finding on a large multi-pad footprint selects the owning footprint and track
 /// for editing (preserving #832), frames tightly around only the involved pad and track rather
 /// than the whole 40 mm footprint, keeps distant pads outside the view, and edits nothing.
