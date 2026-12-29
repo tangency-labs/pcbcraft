@@ -528,6 +528,24 @@ fn move_and_grab_keys_pick_up_a_lone_selected_item_of_every_kind() {
     }
 }
 
+/// G moves the lone selected item, not the symbol under the pointer, as it does for a group.
+#[test]
+fn grab_key_prefers_a_lone_selected_item_over_a_hovered_symbol() {
+    for kind in ["text", "graphic", "bus", "entry"] {
+        let mut h = editor(1400., true, false);
+        let items = select_lone(&mut h, kind);
+        let symbol = screen(&h, point(0, 0));
+        h.hover_at(symbol);
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        assert!(
+            matches!(&h.state().views.active.schematic.tool, Some(Tool::MoveItems { items: held, disconnect: false, .. }) if *held == items),
+            "{kind}"
+        );
+    }
+}
+
 /// G leaves a lone item alone when the selection filters exclude its kind.
 #[test]
 fn grab_key_respects_the_selection_filters_for_a_lone_item() {

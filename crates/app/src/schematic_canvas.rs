@@ -1673,7 +1673,8 @@ fn join_row(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, join: w
 }
 
 /// Whether G picks up this lone selection as a group of one: a text note, a drawing, a bus or a
-/// bus entry whose kind the selection filters allow. A symbol and a wire have their own grab.
+/// bus entry whose kind the selection filters allow. As for a group and for M on a lone drawing
+/// or bus, it goes before whatever is under the pointer. A symbol and a wire have their own grab.
 fn grabs_alone(selected: &Selection, filters: crate::selection_filters::Filters) -> bool {
     (filters.text && selected.single_text().is_some())
         || (filters.graphics && selected.single_graphic().is_some())
