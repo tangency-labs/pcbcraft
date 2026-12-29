@@ -638,12 +638,8 @@ fn block_dialog_physical_cancel_holds_ready_result() {
         }
         let cancel_handle = format!("insert_block:{}:{}:cancel", view.0, sheet.id());
         let x_handle = format!("insert_block:{}:{}:x", view.0, sheet.id());
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
         match mode {
             Mode::Escape => {
                 h.key_press(egui::Key::Escape);
