@@ -973,3 +973,74 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
         }
     }
 }
+
+#[test]
+fn edge_route_endpoint_contact_accepts_convex_chamfered_and_equivalent_polygon_land() {
+    use crate::board::{
+        definition::PadShape,
+        padstack::{CopperOverride, CopperSelector, LandGeometry, LayerFeature, OffsetLand, PadStack, SET_PAD_PROPERTIES},
+    };
+    let octagon = [
+        p(-120_000, -200_000),
+        p(120_000, -200_000),
+        p(200_000, -120_000),
+        p(200_000, 120_000),
+        p(120_000, 200_000),
+        p(-120_000, 200_000),
+        p(-200_000, 120_000),
+        p(-200_000, -120_000),
+    ];
+    for (encoding, shape) in [
+        (
+            "chamfered_rectangle",
+            PadShape::ChamferedRectangle { rounding_ppm: 0, chamfer_ppm: 200_000, chamfered: [true; 4], offset_nm: 0 },
+        ),
+        ("polygon", PadShape::Polygon { points: octagon.into(), stroke_nm: 0 }),
+    ] {
+        let mut session = Session::default();
+        session.apply("project.new", &json!({"create_board":true})).unwrap();
+        session.apply(crate::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":session.revision()})).unwrap();
+        session.apply(crate::PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let symbol = session.project().unwrap().symbols().last().unwrap().id();
+        session
+            .apply(
+                crate::PLACE_FOOTPRINT,
+                &json!({"symbol":symbol,"definition":"resistor-0402","mapping":{"1":"1","2":"2"},"x_nm":500_000,"y_nm":-19_400_000,"expected_revision":session.revision()}),
+            )
+            .unwrap();
+        let drawing = outline_square(&mut session, -20, -20, 40);
+        let footprint = view(&session).footprints().next().unwrap().id;
+        let mut properties = view(&session).pad_properties(&footprint, "1").unwrap().effective.clone();
+        let geometry = LandGeometry { width_nm: 400_000, height_nm: 400_000, rotation: 0, shape, corner_radius_nm: 0 };
+        properties.pad_stack = Some(Box::new(PadStack {
+            copper: vec![CopperOverride {
+                layer: CopperSelector::Mounting,
+                feature: LayerFeature::Shape { land: OffsetLand { geometry, offset: p(0, 0) } },
+            }],
+            ..PadStack::default()
+        }));
+        session
+            .apply(SET_PAD_PROPERTIES, &json!({"footprint":footprint,"pad":"1","properties":properties,"expected_revision":session.revision()}))
+            .unwrap();
+        let board = view(&session).target.board;
+        let layer = copper_layers(&session)[0];
+        for reversed in [false, true] {
+            let case = format!("encoding={encoding} reversed={reversed}");
+            let [from, to] = if reversed { [0, -10_000_000] } else { [-10_000_000, 0] };
+            let req = json!({"board":board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
+                "from":p(from,-20_000_000),"to":p(to,-20_000_000),"side":"left","layer":layer,
+                "width_nm":200_000,"offset_nm":500_000});
+            let points = [p(from, -19_400_000), p(to, -19_400_000)];
+            let placement = json!({"board":board,"expected_revision":session.revision(),"layer":layer,
+                "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+            let before = session.snapshot().unwrap();
+            let state = (session.revision(), session.undo.len(), session.redo.len());
+            let plan = session.execute(PLAN, &req).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()), "{case}");
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state, "{case}");
+            assert_eq!(plan["edge_route_plan"]["placement"], placement, "{case}");
+            session.apply(ADD_TRACKS, &placement).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            session.apply("edit.undo", &json!({})).unwrap();
+        }
+    }
+}

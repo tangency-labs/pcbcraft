@@ -995,6 +995,74 @@ fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorize
     merged.into_iter().all(|(lo, hi)| lo <= 0. || (end_authorized && hi >= 1.))
 }
 
+/// Return true only when `regions` is a single hole-free, provably convex
+/// line/arc loop (so any straight segment touching it at an endpoint has one
+/// connected contact and clearance-violation interval).
+fn is_convex_region(regions: &pcbcraft_geometry::planar::Regions) -> bool {
+    use pcbcraft_geometry::planar::Edge;
+    use std::f64::consts::{PI, TAU};
+
+    let Ok(boundaries) = regions.boundaries() else { return false };
+    let [boundary] = boundaries.as_slice() else { return false };
+    if !boundary.holes.is_empty() || boundary.outer.is_empty() {
+        return false;
+    }
+    let start_of = |edge: &Edge| match *edge {
+        Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+    };
+    let n = boundary.outer.len();
+    let mut tangents = Vec::with_capacity(n);
+    let mut total_turn = 0.0_f64;
+    for (i, edge) in boundary.outer.iter().enumerate() {
+        let next = start_of(&boundary.outer[(i + 1) % n]);
+        match *edge {
+            Edge::Line { start_nm } => {
+                let (dx, dy) = (next[0] - start_nm[0], next[1] - start_nm[1]);
+                let len = dx.hypot(dy);
+                if !len.is_finite() || len <= 0.0 {
+                    return false;
+                }
+                let t = (dx / len, dy / len);
+                tangents.push((t, t, false));
+            }
+            Edge::Arc { start_nm, center_nm, radius_nm, sweep_rad } => {
+                if !radius_nm.is_finite() || radius_nm <= 0.0 || !sweep_rad.is_finite() || sweep_rad <= 0.0 || sweep_rad > TAU + 1e-6 {
+                    return false;
+                }
+                let (rx, ry) = (start_nm[0] - center_nm[0], start_nm[1] - center_nm[1]);
+                let rlen = rx.hypot(ry);
+                if !rlen.is_finite() || rlen <= 0.0 {
+                    return false;
+                }
+                let t_in = (-ry / rlen, rx / rlen);
+                let (s, c) = sweep_rad.sin_cos();
+                let t_out = (t_in.0 * c - t_in.1 * s, t_in.0 * s + t_in.1 * c);
+                total_turn += sweep_rad;
+                tangents.push((t_in, t_out, true));
+            }
+        }
+    }
+    for i in 0..n {
+        let (_, a, a_arc) = tangents[i];
+        let (b, _, b_arc) = tangents[(i + 1) % n];
+        let cross = a.0 * b.1 - a.1 * b.0;
+        let dot = a.0 * b.0 + a.1 * b.1;
+        let turn = cross.atan2(dot);
+        if !turn.is_finite() || turn >= PI - 1e-9 {
+            return false;
+        }
+        if a_arc || b_arc {
+            if turn < -1e-9 {
+                return false;
+            }
+        } else if cross < 0.0 || turn < 0.0 {
+            return false;
+        }
+        total_turn += turn.max(0.0);
+    }
+    (total_turn - TAU).abs() <= 1e-4
+}
+
 /// Verify that an authorized straight-edge endpoint contact does not excuse a
 /// disconnected mid-span crossing of a track, concave polygon pad, or compound land.
 fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance: f64) -> bool {
@@ -1004,7 +1072,10 @@ fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance
     if old.contour.rounded_core().is_some() {
         return true;
     }
-    if old.contour.resolved_regions().is_some() || old.contour.arc_geometry().is_some() {
+    if let Some(regions) = old.contour.resolved_regions() {
+        return is_convex_region(regions);
+    }
+    if old.contour.arc_geometry().is_some() {
         return false;
     }
     let Some([a, b]) = shape.track_centerline() else { return false };
