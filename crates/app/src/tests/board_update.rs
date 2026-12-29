@@ -1567,7 +1567,7 @@ fn relink_reveal_resolves_placed_unplaced_detail_and_net_rows() {
     let board = h.state().session.project().unwrap().board_target().unwrap();
     let footprint = h.state().session.project().unwrap().board_view(board).unwrap().footprint_ids().next().unwrap();
     for id in old {
-        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id}));
+        edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":id,"keep_wires":false}));
     }
     edit(&mut h, pcbcraft_engine::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
     let r1 = h.state().session.project().unwrap().symbols().last().unwrap().id();
