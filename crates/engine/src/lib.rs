@@ -14047,6 +14047,7 @@ impl Session {
             board::track::protect_locked(previous, &project)?;
             if !Arc::ptr_eq(&previous.board, &project.board) {
                 board::footprint_rule_area::refuse_collapsed_placements(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
+                board::zones::refuse_small_rings(&previous.board, &project.board).map_err(CommandError::InvalidParams)?;
             }
             if !allow_regeneration
                 && !previous.board.teardrops.is_empty()
