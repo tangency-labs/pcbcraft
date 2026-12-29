@@ -399,6 +399,52 @@ fn oversized_assignment_request_is_refused_before_live_dispatch() {
     assert!(matches!(listener.accept(Duration::from_secs(1)), Err(error) if error.kind() == ErrorKind::WouldBlock));
 }
 
+/// An IPC-2152 chart request that exceeds the 64 KiB live MCP first-frame limit is refused
+/// before reaching the editor with `connection_failed` and the byte-limit error.
+#[test]
+fn oversized_ipc2152_chart_request_is_refused_before_live_dispatch() {
+    use craft_control::loopback::{Listener, Token};
+    use std::{io::ErrorKind, time::Duration};
+    let token = Token::generate().unwrap();
+    let listener = Listener::bind(0).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut remote = crate::live::Remote::new(listener.port().unwrap(), token.secret()).unwrap();
+    let rows: Vec<Value> = (1..=4096).map(|i| json!({"layer_class":"outer","thickness_nm":35_000,"width_nm":i * 1_000,"capacity_a":"1"})).collect();
+    let request = json!({
+        "command": "pcb.analyze_track_capacity",
+        "inspect": false,
+        "params": {
+            "target": {
+                "kind": "persistent",
+                "project": "00000000-0000-0000-0000-000000000001",
+                "scope": {"kind": "board", "id": "00000000-0000-0000-0000-000000000001"},
+                "net": "00000000-0000-0000-0000-000000000002",
+            },
+            "current": {"value": "1", "unit": "A"},
+            "temperature_rise": {"value": "10", "unit": "K"},
+            "method": {
+                "name": "ipc2152_v1",
+                "chart_file": {
+                    "source": "fictional-oversized-chart",
+                    "rise_k": "10",
+                    "rows": rows,
+                },
+            },
+        },
+    });
+    let first = json!({"token":token.secret(),"method":"engine.execute","params":request});
+    let size = serde_json::to_vec(&first).unwrap().len();
+    assert!(size > 65_536);
+    let reply = crate::tools::call_tool(&mut remote, "execute", &request, None);
+    assert_eq!(reply["isError"], true);
+    let text = reply["content"][0]["text"].as_str().unwrap();
+    let expected = format!("first control request is {size} bytes, over the 65536-byte limit");
+    assert!(text.contains(&expected), "{reply}");
+    let detail: Value = serde_json::from_str(reply["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(detail["error"]["code"], "connection_failed");
+    assert!(matches!(listener.accept(Duration::from_secs(1)), Err(error) if error.kind() == ErrorKind::WouldBlock));
+}
+
 /// Exercise both assignment commands through the authenticated live tool on a large reopened
 /// fixture, logging round-trip timings for diagnostics and verifying each request fits the real frame.
 #[test]
