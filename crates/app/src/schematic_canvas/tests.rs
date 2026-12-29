@@ -353,6 +353,7 @@ fn disabled_no_connect_canvas_returns_focus_loss_cancellation() {
             ui,
             &project,
             &Default::default(),
+            "",
             session.revision(),
             crate::editor_view::ViewId(1),
             &mut camera,

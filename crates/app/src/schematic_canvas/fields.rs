@@ -126,7 +126,7 @@ fn vertical_align(align: VerticalAlign) -> egui::Align {
 
 /// Draw the field text after bodies and wires. `painted` receives the bounds of each text as it is
 /// drawn, so the editor can mark the one under the pointer; text open in an inline editor is left
-/// out. A Do not populate part's fields are dimmed unless selected or highlighted, and a `DNP`
+/// out. The fields of a part that `build` (None is Base) does not populate are dimmed unless selected or highlighted, and a `DNP`
 /// tag in the full ink follows its reference, or its body when the reference is hidden.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint(
@@ -138,6 +138,7 @@ pub(super) fn paint(
     highlighted: &Selection,
     editing: Option<&crate::inline_text::Target>,
     sources: &SourceLabels,
+    build: Option<&pcbcraft_engine::board::assembly::variants::Variant>,
     preview: Option<&Drag>,
     mut painted: impl FnMut(Rect),
 ) {
@@ -149,7 +150,7 @@ pub(super) fn paint(
         } else {
             (Tokens::drawing().text, false)
         };
-        let unfitted = dnp::marked(project, symbol);
+        let unfitted = dnp::marked(project, symbol, build);
         let mut reference = None;
         for field in instance_ink(painter, project, symbol, camera, rect, dnp::ink(color, unfitted, emphasised), sources) {
             if unfitted && field.id == "reference" {

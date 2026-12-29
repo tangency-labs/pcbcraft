@@ -472,7 +472,8 @@ impl PcbApp {
             width,
             |ui| {
                 chrome::inspector_body(ui);
-                // The saved attribute, like the canvas's DNP tag, not an unapplied draft.
+                // The saved Base attribute that this card edits, not an unapplied draft or the
+                // previewed variant's choice, which the canvas marks show.
                 let fitting = edit.original_metadata.attributes.do_not_populate.then_some(DO_NOT_POPULATE);
                 chrome::identity_with_state(ui, &edit.reference, &edit.value, fitting);
                 if !enabled {

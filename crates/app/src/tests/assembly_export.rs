@@ -286,6 +286,66 @@ fn variant_matrix_inherits_preview_only_when_opening_a_new_sheet() {
     assert_eq!(app.session.revision(), revision);
 }
 
+/// The canvas cross and DNP tag follow the previewed build, not Base: a variant that fits a part
+/// Base leaves off shows none, one that leaves off a part Base fits shows them, and returning to
+/// Base restores Base's marks. The focused pane and the pane beside it each follow their own preview.
+#[test]
+fn do_not_populate_marks_follow_the_previewed_variant() {
+    let mut h = live_harness();
+    let (component, _) = first_component(&h);
+    let ids = [84, 85, 86].map(|n| format!("00000000-0000-0000-0000-{n:012}"));
+    let [without, with, follows] = ids.each_ref().map(String::as_str);
+    for (id, name, choice) in [(without, "Without", json!(false)), (with, "With", json!(true)), (follows, "Follows", Value::Null)] {
+        edit(&mut h, pcbcraft_engine::CREATE_VARIANT, json!({"variant":id,"name":name}));
+        if !choice.is_null() {
+            edit(&mut h, pcbcraft_engine::SET_VARIANT_POPULATION, json!({"variant":id,"population":{component.as_str():choice}}));
+        }
+    }
+    let ctx = h.ctx.clone();
+    h.state_mut().split_editors(&ctx, true);
+    h.run();
+    let other = h.state_mut().views.other_mut().id();
+    let app = h.state_mut();
+    app.views.switch_workspace(other, crate::Workspace::Schematic, &app.session);
+    h.run();
+    // Tags and complete crosses across both panes.
+    let marks = |h: &Harness<'_, PcbApp>| {
+        let shapes = &h.output().shapes;
+        let tags = shapes.iter().filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "DNP")).count();
+        let diagonals = shapes
+            .iter()
+            .filter(|s| {
+                matches!(&s.shape, egui::Shape::LineSegment { points: [a, b], stroke }
+                    if stroke.width == pcbcraft_chrome::theme::SCHEMATIC_DNP_CROSS_STROKE && a.x != b.x && a.y != b.y)
+            })
+            .count();
+        (tags, diagonals)
+    };
+    let show = |h: &mut Harness<'_, PcbApp>, active: &str, beside: &str| {
+        h.state_mut().views.active.schematic.variant_preview = active.into();
+        h.state_mut().views.other_mut().schematic.variant_preview = beside.into();
+        h.run();
+        marks(h)
+    };
+    assert_eq!(show(&mut h, "", ""), (0, 0), "Base fits the part");
+    assert_eq!(show(&mut h, without, ""), (1, 2));
+    assert_eq!(show(&mut h, "", without), (1, 2), "the pane beside follows its own preview");
+    assert_eq!(show(&mut h, follows, with), (0, 0));
+    assert_eq!(show(&mut h, "", ""), (0, 0), "back to Base");
+
+    let part = h.state().session.project().unwrap().components().next().unwrap().clone();
+    let symbol = h.state().session.project().unwrap().symbols().iter().find(|s| s.component_id() == component).unwrap().id();
+    let mut metadata = part.metadata.clone();
+    metadata.attributes.do_not_populate = true;
+    edit(&mut h, pcbcraft_engine::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":part.reference(),"value":part.value(),"metadata":metadata}));
+    assert_eq!(show(&mut h, "", ""), (2, 4), "Base leaves the part off in both panes");
+    assert_eq!(show(&mut h, with, ""), (1, 2));
+    assert_eq!(show(&mut h, "", with), (1, 2));
+    assert_eq!(show(&mut h, with, with), (0, 0));
+    assert_eq!(show(&mut h, without, follows), (2, 4));
+    assert_eq!(show(&mut h, "", ""), (2, 4), "back to Base");
+}
+
 #[test]
 fn variant_matrix_navigation_and_preview_are_read_only() {
     let mut h = live_harness();

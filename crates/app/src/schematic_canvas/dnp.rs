@@ -1,17 +1,19 @@
-//! Canvas marks for a part marked Do not populate: dimmed ink, a thin cross over the body and a
+//! Canvas marks for a part the shown build does not populate, Base or the previewed variant: dimmed ink, a thin cross over the body and a
 //! `DNP` tag after the reference, so the state reads on screen and in a grayscale screenshot.
 //! Every unit of a multi-unit part shares the part, so each is marked. Wires and connectivity
 //! are not affected.
 use super::*;
 use egui::{Color32, emath::Rot2, epaint::TextShape};
+use pcbcraft_engine::board::assembly::variants::Variant;
 
 /// The tag text after a Do not populate part's reference, as the schematic PDF prints it.
 pub(crate) const TAG: &str = "DNP";
 
-/// Whether the symbol's part is marked Do not populate. A symbol without a part, such as a
-/// sheet-only graphic, is never marked.
-pub(super) fn marked(project: &Project, symbol: &SymbolPlacement) -> bool {
-    project.component(symbol).is_some_and(|part| part.metadata.attributes.do_not_populate)
+/// Whether the shown build leaves the symbol's part off the board. `build` is the previewed
+/// assembly variant, whose own choice wins over the part's Do not populate attribute; None shows
+/// Base. A symbol without a part, such as a sheet-only graphic, is never marked.
+pub(super) fn marked(project: &Project, symbol: &SymbolPlacement, build: Option<&Variant>) -> bool {
+    project.component(symbol).is_some_and(|part| build.map_or(part.metadata.attributes.do_not_populate, |build| !build.fitted(part)))
 }
 
 /// The ink for a symbol's body, pins and fields. A Do not populate part's plain ink is drawn at

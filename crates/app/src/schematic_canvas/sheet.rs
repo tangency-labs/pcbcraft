@@ -32,6 +32,8 @@ pub(super) struct Overlay<'a> {
     pub editing: Option<&'a crate::inline_text::Target>,
     /// Values shown instead of the saved ones, by component.
     pub sources: &'a fields::SourceLabels,
+    /// The previewed assembly variant, whose fitted choices the [`dnp`] marks follow. None is Base.
+    pub build: Option<&'a pcbcraft_engine::board::assembly::variants::Variant>,
     pub graphic_at: Option<Point>,
     pub bus_at: Option<Point>,
     pub label_at: Option<crate::net_labels::Placement>,
@@ -104,7 +106,7 @@ impl Sheet<'_> {
     }
 
     /// Paint the symbols, the selected ones on top, then their reference, value and other text.
-    /// A Do not populate part is drawn in dimmed ink with a thin cross over its body in the full
+    /// A part that the shown build does not populate is drawn in dimmed ink with a thin cross over its body in the full
     /// ink (see [`dnp`]). `text` receives the bounds of each painted text.
     pub(super) fn symbols(&self, overlay: &Overlay<'_>, text: impl FnMut(Rect)) {
         let Self { painter, project, camera, rect, display, .. } = *self;
@@ -126,7 +128,7 @@ impl Sheet<'_> {
                 } else {
                     (tokens.text, false)
                 };
-                let unfitted = dnp::marked(project, symbol);
+                let unfitted = dnp::marked(project, symbol, overlay.build);
                 let preview = overlay.moved.is_some_and(|(moving, _)| moving.id() == symbol.id())
                     || (overlay.moving_selection() && selected.symbols.contains(&symbol.id()));
                 paint_symbol_with_state(
@@ -145,7 +147,19 @@ impl Sheet<'_> {
                 }
             }
         }
-        fields::paint(painter, project, camera, rect, selected, overlay.highlighted, overlay.editing, overlay.sources, overlay.preview_field, text);
+        fields::paint(
+            painter,
+            project,
+            camera,
+            rect,
+            selected,
+            overlay.highlighted,
+            overlay.editing,
+            overlay.sources,
+            overlay.build,
+            overlay.preview_field,
+            text,
+        );
     }
 
     /// Paint what lies over the symbols: no-connect marks, net labels, notes, sheet symbols and
@@ -217,6 +231,7 @@ impl Sheet<'_> {
             net: None,
             editing: None,
             sources: &sources,
+            build: None,
             graphic_at: None,
             bus_at: None,
             label_at: None,
