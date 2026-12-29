@@ -4518,6 +4518,7 @@ impl PcbApp {
             Dialog::CommandSearch(search) => self.command_search_dialog(ctx, search),
             Dialog::Preferences(mut window) => {
                 window.per_net_loop_removal = self.board_appearance.has_any_remove_loops_override();
+                window.trackpad_detection_available = self.trackpad_detection.0;
                 #[cfg(not(target_arch = "wasm32"))]
                 let outcome = window.show(
                     ctx,
@@ -4525,18 +4526,10 @@ impl PcbApp {
                     &mut self.keymap,
                     &mut self.library_preferences,
                     self.session.libraries(),
-                    self.trackpad_detection.0,
                     &mut self.assistant,
                 );
                 #[cfg(target_arch = "wasm32")]
-                let outcome = window.show(
-                    ctx,
-                    &mut self.preferences,
-                    &mut self.keymap,
-                    &mut self.library_preferences,
-                    self.session.libraries(),
-                    self.trackpad_detection.0,
-                );
+                let outcome = window.show(ctx, &mut self.preferences, &mut self.keymap, &mut self.library_preferences, self.session.libraries());
                 if std::mem::take(&mut window.import_theme) {
                     self.start_theme_import(ctx, window.session());
                 }

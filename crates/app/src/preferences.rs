@@ -1159,6 +1159,12 @@ pub(crate) struct PreferencesWindow {
     /// Whether any saved per-net override forces automatic loop removal (`RemoveLoops`), refreshed
     /// by the host before showing the window so `Remove loops with vias` stays editable.
     pub(crate) per_net_loop_removal: bool,
+    /// Whether this running app can tell a two-finger trackpad scroll from a wheel scroll right
+    /// now, refreshed by the host before showing the window so Navigation's trackpad row and
+    /// Shortcuts' trackpad wording match the app's own capability. Defaults to
+    /// [`scroll_guess_precise`] so a window built directly, without going through the app (as in
+    /// a test), still shows the row on every native platform.
+    pub(crate) trackpad_detection_available: bool,
     /// Identifies this opening of the window, so a theme file picked for it is used only while
     /// it stays open, never by a later Preferences window.
     session: u64,
@@ -1350,6 +1356,7 @@ impl PreferencesWindow {
             scheme_name: String::new(),
             scheme_error: None,
             per_net_loop_removal: false,
+            trackpad_detection_available: scroll_guess_precise(),
             session: {
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -1426,10 +1433,9 @@ impl PreferencesWindow {
 
     /// Draw the window. OK keeps the changes; Cancel, Esc and × restore the kept settings;
     /// Apply keeps them and stays open; Restore page defaults resets the open page only.
-    /// `keymap` drives the interactive Shortcuts page. `trackpad_detection_available` gates the
-    /// Navigation page's trackpad row and the Shortcuts page's trackpad wording. The AI page
-    /// saves its own settings as they change, so Cancel doesn't undo them, and asking to add an
-    /// agent returns [`Outcome::AddAgent`] with this window left as it was.
+    /// `keymap` drives the interactive Shortcuts page. The AI page saves its
+    /// own settings as they change, so Cancel doesn't undo them, and asking to add an agent
+    /// returns [`Outcome::AddAgent`] with this window left as it was.
     pub(crate) fn show(
         &mut self,
         ctx: &egui::Context,
@@ -1437,7 +1443,6 @@ impl PreferencesWindow {
         keymap: &mut crate::keymap::Keymap,
         library_preferences: &mut crate::placement_filters::Settings,
         catalog: &pcbcraft_engine::library::sources::Catalog,
-        trackpad_detection_available: bool,
         #[cfg(not(target_arch = "wasm32"))] assistant: &mut crate::assistant::Assistant,
     ) -> Outcome {
         adopt_outside_changes(&mut self.kept, &self.seen, preferences);
@@ -1465,7 +1470,7 @@ impl PreferencesWindow {
             was_searching,
             shortcuts_shown: false,
             per_net_loop_removal: self.per_net_loop_removal,
-            trackpad_detection_available,
+            trackpad_detection_available: self.trackpad_detection_available,
             pending_scale: &mut self.pending_scale,
             #[cfg(not(target_arch = "wasm32"))]
             saving: &mut self.saving,
@@ -3386,9 +3391,9 @@ mod tests {
                 let catalog = pcbcraft_engine::library::sources::Catalog::default();
                 host.window.per_net_loop_removal = host.per_net_loop_removal;
                 #[cfg(not(target_arch = "wasm32"))]
-                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, true, &mut host.assistant);
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, &mut host.assistant);
                 #[cfg(target_arch = "wasm32")]
-                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog, true);
+                let _ = host.window.show(ctx, &mut host.preferences, &mut host.keymap, &mut host.library, &catalog);
             },
             host,
         );
