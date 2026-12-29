@@ -193,10 +193,7 @@ fn duplicate_reference_on_excluded_attachment_owner_is_refused() {
     duplicated.open_snapshot(loaded);
 
     let err = duplicated.execute(EXPORT_IPC2581, &json!({})).unwrap_err();
-    assert!(
-        matches!(&err, CommandError::Unavailable(message) if message.contains("Duplicate references in the selected output: R1.")),
-        "{err:?}"
-    );
+    assert!(matches!(&err, CommandError::Unavailable(message) if message.contains("Duplicate references in the selected output: R1.")), "{err:?}");
 
     // Repairing the duplicate unblocks IPC-2581 export and preserves the attached hardware line.
     let preview = duplicated.execute(crate::annotation::PREVIEW, &json!({"options":{"reset_duplicates":true}})).unwrap();
