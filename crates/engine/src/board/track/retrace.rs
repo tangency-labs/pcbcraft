@@ -42,7 +42,7 @@ const MAX_LAND_DIRECTIONS: usize = 64;
 const MAX_LIMIT_PASSES: usize = 16;
 
 /// Why a track stopped short of its next width, with the obstacle or land that blocked it.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct Stop {
     reason: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1418,6 +1418,22 @@ impl<'a> ParallelGuard<'a> {
         Ok(Some(self.run_stop(&rows[index], &finding.items)))
     }
 
+    /// Whether `recorded` still describes a parallel-run violation when `rows[index]` takes
+    /// `width_nm` beside `other`.
+    async fn has_trial_stop(&mut self, rows: &[Row], other: &[i64], index: usize, width_nm: i64, recorded: &Stop) -> Result<bool, CommandError> {
+        let widths: Vec<_> = rows
+            .iter()
+            .zip(other)
+            .enumerate()
+            .map(|(j, (row, &other))| (row.track.id, if j == index { width_nm } else { other }))
+            .collect();
+        let after = self.runs(&widths).await?;
+        Ok(worse_runs(&self.before, &after)
+            .into_iter()
+            .filter_map(|run| after.get(&run))
+            .any(|finding| self.run_stop(&rows[index], &finding.items) == *recorded))
+    }
+
     /// Name a track on the other net of this specific run.
     fn run_stop(&self, row: &Row, items: &[String]) -> Stop {
         let own = &self.query.objects()[row.source].intended_nets;
@@ -1743,6 +1759,12 @@ async fn gate_limits(
 
 /// The rule behind a finding that row `i` causes, and the zone, pad or other object it is about.
 fn finding_stop(view: BoardView<'_>, rows: &[Row], i: usize, finding: &NewFinding) -> Stop {
+    finding_stop_at(view, rows, i, finding, |j| rows[j].width_nm)
+}
+
+/// [`finding_stop`] against explicit candidate widths, so a solo recheck treats only tracks that
+/// actually moved in that candidate as changed.
+fn finding_stop_at(view: BoardView<'_>, rows: &[Row], i: usize, finding: &NewFinding, width: impl Fn(usize) -> i64) -> Stop {
     let track = &rows[i].track;
     let reason = match finding.kind {
         None | Some(Kind::ZoneDisconnected) => "zone_connectivity",
@@ -1762,7 +1784,8 @@ fn finding_stop(view: BoardView<'_>, rows: &[Row], i: usize, finding: &NewFindin
         // The zone comes first, then its pad.
         Some(Kind::ThermalSpokes) => finding.items.get(1),
         _ => {
-            let changed: BTreeSet<_> = rows.iter().filter(|row| row.width_nm != row.track.width_nm).map(|row| row.track.id.to_string()).collect();
+            let changed: BTreeSet<_> =
+                rows.iter().enumerate().filter(|&(j, row)| width(j) != row.track.width_nm).map(|(_, row)| row.track.id.to_string()).collect();
             let own = track.id.to_string();
             // A solo trial can change this track only in the candidate, not yet in `rows`.
             finding.items.iter().find(|item| **item != own && !changed.contains(*item)).or_else(|| finding.items.iter().find(|item| **item != own))
@@ -2022,20 +2045,69 @@ async fn design_stop(
     Ok(Some(finding_stop(view, rows, i, &finding)))
 }
 
+/// Tracks rival minimum evaluations across `plan` passes so board-dependent solo failures are
+/// reconsidered when the surviving board changes, without spinning on unchanged boards or
+/// overwriting a still-valid independent design stop with a later rival's clearance.
+struct RivalState {
+    last: Option<(Vec<i64>, Vec<bool>)>,
+    design_stops: Vec<Option<(Vec<i64>, Stop)>>,
+}
+
+/// Whether a previously recorded solo design stop still holds at `trial` on the current safe board,
+/// returning the widths it was verified against. Clamps later rival growth to `recorded_widths` so
+/// a newly grown neighbour cannot short to `i` or introduce unrelated conflicts while rechecking
+/// whether `recorded` survived every shrink on the current board.
+async fn design_stop_still_holds(
+    rows: &[Row],
+    (i, trial): (usize, i64),
+    (recorded_widths, recorded): (&[i64], &Stop),
+    policy: &Policy<'_>,
+    (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
+) -> Result<Option<Vec<i64>>, CommandError> {
+    if rows.iter().zip(recorded_widths).all(|(row, &then)| row.width_nm >= then) {
+        return Ok(Some(recorded_widths.to_vec()));
+    }
+    let checked: Vec<i64> = rows.iter().zip(recorded_widths).map(|(row, &then)| row.width_nm.min(then)).collect();
+    if recorded.reason == "parallel_run"
+        && let Some(guard) = guard
+    {
+        let holds = guard.has_trial_stop(rows, &checked, i, trial, recorded).await?;
+        return Ok(holds.then_some(checked));
+    }
+    let next = candidate(policy.snapshot, rows, |j| if j == i { trial } else { checked[j] })?
+        .ok_or_else(|| CommandError::Unavailable("Missing retrace rival trial.".into()))?;
+    let view = next.board_view(policy.target).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+    let holds = gate.new_findings(&next).await?.iter().any(|finding| finding_stop_at(view, rows, i, finding, |j| checked[j]) == *recorded);
+    Ok(holds.then_some(checked))
+}
+
 /// A raised minimum that fails the design check on its own cannot veto a neighbour.
 /// Test rivals against the same safe board, then install only viable minima together
 /// to keep genuine competition symmetric. Release unopposed rows for a full replan.
 async fn reconsider_minima(
     overlay: &mut Overlay<'_>,
     around: &Surroundings<'_>,
-    (rows, holds): (&mut [Row], &mut [Hold]),
+    (rows, holds, state): (&mut [Row], &mut [Hold], &mut RivalState),
     targets: &[Option<Target>],
     policy: &Policy<'_>,
     (guard, gate): (&mut Option<ParallelGuard<'_>>, &mut DesignGate<'_>),
 ) -> Result<bool, CommandError> {
+    let rivals: Vec<bool> = holds.iter().map(|&hold| hold == Hold::Rival).collect();
+    if !rivals.iter().any(|&is_rival| is_rival) {
+        return Ok(false);
+    }
+    let widths: Vec<i64> = rows.iter().map(|row| row.width_nm).collect();
+    // Skip rechecking when the settled board is unchanged and no new rival joined: every
+    // surviving rival already has its stop from `last_widths` and cannot become unopposed.
+    if let Some((last_widths, last_rivals)) = &state.last
+        && *last_widths == widths
+        && rivals.iter().zip(last_rivals).all(|(&now, &was)| !now || was)
+    {
+        return Ok(false);
+    }
     let mut viable = Vec::new();
-    for (i, hold) in holds.iter_mut().enumerate() {
-        if *hold != Hold::Rival {
+    for (i, &is_rival) in rivals.iter().enumerate() {
+        if !is_rival {
             continue;
         }
         yield_unit().await;
@@ -2044,16 +2116,42 @@ async fn reconsider_minima(
         let row = &rows[i];
         let stop = match row.probe(overlay, around).clearance(minimum, &row.contacts)? {
             // Another rival's growth can release a held shrink and clear this minimum.
-            // Keep it in the rival set for the next safe plan, without forcing a retry.
-            Some(stop) => stop,
+            // Keep a still-valid independent design stop over a later rival's clearance.
+            Some(local_stop) => {
+                if let Some((recorded_widths, recorded_stop)) = state.design_stops[i].take() {
+                    if let Some(verified) =
+                        design_stop_still_holds(rows, (i, minimum), (&recorded_widths, &recorded_stop), policy, (guard, gate)).await?
+                    {
+                        state.design_stops[i] = Some((verified, recorded_stop.clone()));
+                        recorded_stop
+                    } else {
+                        local_stop
+                    }
+                } else {
+                    local_stop
+                }
+            }
             None => {
-                let Some(stop) = design_stop(rows, i, minimum, policy, guard, gate).await? else {
-                    viable.push((i, minimum));
-                    continue;
+                let stop = if let Some((recorded_widths, recorded_stop)) = &state.design_stops[i]
+                    && *recorded_widths == widths
+                {
+                    Some(recorded_stop.clone())
+                } else {
+                    design_stop(rows, i, minimum, policy, guard, gate).await?
                 };
-                // Keep the independent cause, not the clearance lost when its rival grows.
-                *hold = Hold::Permanent;
-                stop
+                match stop {
+                    None => {
+                        state.design_stops[i] = None;
+                        viable.push((i, minimum));
+                        continue;
+                    }
+                    // Keep board-dependent solo failures eligible for reconsideration when the
+                    // surviving board changes (for example after a dependent shrink).
+                    Some(design) => {
+                        state.design_stops[i] = Some((widths.clone(), design.clone()));
+                        design
+                    }
+                }
             }
         };
         rows[i].fixed = Some(stop.clone());
@@ -2078,6 +2176,7 @@ async fn reconsider_minima(
         yield_unit().await;
         rows[i].install(overlay, rows[i].track.width_nm)?;
     }
+    state.last = Some((widths, rivals));
     Ok(released)
 }
 
@@ -2158,6 +2257,7 @@ async fn plan(
 ) -> Result<Option<Arc<Project>>, CommandError> {
     let mut holds: Vec<Hold> = rows.iter().map(|row| if row.protected || row.fixed.is_some() { Hold::Permanent } else { Hold::Initial }).collect();
     let mut floors = vec![0_i64; rows.len()];
+    let mut rivals = RivalState { last: None, design_stops: vec![None; rows.len()] };
     let mut limit_passes = 0;
     loop {
         for row in rows.iter_mut() {
@@ -2250,7 +2350,7 @@ async fn plan(
                 if release_conditional(overlay, around, rows, targets, (&mut holds, &mut floors), true).await? {
                     continue;
                 }
-                if reconsider_minima(overlay, around, (rows, &mut holds), targets, policy, (guard, gate)).await? {
+                if reconsider_minima(overlay, around, (rows, &mut holds, &mut rivals), targets, policy, (guard, gate)).await? {
                     continue;
                 }
                 best
