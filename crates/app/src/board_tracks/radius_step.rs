@@ -274,17 +274,11 @@ mod tests {
     /// Only Alt and the wheel change the radius; a touchpad's small motions add up to a step.
     #[test]
     fn only_the_wheel_with_alt_is_taken() {
-        let wheel = |unit, y, modifiers| Event::MouseWheel {
-            source: MouseWheelSource::Unknown,
-            unit,
-            delta: vec2(0., y),
-            phase: TouchPhase::Move,
-            modifiers,
-        };
+        let wheel = |unit, y, modifiers, source| Event::MouseWheel { source, unit, delta: vec2(0., y), phase: TouchPhase::Move, modifiers };
         let mut events = vec![
-            wheel(MouseWheelUnit::Line, 1., Modifiers::NONE),
-            wheel(MouseWheelUnit::Line, 2., Modifiers::ALT),
-            wheel(MouseWheelUnit::Line, 1., Modifiers::ALT | Modifiers::SHIFT),
+            wheel(MouseWheelUnit::Line, 1., Modifiers::NONE, MouseWheelSource::Unknown),
+            wheel(MouseWheelUnit::Line, 2., Modifiers::ALT, MouseWheelSource::Unknown),
+            wheel(MouseWheelUnit::Line, 1., Modifiers::ALT | Modifiers::SHIFT, MouseWheelSource::Unknown),
         ];
         let mut rest = 0.;
         assert_eq!(take_wheel(&mut events, &mut rest, false), 2);
@@ -294,8 +288,19 @@ mod tests {
         assert_eq!(events.len(), 1);
         let mut turned = 0;
         for _ in 0..8 {
-            turned += take_wheel(&mut vec![wheel(MouseWheelUnit::Point, -10., Modifiers::ALT)], &mut rest, false);
+            turned += take_wheel(&mut vec![wheel(MouseWheelUnit::Point, -10., Modifiers::ALT, MouseWheelSource::Unknown)], &mut rest, false);
         }
         assert_eq!(turned, -2);
+    }
+
+    /// `take_wheel` does not look at the device tag, so a trackpad-sourced Alt scroll is taken
+    /// out of `events` the same as a wheel's, and so never reaches the camera as a pan.
+    #[test]
+    fn a_trackpad_tagged_alt_scroll_is_taken_too() {
+        let wheel = |unit, y, modifiers, source| Event::MouseWheel { source, unit, delta: vec2(0., y), phase: TouchPhase::Move, modifiers };
+        let mut events = vec![wheel(MouseWheelUnit::Point, 40., Modifiers::ALT, MouseWheelSource::Trackpad)];
+        let mut rest = 0.;
+        assert_eq!(take_wheel(&mut events, &mut rest, false), 1);
+        assert!(events.is_empty());
     }
 }

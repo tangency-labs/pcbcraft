@@ -1,6 +1,6 @@
 use std::ops::RangeInclusive;
 
-use egui::{Event, Modifiers, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
+use egui::{Event, Modifiers, MouseWheelSource, MouseWheelUnit, PointerButton, Pos2, Rect, Response, Vec2, pos2, vec2};
 use pcbcraft_chrome::{grid, theme};
 use pcbcraft_engine::{
     Project,
@@ -1250,22 +1250,47 @@ struct Wheel {
     pan: Vec2,
 }
 
-/// Normalize mouse-wheel units and pinch gestures, then apply the navigation settings.
-/// Speed and direction change wheel zoom only; `pan_reverse_x`/`pan_reverse_y` change pan only;
-/// a pinch follows the fingers.
+/// Which kind of device sent a scroll event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollDevice {
+    Wheel,
+    Trackpad,
+}
+
+/// Classify a scroll event by its tag, falling back to its unit where the platform leaves the
+/// event untagged. `guess_precise` is true on native builds: an untagged scroll in precise
+/// (`Point`) units is then a trackpad, since winit tags every wheel there. Browsers report
+/// pixels for wheels too, so an untagged browser scroll is always treated as a wheel.
+fn scroll_device(source: MouseWheelSource, unit: MouseWheelUnit, guess_precise: bool) -> ScrollDevice {
+    match source {
+        MouseWheelSource::Trackpad | MouseWheelSource::Momentum => ScrollDevice::Trackpad,
+        MouseWheelSource::Wheel => ScrollDevice::Wheel,
+        MouseWheelSource::Unknown if guess_precise && unit == MouseWheelUnit::Point => ScrollDevice::Trackpad,
+        MouseWheelSource::Unknown => ScrollDevice::Wheel,
+    }
+}
+
+/// Normalize mouse-wheel units and pinch gestures, classify each event's device, then apply the
+/// navigation settings. An event pans when Ctrl/Cmd is up and either it comes from a trackpad
+/// with `trackpad_pan` on, or `scroll` is set to pan; otherwise it zooms. Speed and direction
+/// change wheel zoom only; `pan_reverse_x`/`pan_reverse_y` change pan only; a pinch always
+/// zooms, following the fingers.
 fn wheel(events: &[Event], viewport_height: f32, navigation: Navigation) -> Wheel {
     let direction = if navigation.reverse_zoom { -1.0 } else { 1.0 };
     let pan_signs = navigation.pan_signs();
+    let guess_precise = cfg!(not(target_arch = "wasm32"));
     let mut out = Wheel::default();
     for event in events {
         match event {
-            Event::MouseWheel { unit, delta, modifiers, .. } if delta.is_finite() => {
+            Event::MouseWheel { source, unit, delta, modifiers, .. } if delta.is_finite() => {
                 let scale = match unit {
                     MouseWheelUnit::Point => 1.0,
                     MouseWheelUnit::Line => 40.0,
                     MouseWheelUnit::Page => viewport_height,
                 };
-                if navigation.scroll == ScrollAction::Pan && !modifiers.command {
+                let trackpad = scroll_device(*source, *unit, guess_precise) == ScrollDevice::Trackpad;
+                let pans = !modifiers.command && (navigation.scroll == ScrollAction::Pan || (trackpad && navigation.trackpad_pan));
+                if pans {
                     out.pan += *delta * scale * pan_signs;
                 } else {
                     out.zoom += (delta.y * scale * 0.004 * navigation.zoom_speed()).clamp(-1.5, 1.5) * direction;
@@ -1786,28 +1811,75 @@ mod tests {
         assert!(camera.wheel_zoom.is_none());
     }
 
-    fn scroll(y: f32, command: bool) -> Event {
+    /// Builds a raw scroll event, as a test double for what winit or the browser reports.
+    fn scroll_from(source: MouseWheelSource, unit: MouseWheelUnit, delta: Vec2, command: bool) -> Event {
         let modifiers = if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
-        Event::MouseWheel {
-            source: egui::MouseWheelSource::Unknown,
-            unit: MouseWheelUnit::Point,
-            delta: vec2(0.0, y),
-            modifiers,
-            phase: egui::TouchPhase::Move,
-        }
+        Event::MouseWheel { source, unit, delta, modifiers, phase: egui::TouchPhase::Move }
+    }
+
+    // A mouse wheel, as every existing wheel test below means.
+    fn scroll(y: f32, command: bool) -> Event {
+        scroll_from(MouseWheelSource::Wheel, MouseWheelUnit::Point, vec2(0.0, y), command)
     }
 
     /// A point-unit scroll of unknown source with its own delta on each axis, holding the
     /// command modifier when `command` is set.
     fn scroll_xy(x: f32, y: f32, command: bool) -> Event {
-        let modifiers = if command { egui::Modifiers::COMMAND } else { egui::Modifiers::NONE };
-        Event::MouseWheel {
-            source: egui::MouseWheelSource::Unknown,
-            unit: MouseWheelUnit::Point,
-            delta: vec2(x, y),
-            modifiers,
-            phase: egui::TouchPhase::Move,
+        scroll_from(MouseWheelSource::Wheel, MouseWheelUnit::Point, vec2(x, y), command)
+    }
+
+    /// `scroll_device` tags a macOS-reported trackpad or wheel event by its source, and falls
+    /// back to the unit, and then the platform, only when the source is unknown.
+    #[test]
+    fn scroll_device_follows_the_tag_then_the_unit() {
+        use MouseWheelSource::{Momentum, Trackpad, Unknown, Wheel};
+        use MouseWheelUnit::{Line, Page, Point};
+        for native in [true, false] {
+            assert_eq!(scroll_device(Trackpad, Point, native), ScrollDevice::Trackpad);
+            assert_eq!(scroll_device(Momentum, Point, native), ScrollDevice::Trackpad);
+            assert_eq!(scroll_device(Wheel, Point, native), ScrollDevice::Wheel);
+            assert_eq!(scroll_device(Wheel, Line, native), ScrollDevice::Wheel);
+            assert_eq!(scroll_device(Unknown, Line, native), ScrollDevice::Wheel);
+            assert_eq!(scroll_device(Unknown, Page, native), ScrollDevice::Wheel);
         }
+        assert_eq!(scroll_device(Unknown, Point, true), ScrollDevice::Trackpad);
+        assert_eq!(scroll_device(Unknown, Point, false), ScrollDevice::Wheel);
+    }
+
+    /// A tagged trackpad swipe, or the momentum that follows it, pans at the default settings,
+    /// while a mouse wheel notch still zooms.
+    #[test]
+    fn a_trackpad_scroll_pans_by_default_and_a_wheel_still_zooms() {
+        let defaults = Navigation::default();
+        let swipe = [scroll_from(MouseWheelSource::Trackpad, MouseWheelUnit::Point, vec2(12.0, -30.0), false)];
+        let moved = wheel(&swipe, 500.0, defaults);
+        assert_eq!((moved.pan, moved.zoom), (vec2(12.0, -30.0), 0.0));
+        let coast = [scroll_from(MouseWheelSource::Momentum, MouseWheelUnit::Point, vec2(0.0, -8.0), false)];
+        assert_eq!(wheel(&coast, 500.0, defaults).pan, vec2(0.0, -8.0));
+        let notch = [scroll_from(MouseWheelSource::Wheel, MouseWheelUnit::Line, vec2(0.0, 1.0), false)];
+        let turned = wheel(&notch, 500.0, defaults);
+        assert!(turned.zoom > 0.0 && turned.pan == Vec2::ZERO);
+    }
+
+    /// Ctrl/Cmd always zooms a trackpad swipe, and turning `trackpad_pan` off makes it follow
+    /// the wheel's own `scroll` setting instead.
+    #[test]
+    fn a_trackpad_scroll_zooms_with_command_or_with_the_setting_off() {
+        let swipe = |command| [scroll_from(MouseWheelSource::Trackpad, MouseWheelUnit::Point, vec2(0.0, 30.0), command)];
+        assert!(wheel(&swipe(true), 500.0, Navigation::default()).zoom > 0.0);
+        let off = Navigation { trackpad_pan: false, ..Navigation::default() };
+        let followed = wheel(&swipe(false), 500.0, off);
+        assert!(followed.zoom > 0.0 && followed.pan == Vec2::ZERO);
+        let off_pans = Navigation { scroll: ScrollAction::Pan, ..off };
+        assert_eq!(wheel(&swipe(false), 500.0, off_pans).pan, vec2(0.0, 30.0));
+    }
+
+    /// A trackpad pan follows the same per-axis reversal as a wheel pan.
+    #[test]
+    fn trackpad_pan_follows_the_reverse_settings() {
+        let reversed = Navigation { pan_reverse_x: true, pan_reverse_y: true, ..Navigation::default() };
+        let swipe = [scroll_from(MouseWheelSource::Trackpad, MouseWheelUnit::Point, vec2(12.0, -30.0), false)];
+        assert_eq!(wheel(&swipe, 500.0, reversed).pan, vec2(-12.0, 30.0));
     }
 
     #[test]

@@ -1062,7 +1062,10 @@ impl Action {
                 frames.push(vec![
                     Event::PointerMoved(snapshot.point(target)?),
                     Event::MouseWheel {
-                        source: egui::MouseWheelSource::Unknown,
+                        // Tagged as a wheel so `ui.scroll` always zooms, matching a mouse: the
+                        // trackpad-pan default must not change what automation and the rendered
+                        // performance replays do.
+                        source: egui::MouseWheelSource::Wheel,
                         phase: egui::TouchPhase::Move,
                         unit: egui::MouseWheelUnit::Point,
                         delta: egui::vec2(delta_x, delta_y),

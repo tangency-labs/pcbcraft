@@ -39,7 +39,8 @@ const ZOOM_SPEED_RANGE: std::ops::RangeInclusive<u16> = 50..=200;
 pub enum ScrollAction {
     #[default]
     Zoom,
-    /// Scrolling pans; hold Ctrl (⌘ on macOS) to zoom. Suits trackpads.
+    /// Scrolling pans, including from a mouse wheel; hold Ctrl (⌘ on macOS) to zoom. A trackpad
+    /// pans by default on its own, through `trackpad_pan`, with or without this setting.
     Pan,
 }
 
@@ -51,7 +52,8 @@ pub enum ZoomAround {
     Center,
 }
 
-/// Canvas navigation. The defaults keep the wheel zooming around the pointer.
+/// Canvas navigation. The defaults keep a wheel zooming around the pointer and a trackpad
+/// panning, on the platforms that can tell the two apart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Navigation {
@@ -70,6 +72,10 @@ pub struct Navigation {
     pub pan_reverse_x: bool,
     /// Reverses vertical panning, independently of `pan_reverse_x`.
     pub pan_reverse_y: bool,
+    /// A two-finger trackpad scroll pans instead of zooming, where the platform can tell a
+    /// trackpad from a wheel. Off makes a trackpad follow `scroll`, like a wheel. A pinch
+    /// always zooms, regardless of this setting.
+    pub trackpad_pan: bool,
 }
 
 impl Default for Navigation {
@@ -83,6 +89,7 @@ impl Default for Navigation {
             right_drag_pan: false,
             pan_reverse_x: false,
             pan_reverse_y: false,
+            trackpad_pan: true,
         }
     }
 }
@@ -2607,6 +2614,7 @@ mod tests {
                 right_drag_pan: true,
                 pan_reverse_x: true,
                 pan_reverse_y: true,
+                trackpad_pan: false,
             },
             grid_opacity_percent: 35,
             schematic_grid_visible: false,
@@ -2826,6 +2834,7 @@ mod tests {
         let older = Preferences::parse(r#"{"navigation":{"scroll":"Pan","reverse_zoom":true}}"#).navigation;
         assert_eq!((older.scroll, older.reverse_zoom), (ScrollAction::Pan, true));
         assert!(!older.pan_reverse_x && !older.pan_reverse_y);
+        assert!(older.trackpad_pan);
         assert_eq!(Navigation::default().pan_signs(), egui::vec2(1.0, 1.0));
     }
 
