@@ -2795,7 +2795,8 @@ mod tests {
         for include_locked in [true, false] {
             app.views.view_mut(layout).unwrap().filters.include_locked = include_locked;
             for modifier in [egui::Modifiers::SHIFT, egui::Modifiers::COMMAND] {
-                app.views.probe_update_parts(layout, board, &BTreeSet::from([part]), &app.session);
+                let parts = BTreeSet::from([part]);
+                app.views.probe_update_parts(layout, board, &parts, &parts, &app.session);
                 assert_eq!(app.views.render_highlight(render, &app.session), BTreeSet::from([pick::footprint_id(front)]));
                 app.click_render(&ctx, render, canvas, point, modifier).unwrap();
                 let expected = if modifier.shift { BTreeSet::from([pick::footprint_id(back)]) } else { BTreeSet::new() };
