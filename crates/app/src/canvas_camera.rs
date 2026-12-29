@@ -1258,9 +1258,10 @@ enum ScrollDevice {
 }
 
 /// Classify a scroll event by its tag, falling back to its unit where the platform leaves the
-/// event untagged. `guess_precise` is true on native builds: an untagged scroll in precise
-/// (`Point`) units is then a trackpad, since winit tags every wheel there. Browsers report
-/// pixels for wheels too, so an untagged browser scroll is always treated as a wheel.
+/// event untagged. `guess_precise` is true on native builds: there, a wheel arrives either
+/// tagged as a wheel or in line/page units, so an untagged scroll in precise (`Point`) units is
+/// taken to be a trackpad. Browsers report pixels for wheels too, so an untagged browser scroll
+/// is always treated as a wheel.
 fn scroll_device(source: MouseWheelSource, unit: MouseWheelUnit, guess_precise: bool) -> ScrollDevice {
     match source {
         MouseWheelSource::Trackpad | MouseWheelSource::Momentum => ScrollDevice::Trackpad,

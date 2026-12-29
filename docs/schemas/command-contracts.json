@@ -46368,6 +46368,9 @@
             "minLength": 1,
             "type": "string"
           },
+          "trackpad_pan": {
+            "type": "boolean"
+          },
           "units": {
             "enum": [
               "mil",

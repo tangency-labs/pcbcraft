@@ -1849,6 +1849,10 @@ fn preferences_restore_defaults_for_the_open_page() {
     click(&mut harness, "Reversed");
     click(&mut harness, "Center of view");
     click(&mut harness, "Zoom");
+    // Mouse buttons sits below the fold now that Wheel and trackpad carries an extra row;
+    // scroll it into view explicitly, the same way other below-the-fold preferences do.
+    harness.get_by_label("Pan view").scroll_to_me();
+    harness.run();
     click(&mut harness, "Pan view");
     assert!(harness.state().preferences().navigation.reverse_zoom);
     assert!(harness.state().preferences().navigation.middle_drag_zoom);
@@ -1922,6 +1926,9 @@ fn preferences_search_filters_rows_across_pages() {
     harness.get_by_label("Theme");
     assert!(harness.query_by_role_and_label(egui::accesskit::Role::Slider, "Zoom speed").is_none());
 
+    search(&mut harness, "trackpad");
+    harness.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Two-finger scroll pans");
+
     search(&mut harness, "Draw wire");
     harness.get_by_label("Draw wire");
     harness.key_press(Key::Enter);
@@ -1937,6 +1944,24 @@ fn preferences_search_filters_rows_across_pages() {
     harness.run();
     assert!(matches!(harness.state().dialog, Dialog::Preferences(_)), "Esc clears the search first");
     harness.get_by_label("Add symbol");
+}
+
+/// Two-finger scroll pans is a checkbox under the Wheel and trackpad section of Navigation, on
+/// by default. Turning it off clears the preference field, and Restore page defaults turns it
+/// back on.
+#[test]
+fn two_finger_scroll_row_toggles_and_restores() {
+    let mut harness = harness();
+    click(&mut harness, "Preferences");
+    click(&mut harness, "Navigation");
+    harness.get_by_label("WHEEL AND TRACKPAD");
+    assert!(harness.state().preferences().navigation.trackpad_pan);
+    let checkbox = egui::accesskit::Role::CheckBox;
+    harness.get_by_role_and_label(checkbox, "Two-finger scroll pans").click();
+    harness.run();
+    assert!(!harness.state().preferences().navigation.trackpad_pan);
+    click(&mut harness, "Restore page defaults");
+    assert!(harness.state().preferences().navigation.trackpad_pan);
 }
 
 /// Reverse horizontal/vertical pan direction are two checkboxes under Scrolling on Navigation.
@@ -1960,9 +1985,10 @@ fn pan_reversal_rows_toggle_and_restore() {
     assert!(!harness.state().preferences().navigation.pan_reverse_y);
 }
 
-/// Reverse horizontal/vertical pan direction each publish one enabled live target, `prefs:
-/// pan_reverse_x` and `prefs:pan_reverse_y`, while Navigation is open, and a named click through
-/// live UI automation turns its preference field on, as a live client would from `ui.handles`.
+/// Reverse horizontal/vertical pan direction and two-finger scroll pans each publish one enabled
+/// live target, `prefs:pan_reverse_x`, `prefs:pan_reverse_y` and `prefs:trackpad_pan`, while
+/// Navigation is open, and a named click through live UI automation turns its preference field
+/// on, as a live client would from `ui.handles`.
 #[test]
 fn pan_reversal_rows_publish_live_targets() {
     let mut h = harness();
@@ -1983,8 +2009,8 @@ fn pan_reversal_rows_publish_live_targets() {
         h.state_mut().automation.authorize(owner);
         answer
     };
-    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"prefs:pan_reverse"}));
-    for handle in ["prefs:pan_reverse_x", "prefs:pan_reverse_y"] {
+    let targets = command(&mut h, "ui.handles", json!({"window":0,"prefix":"prefs:"}));
+    for handle in ["prefs:pan_reverse_x", "prefs:pan_reverse_y", "prefs:trackpad_pan"] {
         assert!(
             targets["handles"].as_array().unwrap().iter().any(|target| target["name"] == handle && target["enabled"] == true),
             "{handle} is not an enabled live target: {targets}"

@@ -2208,12 +2208,20 @@ fn interface_scale(ui: &mut Ui, scale: &mut u16, pending: &mut Option<u16>) {
 fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
     settings::heading(ui, "Navigation", "How the mouse and trackpad move around the canvas.");
     let navigation = &mut data.preferences.navigation;
-    settings::section(ui, "Mouse wheel", |ui| {
+    settings::section(ui, "Wheel and trackpad", |ui| {
         settings::row(ui, "Scrolling", |ui| {
             settings::segmented(ui, &mut navigation.scroll, &[(ScrollAction::Zoom, "Zooms"), (ScrollAction::Pan, "Pans")]);
         });
+        settings::row_with_keywords(ui, "Two-finger scroll pans", &["trackpad", "touchpad", "two-finger", "scroll", "pan"], |ui| {
+            let response = settings::checkbox(ui, "Enabled", "Two-finger scroll pans", &mut navigation.trackpad_pan);
+            pcbcraft_chrome::automation::publish(ui, &response, "prefs:trackpad_pan");
+        });
+        settings::hint(
+            ui,
+            "A trackpad scroll pans and a pinch zooms. Hold Ctrl (Cmd on macOS) and scroll to zoom. Off: a trackpad follows Scrolling.",
+        );
         if navigation.scroll == ScrollAction::Pan {
-            settings::hint(ui, "Hold Ctrl and scroll to zoom. Pinch zooms on a trackpad.");
+            settings::hint(ui, "Hold Ctrl and scroll to zoom.");
         }
         settings::row_with_keywords(ui, "Horizontal pan", &["pan", "reverse", "invert", "direction", "trackpad", "scroll"], |ui| {
             let response = settings::checkbox(ui, "Reversed", "Reverse horizontal pan direction", &mut navigation.pan_reverse_x);
@@ -2246,9 +2254,9 @@ fn navigation(ui: &mut Ui, data: &mut PageData<'_>) {
         if navigation.middle_drag_zoom {
             // The drag follows Zoom direction, so the hint does too.
             let hint = if navigation.reverse_zoom {
-                "Drag down to zoom in and up to zoom out. The wheel still follows Mouse wheel."
+                "Drag down to zoom in and up to zoom out. The wheel still follows Wheel and trackpad."
             } else {
-                "Drag up to zoom in and down to zoom out. The wheel still follows Mouse wheel."
+                "Drag up to zoom in and down to zoom out. The wheel still follows Wheel and trackpad."
             };
             settings::hint(ui, hint);
         }
@@ -2296,11 +2304,14 @@ fn ai_page(ui: &mut Ui, data: &mut PageData<'_>) {
     data.request = data.assistant.settings_page(ui);
 }
 
-/// Mouse-wheel and pointer gesture hints derived from the current navigation preferences,
-/// shown in the View section of Preferences → Shortcuts.
+/// Mouse-wheel, trackpad and pointer gesture hints derived from the current navigation
+/// preferences, shown in the View section of Preferences → Shortcuts. A trackpad is not
+/// detected in a browser, so the two-finger scroll and pinch entries only appear on native
+/// builds, gated on `cfg!(not(target_arch = "wasm32"))` the same way the camera gates the guess.
 pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigation) -> Vec<(&'static str, String)> {
     let mut rows = Vec::new();
     let wheel_pans = navigation.scroll == ScrollAction::Pan;
+    let trackpad = cfg!(not(target_arch = "wasm32")) && navigation.trackpad_pan;
     let mut pan_keys: Vec<&str> = Vec::new();
     if wheel_pans {
         pan_keys.push("mouse wheel");
@@ -2311,13 +2322,19 @@ pub(crate) fn navigation_shortcut_rows(ctx: &egui::Context, navigation: Navigati
     if navigation.right_drag_pan {
         pan_keys.push("right-button drag");
     }
+    if trackpad {
+        pan_keys.push("two-finger scroll");
+    }
     let zoom_wheel = if wheel_pans {
         let command = if ctx.os() == egui::os::OperatingSystem::Mac { "Cmd" } else { "Ctrl" };
         format!("{command}+mouse wheel")
     } else {
         "Mouse wheel".to_owned()
     };
-    let zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
+    let mut zoom_keys = if navigation.middle_drag_zoom { format!("{zoom_wheel} or middle-button drag") } else { zoom_wheel };
+    if trackpad {
+        zoom_keys = format!("{zoom_keys} or pinch");
+    }
     rows.push(("Zoom", zoom_keys));
     if !pan_keys.is_empty() {
         rows.push(("Pan", pan_keys.join(" or ")));
@@ -2559,8 +2576,10 @@ mod tests {
         assert_eq!(kept.navigation.reverse_zoom, Preferences::default().navigation.reverse_zoom);
     }
 
-    /// A pan reversal changed outside the window survives Cancel, while a window edit to
-    /// zoom speed beside it in the same Navigation group still goes back.
+    /// A pan reversal or a trackpad-pan change outside the window survives Cancel, while a
+    /// window edit to zoom speed beside it in the same Navigation group still goes back. The
+    /// merge itself has no per-field code to exercise field by field; this only guards that
+    /// `trackpad_pan` rides along with the rest of the serialized preferences.
     #[test]
     fn cancel_adopts_a_pan_reversal_changed_outside_the_window() {
         let mut kept = Preferences::default();
@@ -2568,8 +2587,10 @@ mod tests {
         seen.navigation.zoom_speed_percent += 10;
         let mut now = seen.clone();
         now.navigation.pan_reverse_x = !kept.navigation.pan_reverse_x;
+        now.navigation.trackpad_pan = !kept.navigation.trackpad_pan;
         adopt_outside_changes(&mut kept, &seen, &now);
         assert_eq!(kept.navigation.pan_reverse_x, now.navigation.pan_reverse_x);
+        assert_eq!(kept.navigation.trackpad_pan, now.navigation.trackpad_pan);
         assert_eq!(kept.navigation.zoom_speed_percent, Preferences::default().navigation.zoom_speed_percent);
     }
 

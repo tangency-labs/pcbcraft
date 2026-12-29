@@ -395,6 +395,7 @@ export interface CommandSignatures {
     "theme"?: ("system" | "dark" | "light");
     "theme_file"?: (string | null);
     "theme_import"?: string;
+    "trackpad_pan"?: boolean;
     "units"?: ("mil" | "mm");
     "zoom_around"?: ("pointer" | "center");
     "zoom_speed_percent"?: number;
