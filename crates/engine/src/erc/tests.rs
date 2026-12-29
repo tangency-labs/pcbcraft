@@ -30,6 +30,8 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "capacitor_polarity",
             "multiple_net_names",
             "missing_pull",
+            "single_pin_net",
+            "passive_only_net",
         ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");
@@ -68,9 +70,28 @@ fn registry_order_is_fixed_and_runs_follow_it() {
     assert_eq!(report.rules[9].title, "Missing pull resistors");
     assert_eq!(report.rules[9].total_findings, 0);
     assert!(!report.rules[9].truncated);
-    assert_eq!((report.total_findings, report.total_errors()), (2, 0), "an open pin and a dangling end are warnings");
+    let single = report.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    let finding = &single.findings[0];
+    assert!(finding.key.starts_with("single_pin_net/"));
+    assert_eq!(finding.pins[0].target.part, s.project().unwrap().symbols()[0].component_id());
+    assert_eq!(finding.pins[0].appearances[0].sheet, s.project().unwrap().sheet_target());
+    assert!(!report.passive_only_net().unwrap().enabled);
+    assert_eq!((report.total_findings, report.total_errors()), (3, 0), "an open pin, a dangling end and a single-pin net");
     assert_eq!(report.project, s.project().unwrap().id());
     assert_eq!(report.revision, s.revision());
+}
+
+#[test]
+fn connected_marker_does_not_hide_a_single_pin_net_after_reopening() {
+    let mut s = stub();
+    let part = s.project().unwrap().symbols()[0].component_id();
+    s.apply(crate::no_connect::SET, &json!({"target":{"part":part,"terminal":"1"},"marked":true,"expected_revision":s.revision()})).unwrap();
+    let reopened = crate::persistence::decode_documents(&encode_documents(s.snapshot().unwrap()).unwrap()).unwrap();
+    let report = run_with_strict(&reopened, 42, true);
+    assert!(report.no_connect().unwrap().findings.iter().any(|item| item.rule == "no_connect_connected"));
+    assert_eq!(report.single_pin_net().unwrap().total_findings, 1);
+    assert_eq!(report.passive_only_net().unwrap().total_findings, 0);
 }
 
 /// Two runs on one revision give byte-identical JSON, through the function and the command.
@@ -99,7 +120,7 @@ fn erc_budget_counts_escaped_strings_and_retains_totals_across_detail_lists() {
     let check = report.no_connect().unwrap();
     assert!(check.truncated && report.rules[0].truncated);
     assert!(check.findings.is_empty() && check.wire_findings.is_empty());
-    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 2));
+    assert_eq!((check.total_findings, report.rules[0].total_findings, report.total_findings), (2, 2, 3));
     let frame = json!({"result": budget::current(&report)});
     assert!(serde_json::to_vec(&frame).unwrap().len() <= budget::MAX_FRAME_BYTES);
 }
@@ -186,7 +207,7 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     let ran = s.execute(RUN, &json!({})).unwrap();
     assert_eq!(ran["status"], "current");
     assert_eq!(ran["erc_report"]["revision"], revision);
-    assert_eq!(ran["erc_report"]["total_findings"], 2);
+    assert_eq!(ran["erc_report"]["total_findings"], 3);
     assert_eq!(s.revision(), revision);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
@@ -195,7 +216,8 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_eq!(s.erc_report().unwrap().1, Status::Current);
 
     s.apply("project.rename", &json!({"name":"Changed"})).unwrap();
-    let stale = json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":RUN});
+    let stale =
+        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}});
     assert_eq!(s.execute(REPORT, &json!({})).unwrap(), stale);
     assert_eq!(s.erc_report().unwrap().1, Status::Stale);
     assert!(s.execute(REPORT, &json!({})).unwrap().get("erc_report").is_none());
@@ -215,13 +237,60 @@ fn a_run_is_read_only_and_goes_stale_after_an_edit() {
     assert_ne!(s.revision(), after_edit, "Redo must not reuse the original edit revision");
     assert_eq!(
         s.execute(REPORT, &json!({})).unwrap(),
-        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"rerun":RUN}),
+        json!({"revision":s.revision(),"status":"stale","report_revision":after_undo,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}}),
         "Redo keeps the last run but no longer exposes its findings"
     );
 
     s.open_snapshot(before);
     assert!(s.erc_report().is_none());
     assert_eq!(s.execute(REPORT, &json!({})).unwrap()["status"], "not_run");
+}
+
+/// A strict run that becomes stale reports `strict: true` and `rerun_params: {"strict": true}`
+/// so a caller following the stale handoff preserves passive-only checking on rerun.
+#[test]
+fn stale_strict_report_preserves_strict_mode_for_rerun() {
+    let mut s = Session::default();
+    s.apply("project.new", &json!({})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    s.apply(PLACE_SYMBOL, &json!({"definition":"resistor","x_nm":25_400_000,"y_nm":0,"expected_revision":s.revision()})).unwrap();
+    let symbols: Vec<_> = s.project().unwrap().symbols().iter().map(|sym| sym.id()).collect();
+    s.apply(
+        crate::CONNECT_PINS,
+        &json!({"from":{"symbol":symbols[0],"terminal":"1"},"to":{"symbol":symbols[1],"terminal":"1"},"expected_revision":s.revision()}),
+    )
+    .unwrap();
+
+    let strict_rev = s.revision();
+    let ran = s.execute(RUN, &json!({"strict": true})).unwrap();
+    assert_eq!(ran["status"], "current");
+    assert_eq!(ran["erc_report"]["strict"], true);
+    assert_eq!(s.erc_report().unwrap().0.passive_only_net().unwrap().total_findings, 1);
+
+    s.apply("project.rename", &json!({"name":"Edited"})).unwrap();
+    let stale = s.execute(REPORT, &json!({})).unwrap();
+    assert_eq!(
+        stale,
+        json!({
+            "revision": s.revision(),
+            "status": "stale",
+            "report_revision": strict_rev,
+            "strict": true,
+            "rerun": RUN,
+            "rerun_params": {"strict": true},
+        })
+    );
+    assert!(stale.get("erc_report").is_none());
+
+    let rerun_cmd = stale["rerun"].as_str().unwrap();
+    let rerun_params = &stale["rerun_params"];
+    let refreshed = s.execute(rerun_cmd, rerun_params).unwrap();
+    assert_eq!(refreshed["status"], "current");
+    assert_eq!(refreshed["erc_report"]["revision"], s.revision());
+    assert_eq!(refreshed["erc_report"]["strict"], true);
+    let passive = s.erc_report().unwrap().0.passive_only_net().unwrap().clone();
+    assert!(passive.enabled);
+    assert_eq!(passive.total_findings, 1);
 }
 
 /// Closing a project discards its stored ERC report so a subsequent `project.new` starts in `not_run`.
@@ -286,14 +355,17 @@ fn undo_across_project_replacement_hides_other_projects_erc_report() -> Result<(
 
     s.apply("edit.redo", &json!({}))?;
     assert_eq!(s.project().unwrap().id(), second_id);
-    assert_eq!(s.execute(REPORT, &json!({}))?, json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"rerun":RUN}));
+    assert_eq!(
+        s.execute(REPORT, &json!({}))?,
+        json!({"revision":s.revision(),"status":"stale","report_revision":second_rev,"strict":false,"rerun":RUN,"rerun_params":{"strict":false}})
+    );
     Ok(())
 }
 
-/// Both commands need an open project and refuse parameters, like the focused check, and a
+/// Both commands need an open project and refuse unknown parameters. A
 /// refused run leaves the kept report exactly as it was.
 #[test]
-fn erc_commands_need_a_project_and_take_no_parameters() {
+fn erc_commands_need_a_project_and_validate_parameters() {
     let mut s = Session::default();
     for id in [RUN, REPORT] {
         let err = s.execute(id, &json!({})).unwrap_err();
@@ -304,6 +376,8 @@ fn erc_commands_need_a_project_and_take_no_parameters() {
         let err = s.execute(id, &json!({"extra":true})).unwrap_err();
         assert!(matches!(err, CommandError::InvalidParams(ref m) if m.contains("has no parameter `extra`")), "{id}: {err:?}");
     }
+    assert!(s.execute(RUN, &json!({"strict":1})).is_err());
+    assert!(s.execute(REPORT, &json!({"strict":true})).is_err());
     assert!(s.erc_report().is_none(), "a refused run keeps no report");
     s.execute(RUN, &json!({})).unwrap();
     let (kept, _) = s.erc_report().unwrap();
@@ -463,6 +537,12 @@ fn run_at_schematic_limits_preserves_exact_totals_and_determinism() {
     let second = run(&project, revision);
     assert_eq!(serde_json::to_vec(&first).unwrap(), serde_json::to_vec(&second).unwrap());
     assert_eq!(first.total_findings, 4096);
+    let strict = run_with_strict(&project, revision, true);
+    let passive = strict.passive_only_net().unwrap();
+    assert_eq!(passive.total_findings, 1);
+    assert_eq!(passive.findings[0].total_pins, 4096);
+    assert_eq!(passive.findings[0].pins.len(), 64);
+    assert!(passive.findings[0].pins_truncated);
     assert_eq!(first.total_errors(), 0);
     assert_eq!(first.rules.len(), rules().len());
     assert_eq!(first.rules[0].rule, "no_connect");

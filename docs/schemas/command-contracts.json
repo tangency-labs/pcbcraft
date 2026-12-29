@@ -41399,7 +41399,12 @@
     "schematic.run_erc": {
       "params": {
         "additionalProperties": false,
-        "properties": {},
+        "properties": {
+          "strict": {
+            "default": false,
+            "type": "boolean"
+          }
+        },
         "required": [],
         "type": "object"
       }

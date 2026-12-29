@@ -375,9 +375,12 @@ preserved and remain reportable.
 
 `schematic.run_erc` runs every rule in the ERC registry in a fixed order and
 keeps the result as the session's ERC report. Both ERC commands require an
-open project, take no parameters, work with `inspect:false` and do not change
+open project, work with `inspect:false` and do not change
 project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`.
+`status` (set to `"current"`) and `erc_report`. Pass `{"strict":true}` to
+`schematic.run_erc` to include passive-only nets, or toggle **Strict** in the
+ERC dialog to rerun in that mode. `erc_report.strict` records the choice for
+that run only (default `false`). `schematic.erc_report` takes no parameters.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
@@ -471,13 +474,25 @@ The rules, in this order, are:
   sheet positions,
   `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
   findings with exact totals.
+- `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
+  reaches just one logical component pin. Look for a stub or a misspelled
+  label. Unwired, unnamed pins stay with the no-connect check. A power symbol's
+  declared supply terminal and pins of type `no_connect` do not count as
+  physical connections.
+- `passive_only_net`: `result.passive_only_net_check` is disabled by default
+  (`enabled: false`). Strict mode warns once per wired or named net with at
+  least two pins, all passive. Such nets can be intentional, for example a
+  junction between two resistors. Both rules list up to 256 findings and 64
+  addressed `pins` per finding with `total_pins` and `pins_truncated`.
 
-Two runs on one revision return identical bytes.
+Two runs in the same mode on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
-In both cases `rerun` names the command to run next. Closing, opening,
+Redo it returns `status: "stale"`, `report_revision`, `strict` (the previous
+run's mode), and `rerun_params` (`{"strict": ...}`), with no findings.
+In both cases `rerun` names the command to run next; pass `rerun_params` on a
+stale report to repeat the previous mode. Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.

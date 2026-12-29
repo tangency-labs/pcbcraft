@@ -7170,7 +7170,9 @@ export interface CommandSignatures {
       "terminal": string;
     };
   }): unknown;
-  "schematic.run_erc"(options: Record<string, never>): unknown;
+  "schematic.run_erc"(options: {
+    "strict"?: boolean;
+  }): unknown;
   "schematic.set_bus"(options: {
     "dry_run"?: boolean;
     "expected_revision": number;

@@ -234,7 +234,7 @@ fn open_outputs_without_a_pull_warn_once_and_list_only_open_pins() {
     assert_eq!(session.inspect(), inspected_before);
 
     let rules = first["erc_report"]["rules"].as_array().unwrap();
-    let last = rules.last().unwrap();
+    let last = rules.iter().find(|run| run["rule"] == RULE_ID).unwrap();
     assert_eq!(last["rule"], RULE_ID);
     assert_eq!(last["title"], "Missing pull resistors");
     assert_eq!(last["total_findings"], 1);
@@ -479,7 +479,7 @@ fn many_open_nets_keep_exact_totals_and_the_first_rows() {
 
     let report = erc::run(&project, 1);
     assert_eq!(serde_json::to_vec(&report).unwrap(), serde_json::to_vec(&erc::run(&project, 1)).unwrap());
-    let run = report.rules.last().unwrap();
+    let run = report.rules.iter().find(|run| run.rule == RULE_ID).unwrap();
     assert_eq!((run.rule, run.total_findings, run.truncated), (RULE_ID, BANK, true));
     assert_eq!(report.total_errors(), 0);
     let check = report.missing_pull().unwrap();
