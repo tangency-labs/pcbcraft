@@ -558,8 +558,9 @@ undriven inputs, conflicting drivers, open-collector or open-emitter nets withou
 [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
-An input tied to a power symbol, or held through a fitted resistor to one or to a driven net,
-is not reported as undriven. The resistor is recognised as for a pull, below.
+An input tied to a power symbol, or held through a resistor to one or to a driven net, is not
+reported as undriven. The resistor is recognised as for a pull, below, but one marked
+do-not-populate does not count here.
 For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
 symbol with a resistor simulation model connecting the net to a power symbol or a net with a
 `power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
