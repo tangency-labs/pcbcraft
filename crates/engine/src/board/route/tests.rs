@@ -2065,9 +2065,9 @@ fn a_fixed_via_on_a_net_tie_member_pad_may_touch_its_bridge_when_walking() {
         let mut s2 = crate::board::track::preparation::tests::tie_bridge_fixture();
         outline(&mut s2);
         let mut project = s2.snapshot().unwrap();
-        let board = Arc::make_mut(&mut Arc::make_mut(&mut project).board);
+        let board = std::sync::Arc::make_mut(&mut std::sync::Arc::make_mut(&mut project).board);
         let key = board.footprints()[0].key().unwrap();
-        let definition = Arc::make_mut(board.definitions.get_mut(&key).unwrap());
+        let definition = std::sync::Arc::make_mut(board.definitions.get_mut(&key).unwrap());
         let template = definition.pads[0].clone();
         let pad_a = crate::board::definition::RectPad {
             number: "3".into(),
