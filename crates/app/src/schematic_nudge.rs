@@ -1,0 +1,182 @@
+//! Arrow nudges on the schematic canvas. A move or drag in progress travels one grid step per
+//! press, as if the pointer had moved; an idle selection moves through `schematic.move_items`,
+//! the command a group move commits, with one undo step per held key (#2135, after the board's
+//! nudges in `board_nudge`).
+use crate::{PcbApp, editor_view::ViewInput};
+use egui::{Event, Key, Modifiers, Ui};
+use pcbcraft_engine::{MOVE_ITEMS, board::movement::NudgeBurst, schematic::Point, selection::Selection};
+use serde_json::json;
+
+/// Only successive repeat events for the captured arrow, view input and selection join the
+/// original undo step.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    held: Option<(Key, ViewInput, Selection)>,
+    history: Option<NudgeBurst>,
+}
+
+/// The travel of one arrow press on a schematic: one grid step, or ten with Shift. Alt is
+/// refused, unlike on a board, because a tenth of the grid would take pins off it; Command
+/// arrows and mixed chords are refused as `board_nudge::arrow_delta` refuses them.
+pub(crate) fn arrow_step(key: Key, modifiers: Modifiers, grid_nm: i64) -> Option<Point> {
+    if modifiers.alt {
+        return None;
+    }
+    crate::board_nudge::arrow_delta(key, modifiers, grid_nm, false)
+}
+
+/// Whether this frame carries any arrow key event, pressed or released.
+fn has_arrows(ui: &Ui) -> bool {
+    ui.input(|i| {
+        i.events.iter().any(|event| matches!(event, Event::Key { key: Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown, .. }))
+    })
+}
+
+impl PcbApp {
+    /// Apply arrow presses on the active schematic canvas while it has the pointer and no widget
+    /// wants keyboard input. A move or drag in progress (see `Tool::nudge`) takes every press,
+    /// repeats included, and keeps the travel until a click places it or Escape cancels it.
+    /// Without a tool, the selection moves through `schematic.move_items` with its contacts kept,
+    /// as Grab keeps them; a refusal shows its reason (offering the net-join review M offers)
+    /// and ends the burst. Successive repeats
+    /// of the held key extend one undo step. Other tools, a selected wire segment, an empty
+    /// selection and a clicked sheet, hierarchical label or sheet pin leave the arrows alone. Releases always pass through.
+    pub(super) fn schematic_nudge(&mut self, ui: &Ui, input_enabled: bool) {
+        let rect = ui.available_rect_before_wrap();
+        let eligible = input_enabled
+            && ui.rect_contains_pointer(rect)
+            && !ui.ctx().egui_wants_keyboard_input()
+            && self.views.active.schematic.text_edit.is_none()
+            && !ui.input(|i| i.events.iter().any(|e| matches!(e, Event::WindowFocused(false))));
+        if !eligible {
+            self.views.active.schematic.nudge = State::default();
+            return;
+        }
+        // Frames without arrow keys cost one scan of the event list.
+        if !has_arrows(ui) {
+            return;
+        }
+        let grid = self.views.active.camera.snap_nm();
+        if let Some(tool) = self.views.active.schematic.tool.as_mut() {
+            self.views.active.schematic.nudge = State::default();
+            // A zero step changes nothing; it asks whether this tool moves existing items.
+            if !tool.nudge(crate::schematic_canvas::NO_NUDGE) {
+                return;
+            }
+            let steps = ui.input_mut(|input| {
+                let mut steps = Vec::new();
+                input.events.retain(|event| match *event {
+                    Event::Key { key, modifiers, pressed: true, .. } => match arrow_step(key, modifiers, grid) {
+                        Some(step) => {
+                            steps.push(step);
+                            false
+                        }
+                        None => true,
+                    },
+                    _ => true,
+                });
+                steps
+            });
+            for step in steps {
+                tool.nudge(step);
+            }
+            return;
+        }
+        self.idle_schematic_nudge(ui, grid);
+    }
+
+    /// Nudge the idle selection for this frame's arrow events, as `schematic_nudge` describes.
+    /// A press while a mouse button is down, or with a selection the category filters only
+    /// partly allow, does nothing, as M declines then.
+    fn idle_schematic_nudge(&mut self, ui: &Ui, grid: i64) {
+        let view = &self.views.active;
+        let items = if view.schematic.selected_leg.is_some() || ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+            None
+        } else {
+            Some(view.schematic.selection.clone()).filter(|items| !items.is_empty())
+        };
+        let snapshot = view.snapshot(&self.session);
+        let allowed = items.filter(|items| {
+            let mut kept = items.clone();
+            view.filters.retain(&mut kept, snapshot.as_deref());
+            kept == *items
+        });
+        let (Some(selection), Some(mut source)) = (allowed, view.input(&self.session)) else {
+            self.views.active.schematic.nudge = State::default();
+            return;
+        };
+        let mut state = std::mem::take(&mut self.views.active.schematic.nudge);
+        let events = ui.input_mut(|input| {
+            let mut events = Vec::new();
+            input.events.retain(|event| {
+                let Event::Key { key, modifiers, pressed, repeat, .. } = *event else { return true };
+                match arrow_step(key, modifiers, grid) {
+                    Some(step) => {
+                        events.push((key, pressed, repeat, step));
+                        !pressed
+                    }
+                    None => {
+                        if !pressed {
+                            events.push((key, false, false, crate::schematic_canvas::NO_NUDGE));
+                        }
+                        true
+                    }
+                }
+            });
+            events
+        });
+        let mut moved = false;
+        for (key, pressed, repeat, step) in events {
+            if !pressed {
+                if state.held.as_ref().is_some_and(|(held, _, _)| *held == key) {
+                    state = State::default();
+                }
+                continue;
+            }
+            if repeat {
+                if state.held.as_ref().is_none_or(|(held, captured, selected)| *held != key || *captured != source || *selected != selection) {
+                    continue;
+                }
+            } else {
+                state = State::default();
+            }
+            let params = json!({
+                "items": selection, "dx_nm": step.x_nm, "dy_nm": step.y_nm, "disconnect": false, "expected_revision": source.revision,
+            });
+            let refused = self.run_project_command(MOVE_ITEMS, &params, Some(&mut state.history));
+            moved = true;
+            // A refusal keeps its message, and a move that would join nets offers the same
+            // review M does; either way the burst ends, so a held key cannot retry it.
+            if let Some(error) = refused {
+                self.review_net_joins(MOVE_ITEMS, &params, &error);
+                state = State::default();
+                break;
+            }
+            let Some(current) = self.views.active.input(&self.session) else { break };
+            source = current;
+            state.held = Some((key, source, selection.clone()));
+        }
+        self.views.active.schematic.nudge = state;
+        if moved {
+            self.repaint_editors(ui.ctx());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One grid step per press and ten with Shift; Alt and Command chords belong to others.
+    #[test]
+    fn arrow_steps_are_whole_grid_steps() {
+        let grid = 1_270_000;
+        let shift = Modifiers { shift: true, ..Modifiers::NONE };
+        assert_eq!(arrow_step(Key::ArrowRight, Modifiers::NONE, grid), Some(Point { x_nm: grid, y_nm: 0 }));
+        assert_eq!(arrow_step(Key::ArrowUp, Modifiers::NONE, grid), Some(Point { x_nm: 0, y_nm: -grid }));
+        assert_eq!(arrow_step(Key::ArrowDown, shift, grid), Some(Point { x_nm: 0, y_nm: 10 * grid }));
+        assert_eq!(arrow_step(Key::ArrowLeft, Modifiers { alt: true, ..Modifiers::NONE }, grid), None);
+        assert_eq!(arrow_step(Key::ArrowLeft, Modifiers::MAC_CMD, grid), None);
+        assert_eq!(arrow_step(Key::A, Modifiers::NONE, grid), None);
+    }
+}

@@ -172,6 +172,7 @@ mod requirement_input;
 mod ribbon;
 mod rule_diagram;
 mod schematic_canvas;
+mod schematic_nudge;
 #[cfg(not(target_arch = "wasm32"))]
 pub use board_canvas::snapshot as layout_snapshot;
 #[cfg(not(target_arch = "wasm32"))]
@@ -1607,6 +1608,7 @@ impl PcbApp {
                         revision,
                         disconnect: matches!(action, SymbolAction::DisconnectMove),
                         pickup: true,
+                        nudge: crate::schematic_canvas::NO_NUDGE,
                     });
                 }
             }
@@ -3046,6 +3048,8 @@ impl PcbApp {
                     {
                         self.pointer_next = Some(point);
                     }
+                    // Arrow travel reaches a move in progress before the canvas reads its tool.
+                    self.schematic_nudge(ui, input_enabled);
                     let editing = std::mem::take(&mut self.views.active.schematic.edit_requested);
                     if editing && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.filters.symbols {
                         let rect = ui.available_rect_before_wrap();
@@ -3316,14 +3320,19 @@ impl PcbApp {
             }
             (Some(Tool::NetLabel { .. }), Click::NetLabelCommit(label)) => self.commit_net_label(source, label),
             (Some(Tool::NetLabel { .. }), Click::NetLabelCancel) => self.views.active.schematic.tool = None,
-            (Some(Tool::NetLabel { mut label, revision, drag, .. }), Click::NetLabelRotate(rotation)) => {
+            (Some(Tool::NetLabel { mut label, revision, drag, nudge, .. }), Click::NetLabelRotate(rotation)) => {
                 label.rotation = (rotation + 90) % 360;
-                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false });
+                self.views.active.schematic.tool = Some(Tool::NetLabel { label, revision, drag, orient_to_pin: false, nudge });
             }
             (None, Click::NetLabelDrag(label, offset)) => {
                 self.select(Selection::one_net_label(label.id));
-                self.views.active.schematic.tool =
-                    Some(Tool::NetLabel { label, revision: source.revision, drag: Some(offset), orient_to_pin: false });
+                self.views.active.schematic.tool = Some(Tool::NetLabel {
+                    label,
+                    revision: source.revision,
+                    drag: Some(offset),
+                    orient_to_pin: false,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             (None, Click::NetLabelAction(label, action)) => self.net_label_action(source, label, action),
             (Some(Tool::Text { .. }), Click::TextCommit(text)) => self.commit_text(source, text),
@@ -3388,8 +3397,14 @@ impl PcbApp {
             (None, Click::HierarchyLabelDrag(id, offset)) => {
                 self.select(Selection::default());
                 self.views.active.schematic.selected_hierarchy = Some((hierarchy::Kind::Label, id));
-                self.views.active.schematic.tool =
-                    Some(Tool::Hierarchy { kind: hierarchy::Kind::Label, id: Some(id), offset, revision: source.revision, held: true });
+                self.views.active.schematic.tool = Some(Tool::Hierarchy {
+                    kind: hierarchy::Kind::Label,
+                    id: Some(id),
+                    offset,
+                    revision: source.revision,
+                    held: true,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             (None, Click::HierarchyAction(kind, id, action)) => self.hierarchy_action(source, kind, id, action),
             (None, Click::HierarchyClipboard(kind, id, action, ctx)) => self.hierarchy_clipboard_action(&ctx, kind, id, action),
@@ -3443,8 +3458,15 @@ impl PcbApp {
             }
             (None | Some(Tool::Wire { start: None, .. }), Click::Grab(symbol, offset, pickup)) => {
                 self.select(Selection::one_symbol(symbol.id()));
-                self.views.active.schematic.tool =
-                    Some(Tool::Move { symbol, turns: 0, offset, revision: self.session.revision(), disconnect: false, pickup });
+                self.views.active.schematic.tool = Some(Tool::Move {
+                    symbol,
+                    turns: 0,
+                    offset,
+                    revision: self.session.revision(),
+                    disconnect: false,
+                    pickup,
+                    nudge: crate::schematic_canvas::NO_NUDGE,
+                });
             }
             (None, Click::StartBox(drag)) => {
                 self.views.active.schematic.tool = Some(Tool::BoxSelect { drag, revision: self.session.revision() });

@@ -123,6 +123,7 @@ selection action.
 | Q | No-connect | Pointer over a pin lead or open wire end: marks it no-connect. Elsewhere on the canvas: starts the no-connect tool, which then marks the next clicked target. No active tool; pointer on the canvas. |
 | Delete / Backspace | Delete | Removes the selection; on a hovered or selected net label, text note or sheet symbol removes that item instead. With the wire tool active, Backspace removes the last placed vertex (see below). |
 | Esc | Cancel | Cancels the active tool first; with no tool, clears the selection. Panels and popups get it first (order above). |
+| ← → ↑ ↓ | Nudge selection | No active tool, pointer over the canvas: moves the selection one grid step (the view's current snap spacing) in that direction, **Shift** ten steps. The selection is a symbol, power symbol, net label, text note, drawing or a multi-item group. A selected hierarchical label, sheet pin or sheet symbol is not nudged yet; pick it up with **M** first. Wiring stays attached, as with **G**; a move that would break a connection or that the group move refuses is refused with the same message. Holding the key repeats, and one press-and-hold is one undo step. A selected wire segment, a mouse button held down, or a selection the Selection filters only partly allow leave the arrows alone. Alt and ⌘ arrows do nothing. |
 | Alt+Backspace | Leave sheet | Returns from a subsheet to its parent. |
 
 ## Keys while a schematic tool is running
@@ -133,6 +134,7 @@ selection action.
 | Backspace | Remove last vertex | While drawing a wire; with no vertices, abandons the start point |
 | Enter | Finish wire | Commits the wire at the pointer's target. The pointer must be inside the canvas resolving to a wire anchor — Enter alone, with no in-canvas pointer, does nothing |
 | Ctrl (hold) | Bypass grid | While the wire tool is active, holding the physical **Ctrl** key lets vertices land off-grid. On macOS this is still Ctrl, not ⌘ — this row is an exception to the modifier note above |
+| ← → ↑ ↓ | Shift the moving item | While moving or grabbing a symbol, a group, a text note, a drawing, a net label, a hierarchical label, a sheet symbol or a sheet pin (**M**, **G** or a held drag): each press, and each repeat of a held key, shifts the item one grid step as if the pointer had moved one step; **Shift** shifts ten. Pointer movement still moves it, keeping the shift. A click (or the release of a held drag) places it and **Esc** cancels it; Enter does not place a move. A net label keeps its pin-facing rotation but leaves the pin it snapped to. Not for a wire handle grabbed with **G**, a symbol field, or placement of a new item. |
 | Esc / right-click | Cancel tool | Right-click cancellation applies to wire, no-connect, move, net-label and text tools |
 | Double-click | Enter sheet | On a sheet symbol, descends into the subsheet; on a symbol or field, opens its edit form |
 
@@ -162,6 +164,7 @@ listed beside it.
 | D | `PcbApp::shortcuts` → `datasheet_requested` → `open_datasheet` | — |
 | Q | `schematic_canvas.rs` → `Click::BeginNoConnect`/`NoConnect` | `tests/no_connect.rs` |
 | Delete/Backspace | `Keymap::consume_schematic_delete` guards selection, bus, net label, text and hierarchy deletion | `clipboard/tests.rs` (recorded shortcuts and unbound deletion) |
+| Arrow keys | [schematic_nudge.rs](../../crates/app/src/schematic_nudge.rs) `PcbApp::schematic_nudge`, called by the schematic canvas before it reads the tool: a move tool takes the step through `Tool::nudge` (a group move shifts its origin; symbol, label and hierarchy moves keep a `nudge` offset; a sheet gesture keeps it in its drag); an idle selection runs `schematic.move_items` through `NudgeBurst` (`pcbcraft_engine::board::movement`), which keeps one held key in one undo step. Steps come from `board_nudge::arrow_delta` without Alt | `tests/schematic_nudge.rs`, `board/movement/tests.rs` (`schematic_nudge_burst_is_one_undo_step`) |
 | Esc layers | `workspace_panels.rs` `take_panel_escape` → `parts_browser.rs` `take_escape` → `PcbApp::shortcuts` tool cancel → `select` clear | `tests/selection_move.rs` (`group_m_cancels_on_escape_…`) |
 | Pan/Orbit/Zoom Mode | `PcbApp::nav_mode_shortcuts` → `NavToggleState` ([nav_mode.rs](../../crates/app/src/nav_mode.rs)), applied by `Camera::interact` and the 3D Render `navigate` | `tests/nav_modes.rs` |
 | Alt+Backspace | `PcbApp::shortcuts` → `leave_sheet` (`hierarchy.rs`) | `tests/hierarchy.rs` |
