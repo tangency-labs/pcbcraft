@@ -269,11 +269,8 @@ fn part_fetch_reviews_authored_and_normalized_git_dependencies() {
     // With built-in Basic components enabled, built-in records win over Git connections
     // and cannot be selected; report an actionable refusal for both bundled sources.
     for (current_id, expected_source) in [("current", "bundled-basic-components"), ("a-current", "bundled-starter")] {
-        let providers = BTreeMap::from([
-            ("parts".into(), git(parts.clone())),
-            ("legacy".into(), git(legacy.clone())),
-            (current_id.into(), target.clone()),
-        ]);
+        let providers =
+            BTreeMap::from([("parts".into(), git(parts.clone())), ("legacy".into(), git(legacy.clone())), (current_id.into(), target.clone())]);
         let preview = session.begin_part_fetch().preview(providers).unwrap();
         let key = preview.parts()[0].clone();
         let error = preview.records(&key).unwrap_err();
