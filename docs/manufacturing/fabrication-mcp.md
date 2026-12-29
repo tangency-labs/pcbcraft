@@ -121,8 +121,9 @@ For a stencil that matches the build, add `skip_unfitted_paste: true`. The paste
 leave out the pads and paste artwork of parts the variant does not fit. Without a variant, Base
 applies, so parts marked **Do not populate** are left out. Paste drawn on the board itself stays,
 and so does every other file. The option is off by default, and an export
-without it is unchanged. The report always records `skip_unfitted_paste`; the manifest has the
-field only when it is `true`, so a manifest without it means `false`. **Output Setup** has no control for it yet.
+without it is unchanged. The manifest has `skip_unfitted_paste` only
+when it is `true`, in the package and in the reply (`manifest`, and `run` for a saved recipe), so
+a missing field means `false`. **Output Setup** has no control for it yet.
 
 For a panel, add this `panel` object to `configuration` or to the `content` of
 `pcb.set_output_recipe`, then export with the saved recipe ID:
