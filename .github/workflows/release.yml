@@ -54,7 +54,7 @@ jobs:
   tests:
     name: Test ${{ matrix.platform }}
     needs: version
-    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || (matrix.platform == 'macos' && vars.CI_RUNNER_MACOS_RELEASE) || matrix.hosted }}
+    runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && matrix.runner || (matrix.platform == 'macos' && vars.CI_RUNNER_MACOS_RELEASE) || (matrix.platform == 'linux' && github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && vars.CI_RUNNER_LINUX_NATIVE) || matrix.hosted }}
     timeout-minutes: ${{ github.repository != 'tangency-labs/pcbcraft' && (matrix.platform == 'macos' && 330 || matrix.platform == 'windows' && 210) || 150 }}
     permissions:
       contents: read
@@ -86,6 +86,14 @@ jobs:
         with:
           ref: ${{ needs.version.outputs.sha }}
           persist-credentials: false
+      - name: Reuse the Linux CI cache for release tests
+        if: runner.environment == 'self-hosted' && runner.name == 'pcbcraft-linux'
+        run: |
+          "$HOME/release-tools/bin/python" -m pip --version
+          echo "$HOME/release-tools/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$HOME/pcbcraft-target" >> "$GITHUB_ENV"
+          echo "CARGO_BUILD_JOBS=6" >> "$GITHUB_ENV"
+          echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"
       - name: Prepare persistent Mac build directory
         if: runner.os == 'macOS' && runner.environment == 'self-hosted'
         shell: bash
@@ -96,11 +104,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
-        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
+        if: runner.environment != 'self-hosted' || (runner.os != 'macOS' && runner.name != 'pcbcraft-linux')
         with:
           python-version: '3.12'
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
-        if: runner.os != 'macOS' || runner.environment != 'self-hosted'
+        if: runner.environment != 'self-hosted' || (runner.os != 'macOS' && runner.name != 'pcbcraft-linux')
         with:
           prefix-key: ci-profile-v2
           shared-key: ${{ matrix.platform }}-native
@@ -148,6 +156,7 @@ jobs:
     uses: ./.github/workflows/desktop-preview.yml
     with:
       artifact-prefix: pcbcraft-release
+      linux-runner: ${{ github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/release') && vars.CI_RUNNER_LINUX_PACKAGE || '' }}
       ref: ${{ needs.version.outputs.sha }}
 
   draft:

@@ -6,7 +6,7 @@ import unittest
 from test_pages_gate import jobs, WORKFLOW, WEB_BUILD
 
 
-def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None, event="push"):
+def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None, event="push", linux_runner=""):
     """Evaluate the workflow's literal or bounded branch/variable runner expression."""
     value = re.search(r"^    runs-on: (.+)$", block, re.MULTILINE)[1]
     if not value.startswith("${{"):
@@ -14,6 +14,7 @@ def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/p
     expression = value[3:-2].strip().replace("github.ref", repr(ref)).replace("inputs.stage-pages", repr(stage_pages))
     expression = expression.replace("github.repository", repr(repository))
     expression = expression.replace("github.event_name", repr(event))
+    expression = expression.replace("inputs.linux-runner", repr(linux_runner))
     for key, label in (matrix or {}).items():
         expression = expression.replace("matrix." + key, repr(label))
     expression = re.sub(r"vars\.([A-Z_]+)", lambda match: repr(variables.get(match[1], "")), expression)
@@ -100,6 +101,29 @@ class ReleaseRunnerTests(unittest.TestCase):
         for name, block in jobs(WORKFLOW).items():
             if name != "linux-tests":
                 self.assertNotIn("CI_RUNNER_LINUX_NATIVE", block)
+
+    def test_linux_release_and_nightly_use_separate_persistent_runners(self):
+        tests = jobs(WORKFLOW.with_name("release.yml"))["tests"]
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        variables = {"CI_RUNNER_LINUX_NATIVE": "pcbcraft-linux"}
+        linux = dict(platform="linux", runner="upstream", hosted="ubuntu-24.04")
+        jammy = dict(platform="linux-x86_64", runner="upstream", hosted="ubuntu-22.04")
+        for branch in ("main", "release", "topic"):
+            ref = "refs/heads/" + branch
+            self.assertEqual(runner(tests, ref, variables, repository="fork/pcbcraft", matrix=linux,
+                                    event="workflow_dispatch"),
+                             "ubuntu-24.04" if branch == "topic" else "pcbcraft-linux")
+            self.assertEqual(runner(tests, ref, variables, repository="fork/pcbcraft", matrix=linux,
+                                    event="pull_request"), "ubuntu-24.04")
+        for repo, expected in (("fork/pcbcraft", "pcbcraft-linux-packages"), ("tangency-labs/pcbcraft", "upstream")):
+            self.assertEqual(runner(package, "refs/heads/main", variables, repository=repo, matrix=jammy,
+                                    linux_runner="pcbcraft-linux-packages"), expected)
+        for filename, job in (("nightly.yml", "nightly-packages"), ("release.yml", "packages")):
+            self.assertIn("vars.CI_RUNNER_LINUX_PACKAGE", jobs(WORKFLOW.with_name(filename))[job])
+        for block in (tests, package):
+            self.assertIn("CARGO_TARGET_DIR=$HOME/pcbcraft-target", block)
+        self.assertIn("ubuntu:22.04", package)
+        self.assertNotIn('"target/release/$program"', package)
 
     def test_mac_parallelism_controls(self):
         ci = jobs(WORKFLOW)["macos-tests"]
