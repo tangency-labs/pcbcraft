@@ -12,6 +12,8 @@ use crate::{
 };
 use serde_json::json;
 
+mod retained;
+
 #[test]
 fn pour_center_avoids_concavities_holes_and_removed_copper() {
     let session = fixture(Connection::Solid, 0);
@@ -120,6 +122,47 @@ fn circular_cutout_is_a_void_with_edge_clearance() {
     let (board, chord_error_nm) = board_with_error(view(&s)).unwrap();
     assert_eq!(chord_error_nm, super::super::drc::curved_outline::OUTLINE_CHORD_ERROR_NM);
     assert_eq!(board.contains([center.x_nm, center.y_nm]).unwrap(), Some(false));
+}
+
+/// A round cut-out on the shipped sensor board pours at every board-edge rule, also below 1 µm
+/// where the board stock keeps a 500 nm guard. The radii are the ones that left every pour
+/// unavailable at this position. Each pour is ready, stays at least the rule from the exact
+/// circle and still reaches the board beside it, and the design check and fabrication export
+/// both accept it.
+#[test]
+fn round_cutout_pours_at_submicron_edge_rules() {
+    const EXAMPLE: &[u8] = include_bytes!("../../../../../examples/sensor-node.pc");
+    let center = Point { x_nm: 12_000_000, y_nm: -10_000_000 };
+    let m3 = 1_600_000;
+    let cases =
+        [(m3, Some(0)), (m3, Some(2)), (m3, Some(500)), (m3, Some(999)), (m3, Some(1_000)), (m3, None), (1_500_000, Some(0)), (2_000_000, Some(0))];
+    for (radius, rule) in cases {
+        let mut s = Session::default();
+        s.open_snapshot(crate::persistence::decode_packed(EXAMPLE).unwrap().project);
+        let layer = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Outline).unwrap().id;
+        let points = [Point { x_nm: center.x_nm + radius, ..center }, Point { x_nm: center.x_nm - radius, ..center }];
+        let arcs = [0, 1].map(|edge| DrawingArc { edge, center, direction: Direction::Counterclockwise });
+        s.apply(ADD_DRAWING, &json!({"layer":layer,"points":points,"closed":true,"arcs":arcs,"expected_revision":s.revision()})).unwrap();
+        if let Some(edge_clearance_nm) = rule {
+            let rules = super::super::rules::Values { edge_clearance_nm, ..view(&s).effective_rules().values };
+            s.apply(crate::SET_RULES, &json!({"board":view(&s).target.board,"rules":rules,"expected_revision":s.revision()})).unwrap();
+        }
+        let ready = s.execute(REFILL_ZONES, &json!({})).unwrap();
+        assert_eq!(ready["zone_fill"]["result"]["state"], "ready", "radius {radius}, rule {rule:?}");
+        let v = view(&s);
+        let edge = v.effective_rules().values.edge_clearance_nm;
+        assert_eq!(edge, rule.unwrap_or(300_000));
+        let report = v.check_design(v.effective_rules().values);
+        assert!(report.violations.is_empty(), "radius {radius}, rule {rule:?}: {:?}", report.counts);
+        let fill = v.filled_zones().unwrap().unwrap();
+        let islands: Vec<_> = fill.zones.iter().flat_map(|zone| zone.islands.iter().cloned()).collect();
+        assert_clear_of_disc(&islands, center, radius + edge);
+        // The stock guard and the chord allowance cost under 2 µm beyond the rule.
+        let beside = [center.x_nm + radius + edge + 2_000, center.y_nm];
+        assert!(islands.iter().any(|island| island.region.contains(beside).unwrap() == Some(true)), "radius {radius}, rule {rule:?}");
+        let exported = s.execute(crate::EXPORT_FABRICATION, &json!({})).unwrap();
+        assert!(exported["fabrication"]["files"].as_array().is_some_and(|files| !files.is_empty()), "radius {radius}, rule {rule:?}");
+    }
 }
 
 /// A narrow ligament between a round hole and the left straight edge still carries copper.
@@ -566,6 +609,37 @@ fn curved_silkscreen_does_not_block_zone_fill() {
     assert!(!fill.zones[0].islands.is_empty());
 }
 
+/// A mechanical circle and arc over copper, a zone and the board edge change no fabrication file,
+/// design check result, board bounds or zone fill.
+#[test]
+fn mechanical_curves_change_no_edge_check_fill_or_fabrication_file() {
+    let mut s = fixture(Connection::Solid, 0);
+    let layer = uuid::Uuid::from_u128(0x6d65_6368);
+    let mut setup = json!(s.project().unwrap().board_setup().unwrap());
+    setup["layers"].as_array_mut().unwrap().push(json!({"id":layer,"name":"Mechanical 1","purpose":"mechanical"}));
+    s.apply(crate::SET_BOARD_SETUP, &json!({"setup":setup,"resolve_existing_footprints":true,"expected_revision":s.revision()})).unwrap();
+    let results = |s: &mut Session| {
+        let islands = assert_curved_outline_fills(s);
+        let v = view(s);
+        let report = json!(v.check_design(v.effective_rules().values));
+        (format!("{islands:?}"), report, v.outline_bounds(), v.fabrication_outputs().unwrap())
+    };
+    let before = results(&mut s);
+    // The board spans x -5..25 mm and y -5..35 mm; both shapes cross its right edge.
+    let p = |x_mm: i64, y_mm: i64| Point { x_nm: x_mm * 1_000_000, y_nm: y_mm * 1_000_000 };
+    let (center, clockwise) = (p(20, 10), Direction::Clockwise);
+    for (points, closed) in [([p(30, 10), p(10, 10)], true), ([p(28, 10), p(20, 18)], false)] {
+        let arcs: Vec<_> = (0..if closed { 2 } else { 1 }).map(|edge| DrawingArc { edge, center, direction: clockwise }).collect();
+        let params = json!({"layer":layer,"points":points,"closed":closed,"stroke_nm":250_000,"arcs":arcs,"expected_revision":s.revision()});
+        s.apply(ADD_DRAWING, &params).unwrap();
+        let after = results(&mut s);
+        assert_eq!(after.0, before.0, "zone fill");
+        assert_eq!(after.1, before.1, "design check");
+        assert_eq!(after.2, before.2, "board bounds");
+        assert_eq!(after.3, before.3, "fabrication files");
+    }
+}
+
 /// Author the same closed circle on the selected layer to isolate layer purpose in fill.
 fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
     let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
@@ -627,7 +701,9 @@ const CORNER_CENTRES: [Point; 4] = [
 /// Replace the fixture's square Board Outline with the same square, its corners rounded to
 /// [`CORNER_RADIUS_NM`] about [`CORNER_CENTRES`].
 fn round_outline_corners(s: &mut Session) {
-    let outline = view(s).drawings().into_iter().find(|d| d.closed).unwrap();
+    // Drawings are sorted by UUID. In two_islands the separate right outline can come first.
+    let corner = Point { x_nm: -5_000_000, y_nm: -5_000_000 };
+    let outline = view(s).drawings().into_iter().find(|d| d.closed && d.points.contains(&corner)).unwrap();
     let points = [
         [-2_000_000, -5_000_000],
         [22_000_000, -5_000_000],
@@ -701,7 +777,8 @@ fn browser_worker_uses_the_native_source_codec_and_rejects_foreign_results() {
     assert_eq!(completed, vec![1]);
     let filled = job.accept_worker_response(&response).unwrap().unwrap();
     assert!(!filled.zones[0].islands.is_empty());
-    assert_eq!(filled.island_component(0, 0), None);
+    assert_eq!(filled.island_component(0, 0), None, "legacy browser preview inputs stay unchanged");
+    assert_eq!(filled.connectivity, compute(view(&s)).unwrap().connectivity);
     assert!(view(&s).ratsnest_with_copper(&filled.copper).unwrap().lines.len() < 3);
     let mut wrong: serde_json::Value = serde_json::from_str(&response).unwrap();
     wrong["source"] = json!("another immutable source");
@@ -1160,7 +1237,9 @@ fn host_failure_is_explicit_and_stale_failures_cannot_poison_new_work() {
 }
 
 /// A new schematic merge does not rewrite the board's accepted net history. If current zone
-/// intent bridges those formerly distinct nets, the physical short report must see that fill.
+/// intent bridges those formerly distinct nets, the physical short report must see that fill
+/// and retained connectivity must classify the bridging island as Unknown on native and worker
+/// fills while a normal same-net bridge stays Connected.
 #[test]
 fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let mut s = fixture(Connection::Solid, 0);
@@ -1170,6 +1249,17 @@ fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let net = view(&s).zones()[0].net;
     let a = objects.iter().find(|o| o.pad && o.net == Some(net)).unwrap();
     let b = objects.iter().find(|o| o.pad && o.net.is_some() && o.net != Some(net)).unwrap();
+    let pad_key = |object: &Obstacle| {
+        let (footprint, pad) = object.object.name.split_once(':').unwrap();
+        (footprint.to_owned(), pad.to_owned())
+    };
+    let status = |fill: &Fill, root| fill.connectivity[0].iter().find(|info| info.component == IslandComponent::Copper(root)).unwrap().status;
+    let (pad_a, pad_b) = (pad_key(a), pad_key(b));
+    let control = compute(view(&s)).unwrap();
+    let control_root = control.copper.pads[&pad_a];
+    assert!(control.copper.pads.values().filter(|&&root| root == control_root).count() >= 2);
+    assert_ne!(control.copper.pads[&pad_b], control_root);
+    assert_eq!(status(&control, control_root), IslandStatus::Connected);
     let terminals = |object: &Obstacle| {
         let (footprint, pad) = object.object.name.split_once(':').unwrap();
         let pad = super::super::Pad::parse(footprint, pad).unwrap();
@@ -1186,6 +1276,17 @@ fn fill_bridges_are_visible_to_accepted_net_short_diagnostics() {
     let mut job = s.design_check_job(&json!({})).unwrap();
     while !job.step(7) {}
     assert_eq!(json!(job.take_report().unwrap()), report);
+    let native = compute(view(&s)).unwrap();
+    let bridged_root = native.copper.pads[&pad_a];
+    assert_eq!(native.copper.pads[&pad_b], bridged_root);
+    assert_eq!(status(&native, bridged_root), IslandStatus::Unknown);
+    let mut fill_job = s.prepare_zone_fill(view(&s).target, true).unwrap();
+    let response = worker::execute(&fill_job.worker_request().unwrap());
+    let browser = fill_job.accept_worker_response(&response).unwrap().unwrap();
+    assert_eq!(browser.connectivity, native.connectivity);
+    let browser_root = browser.copper.pads[&pad_a];
+    assert_eq!(browser.copper.pads[&pad_b], browser_root);
+    assert_eq!(status(&browser, browser_root), IslandStatus::Unknown);
 }
 
 /// Explicit removal persists across authored edits/checks while revoking previously captured
@@ -1539,6 +1640,9 @@ fn assigned_via_only_net_joins_its_zone_and_survives_report_worker_transport() {
     );
     let index = geometry.lands.len() + v.tracks().len() + v.vias().iter().position(|v| v.id == via.id).unwrap();
     assert!(fill.zones.iter().any(|z| z.islands.iter().any(|i| i.contacts.contains(&index))));
+    let info = fill.island_connectivity(0, 0).unwrap();
+    assert_eq!(info.status, IslandStatus::Unanchored);
+    assert!(info.direct_via && !info.direct_pad);
     assert_eq!(v.copper_nets().unwrap().get(&via.id).map(String::as_str), Some("Via only fill"));
     assert_eq!(crate::persistence::encode_documents(s.snapshot().unwrap()).unwrap(), bytes);
 }
@@ -2175,7 +2279,8 @@ fn unconnected_island_area_limit_removes_only_small_unconnected_islands() {
     set_zone_options(&mut s, Options { min_unconnected_island_area_nm2: super::super::zones::MAX_ISLAND_AREA_NM2, ..options }).unwrap();
 }
 
-const REFERENCE_INTENT_ERROR: &str = "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99 or 100";
+const REFERENCE_INTENT_ERROR: &str =
+    "reference_intent requires board format 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101";
 
 /// Only a zone with the unconnected-island area limit needs board format 73. Clearing the limit
 /// or undoing it restores the earlier bytes. Earlier headers refuse the field, format 73
@@ -2234,11 +2339,11 @@ fn unconnected_island_area_limit_selects_its_board_format() {
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
     // Format 83 is the readable reference-intent header; without reference records it refuses
-    // on its own gate, so the newer-release probe uses a header above the reader ceiling.
+    // on its own gate, so the newer-release probe uses 102.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/83")).err().unwrap();
     assert!(error.contains(REFERENCE_INTENT_ERROR), "{error}");
-    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/101")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/101"), "{error}");
+    let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/102")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/102"), "{error}");
     // Format 81 also requires a multi-layer zone, which this board lacks.
     let error = decode_documents(&with_header(&limited, "pcbcraft-board/73", "pcbcraft-board/81")).err().unwrap();
     assert!(error.contains("board format 81 requires a zone on several copper layers"), "{error}");
@@ -2286,9 +2391,9 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
         documents.insert(path.clone(), text(&both).replacen("\"format\": \"pcbcraft-board/81\"", &format!("\"format\": \"{to}\""), 1).into_bytes());
         documents
     };
-    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–100"));
+    assert!(decode_documents(&with_header("pcbcraft-board/73")).err().unwrap().contains("a zone layers list requires board format 70, 75 or 79–101"));
     assert!(decode_documents(&with_header("pcbcraft-board/70")).err().unwrap().contains(
-        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99 or 100"
+        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
     ));
     // Format 79 refuses this board earlier, for lacking matching groups or a mask entry.
     assert!(decode_documents(&with_header("pcbcraft-board/79")).is_err());
@@ -2297,11 +2402,11 @@ fn unconnected_island_area_limit_with_a_multi_layer_zone_selects_format_81() {
     let error = decode_documents(&with_header("pcbcraft-board/82")).err().unwrap();
     assert!(error.contains("board format 82 requires a zone minimum width"), "{error}");
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling.
+    // newer-release probe sits above the reader ceiling at 102.
     let error = decode_documents(&with_header("pcbcraft-board/83")).err().unwrap();
     assert!(error.contains(REFERENCE_INTENT_ERROR), "{error}");
-    let error = decode_documents(&with_header("pcbcraft-board/101")).err().unwrap();
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/101; this version reads formats up to pcbcraft-board/100"), "{error}");
+    let error = decode_documents(&with_header("pcbcraft-board/102")).err().unwrap();
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/102; this version reads formats up to pcbcraft-board/101"), "{error}");
 
     // Back to one layer: format 73 and its earlier bytes.
     s.apply(super::super::zones::SET_ZONE, &json!({"zone":zone,"layers":[copper_layers(&s)[0]],"expected_revision":s.revision()})).unwrap();
@@ -2370,28 +2475,28 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
         let error = with_header(&both, header);
         assert!(
             error.contains(
-                "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99 or 100"
+                "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
             ),
             "{header}: {error}"
         );
     }
     let error = with_header(&both, "pcbcraft-board/73");
-    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–100"), "{error}");
+    assert!(error.contains("minimum width requires board format 69, 75, 80 or 82–101"), "{error}");
     // Format 81 refuses this board first for lacking a multi-layer zone; it never accepts a width.
     assert!(!with_header(&both, "pcbcraft-board/81").is_empty());
     // Format 80 accepts the width but requires a driving relation and refuses the limit.
     assert!(
         with_header(&both, "pcbcraft-board/80")
-            .contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99 or 100")
+            .contains("driving relations require board format 80, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 97, 98, 99, 100 or 101")
     );
     assert!(with_header(&width_only, "pcbcraft-board/82").contains("board format 82 requires a zone with min_unconnected_island_area_nm2"));
     assert!(with_header(&limit_only, "pcbcraft-board/82").contains("board format 82 requires a zone minimum width"));
     // Format 83 is the readable reference-intent header and refuses on its own gate; the
-    // newer-release probe sits above the reader ceiling.
+    // newer-release probe sits above the reader ceiling at 102.
     let error = with_header(&both, "pcbcraft-board/83");
     assert!(error.contains(REFERENCE_INTENT_ERROR), "{error}");
-    let error = with_header(&both, "pcbcraft-board/101");
-    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/101; this version reads formats up to pcbcraft-board/100"), "{error}");
+    let error = with_header(&both, "pcbcraft-board/102");
+    assert!(error.contains("saved by a newer PCBCraft in format pcbcraft-board/102; this version reads formats up to pcbcraft-board/101"), "{error}");
 
     // A multi-layer zone keeps format 82; without the width it is format 81.
     let zone = view(&s).zones()[0].id;
@@ -2405,9 +2510,9 @@ fn minimum_width_with_an_unconnected_island_area_limit_selects_format_82() {
     let reopened = decode_documents(&layered).unwrap();
     assert_eq!(reopened.board.zones[0].layers, layers);
     assert_eq!(encode_documents(reopened).unwrap(), layered);
-    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–100"));
+    assert!(with_header(&layered, "pcbcraft-board/81").contains("minimum width requires board format 69, 75, 80 or 82–101"));
     assert!(with_header(&layered, "pcbcraft-board/75").contains(
-        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99 or 100"
+        "min_unconnected_island_area_nm2 requires board format 73, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100 or 101"
     ));
     set_zone_options(&mut s, limited.clone()).unwrap();
     assert_eq!(format(&save(&s)), "pcbcraft-board/81");
@@ -2466,6 +2571,7 @@ fn circular_copper_refills_with_clearance_and_matching_worker_contacts() {
     let response = super::worker::execute(&request);
     let accepted = job.accept_worker_response(&response).unwrap().unwrap();
     assert_eq!(accepted.copper, native.copper);
+    assert_eq!(accepted.connectivity, native.connectivity);
     assert_eq!(accepted.zones[0].islands[0].contacts, native.zones[0].islands[0].contacts);
     let mut corrupted: serde_json::Value = serde_json::from_str(&response).unwrap();
     corrupted["result"]["Ok"]["arcs"] = json!({});
@@ -3096,6 +3202,34 @@ fn opening_cuts_a_neck_between_sharp_corners_but_not_a_bulge() {
     assert_eq!(islands[0].contains([2_025_000, 1_980_000]).unwrap(), Some(true));
 }
 
+/// Copper a little narrower than 0.15 mm runs up between a wall and the corner of a cutout, with
+/// wide copper below the corner. Opening alone leaves two round ends that meet in a cusp a few
+/// micrometres from the corner, with an edge of about 2 µm or two edges 0.2–0.6 µm apart that
+/// fabrication export refuses (#855). The copper they bit out of the corner must come back.
+/// These are the board coordinates of a zone with these two holes that the design check refused.
+#[test]
+fn opening_beside_a_cutout_corner_keeps_the_corner() {
+    let (x0, y0) = (-19_800_000, -3_800_000);
+    for (width, probe) in [(148_360, true), (148_500, true), (149_000, false)] {
+        let wall = rectangle(x0 + 500_000, y0 + 500_000, 500_000, 2_000_000);
+        // The cutout's corner, and its left side rising from it at 84°.
+        let corner = [x0 + 1_000_000 + width, y0 + 1_500_000];
+        let top = [corner[0] + 104_528, y0 + 2_494_522];
+        let cutout = Regions::polygon(&[corner, [x0 + 1_800_000, corner[1]], [x0 + 1_800_000, top[1]], top]).unwrap();
+        let material = rectangle(x0, y0, 3_000_000, 3_000_000).subtract_independent_enclosed(&[wall, cutout]).unwrap().unwrap();
+        let (islands, removed) = open_to_width(&material, 150_000, None).unwrap();
+        assert!(removed.is_empty(), "{width}");
+        assert_eq!(islands.len(), 1, "{width}");
+        let checked = super::super::fabrication::check_pour_island(&islands[0], crate::board::origin::Frame::BOARD_ZERO);
+        assert!(checked.is_ok(), "{width}: {:?}", checked.err());
+        if probe {
+            // 1.5 µm above the corner, beside the cutout and outside both round ends: copper only
+            // once the bite is put back. At 0.149 mm the round end above reaches this point.
+            assert_eq!(islands[0].contains([corner[0] - 80, corner[1] + 1_500]).unwrap(), Some(true), "{width}");
+        }
+    }
+}
+
 /// The gap between a round clearance and the outline is exactly twice the opening radius, so the
 /// shrunken hole just touches the shrunken outline. The hole must come back at its own size.
 #[test]
@@ -3578,4 +3712,24 @@ fn unusable_hatches_are_refused() {
         assert!(matches!(set_hatch(&mut s, hatch).unwrap_err(), CommandError::InvalidParams(_)));
     }
     assert_eq!(s.revision(), revision);
+}
+
+/// A foreign via standing inside one opening of a hatched zone keeps a border, and the rest of
+/// that opening is still cut rather than poured solid.
+#[test]
+fn a_hatch_opening_around_a_foreign_via_is_still_cut() {
+    let (mut s, _) = foreign_via_in_a_zone(None);
+    // 0.3 mm lines and an 8 mm gap: the via at (12, 20) mm sits inside the opening
+    // (8.45..16.45, 16.75..24.75) mm with its 1.2 mm border clear of the opening's edges.
+    set_hatch(&mut s, json!({"line_width_nm":300_000,"gap_nm":8_000_000,"angle_mdeg":0})).unwrap();
+    let fill = compute(view(&s)).unwrap();
+    assert!(fill.problems.is_empty(), "{:?}", fill.problems);
+    let cell = Regions::polygon(&[[8_450_000, 16_750_000], [16_450_000, 16_750_000], [16_450_000, 24_750_000], [8_450_000, 24_750_000]]).unwrap();
+    let inside: f64 = fill.zones[0]
+        .islands
+        .iter()
+        .map(|island| clip(&island.region, &cell, Operation::Intersection).unwrap().area().unwrap().value_nm2)
+        .sum::<f64>()
+        / 1e12;
+    assert!(inside < 16.0, "{inside} mm² of copper in a 64 mm² opening");
 }

@@ -439,6 +439,9 @@ fn snapshot_cli_creates_a_new_png_without_replacing_project_files() -> Result<()
         bound.write_new(b"png")?;
         assert!(selected.join("frame.png").is_file());
     }
+    // The directory-binding check is complete. On Windows its preview pins every
+    // ancestor, including the parent where the independent packed CLI publishes by rename.
+    drop(source);
     assert_eq!(inventory(&folder)?, split_before);
     let run_view = |source: &Path, view: &str, destination: &Path, size: &str| {
         Command::new(env!("CARGO_BIN_EXE_pcbcraft-cli")).arg("snapshot").arg(source).arg(view).arg(destination).args(["--size", size]).output()

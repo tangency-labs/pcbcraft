@@ -170,6 +170,7 @@ pub fn encode_record(
     let spent_token = match edit.command.as_str() {
         crate::SET_BOARD_SETUP => Some("plan_token"),
         crate::annotation::APPLY => Some("token"),
+        crate::library::sources::APPLY_ADOPTION => Some("preview"),
         _ => None,
     };
     if let (Some(field), Some(params)) = (spent_token, params.as_object_mut()) {
