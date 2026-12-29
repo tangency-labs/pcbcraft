@@ -27,11 +27,18 @@ pub(super) fn ink(color: Color32, marked: bool, emphasised: bool) -> Color32 {
 /// under the 0.4 step gap that automatic placement leaves between a drawing and its fields.
 const CROSS_GROWTH: f32 = 0.3;
 
+/// The area, in grid steps around the symbol's center, that automatic field placement and the
+/// schematic PDF assume for a symbol without a drawing, so its fields stay clear of the cross.
+const NO_DRAWING: Rect = Rect { min: pos2(-1., -1.), max: pos2(1., 1.) };
+
 /// The screen rectangle the cross spans: the drawn part of the symbol's grabbable body, grown a
 /// little when it is small (see [`cross_area`]).
 pub(super) fn cross_rect(symbol: &SymbolPlacement, center: Pos2, step: f32) -> Rect {
     let (definition, turns, mirrored) = (symbol.unit_definition(), symbol.turns(), symbol.is_mirrored());
-    let area = cross_area(turn_rect(drawing_bounds(definition), turns, mirrored), body(definition, turns, mirrored));
+    let drawing = drawing_bounds(definition);
+    // Turning the inverted bounds of no strokes would make them cover everything.
+    let drawing = if drawing.is_negative() { drawing } else { turn_rect(drawing, turns, mirrored) };
+    let area = cross_area(drawing, body(definition, turns, mirrored));
     Rect::from_min_max(center + area.min.to_vec2() * step, center + area.max.to_vec2() * step)
 }
 
@@ -39,11 +46,11 @@ pub(super) fn cross_rect(symbol: &SymbolPlacement, center: Pos2, step: f32) -> R
 /// `body`, whose larger area reaches into the reference and value beside a small part. A side
 /// under two steps grows toward two by at most [`CROSS_GROWTH`] at each end, so a low or flat
 /// drawing still gets a visible cross that stays off the text. A symbol without strokes in its
-/// body takes the whole body.
+/// body, such as one of pins alone, takes [`NO_DRAWING`].
 fn cross_area(drawing: Rect, body: Rect) -> Rect {
     let drawn = drawing.intersect(body);
     if drawn.is_negative() {
-        return body;
+        return NO_DRAWING;
     }
     let grown = |side: f32| if side < 2. { (side + 2. * CROSS_GROWTH).min(2.) } else { side };
     Rect::from_center_size(drawn.center(), vec2(grown(drawn.width()), grown(drawn.height())))
@@ -111,6 +118,6 @@ mod tests {
         }
         let large = Rect::from_center_size(Pos2::ZERO, vec2(4., 2.));
         assert_eq!(cross_area(large, body), large);
-        assert_eq!(cross_area(Rect::NOTHING, body), body, "no strokes");
+        assert_eq!(cross_area(Rect::NOTHING, body), NO_DRAWING, "no strokes");
     }
 }

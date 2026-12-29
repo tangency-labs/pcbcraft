@@ -689,3 +689,62 @@ fn do_not_populate_part_is_dimmed_crossed_and_tagged() {
     assert!(!tag.intersects(body) && !shown.intersects(body), "the cross {body:?} clears {shown:?} and {tag:?}");
     assert!(tag.left() >= shown.right() && (tag.center().y - shown.center().y).abs() < shown.height(), "{tag:?} follows {shown:?}");
 }
+
+/// A symbol of pins alone has no drawing to cross. Its cross takes the square that automatic
+/// field placement assumes, so even a long reference and the value stay clear of it.
+#[test]
+fn the_cross_of_a_symbol_without_a_drawing_stays_off_its_text() {
+    use pcbcraft_engine::library;
+    let mut session = Session::default();
+    session.execute("project.new", &json!({"name": "Pins only"})).unwrap();
+    let manifest = json!({"format":"pcbcraft-library/1","id":"pins-only","name":"Pins only","license":"MIT OR Apache-2.0"});
+    let symbol = json!({"format":library::SYMBOL_FORMAT_V4,"id":"bare","revision":1,"name":"Bare","reference_prefix":"U","default_value":"Bare value",
+        "terminals":[{"id":"1","electrical_type":"passive"},{"id":"2","electrical_type":"passive"}],
+        "units":[{"id":"main","drawing":[],"pins":[{"terminal":"1","at_nm":[-GRID_NM,0]},{"terminal":"2","at_nm":[GRID_NM,0]}]}]});
+    let documents = json!({"library.json":manifest.to_string(),"symbols/bare.json":symbol.to_string()});
+    session.execute("library.load_source", &json!({"source":"pins-only","documents":documents})).unwrap();
+    let digest = library::sources::symbol_digest(&session.libraries().latest_symbol("pins-only", "bare").unwrap()).unwrap();
+    session
+        .execute(
+            "schematic.place_symbol",
+            &json!({"library":"pins-only","definition":"bare","definition_revision":1,"definition_digest":digest,"x_nm":0,"y_nm":0,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let placed = session.snapshot().unwrap();
+    let part = placed.component(&placed.symbols()[0]).unwrap();
+    let mut metadata = part.metadata.clone();
+    metadata.attributes.do_not_populate = true;
+    session
+        .execute(
+            pcbcraft_engine::SET_SYMBOL_FIELDS,
+            &json!({"symbol":placed.symbols()[0].id(),"reference":"U123456789","value":part.value(),"metadata":metadata,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let project = session.snapshot().unwrap();
+    assert!(project.symbols()[0].unit_definition().drawing.is_empty());
+
+    let ctx = egui::Context::default();
+    pcbcraft_chrome::fonts::install(&ctx);
+    let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+    let mut camera = Camera::default();
+    let region = [Point { x_nm: -10_160_000, y_nm: -7_620_000 }, Point { x_nm: 10_160_000, y_nm: 7_620_000 }];
+    camera.frame_sheet(&project, Some(region), rect, 4.0);
+    ctx.begin_pass(egui::RawInput { screen_rect: Some(rect), ..Default::default() });
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let display =
+        Display { opacity: 0, outside_paper: false, appearance: pcbcraft_chrome::paper::Appearance::default(), hatch_unconfirmed_previews: false };
+    let appearances = Draft::default().appearances(&project, 0, true);
+    sheet::Sheet { painter: &painter, project: &project, camera: &camera, rect, display, appearances: &appearances }.saved();
+    let mut output = ctx.end_pass();
+    output.textures_delta.clear();
+    let cross = dnp::cross_rect(&project.symbols()[0], camera.screen(project.symbols()[0].position, rect), camera.unit_step());
+    assert!(cross.width() > camera.unit_step() && cross.height() > camera.unit_step(), "the cross stays visible: {cross:?}");
+    for shown in ["U123456789", "Bare value", dnp::TAG] {
+        let text = output.shapes.iter().find_map(|clipped| match &clipped.shape {
+            egui::Shape::Text(text) if text.galley.job.text == shown => Some(text.visual_bounding_rect()),
+            _ => None,
+        });
+        let text = text.unwrap_or_else(|| panic!("{shown} is drawn"));
+        assert!(!text.intersects(cross), "{shown} at {text:?} clears {cross:?}");
+    }
+}
