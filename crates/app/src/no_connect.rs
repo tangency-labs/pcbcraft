@@ -458,7 +458,13 @@ impl<'a> Rows<'a> {
             }
             Finding::MultipleNetNames(finding) => {
                 let label = finding.names.join(" / ");
-                let summary = format!("{label} · {} ({})", rule_label(finding.rule), finding.severity);
+                let summary = format!(
+                    "{label} · resolved as {} ({}) · {} ({})",
+                    finding.net_name,
+                    finding.resolution,
+                    rule_label(finding.rule),
+                    finding.severity
+                );
                 row(label, summary, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
             }
             Finding::MissingPull(finding) => {

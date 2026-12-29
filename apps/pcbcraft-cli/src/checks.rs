@@ -325,7 +325,7 @@ fn electrical(session: &mut Session) -> Result<Checked, String> {
     }
     // One finding covers a net, so the line names its names and the first anchor gives the place.
     for finding in report.multiple_net_names().into_iter().flat_map(|report| &report.findings) {
-        let what = format!("net {} carries {}", finding.net_name, finding.names.join(", "));
+        let what = format!("net {} ({}) carries {}", finding.net_name, finding.resolution, finding.names.join(", "));
         add(finding.severity, finding.rule, &what, finding.anchors.first().map(|anchor| (anchor.sheet, anchor.at)));
     }
     let ratings = report.voltage_rating();
