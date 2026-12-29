@@ -242,9 +242,10 @@ impl Session {
     }
 
     /// Answer `pcb.plan_route` without changing revision, history or saved bytes. An omitted
-    /// width uses the head contact's net-class preference or the board's preferred width; an
-    /// explicit width must satisfy board and applicable class minimums. A given `expected_revision` that
-    /// is not current gives a stale outcome instead of a plan. The default mode is walkaround;
+    /// width uses the net-class preference of the head contact, else that of the pickup recorded by
+    /// the first fixed segment, else the board's preferred width; an explicit width must satisfy
+    /// board and applicable class minimums. A given `expected_revision` that is not current gives a
+    /// stale outcome instead of a plan, before the class rules are applied to the width. The default mode is walkaround;
     /// the default budget is 4,096 for walkaround or 65,536 for shove. Same-net merging is off
     /// by default. The first fixed segment in gesture order supplies the original pickup. A
     /// `trace` of pointer samples between `from` and `to` plans in trace mode instead.
@@ -256,7 +257,11 @@ impl Session {
         let explicit_width: Option<i64> = params.get("width_nm").map(|_| field(params, "width_nm")).transpose()?;
         let fixed: Vec<FixedCopper> = params.get("fixed").map(|_| field(params, "fixed")).transpose()?.unwrap_or_default();
         let origin = fixed.iter().find_map(FixedCopper::origin);
-        let width_nm = match route_width_policy(view, head, layer, origin)? {
+        // An old revision answers stale before any current class rule can refuse its width, so the
+        // caller learns to restart. The reply then echoes the given width or the board default.
+        let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
+        let policy = if stale { None } else { route_width_policy(view, head, layer, origin)? };
+        let width_nm = match policy {
             Some(policy) => policy.track_width(explicit_width)?,
             None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
         };
@@ -268,7 +273,6 @@ impl Session {
         let merge_same_net = params.get("merge_same_net").and_then(Value::as_bool).unwrap_or(false);
         let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
         let request = Request { mode, merge_same_net, fixed, head, target: goal, layer, origin, width_nm, posture, flipped, previous };
-        let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
         let plan = if stale {
             Plan {
                 adjusted_target: None,
