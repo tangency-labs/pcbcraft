@@ -122,11 +122,11 @@ right-click menus and tool cancellation are unchanged.
 
 Under **Navigation → Wheel and trackpad**, **Scrolling** chooses whether a mouse
 wheel zooms or pans; the default zooms. A two-finger trackpad scroll pans by
-default, regardless of **Scrolling**, through **Two-finger scroll pans**; turning
-it off makes a trackpad follow **Scrolling** like a wheel. A pinch always zooms,
-and holding Ctrl (Cmd on macOS) while scrolling always zooms too, from a wheel or
-a trackpad. **Two-finger scroll pans** only appears where the platform can tell a
-trackpad from a wheel:
+default, whatever **Scrolling** is set to. **Two-finger scroll pans** controls
+this: turn it off and a trackpad follows **Scrolling** like a wheel. A pinch
+always zooms, and holding Ctrl (Cmd on macOS) while scrolling always zooms too,
+from a wheel or a trackpad. **Two-finger scroll pans** only appears where this
+running app can tell a trackpad from a wheel:
 
 | Platform | Trackpad detection |
 | --- | --- |

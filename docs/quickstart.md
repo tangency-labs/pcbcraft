@@ -271,7 +271,10 @@ the same `VCC` net name, which can be changed before placement.
 
 The status bar shows the grid point under the pointer; click its unit, or press
 **Ctrl+U**, to read coordinates and the grid in mm instead of mil. The wheel zooms
-smoothly around the pointer and a middle-button drag pans by default. Preferences can
+smoothly around the pointer and a middle-button drag pans by default. A two-finger
+trackpad scroll pans by default too, on a platform where this running app can tell
+a trackpad from a wheel; see [Preferences and grid](editor-guide.md#preferences-and-grid)
+for the setting and the platform list. Preferences can
 make a middle-button drag zoom up and down instead, and can make a right-button drag
 pan as well; a right-click still opens menus. Pinch gestures follow your fingers
 directly, and grid density fades between scales.
