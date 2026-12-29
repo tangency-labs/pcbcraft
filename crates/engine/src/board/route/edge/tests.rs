@@ -692,6 +692,50 @@ fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
 }
 
 #[test]
+fn edge_route_rejects_detached_arc_contact_regardless_of_leg_length() {
+    // A 1.1 mm clearance envelope hides the return of the 250 µm semicircle.
+    // Moving both caps of the smaller arc 32 nm off the leg leaves a real
+    // ~0.005118 nm gap across the inner disk, independent of the clear tail.
+    let joint = p(0, -19_400_000);
+    for (arc_start, center, end, length) in [
+        (joint, p(-250_000, -19_400_000), p(-500_000, -19_400_000), 10_000_000),
+        (p(0, -19_400_032), p(-200_000, -19_400_000), p(-400_000, -19_400_032), 3_000_000),
+        (p(0, -19_400_032), p(-200_000, -19_400_000), p(-400_000, -19_400_032), 10_000_000),
+    ] {
+        let (mut session, mut params) = fixture();
+        let rules = crate::board::drc::Rules { clearance_nm: 1_100_000, ..crate::board::drc::Rules::default() };
+        session.apply(crate::SET_RULES, &json!({"board":params["board"],"rules":rules,"expected_revision":session.revision()})).unwrap();
+        let arc = json!({"id":Uuid::from_u128(0xa180),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
+            "start":arc_start,"center":center,"end":end});
+        session.apply(crate::board::arc::SET_ARCS, &json!({"board":params["board"],"arcs":[arc],"expected_revision":session.revision()})).unwrap();
+        let before = session.snapshot().unwrap();
+        let state = (session.revision(), session.undo.len(), session.redo.len());
+        params["expected_revision"] = json!(session.revision());
+        for reversed in [false, true] {
+            let (from, to) = if reversed { (0, -length) } else { (-length, 0) };
+            params["from"] = json!(p(from, -20_000_000));
+            params["to"] = json!(p(to, -20_000_000));
+            let other = p(-length, -19_400_000);
+            let points = if reversed { [joint, other] } else { [other, joint] };
+            let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
+                "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
+            assert!(
+                matches!(session.execute(PLAN, &params), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+                "plan {center:?} {length} reversed={reversed}"
+            );
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+            assert!(
+                matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
+                "place {center:?} {length} reversed={reversed}"
+            );
+            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+            assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
+        }
+    }
+}
+
+#[test]
 fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departure_envelope() {
     // Short 270-degree arc returning within the departure envelope on a 480 µm leg.
     let (mut session, mut params) = fixture();
@@ -722,39 +766,6 @@ fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departur
         assert!(
             matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
             "short arc place reversed={reversed}"
-        );
-        assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
-        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
-    }
-
-    // Long 10 mm leg with enlarged 1.1 mm clearance hiding a 250 µm radius semicircle return.
-    let (mut session, params) = fixture();
-    let rules = crate::board::drc::Rules { clearance_nm: 1_100_000, ..crate::board::drc::Rules::default() };
-    session.apply(crate::SET_RULES, &json!({"board":params["board"],"rules":rules,"expected_revision":session.revision()})).unwrap();
-    let semi_start = p(0, -19_400_000);
-    let semi = json!({"id":Uuid::from_u128(0xa180),"layer":params["layer"],"width_nm":200_000,"direction":"clockwise",
-        "start":semi_start,"center":p(-250_000,-19_400_000),"end":p(-500_000,-19_400_000)});
-    session.apply(crate::board::arc::SET_ARCS, &json!({"board":params["board"],"arcs":[semi],"expected_revision":session.revision()})).unwrap();
-    let before = session.snapshot().unwrap();
-    let state = (session.revision(), session.undo.len(), session.redo.len());
-    for reversed in [false, true] {
-        let mut req = params.clone();
-        if reversed {
-            req["from"] = json!(p(0, -20_000_000));
-            req["to"] = json!(p(-10_000_000, -20_000_000));
-        }
-        req["expected_revision"] = json!(session.revision());
-        let other = p(-10_000_000, -19_400_000);
-        let points = if reversed { [semi_start, other] } else { [other, semi_start] };
-        let placement = json!({"board":params["board"],"expected_revision":session.revision(),"layer":params["layer"],
-            "width_nm":200_000,"points":points,"replacements":[],"endpoint_contacts":true});
-        assert!(
-            matches!(session.execute(PLAN, &req), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
-            "enlarged clearance reversed={reversed}"
-        );
-        assert!(
-            matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")),
-            "enlarged clearance place reversed={reversed}"
         );
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);

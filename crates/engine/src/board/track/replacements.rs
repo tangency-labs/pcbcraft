@@ -966,8 +966,7 @@ fn segment_disk_interval(a: (f64, f64), d: (f64, f64), len_sq: f64, center: (f64
 }
 
 enum IntervalKind {
-    ArcContact,
-    PolygonContact,
+    Contact,
     ClearanceViolation,
 }
 
@@ -976,8 +975,9 @@ enum IntervalKind {
 /// exactly at minimum clearance are separate. Copper contact includes tangency.
 fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorized: bool, kind: IntervalKind) -> bool {
     let overlaps = |lo, hi| match kind {
-        IntervalKind::ArcContact => lo <= hi + 1e-9,
-        IntervalKind::PolygonContact => lo <= hi,
+        // Arc radii already include the physical tolerance. Slack in t would
+        // bridge a real inner-disk gap just by extending the far end of the leg.
+        IntervalKind::Contact => lo <= hi,
         IntervalKind::ClearanceViolation => lo < hi,
     };
     intervals.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| x.1.total_cmp(&y.1)));
@@ -991,7 +991,8 @@ fn intervals_attached_to_endpoints(mut intervals: Vec<(f64, f64)>, end_authorize
             merged.push((lo, hi));
         }
     }
-    merged.into_iter().all(|(lo, hi)| lo <= 1e-9 || (end_authorized && hi >= 1. - 1e-9))
+    // Intervals are clipped to the leg, so an attached component reaches its endpoint exactly.
+    merged.into_iter().all(|(lo, hi)| lo <= 0. || (end_authorized && hi >= 1.))
 }
 
 /// Verify that an authorized straight-edge endpoint contact does not excuse a
@@ -1015,7 +1016,7 @@ fn local_endpoint_contact(shape: &PadContour, old: &Object, at: Point, clearance
         let intervals = old.contour.polygon_proximity_intervals([at, end], shape.radius, gap);
         intervals_attached_to_endpoints(intervals, end_authorized, kind)
     };
-    attached(0., IntervalKind::PolygonContact) && (clearance == 0. || attached(clearance, IntervalKind::ClearanceViolation))
+    attached(0., IntervalKind::Contact) && (clearance == 0. || attached(clearance, IntervalKind::ClearanceViolation))
 }
 
 /// Intersect the leg with the sweep's annulus and three endpoint disks.
@@ -1107,7 +1108,7 @@ fn arc_proximity_attached_to_endpoints(
         intervals.retain(|(lo, hi)| lo < hi);
         intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ClearanceViolation)
     } else {
-        intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::ArcContact)
+        intervals_attached_to_endpoints(intervals, end_authorized, IntervalKind::Contact)
     }
 }
 
