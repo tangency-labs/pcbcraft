@@ -3091,6 +3091,9 @@ export interface CommandSignatures {
   "pcb.export_fabrication_drawing"(options: {
     "board"?: string;
   }): unknown;
+  "pcb.export_idf"(options: {
+    "board"?: string;
+  }): unknown;
   "pcb.export_ipc2581"(options: {
     "board"?: string;
     "variant"?: (null | string);

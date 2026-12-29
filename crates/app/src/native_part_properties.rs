@@ -80,7 +80,7 @@ impl PcbApp {
             .map(|part| part.reference().to_owned())
             .unwrap_or_default();
         let scope = format!("native_part_properties:{}:{}", edit.source.view().0, edit.component);
-        let action = pcbcraft_chrome::catalog::property_form(ctx, "native_part_selection", "Part selection", 760.0, "Apply", |ui| {
+        let form = |ui: &mut egui::Ui| {
             properties::identity(ui, &reference, &edit.selection.resolved.definition.name);
             properties::field(ui, "Package", |ui| {
                 let label = edit
@@ -189,6 +189,9 @@ impl PcbApp {
                     refusal.scroll_to_me(Some(egui::Align::Center));
                 }
             }
+        };
+        let action = pcbcraft_chrome::catalog::property_form(ctx, "native_part_selection", "Part selection", 760.0, "Apply", |ui| {
+            properties::label_column(ui, ui.available_width() * 0.4, form);
         });
         if action.primary {
             let result = edit.candidate().and_then(|selection| {

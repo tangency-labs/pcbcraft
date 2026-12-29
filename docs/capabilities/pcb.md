@@ -394,6 +394,10 @@
   autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
+- `pcb.export_idf` writes the board as IDF 3.0 board and library files for mechanical tools: outline,
+  cutouts, drilled holes, keepouts and placements with side and rotation, and each part's courtyard
+  outline with its recorded height. Parts without a height are listed, not given one. Importing IDF
+  and a GUI entry are not available yet. See [IDF export](../formats/idf-export.md).
 - **File → Export EasyEDA Pro Board…** and `pcb.export_easyeda_pro` write the board as an EasyEDA Pro `.epru` row database: outline,
   top-side footprints with pad nets, tracks and vias; content it cannot write is listed in its
   findings, and footprints or pads it cannot express exactly refuse the export. See

@@ -179,16 +179,16 @@ fn clearance_between_different_nets_is_measured_edge_to_edge() {
     assert_eq!(count(&report, Kind::TrackWidth), 1, "0.1 mm is below the 0.15 mm minimum");
 }
 
-/// A gap 1 nm below the 0.2 mm clearance reads `0.199 mm`, not the rule value rounded up
-/// (#1871). The track sits 24 999 nm nearer the second pad than in the edge-to-edge test, so
-/// the first pad's gap grows from 175 000 nm to 199 999 nm.
+/// A gap 4 nm below the 0.2 mm clearance, just past the 3 nm rounding slack, reads `0.199 mm`,
+/// not the rule value rounded up (#1871). The track sits 24 996 nm nearer the second pad than in
+/// the edge-to-edge test, so the first pad's gap grows from 175 000 nm to 199 996 nm.
 #[test]
 fn a_gap_just_below_the_clearance_never_reads_as_the_rule() {
     let mut s = routed_fixture();
     outline(&mut s);
     let front = copper_layers(&s)[0];
     let (a, b) = two_net_pads(&s);
-    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_999;
+    let x = (a.x_nm + b.x_nm) / 2 + (b.x_nm - a.x_nm).signum() * 24_996;
     s.apply(
         ADD_TRACKS,
         &json!({"layer":front,"width_nm":100_000,"points":[{"x_nm":x,"y_nm":a.y_nm - 2_000_000},{"x_nm":x,"y_nm":a.y_nm + 2_000_000}],"expected_revision":s.revision()}),
@@ -1991,8 +1991,8 @@ fn sharp_rectangular_pad_distinguishes_arc_tangency_from_interior_crossing() {
 
 /// Circular copper arcs are checked analytically against curved Board Outline edges (both sync
 /// `check_design` and resumable `design_check_job`): a mid-sweep approach with endpoints far from
-/// a circular cut-out respects exact clearance equality, 1 nm violation, exact tangency at zero
-/// edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
+/// a circular cut-out respects exact clearance equality, a 1 nm deficit passing within the 3 nm
+/// rounding slack and a 4 nm deficit failing, exact tangency at zero edge clearance, 1 nm penetration as crossing, and cut-out containment naming the cut-out.
 #[test]
 fn circular_copper_arc_checked_against_curved_board_outline() {
     use crate::persistence::{decode_documents, encode_documents};
@@ -2054,8 +2054,13 @@ fn circular_copper_arc_checked_against_curved_board_outline() {
     let reopened = decode_documents(&saved).unwrap();
     assert_eq!(encode_documents(reopened).unwrap(), saved);
 
-    // 1 nm below required clearance (gap = 299_999 nm): fails EdgeClearance, not crossing.
+    // 1 nm below required clearance (gap = 299_999 nm) is within the whole-nanometre rounding
+    // slack and passes; 4 nm below (gap = 299_996 nm) fails EdgeClearance, not crossing.
     set_left_semicircle(&mut s, 28_399_999);
+    for report in [check(&s), job_report(&s)] {
+        assert_eq!(report.total, 0, "{report:#?}");
+    }
+    set_left_semicircle(&mut s, 28_399_996);
     for report in [check(&s), job_report(&s)] {
         assert_eq!(count(&report, Kind::OutsideBoard), 0, "{report:#?}");
         assert_eq!(count(&report, Kind::EdgeClearance), 1, "{report:#?}");
