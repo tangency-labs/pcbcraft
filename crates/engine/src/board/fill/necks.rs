@@ -12,11 +12,11 @@ use std::f64::consts::PI;
 /// Half the width of a slot, for minimum widths large enough to hold it.
 const SLOT_HALF_NM: f64 = 50_000.;
 /// Round ends closer than this are cut apart. Gerber processing needs about 2.4 µm.
-const CLOSE_NM: f64 = 5_000.;
+pub(super) const CLOSE_NM: f64 = 5_000.;
 /// Edges shorter than this are numerical remnants whose direction means nothing.
-const SHORT_NM: f64 = 50.;
+pub(super) const SHORT_NM: f64 = 50.;
 /// Sine of the smallest turn at a vertex that counts as a corner.
-const CORNER_SINE: f64 = 0.02;
+pub(super) const CORNER_SINE: f64 = 0.02;
 
 /// A point where the boundary turns away from the copper, as where two rounded ends overlap.
 struct Corner {
@@ -43,13 +43,14 @@ struct Slot {
     half: f64,
 }
 
-fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
+/// The distance between two points.
+pub(super) fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
 
 /// The start and end point of an edge that ends at `next`, its length, and its unit travel
 /// directions at both ends.
-fn travel(edge: &Edge, next: [f64; 2]) -> ([f64; 2], f64, [[f64; 2]; 2]) {
+pub(super) fn travel(edge: &Edge, next: [f64; 2]) -> ([f64; 2], f64, [[f64; 2]; 2]) {
     match *edge {
         Edge::Line { start_nm } => {
             let length = distance(start_nm, next);

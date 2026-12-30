@@ -37,6 +37,15 @@ impl Session {
         Ok(json!({"revision":self.revision(),"rule_set":set}))
     }
 
+    /// Answer [`super::EXPORT_TEMPLATE`] without exposing names or project identifiers.
+    pub(crate) fn export_rule_template(&self, params: &Value) -> Result<Value, CommandError> {
+        let project = self.open_project()?;
+        let target = project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let view = project.board_view(target).ok_or_else(|| CommandError::Unavailable("board unavailable".into()))?;
+        let template = view.rule_template().map_err(CommandError::InvalidParams)?;
+        Ok(json!({"revision":self.revision(),"template":template}))
+    }
+
     /// Answer [`super::PREVIEW`]. Edits nothing. `acceptance` is null when the import would be
     /// refused; `unresolved` and `errors` say why, including what only the edit itself or the
     /// saved project's size rules out.
@@ -110,5 +119,22 @@ impl Session {
             self.publish(prepared);
         }
         Ok(())
+    }
+
+    /// Answer [`super::DIFF`]: compare two rule-set documents without opening or editing a project.
+    ///
+    /// # Errors
+    ///
+    /// Fails when either document is invalid or exceeds the rule-set size limit.
+    pub(crate) fn diff_rule_sets(&self, params: &Value) -> Result<Value, CommandError> {
+        let before = RuleSet::from_value(&params["before"]).map_err(|error| CommandError::InvalidParams(format!("before: {error}")))?;
+        let after = RuleSet::from_value(&params["after"]).map_err(|error| CommandError::InvalidParams(format!("after: {error}")))?;
+        let diff = super::diff(&before, &after);
+        Ok(json!({
+            "revision": self.revision(),
+            "mapping": diff.mapping,
+            "entries": diff.entries,
+            "summary": diff.summary,
+        }))
     }
 }

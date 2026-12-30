@@ -47,6 +47,23 @@ pub struct Tie {
     pub max_distance_nm: Option<i64>,
 }
 
+/// Keep each capacitor on the net it serves when `pins` of `part` trade places on the schematic:
+/// a tied pin becomes the pin its net moved to. Pins stay sorted; other ties stay shared.
+pub(crate) fn follow_pins(ties: &mut std::sync::Arc<Decoupling>, part: u64, pins: &BTreeMap<String, String>) {
+    let moves = |tie: &Tie| tie.part == part && tie.pins.iter().any(|pin| pins.contains_key(pin));
+    if !ties.ties.iter().any(moves) {
+        return;
+    }
+    for tie in std::sync::Arc::make_mut(ties).ties.iter_mut().filter(|tie| moves(tie)) {
+        for pin in &mut tie.pins {
+            if let Some(to) = pins.get(pin) {
+                pin.clone_from(to);
+            }
+        }
+        tie.pins.sort();
+    }
+}
+
 /// All ties of a project and the limit of those without their own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

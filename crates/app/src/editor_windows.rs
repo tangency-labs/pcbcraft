@@ -477,6 +477,13 @@ impl PcbApp {
         self.repaint_editors(ctx);
     }
 
+    /// The search text of `host`'s own Net Inspector, whether or not the host is bound or its
+    /// card is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.net_inspector.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.nets.query()) }
+    }
+
     /// Which contextual panels `host` shows and its ribbon tab, whether or not it is bound.
     /// A host that has not been drawn yet reports the panels it will start with.
     #[cfg(not(target_arch = "wasm32"))]
@@ -510,6 +517,35 @@ impl PcbApp {
             browser_collapsed: panels.browser.collapsed,
             nets_collapsed: panels.nets.collapsed,
             comments_collapsed: panels.comments.collapsed,
+        }
+    }
+
+    /// The search text of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_query(&self, host: HostId) -> &str {
+        if host == self.views.host { self.parts.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.parts.query()) }
+    }
+
+    /// The library choice of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet shows all libraries.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_collection(&self, host: HostId) -> String {
+        if host == self.views.host {
+            self.parts.collection_key()
+        } else {
+            self.windows.panels.get(&host).map_or_else(|| "all".to_owned(), |panels| panels.parts.collection_key())
+        }
+    }
+
+    /// Whether `host`'s own compact catalog shows only its header, bound or not. A host that has
+    /// not been drawn yet starts with the whole catalog.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_header_only(&self, host: HostId) -> bool {
+        if host == self.views.host {
+            self.parts.header_only()
+        } else {
+            self.windows.panels.get(&host).is_some_and(|panels| panels.parts.header_only())
         }
     }
 
@@ -626,6 +662,9 @@ impl PcbApp {
                 self.views.bind(edit.source.view());
             }
             Dialog::LabelPins(edit) => {
+                self.views.bind(edit.source.view());
+            }
+            Dialog::UnitSwap(edit) => {
                 self.views.bind(edit.source.view());
             }
             Dialog::NetJoin(review) => {
@@ -805,6 +844,13 @@ impl PcbApp {
         self.windows.panels.retain(|host, _| self.views.hosts.contains_key(host));
     }
 
+    /// `host`'s own Browser, whether or not the host is bound. A host that has not been drawn
+    /// yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_browser(&self, host: HostId) -> Option<&crate::project_browser::ProjectBrowser> {
+        if host == self.views.host { Some(&self.browser) } else { self.windows.panels.get(&host).map(|panels| &panels.browser) }
+    }
+
     /// Exchange only this host's panels; project, files, dialogs and services stay shared.
     #[cfg(not(target_arch = "wasm32"))]
     fn swap_editor_panels(&mut self, host: HostId) {
@@ -818,6 +864,13 @@ impl PcbApp {
         std::mem::swap(&mut self.ribbon_tab, &mut panels.ribbon);
         std::mem::swap(&mut self.pointer, &mut panels.pointer);
         std::mem::swap(&mut self.pointer_next, &mut panels.pointer_next);
+    }
+
+    /// `host`'s own Net Inspector, whether or not the host is bound. A host that has not been
+    /// drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector(&self, host: HostId) -> Option<&crate::net_inspector::NetInspector> {
+        if host == self.views.host { Some(&self.net_inspector) } else { self.windows.panels.get(&host).map(|panels| &panels.nets) }
     }
 
     /// Move the render slot and contextual controls together. The surviving native window keeps
@@ -877,7 +930,10 @@ impl PcbApp {
             if matches!(self.dialog, Dialog::InsertBlock(_)) || closing_search {
                 self.cancel_block_preparation();
             }
-            self.dialog = Dialog::None;
+            let dismissed = std::mem::replace(&mut self.dialog, Dialog::None);
+            if let Dialog::BoardSetup(mut edit) = dismissed {
+                self.cancel_ipc_preview(&mut edit);
+            }
         }
         self.windows.panels.remove(&host);
         self.windows.bounds.remove(&host);

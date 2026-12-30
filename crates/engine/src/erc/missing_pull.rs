@@ -59,7 +59,8 @@ pub const fn is_push_pull(electrical_type: ElectricalType) -> bool {
 /// An explicit `simulation` binding is authoritative (`SimulationModel::Resistor` accepts and any
 /// other model rejects). Without one, require a bundled revision's content, allowing absent legacy
 /// attribution. A project can retain a different symbol at the same library address.
-fn is_resistor_definition(definition: &SymbolDefinition) -> bool {
+/// [`super::undriven_input`] recognises pull and series resistors by it too.
+pub(super) fn is_resistor_definition(definition: &SymbolDefinition) -> bool {
     if let Some(binding) = &definition.simulation {
         return binding.model == SimulationModel::Resistor;
     }
@@ -176,4 +177,4 @@ impl Project {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

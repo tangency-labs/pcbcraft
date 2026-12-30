@@ -70,6 +70,8 @@ pub enum ToolIcon {
     Move,
     Rotate,
     Mirror,
+    /// Top-to-bottom mirror (Mirror Y): the Mirror glyph across a horizontal axis.
+    MirrorVertical,
     Rules,
     Erc,
     Annotate,
@@ -1406,6 +1408,21 @@ pub fn ribbon_field_with_extra_width(
     result
 }
 
+/// Show a panel body's scroll area with the theme's floating scrollbar in its own space beside
+/// the content, so the bar never covers a control, not even at its full width under the pointer.
+/// The space is taken only while the content overflows. Scroll areas inside the content keep
+/// the theme's own style.
+fn show_beside_scrollbar<R>(ui: &mut Ui, area: ScrollArea, add: impl FnOnce(&mut Ui) -> R) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let style = ui.spacing().scroll;
+    ui.spacing_mut().scroll.floating_allocated_width = style.bar_width + style.bar_outer_margin;
+    let output = area.show(ui, |ui| {
+        ui.spacing_mut().scroll = style;
+        add(ui)
+    });
+    ui.spacing_mut().scroll = style;
+    output
+}
+
 /// Tell assistive technology which part of a scroll area's content is on screen. Call it first
 /// thing inside `ScrollArea::show`: the content `ui`'s accessibility node gets the visible
 /// viewport, its clip rectangle, as its bounds and is marked as clipping its children. egui
@@ -1727,7 +1744,11 @@ fn floating_card_body(
                 }
                 if !collapsed && body_height > 0.0 {
                     ui.separator();
-                    ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, add);
+                    show_beside_scrollbar(
+                        ui,
+                        ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, true]),
+                        add,
+                    );
                 }
                 (response.clicked(), close)
             });
@@ -1828,7 +1849,7 @@ fn card_contents(ui: &mut Ui, title: &str, max_body_height: f32, closable: bool,
         })
         .inner;
     ui.separator();
-    ScrollArea::vertical().max_height(max_body_height).auto_shrink([false, true]).show(ui, add);
+    show_beside_scrollbar(ui, ScrollArea::vertical().max_height(max_body_height).auto_shrink([false, true]), add);
     close
 }
 
@@ -1983,6 +2004,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Move
         | ToolIcon::Rotate
         | ToolIcon::Mirror
+        | ToolIcon::MirrorVertical
         | ToolIcon::Rules
         | ToolIcon::Erc
         | ToolIcon::Annotate

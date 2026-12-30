@@ -68,11 +68,9 @@ pub(super) fn apply(
     changed: &mut BTreeSet<Uuid>,
     fresh: &mut Vec<Uuid>,
 ) -> Result<BTreeMap<Uuid, Uuid>, CommandError> {
-    let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     let count = tracks.len() + replacements.iter().map(|r| r.points.len() - 2).sum::<usize>();
-    if count > MAX_TRACKS {
-        return Err(CommandError::InvalidParams("The replacement paths exceed the board track limit.".into()));
-    }
+    crate::limits::check("tracks", MAX_TRACKS, count).map_err(CommandError::InvalidParams)?;
+    let positions: BTreeMap<_, _> = tracks.iter().enumerate().map(|(i, t)| (t.id, i)).collect();
     for replacement in replacements {
         let index = positions.get(&replacement.track).ok_or_else(|| CommandError::InvalidParams("Unknown replacement track.".into()))?;
         if tracks[*index].locked {
@@ -660,19 +658,7 @@ impl Validation {
             );
         }
         let Some(chains) = &self.chains else { return false };
-        if chains.same_run(old_a, old_b) {
-            return true;
-        }
-        if !chains.contact(old_a, old_b) {
-            return false;
-        }
-        let (original_a, original_b) = (&source.objects()[old_a].contour, &source.objects()[old_b].contour);
-        if !original_a.touches(original_b) {
-            return false;
-        }
-        (within_source(shape_a, original_a) && within_source(shape_b, original_b))
-            || (within_contact(shape_a, shape_b, original_a, original_b, clearance)
-                && within_contact(shape_b, shape_a, original_b, original_a, clearance))
+        keeps_local_contact(chains, source.objects(), old_a, old_b, shape_a, shape_b, clearance)
     }
 
     /// Nearby portions of a retained source corner may still overlap at a
@@ -810,6 +796,36 @@ impl Validation {
         }
         source.with_objects(items)
     }
+}
+
+/// Placement's rule for displaced copper that ends within clearance of other copper while
+/// same-net merging is off. `old_a` and `old_b` index the source `objects`; the shapes are their
+/// final contours. Members of one source run pass here because the whole stroke is validated
+/// separately. Copper of another run passes only when the two source objects touched and both
+/// final shapes stay on their sources or depart locally from that original contact. The shove
+/// planner asks the same question before it accepts a displacement.
+pub(crate) fn keeps_local_contact(
+    chains: &super::chains::Chains,
+    objects: &[Object],
+    old_a: usize,
+    old_b: usize,
+    shape_a: &PadContour,
+    shape_b: &PadContour,
+    clearance: f64,
+) -> bool {
+    if chains.same_run(old_a, old_b) {
+        return true;
+    }
+    if !chains.contact(old_a, old_b) {
+        return false;
+    }
+    let (original_a, original_b) = (&objects[old_a].contour, &objects[old_b].contour);
+    if !original_a.touches(original_b) {
+        return false;
+    }
+    (within_source(shape_a, original_a) && within_source(shape_b, original_b))
+        || (within_contact(shape_a, shape_b, original_a, original_b, clearance)
+            && within_contact(shape_b, shape_a, original_b, original_a, clearance))
 }
 
 /// Returning track fragments can clear an unchanged land together while they

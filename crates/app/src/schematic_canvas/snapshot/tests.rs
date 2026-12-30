@@ -64,6 +64,7 @@ fn a_picture_paints_what_the_editor_paints() {
             ui,
             &project,
             &Default::default(),
+            "",
             session.revision(),
             crate::editor_view::ViewId(1),
             &mut view,

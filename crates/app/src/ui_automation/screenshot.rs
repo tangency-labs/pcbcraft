@@ -215,7 +215,9 @@ impl Shots {
 }
 
 impl PcbApp {
-    /// Validate a `ui.screenshot` request and queue it for a later paint of its window. The
+    /// Validate a `ui.screenshot` request and queue it for a later paint of its window. A view
+    /// that is closed or never existed is refused as the `view.*` commands refuse it, before
+    /// the replies for a view without a model canvas and for a view that is not shown. The
     /// reply is a `pending` token; the live host holds the request and answers it with the
     /// picture through [`Self::automation_screenshots`].
     pub(super) fn automation_screenshot(&mut self, ctx: &egui::Context, params: &Value) -> Result<Value, String> {
@@ -240,6 +242,7 @@ impl PcbApp {
         }
         let view = query.view.map(ViewId);
         if let Some(view) = view {
+            self.view_window(view)?;
             self.automation_camera(view).ok_or("The addressed view has no model canvas; capture the whole window instead")?;
             if !self.automation_view_shown(host, view) {
                 return Err("The addressed view is not visible in this window".into());

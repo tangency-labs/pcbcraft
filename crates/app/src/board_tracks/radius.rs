@@ -172,6 +172,19 @@ pub(super) struct Input<'a> {
     pub per_net_remove_loops: bool,
 }
 
+/// Paint only for the current hover frame: recovery, Escape and leaving the canvas need no
+/// status cleanup. Clicks still report the refusal through the ordinary interaction channel.
+fn geometry_refusal(response: &Response, error: pcbcraft_engine::CommandError, clicked: bool) -> Option<String> {
+    if matches!(error, pcbcraft_engine::CommandError::RadiusTooSmall { .. }) {
+        let layer = egui::LayerId::new(egui::Order::Foreground, response.id.with("radius_refusal"));
+        let p = response.ctx.layer_painter(layer).with_clip_rect(response.rect.shrink(8.));
+        let label = error.to_string();
+        let size = pcbcraft_chrome::board::dimension_label_size(&p, &label);
+        pcbcraft_chrome::board::dimension_label(&p, p.clip_rect().center_top() + egui::vec2(0., size.y / 2.), &label);
+    }
+    clicked.then(|| error.to_string())
+}
+
 /// Capture each click against one revision and layer. Pointer changes coalesce on the existing
 /// preparation queue; blocked clicks retain the draft so the user can move to a clear sweep.
 pub(super) fn interact(
@@ -262,9 +275,7 @@ pub(super) fn interact(
         Err(error) => {
             state.radius.preview = None;
             state.preparation.cancel();
-            if clicked {
-                out.error = Some(error.to_string());
-            }
+            out.error = geometry_refusal(response, error, clicked);
             return out;
         }
     }

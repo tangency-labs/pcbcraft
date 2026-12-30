@@ -23,6 +23,7 @@ pub mod controls;
 pub mod cursor;
 pub mod editor;
 pub mod empty_state;
+pub mod filter_choice;
 pub mod fonts;
 pub mod frame_rate;
 pub mod grid;
@@ -92,7 +93,6 @@ pub fn install(ctx: &egui::Context) {
     install_text();
     theme::install_themes();
     ribbon_icons::install();
-    #[cfg(not(target_arch = "wasm32"))]
     solidcraft_look::glyphs::install();
     fonts::install(ctx);
 }
