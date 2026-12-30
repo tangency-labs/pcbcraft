@@ -389,6 +389,8 @@ enum ParamKind {
     KeepWires,
     /// Include passive-only nets in this ERC run.
     StrictErc,
+    /// Power-budget warning threshold percentage (1..=100, default 80).
+    PowerBudgetMarginPercent,
     Junctions,
     Name,
     /// Free text for a symbol's reference or value. Its length and characters are checked by the command.
@@ -1356,6 +1358,7 @@ impl ParamKind {
             Self::CopperLayers => json!({"type":"integer", "minimum":2,"maximum":64,"multipleOf":2}),
             Self::AutoHeal | Self::ConnectPins => json!({"type":"boolean","default":true}),
             Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => json!({"type":"boolean","default":false}),
+            Self::PowerBudgetMarginPercent => json!({"type":"integer","minimum":1,"maximum":100,"default":erc::power_budget::DEFAULT_MARGIN_PERCENT}),
             Self::Junctions => json!({"type":"array","maxItems":2,"uniqueItems":true,"items":Self::JunctionId.schema()}),
             Self::Selection => json!({"type":"object", "properties": {
                 "symbols": {"type":"array", "maxItems":MAX_SYMBOLS, "uniqueItems":true, "items":Self::SymbolId.schema()},
@@ -2615,6 +2618,7 @@ impl ParamKind {
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc if value.is_boolean() => {
                 Ok(())
             }
+            Self::PowerBudgetMarginPercent if value.as_u64().is_some_and(|n| (1..=100).contains(&n)) => Ok(()),
             Self::Junctions
                 if value.as_array().is_some_and(|ends| {
                     ends.len() <= 2 && ends.iter().all(|end| Self::JunctionId.validate(end).is_ok()) && (ends.len() < 2 || ends[0] != ends[1])
@@ -2755,6 +2759,7 @@ impl ParamKind {
             Self::AutoHeal | Self::ConnectPins | Self::Disconnect | Self::KeepConnected | Self::KeepWires | Self::StrictErc => {
                 Err("must be a boolean")
             }
+            Self::PowerBudgetMarginPercent => Err("must be an integer percentage from 1 through 100"),
             Self::Junctions => Err("must contain at most two distinct junction IDs"),
             Self::FootprintDefinition => Err("must identify an available built-in footprint"),
             Self::FootprintMapping => Err("must map terminal IDs to pad IDs of 1 to 8 letters, digits, +, - or _"),
@@ -3576,12 +3581,20 @@ const CATALOG: &[Command] = &[
         id: erc::RUN,
         title: "Run ERC",
         summary: "Run all electrical rules on the current revision. Keep the result as the session's ERC report. Read-only: no project edit or undo step. The first rule is the no-connect check, with its existing finding keys.",
-        params: &[Param {
-            name: "strict",
-            kind: ParamKind::StrictErc,
-            required: false,
-            summary: "Also warn about passive-only nets. Defaults to false.",
-        }],
+        params: &[
+            Param {
+                name: "strict",
+                kind: ParamKind::StrictErc,
+                required: false,
+                summary: "Also warn about passive-only nets. Defaults to false.",
+            },
+            Param {
+                name: "power_budget_margin_percent",
+                kind: ParamKind::PowerBudgetMarginPercent,
+                required: false,
+                summary: "Warning threshold percentage (1–100) for rail current budgets. Defaults to 80.",
+            },
+        ],
     },
     Command {
         id: erc::REPORT,
@@ -12832,7 +12845,14 @@ impl Session {
             no_connect::CHECK | erc::REPORT | erc::power_tree::POWER_TREE | schematic::overlaps::CHECK => {
                 self.open_project()?;
             }
-            erc::RUN => self.run_erc(params["strict"].as_bool().unwrap_or(false))?,
+            erc::RUN => {
+                let strict = params["strict"].as_bool().unwrap_or(false);
+                let margin = params["power_budget_margin_percent"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .unwrap_or(erc::power_budget::DEFAULT_MARGIN_PERCENT);
+                self.run_erc_with_options(strict, margin)?;
+            }
             net_classes::CREATE | net_classes::UPDATE | net_classes::REMOVE => self.edit_net_class(id, params)?,
             net_classes::INSPECT | net_classes::RESOLVE => {
                 self.net_class_query(id, params)?;

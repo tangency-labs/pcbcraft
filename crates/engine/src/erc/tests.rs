@@ -32,6 +32,8 @@ fn registry_order_is_fixed_and_runs_follow_it() {
             "missing_pull",
             "single_pin_net",
             "passive_only_net",
+            "power_budget",
+            "supply_range",
         ]
     );
     assert_eq!(rules()[0].title, "No-connect and unconnected pins");

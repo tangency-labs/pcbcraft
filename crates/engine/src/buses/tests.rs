@@ -250,6 +250,8 @@ fn unnamed_bus_is_one_warning() {
             "missing_pull",
             "single_pin_net",
             "passive_only_net",
+            "power_budget",
+            "supply_range",
         ]
     );
 }

@@ -36,7 +36,9 @@ pub mod multiply_driven;
 mod net_pins;
 pub mod net_population;
 pub mod pin_conflict;
+pub mod power_budget;
 pub mod power_tree;
+pub mod supply_range;
 pub mod undriven_input;
 pub mod voltage_rating;
 pub mod waivers;
@@ -116,6 +118,20 @@ pub const PASSIVE_ONLY_NET: Rule = Rule {
     },
 };
 
+/// Rail current budget: sum of stated consumer load currents against the source's rated output current.
+pub const POWER_BUDGET: Rule = Rule {
+    id: power_budget::RULE_ID,
+    title: "Power rail current budgets",
+    evaluate: |project, revision, _, screen| RuleResult::PowerBudget(power_budget::screen(project, revision, power_budget::DEFAULT_MARGIN_PERCENT, screen)),
+};
+
+/// Consumer input-voltage range: rail working voltage against inclusive supply bounds and typed UVLO.
+pub const SUPPLY_RANGE: Rule = Rule {
+    id: supply_range::RULE_ID,
+    title: "Supply input-voltage ranges",
+    evaluate: |project, revision, _, screen| RuleResult::SupplyRange(supply_range::screen(project, revision, screen)),
+};
+
 /// The registry, in evaluation and report order. Later rules append here.
 static RULES: &[Rule] = &[
     NO_CONNECT,
@@ -130,6 +146,8 @@ static RULES: &[Rule] = &[
     MISSING_PULL,
     SINGLE_PIN_NET,
     PASSIVE_ONLY_NET,
+    POWER_BUDGET,
+    SUPPLY_RANGE,
 ];
 
 /// Every registered rule, in the order a run evaluates and reports them.
@@ -214,6 +232,10 @@ pub enum RuleResult {
     SinglePinNetCheck(net_population::Report),
     /// Passive-only nets in strict mode.
     PassiveOnlyNetCheck(net_population::Report),
+    /// Rail current budgets against rated output current.
+    PowerBudget(power_budget::Report),
+    /// Consumer supply input-voltage ranges and typed UVLO thresholds.
+    SupplyRange(supply_range::Report),
 }
 
 impl RuleResult {
@@ -231,6 +253,8 @@ impl RuleResult {
             Self::MultipleNetNamesCheck(report) => report.total_findings,
             Self::MissingPullCheck(report) => report.total_findings,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.total_findings,
+            Self::PowerBudget(report) => report.total_findings,
+            Self::SupplyRange(report) => report.total_findings,
         }
     }
 
@@ -248,6 +272,8 @@ impl RuleResult {
             Self::CapacitorPolarity(report) => report.total_findings,
             Self::MultipleNetNamesCheck(report) => report.total_errors,
             Self::MissingPullCheck(_) | Self::SinglePinNetCheck(_) | Self::PassiveOnlyNetCheck(_) => 0,
+            Self::PowerBudget(report) => report.total_errors,
+            Self::SupplyRange(report) => report.total_errors,
         }
     }
 
@@ -265,6 +291,8 @@ impl RuleResult {
             Self::MultipleNetNamesCheck(report) => report.truncated,
             Self::MissingPullCheck(report) => report.truncated,
             Self::SinglePinNetCheck(report) | Self::PassiveOnlyNetCheck(report) => report.truncated,
+            Self::PowerBudget(report) => report.truncated,
+            Self::SupplyRange(report) => report.truncated,
         }
     }
 
@@ -336,6 +364,22 @@ impl RuleResult {
     pub fn multiple_net_names(&self) -> Option<&multiple_net_names::Report> {
         match self {
             Self::MultipleNetNamesCheck(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the power budget report, when it is that rule's result.
+    pub fn power_budget(&self) -> Option<&power_budget::Report> {
+        match self {
+            Self::PowerBudget(report) => Some(report),
+            _ => None,
+        }
+    }
+
+    /// This result as the supply input-range report, when it is that rule's result.
+    pub fn supply_range(&self) -> Option<&supply_range::Report> {
+        match self {
+            Self::SupplyRange(report) => Some(report),
             _ => None,
         }
     }
@@ -462,6 +506,16 @@ impl Report {
             _ => None,
         })
     }
+
+    /// The rail current budget rule's report.
+    pub fn power_budget(&self) -> Option<&power_budget::Report> {
+        self.rules.iter().find_map(|run| run.result.power_budget())
+    }
+
+    /// The consumer supply input-voltage range rule's report.
+    pub fn supply_range(&self) -> Option<&supply_range::Report> {
+        self.rules.iter().find_map(|run| run.result.supply_range())
+    }
 }
 
 /// Evaluate every registered rule on `project`, stamped with `revision`, and apply its waivers.
@@ -472,12 +526,22 @@ pub fn run(project: &Project, revision: u64) -> Report {
 
 /// Run the registry, optionally checking passive-only nets as well.
 pub fn run_with_strict(project: &Project, revision: u64, strict: bool) -> Report {
+    run_with_options(project, revision, strict, power_budget::DEFAULT_MARGIN_PERCENT)
+}
+
+/// Run the registry with explicit strict mode and power-budget warning margin percentage (`1..=100`).
+pub fn run_with_options(project: &Project, revision: u64, strict: bool, power_budget_margin_percent: u8) -> Report {
+    let margin_percent = power_budget_margin_percent.clamp(1, 100);
     let passive_only = |waiver: &waivers::Waiver| waiver.finding.key.strip_prefix(PASSIVE_ONLY_NET.id).is_some_and(|rest| rest.starts_with('/'));
     let mut screen = Screen::new(project.erc_waivers().iter().filter(|waiver| strict || !passive_only(waiver)));
     let rules = RULES
         .iter()
         .map(|rule| {
-            let result = rule.screened(project, revision, strict, &mut screen);
+            let result = if rule.id == POWER_BUDGET.id {
+                RuleResult::PowerBudget(power_budget::screen(project, revision, margin_percent, &mut screen))
+            } else {
+                rule.screened(project, revision, strict, &mut screen)
+            };
             RuleRun { rule: rule.id, title: rule.title, total_findings: result.total_findings(), truncated: result.truncated(), result }
         })
         .collect::<Vec<_>>();
@@ -505,7 +569,12 @@ impl Session {
     /// Run the registry on the current revision and keep the result. Changes no project state,
     /// history or revision; the caller has already checked scope and parameters.
     pub(crate) fn run_erc(&mut self, strict: bool) -> Result<(), CommandError> {
-        let report = run_with_strict(self.open_project()?, self.revision(), strict);
+        self.run_erc_with_options(strict, power_budget::DEFAULT_MARGIN_PERCENT)
+    }
+
+    /// Run the registry with explicit strict mode and power-budget warning margin percentage.
+    pub(crate) fn run_erc_with_options(&mut self, strict: bool, power_budget_margin_percent: u8) -> Result<(), CommandError> {
+        let report = run_with_options(self.open_project()?, self.revision(), strict, power_budget_margin_percent);
         self.erc = Some(Arc::new(report));
         Ok(())
     }
@@ -518,13 +587,19 @@ impl Session {
         Ok(match self.erc_report() {
             None => json!({"revision": self.revision(), "status": "not_run", "rerun": RUN}),
             Some((report, Status::Stale)) => {
+                let margin = report.power_budget().map_or(power_budget::DEFAULT_MARGIN_PERCENT, |r| r.margin_percent);
+                let mut rerun_params = serde_json::Map::new();
+                rerun_params.insert("strict".into(), json!(report.strict));
+                if margin != power_budget::DEFAULT_MARGIN_PERCENT {
+                    rerun_params.insert("power_budget_margin_percent".into(), json!(margin));
+                }
                 json!({
                     "revision": self.revision(),
                     "status": Status::Stale,
                     "report_revision": report.revision,
                     "strict": report.strict,
                     "rerun": RUN,
-                    "rerun_params": {"strict": report.strict},
+                    "rerun_params": Value::Object(rerun_params),
                 })
             }
             Some((report, Status::Current)) => json!(budget::current(&report)),

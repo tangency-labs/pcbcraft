@@ -41418,6 +41418,12 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "power_budget_margin_percent": {
+            "default": 80,
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
           "strict": {
             "default": false,
             "type": "boolean"

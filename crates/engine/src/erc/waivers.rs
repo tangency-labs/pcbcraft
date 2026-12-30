@@ -94,6 +94,10 @@ pub enum Finding {
     MissingPull(super::missing_pull::Finding),
     /// A single-pin net (`single_pin_net`) or strict-only passive-only net (`passive_only_net`) finding.
     NetPopulation(super::net_population::Finding),
+    /// A power rail current budget finding (`power_budget`).
+    PowerBudget(super::power_budget::Finding),
+    /// A consumer supply input-voltage range or UVLO finding (`supply_range`).
+    SupplyRange(super::supply_range::Finding),
 }
 
 impl From<super::undriven_input::Finding> for Finding {

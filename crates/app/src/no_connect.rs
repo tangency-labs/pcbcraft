@@ -351,6 +351,10 @@ fn rule_label(rule: &str) -> &'static str {
         erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
         "single_pin_net" => "Net has only one pin",
         "passive_only_net" => "Net has only passive pins",
+        erc::power_budget::RULE_ID => "Rail current budget exceeded",
+        erc::supply_range::SUPPLY_ABOVE_MAX => "Rail voltage above supply_max",
+        erc::supply_range::SUPPLY_BELOW_MIN => "Rail voltage below supply_min",
+        erc::supply_range::SUPPLY_BELOW_UVLO => "Rail voltage below UVLO",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -485,6 +489,14 @@ impl<'a> Rows<'a> {
                 let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
                 row(label, summary, positions, finding.rule)
             }
+            Finding::PowerBudget(finding) => {
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(finding.source_reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
+            Finding::SupplyRange(finding) => {
+                let positions = finding.appearances.iter().map(Navigation::from).collect();
+                row(finding.consumer.reference.clone(), finding.message.clone(), positions, finding.rule)
+            }
         }
     }
 
@@ -579,6 +591,28 @@ impl<'a> Rows<'a> {
                 waiver: None,
             }));
         }
+        if let Some(budget) = report.power_budget() {
+            rows.extend(budget.findings.iter().map(|found| self.open(&found.key, None, &Finding::PowerBudget(found.clone()))));
+            rows.extend(budget.not_checked.iter().map(|item| Row {
+                target: None,
+                label: item.reference.clone().or_else(|| item.rail_name.clone()).unwrap_or_default(),
+                summary: item.message.clone(),
+                positions: item.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
+        if let Some(range) = report.supply_range() {
+            rows.extend(range.findings.iter().map(|found| self.open(&found.key, None, &Finding::SupplyRange(found.clone()))));
+            rows.extend(range.not_checked.iter().map(|item| Row {
+                target: None,
+                label: item.reference.clone().or_else(|| item.rail_name.clone()).unwrap_or_default(),
+                summary: item.message.clone(),
+                positions: item.appearances.iter().map(Navigation::from).collect(),
+                issue: None,
+                waiver: None,
+            }));
+        }
         rows.extend(report.waived.iter().map(|waived| self.waived(waived)));
         rows.extend(report.stale_waivers.iter().map(|stale| self.stale(stale)));
         rows
@@ -659,6 +693,12 @@ impl PcbApp {
         let pairing = current_report.and_then(|report| report.hierarchy_pairing());
         let conflicts = current_report.and_then(|report| report.pin_conflict());
         let polarity = current_report.and_then(|report| report.capacitor_polarity());
+        let power_budget = current_report
+            .and_then(|report| report.power_budget())
+            .filter(|report| report.total_within_budget + report.total_findings + report.total_not_checked > 0);
+        let supply_range = current_report
+            .and_then(|report| report.supply_range())
+            .filter(|report| report.total_within_range + report.total_findings + report.total_not_checked > 0);
         // Without a part to compare, the dialog does not claim that ratings were checked.
         let ratings = current_report
             .and_then(|report| report.voltage_rating())
@@ -702,6 +742,8 @@ impl PcbApp {
                         .filter(|rule| match &rule.result {
                             erc::RuleResult::VoltageRating(_) => ratings.is_some(),
                             erc::RuleResult::PassiveOnlyNetCheck(report) => report.enabled,
+                            erc::RuleResult::PowerBudget(_) => power_budget.is_some(),
+                            erc::RuleResult::SupplyRange(_) => supply_range.is_some(),
                             _ => true,
                         })
                         .map(|rule| rule.title)
@@ -729,13 +771,27 @@ impl PcbApp {
                             report.not_checked.len()
                         ));
                     }
+                    let unchecked_budget = power_budget.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = power_budget {
+                        ui.label(format!(
+                            "Power budgets ({}% margin): {} within budget · {} over · {unchecked_budget} not checked",
+                            report.margin_percent, report.total_within_budget, report.total_findings
+                        ));
+                    }
+                    let unchecked_range = supply_range.map_or(0, |report| report.total_not_checked);
+                    if let Some(report) = supply_range {
+                        ui.label(format!(
+                            "Supply ranges: {} within range · {} out of range · {unchecked_range} not checked",
+                            report.total_within_range, report.total_findings
+                        ));
+                    }
                     // Accepted findings and waivers that no longer apply are not "no problems".
                     let (waived, stale) = (ran.waived.len(), ran.stale_waivers.len());
                     if waived + stale > 0 {
                         let shortened = if ran.waived_truncated { " (list shortened)" } else { "" };
                         ui.label(format!("Waived: {waived}{shortened} · Stale waivers: {stale}"));
                     }
-                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + waived + stale == 0 {
+                    if ran.total_findings + total_markers + not_checked + unchecked_polarity + unchecked_budget + unchecked_range + waived + stale == 0 {
                         ui.label("No problems found.");
                     }
                 }
@@ -765,7 +821,9 @@ impl PcbApp {
                     + ratings.map_or(0, |report| report.findings.len())
                     + ran.missing_pull().map_or(0, |report| report.findings.len())
                     + ran.single_pin_net().map_or(0, |report| report.findings.len())
-                    + ran.passive_only_net().map_or(0, |report| report.findings.len());
+                    + ran.passive_only_net().map_or(0, |report| report.findings.len())
+                    + ran.power_budget().map_or(0, |report| report.findings.len())
+                    + ran.supply_range().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
