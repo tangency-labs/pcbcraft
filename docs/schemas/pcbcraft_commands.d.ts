@@ -4786,11 +4786,36 @@ export interface CommandSignatures {
     })>;
     "tracks"?: Array<string>;
   } & ({
-    "nets": unknown;
+    "nets": Array<({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    })>;
     "tracks"?: never;
   } | {
     "nets"?: never;
-    "tracks": unknown;
+    "tracks": Array<string>;
   }))): unknown;
   "pcb.propose_swaps"(options: {
     "board"?: string;
@@ -5497,9 +5522,16 @@ export interface CommandSignatures {
       "visible"?: boolean;
     };
   } & ({
-    "set": unknown;
+    "set": {
+      "align"?: ("start" | "middle" | "end");
+      "font"?: ("pcbcraft-technical-1" | "pcbcraft-stroke-1");
+      "height_nm"?: number;
+      "rotation"?: number;
+      "stroke_width_nm"?: number;
+      "visible"?: boolean;
+    };
   } | {
-    "reset": unknown;
+    "reset": Array<("visible" | "font" | "size" | "rotation" | "align")>;
   }))): unknown;
   "pcb.set_footprint_reference_text"(options: {
     "appearance": ({
