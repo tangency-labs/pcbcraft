@@ -241,8 +241,8 @@ impl Selection {
     /// end or wire they land on, as moved symbol pins do. Loose
     /// selected sheet pins land on their outline as [`Self::place_sheet_pins`] places them, and
     /// are then refused on other established nets as a move refuses them.
-    /// Refuse to move a net label or hierarchical label off a directly contacted pin, a
-    /// hierarchical label off an unselected wire it sits partway along, or a selected route off a power pin
+    /// Refuse to move a net label or hierarchical label off a directly contacted pin or an
+    /// unselected wire it sits partway along, or a selected route off a power pin
     /// outside the selection, refuse to leave an unselected net or hierarchical label on another
     /// pin of a transformed symbol, and refuse when a wire following its pins would run over a
     /// label, power pin or pin of another net, or along another net's wire.
@@ -335,7 +335,7 @@ impl Selection {
         }
         // Unselected wires that follow the transformed pins keep the fixed labels they passed.
         let next = next.kept_anchor_routes_except(project, &self.wires)?;
-        self.check_selected_label_contacts(project, &next, self.selected_ports(project), repose.verb())?;
+        self.check_selected_label_contacts(project, &next, repose.verb())?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the transformed symbols, so their pins land against the original sheet.
         let transformed = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
