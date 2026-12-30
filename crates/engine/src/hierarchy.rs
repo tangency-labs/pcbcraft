@@ -310,9 +310,11 @@ impl Project {
 
     /// Preview a sheet pin moved to `at` without publishing history. The point snaps to the
     /// nearest grid point on the outline ([`Self::sheet_pin_target`]) and must lie within half
-    /// a grid step of it. The pin becomes an explicit `parent_pin` of its child label; attached
-    /// wires keep the pin's endpoint identity and so follow it. If the moved pin was what grew
-    /// a box without a large enough authored size, that size is kept so no other pin moves.
+    /// a grid step of it. The exact point opposite the pin ([`Self::mirrored_sheet_pin`]) is
+    /// taken unsnapped, so mirroring twice restores a pin on a sheet that is off the grid.
+    /// The pin becomes an explicit `parent_pin` of its child label; attached wires keep the
+    /// pin's endpoint identity and so follow it. If the moved pin was what grew a box without a
+    /// large enough authored size, that size is kept so no other pin moves.
     /// A target at the pin's current position, other than a corner, returns this project with its
     /// `sheets` shared.
     ///
@@ -343,8 +345,11 @@ impl Project {
             return Ok(self.clone());
         }
         let half = (schematic::GRID_NM / 2).unsigned_abs();
-        let target = self
-            .sheet_pin_target(block, at)
+        let opposite = [schematic::MirrorAxis::Horizontal, schematic::MirrorAxis::Vertical]
+            .into_iter()
+            .any(|axis| self.mirrored_sheet_pin(block, label, axis) == Some(at));
+        let snapped = if opposite { Some(at) } else { self.sheet_pin_target(block, at) };
+        let target = snapped
             .filter(|t| t.x_nm.abs_diff(at.x_nm) <= half && t.y_nm.abs_diff(at.y_nm) <= half)
             .ok_or_else(|| CommandError::InvalidParams("a sheet pin must sit on the sheet symbol outline, away from its corners".into()))?;
         if target == current {
