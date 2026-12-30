@@ -310,13 +310,13 @@ fn an_editor_reply_too_large_for_its_frame_leaves_the_reports_out() {
     let within = |limit: usize| move |reply: &Value| serde_json::to_vec(reply).unwrap().len() <= limit;
 
     let mut reply = whole.clone();
-    crate::window_commands::fit_counterpart_reports(&mut reply, within(size));
+    crate::window_commands::fit_optional_detail(&mut reply, within(size));
     assert_eq!(reply, whole, "a reply that fits keeps its reports");
-    crate::window_commands::fit_counterpart_reports(&mut reply, within(size - 1));
+    crate::window_commands::fit_optional_detail(&mut reply, within(size - 1));
     assert!(reply["views"].as_array().unwrap().iter().all(|view| view["inspection_counterparts"].is_null()));
     assert_eq!(besides_inspection(reply.clone()), besides_inspection(whole.clone()));
     assert_eq!(reply["views"][0]["inspection_selection"], whole["views"][0]["inspection_selection"]);
     let without = reply.clone();
-    crate::window_commands::fit_counterpart_reports(&mut reply, |_| false);
+    crate::window_commands::fit_optional_detail(&mut reply, |_| false);
     assert_eq!(reply, without, "a reply without a report is not measured");
 }

@@ -1,0 +1,90 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:pcbcraft:schema:rule-template:1",
+  "title": "PCBcraft rule template, format 1",
+  "description": "Zero-based slots replace project identities. Register rule-set.schema.json alongside this schema for shared dimensions. The reader checks slot relationships and ordering, kind-specific values, contradictory limits, duplicate keys, integer spelling and the 1 MiB limit.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "net_classes", "scoped_rules"],
+  "properties": {
+    "format": { "const": "pcbcraft-rule-template/1" },
+    "board": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["values"],
+      "properties": {
+        "values": {
+          "allOf": [
+            { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board/properties/values" },
+            { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board_drill_fields" }
+          ]
+        },
+        "hole_spacing": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board/properties/hole_spacing" },
+        "solder_mask": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board/properties/solder_mask" },
+        "parallel_runs": {
+          "type": "array", "maxItems": 64, "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["classes", "layers", "gap_nm", "length_nm"],
+            "properties": {
+              "classes": {
+                "type": "array", "minItems": 2, "maxItems": 2,
+                "items": { "type": ["integer", "null"], "minimum": 0, "maximum": 255 }
+              },
+              "layers": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board/properties/parallel_runs/items/properties/layers" },
+              "gap_nm": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board/properties/parallel_runs/items/properties/gap_nm" },
+              "length_nm": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/board/properties/parallel_runs/items/properties/length_nm" }
+            }
+          }
+        }
+      }
+    },
+    "net_classes": {
+      "type": "array", "maxItems": 256,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["rules"],
+        "properties": {
+          "rules": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/net_class/properties/rules" },
+          "thermal": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/net_class/properties/thermal" },
+          "clearance_to": {
+            "type": "object", "maxProperties": 255,
+            "propertyNames": { "pattern": "^(?:0|[1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5])(?![\\s\\S])" },
+            "additionalProperties": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/net_class/properties/clearance_to/additionalProperties" }
+          }
+        }
+      }
+    },
+    "scoped_rules": {
+      "type": "array", "maxItems": 1024,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "scope", "value_nm", "priority", "enabled"],
+        "properties": {
+          "kind": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/scoped_rule/properties/kind" },
+          "value_nm": { "type": "integer", "minimum": 0, "maximum": 987300000 },
+          "priority": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/scoped_rule/properties/priority" },
+          "enabled": { "$ref": "urn:pcbcraft:schema:rule-set#/$defs/scoped_rule/properties/enabled" },
+          "scope": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "boards": { "$ref": "#/$defs/slots" },
+              "net_classes": { "$ref": "#/$defs/slots", "items": { "maximum": 255 } },
+              "nets": { "$ref": "#/$defs/slots" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "slots": {
+      "type": "array", "minItems": 1, "maxItems": 256, "uniqueItems": true,
+      "items": { "type": "integer", "minimum": 0 }
+    }
+  }
+}

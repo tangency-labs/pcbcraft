@@ -123,6 +123,69 @@ fn default_child_sheet_name_skips_existing_names() {
     }
 }
 
+/// H opens the label form with an empty, focused name: OK is unavailable and neither OK nor
+/// Enter creates a label. Typing straight away names the label exactly (#2122).
+#[test]
+fn a_new_hierarchical_label_starts_without_a_name() {
+    let mut h = hierarchy_harness(1400.);
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.key_press(Key::H);
+    h.run();
+    click(&mut h, "Schematic canvas");
+    assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)));
+    assert_eq!(h.get_by_label("Name").value().unwrap_or_default(), "");
+    assert!(h.get_by_label("OK").accesskit_node().is_disabled());
+    h.get_by_label("Name").type_text("SCL");
+    h.run();
+    assert!(!h.get_by_label("OK").accesskit_node().is_disabled());
+    clear_name(&mut h);
+    click(&mut h, "OK");
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(matches!(h.state().dialog, Dialog::Hierarchy(_)), "{:?}", h.state().dialog);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    h.get_by_label("Name").click();
+    h.run();
+    h.get_by_label("Name").type_text("SDA");
+    h.run();
+    click(&mut h, "OK");
+    assert!(matches!(h.state().dialog, Dialog::None), "{:?}", h.state().dialog);
+    let names: Vec<String> = h.state().session.project().unwrap().hierarchical_labels().iter().map(|label| label.name.clone()).collect();
+    assert_eq!(names, ["SDA"]);
+}
+
+/// The suggested child-sheet name and an existing label's name open selected, so typing
+/// replaces them rather than appending.
+#[test]
+fn typing_replaces_a_suggested_or_current_name() {
+    let mut h = hierarchy_harness(1400.);
+    h.key_press(Key::S);
+    h.run();
+    click(&mut h, "Schematic canvas");
+    assert_eq!(h.get_by_label("Name").value().as_deref(), Some("Sheet 2"));
+    h.get_by_label("Name").type_text("Power");
+    h.run();
+    assert_eq!(h.get_by_label("Name").value().as_deref(), Some("Power"));
+    click(&mut h, "OK");
+    let project = h.state().session.project().unwrap();
+    let child = project.child_sheet(project.sheet_symbols()[0].id).unwrap();
+    assert_eq!(project.sheets().find(|sheet| sheet.target == child).unwrap().name, "Power");
+
+    let mut h = hierarchy_harness(1400.);
+    let revision = h.state().session.revision();
+    h.state_mut().run(engine::ADD_LABEL, &json!({"name":"DATA","direction":"input","x_nm":0,"y_nm":0,"expected_revision":revision}));
+    h.run();
+    let id = h.state().session.project().unwrap().hierarchical_labels()[0].id;
+    let source = h.state().views.active.input(&h.state().session).unwrap();
+    h.state_mut().hierarchy_action(source, crate::hierarchy::Kind::Label, id, crate::hierarchy::Action::Edit);
+    h.run();
+    assert_eq!(h.get_by_label("Name").value().as_deref(), Some("DATA"));
+    h.get_by_label("Name").type_text("CLK");
+    h.run();
+    click(&mut h, "OK");
+    assert_eq!(h.state().session.project().unwrap().hierarchical_labels()[0].name, "CLK");
+}
+
 /// S placement, Browser navigation, label placement, double-click entry and Alt+Backspace
 /// use persistent document identities and survive save/reopen at both supported widths.
 #[test]

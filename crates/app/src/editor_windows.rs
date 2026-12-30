@@ -521,6 +521,17 @@ impl PcbApp {
         if host == self.views.host { self.parts.query() } else { self.windows.panels.get(&host).map_or("", |panels| panels.parts.query()) }
     }
 
+    /// The library choice of `host`'s own Parts Catalog, whether or not the host is bound or its
+    /// catalog is showing. A host that has not been drawn yet shows all libraries.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_catalog_collection(&self, host: HostId) -> String {
+        if host == self.views.host {
+            self.parts.collection_key()
+        } else {
+            self.windows.panels.get(&host).map_or_else(|| "all".to_owned(), |panels| panels.parts.collection_key())
+        }
+    }
+
     /// Whether `host`'s own compact catalog shows only its header, bound or not. A host that has
     /// not been drawn yet starts with the whole catalog.
     #[cfg(not(target_arch = "wasm32"))]
@@ -836,6 +847,13 @@ impl PcbApp {
         std::mem::swap(&mut self.pointer_next, &mut panels.pointer_next);
     }
 
+    /// `host`'s own Net Inspector, whether or not the host is bound. A host that has not been
+    /// drawn yet has none.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn host_net_inspector(&self, host: HostId) -> Option<&crate::net_inspector::NetInspector> {
+        if host == self.views.host { Some(&self.net_inspector) } else { self.windows.panels.get(&host).map(|panels| &panels.nets) }
+    }
+
     /// Move the render slot and contextual controls together. The surviving native window keeps
     /// its ID, geometry and UI state when it takes over project-level dialogs and the assistant.
     pub(super) fn bind_editor_host(&mut self, host: HostId) {
@@ -886,7 +904,10 @@ impl PcbApp {
             draft.host = self.views.main;
         }
         if close_dialog || self.arrangement_dialog_host() == Some(host) {
-            self.dialog = Dialog::None;
+            let dismissed = std::mem::replace(&mut self.dialog, Dialog::None);
+            if let Dialog::BoardSetup(mut edit) = dismissed {
+                self.cancel_ipc_preview(&mut edit);
+            }
         }
         self.windows.panels.remove(&host);
         self.windows.bounds.remove(&host);

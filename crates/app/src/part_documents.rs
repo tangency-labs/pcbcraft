@@ -8,7 +8,7 @@ pub(crate) mod tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests_pin_map;
 use crate::{Dialog, PcbApp};
-use pcbcraft_chrome::{controls, properties};
+use pcbcraft_chrome::{controls, filter_choice::FilterOption, properties};
 use pcbcraft_engine::{
     library::{
         parts::{PinMapEdit, Reference},
@@ -36,7 +36,10 @@ struct PackageMapCache {
     pads: Vec<String>,
     removed: BTreeSet<String>,
     pad_terminal: BTreeMap<String, String>,
-    options: Vec<(String, String)>,
+    /// Terminal ID of each menu option: empty for Unassigned and `__nc` for Unconnected.
+    option_terminals: Vec<String>,
+    /// Menu options in the same order, matched by terminal number and name when filtering.
+    options: Vec<FilterOption>,
     option_labels: BTreeMap<String, String>,
 }
 
@@ -85,17 +88,19 @@ impl PackageMapCache {
         for pad in &package.unconnected_pads {
             pad_terminal.entry(pad.clone()).or_insert_with(|| "__nc".into());
         }
-        let mut options = vec![(String::new(), "Unassigned".into()), ("__nc".into(), "Unconnected".into())];
-        options.extend(
-            symbol
-                .pins()
-                .iter()
-                .map(|pin| (pin.number.clone(), format!("{}{}", pin.number, pin.name.as_ref().map(|name| format!(" · {name}")).unwrap_or_default()))),
-        );
-        if let Some(rest) = options.get_mut(2..) {
-            rest.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(&a.0, &b.0));
+        let mut pins: Vec<_> = symbol.pins().iter().map(|pin| (pin.number.as_str(), pin.name.as_deref())).collect();
+        pins.sort_by(|a, b| pcbcraft_engine::authoring::natural_cmp(a.0, b.0));
+        // Live target keys: terminal IDs are 1 to 8 characters, so these two names cannot clash.
+        let mut option_terminals = vec![String::new(), "__nc".to_owned()];
+        let mut options =
+            vec![FilterOption::new("unassigned", "Unassigned", ["Unassigned"]), FilterOption::new("unconnected", "Unconnected", ["Unconnected"])];
+        for (number, name) in pins {
+            let label = format!("{number}{}", name.map(|name| format!(" · {name}")).unwrap_or_default());
+            options.push(FilterOption::new(number, label, std::iter::once(number).chain(name)));
+            option_terminals.push(number.to_owned());
         }
-        let option_labels: BTreeMap<String, String> = options.iter().cloned().collect();
+        let option_labels: BTreeMap<String, String> =
+            option_terminals.iter().cloned().zip(options.iter().map(|option| option.label().to_owned())).collect();
         Self {
             session_revision,
             package_id: package_id.to_owned(),
@@ -106,6 +111,7 @@ impl PackageMapCache {
             pads,
             removed,
             pad_terminal,
+            option_terminals,
             options,
             option_labels,
         }

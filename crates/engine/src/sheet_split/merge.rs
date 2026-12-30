@@ -1041,9 +1041,8 @@ fn merge(project: &Project, plan: &MergePreview, cursor: &mut u64) -> Result<Pro
     }
     // The wire limit is project-wide (the loader and per-sheet edits count every sheet), so the
     // rejoin wires are checked against the whole project, not only the merged parent sheet.
-    if next.sheets.iter().map(|sheet| sheet.wires.len()).sum::<usize>() > crate::schematic::wiring::MAX_WIRES {
-        return Err(CommandError::CapExceeded(format!("the project would exceed {} wires", crate::schematic::wiring::MAX_WIRES)));
-    }
+    crate::limits::check("wires", crate::schematic::wiring::MAX_WIRES, next.sheets.iter().map(|sheet| sheet.wires.len()).sum())
+        .map_err(CommandError::CapExceeded)?;
 
     next.prune_junctions();
     if next.sheets.get(new_parent_index).is_some_and(|sheet| sheet.junctions.len() > crate::schematic::wiring::MAX_WIRES * 2) {
@@ -1092,11 +1091,7 @@ impl Session {
         let relocated = relocated_label_anchors(project, plan);
         let mut cursor = self.next_object_id()?;
         let next = merge(project, plan, &mut cursor)?;
-        if next.components.len() > crate::schematic::MAX_SYMBOLS
-            || next.sheets.iter().map(|sheet| sheet.wires.len()).sum::<usize>() > crate::schematic::wiring::MAX_WIRES
-        {
-            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-        }
+        crate::limits::check("part_instances", crate::schematic::MAX_SYMBOLS, next.components.len()).map_err(CommandError::CapExceeded)?;
         Ok((next, relocated))
     }
 
