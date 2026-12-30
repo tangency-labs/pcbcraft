@@ -1354,9 +1354,14 @@ mod tests {
                 }),
             )
             .unwrap();
-        // Place an initial resistor so we have another component on the same sheet to select.
+        // Place an initial resistor and sheet graphic so we have existing schematic items to select.
         let rev = h.state().session.revision();
         h.state_mut().session.execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": -40_640_000, "y_nm": 0, "expected_revision": rev})).unwrap();
+        let graphic_params = json!({
+            "shape": {"kind": "rectangle", "start": {"x_nm": 0, "y_nm": 0}, "end": {"x_nm": 10_160_000, "y_nm": 5_080_000}},
+            "expected_revision": h.state().session.revision(),
+        });
+        h.state_mut().session.execute(pcbcraft_engine::sheet_graphics::ADD, &graphic_params).unwrap();
         h.run();
         let (other_component, other_symbol, other_reference, pin_target) = {
             let project = h.state().session.project().unwrap();
@@ -1438,6 +1443,34 @@ mod tests {
         assert!(h.query_by_label(notice.as_str()).is_none());
         h.state_mut().set_selection_filters(active_id, &json!({"symbols": true})).unwrap();
         h.run();
+
+        // 4b. Turning off the shared Graphics filter from the Board workspace prunes a selected
+        //     schematic graphic and clears the owning view's advisory, while a board-only filter
+        //     change that leaves schematic selection unchanged preserves it.
+        let graphic_id = h.state().session.project().unwrap().graphics()[0].id;
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_graphic(graphic_id));
+        h.run();
+        let (rev, notice) = place_warned(&mut h, 160.0);
+        assert_eq!(h.state().views.active.schematic.selection, pcbcraft_engine::selection::Selection::one_graphic(graphic_id));
+        h.get_by_label(notice.as_str());
+        let app = h.state_mut();
+        app.views.switch_workspace(active_id, crate::Workspace::Board, &app.session);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_some());
+        h.state_mut().set_selection_filters(active_id, &json!({"footprints": false})).unwrap();
+        h.run();
+        assert!(h.state().placement_notice.is_some(), "board-only filter change must preserve placement_notice");
+        h.state_mut().set_selection_filters(active_id, &json!({"graphics": false})).unwrap();
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().views.active.schematic.selection.is_empty());
+        assert!(h.state().placement_notice.is_none(), "board graphics filter pruning schematic selection must clear placement_notice");
+        h.state_mut().set_selection_filters(active_id, &json!({"footprints": true, "graphics": true})).unwrap();
+        let app = h.state_mut();
+        app.views.switch_workspace(active_id, crate::Workspace::Schematic, &app.session);
+        h.run();
+        assert!(h.query_by_label(notice.as_str()).is_none());
 
         // 5. A finished schematic PDF export with nothing selected and Repeat off clears the
         //    advisory and displays "Saved schematic PDF" in the status bar.

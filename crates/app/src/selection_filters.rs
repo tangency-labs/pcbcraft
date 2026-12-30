@@ -296,11 +296,10 @@ impl PcbApp {
                 view.schematic.whole_wire_drag = false;
             }
             view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));
-            schematic_selection_changed = view.workspace == Workspace::Schematic
-                && (view.inspection.len() != before_inspection_len
-                    || view.schematic.selection != before_selection
-                    || view.schematic.selected_leg.is_some() != had_leg
-                    || view.schematic.selected_hierarchy.is_some() != had_hierarchy);
+            schematic_selection_changed = (view.workspace == Workspace::Schematic && view.inspection.len() != before_inspection_len)
+                || view.schematic.selection != before_selection
+                || view.schematic.selected_leg.is_some() != had_leg
+                || view.schematic.selected_hierarchy.is_some() != had_hierarchy;
             if !next.footprints {
                 view.board.selection.clear();
                 view.board.reference = Default::default();
