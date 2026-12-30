@@ -101,7 +101,11 @@ fn bare_board_migrates_to_current_folder_and_archive_bytes() {
 /// byte. Padding a valid document with whitespace does not change its canonical encoding.
 #[test]
 fn split_document_byte_boundary_is_inclusive() {
-    let canonical = documents(&session());
+    let session = session();
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let history = (session.undo.len(), session.redo.len());
+    let canonical = documents(&session);
     let mut documents = canonical.clone();
     documents.get_mut(ENTRY_POINT).unwrap().resize(MAX_DOCUMENT_BYTES, b' ');
     assert_eq!(encode_documents(decode_documents(&documents).unwrap()).unwrap(), canonical);
@@ -110,11 +114,47 @@ fn split_document_byte_boundary_is_inclusive() {
         assert_eq!(encode_documents(decode_packed(&archive).unwrap().project).unwrap(), canonical);
     }
     documents.get_mut(ENTRY_POINT).unwrap().push(b' ');
-    assert_eq!(decode_documents(&documents).unwrap_err(), "project.json: document exceeds its size limit");
+    let expected = format!("{ENTRY_POINT}: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1);
+    assert_eq!(decode_documents(&documents).unwrap_err(), expected);
     for prefix in ["", "wrapped/"] {
         let archive = zip_files(&documents, prefix, false);
-        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}project.json: ZIP payload exceeds its size limit"));
+        assert_eq!(decode_packed(&archive).err().unwrap(), format!("{prefix}{expected}"));
     }
+    let entry = documents.remove(ENTRY_POINT).unwrap();
+    documents.insert("project.pc".into(), entry);
+    for prefix in ["", "wrapped/"] {
+        let archive = zip_files(&documents, prefix, false);
+        assert_eq!(
+            decode_packed(&archive).err().unwrap(),
+            format!("{prefix}project.pc: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1)
+        );
+    }
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!(session.revision(), revision);
+    assert_eq!((session.undo.len(), session.redo.len()), history);
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), canonical);
+}
+
+/// The component-record bound is separate from the placed symbols and wires in the sheets.
+#[test]
+fn split_project_refuses_first_excess_part_instance_record() {
+    let mut docs = documents(&session());
+    let maximum = crate::schematic::MAX_SYMBOLS;
+    edit(&mut docs, ENTRY_POINT, |project| {
+        let components = project["components"].as_array_mut().unwrap();
+        let mut template = components[0].clone();
+        for index in components.len()..=maximum {
+            let number = index + 1;
+            template["id"] = json!(100_000 + number);
+            template["reference_number"] = json!(number);
+            template["reference"] = json!(format!("R{number}"));
+            components.push(template.clone());
+        }
+    });
+    assert_eq!(
+        decode_documents(&docs).unwrap_err(),
+        format!("{ENTRY_POINT}, sheets, board.json: limit part_instances ({maximum}) exceeded: count {}", maximum + 1)
+    );
 }
 
 /// Split and legacy forms retain identities, pin mappings, wire geometry and sheet names.
@@ -561,6 +601,25 @@ fn binary_project_assets_round_trip_in_their_own_manifest_list() {
     );
 }
 
+/// Oversized binary project assets are refused under the 8 MiB asset limit, never misreported as
+/// the 18 MiB JSON `document_bytes` cap, in both split-document and root/wrapped packed opens.
+#[test]
+fn oversized_binary_project_asset_never_reports_document_bytes() {
+    let path = format!("assets/{}", "a".repeat(64));
+    for size in [MAX_ASSET_BYTES + 1, MAX_DOCUMENT_BYTES + 1] {
+        let mut input = documents(&session());
+        input.insert(path.clone(), vec![0u8; size]);
+        let direct = decode_documents(&input).unwrap_err();
+        assert_eq!(direct, format!("{path}: asset payload is empty or exceeds its size limit"));
+        assert!(!direct.contains("document_bytes"), "{direct}");
+        for prefix in ["", "wrapped/"] {
+            let error = decode_packed(&zip_files(&input, prefix, false)).err().unwrap();
+            assert_eq!(error, format!("{prefix}{path}: asset payload is empty or exceeds its size limit"));
+            assert!(!error.contains("document_bytes"), "{error}");
+        }
+    }
+}
+
 /// ZIP links and payloads over per-part limits are refused before document adoption.
 #[test]
 fn rejects_links_oversized_parts_and_truncated_archives() {
@@ -569,10 +628,15 @@ fn rejects_links_oversized_parts_and_truncated_archives() {
         writer.add_symlink(path, "/tmp/elsewhere", SimpleFileOptions::default()).unwrap();
         assert!(decode_packed(&writer.finish().unwrap().into_inner()).err().unwrap().contains("unsupported ZIP entry"));
     }
-    for path in ["board.json", "__MACOSX/._project.json", "sheets/.DS_Store"] {
+    for path in ["board.json", "__MACOSX/project.json", "sheets/.DS_Store"] {
         let mut d = documents(&session());
         d.insert(path.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES + 1]);
-        assert!(decode_packed(&zip_files(&d, "", false)).err().unwrap().contains("size limit"));
+        let error = decode_packed(&zip_files(&d, "", false)).err().unwrap();
+        if path == "board.json" {
+            assert_eq!(error, format!("{path}: limit document_bytes ({MAX_DOCUMENT_BYTES}) exceeded: count {}", MAX_DOCUMENT_BYTES + 1));
+        } else {
+            assert!(error.contains("size limit"), "{error}");
+        }
     }
     for path in ["__MACOSX/../outside", "sheets/../.DS_Store"] {
         let mut d = documents(&session());
@@ -978,7 +1042,7 @@ fn newer_document_formats_are_refused_as_newer() {
     let newest = |path: &str| match path {
         ENTRY_POINT => super::documents::BOM_PARTS_PROJECT_FORMAT,
         path if path.ends_with("/instances.json") => CURRENT_INSTANCES_FORMAT,
-        path if path.ends_with("/board.json") => super::documents::TIED_PLANE_BOARD_FORMAT,
+        path if path.ends_with("/board.json") => super::documents::REMOVAL_LIMIT_BOARD_FORMAT,
         path if path.starts_with("sheets/") => super::documents::DRAWING_LOCK_SHEET_FORMAT,
         path if path.starts_with("library/symbols/") => crate::library::SYMBOL_FORMAT_V13,
         path if path.starts_with("library/footprints/") => *crate::board::definition::FORMATS.last().unwrap(),
@@ -1011,10 +1075,10 @@ fn newer_document_formats_are_refused_as_newer() {
     let board = board_path(&saved);
     let mut extended = saved.clone();
     edit(&mut extended, &board, |value| {
-        value["format"] = json!("pcbcraft-board/102");
+        value["format"] = json!("pcbcraft-board/103");
         value["field_from_the_future"] = json!(true);
     });
-    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/102", super::documents::TIED_PLANE_BOARD_FORMAT));
+    assert_eq!(decode_documents(&extended).unwrap_err(), newer(&board, "pcbcraft-board/103", super::documents::REMOVAL_LIMIT_BOARD_FORMAT));
 
     // Retired or skipped older numbers keep their own refusal.
     let mut skipped = saved.clone();

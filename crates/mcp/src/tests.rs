@@ -1,5 +1,6 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod arcs;
+mod stack_exchange;
 
 use std::io::Cursor;
 
@@ -1525,6 +1526,37 @@ fn reviewed_board_updates_share_headless_and_live_authority_rules() {
     );
 }
 
+/// A configured board requires identical removal confirmation through MCP and the native review.
+#[test]
+fn removal_confirmation_matches_the_native_review() {
+    use crate::Backend;
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(PLACE_RESISTOR, &json!({"x_nm":0,"y_nm":0,"expected_revision":setup.revision()})).unwrap();
+    let component = setup.project().unwrap().components().next().unwrap().id();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|definition| definition.id == "resistor-0402").unwrap();
+    setup.apply(pcbcraft_engine::ASSIGN_FOOTPRINT, &json!({"component":component,"library":definition.library,"definition":definition.id,"definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let symbol = setup.project().unwrap().symbols()[0].id();
+    setup.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":setup.revision()})).unwrap();
+    let mut headless = Headless::with_project(setup.snapshot().unwrap());
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    headless.call("engine.execute", json!({"command":"pcb.set_removal_limit","params":{"limit":0,"expected_revision":revision}})).unwrap();
+    setup.apply(pcbcraft_engine::SET_REMOVAL_LIMIT, &json!({"limit":0,"expected_revision":setup.revision()})).unwrap();
+    setup.apply(pcbcraft_engine::PREVIEW_UPDATE, &json!({"expected_revision":setup.revision()})).unwrap();
+    let native = setup.cached_board_update().unwrap();
+    let revision = headless.call("project.inspect", json!({})).unwrap()["revision"].clone();
+    let result = headless.call("engine.execute", json!({"command":"pcb.preview_update","params":{"expected_revision":revision}})).unwrap();
+    let report = &result["board_update_preview"];
+    assert_eq!(report["removal_safety"], json!(native.removal_safety));
+    assert_eq!(report["removal_safety"]["parts"][0]["part_id"], component);
+    assert_eq!(report["removal_safety"]["parts"][0]["reference"], "R1");
+    let mut apply = json!({"command":"pcb.apply_update","params":{"expected_revision":revision,"plan_token":report["plan_token"]}});
+    assert!(headless.call("engine.execute", apply.clone()).unwrap_err().message().contains("confirm_removals"));
+    apply["params"]["confirm_removals"] = json!(true);
+    headless.call("engine.execute", apply).unwrap();
+}
+
 /// Headless clients discover Board Outline layers and create/update/delete their graphics through
 /// revision-checked transactions rather than editing a rectangle settings object.
 #[test]
@@ -2801,6 +2833,15 @@ fn library_check_is_read_only_and_matches_engine_report() {
         assert_eq!(report["findings"][0]["subject"]["source"]["kind"], "draft");
         assert_eq!(report["blocks_publish"], false);
     }
+    // Explicitly select one ordinary surface pad to exercise paste options on a draft
+    // without relying on the largest-pad heuristic or a particular bundled footprint.
+    let paste_params = json!({"documents":{},"item":item,"paste":{"exposed_pads":{(item.id.clone()):["1"]}},
+        "stage":"publish","severity":{"paste.pad.coverage":"error"}});
+    let direct = editor.execute(check::CHECK, &paste_params).unwrap();
+    assert_eq!(direct["totals"]["paste.pad.coverage"], 1);
+    assert_eq!(direct["blocks_publish"], true);
+    let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":paste_params}));
+    assert_eq!(body(&result), direct);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 
@@ -4361,6 +4402,7 @@ fn a_restarted_session_keeps_its_pending_reviews_until_an_inspection() {
     let publish = |port: u16, token: &str| std::fs::write(&file, json!({"port": port, "token": token}).to_string()).unwrap();
     let previews = [
         pcbcraft_engine::PREVIEW_BOARD_SETUP,
+        pcbcraft_engine::PREVIEW_STACKUP_IPC2581,
         pcbcraft_engine::PREVIEW_UPDATE,
         pcbcraft_engine::annotation::PREVIEW,
         pcbcraft_engine::library::sources::PREVIEW_ADOPTION,
@@ -6361,6 +6403,157 @@ fn tuning_a_track_length_matches_over_headless_and_live() {
     assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
 }
 
+/// Headless and live dispatch both list `pcb.propose_parallel_run_fix`, preview without mutating,
+/// and apply the same spacing proposal in one revision. The headless edit clears the
+/// `parallel_run` DRC finding, and one Undo restores its original tracks.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn proposing_a_parallel_run_fix_matches_over_headless_and_live() {
+    use crate::{
+        Backend,
+        live::{Editor, call_editor},
+    };
+    struct OpenEditor(Session);
+    impl Editor for OpenEditor {
+        fn session(&mut self) -> &mut Session {
+            &mut self.0
+        }
+        fn refusal(&self, _command: &str) -> Option<String> {
+            None
+        }
+        fn window_commands(&self) -> Vec<Value> {
+            vec![]
+        }
+        fn inspect(&self) -> Value {
+            json!({})
+        }
+        fn run_window_command(&mut self, _id: &str, _params: &Value) -> Result<(), crate::Failure> {
+            Err("not a window operation".into())
+        }
+    }
+    const MM: i64 = 1_000_000;
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    let places = [(5, 5), (55, 5), (5, 25), (55, 25)];
+    for index in 0..places.len() {
+        let rev = setup.revision();
+        setup.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index as i64 * 10 * MM,"y_nm":0,"expected_revision":rev})).unwrap();
+    }
+    let symbols: Vec<_> = setup.project().unwrap().symbols().iter().map(|s| s.id()).collect();
+    let components: Vec<Value> = setup.inspect()["project"]["components"].as_array().unwrap().iter().map(|c| c["id"].clone()).collect();
+    let definition = setup.project().unwrap().footprint_catalog().into_iter().find(|d| d.id == "resistor-0402").unwrap();
+    for (component, (x, y)) in components.iter().zip(places) {
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::board::assignment::ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":definition.library,"definition":definition.id,
+                    "definition_revision":definition.revision,"mapping":{"1":"1","2":"2"},"expected_revision":rev}),
+            )
+            .unwrap();
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::board::assignment::PLACE_ASSIGNED_FOOTPRINT,
+                &json!({"component":component,"x_nm":x * MM,"y_nm":y * MM,"expected_revision":rev}),
+            )
+            .unwrap();
+    }
+    for (from, to) in [(0, 1), (2, 3)] {
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::CONNECT_PINS,
+                &json!({"from":{"symbol":symbols[from],"terminal":"2"},"to":{"symbol":symbols[to],"terminal":"1"},"expected_revision":rev}),
+            )
+            .unwrap();
+    }
+    let rev = setup.revision();
+    setup
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":rev}))
+        .unwrap();
+    let rev = setup.revision();
+    setup.apply(pcbcraft_engine::board::update::INITIALIZE_BASELINE, &json!({"expected_revision":rev})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let view = setup.project().unwrap().board_view(board).unwrap();
+    let layer = view
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front))
+        .unwrap()
+        .id;
+    let pad = |y_mm: i64| {
+        let f = setup
+            .project()
+            .unwrap()
+            .board_view(board)
+            .unwrap()
+            .footprints()
+            .find(|f| f.position == pcbcraft_engine::schematic::Point { x_nm: 5 * MM, y_nm: y_mm * MM })
+            .unwrap();
+        f.pads.iter().find(|p| p.number == "2").unwrap().center
+    };
+    let pads = [(5, 14_800_000_i64, pad(5)), (25, 15_200_000_i64, pad(25))];
+    for (row_mm, y_nm, p) in pads {
+        let rev = setup.revision();
+        setup
+            .apply(
+                pcbcraft_engine::ADD_TRACKS,
+                &json!({"board":board.board,"layer":layer,"width_nm":250_000,"points":[
+                    p, {"x_nm":8 * MM,"y_nm":row_mm * MM}, {"x_nm":8 * MM,"y_nm":y_nm}, {"x_nm":48 * MM,"y_nm":y_nm}
+                ],"expected_revision":rev}),
+            )
+            .unwrap();
+    }
+    let rules = pcbcraft_engine::board::rules::Values { clearance_nm: 100_000, ..Default::default() };
+    let rev = setup.revision();
+    setup
+        .apply(
+            pcbcraft_engine::SET_RULES,
+            &json!({"board":board.board,"rules":rules,
+                "parallel_runs":[{"classes":[null,null],"layers":"same","gap_nm":200_000,"length_nm":20 * MM}],
+                "expected_revision":rev}),
+        )
+        .unwrap();
+    let finding =
+        setup.check_design(&json!({})).unwrap()["violations"].as_array().unwrap().iter().find(|v| v["kind"] == "parallel_run").unwrap().clone();
+    let items = finding["items"].clone();
+    let snapshot = setup.snapshot().unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+
+    let listed = |commands: Value| commands.as_array().unwrap().iter().any(|c| c["id"] == pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX);
+    assert!(listed(headless.call("engine.commands", json!({})).unwrap()));
+    assert!(listed(call_editor(&mut editor, &json!({"method":"engine.commands","params":{}})).unwrap()));
+
+    let before = headless.call("project.inspect", json!({})).unwrap();
+    let preview_req = json!({"command":pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX,
+        "params":{"board":board.board,"tracks":items,"dry_run":true,"expected_revision":before["revision"]},"inspect":false});
+    let h_prev = headless.call("engine.execute", preview_req.clone()).unwrap();
+    let l_prev = call_editor(&mut editor, &json!({"method":"engine.execute","params":preview_req})).unwrap();
+    assert_eq!(h_prev, l_prev);
+    assert_eq!(h_prev["revision"], before["revision"]);
+    assert_eq!(h_prev["propose_parallel_run_fix"]["proposal"]["moved_length_nm"], 20 * MM);
+    assert_eq!(h_prev["propose_parallel_run_fix"]["proposal"]["target_gap_nm"], 200_000);
+
+    let apply_req = json!({"command":pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX,
+        "params":{"board":board.board,"tracks":items,"dry_run":false,"expected_revision":before["revision"]},"inspect":false});
+    let h_app = headless.call("engine.execute", apply_req.clone()).unwrap();
+    let l_app = call_editor(&mut editor, &json!({"method":"engine.execute","params":apply_req})).unwrap();
+    assert_eq!(h_app["revision"], l_app["revision"]);
+    assert_eq!(h_app["revision"], json!(before["revision"].as_u64().unwrap() + 1));
+    assert_eq!(h_app["propose_parallel_run_fix"]["proposal"], l_app["propose_parallel_run_fix"]["proposal"]);
+    assert!(h_app.get("project").is_none(), "inspect: false returns the report alone");
+
+    let drc = headless.call("engine.execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":{},"inspect":false})).unwrap();
+    assert!(!drc["design_check"]["violations"].as_array().unwrap().iter().any(|v| v["kind"] == "parallel_run"), "{drc}");
+
+    let undone = headless.call("engine.execute", json!({"command":"edit.undo","params":{}})).unwrap();
+    assert_eq!(undone["project"]["boards"][0]["tracks"], before["project"]["boards"][0]["tracks"]);
+}
+
 /// Headless and live dispatch both list `pcb.route_pair` and answer a preview and an apply with
 /// the same pair report when inspection is suppressed; one Undo removes both tracks.
 #[cfg(not(target_arch = "wasm32"))]
@@ -8067,7 +8260,7 @@ fn workflow_guide_names_catalog_commands_that_its_bounded_describe_calls_fetch()
     assert_eq!(read["result"]["contents"][0]["uri"], uri, "{read}");
     assert_eq!(read["result"]["contents"][0]["mimeType"], "text/markdown");
     let guide = read["result"]["contents"][0]["text"].as_str().unwrap();
-    for topic in ["part", "wir", "footprint", "board", "rout", "check"] {
+    for topic in ["part", "wir", "footprint", "board", "rout", "check", "removal_safety", "confirm_removals", "exclude_changes"] {
         assert!(guide.to_lowercase().contains(topic), "guide covers {topic}: {guide}");
     }
 

@@ -154,7 +154,8 @@ fn full_registry_refuses_the_same_split_during_inspection_and_apply() {
     let revision = s.revision();
     let params = json!({"junction":format!("junction-{junction}"),"wire":branch,"expected_revision":revision});
     let refusal = s.inspect_junction(&params).unwrap_err();
-    assert!(matches!(&refusal, CommandError::Unavailable(reason) if reason == "Net identity registry is full."));
+    let expected = format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1);
+    assert!(matches!(&refusal, CommandError::Unavailable(reason) if reason == &expected), "{refusal:?}");
     assert_eq!(s.apply(DETACH_JUNCTION_BRANCH, &params).unwrap_err(), refusal);
     assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     assert_eq!(s.revision(), revision);

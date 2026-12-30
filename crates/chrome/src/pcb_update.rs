@@ -100,6 +100,8 @@ pub struct ReportAction {
     pub row: Option<usize>,
     /// Request a clipboard copy of the full report, including collapsed groups.
     pub copy: bool,
+    /// Whether a report checkbox changed the requested selection.
+    pub selection_changed: bool,
 }
 
 /// Keep the header, Close and primary action fixed while the bounded body scrolls. Lifecycle-only
@@ -410,6 +412,7 @@ fn report_row(
                     })
                     .inner;
                 if response.changed() {
+                    action.selection_changed = true;
                     if checked {
                         selection.excluded.remove(&choice.id);
                     } else {

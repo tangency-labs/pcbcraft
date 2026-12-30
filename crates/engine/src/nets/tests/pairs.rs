@@ -511,7 +511,10 @@ fn pair_ids_do_not_consume_net_record_capacity() {
             }),
         )
         .unwrap_err();
-    assert!(matches!(error, crate::CommandError::Unavailable(ref reason) if reason == "Net identity registry is full."), "{error:?}");
+    assert!(
+        matches!(error, crate::CommandError::Unavailable(ref reason) if reason == &format!("limit net_records ({MAX_RECORDS}) exceeded: count {}", MAX_RECORDS + 1)),
+        "{error:?}"
+    );
     assert_eq!(session.revision(), revision);
     assert!(Arc::ptr_eq(&full, &session.snapshot().unwrap()));
 }

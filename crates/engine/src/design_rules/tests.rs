@@ -479,7 +479,7 @@ fn geometry_checks_count_saved_rule_bytes_against_the_document_limits() {
     large.design_rules = Arc::new((1..=MAX_RULES as u128).map(wide_rule).collect());
     assert!(crate::persistence::design_rules_entry(&large.design_rules).unwrap().len() > crate::persistence::MAX_DOCUMENT_BYTES);
     let error = crate::clipboard::validate_candidate(large).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 }
 
 /// A valid project-wide rule; `id` also numbers its name.
@@ -574,7 +574,7 @@ fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
         assert_eq!(checked.work_done(), plain.work_done(), "{omitted} omitted bytes");
         match result {
             Ok(documents) => assert!(fits && documents == plain_documents, "{omitted} omitted bytes"),
-            Err(error) => assert!(!fits && error.contains("size limit"), "{error}"),
+            Err(error) => assert!(!fits && crate::limits::reports_document_overflow(&error), "{error}"),
         }
     }
 
@@ -590,9 +590,9 @@ fn geometry_checks_retry_compact_memberships_with_the_saved_rule_bytes() {
 
     let mut over = project;
     over.design_rules = rule_list(refused);
-    assert!(encode_documents(Arc::new(over.clone())).unwrap_err().contains("size limit"));
+    assert!(crate::limits::reports_document_overflow(&encode_documents(Arc::new(over.clone())).unwrap_err()));
     let error = crate::clipboard::validate_candidate(over).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 }
 
 /// Omitted bytes meet the writer's per-document and folder-total limits at their exact boundaries.
@@ -602,7 +602,8 @@ fn omitted_entry_bytes_meet_the_exact_document_limits() {
     let mut documents = Documents::new();
     documents.insert(ENTRY_POINT.to_owned(), vec![b' '; MAX_DOCUMENT_BYTES - 10]);
     assert!(check_omitted_entry_bytes(&documents, 10).is_ok());
-    assert!(check_omitted_entry_bytes(&documents, 11).unwrap_err().contains(ENTRY_POINT));
+    let overflow = check_omitted_entry_bytes(&documents, 11).unwrap_err();
+    assert!(overflow.contains(ENTRY_POINT) && crate::limits::reports_document_overflow(&overflow), "{overflow}");
     documents.insert(ENTRY_POINT.to_owned(), vec![b' '; 10]);
     let mut rest = MAX_DOCUMENTS_BYTES - 10 - 5;
     while rest > 0 {

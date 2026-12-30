@@ -79,9 +79,7 @@ impl Session {
                     branches.iter().map(|branch| if *branch == selected.id { id } else { *branch }).collect::<BTreeSet<_>>().into_iter().collect();
             }
         }
-        if records.len() > MAX_RECORDS {
-            return Err(CommandError::Unavailable("Net identity registry is full.".into()));
-        }
+        crate::limits::check("net_records", MAX_RECORDS, records.len()).map_err(CommandError::Unavailable)?;
         let pairs = if original.net_registry.pairs.iter().any(|pair| pair.positive == selected.id || pair.negative == selected.id) {
             Arc::new(
                 original
