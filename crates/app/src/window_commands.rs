@@ -423,8 +423,8 @@ impl PcbApp {
     }
 
     /// Frame the addressed view on its own selection: the selected objects on its schematic
-    /// sheet, including a selected sheet symbol or hierarchical label, the selected objects on
-    /// its board, or in a 3D render pane the parts it highlights. Label names are measured as
+    /// sheet, including selected sheet symbols, hierarchical labels and sheet pins, the selected objects on
+    /// its board, or in a 3D render pane the parts it highlights. Label, pin and sheet names are measured as
     /// drawn, so a long or offset name stays in view. This is view state only; the project, its
     /// history and other views stay unchanged. Fails, leaving the camera alone, when the view
     /// closed or shows no sheet or board, when nothing in it is selected, or before its first paint.
@@ -446,11 +446,24 @@ impl PcbApp {
         } else {
             let painter = ctx.debug_painter();
             let (selection, hierarchy) = (&view.schematic.selection, view.schematic.selected_hierarchy);
+            use crate::hierarchy::Kind;
+            // The picked sheet symbol, hierarchical label or sheet pin and those in the item selection.
+            let sheets = project.sheet_symbols().iter().map(|block| (Kind::Sheet, block.id, &selection.sheets));
+            let ports = project.hierarchical_labels().iter().map(|label| (Kind::Label, label.id, &selection.hierarchical_labels));
+            let pins = project.sheet_symbols().iter().flat_map(|block| project.sheet_pins(block));
+            let pins = pins.map(|pin| (Kind::SheetPin, pin.label.id, &selection.sheet_pins));
+            let named: Vec<_> = sheets
+                .chain(ports)
+                .chain(pins)
+                .filter(|(kind, id, chosen)| chosen.contains(&kind.object_id(*id)))
+                .map(|(kind, id, _)| (kind, id))
+                .chain(hierarchy)
+                .collect();
             let measure = |camera: &crate::canvas_camera::Camera| {
                 let labels = project.net_labels().iter().filter(|label| selection.net_labels.contains(&label.object_id()));
                 labels
                     .map(|label| crate::net_labels::bounds(&project, &painter, camera, egui::Rect::ZERO, label))
-                    .chain(hierarchy.map(|(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
+                    .chain(named.iter().map(|&(kind, id)| crate::hierarchy::bounds(&painter, &project, camera, egui::Rect::ZERO, kind, id)))
                     .fold(camera.selection_bounds(&project, selection), egui::Rect::union)
             };
             // Label names appear only above a zoom threshold and label outlines keep a minimum

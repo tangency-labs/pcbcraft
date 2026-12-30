@@ -220,3 +220,30 @@ fn a_sheet_pin_mirrors_to_the_opposite_edge() {
     s.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(pin_at(&s), (Point { x_nm: 6 * G, y_nm: 0 }, PinEdge::Top));
 }
+
+/// On a sheet symbol off the grid, a mirrored pin keeps its exact offset along the edge, so the
+/// same mirror twice restores it, while a move to any other point still snaps to the grid.
+#[test]
+fn mirroring_a_sheet_pin_twice_restores_it_on_a_sheet_off_the_grid() {
+    use schematic::MirrorAxis::Horizontal;
+    const G: i64 = schematic::GRID_NM;
+    let (mut s, child) = child_sheet();
+    apply(&mut s, ADD_LABEL, json!({"sheet":child.id(),"name":"OUT","direction":"output","x_nm":0,"y_nm":0}));
+    let label = labels(&s, child)[0].id;
+    let mut p = s.project().unwrap().clone();
+    Arc::make_mut(&mut p.sheet_mut().subsheets)[0].at = Point { x_nm: 300_000, y_nm: 300_000 };
+    let object = format!("sheet-symbol-{}", p.sheet_symbols()[0].id);
+    let pin_at = |p: &Project| p.sheet_pins(&p.sheet_symbols()[0]).find(|pin| pin.label.id == label).map(|pin| (pin.at, pin.edge)).unwrap();
+    let start = pin_at(&p);
+    assert_eq!(start.1, PinEdge::Right);
+    assert_ne!(start.0.y_nm.rem_euclid(G), 0);
+    let flip = |p: &Project| {
+        let to = p.mirrored_sheet_pin(&p.sheet_symbols()[0], label, Horizontal).unwrap();
+        p.moved_sheet_pin(&object, &format!("label-{label}"), to).unwrap()
+    };
+    let once = flip(&p);
+    assert_eq!(pin_at(&once), (Point { x_nm: 300_000, y_nm: start.0.y_nm }, PinEdge::Left));
+    assert_eq!(pin_at(&flip(&once)), start);
+    let moved = p.moved_sheet_pin(&object, &format!("label-{label}"), Point { x_nm: start.0.x_nm, y_nm: start.0.y_nm + G }).unwrap();
+    assert_eq!(pin_at(&moved).0.y_nm.rem_euclid(G), 0);
+}

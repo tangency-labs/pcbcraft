@@ -35,10 +35,16 @@ pub(crate) fn with_selected_sheets(mut items: Selection, mut objects: BTreeSet<S
     (items, objects)
 }
 
-/// Refuse a copy or cut of a selected sheet pin whose sheet symbol is not selected: the pin is
-/// its child sheet's label and cannot travel on its own.
-pub(crate) fn refuse_loose_sheet_pins(project: &Project, items: &Selection) -> Result<(), CommandError> {
-    if items.loose_sheet_pins(project).is_empty() {
+/// Refuse a copy or cut of a selected sheet pin whose sheet symbol is neither selected in
+/// `items` nor named in `objects`: the pin is its child sheet's label and cannot travel on its
+/// own.
+pub(crate) fn refuse_loose_sheet_pins(project: &Project, items: &Selection, objects: &BTreeSet<String>) -> Result<(), CommandError> {
+    let pins = Selection {
+        sheets: items.sheets.iter().chain(objects.iter().filter(|id| id.starts_with("sheet-symbol-"))).cloned().collect(),
+        sheet_pins: items.sheet_pins.clone(),
+        ..Selection::default()
+    };
+    if pins.loose_sheet_pins(project).is_empty() {
         Ok(())
     } else {
         Err(invalid("Sheet pins cannot be copied or cut on their own. Deselect them, or select their sheet symbol too."))
@@ -89,10 +95,10 @@ impl Fragment {
     /// endpoint identities. Unselected root endpoint owners become shared free endpoints.
     /// Root and descendant occurrence IDs remain attached to the retained source capture.
     /// Sheet symbols and hierarchical labels listed in `items` are captured as if named in
-    /// `objects`; listed sheet pins go with their selected sheet symbol, and any other listed
-    /// sheet pin refuses the capture.
+    /// `objects`; listed sheet pins go with their sheet symbol, selected or named in `objects`,
+    /// and any other listed sheet pin refuses the capture.
     pub fn capture_with_hierarchy(project: &Project, items: &Selection, objects: &BTreeSet<String>, cut: bool) -> Result<Self, CommandError> {
-        refuse_loose_sheet_pins(project, items)?;
+        refuse_loose_sheet_pins(project, items, objects)?;
         if !items.sheets.is_empty() || !items.hierarchical_labels.is_empty() || !items.sheet_pins.is_empty() {
             let (items, objects) = with_selected_sheets(items.clone(), objects.clone());
             return Self::capture_with_hierarchy(project, &items, &objects, cut);
@@ -432,7 +438,7 @@ impl Session {
         self.check_revision(params)?;
         let items = Selection::parse(&params["items"]).ok_or_else(|| invalid("invalid selection"))?;
         let project = self.open_project()?;
-        refuse_loose_sheet_pins(project, &items)?;
+        refuse_loose_sheet_pins(project, &items, objects)?;
         let (items, _) = with_selected_sheets(items, BTreeSet::new());
         Fragment::capture_with_hierarchy(project, &items, objects, true)?;
         let (blocks, labels) = selected(project, objects)?;
