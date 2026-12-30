@@ -512,9 +512,8 @@ fn direct_net_intent_edit_checks_shared_document_limits_when_directives_present(
     let values = json!({"working_voltage":{"magnitude":{"value":"24","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}});
 
     for target in [net_target, class_target] {
-        let params = |s: &Session, dry_run: bool| {
-            json!({"version":1,"expected_revision":s.revision(),"target":target,"intent":values,"dry_run":dry_run})
-        };
+        let params =
+            |s: &Session, dry_run: bool| json!({"version":1,"expected_revision":s.revision(),"target":target,"intent":values,"dry_run":dry_run});
 
         let mut probe = Session::default();
         probe.open_snapshot(Arc::new(base.clone()));
