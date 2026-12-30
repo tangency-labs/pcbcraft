@@ -15,11 +15,15 @@ import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 TARGETS = {
     "linux-x86_64": "x86_64-unknown-linux-gnu",
+    "linux-aarch64": "aarch64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-msvc",
-    "macos-aarch64": "aarch64-apple-darwin",
+    "macos-universal": "macos-universal",
 }
+# nFPM takes Go architecture names and writes each package format's own name for them.
+LINUX_PACKAGE_ARCHITECTURES = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
 PROGRAMS = ("pcbcraft", "pcbcraft-cli")
 NOTICE_PREFIXES = ("LICENSE", "LICENCE", "COPYING", "NOTICE", "UNLICENSE", "COPYRIGHT", "OFL")
 REPO_NOTICES = (
@@ -44,6 +48,9 @@ def command(*args, capture=False, env=None, timeout=None):
 
 def native_dependencies(target, programs=PROGRAMS):
     """Select the desktop and CLI dependency closure from the locked platform metadata."""
+    if target == "macos-universal":
+        packages = {p["id"]: p for triple in MAC_TARGETS for p in native_dependencies(triple, programs)}
+        return sorted(packages.values(), key=lambda p: (p["name"], p["version"], p["id"]))
     metadata = json.loads(command("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target, capture=True))
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
@@ -159,19 +166,20 @@ def smoke_cancellation(cli, work):
             reader.join(timeout=10)
 
 
-def package_macos(work, artifacts, resources, desktop, launcher):
-    """Use the existing signed bundle and DMG pipeline with the generated preview resources."""
+def package_macos(work, artifacts, resources, target_root):
+    """Stage both Rust target trees for the existing universal packager."""
     target_dir = work / "macos"
-    binaries = target_dir / TARGETS["macos-aarch64"] / "release"
-    binaries.mkdir(parents=True)
-    for binary in (desktop, launcher):
-        (binaries / binary.name).symlink_to(binary)
+    for triple in MAC_TARGETS:
+        binaries = target_dir / triple / "release"
+        binaries.mkdir(parents=True)
+        for name in ("pcbcraft", "pcbcraft-cli-bundle"):
+            (binaries / name).symlink_to(target_root / triple / "release" / name)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources))
-    command("bash", "packaging/macos/package.sh", "--arch", "aarch64", "--skip-build", env=env)
+    command("bash", "packaging/macos/package.sh", "--arch", "universal", "--skip-build", env=env)
     return target_dir / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli"
 
 
-def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
+def optional_macos_cli(work, artifacts, resources, target_root, standalone, version):
     """Publish only the accepted standalone ZIP. Its failure must leave the verified DMG intact."""
     if os.environ.get("MACOS_SIGN_IDENTITY", "-") in ("", "-") or not all(
         os.environ.get(key) for key in ("APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID")
@@ -179,7 +187,9 @@ def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
         return
     try:
         shutil.copytree(resources, standalone)
-        shutil.copy2(cli, standalone / cli.name)
+        cli = standalone / "pcbcraft-cli"
+        command("lipo", "-create", "-output", cli, *(target_root / triple / "release/pcbcraft-cli" for triple in MAC_TARGETS))
+        command("lipo", cli, "-verify_arch", "arm64", "x86_64")
         archive = work / (standalone.name + ".zip")
         command("bash", "packaging/macos/package-cli.sh", standalone, archive, timeout=360)
         smoke_cli(standalone / cli.name, version, work)
@@ -262,8 +272,8 @@ def verify_known_frame(binary, symbols, function, source):
     return name, source, int(location[2])
 
 
-def package_linux(artifacts, resources, portable, version):
-    """Package the same Linux binaries as a DEB and RPM with runtime dependencies."""
+def package_linux(platform, artifacts, resources, portable, version):
+    """Package the same Linux binaries as a DEB and RPM for the platform's processor, with runtime dependencies."""
     glibc_versions = []
     for program in PROGRAMS:
         requirements = command("readelf", "--version-info", portable / program, capture=True)
@@ -274,6 +284,7 @@ def package_linux(artifacts, resources, portable, version):
     env = dict(
         os.environ,
         PCBCRAFT_GLIBC_MIN=glibc_minimum,
+        PCBCRAFT_PACKAGE_ARCH=LINUX_PACKAGE_ARCHITECTURES[platform],
         PCBCRAFT_PACKAGE_VERSION=version,
         PCBCRAFT_PACKAGE_RELEASE=os.environ.get("PCBCRAFT_PACKAGE_RELEASE", "1"),
         PCBCRAFT_PACKAGE_BIN=str(portable),
@@ -285,8 +296,8 @@ def package_linux(artifacts, resources, portable, version):
                 "--packager", packager, "--target", destination, env=env)
 
 
-def package_appimage(work, artifacts, resources, portable, packager, version):
-    """Build the AppImage and smoke-test its extracted CLI through the shipped launcher."""
+def package_appimage(work, artifacts, resources, portable, packager, version, target):
+    """Build the AppImage for the Rust target and smoke-test its extracted CLI through the shipped launcher."""
     appdir = work / "PCBcraft.AppDir"
     binaries = appdir / "usr" / "bin"
     binaries.mkdir(parents=True)
@@ -295,18 +306,26 @@ def package_appimage(work, artifacts, resources, portable, packager, version):
     notices = appdir / "usr" / "share" / "doc" / "pcbcraft"
     shutil.copytree(resources, notices)
     (notices / "THIRD-PARTY-LICENSES.txt").write_text(
-        dependency_notices(TARGETS["linux-x86_64"], (*PROGRAMS, "pcbcraft-appimage")), encoding="utf-8",
+        dependency_notices(target, (*PROGRAMS, "pcbcraft-appimage")), encoding="utf-8",
     )
     shutil.copy2(ROOT / "packaging/linux/io.tangencylabs.pcbcraft.desktop", appdir)
     # The desktop entry's Icon= names this file; AppImage tools look for it beside the entry.
     icon = ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft.svg"
     shutil.copy2(icon, appdir / icon.name)
-    shutil.copy2(ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png", appdir / ".DirIcon")
+    bitmap = ROOT / "crates/app/assets/icon/io.tangencylabs.pcbcraft-256.png"
+    shutil.copy2(bitmap, appdir / ".DirIcon")
+    # Desktop integration tools install the menu icon from the AppDir's icon theme folders.
+    for folder, source, name in (("scalable", icon, icon.name), ("256x256", bitmap, "io.tangencylabs.pcbcraft.png")):
+        themed = appdir / "usr/share/icons/hicolor" / folder / "apps"
+        themed.mkdir(parents=True)
+        shutil.copy2(source, themed / name)
     shutil.copy2(ROOT / "packaging/linux/AppRun", appdir / "AppRun")
     (appdir / "AppRun").chmod(0o755)
     image = artifacts / f"{portable.name}.AppImage"
-    command(packager, "pack", appdir, image)
     env = dict(os.environ, TMPDIR=str(work))
+    # The packer carries no type marker: a launcher's image selector would start that image instead of packing.
+    env.pop("TARGET_APPIMAGE", None)
+    command(packager, "pack", appdir, image, env=env)
     actual = command(image, "--cli", "--version", env=env, capture=True).strip()
     if actual != f"pcbcraft-cli {version}":
         raise ValueError(f"Expected AppImage CLI version {version}, got {actual}")
@@ -330,7 +349,7 @@ def package(platform, bin_dir, output, symbols=None):
         raise ValueError(f"Keep the symbols directory apart from the output directory: {symbols}")
     target = TARGETS[platform]
     host = next(line.removeprefix("host: ") for line in command("rustc", "-vV", capture=True).splitlines() if line.startswith("host: "))
-    if host != target:
+    if host not in (MAC_TARGETS if platform == "macos-universal" else (target,)):
         raise ValueError(f"{platform} preview requires a native {target} runner, got {host}")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     suffix = ".exe" if platform.startswith("windows-") else ""
@@ -353,9 +372,9 @@ def package(platform, bin_dir, output, symbols=None):
         standalone = work / (stem + "-cli")
         archive_format = "zip" if suffix else "gztar"
         if platform.startswith("macos-"):
-            signed_cli = package_macos(work, artifacts, resources, desktop, launcher)
+            signed_cli = package_macos(work, artifacts, resources, bin_dir.parent)
             smoke_cli(signed_cli, version, work)
-            optional_macos_cli(work, artifacts, resources, cli, standalone, version)
+            optional_macos_cli(work, artifacts, resources, bin_dir.parent, standalone, version)
         else:
             shutil.copytree(resources, standalone)
             shutil.copy2(cli, standalone / cli.name)
@@ -373,9 +392,9 @@ def package(platform, bin_dir, output, symbols=None):
             smoke_cli(portable / cli.name, version, work)
             smoke_cancellation(portable / cli.name, work)
             shutil.make_archive(str(artifacts / stem), archive_format, work, stem)
-            if platform == "linux-x86_64":
-                package_linux(artifacts, resources, portable, version)
-                package_appimage(work, artifacts, resources, portable, bin_dir / "pcbcraft-appimage", version)
+            if platform in LINUX_PACKAGE_ARCHITECTURES:
+                package_linux(platform, artifacts, resources, portable, version)
+                package_appimage(work, artifacts, resources, portable, bin_dir / "pcbcraft-appimage", version, target)
 
         checksums = []
         for path in sorted(artifacts.iterdir()):

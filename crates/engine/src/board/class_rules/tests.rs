@@ -714,10 +714,12 @@ fn class_pair_spacing_keeps_straightened_routes_apart() {
 }
 
 /// Two isolated, explicitly assigned vias give exact integer gaps independently of pad shapes.
+/// Queries and routing keep the strict rule; checks allow the whole-nanometre rounding slack,
+/// so a gap 1 nm short is refused by the router but not reported, and 4 nm short is both.
 #[test]
 fn class_pair_spacing_agrees_for_routes_queries_and_checks() {
     use crate::board::route::{DEFAULT_BUDGET, Mode, Outcome, Posture, Request};
-    for gap in [5_999_999, 6_000_000] {
+    for gap in [5_999_996, 5_999_999, 6_000_000] {
         let mut s = routed_fixture();
         drc::tests::outline(&mut s);
         let a = class(&mut s, "A", json!({"clearance_nm":1_500_000}));
@@ -781,9 +783,10 @@ fn class_pair_spacing_agrees_for_routes_queries_and_checks() {
         assert_eq!(decision.gap_nm, gap as f64);
         assert_eq!(decision.clearance_nm, 6_000_000);
         assert_eq!(decision.clearance_violation, gap < 6_000_000);
-        assert_eq!(violates(&reports(&s)), decision.clearance_violation);
+        assert_eq!(decision.reportable(), gap < 5_999_997);
+        assert_eq!(violates(&reports(&s)), decision.reportable());
         check.update(q).unwrap();
-        assert_eq!(violates(check.report()), decision.clearance_violation);
+        assert_eq!(violates(check.report()), decision.reportable());
         for mode in [Mode::Walkaround, Mode::Shove] {
             assert!(matches!(route(&s, mode), Outcome::Blocked { .. }));
         }

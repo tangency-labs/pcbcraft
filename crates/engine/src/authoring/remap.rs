@@ -8,6 +8,7 @@ mod budget;
 #[cfg(test)]
 mod tests;
 mod wire;
+pub(crate) use budget::check_graph as check_preview_graph;
 pub use budget::{MAX_PREVIEW_BYTES, MAX_PREVIEW_GRAPH_TEXT_BYTES, MAX_PREVIEW_GRAPH_WORK};
 pub use wire::Scalar;
 

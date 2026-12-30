@@ -83,6 +83,14 @@ pub(crate) fn stroke_glyph(c: char) -> Option<StrokeGlyph> {
     Some(StrokeGlyph { cap_height: font.cap_height, advance: glyph.advance, paths: &glyph.paths })
 }
 
+/// Whether the regular face draws `c` itself rather than the question mark that stands in for a
+/// missing character; false when the bundled font is unusable.
+pub(crate) fn has_stroke_glyph(c: char) -> bool {
+    let mut utf8 = [0; 4];
+    matches!(c, 'Ω' | '\u{2126}')
+        || font().is_some_and(|font| font.glyphs.contains_key(&*c.encode_utf8(&mut utf8)) || (c == 'μ' && font.glyphs.contains_key("µ")))
+}
+
 /// Lay out smooth proportional strokes at nominal capital height. Round glyphs retain their
 /// optical overshoot and descenders. Scripts shift from a common baseline and scale the
 /// ink gap with their height. Overbars add strokes, and invalid markup stays literal. Missing

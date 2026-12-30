@@ -431,7 +431,7 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, &[], |_| {}, add);
+        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, width, 0., CardKind::Contextual, &[], |_| {}, |ui, _| add(ui));
         (rect, toggle)
     }
 
@@ -448,7 +448,7 @@ impl Panel {
         width: f32,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, &[], |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Dismissible, &[], |_| {}, |ui, _| add(ui))
     }
 
     /// Show a contextual card the user can resize. Floating, it keeps its own width and height
@@ -484,7 +484,7 @@ impl Panel {
         collapse_alias: Option<&str>,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), &[], |_| {}, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, 0.0, CardKind::Resizable(collapse_alias), &[], |_| {}, |ui, _| add(ui))
     }
 
     /// Reserve the whole lower strip before laying out competing columns.
@@ -522,7 +522,7 @@ impl Panel {
         alias: &str,
         summary: Option<String>,
         collapsed_summary: &[String],
-        add: impl FnOnce(&mut Ui),
+        add: impl FnOnce(&mut Ui, f32),
     ) -> (Rect, bool, bool) {
         let strip = self.lower_strip(canvas, width, collapsed);
         self.lower = strip.is_some();
@@ -573,7 +573,7 @@ impl Panel {
             CardKind::Browser(&format!("browser:{view}:collapse")),
             &[],
             |_| {},
-            add,
+            |ui, _| add(ui),
         )
     }
 
@@ -619,7 +619,7 @@ impl Panel {
         toolbar: impl FnOnce(&mut Ui),
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool, bool) {
-        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, &[], toolbar, add)
+        self.show_card(ui, id, title, canvas, dock, collapsed, width, toolbar_min_height, CardKind::Dismissible, &[], toolbar, |ui, _| add(ui))
     }
 
     /// Use an exact, reserved dock slot for a workspace column. Floating remains opt-in
@@ -636,7 +636,8 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, &[], |_| {}, add);
+        let (rect, toggle, _) =
+            self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, &[], |_| {}, |ui, _| add(ui));
         (rect, toggle)
     }
 
@@ -657,7 +658,7 @@ impl Panel {
         kind: CardKind<'_>,
         collapsed_summary: &[String],
         toolbar: impl FnOnce(&mut Ui),
-        add: impl FnOnce(&mut Ui),
+        add: impl FnOnce(&mut Ui, f32),
     ) -> (Rect, bool, bool) {
         self.dropped = false;
         let slot = kind == CardKind::Slot;
@@ -846,19 +847,18 @@ impl Panel {
                     } else if !collapsed && body_height > 0.0 {
                         ui.separator();
                         let scrolled = if body_height < toolbar_min_height {
-                            egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]).show(ui, |ui| {
+                            let area = egui::ScrollArea::vertical().max_height(body_height).min_scrolled_height(0.0).auto_shrink([false, !fill]);
+                            super::show_beside_scrollbar(ui, area, |ui| {
                                 toolbar(ui);
-                                add(ui);
+                                add(ui, body_height);
                             })
                         } else {
                             let start = ui.next_widget_position().y;
                             toolbar(ui);
                             let toolbar_height = (ui.next_widget_position().y - start).max(0.0);
-                            egui::ScrollArea::vertical()
-                                .max_height((body_height - toolbar_height).max(0.0))
-                                .min_scrolled_height(0.0)
-                                .auto_shrink([false, !fill])
-                                .show(ui, add)
+                            let max_body = (body_height - toolbar_height).max(0.0);
+                            let area = egui::ScrollArea::vertical().max_height(max_body).min_scrolled_height(0.0).auto_shrink([false, !fill]);
+                            super::show_beside_scrollbar(ui, area, |ui| add(ui, max_body))
                         };
                         // Content that fits needs no more than the card's drawn height.
                         hidden = Some((scrolled.content_size.y - scrolled.inner_rect.height()).max(0.0));
@@ -957,7 +957,8 @@ mod tests {
             for _ in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
-                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, &[], |_| {}).0;
+                    rect =
+                        panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, &[], |_, _| {}).0;
                 });
                 output.textures_delta.clear();
             }
@@ -991,7 +992,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 PanelStyle::Compact.publish(ui.ctx());
                 rect = panel
-                    .show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui| {
+                    .show_responsive(ui, Id::unique("responsive_drag"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui, _| {
                         ui.allocate_space(vec2(100., 240.));
                     })
                     .0;
@@ -1105,6 +1106,59 @@ mod tests {
         }
     }
 
+    /// Content that scrolls ends before the scrollbar instead of running under it, in every card
+    /// that scrolls its own body; content that fits still gets the card's full width.
+    #[test]
+    fn a_scrolling_body_leaves_room_for_its_scrollbar() {
+        let ctx = egui::Context::default();
+        crate::install(&ctx);
+        // The scrollbar's space opens gradually; measure it fully open.
+        ctx.all_styles_mut(|style| style.animation_time = 0.);
+        let area = Rect::from_min_size(pos2(0., 0.), vec2(600., 400.));
+        let id = Id::unique("scrolling card");
+        type Show = fn(&Ui, Id, Rect, &mut dyn FnMut(&mut Ui));
+        let cards: [(&str, Show); 4] = [
+            ("contextual", |ui, id, area, add| {
+                Panel::new(Position::Right).show(ui, id, "Card", area, area, false, 260., add);
+            }),
+            ("slot", |ui, id, area, add| {
+                Panel::new(Position::Right).show_in_slot(ui, id, "Card", area, area, false, add);
+            }),
+            ("short with toolbar", |ui, id, area, add| {
+                Panel::new(Position::Right).show_with_toolbar(ui, id, "Card", area, area, false, 260., 1000., |_| {}, add);
+            }),
+            ("edge", |ui, id, area, add| {
+                super::super::floating_card_width(ui, id, "Card", area, false, true, 260., add);
+            }),
+        ];
+        for panel_style in [PanelStyle::Compact, PanelStyle::Floating] {
+            for (index, (name, show)) in cards.iter().enumerate() {
+                let field_width = |content_height: f32| {
+                    let mut field = 0.;
+                    for _ in 0..4 {
+                        let output = ctx.run_ui(egui::RawInput { screen_rect: Some(area), ..Default::default() }, |ui| {
+                            panel_style.publish(ui.ctx());
+                            show(ui, id.with(index), area, &mut |ui| {
+                                field = ui.allocate_space(vec2(ui.available_width(), content_height)).1.intersect(ui.clip_rect()).width();
+                                let inner = ui.spacing().scroll;
+                                assert_eq!(inner, ui.ctx().global_style().spacing.scroll, "scroll areas inside the body keep the theme's style");
+                            });
+                        });
+                        output.drop_without_applying_deltas();
+                    }
+                    field
+                };
+                let (fits, scrolls) = (field_width(20.), field_width(2000.));
+                let style = ctx.global_style().spacing.scroll;
+                let bar = style.bar_width + style.bar_outer_margin;
+                assert!(
+                    bar > 0. && (fits - scrolls - bar).abs() <= 0.5,
+                    "{panel_style:?} {name}: {fits} wide, {scrolls} beside a {bar} wide scrollbar"
+                );
+            }
+        }
+    }
+
     #[test]
     fn power_tree_width_fits_the_dock_without_losing_the_floating_size() {
         let ctx = egui::Context::default();
@@ -1212,7 +1266,7 @@ mod tests {
             let mut output = ctx.run_ui(raw, |ui| {
                 PanelStyle::Compact.publish(ui.ctx());
                 rect = panel
-                    .show_responsive(ui, Id::unique("lower_reset"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui| {
+                    .show_responsive(ui, Id::unique("lower_reset"), "DRC", canvas, canvas, false, 344., "collapse", None, &[], |ui, _| {
                         ui.label("body");
                     })
                     .0;
@@ -1279,7 +1333,7 @@ mod tests {
                     let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                         style.publish(ui.ctx());
                         strip.min.y = canvas.bottom() - panel.lower_strip(canvas, 344., true).unwrap();
-                        rect = panel.show_responsive(ui, id, "DRC", canvas, canvas, true, 344., "collapse", None, &summary, |_| {}).0;
+                        rect = panel.show_responsive(ui, id, "DRC", canvas, canvas, true, 344., "collapse", None, &summary, |_, _| {}).0;
                     });
                     output.textures_delta.clear();
                     assert!(rect.is_positive() && strip.contains_rect(rect), "{style:?}: {rect:?} outside {strip:?}");
@@ -1319,7 +1373,7 @@ mod tests {
                 let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(canvas), ..egui::RawInput::default() }, |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
                     rect = panel
-                        .show_responsive(ui, Id::unique("collapsed_summary"), "DRC", canvas, canvas, true, 344., "collapse", None, summary, |_| {})
+                        .show_responsive(ui, Id::unique("collapsed_summary"), "DRC", canvas, canvas, true, 344., "collapse", None, summary, |_, _| {})
                         .0;
                 });
                 output.textures_delta.clear();

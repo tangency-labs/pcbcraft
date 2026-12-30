@@ -240,6 +240,9 @@ pub(super) struct Drc {
     reset_scroll: bool,
     /// The selected row of the waived and stale waiver lists.
     waiver: Option<Uuid>,
+    /// Remaining frames to keep the newly selected waiver's Remove button in view while
+    /// neighboring docked panels settle after focusing its objects.
+    reveal_waiver: u8,
     queue: jobs::Queue,
     generation: u64,
     waiting: bool,
@@ -279,6 +282,7 @@ impl Default for Drc {
             reveal: None,
             reset_scroll: false,
             waiver: None,
+            reveal_waiver: 0,
             queue: Default::default(),
             generation: 0,
             waiting: false,
@@ -684,6 +688,7 @@ impl Drc {
         self.notice = None;
         self.focus = None;
         self.waiver = None;
+        self.reveal_waiver = 0;
         self.clear_focus_hints();
         self.open = true;
         self.collapsed = false;
@@ -1127,9 +1132,20 @@ impl Drc {
         let has_report = summary.is_some();
         let collapsed_summary = if self.collapsed { self.collapsed_summary_candidates(board, session) } else { Vec::new() };
         let id = ui.scope_id().with("board_drc");
-        let (rect, collapse, header_close) =
-            panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, &collapsed_summary, |ui| {
-                let compact = ui.clip_rect().height() < 180.;
+        let (rect, collapse, header_close) = panel.show_responsive(
+            ui,
+            id,
+            "DRC",
+            self.canvas,
+            area,
+            self.collapsed,
+            344.,
+            "board_drc:collapse",
+            summary,
+            &collapsed_summary,
+            |ui, max_body| {
+                let body_top = ui.next_widget_position().y;
+                let compact = max_body < 180.;
                 let short = short || compact;
                 let inline_actions = compact && has_report && !self.waiting;
                 let actions = |ui: &mut Ui, action: &mut Action, close: &mut bool| {
@@ -1281,6 +1297,7 @@ impl Drc {
                     let Some(index) = target else { return };
                     if let Some(row) = index.checked_sub(report.offset).and_then(|i| report.violations.get(i)) {
                         self.waiver = None;
+                        self.reveal_waiver = 0;
                         scroll_to = Some(index);
                         self.reveal = Some(Reveal { index, awaiting_focus: true, scroll_inner: false, remaining: 5 });
                         action = Action::Focus { at: row.at, board: ran.source.target(), index };
@@ -1321,10 +1338,12 @@ impl Drc {
                     self.reveal = None;
                 }
                 // Manual page turns and new filters start at the first row, even after
-                // stepping backwards scrolled this page to its last finding.
+                // stepping backwards scrolled this page to its last finding. Size the inner
+                // scroll area from the card's maximum body height rather than the outer
+                // auto-shrinking clip rect, which would otherwise ratchet down each frame.
                 let outer_clip = ui.clip_rect();
-                let used = ui.next_widget_position().y - ui.min_rect().top();
-                let list_height = (outer_clip.height() - used - 4.).max(96.0_f32.min(outer_clip.height()));
+                let controls_height = (ui.next_widget_position().y - body_top).max(0.);
+                let list_height = (max_body - controls_height - 4.).max(96.0_f32.min(max_body));
                 let mut list = egui::ScrollArea::vertical()
                     .id_salt("board_drc_list")
                     .min_scrolled_height(list_height)
@@ -1395,6 +1414,7 @@ impl Drc {
                                 self.reveal = None;
                                 self.focus = Some(index);
                                 self.waiver = None;
+                                self.reveal_waiver = 0;
                                 action = Action::Focus { at: violation.at, board: ran.source.target(), index };
                             }
                             if self.focus == Some(index)
@@ -1407,7 +1427,14 @@ impl Drc {
                     }
                     let usable = !self.waiting;
                     let before = self.waiver;
-                    let picked = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver);
+                    let reveal = self.reveal_waiver > 0;
+                    let (picked, waiver_clicked) =
+                        crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver, reveal);
+                    if waiver_clicked {
+                        self.reveal_waiver = 3;
+                    } else if self.reveal_waiver > 0 {
+                        self.reveal_waiver -= 1;
+                    }
                     // Selecting any waiver row, stale ones included, ends the finding's focus and its Waive… control.
                     if picked.is_some() || self.waiver != before {
                         self.focus = None;
@@ -1470,7 +1497,8 @@ impl Drc {
                         action = Action::Rerun;
                     }
                 }
-            });
+            },
+        );
         self.panel = panel;
         self.rect = rect;
         if collapse {
@@ -1490,6 +1518,7 @@ impl Drc {
             }
             self.bookmark = None;
             self.restoring = false;
+            self.reveal_waiver = 0;
             cancel_deferred_frame |= self.deferred_frame_hint;
             cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();

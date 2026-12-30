@@ -71,10 +71,23 @@ fn stale_label(stale: Stale) -> &'static str {
 /// a waived finding's objects; the selected row offers Remove waiver. Rows publish
 /// `board_drc:{view}:waived:{waiver}` and `board_drc:{view}:stale_waiver:{waiver}`, the button
 /// `board_drc:{view}:remove_waiver`; all are disabled when the result is out of date.
-pub(super) fn lists(ui: &mut Ui, report: &Report, board: BoardTarget, current: bool, view: u64, selected: &mut Option<Uuid>) -> Option<Action> {
+pub(super) fn lists(
+    ui: &mut Ui,
+    report: &Report,
+    board: BoardTarget,
+    current: bool,
+    view: u64,
+    selected: &mut Option<Uuid>,
+    reveal: bool,
+) -> (Option<Action>, bool) {
     let mut action = None;
-    let remove = |ui: &mut Ui, waiver: Uuid, action: &mut Option<Action>| {
-        if controls::named_button(ui, current, "Remove waiver", format!("board_drc:{view}:remove_waiver")).clicked() {
+    let mut clicked = false;
+    let remove = |ui: &mut Ui, waiver: Uuid, scroll: bool, action: &mut Option<Action>| {
+        let button = controls::named_button(ui, current, "Remove waiver", format!("board_drc:{view}:remove_waiver"));
+        if scroll {
+            button.scroll_to_me(None);
+        }
+        if button.clicked() {
             *action = Some(Action::RemoveWaiver { board, waiver });
         }
     };
@@ -86,10 +99,11 @@ pub(super) fn lists(ui: &mut Ui, report: &Report, board: BoardTarget, current: b
             automation::publish(ui, &row, format!("board_drc:{view}:waived:{}", waived.waiver));
             if row.clicked() {
                 *selected = Some(waived.waiver);
+                clicked = true;
                 action = Some(Action::FocusItems { at: waived.finding.at, board, items: waived.finding.items.clone() });
             }
             if *selected == Some(waived.waiver) {
-                remove(ui, waived.waiver, &mut action);
+                remove(ui, waived.waiver, row.clicked() || reveal, &mut action);
             }
         }
     }
@@ -101,13 +115,14 @@ pub(super) fn lists(ui: &mut Ui, report: &Report, board: BoardTarget, current: b
             automation::publish(ui, &row, format!("board_drc:{view}:stale_waiver:{}", waiver.id));
             if row.clicked() {
                 *selected = Some(waiver.id);
+                clicked = true;
             }
             if *selected == Some(waiver.id) {
-                remove(ui, waiver.id, &mut action);
+                remove(ui, waiver.id, row.clicked() || reveal, &mut action);
             }
         }
     }
-    action
+    (action, clicked)
 }
 
 impl PcbApp {

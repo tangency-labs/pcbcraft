@@ -12,7 +12,7 @@ workspace = Path(os.environ["GITHUB_WORKSPACE"])
 cache_root = workspace / ".ci-rust-cache"
 runner_temp = Path(os.environ["RUNNER_TEMP"])
 # Cargo must find Git dependency workspaces independently of PCBcraft's workspace.
-cargo_home = runner_temp / "pcbcraft-cargo"
+cargo_home = Path(os.environ.get("PCBCRAFT_PERSISTENT_CARGO_HOME") or runner_temp / "pcbcraft-cargo")
 wrapper = runner_temp / ("cache-rustc.exe" if os.name == "nt" else "cache-rustc")
 rustc = subprocess.check_output(["rustc", "-vV"])
 toolchain = sha256(rustc).hexdigest()[:16]

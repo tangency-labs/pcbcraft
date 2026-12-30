@@ -12,7 +12,7 @@ use std::{
 use pcbcraft_engine::{
     Session, SessionScope,
     persistence::prepare_opened,
-    rule_set::{EXPORT, IMPORT, MAX_BYTES, PREVIEW, RuleSet},
+    rule_set::{DIFF, EXPORT, IMPORT, MAX_BYTES, PREVIEW, RuleSet},
 };
 use serde_json::{Value, json};
 
@@ -47,6 +47,14 @@ pub fn run(args: &[OsString]) -> Option<Result<bool, String>> {
         [action, project, rules, output, rest @ ..] if action == "import" => {
             let params = options(rest)?;
             Some(compare(Path::new(project), Path::new(rules), Some(Path::new(output)), params))
+        }
+        [action, before, after, rest @ ..] if action == "diff" => {
+            let as_json = match rest {
+                [] => false,
+                [flag] if flag == "--json" => true,
+                _ => return None,
+            };
+            Some(diff(Path::new(before), Path::new(after), as_json).map(|()| true))
         }
         _ => None,
     }
@@ -170,6 +178,79 @@ fn describe(review: &Value) -> String {
     let errors = review["errors"].as_array().into_iter().flatten().filter_map(Value::as_str);
     for reason in unresolved.chain(errors) {
         let _ = writeln!(text, "refused: {reason}");
+    }
+    text
+}
+
+/// Compare two rule set files and print each changed rule once, as readable text or JSON.
+/// Neither input file is modified.
+fn diff(before: &Path, after: &Path, as_json: bool) -> Result<(), String> {
+    let before_doc = read(before).map_err(|error| format!("could not read {}: {error}", before.display()))?;
+    let after_doc = read(after).map_err(|error| format!("could not read {}: {error}", after.display()))?;
+    let params = json!({
+        "before": serde_json::to_value(before_doc).map_err(|error| error.to_string())?,
+        "after": serde_json::to_value(after_doc).map_err(|error| error.to_string())?,
+    });
+    let mut session = Session::with_scope(SessionScope::ReadOnly);
+    let reply = session.execute(DIFF, &params).map_err(|error| error.to_string())?;
+    if as_json {
+        let report = json!({
+            "mapping": reply["mapping"],
+            "entries": reply["entries"],
+            "summary": reply["summary"],
+        });
+        let mut text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+        text.push('\n');
+        print(&text)
+    } else {
+        print(&describe_diff(&reply))
+    }
+}
+
+/// Format a [`DIFF`] reply as text: each changed rule once, with its changed fields indented
+/// below it, followed by any records paired across different IDs.
+fn describe_diff(reply: &Value) -> String {
+    let mut text = String::new();
+    let entries = reply["entries"].as_array().map(Vec::as_slice).unwrap_or_default();
+    if entries.is_empty() {
+        text.push_str("No differences.\n");
+    }
+    for entry in entries {
+        let holder = match (entry["section"].as_str(), entry["name"].as_str()) {
+            (Some("net_classes"), Some(name)) => format!("net class \"{name}\""),
+            (Some("scoped_rules"), Some(name)) => format!("design rule \"{name}\""),
+            _ => "board".to_owned(),
+        };
+        let change = entry["change"].as_str().unwrap_or_default();
+        let _ = writeln!(text, "{change}: {holder}");
+        if change == "changed" {
+            for field in entry["fields"].as_array().into_iter().flatten() {
+                let name = field["field"].as_str().unwrap_or_default();
+                match field["change"].as_str() {
+                    Some("added") => {
+                        let _ = writeln!(text, "  added {name}: {}", field["after"]);
+                    }
+                    Some("removed") => {
+                        let _ = writeln!(text, "  removed {name}: {}", field["before"]);
+                    }
+                    _ => {
+                        let _ = writeln!(text, "  {name}: {} -> {}", field["before"], field["after"]);
+                    }
+                }
+            }
+        } else {
+            list_values(&mut text, "", if entry["after"].is_null() { &entry["before"] } else { &entry["after"] });
+        }
+    }
+    let mapping = &reply["mapping"];
+    let classes = mapping["net_classes"].as_array().into_iter().flatten();
+    for entry in std::iter::once(&mapping["board"]).chain(classes) {
+        if let (Some(before), Some(after)) = (entry["before"].as_str(), entry["after"].as_str())
+            && before != after
+        {
+            let holder = entry["name"].as_str().map_or_else(|| "board".to_owned(), |name| format!("net class \"{name}\" by name"));
+            let _ = writeln!(text, "matched: {holder}, {before} -> {after}");
+        }
     }
     text
 }

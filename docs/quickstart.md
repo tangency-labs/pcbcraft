@@ -960,6 +960,9 @@ The live editor also offers window commands, including
 `window.set_catalog_mode` with a window ID, `mode` of `expanded` or `compact`,
 and an optional boolean `repeat`.
 It uses the same Dock/Expand handler as the catalog and leaves the project unchanged.
+`window.set_catalog_query` with a window ID and `query` sets the catalog's search
+text as typing in **Search parts** does; an empty `query` clears it, and
+`inspect_editor` reports the text as that window's `catalog_query`.
 Call `inspect_editor` for its window/view IDs, then split the window and switch
 to the light theme:
 
@@ -995,7 +998,8 @@ Library and View ribbon tabs, canvas, Browser and Properties. Switch back to
 **Schematic** or **PCB layout** through the same picker; the definition's history
 and pending fields remain available when you return. Select a primitive
 on the canvas or in Browser, edit its Properties and choose **Apply**.
-**More properties…** expands the same draft; lengths accept mm, mil or inches.
+**More properties…** expands the same draft; closing it without **Apply**
+discards the unapplied fields. Lengths accept mm, mil or inches.
 All four editors share wheel/pinch zoom up to 102400%; **View → Fit**
 frames the definition in the canvas clear of the panels.
 The picker’s split and window icons open a definition beside the current pane
