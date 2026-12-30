@@ -45,6 +45,7 @@ impl Fixture {
         self.s.project().unwrap().for_sheet(self.parent).unwrap()
     }
 
+    /// A selection of the sheet symbol, with the parent's symbol when `symbol` is set.
     fn items(&self, symbol: bool) -> Selection {
         let mut items = Selection { sheets: [self.block.clone()].into(), ..Selection::default() };
         if symbol {
