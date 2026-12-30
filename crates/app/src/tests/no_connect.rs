@@ -1643,6 +1643,116 @@ fn erc_dialog_bounds_long_label_conflict_show_button() {
     assert!(Arc::ptr_eq(&snapshot, &h.state().session.snapshot().unwrap()));
 }
 
+/// Waiving a shortened label-name finding still shows the omission notice even when no unwaived
+/// label-name findings remain, while a waived finding within both detail limits does not.
+#[test]
+fn erc_dialog_shows_omission_notice_for_shortened_waived_label_findings() {
+    use pcbcraft_engine::{
+        erc::{self, waivers},
+        net_labels,
+        schematic::GRID_NM,
+        sheets::CREATE_SHEET,
+    };
+
+    const NOTICE: &str = "Some label findings, names or placements are omitted.";
+    let spelling = |mask: usize| -> String { (0..7).map(|bit| if (mask & (1 << (6 - bit))) != 0 { 'a' } else { 'A' }).collect() };
+
+    // Case-only spellings: 64 retained (no notice) vs 65 (notice shown).
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    let main = app.session.project().unwrap().sheet_target();
+    for mask in 0..64 {
+        let idx = i64::try_from(mask).unwrap();
+        let (x, y) = ((idx % 16) * 4 * GRID_NM, (idx / 16) * 4 * GRID_NM);
+        let rev = app.session.revision();
+        app.run(net_labels::ADD, &json!({"sheet":main.id(),"name":spelling(mask),"style":"local","x_nm":x,"y_nm":y,"expected_revision":rev}));
+        assert!(app.message.is_none(), "{:?}", app.message);
+    }
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.label_names().unwrap().findings[0].key.clone();
+    let rev = app.session.revision();
+    app.run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected spellings","expected_revision":rev}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label(NOTICE).is_none(), "64 waived spellings fit within the detail limit");
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":main.id(),"name":spelling(64),"style":"local","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected spellings","expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Run again");
+    h.run();
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    let waivers::Finding::LabelNames(waived) = &report.waived[0].finding else { panic!("expected waived label finding") };
+    assert_eq!((waived.names.len(), waived.total_names), (64, 65));
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    assert!(h.query_by_label_contains("Label name conflicts:").is_none());
+    h.get_by_label(NOTICE);
+
+    // Placements on one spelling: 16 retained (no notice) vs 17 (notice shown).
+    let mut app = PcbApp::default();
+    app.parts.open = false;
+    app.properties_open = false;
+    app.run("project.new", &json!({}));
+    app.run(CREATE_SHEET, &json!({"name":"Second","expected_revision":app.session.revision()}));
+    let sheets: Vec<_> = app.session.project().unwrap().sheets().map(|sheet| sheet.target).collect();
+    let rev = app.session.revision();
+    app.run(net_labels::ADD, &json!({"sheet":sheets[1].id(),"name":"EN","style":"global","x_nm":0,"y_nm":0,"expected_revision":rev}));
+    for idx in 0..15 {
+        let (x, rev) = (idx * 4 * GRID_NM, app.session.revision());
+        app.run(net_labels::ADD, &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":x,"y_nm":0,"expected_revision":rev}));
+    }
+    assert!(app.message.is_none(), "{:?}", app.message);
+    app.run(erc::RUN, &json!({}));
+    let key = app.session.erc_report().unwrap().0.label_names().unwrap().findings[0].key.clone();
+    let rev = app.session.revision();
+    app.run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected placements","expected_revision":rev}));
+    assert!(app.message.is_none(), "{:?}", app.message);
+
+    let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
+    h.run();
+    open_erc(&mut h);
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    assert!(h.query_by_label(NOTICE).is_none(), "16 waived placements fit within the detail limit");
+
+    let rev = h.state().session.revision();
+    h.state_mut().run(
+        net_labels::ADD,
+        &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":15 * 4 * GRID_NM,"y_nm":0,"expected_revision":rev}),
+    );
+    let rev = h.state().session.revision();
+    h.state_mut().run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected placements","expected_revision":rev}));
+    assert!(h.state().message.is_none(), "{:?}", h.state().message);
+    h.run();
+    click(&mut h, "Run again");
+    h.run();
+    let (report, _) = h.state().session.erc_report().unwrap();
+    assert_eq!(report.label_names().unwrap().total_findings, 0);
+    assert_eq!(report.waived.len(), 1);
+    let waivers::Finding::LabelNames(waived) = &report.waived[0].finding else { panic!("expected waived label finding") };
+    assert_eq!((waived.names[0].placements.len(), waived.names[0].total_placements), (16, 17));
+    h.get_by_label("Waived: 1 · Stale waivers: 0");
+    h.get_by_label(NOTICE);
+}
+
 /// The ERC dialog resolves component references via a single index pass and caches the built rows
 /// for the current report snapshot: steady-state frames do not rebuild rows, edits drop the cache,
 /// and Run again rebuilds it once for the new report.

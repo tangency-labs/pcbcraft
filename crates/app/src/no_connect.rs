@@ -736,11 +736,16 @@ impl PcbApp {
                             ui.label(format!("Showing {} of {} pin conflicts.", conflicts.findings.len(), conflicts.total_findings));
                         }
                     }
-                    if let Some(labels) = ran.label_names().filter(|report| report.total_findings > 0) {
+                    let labels = ran.label_names();
+                    if let Some(labels) = labels.filter(|report| report.total_findings > 0) {
                         ui.label(format!("{}: {}", erc::LABEL_NAMES.title, labels.total_findings));
-                        if labels.truncated {
-                            ui.label("Some label findings, names or placements are omitted.");
-                        }
+                    }
+                    let omitted = |finding: &label_names::Finding| {
+                        finding.names.len() < finding.total_names || finding.names.iter().any(|u| u.placements.len() < u.total_placements)
+                    };
+                    let waived_omitted = ran.waived.iter().any(|w| matches!(&w.finding, Finding::LabelNames(finding) if omitted(finding)));
+                    if labels.is_some_and(|report| report.truncated || report.findings.iter().any(omitted)) || waived_omitted {
+                        ui.label("Some label findings, names or placements are omitted.");
                     }
                     let not_checked = ratings.map_or(0, |report| report.total_not_checked);
                     if let Some(ratings) = ratings {
