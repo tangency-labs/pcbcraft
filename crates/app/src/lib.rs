@@ -3140,9 +3140,12 @@ impl PcbApp {
                         self.views.active.schematic.wire_draft.finish_requested = true;
                     }
                     let editing = std::mem::take(&mut self.views.active.schematic.edit_requested);
-                    if editing && input_enabled && self.views.active.schematic.tool.is_none() && self.views.active.filters.symbols {
+                    if editing && input_enabled && self.views.active.schematic.tool.is_none() {
+                        // The field or symbol under the pointer goes first, then the one selected
+                        // symbol, hierarchical label or sheet.
+                        let filters = self.views.active.filters;
                         let rect = ui.available_rect_before_wrap();
-                        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| rect.contains(*p));
+                        let pointer = ui.input(|i| i.pointer.hover_pos()).filter(|p| filters.symbols && rect.contains(*p));
                         let field = pointer.and_then(|p| {
                             snapshot
                                 .as_deref()
@@ -3156,9 +3159,13 @@ impl PcbApp {
                                     snapshot.as_deref().and_then(|project| schematic_canvas::symbol_at(project, &self.views.active.camera, rect, p))
                                 })
                                 .map(|(symbol, _)| symbol.id());
-                            if let Some(symbol) = hovered.or_else(|| self.views.active.schematic.selection.single_symbol().map(str::to_owned)) {
+                            let selection = &self.views.active.schematic.selection;
+                            let lone = hierarchy::lone_item(selection).filter(|(kind, _)| kind.allowed(filters));
+                            if let Some(symbol) = hovered.or_else(|| selection.single_symbol().filter(|_| filters.symbols).map(str::to_owned)) {
                                 self.select(Selection::one_symbol(symbol));
                                 self.edit_selected(SymbolAction::EditFields);
+                            } else if let (Some((kind, id)), Some(source)) = (lone, source) {
+                                self.hierarchy_action(source, kind, id, hierarchy::Action::Edit);
                             }
                         }
                     }
@@ -4261,12 +4268,7 @@ impl PcbApp {
                     self.views.active.schematic.mirror_requested = Some(pcbcraft_engine::schematic::MirrorAxis::Vertical);
                 }
             }
-            // The canvas opens the editor of a label or sheet selected on its own.
-            if !hierarchy_hovered
-                && self.views.active.schematic.tool.is_none()
-                && hierarchy::lone_item(&self.views.active.schematic.selection).is_none()
-                && self.keymap.consume(ctx, keymap::SCHEMATIC_EDIT)
-            {
+            if !hierarchy_hovered && self.views.active.schematic.tool.is_none() && self.keymap.consume(ctx, keymap::SCHEMATIC_EDIT) {
                 self.views.active.schematic.edit_requested = true;
             }
             // Shift+N first: an unshifted pattern also matches a shifted key.
