@@ -365,7 +365,7 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             if !part.covers_box(*bounds).map_err(|e| e.to_string())? && contacts_pad(&part, pad, *bounds)? {
                 let outside = pad.boolean(&part, Operation::Difference).map_err(|e| e.to_string())?;
                 if !outside.is_empty() {
-                    let outside_bounds = outside.bounds_nm().map_err(|e| e.to_string())?;
+                    let outside_bounds = outside.bounds_nm().ok_or("Cannot compute bounds for external pad copper")?;
                     external_pads.push(ExternalPad { pad: pad.clone(), pad_bounds: *bounds, outside, outside_bounds });
                 }
             }
@@ -391,7 +391,7 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             let pour_outside_pads = if pour_outside.is_empty() {
                 None
             } else {
-                let bounds = pour_outside.bounds_nm().map_err(|e| e.to_string())?;
+                let bounds = pour_outside.bounds_nm().ok_or("Cannot compute bounds for pour copper outside external pads")?;
                 Some((pour_outside, bounds))
             };
             let mut inputs = Vec::with_capacity(1 + external_pads.len());
