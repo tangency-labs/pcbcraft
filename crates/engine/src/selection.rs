@@ -396,7 +396,9 @@ impl Selection {
             return Ok(project.clone());
         }
         let base = if disconnect { project.detached_selection(self, revision)? } else { project.clone() };
-        let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
+        let moved = self.moved(&base, delta)?;
+        // Labels that only touch the moved pins come along, before wires settle around fixed ones.
+        let moved = if disconnect { moved } else { moved.carried_labels(&base) }.kept_anchor_routes(&base)?;
         if !disconnect {
             self.check_selected_label_contacts(&base, &moved)?;
         }

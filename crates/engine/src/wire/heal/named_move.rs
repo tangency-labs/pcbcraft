@@ -167,7 +167,8 @@ impl Edit {
 
 impl Edit {
     /// Join each pin that left a label's point since `before` to that label by a wire, as a
-    /// moved label is joined to the pins it leaves. Covers net labels that make contact and
+    /// moved label is joined to the pins it leaves. Labels that can travel with the part have
+    /// done so by then ([`Project::carried_labels`]). Covers net labels that make contact and
     /// hierarchical labels, when the label stayed put and nothing else connects the two now.
     /// The wire takes the shortest route clear of other nets and is marked touched. Such a wire
     /// goes away again when its pin comes back to the label.
@@ -253,6 +254,97 @@ impl Project {
             }
         }
         left
+    }
+
+    /// Take each label that `before` has on a part pin along when that part has only shifted since,
+    /// so a drag leaves labels where they were drawn on the part. A label stays when something
+    /// else holds it: a pin, sheet pin or other anchor there that did not move, or a wire through
+    /// its point that did not shift with the part as a whole, such as one that only follows the
+    /// pin. A label on a power pin stays too; that pin
+    /// keeps its contacts by wires. Labels that already moved with the edit are left alone.
+    pub(crate) fn carried_labels(&self, before: &Project) -> Self {
+        let key = |at: Point| (at.x_nm, at.y_nm);
+        let power: BTreeSet<_> = before.power_terminals().map(|(end, ..)| end).collect();
+        // Old point to new point, for every point that holds a label to carry.
+        let mut shifts: BTreeMap<(i64, i64), Point> = BTreeMap::new();
+        let mut labels: BTreeSet<WireEndpoint> = BTreeSet::new();
+        for [label, pin] in self.left_labels(before) {
+            let WireEndpoint::Terminal(terminal) = pin else { continue };
+            let shifted = before.terminal_symbol(terminal).zip(self.terminal_symbol(terminal));
+            if power.contains(&pin) || shifted.is_none_or(|(old, new)| (old.rotation, old.mirrored) != (new.rotation, new.mirrored)) {
+                continue;
+            }
+            if let (Some(from), Some(to)) = (before.terminal_position(terminal), self.terminal_position(terminal)) {
+                shifts.insert(key(from), to);
+                labels.insert(label);
+            }
+        }
+        if shifts.is_empty() {
+            return self.clone();
+        }
+        let [old_anchors, new_anchors] = [before, self].map(|project| project.hierarchy_endpoints().collect::<BTreeMap<_, _>>());
+        // Another pin of the shifted part may land on an old point; only what never moved holds.
+        let pins = before.symbols().iter().flat_map(|symbol| symbol.terminals().into_iter().zip(symbol.pins()));
+        let pins = pins.filter(|(pin, at)| shifts.contains_key(&key(*at)) && self.terminal_position(*pin) == Some(*at)).map(|(_, at)| at);
+        let pins: Vec<_> = pins.collect();
+        let others = old_anchors.iter().filter(|(end, at)| !labels.contains(end) && new_anchors.get(end) == Some(at)).map(|(_, at)| *at);
+        for held in pins.into_iter().chain(others) {
+            shifts.remove(&key(held));
+        }
+        let position = |project: &Project, anchors: &BTreeMap<WireEndpoint, Point>, end: WireEndpoint| match end {
+            WireEndpoint::Terminal(_) | WireEndpoint::Junction(_) => project.endpoint_position(end),
+            _ => anchors.get(&end).copied(),
+        };
+        for wire in before.wires() {
+            let [Some(from), Some(to)] = wire.endpoints().map(|end| position(before, &old_anchors, end)) else { continue };
+            let (low, high) = super::super::route_bounds(wire, from, to);
+            let near: Vec<_> = shifts
+                .range((low.x_nm, i64::MIN)..=(high.x_nm, i64::MAX))
+                .filter(|((_, y), _)| (low.y_nm..=high.y_nm).contains(y))
+                .map(|(&(x_nm, y_nm), &to)| (Point { x_nm, y_nm }, to))
+                .collect();
+            if near.is_empty() {
+                continue;
+            }
+            let path = super::super::wire_path(wire, from, to);
+            let now = self.wires().binary_search_by_key(&wire.ordinal(), |wire| wire.ordinal()).ok().map(|index| &self.wires()[index]);
+            // An end on the label itself goes wherever the label does.
+            let end_at = |end: WireEndpoint| match position(self, &new_anchors, end) {
+                Some(at) if labels.contains(&end) => Some(shifts.get(&key(at)).copied().unwrap_or(at)),
+                at => at,
+            };
+            let now = now.and_then(|wire| {
+                let [Some(from), Some(to)] = wire.endpoints().map(end_at) else { return None };
+                Some(([from, to], super::super::wire_path(wire, from, to)))
+            });
+            let offset = |a: Point, b: Point| (b.x_nm - a.x_nm, b.y_nm - a.y_nm);
+            for (old, new) in near {
+                let shifted = now.as_ref().is_some_and(|(ends, now)| {
+                    [offset(from, ends[0]), offset(to, ends[1])] == [offset(old, new); 2] && super::super::path_contains_point(now, new)
+                });
+                if super::super::path_contains_point(&path, old) && !shifted {
+                    shifts.remove(&key(old));
+                }
+            }
+        }
+        if shifts.is_empty() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        let sheet = next.sheet_mut();
+        for label in Arc::make_mut(&mut sheet.net_labels).iter_mut().filter(|label| labels.contains(&WireEndpoint::NetLabel(label.id))) {
+            if let Some(to) = shifts.get(&key(label.at)) {
+                label.at = *to;
+            }
+        }
+        for label in Arc::make_mut(&mut sheet.labels).iter_mut().filter(|label| labels.contains(&WireEndpoint::Label(label.id))) {
+            if let Some(to) = shifts.get(&key(label.at)) {
+                label.at = *to;
+            }
+        }
+        sheet.connectivity = Arc::default();
+        next.named_graph = Arc::default();
+        next
     }
 
     /// Keep pins that moved since `before` joined to the unselected labels at their old points;
