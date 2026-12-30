@@ -1069,3 +1069,29 @@ fn adequate_filled_pour_bridge_passes() {
     assert_eq!(row["pour_necks"], 0);
     assert_eq!(report["findings"], json!([]));
 }
+
+/// A solid pour that only overlaps a same-net pad at a narrow corner forms a diagonal throat
+/// narrower than the requirement and must report a `pour_neck` (never `ok`), whereas a broad
+/// shallow edge overlap whose join width exceeds the requirement must pass with no finding.
+#[test]
+fn partial_pad_to_pour_overlap_checks_actual_join_width() {
+    use pcbcraft_geometry::planar::Regions;
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let pour = rect(0, 0, 4_000_000, 4_000_000);
+    let required_nm = 300_387;
+
+    // Corner overlap: [0, 180_000]^2 has a diagonal throat of sqrt(2) * 180_000 ≈ 254_558 nm.
+    let corner_pad = rect(-820_000, -820_000, 180_000, 180_000);
+    let corner_bounds = corner_pad.bounds_nm().unwrap();
+    let (actual, location) = super::pour_neck(&pour, required_nm, &[(corner_pad, corner_bounds)]).unwrap().expect("narrow corner overlap must be flagged");
+    assert!((254_556..=254_562).contains(&actual), "expected ~254_558 nm diagonal throat, got {actual}");
+    assert_eq!(pour.contains([location.x_nm, location.y_nm]).unwrap(), Some(true));
+
+    // Wide flat join: 50_000 nm overlap along a 1_000_000 nm edge exceeds required_nm.
+    let flat_pad = rect(-950_000, 1_500_000, 50_000, 2_500_000);
+    let flat_bounds = flat_pad.bounds_nm().unwrap();
+    assert!(
+        super::pour_neck(&pour, required_nm, &[(flat_pad, flat_bounds)]).unwrap().is_none(),
+        "broad 1 mm flat join must not produce a spurious pour_neck"
+    );
+}

@@ -266,12 +266,20 @@ fn pad_throat_location(part: &Regions, last_ok: &Regions, pad: &Regions) -> Opti
 }
 
 /// Detect whether a filled pour island has a connecting throat, whole-island width, or
-/// same-net pad connection (such as a thermal spoke) narrower than `required_nm`.
+/// same-net pad connection (such as a thermal spoke or partial corner overlap) narrower
+/// than `required_nm`.
+///
+/// Contacting same-net pads are united with the island before erosion so the combined
+/// copper geometry measures actual transverse throats (catching diagonal corner junctions
+/// without mistaking shallow broad overlaps for narrow necks). External pads that extend
+/// outside the pour are also tracked for loss of contact in case a narrow pad and its
+/// connection vanish together. The concentric-ring shortcut applies only when no same-net
+/// pad contacts the island.
 ///
 /// A split can be temporary: the smaller lobe can disappear before the requested erosion.
 /// Probe opposing-boundary contacts in order, then the largest radius strictly below the
 /// requirement. Only refine the first detected event (region split/collapse or loss of
-/// contact with a same-net pad), never bisect across later lobe loss.
+/// contact with an external same-net pad), never bisect across later lobe loss.
 fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) -> Result<Option<(i64, Point)>, String> {
     let check_radius = (required_nm - 1) / 2;
     if region.is_empty() {
@@ -282,7 +290,19 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
     }
     let mut narrowest: Option<(i64, Point)> = None;
     for part in region.islands() {
-        if let Some((width, point)) = annulus(&part) {
+        let mut part_pads = Vec::new();
+        let mut external_pads = Vec::new();
+        for (pad, bounds) in same_net_pads {
+            if contacts_pad(&part, pad, *bounds)? {
+                part_pads.push(pad.clone());
+                if !pad.boolean(&part, Operation::Difference).map_err(|e| e.to_string())?.is_empty() {
+                    external_pads.push((pad.clone(), *bounds));
+                }
+            }
+        }
+        if part_pads.is_empty()
+            && let Some((width, point)) = annulus(&part)
+        {
             if width <= 0 || part.contains([point.x_nm, point.y_nm]).map_err(|e| e.to_string())? != Some(true) {
                 return Err("Cannot locate the annular pour centerline".into());
             }
@@ -291,25 +311,31 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             }
             continue;
         }
-        let mut part_pads = Vec::new();
-        for (pad, bounds) in same_net_pads {
-            if contacts_pad(&part, pad, *bounds)? {
-                part_pads.push((pad.clone(), *bounds));
+        let combined = if part_pads.is_empty() {
+            part
+        } else {
+            let mut inputs = Vec::with_capacity(1 + part_pads.len());
+            inputs.push(part);
+            inputs.extend(part_pads);
+            let united = Regions::union_all(&inputs).map_err(|e| e.to_string())?;
+            if united.region_count() != 1 {
+                return Err("Cannot combine pour island with contacting pads".into());
             }
-        }
+            united
+        };
         let mut probes = BTreeSet::from([check_radius]);
-        if !part.is_convex() {
-            for radius in part.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
+        if !combined.is_convex() {
+            for radius in combined.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
                 // A zero-width contact can still be joined at kernel tolerance. Check just beyond it too.
                 probes.extend([radius, radius + 1]);
             }
         }
         let mut lo = 0;
-        let mut last_ok = part.clone();
+        let mut last_ok = combined.clone();
         let mut event = None;
         for radius in probes {
-            let core = erode(&part, radius)?;
-            let lost_pad = if core.region_count() == 1 { disconnected_pad(&core, &part_pads)? } else { None };
+            let core = erode(&combined, radius)?;
+            let lost_pad = if core.region_count() == 1 { disconnected_pad(&core, &external_pads)? } else { None };
             if core.region_count() != 1 || lost_pad.is_some() {
                 event = Some((radius, core, lost_pad));
                 break;
@@ -323,8 +349,8 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
                 break;
             }
             let mid = lo + (hi - lo) / 2;
-            let eroded = erode(&part, mid)?;
-            let mid_lost_pad = if eroded.region_count() == 1 { disconnected_pad(&eroded, &part_pads)? } else { None };
+            let eroded = erode(&combined, mid)?;
+            let mid_lost_pad = if eroded.region_count() == 1 { disconnected_pad(&eroded, &external_pads)? } else { None };
             if eroded.region_count() == 1 && mid_lost_pad.is_none() {
                 lo = mid;
                 last_ok = eroded;
@@ -336,9 +362,9 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
         }
         let actual_width_nm = (2 * hi).clamp(1, required_nm - 1);
         let location = if let Some(pad_index) = lost_pad {
-            pad_throat_location(&part, &last_ok, &part_pads[pad_index].0)
+            pad_throat_location(&combined, &last_ok, &external_pads[pad_index].0)
         } else {
-            throat_location(&part, &last_ok, &first_split)
+            throat_location(&combined, &last_ok, &first_split)
         }
         .ok_or("Cannot locate the pour bottleneck")?;
         if narrowest.is_none_or(|(best_width, _)| actual_width_nm < best_width) {
