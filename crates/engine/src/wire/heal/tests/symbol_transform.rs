@@ -1,5 +1,6 @@
 //! Moving and rotating share one candidate and transaction, including deliberate disconnection.
 use super::*;
+use crate::{MIRROR_ITEMS, ROTATE_SYMBOL};
 
 /// Build two original pin-to-free-end routes through the public command path.
 fn wired_symbol() -> Session {
@@ -105,4 +106,92 @@ fn posed_marker_policy_tracks_cleanup_contacts() {
         assert!(edit.merge(a, b).unwrap_err().to_string().contains("no-connect"));
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
     }
+}
+
+/// A resistor with a local net label `SIG` exactly on its first pin, and a wire from that pin to
+/// a free end when `wired`.
+fn labelled_symbol(wired: bool) -> Session {
+    let mut s = session();
+    run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":0,"y_nm":0}));
+    let symbol = s.project().unwrap().symbols()[0].clone();
+    let (pin, at) = (symbol.terminals()[0], symbol.pins()[0]);
+    if wired {
+        run(&mut s, DRAW_WIRE, json!({"from":pin.inspect(),"to":p(-20, 0),"bends":[]}));
+    }
+    run(&mut s, crate::net_labels::ADD, json!({"name":"SIG","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    s
+}
+
+/// Whether the net label `name` is on the net of the first symbol's pin `pin`.
+fn labelled(project: &Project, name: &str, pin: usize) -> bool {
+    let nets = project.connectivity();
+    let label = project.net_labels().iter().find(|label| label.name == name).unwrap();
+    let net = nets.net_index_for_endpoint(WireEndpoint::NetLabel(label.id));
+    net.is_some() && net == nets.net_index_for(project.symbols()[0].terminals()[pin])
+}
+
+/// A part whose pin sits on an unselected label keeps that contact through every connected
+/// edit, with or without a wire on the pin; undo restores the sheet and M still leaves the label.
+#[test]
+fn a_moved_pin_stays_joined_to_a_label_left_at_its_old_point() {
+    for wired in [false, true] {
+        for auto_heal in [false, true] {
+            let edits = |id: &str, other: &str| {
+                let items = json!({"symbols":[id]});
+                [
+                    (MOVE_SYMBOL, json!({"symbol":id,"x_nm":p(3, 10).x_nm,"y_nm":p(3, 10).y_nm,"auto_heal":auto_heal})),
+                    (MOVE_ITEMS, json!({"items":items,"dx_nm":p(0, 10).x_nm,"dy_nm":p(0, 10).y_nm,"auto_heal":auto_heal})),
+                    (ROTATE_SYMBOL, json!({"symbol":id})),
+                    (MIRROR_ITEMS, json!({"items":{"symbols":[id, other]},"axis":"vertical"})),
+                ]
+            };
+            for index in 0..edits("", "").len() {
+                let mut s = labelled_symbol(wired);
+                run(&mut s, PLACE_SYMBOL, json!({"definition":"resistor","x_nm":p(30, 10).x_nm,"y_nm":p(30, 10).y_nm}));
+                let before = s.snapshot().unwrap();
+                let label = before.net_labels()[0].clone();
+                let (command, params) = edits(&before.symbols()[0].id(), &before.symbols()[1].id())[index].clone();
+                run(&mut s, command, params);
+                let after = s.snapshot().unwrap();
+                let case = format!("{command} wired {wired} heal {auto_heal}");
+                assert_eq!(after.net_labels()[0], label, "{case}");
+                assert!(labelled(&before, "SIG", 0) && labelled(&after, "SIG", 0), "{case}");
+                assert_eq!(after.connectivity().nets.len(), before.connectivity().nets.len(), "{case}");
+                assert_ne!(before.symbols()[0].pins(), after.symbols()[0].pins(), "{case}");
+                let saved = persistence::encode_documents(after.clone()).unwrap();
+                assert_eq!(persistence::encode_documents(persistence::decode_documents(&saved).unwrap()).unwrap(), saved, "{case}");
+                s.apply("edit.undo", &Value::Null).unwrap();
+                crate::assert_same_content(&before, &s.snapshot().unwrap());
+            }
+            let mut s = labelled_symbol(wired);
+            let id = s.project().unwrap().symbols()[0].id();
+            run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":[id]},"dx_nm":0,"dy_nm":p(0, 10).y_nm,"disconnect":true}));
+            let p = s.project().unwrap();
+            let nets = p.connectivity();
+            assert_eq!(nets.net_index_for(p.symbols()[0].terminals()[0]), None);
+            assert_eq!(p.wires().len(), usize::from(wired));
+        }
+    }
+}
+
+/// Moving the part back puts the pin on the label again, and two labelled pins keep their own
+/// nets through a turn.
+#[test]
+fn a_label_wire_goes_away_on_return_and_two_labels_stay_apart() {
+    let mut s = labelled_symbol(false);
+    let before = s.snapshot().unwrap();
+    let id = before.symbols()[0].id();
+    for (dy, wires) in [(10, 1), (-10, 0)] {
+        run(&mut s, MOVE_ITEMS, json!({"items":{"symbols":[id]},"dx_nm":0,"dy_nm":p(0, dy).y_nm}));
+        let p = s.project().unwrap();
+        assert!(labelled(p, "SIG", 0));
+        assert_eq!(p.wires().len(), wires);
+    }
+    let at = before.symbols()[0].pins()[1];
+    run(&mut s, crate::net_labels::ADD, json!({"name":"OTHER","style":"local","x_nm":at.x_nm,"y_nm":at.y_nm}));
+    run(&mut s, ROTATE_SYMBOL, json!({"symbol":id}));
+    let turned = s.project().unwrap();
+    assert!(labelled(turned, "SIG", 0) && labelled(turned, "OTHER", 1));
+    assert!(!labelled(turned, "SIG", 1) && !labelled(turned, "OTHER", 0));
+    assert_eq!(turned.wires().len(), 2);
 }

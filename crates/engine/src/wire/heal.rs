@@ -1611,6 +1611,7 @@ impl Project {
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
         edit.project = edit.project.kept_anchor_routes(self)?;
+        edit.keep_label_contacts(self)?;
         // Only a new orientation can swap pins along their wires, so a plain drag skips this pass.
         // It runs before healing, which would merge collinear runs and hide the overlap.
         if turned {

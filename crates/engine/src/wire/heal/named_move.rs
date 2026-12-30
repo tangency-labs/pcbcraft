@@ -165,7 +165,104 @@ impl Edit {
     }
 }
 
+impl Edit {
+    /// Join each pin that left a label's point since `before` to that label by a wire, as a
+    /// moved label is joined to the pins it leaves. Covers net labels that make contact and
+    /// hierarchical labels, when the label stayed put and nothing else connects the two now.
+    /// The wire takes the shortest route clear of other nets and is marked touched. Such a wire
+    /// goes away again when its pin comes back to the label.
+    ///
+    /// # Errors
+    /// Fails when no clear route exists, a no-connect mark forbids the wire, or a wire or ID
+    /// limit is reached.
+    pub(super) fn keep_label_contacts(&mut self, before: &Project) -> Result<(), CommandError> {
+        self.drop_returned_label_wires(before);
+        let contacts = self.project.left_labels(before);
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        self.attachments = self.project.wire_attachment_policy();
+        for [label, pin] in contacts {
+            self.project.sheet_mut().connectivity = Arc::default();
+            self.project.named_graph = Arc::default();
+            let nets = self.project.connectivity();
+            if nets.net_index_for_endpoint(label).is_some_and(|net| nets.net_index_for_endpoint(pin) == Some(net)) {
+                continue;
+            }
+            let [Some(from), Some(to)] = [label, pin].map(|end| self.project.endpoint_position(end)) else { continue };
+            let bends = self.project.end_route([label, pin])?;
+            let path = super::super::wire_path(&Wire { ordinal: 0, endpoints: [label, pin], bends, locked: false }, from, to);
+            self.draw([label, pin], &path)?;
+        }
+        self.project.sheet_mut().connectivity = Arc::default();
+        self.project.named_graph = Arc::default();
+        Ok(())
+    }
+
+    /// Remove each unlocked wire that directly joins a label and a part pin which this edit
+    /// brought to one point: the contact there already connects them, and the wire would stay as
+    /// an invisible one. A wire that another label or power pin touched along its earlier route
+    /// is kept.
+    fn drop_returned_label_wires(&mut self, before: &Project) {
+        let project = &self.project;
+        let returned = |wire: &&Wire| {
+            let (label, pin) = match wire.endpoints() {
+                [label @ (WireEndpoint::Label(_) | WireEndpoint::NetLabel(_)), pin @ WireEndpoint::Terminal(_)]
+                | [pin @ WireEndpoint::Terminal(_), label @ (WireEndpoint::Label(_) | WireEndpoint::NetLabel(_))] => (label, pin),
+                _ => return false,
+            };
+            let at = project.endpoint_position(pin);
+            // Label positions are looked up one by one, so only for pins that moved.
+            if wire.locked || at.is_none() || before.endpoint_position(pin) == at || project.endpoint_position(label) != at {
+                return false;
+            }
+            let Some(old) = before.wires().iter().find(|old| old.ordinal() == wire.ordinal()) else { return false };
+            let path = before.wire_path(old);
+            !before.wire_markers().any(|(end, _, at, _)| end != label && end != pin && super::super::path_contains_point(&path, at))
+        };
+        let drop: BTreeSet<u64> = project.wires().iter().filter(returned).map(|wire| wire.ordinal()).collect();
+        if !drop.is_empty() {
+            Arc::make_mut(&mut self.project.sheet_mut().wires).retain(|wire| !drop.contains(&wire.ordinal()));
+            self.touched.extend(drop);
+        }
+    }
+}
+
 impl Project {
+    /// Pairs of a label that stayed where `before` has it and a part pin that was at its point
+    /// there and is elsewhere now, in symbol and pin order.
+    fn left_labels(&self, before: &Project) -> Vec<[WireEndpoint; 2]> {
+        let stayed: BTreeSet<_> = self.wire_markers().map(|(end, _, at, _)| (end, at.x_nm, at.y_nm)).collect();
+        let mut labels: BTreeMap<(i64, i64), Vec<WireEndpoint>> = BTreeMap::new();
+        for (end, _, at, _) in before.wire_markers() {
+            if !matches!(end, WireEndpoint::Terminal(_)) && stayed.contains(&(end, at.x_nm, at.y_nm)) {
+                labels.entry((at.x_nm, at.y_nm)).or_default().push(end);
+            }
+        }
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let mut left = Vec::new();
+        for symbol in before.symbols() {
+            for (pin, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
+                if let Some(here) = labels.get(&(at.x_nm, at.y_nm))
+                    && self.terminal_position(pin).is_some_and(|now| now != at)
+                {
+                    left.extend(here.iter().map(|label| [*label, WireEndpoint::Terminal(pin)]));
+                }
+            }
+        }
+        left
+    }
+
+    /// Keep pins that moved since `before` joined to the unselected labels at their old points;
+    /// see [`Edit::keep_label_contacts`]. Returns the candidate unchanged when no pin left one.
+    pub(crate) fn kept_label_contacts(&self, before: &Project, revision: u64) -> Result<Self, CommandError> {
+        let mut edit = Edit::new(self, revision);
+        edit.keep_label_contacts(before)?;
+        if edit.touched.is_empty() { Ok(self.clone()) } else { edit.finish(false) }
+    }
+
     /// Set a current-sheet pose while preserving naming-terminal contacts. Existing explicit
     /// routes keep their endpoints and authored bends; no automatic route cleanup is performed.
     /// A following wire that passed a fixed label or power pin keeps its old route to it, as in a
@@ -187,6 +284,7 @@ impl Project {
         let next = self
             .retained_symbol_poses(&[(index, to, rotation, mirrored)], revision, &BTreeSet::new())?
             .kept_anchor_routes(self)?
+            .kept_label_contacts(self, revision)?
             .linked_where_moved(self, &posed, revision, landing)?;
         let unchanged = BTreeSet::new();
         next.check_label_contacts(self, &[index], &unchanged, landing)?;

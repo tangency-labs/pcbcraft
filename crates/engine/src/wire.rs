@@ -338,10 +338,14 @@ impl Project {
     /// when no detour within the bound is clear, the connection is refused instead. Only pins
     /// and wires reaching into the box around both ends and every detour's bends are checked.
     pub(crate) fn pin_route(&self, terminals: [Terminal; 2]) -> Result<Option<Vec<Point>>, CommandError> {
-        let [Some(a), Some(b)] = terminals.map(|terminal| self.terminal_position(terminal)) else {
+        self.end_route(terminals.map(WireEndpoint::Terminal))
+    }
+
+    /// [`Self::pin_route`] between any two wire ends of this sheet, such as a label and a pin.
+    pub(crate) fn end_route(&self, ends: [WireEndpoint; 2]) -> Result<Option<Vec<Point>>, CommandError> {
+        let [Some(a), Some(b)] = ends.map(|end| self.endpoint_position(end)) else {
             return Err(CommandError::NotFound("terminal does not exist".into()));
         };
-        let ends = terminals.map(WireEndpoint::Terminal);
         let connectivity = crate::phase_timing::timed("connectivity", || self.connectivity());
         let own: BTreeSet<_> = ends.iter().filter_map(|end| connectivity.net_index_for_endpoint(*end)).collect();
         let foreign = |end: WireEndpoint| !ends.contains(&end) && connectivity.net_index_for_endpoint(end).is_none_or(|net| !own.contains(&net));

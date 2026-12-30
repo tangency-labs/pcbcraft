@@ -103,7 +103,7 @@ fn wire_contacts_and_moving_pins_rebuild_named_connectivity() {
     label(&mut s, sheet, b, "VCC", "global");
     let old = s.snapshot().unwrap();
     assert_eq!(old.connectivity().net_for(a).unwrap(), &[a, b]);
-    apply(&mut s, MOVE_SYMBOL, json!({"symbol":a.inspect()["symbol"],"x_nm":0,"y_nm":4*G}));
+    apply(&mut s, MOVE_SYMBOL, json!({"symbol":a.inspect()["symbol"],"x_nm":0,"y_nm":4*G,"disconnect":true}));
     assert!(s.project().unwrap().connectivity().net_for(a).is_none());
     assert_eq!(old.connectivity().net_for(a).unwrap(), &[a, b]);
     s.apply("edit.undo", &Value::Null).unwrap();

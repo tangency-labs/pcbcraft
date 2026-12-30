@@ -400,6 +400,7 @@ impl Selection {
         if !disconnect {
             self.check_selected_label_contacts(&base, &moved)?;
         }
+        let moved = if disconnect { moved } else { moved.kept_label_contacts(&base, revision)? };
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
         next.check_followed_wires(project, &self.wires, healing.landing)?;
@@ -683,6 +684,7 @@ impl Selection {
         }
         // Unselected wires that follow the reflected pins keep the fixed labels they passed.
         let next = next.kept_anchor_routes_except(project, &self.wires)?;
+        let next = next.kept_label_contacts(project, revision)?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the reflected symbols, so their pins land against the original sheet.
         let reflected = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
