@@ -156,15 +156,6 @@ impl Fingerprint {
         }
     }
 
-    /// Remove one finding's digest when deduplicating a board-level finding across worker buffers.
-    fn sub(&mut self, violation: &Violation) {
-        use sha2::{Digest, Sha256};
-        let digest = Sha256::digest(serde_json::to_vec(violation).unwrap_or_default());
-        for (lane, chunk) in self.0.iter_mut().zip(digest.as_chunks::<8>().0) {
-            *lane = lane.wrapping_sub(u64::from_be_bytes(*chunk));
-        }
-    }
-
     /// Read 32 lowercase hex digits, as [`Self`] serializes; anything else is `None`.
     pub fn parse(text: &str) -> Option<Self> {
         if text.len() != 32 || !text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
@@ -578,30 +569,21 @@ impl Findings {
             }
         }
     }
+
     /// Merge a worker-local bounded findings buffer into this one, preserving exact totals,
     /// per-kind counts, fingerprint and the canonical retained page.
-    fn merge(&mut self, mut other: Self) {
-        // Board-level outline findings stay reported once across buffers, as `push` keeps them.
-        let repeated: std::collections::BTreeSet<_> = other.ambiguous_outlines.intersection(&self.ambiguous_outlines).cloned().collect();
-        if let Some(count) = other.counts.get_mut(&Kind::AmbiguousOutline) {
-            *count -= repeated.len();
-            if *count == 0 {
-                other.counts.remove(&Kind::AmbiguousOutline);
-            }
-        }
+    ///
+    /// Board-level outline findings (`NoOutline`, `AmbiguousOutline`) are emitted serially before
+    /// parallel chunking, and cursor-mode pages stay serial, so worker buffers never carry them.
+    fn merge(&mut self, other: Self) {
+        debug_assert!(!other.counts.contains_key(&Kind::NoOutline));
+        debug_assert!(!other.counts.contains_key(&Kind::AmbiguousOutline) && other.ambiguous_outlines.is_empty());
+        debug_assert!(other.page.after.is_none() && other.before == 0 && !other.stale_compact);
         self.fingerprint.merge(other.fingerprint);
         let retained = self.page.retained();
         // Chunks arrive in discovery order, but their retained keys are already sorted
         // and may have gaps. Rebase the original ordinal so `next` matches serial replay.
         for (mut key, violation) in other.listed {
-            if violation.kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
-                self.fingerprint.sub(&violation);
-                continue;
-            }
-            if violation.kind == Kind::AmbiguousOutline && repeated.contains(&violation.items) {
-                self.fingerprint.sub(&violation);
-                continue;
-            }
             key.4 += self.total;
             if self.listed.len() < retained || self.listed.last_key_value().is_some_and(|(last, _)| key < *last) {
                 self.listed.insert(key, violation);
@@ -611,12 +593,8 @@ impl Findings {
             }
         }
         for (kind, count) in other.counts {
-            if kind == Kind::NoOutline && self.counts.contains_key(&Kind::NoOutline) {
-                continue;
-            }
             *self.counts.entry(kind).or_default() += count;
         }
-        self.ambiguous_outlines.append(&mut other.ambiguous_outlines);
         self.total = self.counts.values().sum();
     }
 

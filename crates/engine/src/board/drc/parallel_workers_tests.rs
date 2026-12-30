@@ -350,3 +350,49 @@ fn parallel_drc_matching_groups_respect_worker_ceiling() {
     assert_eq!(requests_4, vec![4, 4], "4-worker DRC must pass workers=4 to both geometry builds");
     assert_eq!(serde_json::to_string(&report_4).unwrap(), serde_json::to_string(&report_1).unwrap());
 }
+
+/// Merging worker-local `Findings` buffers must preserve exact counts, totals, canonical retained
+/// pages and pre-metadata fingerprints identically to serial `Findings::push`, including under
+/// page eviction.
+#[test]
+fn findings_merge_matches_serial_push_and_fingerprint_under_eviction() {
+    let page = Page { offset: 0, after: None, limit: 2, fingerprint: None };
+    let make = |origin: Origin, x_nm: i64, item: &str| Violation {
+        origin,
+        kind: Kind::Clearance,
+        message: format!("gap at {x_nm}"),
+        at: Point { x_nm, y_nm: 0 },
+        items: vec![item.into()],
+        clearance: None,
+        nets: Vec::new(),
+        measure: Some(Measure { value: 100_000, limit: 200_000, gap_limit: None, layer: None, crosses: false }),
+    };
+    let batch_a = [make(Origin::Standard, 400, "a0"), make(Origin::Class, 200, "a1"), make(Origin::Pad, 300, "a2")];
+    let batch_b = [make(Origin::Pad, 100, "b0"), make(Origin::Standard, 250, "b1"), make(Origin::Class, 50, "b2")];
+
+    let mut serial = Findings::new(page.clone());
+    for violation in batch_a.iter().chain(&batch_b).cloned() {
+        serial.push(violation);
+    }
+
+    let mut merged = Findings::new(page.clone());
+    for violation in batch_a {
+        merged.push(violation);
+    }
+    let mut worker = Findings::new(page);
+    for violation in batch_b {
+        worker.push(violation);
+    }
+    merged.merge(worker);
+
+    assert_eq!(merged.total, serial.total);
+    assert_eq!(merged.counts, serial.counts);
+    assert_eq!(merged.fingerprint, serial.fingerprint);
+    assert_eq!(merged.listed, serial.listed);
+
+    let mut standard = Fingerprint::default();
+    standard.add(&make(Origin::Standard, 400, "a0"));
+    let mut class_origin = Fingerprint::default();
+    class_origin.add(&make(Origin::Class, 400, "a0"));
+    assert_eq!(standard, class_origin);
+}

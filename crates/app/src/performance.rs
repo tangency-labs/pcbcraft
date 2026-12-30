@@ -754,7 +754,7 @@ mod tests {
         }
         assert_eq!(row("routing_input")["samples"], 12, "six route pointer moves per iteration");
         let unmeasured: Vec<_> = report["unmeasured"].as_array().unwrap().iter().map(|item| item.as_str().unwrap()).collect();
-        for prefix in ["memory", "window routing input", "valid visible preview"] {
+        for prefix in ["memory", "multi-core speedup of DRC, pour fill and connectivity", "window routing input", "valid visible preview"] {
             assert!(unmeasured.iter().any(|item| item.starts_with(prefix)), "{prefix} missing from {unmeasured:?}");
         }
     }
