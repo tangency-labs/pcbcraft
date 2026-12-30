@@ -36,6 +36,8 @@ fn routed(thickness: bool) -> (Session, Uuid, Uuid) {
     (session, net, layer)
 }
 
+/// Set every copper stratum to a 35 µm nominal finished thickness and initialize
+/// `layer_groups` to an empty array when absent before applying the board setup.
 fn set_thickness(session: &mut Session) {
     let board = view(session).target.board;
     let mut setup = serde_json::to_value(session.project().unwrap().board.setup.as_ref().unwrap()).unwrap();
@@ -939,7 +941,7 @@ fn narrow_bridge_is_found_before_the_smaller_lobe_disappears() {
     let fill = view(&session).completed_zone_fill().unwrap().1;
     let region = &fill.zones[0].islands[0].region;
     assert_eq!(super::erode(region, 249_999).unwrap().region_count(), 1);
-    let (width, point) = super::pour_neck(region, 500_000).unwrap().unwrap();
+    let (width, point) = super::pour_neck(region, 500_000, &[]).unwrap().unwrap();
     assert!((99_998..=100_002).contains(&width));
     assert!((-17_000_000..=-16_000_000).contains(&point.x_nm));
     assert!((-18_550_000..=-18_450_000).contains(&point.y_nm));
@@ -949,15 +951,90 @@ fn narrow_bridge_is_found_before_the_smaller_lobe_disappears() {
     assert_eq!(pour["detail"]["location"], json!(point));
 }
 
+/// A collapsing concentric ring reports a location on its copper rather than in the hole,
+/// for both origin-centered and translated rings, and passes when its width equals the requirement.
 #[test]
 fn collapsed_ring_location_is_on_copper_not_in_the_hole() {
     for center in [[0, 0], [-7_000_000, 3_000_000]] {
         let ring = pcbcraft_geometry::planar::Regions::circular_ring(center, 1_000_000.0, 50_000.0).unwrap();
-        let (width, point) = super::pour_neck(&ring, 500_000).unwrap().unwrap();
+        let (width, point) = super::pour_neck(&ring, 500_000, &[]).unwrap().unwrap();
         assert_eq!(width, 100_000);
         assert_eq!(ring.contains([point.x_nm, point.y_nm]).unwrap(), Some(true));
-        assert!(super::pour_neck(&ring, width).unwrap().is_none());
+        assert!(super::pour_neck(&ring, width, &[]).unwrap().is_none());
     }
+}
+
+/// A thermal-relief pour whose spokes are narrower than the required width must report a
+/// `pour_neck` finding instead of passing as `ok` when erosion removes the spokes without
+/// splitting the surrounding pour. When the spokes are at least as wide as required, it passes.
+#[test]
+fn narrow_thermal_spoke_to_same_net_pad_is_a_pour_neck_not_ok() {
+    let mut session = routed_fixture();
+    set_thickness(&mut session);
+    add_outline(&mut session);
+    let board = view(&session).target.board;
+    let layer = copper_layers(&session)[0];
+    let pad = routed_pad(&session);
+    let net = net_of(&session, pad.net_membership.unwrap());
+    let target = net_target(&session, net);
+    set_intent(&mut session, target, inputs("1", "10"));
+    let need = required(&session, layer, "1");
+    assert!(need > 200_000, "1 A needs more than a 0.2 mm thermal spoke, got {need} nm");
+    assert!(pad_min(&session, layer) >= need, "pad land itself should be wide enough");
+
+    // Add a thermal-relief pour surrounding the pad with 0.2 mm spokes (narrower than `need`).
+    let points = [[-10_000_000, -10_000_000], [10_000_000, -10_000_000], [10_000_000, 10_000_000], [-10_000_000, 10_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    let narrow_options = crate::board::zones::Options {
+        connection: crate::board::zones::Connection::Thermal,
+        spoke_width_nm: 200_000,
+        thermal_gap_nm: 300_000,
+        min_width_nm: 0,
+        remove_unconnected_islands: false,
+        ..Default::default()
+    };
+    session
+        .apply(
+            crate::board::zones::ADD_ZONE,
+            &json!({"layer":layer,"net":net,"points":points,"options":narrow_options,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let zone_id = view(&session).zones().last().unwrap().id;
+    let refilled = session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+
+    let narrow_report = necks(&mut session);
+    let narrow_row = row(&narrow_report, net);
+    assert_eq!(narrow_row["status"], "necks");
+    assert_eq!(narrow_row["zones_checked"], 1);
+    assert_eq!(narrow_row["zones_unchecked"], 0);
+    assert_eq!(narrow_row["pour_necks"], 1);
+    let findings = narrow_report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1);
+    assert_eq!(findings[0]["kind"], "pour_neck");
+    assert_eq!(findings[0]["detail"]["zone"], json!(zone_id));
+    assert_eq!(findings[0]["detail"]["required_width_nm"], need);
+    let actual = findings[0]["detail"]["actual_width_nm"].as_i64().unwrap();
+    assert!((199_998..=200_002).contains(&actual), "expected ~200_000 nm spoke width, got {actual}");
+
+    // Widening the thermal spokes above `need` lets the same pour pass cleanly.
+    let wide_options = crate::board::zones::Options { spoke_width_nm: need + 200_000, ..narrow_options };
+    session
+        .apply(
+            crate::board::zones::SET_ZONE,
+            &json!({"zone":zone_id,"layer":layer,"net":net,"points":points,"options":wide_options,"expected_revision":session.revision()}),
+        )
+        .unwrap();
+    let refilled = session.execute(crate::board::fill::REFILL_ZONES, &json!({"board":board})).unwrap();
+    assert_eq!(refilled["zone_fill"]["result"]["state"], "ready");
+
+    let wide_report = necks(&mut session);
+    let wide_row = row(&wide_report, net);
+    assert_eq!(wide_row["status"], "ok");
+    assert_eq!(wide_row["zones_checked"], 1);
+    assert_eq!(wide_row["zones_unchecked"], 0);
+    assert_eq!(wide_row["pour_necks"], 0);
+    assert_eq!(wide_report["findings"], json!([]));
 }
 
 /// A filled pour whose connecting bridge is wider than the required width passes cleanly.

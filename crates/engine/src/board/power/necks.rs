@@ -17,7 +17,11 @@
 use super::{IPC2221_K_INNER, IPC2221_K_OUTER, MAX_LISTED, SegmentShape, StackFacts, resolve_net_membership_using, width_estimate};
 use crate::{
     CommandError, Session,
-    board::{definition::PadShape, track::NetGap, view::NetCounterpart},
+    board::{
+        definition::PadShape,
+        track::NetGap,
+        view::{NetCounterpart, PadLand},
+    },
     nets::{ClassTarget, State},
     schematic::Point,
 };
@@ -225,13 +229,47 @@ fn annulus(part: &Regions) -> Option<(i64, Point)> {
     Some(((outer - inner).round() as i64, point))
 }
 
-/// Detect whether a filled pour island has a connecting throat (or whole-island width) narrower
-/// than `required_nm`.
+/// Convert a resolved pad land to its planar copper region for pour-contact checks.
+fn pad_region(land: &PadLand) -> Result<Regions, String> {
+    if let Some(material) = land.analytic_material() {
+        return Ok(material.clone());
+    }
+    land.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).map_err(|e| e.to_string())
+}
+
+/// Whether `region` intersects `pad` using its cached bounding box as a fast reject.
+fn contacts_pad(region: &Regions, pad: &Regions, pad_bounds: [f64; 4]) -> Result<bool, String> {
+    if !region.may_intersect_box(pad_bounds).map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    Ok(!region.boolean(pad, Operation::Intersection).map_err(|e| e.to_string())?.is_empty())
+}
+
+/// Return the first pad in `pads` that `core` no longer contacts, if any.
+fn disconnected_pad(core: &Regions, pads: &[(Regions, [f64; 4])]) -> Result<Option<usize>, String> {
+    for (index, (pad, bounds)) in pads.iter().enumerate() {
+        if !contacts_pad(core, pad, *bounds)? {
+            return Ok(Some(index));
+        }
+    }
+    Ok(None)
+}
+
+/// Locate a disappearing connection to a same-net pad on `part` from the last surviving
+/// intersection before erosion severed the pad connection.
+fn pad_throat_location(part: &Regions, last_ok: &Regions, pad: &Regions) -> Option<Point> {
+    let contact = last_ok.boolean(pad, Operation::Intersection).ok()?;
+    material_point(part, &contact)
+}
+
+/// Detect whether a filled pour island has a connecting throat, whole-island width, or
+/// same-net pad connection (such as a thermal spoke) narrower than `required_nm`.
 ///
 /// A split can be temporary: the smaller lobe can disappear before the requested erosion.
 /// Probe opposing-boundary contacts in order, then the largest radius strictly below the
-/// requirement. Only refine the first detected event, never bisect across later lobe loss.
-fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>, String> {
+/// requirement. Only refine the first detected event (region split/collapse or loss of
+/// contact with a same-net pad), never bisect across later lobe loss.
+fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[(Regions, [f64; 4])]) -> Result<Option<(i64, Point)>, String> {
     let check_radius = (required_nm - 1) / 2;
     if region.is_empty() {
         return Err("No filled material to measure".into());
@@ -250,6 +288,12 @@ fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>,
             }
             continue;
         }
+        let mut part_pads = Vec::new();
+        for (pad, bounds) in same_net_pads {
+            if contacts_pad(&part, pad, *bounds)? {
+                part_pads.push((pad.clone(), *bounds));
+            }
+        }
         let mut probes = BTreeSet::from([check_radius]);
         if !part.is_convex() {
             for radius in part.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
@@ -262,30 +306,38 @@ fn pour_neck(region: &Regions, required_nm: i64) -> Result<Option<(i64, Point)>,
         let mut event = None;
         for radius in probes {
             let core = erode(&part, radius)?;
-            if core.region_count() != 1 {
-                event = Some((radius, core));
+            let lost_pad = if core.region_count() == 1 { disconnected_pad(&core, &part_pads)? } else { None };
+            if core.region_count() != 1 || lost_pad.is_some() {
+                event = Some((radius, core, lost_pad));
                 break;
             }
             lo = radius;
             last_ok = core;
         }
-        let Some((mut hi, mut first_split)) = event else { continue };
+        let Some((mut hi, mut first_split, mut lost_pad)) = event else { continue };
         for _ in 0..POUR_WIDTH_SEARCH_STEPS {
             if hi - lo <= 1 {
                 break;
             }
             let mid = lo + (hi - lo) / 2;
             let eroded = erode(&part, mid)?;
-            if eroded.region_count() == 1 {
+            let mid_lost_pad = if eroded.region_count() == 1 { disconnected_pad(&eroded, &part_pads)? } else { None };
+            if eroded.region_count() == 1 && mid_lost_pad.is_none() {
                 lo = mid;
                 last_ok = eroded;
             } else {
                 hi = mid;
                 first_split = eroded;
+                lost_pad = mid_lost_pad;
             }
         }
         let actual_width_nm = (2 * hi).clamp(1, required_nm - 1);
-        let location = throat_location(&part, &last_ok, &first_split).ok_or("Cannot locate the pour bottleneck")?;
+        let location = if let Some(pad_index) = lost_pad {
+            pad_throat_location(&part, &last_ok, &part_pads[pad_index].0)
+        } else {
+            throat_location(&part, &last_ok, &first_split)
+        }
+        .ok_or("Cannot locate the pour bottleneck")?;
         if narrowest.is_none_or(|(best_width, _)| actual_width_nm < best_width) {
             narrowest = Some((actual_width_nm, location));
         }
@@ -536,6 +588,36 @@ impl Session {
         let by_net: BTreeMap<Uuid, usize> = rows.iter().enumerate().filter(|(_, row)| row.scanned()).map(|(index, row)| (row.net, index)).collect();
         match fill {
             Some(fill) => {
+                let mut zone_pad_keys: BTreeSet<(usize, Uuid)> = BTreeSet::new();
+                for zone in &fill.zones {
+                    if !zone.islands.is_empty()
+                        && let Some(&index) = by_net.get(&zone.net)
+                        && let Some(membership) = rows[index].membership
+                    {
+                        zone_pad_keys.insert((membership, zone.layer));
+                    }
+                }
+                let mut zone_pads: BTreeMap<(usize, Uuid), Result<Vec<(Regions, [f64; 4])>, String>> = BTreeMap::new();
+                if !zone_pad_keys.is_empty() {
+                    for footprint in view.footprints() {
+                        for pad in &footprint.pads {
+                            let Some(membership) = pad.net_membership else { continue };
+                            for &(_, layer) in zone_pad_keys.range((membership, Uuid::nil())..=(membership, Uuid::max())) {
+                                let Some(land) = pad.copper_land_on(layer) else { continue };
+                                let entry = zone_pads.entry((membership, layer)).or_insert_with(|| Ok(Vec::new()));
+                                if let Ok(list) = entry {
+                                    match pad_region(&land).and_then(|region| {
+                                        let bounds = region.bounds_nm().ok_or_else(|| "Pad copper has no bounds".to_owned())?;
+                                        Ok((region, bounds))
+                                    }) {
+                                        Ok(item) => list.push(item),
+                                        Err(error) => *entry = Err(error),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 for zone in &fill.zones {
                     let Some(&index) = by_net.get(&zone.net) else { continue };
                     if zone.islands.is_empty() {
@@ -550,8 +632,16 @@ impl Session {
                         }
                         continue;
                     };
+                    let same_net_pads = match row.membership.and_then(|membership| zone_pads.get(&(membership, zone.layer))) {
+                        Some(Ok(pads)) => pads.as_slice(),
+                        Some(Err(_)) => {
+                            row.zones_unchecked += zone.islands.len();
+                            continue;
+                        }
+                        None => &[],
+                    };
                     for island in &zone.islands {
-                        match pour_neck(&island.region, required) {
+                        match pour_neck(&island.region, required, same_net_pads) {
                             Ok(Some((actual_width_nm, location))) => {
                                 row.zones_checked += 1;
                                 row.pour_necks += 1;
