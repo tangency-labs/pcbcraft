@@ -177,11 +177,7 @@ impl BoardView<'_> {
     /// Keep the check's captured connectivity unless a zero-zone refill only joined pads.
     /// On pads-only boards the accepted ratsnest ignores those contacts.
     pub(super) fn ratsnest_for_check(self, copper: &super::track::Copper) -> Result<Ratsnest, String> {
-        if self.ratsnest_uses_copper() {
-            self.ratsnest_with_copper(copper)
-        } else {
-            self.ratsnest_with_copper(&super::track::Copper::default())
-        }
+        if self.ratsnest_uses_copper() { self.ratsnest_with_copper(copper) } else { self.ratsnest_with_copper(&super::track::Copper::default()) }
     }
 
     /// Reuse completed copper connectivity when checking the same immutable snapshot.

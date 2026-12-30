@@ -196,7 +196,14 @@ in memory with the open symbol, without creating pins, altering symbol history o
 with its stated electrical type. Pins stay on the 1.27 mm grid within 12.7 mm of the
 unit center, so a unit side holds at most 17 pins (21 when the neighboring sides
 are empty); a larger side is refused with the unit and side named, and the preview
-reply reports it as `generation_error` with `can_generate` false. Headless
+reply reports it as `generation_error` with `can_generate` false. The body is at least
+10.16 mm wide and high when the leads leave room for that. It grows within the same 12.7 mm
+limit until every pin name fits inside it without running into the names on the other sides.
+With 2.54 mm leads, names can widen or heighten the body to 20.32 mm; only a long row of pins
+on sides without neighbors makes it larger. If the names are too long even for that, the
+symbol is still generated, at the size with the fewest names from different sides running into
+each other; shorten those names or move the pins to another side or unit. Because the body
+follows the names, generating again after a rename can move the pins. Headless
 `library.generate_symbol_from_pin_table` takes the same table and mapping as
 `library.preview_pin_table` and runs **Generate symbol** on a new in-memory symbol.
 The reply includes the unsaved authoring `item` with a fresh ID (`saved: false`)

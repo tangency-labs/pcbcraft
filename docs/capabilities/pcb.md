@@ -322,9 +322,11 @@
   [Force vectors](../pcb/board-ratsnest.md#force-vectors).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
-  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
-  unknown, and the read-only report is identical headless and live; see
-  [Track current capacity](../pcb/track-capacity.md).
+  relationship by default, or with an IPC-2152 chart the caller supplies in the request; no chart
+  data is bundled. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  unknown, and the read-only report is identical headless and live for requests within live MCP's
+  64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
+  chart); see [Track current capacity](../pcb/track-capacity.md).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
   continuations are tied to one revision; see

@@ -257,8 +257,8 @@ discard classes.
 
 A plated drill or slot width override on any class selects `pcbcraft-project/84` (`/85` while a
 project without a board has [matching groups](matching-groups.md#groups-before-there-is-a-board), `/86` while a net or class has a
-[current or temperature-rise target](native-project-storage.md#authored-electrical-intent), or `/87` while an output recipe contains a panel)
-and `pcbcraft-net-classes/7`, even in a schematic-only project. Project format 84 and catalog format 7 require
+[current or temperature-rise target](native-project-storage.md#authored-electrical-intent), `/87` while an output recipe contains a panel, or `/88` while a component carries BOM-only parts)
+and `pcbcraft-net-classes/7`, unless a via limit selects the newer formats below. Project format 84 and catalog format 7 require
 at least one such override, and earlier versions reject these properties. Under
 `pcbcraft-project/84`, projects that own review comments carry `"comments": true`.
 Decoupling, voltage rating rules, ERC waivers and custom placement columns are optional in format 84.
@@ -269,19 +269,19 @@ Catalog formats 6 and 7 can also carry them. Without class-to-class clearances,
 drill or slot overrides, the catalog uses format 2 for thermal settings and format 1
 otherwise. An older build reports that the project was saved by a newer version.
 
-A maximum via count on any class selects `pcbcraft-project/88` and `pcbcraft-net-classes/8`.
+A maximum via count on any class selects `pcbcraft-project/89` and `pcbcraft-net-classes/8`.
 Both formats require at least one such limit, and earlier versions reject the field.
 Every earlier record is optional under them: thermal settings, class-to-class clearances,
 drill or slot overrides, decoupling, voltage rating rules, ERC waivers, custom placement
 columns, the matching groups of a project without a board, current or temperature-rise
-targets and panel recipes. Clearing the last limit
+targets, panel recipes and BOM-only parts. Clearing the last limit
 restores the formats required by the remaining data.
 
-An older build reports a `/88` project as saved by a newer version. This also applies to the
+An older build reports a `/89` project as saved by a newer version. This also applies to the
 [unsaved-work recovery store](native-project-storage.md#unsaved-work-recovery-store). With desktop
-**Recovery snapshots** on, an edit that sets a via limit can record a `/88` snapshot or edit
+**Recovery snapshots** on, an edit that sets a via limit can record a `/89` snapshot or edit
 before the first Save, and an older build refuses to replay that entry. The refusal leaves the
-entry intact. Recover it with a build that reads `/88`, or copy the recovery files to a separate
+entry intact. Recover it with a build that reads `/89`, or copy the recovery files to a separate
 location first: **Keep for later** does not prevent automatic cleanup.
 
 Inspection does not migrate a legacy snapshot. A successful authored class edit

@@ -766,14 +766,14 @@ fn panel_recipe_keeps_a_class_via_limit() {
     let class = json!({"name":"Clock","rules":{},"max_via_count":2,"expected_revision":session.revision()});
     session.apply(crate::net_classes::CREATE, &class).unwrap();
     let saved = encode_documents(session.snapshot().unwrap()).unwrap();
-    assert_eq!(header(&saved)["format"], "pcbcraft-project/88");
+    assert_eq!(header(&saved)["format"], "pcbcraft-project/89");
     assert!(header(&saved)["output_recipes"][0]["content"]["panel"].is_object());
     let opened = decode_documents(&saved).unwrap();
     assert_eq!(opened.output_recipes(), session.project().unwrap().output_recipes());
     assert!(opened.net_classes().has_max_via_count());
     assert_eq!(encode_documents(opened).unwrap(), saved);
     let downgraded = replace_entry(&saved, |entry| entry["format"] = json!("pcbcraft-project/87"));
-    assert!(decode_documents(&downgraded).unwrap_err().contains("Class maximum via count requires pcbcraft-project/88"));
+    assert!(decode_documents(&downgraded).unwrap_err().contains("Class maximum via count requires pcbcraft-project/89"));
     session.apply("edit.undo", &Value::Null).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), panel_only);
 }
