@@ -301,8 +301,9 @@ fn edge_route_checks_the_opposite_concave_corner_of_a_narrow_neck() {
     assert!(session.execute(PLAN, &params).is_ok());
 }
 
-/// Verifies stale revisions, open outline drawings, and moved guides are rejected by both planning
-/// and previously generated placement payloads without placing any tracks.
+/// Verifies planning rejects a stale revision, an open outline drawing, and a moved guide, and
+/// that a previously generated placement payload is refused once its revision is stale, without
+/// placing any tracks.
 #[test]
 fn edge_route_refuses_open_moved_or_stale_guide_without_editing() {
     let (mut session, mut params) = fixture();
