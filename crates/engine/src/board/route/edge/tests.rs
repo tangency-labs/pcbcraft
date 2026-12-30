@@ -209,8 +209,9 @@ fn edge_route_checks_existing_circular_copper_without_editing_it() {
                     placement["endpoint_contacts"] = json!(true);
                 }
                 assert!(matches!(session.apply(ADD_TRACKS, &placement), Err(CommandError::InvalidParams(msg)) if msg.contains("copper clearance")));
+                assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+                assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
             }
-            assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         } else {
             session.apply(ADD_TRACKS, &result.unwrap()["edge_route_plan"]["placement"]).unwrap();
             assert_eq!(view(&session).tracks().len(), 1);
@@ -224,10 +225,12 @@ fn edge_route_checks_existing_circular_copper_without_editing_it() {
 #[test]
 fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
     let (mut session, params) = fixture();
+    let initial = encode_documents(session.snapshot().unwrap()).unwrap();
     for (name, value) in [("side", json!("right")), ("offset_nm", json!(0)), ("from", json!(p(-10_000_000, -20_000_001))), ("edge_index", json!(4))] {
         let mut bad = params.clone();
         bad[name] = value;
         assert!(session.execute(PLAN, &bad).is_err(), "{bad}");
+        assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), initial, "{bad}");
     }
     session
         .apply(
@@ -447,6 +450,8 @@ fn edge_route_boundary_cell_under_rounding_plans_and_places() {
     reversed["from"] = params["to"].clone();
     reversed["to"] = params["from"].clone();
     let reversed_plan = session.execute(PLAN, &reversed).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (revision, history.0, history.1));
     assert_eq!(reversed_plan["edge_route_plan"]["achieved_offset_nm"], leg["achieved_offset_nm"]);
     assert_eq!(reversed_plan["edge_route_plan"]["placement"]["points"], json!([p(-85_222_360, 101_222_358), p(-88_222_359, 98_222_358)]));
 
@@ -467,6 +472,8 @@ fn edge_route_boundary_cell_under_rounding_plans_and_places() {
 #[test]
 fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() {
     let (mut session, params) = fixture();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
     // Edge 3 is the closing edge from (-20, 20) to (-20, -20) mm; left normal points inward (+X).
     let mut closing = params.clone();
     closing["edge_index"] = json!(3);
@@ -483,6 +490,8 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
     let mut outside = params.clone();
     outside["from"] = json!(p(-21_000_000, -20_000_000));
     assert!(session.execute(PLAN, &outside).is_err());
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
 
     // A closed drawing on a non-outline layer cannot serve as a board-edge guide.
     let silk = view(&session).layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
@@ -494,6 +503,8 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
                 "expected_revision":session.revision()}),
         )
         .unwrap();
+    let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
     let non_outline = view(&session).drawings().into_iter().find(|d| d.layer == silk).unwrap();
     let mut wrong_layer = params;
     wrong_layer["drawing"] = json!(non_outline.id);
@@ -501,6 +512,8 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
     wrong_layer["to"] = json!(p(5_000_000, -10_000_000));
     wrong_layer["expected_revision"] = json!(session.revision());
     assert!(matches!(session.execute(PLAN, &wrong_layer), Err(CommandError::InvalidParams(msg)) if msg.contains("Board Outline layer")));
+    assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+    assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
     assert!(view(&session).tracks().is_empty());
 }
 
@@ -605,10 +618,12 @@ fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_c
         )
         .unwrap();
     let before = session.snapshot().unwrap();
+    let state = (session.revision(), session.undo.len(), session.redo.len());
     for reversed in [false, true] {
         assert!(session.execute(PLAN, &request(&session, reversed)).is_err(), "miss reversed={reversed}");
         assert!(session.apply(ADD_TRACKS, &direct_placement(&session, reversed, true)).is_err(), "miss reversed={reversed}");
         assert!(std::sync::Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+        assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
     }
     session.apply("edit.undo", &json!({})).unwrap();
     session.apply("edit.undo", &json!({})).unwrap();
