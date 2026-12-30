@@ -7877,7 +7877,7 @@ export interface CommandSignatures {
   /** Window command. */
   "view.set_panel_position"(options: {
     "height"?: number;
-    "panel": ("layers" | "properties" | "selection_filters" | "preview" | "net_inspector" | "comments" | "pour_inspector" | "browser");
+    "panel": ("layers" | "properties" | "selection_filters" | "preview" | "net_inspector" | "comments" | "pour_inspector" | "voltage_drop" | "browser");
     "position": ("left" | "right" | "floating");
     "view": number;
     "width"?: number;

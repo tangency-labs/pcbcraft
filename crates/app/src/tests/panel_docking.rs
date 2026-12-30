@@ -137,7 +137,7 @@ fn contextual_card_menus_and_live_docking_preserve_document_state() {
         h.get_by_label("PCB canvas").rect(),
         h.state().browser.rect(),
         &h.state().views.active.panels,
-        [true, true, true, false, false, false, false],
+        [true, true, true, false, false, false, false, false],
         false,
         0.,
         None,
@@ -762,9 +762,11 @@ fn floating_panels_do_not_reposition_board_labels_or_navigation() {
 /// In both panel styles DRC stays below each right-docked card when Properties is hidden.
 #[test]
 fn board_verification_follows_each_right_docked_card() {
-    use crate::workspace_panels::{BROWSER, POURS};
+    use crate::workspace_panels::{BROWSER, POURS, VOLTAGE_DROP};
     for style in [PanelStyle::Compact, PanelStyle::Floating] {
-        for (index, label) in [(BROWSER, "Move Browser"), (LAYERS, "Move Layers"), (POURS, "Move Pour Inspector")] {
+        for (index, label) in
+            [(BROWSER, "Move Browser"), (LAYERS, "Move Layers"), (POURS, "Move Pour Inspector"), (VOLTAGE_DROP, "Move Voltage Drop")]
+        {
             let mut h = fixture(true);
             let app = h.state_mut();
             app.preferences.panel_style = style;
@@ -774,6 +776,7 @@ fn board_verification_follows_each_right_docked_card() {
             v.filters_open = false;
             v.board.drc.open = true;
             v.board.pour_inspector.open = index == POURS;
+            v.board.voltage_drop.open = index == VOLTAGE_DROP;
             v.panels[index].set_position(Position::Right, None);
             h.run();
             let card = card_rect(&h, label);
@@ -1027,4 +1030,99 @@ fn docked_router_settings_keeps_drag_until_release() {
     assert!(!panel.is_dragging());
     assert_eq!(panel.saved_state().position, Position::Floating);
     assert!(panel.saved_state().at.is_some());
+}
+
+/// Voltage Drop opens beside the other right-docked cards without covering them, docks on either
+/// edge, floats at a chosen size, and keeps its place when closed and reopened. None of it edits
+/// the board.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn voltage_drop_docks_floats_and_resizes_beside_the_other_cards() {
+    use crate::workspace_panels::VOLTAGE_DROP;
+    let mut h = fixture(true);
+    let before = document(&h);
+    let ctx = h.ctx.clone();
+    let view = h.state().views.active.id().0;
+    let untouched = crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels);
+    let record = serde_json::to_value(&untouched).unwrap();
+    assert!(record.get("voltage_drop").is_none(), "a build without the panel reads this record: {record}");
+    h.state_mut().views.active.board.voltage_drop.open = true;
+    h.run();
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let others = ["Move Properties", "Move Selection filters"].map(|label| card_rect(&h, label));
+    let card = card_rect(&h, "Move Voltage Drop");
+    assert_eq!(h.state().views.active.panels[VOLTAGE_DROP].position(), Position::Right);
+    for other in others {
+        assert!(!card.intersects(other.shrink(1.)), "{card:?} covers {other:?}");
+    }
+    click(&mut h, "Voltage Drop position");
+    click(&mut h, "Dock left");
+    assert!(card_rect(&h, "Move Voltage Drop").center().x < canvas.center().x);
+
+    let place = json!({"view":view,"panel":"voltage_drop","position":"floating","x":300,"y":40,"width":420,"height":360});
+    h.state_mut().run_window_command(&ctx, "view.set_panel_position", &place).unwrap();
+    h.run();
+    let floating = card_rect(&h, "Move Voltage Drop");
+    assert!((floating.left() - canvas.left() - 300.).abs() <= 8., "{floating:?} {canvas:?}");
+    let saved = crate::workspace_panels::SavedPanels::capture(&h.state().views.active.panels);
+    assert_eq!(saved.restore()[VOLTAGE_DROP].saved_state().size, Some([420., 360.]));
+    click(&mut h, "Close Voltage Drop");
+    assert!(!h.state().views.active.board.voltage_drop.open);
+    assert!(h.query_by_label("Move Voltage Drop").is_none());
+    h.state_mut().views.active.board.voltage_drop.open = true;
+    h.run();
+    assert_eq!(card_rect(&h, "Move Voltage Drop"), floating);
+
+    // Records saved before this panel had a place of its own take the default.
+    let mut older = serde_json::to_value(&saved).unwrap();
+    older.as_object_mut().unwrap().remove("voltage_drop");
+    let older: crate::workspace_panels::SavedPanels = serde_json::from_value(older).unwrap();
+    assert_eq!(older.restore()[VOLTAGE_DROP].position(), Position::Right);
+    assert_eq!(document(&h), before);
+}
+
+/// Reordering two other cards leaves the hidden Voltage Drop in its default slot, so a build
+/// without that panel still reads the record. Once Voltage Drop itself moves, its place is saved
+/// and restored.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn voltage_drop_is_saved_only_once_it_leaves_its_default_slot() {
+    use crate::workspace_panels::{SavedPanels, VOLTAGE_DROP, order};
+    let mut h = fixture(true);
+    h.set_size(egui::vec2(1600., 1300.));
+    h.run();
+    let before = document(&h);
+    let canvas = h.get_by_label("PCB canvas").rect();
+    let drop = |h: &mut Harness<'_, PcbApp>, label: &str, y: f32| {
+        let start = h.get_by_label(label).rect().center();
+        let target = egui::pos2(canvas.right() - 175., y);
+        h.drag_at(start);
+        h.run();
+        h.hover_at(target);
+        h.run();
+        h.drop_at(target);
+        h.run();
+    };
+    let record = |h: &Harness<'_, PcbApp>| serde_json::to_value(SavedPanels::capture(&h.state().views.active.panels)).unwrap();
+    let restored = |record: Value| serde_json::from_value::<SavedPanels>(record).unwrap().restore();
+
+    let original = order(&h.state().views.active.panels);
+    drop(&mut h, "Move Properties", canvas.bottom() - 150.);
+    let reordered = order(&h.state().views.active.panels);
+    assert_ne!(reordered, original, "Properties and Selection filters changed places");
+    assert!(h.state().views.active.panels[VOLTAGE_DROP].saved_state().dock_index.is_some());
+    let saved = record(&h);
+    assert!(saved.get("voltage_drop").is_none(), "{saved}");
+    assert_eq!(order(&restored(saved)), reordered);
+
+    h.state_mut().views.active.board.voltage_drop.open = true;
+    h.run();
+    drop(&mut h, "Move Voltage Drop", canvas.top() + 20.);
+    let moved = order(&h.state().views.active.panels);
+    let rank = |order: &[usize]| order.iter().position(|&id| id == VOLTAGE_DROP).unwrap();
+    assert!(rank(&moved) < rank(&reordered), "{moved:?} {reordered:?}");
+    let saved = record(&h);
+    assert!(saved.get("voltage_drop").is_some(), "{saved}");
+    assert_eq!(order(&restored(saved)), moved);
+    assert_eq!(document(&h), before);
 }

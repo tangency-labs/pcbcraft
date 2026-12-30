@@ -106,8 +106,8 @@ impl PcbApp {
     /// Render the focused board's contextual panels inside the host's header-free area, with shared edge anchors.
     /// Browsing explicitly selects and centers a placement; layer and collapse changes are local.
     /// Browser picks, layer color and the Board Setup draft remain available without derived copper connectivity.
-    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector
-    /// and Selection filters separate on either edge, so opening one never replaces another.
+    /// Dock slots keep Layers, Properties, Router Settings, Net Inspector, Comments, Pour Inspector,
+    /// Voltage Drop and Selection filters separate on either edge, so opening one never replaces another.
     pub(super) fn board_panels(&mut self, ui: &mut Ui, area: Rect, defer_browser: bool) -> Drawn {
         self.views.active.board.editing_property = false;
         let settings_enabled = matches!(self.dialog, crate::Dialog::None) && !self.project_action_pending() && !self.files.busy();
@@ -155,6 +155,7 @@ impl PcbApp {
                 self.net_inspector.open,
                 self.comments.open,
                 state.pour_inspector.open,
+                state.voltage_drop.open,
             ],
             false,
             reserve,
