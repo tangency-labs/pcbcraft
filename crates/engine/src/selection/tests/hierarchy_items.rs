@@ -759,6 +759,27 @@ fn clockwise_and_counterclockwise_undo_each_other_on_an_odd_span() {
     }
 }
 
+/// On a 10 mil grid, where two pivots can lie equally near a group's center, a turn each way
+/// restores the group in either order, and so do four turns the same way.
+#[test]
+fn turns_undo_each_other_when_two_pivots_tie() {
+    const FINE: i64 = G / 5;
+    let first = at(30, 30);
+    for (dx, dy) in [(1, 4), (4, 1), (-1, 4), (2, 3), (3, 2), (-9, 4)] {
+        let second = Point { x_nm: first.x_nm + dx * FINE, y_nm: first.y_nm + dy * FINE };
+        let mut f = fixture();
+        let ids = [f.add_label("A", first), f.add_label("B", second)];
+        let items = Selection { hierarchical_labels: ids.iter().map(|id| format!("label-{id}")).collect(), ..Selection::default() };
+        for turns in [vec![true, false], vec![false, true], vec![true; 4], vec![false; 4]] {
+            for clockwise in &turns {
+                let params = json!({"sheet":f.child.id(),"items":items,"clockwise":clockwise,"expected_revision":f.s.revision()});
+                f.s.apply(ROTATE_ITEMS, &params).unwrap();
+            }
+            assert_eq!(ids.map(|id| f.anchor(id)), [first, second], "({dx}, {dy}), {turns:?}");
+        }
+    }
+}
+
 /// Healing does not reuse the earlier nets when a label leaves its pin, even though every wire,
 /// including the stretched one of a part that moves too, keeps its ends.
 #[test]

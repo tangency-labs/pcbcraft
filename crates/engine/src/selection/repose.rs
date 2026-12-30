@@ -179,8 +179,9 @@ impl Selection {
     /// onto grid points. Each axis first rounds as a mirror's pivot does
     /// ([`round_doubled`]), so one symbol keeps its origin as Rotate Symbol does; when that
     /// leaves one axis on a whole step and the other on a half step, the candidate a step away
-    /// on either axis nearest the exact center wins, the first in left, right, up, down order
-    /// on a tie. When all four tie, because the rounded point is the exact center, a
+    /// on either axis nearest the exact center wins. On a tie a counterclockwise turn prefers
+    /// left, right, up, down in that order and a clockwise turn up, down, left, right, so that
+    /// one undoes the other. When all four tie, because the rounded point is the exact center, a
     /// counterclockwise turn steps left when the center's x is on a half step and right when it
     /// is on a whole one, and a clockwise turn steps up and down. A turn flips which it is, so
     /// the next turn the same way undoes the shift, four turns restore the group, and a turn the
@@ -206,16 +207,17 @@ impl Selection {
             .ok_or_else(error_bounds);
         }
         let error = |(x, y): (i64, i64)| (i128::from(x) - i128::from(sx)).abs() + (i128::from(y) - i128::from(sy)).abs();
-        [
+        let mut candidates = [
             px.checked_sub(GRID_NM).map(|x| (x, py)),
             px.checked_add(GRID_NM).map(|x| (x, py)),
             py.checked_sub(GRID_NM).map(|y| (px, y)),
             py.checked_add(GRID_NM).map(|y| (px, y)),
-        ]
-        .into_iter()
-        .flatten()
-        .min_by_key(|&candidate| error(candidate))
-        .ok_or_else(error_bounds)
+        ];
+        // `min_by_key` keeps the first of equal candidates.
+        if turn == QuarterTurn::Clockwise {
+            candidates.rotate_left(2);
+        }
+        candidates.into_iter().flatten().min_by_key(|&candidate| error(candidate)).ok_or_else(error_bounds)
     }
 
     /// Turn the group a quarter turn on screen in direction `turn` about its grid-snapped center
