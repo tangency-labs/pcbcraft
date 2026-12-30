@@ -98,9 +98,31 @@ pub(crate) fn available_pin_slot<'a>(labels: impl Iterator<Item = &'a Label> + C
 }
 
 impl Label {
+    /// The way the drawn label faces: its stored orientation, or the default for its direction.
     pub fn orientation(&self) -> schematic::PinOrientation {
-        use schematic::PinOrientation::{Left, Right};
-        self.orientation.unwrap_or(if self.direction.right() { Right } else { Left })
+        self.orientation.unwrap_or_else(|| default_orientation(self.direction))
+    }
+}
+
+/// The facing a label takes without a stored orientation: output and tri-state labels face
+/// right, all others face left.
+pub fn default_orientation(direction: Direction) -> schematic::PinOrientation {
+    if direction.right() { schematic::PinOrientation::Right } else { schematic::PinOrientation::Left }
+}
+
+/// Read the optional `orientation` parameter of the add and edit label commands. Absent or null
+/// gives `None`; any other value must be `right`, `down`, `left` or `up`.
+///
+/// # Errors
+/// Returns `InvalidParams` for an unknown string or any value that isn't a string.
+fn orientation_param(params: &Value) -> Result<Option<schematic::PinOrientation>, CommandError> {
+    match params.get("orientation") {
+        None | Some(Value::Null) => Ok(None),
+        // Only plain strings: serde would also accept the tagged form `{"left": null}`.
+        Some(value) if value.is_string() => serde_json::from_value(value.clone())
+            .map(Some)
+            .map_err(|_| CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
+        Some(_) => Err(CommandError::InvalidParams("`orientation` must be right, down, left or up".into())),
     }
 }
 
@@ -504,6 +526,8 @@ pub(crate) fn check_label_name(name: &str) -> Result<(), String> {
 impl Session {
     /// Apply one hierarchy edit to an isolated sheet transaction. Cross-sheet pin cleanup is
     /// part of the same undo step, and validation failure never publishes partial state.
+    /// Moving or resizing a sheet symbol, or moving one of its pins, is refused when a pin would
+    /// join two established nets, unless `join_nets` is true; see [`Project::review_sheet_pins`].
     /// Creating a child allocates its occurrence; reparenting retains the existing occurrence ID.
     pub(super) fn edit_hierarchy(&mut self, id: &str, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
@@ -553,6 +577,7 @@ impl Session {
                     return Ok(());
                 }
                 project = project.resized_sheet_symbol(address, point, size)?;
+                project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
             }
             MOVE_SHEET_PIN => {
                 let next = project.moved_sheet_pin(params["id"].as_str().unwrap_or_default(), params["pin"].as_str().unwrap_or_default(), at()?)?;
@@ -560,6 +585,7 @@ impl Session {
                 if Arc::ptr_eq(&next.sheets, &project.sheets) {
                     return Ok(());
                 }
+                next.review_sheet_pins(&project, crate::wire::Landing::from_params(params))?;
                 project = next;
             }
             MOVE_SHEET | REMOVE_SHEET => {
@@ -574,6 +600,7 @@ impl Session {
                         return Ok(());
                     }
                     project = project.moved_hierarchy(params["id"].as_str().unwrap_or_default(), point)?;
+                    project.review_sheet_pins(self.open_project()?, crate::wire::Landing::from_params(params))?;
                 } else {
                     let pins: BTreeSet<_> = project.sheet_pins(&project.subsheets[index]).map(|p| WireEndpoint::SheetPin(p.label.id)).collect();
                     Arc::make_mut(&mut project.sheet_mut().wires).retain(|w| !w.endpoints.iter().any(|end| pins.contains(end)));
@@ -586,6 +613,7 @@ impl Session {
                 check_label_name(&name).map_err(CommandError::InvalidParams)?;
                 let direction: Direction = serde_json::from_value(params["direction"].clone())
                     .map_err(|_| CommandError::InvalidParams("unknown hierarchical label direction".into()))?;
+                let requested = orientation_param(params)?;
                 let existing = if id == EDIT_LABEL {
                     Some(
                         project
@@ -622,7 +650,13 @@ impl Session {
                     at: at()?,
                     slot,
                     parent_pin: explicit_pin,
-                    orientation: existing.and_then(|index| project.labels[index].orientation),
+                    // Only a facing that differs from the direction's default is stored, as
+                    // `label_pins` does, so choosing the default writes nothing to the file.
+                    // Omitted, edit keeps the stored value.
+                    orientation: match requested {
+                        Some(facing) => (facing != default_orientation(direction)).then_some(facing),
+                        None => existing.and_then(|index| project.labels[index].orientation),
+                    },
                     imported_aliases: existing.map_or_else(Vec::new, |index| project.labels[index].imported_aliases.clone()),
                 };
                 if let Some(index) = existing {

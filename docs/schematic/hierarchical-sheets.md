@@ -13,7 +13,8 @@ PCB workspaces, and other panes/windows keep their own document and camera.
 Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
 and enter a name and direction. The label exposes a matching pin on the parent's
 sheet symbol automatically. Placing the child label exactly on a wire end or
-segment connects it without redrawing the wire. At a crossing the label joins
+segment connects it without redrawing the wire, and placing it on a symbol pin, or
+a pin on it, connects that pin as a local label would. At a crossing the label joins
 every wire through its anchor. Draw a wire to the pointed label anchor or parent
 pin with **W**; an ordinary click also starts a wire at an unconnected anchor.
 Parent wires and child wires then belong to one project electrical net. Repeated
@@ -36,7 +37,17 @@ occurrence; while repeated instances are refused, every sheet has exactly one. S
 Names are case-sensitive and unique within a child. Label properties (**E** while
 hovering, or **Properties…** in its context menu) update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
-pins occupy the left edge; output and tri-state pins occupy the right. **Analyze → ERC**
+pins occupy the left edge; output and tri-state pins occupy the right.
+
+On the child sheet, output and tri-state labels face right from their anchor and
+other labels face left. `schematic.add_hierarchical_label` and
+`schematic.edit_hierarchical_label` take an optional `orientation` of `right`,
+`down`, `left` or `up` to choose another way, for example to keep the name off a
+wire coming from the left. Without it, add uses the direction's facing; edit keeps
+a facing that was set explicitly, while a label without one follows its direction, so
+changing the direction can turn it; another value is refused with `invalid_params`.
+Each entry of `hierarchical_labels` in `inspect_project` reports its
+`orientation`. **Analyze → ERC**
 (`schematic.run_erc`) reports hierarchical labels on sheets that have no parent sheet-symbol
 placement (`unmatched_hierarchical_label`). Because parent sheet pins are derived directly from
 the placed child sheet's labels, deleting a child label removes its derived parent pin and
@@ -72,6 +83,15 @@ its four corner handles to resize; the opposite corner stays fixed and the
 minimum size leaves room for its pins. Attached wires follow both movement and
 resizing. A gesture commits on release as one undo step; **Esc**, a secondary
 click, focus loss or dropping outside the canvas cancels it.
+
+Moving or resizing a sheet symbol, or moving one of its pins, asks before a pin joins
+another net, as [moving a part does](../editor-guide.md#wires): a pin that lands on a net label
+or on a wire through one, for instance, lists the pair of nets and offers **Join Nets** or
+**Cancel**. A pin landing on a loose unnamed wire or on its own net needs no answer.
+`schematic.move_sheet`, `schematic.resize_sheet` and `schematic.move_sheet_pin` refuse such
+an edit with the same `details.merges`; each entry names the sheet pin in `pin`
+(`{"sheet_pin":"label-N"}`) and `pin_name`, with the child sheet's name as its `part`.
+Repeat the command at the same `expected_revision` with `join_nets: true` to accept.
 
 Drag a hierarchical label from anywhere but its anchor to move it, as a net label; the
 release places it as one undo step, and a drag from its anchor starts a wire.
@@ -117,6 +137,9 @@ on their own. The reply lists:
   end outside is cut even when it is selected, and a selected wire with neither
   end inside is listed in `staying_wires`; selected no-connect markers whose pin
   or wire end stays are listed in `staying_no_connects`;
+- selected free text notes (`texts`), drawings (`graphics`), buses (`buses`)
+  and bus entries (`bus_entries`), each omitted when empty; they move with the
+  selection, keep their IDs and coordinates, and cannot move on their own;
 - the `ports`: each net with members on both sides becomes one hierarchical
   label and sheet pin, named with the net's authored name (the first in
   alphabetical order when it has several), without the sheet path that may be

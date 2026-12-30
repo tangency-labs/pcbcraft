@@ -383,12 +383,24 @@ mod tests {
         Point { x_nm, y_nm }
     }
 
+    /// A round pad 0.36 mm across.
     fn object(x: i64, y: i64) -> Object {
         let at = point(x, y);
+        shaped(at, Contour::capsule(at, at, 180_000.5))
+    }
+
+    /// A rectangular pad of the given size centered at `at`.
+    fn rectangle([x, y]: [i64; 2], [width, height]: [i64; 2]) -> Object {
+        let (w, h) = (width / 2, height / 2);
+        shaped(point(x, y), Contour::quadrilateral([point(x - w, y - h), point(x + w, y - h), point(x + w, y + h), point(x - w, y + h)]))
+    }
+
+    /// A pad with this contour and no net, layers or clearance of its own.
+    fn shaped(at: Point, contour: Contour) -> Object {
         Object {
             name: String::new(),
             kind: crate::board::clearance::ObjectKind::Pad,
-            contour: Contour::capsule(at, at, 180_000.5),
+            contour,
             layers: Vec::new(),
             intended_nets: Vec::new(),
             at,
@@ -497,6 +509,109 @@ mod tests {
     #[test]
     fn turned_spokes_are_counted_alike_on_the_local_and_absolute_paths() {
         assert_eq!(hemmed_spokes_at(45_000, &[]), 4);
+    }
+
+    /// Fill a 10 x 6 mm plane around pads, each with its spoke angle, with a 0.5 mm gap and
+    /// 0.3 mm spokes. Returns the copper and each pad's spoke count, after checking that the
+    /// reusable local path and the absolute path agree on both.
+    fn relieved(pads: &[(Object, u32)]) -> (Regions, Vec<usize>) {
+        let stock = Regions::polygon(&[[0, 0], [10_000_000, 0], [10_000_000, 6_000_000], [0, 6_000_000]]).unwrap();
+        let memo = Memo::default();
+        let thermals: Vec<_> = pads.iter().map(|(pad, angle)| Thermal::new(pad, 300_000, 500_000, *angle, &memo).unwrap()).collect();
+        let (found, counts) = thermal_cuts(&stock, Vec::new(), &thermals, &memo, None).unwrap();
+        assert_eq!(memo.profiles().thermals.len(), 1, "one neighborhood, through the local path");
+        let actual = found.subtract(stock.clone(), None).unwrap();
+
+        let gaps = thermals.iter().map(|pad| pad.gap.clone()).collect();
+        let bodies: Vec<_> = thermals.iter().map(|pad| pad.body.clone()).collect();
+        let candidates = spoke_candidates(thermals.iter().map(|pad| &pad.pad.spokes));
+        let (cuts, absolute) = cuts::thermal_gaps(Some(&stock), &Cuts::new(Vec::new()), gaps, &bodies, candidates, None).unwrap();
+        assert_eq!(absolute, counts);
+        let expected = Cuts::new(cuts).subtract(stock, None).unwrap();
+        assert!((actual.area().unwrap().value_nm2 - expected.area().unwrap().value_nm2).abs() < 10.);
+        (actual, counts)
+    }
+
+    /// The two pads of #1966: the right pad's west spoke is long enough to cross the fill into
+    /// the left pad's gap (first spacing) or to reach that pad (second spacing).
+    #[test]
+    fn a_spoke_stops_where_it_enters_another_pads_gap() {
+        for x in [6_500_000, 6_200_000] {
+            let left = rectangle([3_500_000, 3_000_000], [1_000_000, 1_000_000]);
+            let right = rectangle([x, 3_000_000], [1_600_000, 800_000]);
+            let own = Spokes::new(&left, 300_000, 500_000, 45_000).regions().map(Result::unwrap);
+            let gap = region(&left.contour, 500_000).unwrap();
+            let (copper, counts) = relieved(&[(left, 45_000), (right, 0)]);
+            assert_eq!(copper.contains([4_250_000, 3_000_000]).unwrap(), Some(false), "copper beside the left pad at {x}");
+            let stray = clip(&clip(&copper, &gap, Operation::Intersection).unwrap(), &Regions::union_all(&own).unwrap(), Operation::Difference);
+            let stray = stray.unwrap();
+            assert!(stray.is_empty() || stray.area().unwrap().value_nm2 < 1_000., "only the left pad's own spokes cross its gap at {x}");
+            assert_eq!(copper.contains([x - 1_050_000, 3_000_000]).unwrap(), Some(true), "the right pad keeps its west spoke at {x}");
+            assert_eq!(counts, [4, 4]);
+        }
+    }
+
+    /// The gaps of a fine-pitch row overlap. Each pad keeps full-width spokes along the row's
+    /// sides, while no spoke runs through the neighbors to the copper beyond the row.
+    #[test]
+    fn overlapping_gaps_keep_full_width_spokes_but_none_through_the_next_pad() {
+        let xs = [4_500_000, 5_000_000, 5_500_000];
+        let (copper, counts) = relieved(&xs.map(|x| (rectangle([x, 3_000_000], [300_000, 1_000_000]), 0)));
+        assert_eq!(counts, [3, 2, 3]);
+        for x in xs {
+            for (dx, y) in [(-140_000, 3_750_000), (140_000, 3_750_000), (-140_000, 2_250_000), (140_000, 2_250_000)] {
+                assert_eq!(copper.contains([x + dx, y]).unwrap(), Some(true), "spoke of the pad at {x}");
+            }
+        }
+        for x in [4_750_000, 5_250_000] {
+            assert_eq!(copper.contains([x, 3_000_000]).unwrap(), Some(false), "copper between the pads at {x}");
+        }
+    }
+
+    /// The cut follows the round gap of a round pad: the right pad's west spoke would otherwise
+    /// end 0.34 mm inside it.
+    #[test]
+    fn a_spoke_stops_at_a_round_gap() {
+        let (copper, counts) = relieved(&[(object(4_250_000, 3_000_000), 45_000), (object(5_750_000, 3_000_000), 0)]);
+        assert_eq!(counts, [4, 4]);
+        assert_eq!(copper.contains([4_800_000, 3_000_000]).unwrap(), Some(false), "inside the left pad's gap");
+        assert_eq!(copper.contains([5_200_000, 3_000_000]).unwrap(), Some(true), "inside the right pad's own gap");
+    }
+
+    /// Pads whose copper meets keep the spokes that leave their own gap: two in the same place
+    /// share one gap, two side by side block each other, and one flush inside a larger pad
+    /// reaches the fill only over the shared edge.
+    #[test]
+    fn touching_pads_keep_their_outward_spokes() {
+        let pad = |x, side| (rectangle([x, 3_000_000], [side, side]), 0);
+        // Each layout with its spoke counts, then points in the gaps where a spoke runs and where none does.
+        for (pads, counts, spokes, clear) in [
+            (
+                [pad(5_000_000, 1_000_000), pad(5_000_000, 1_000_000)],
+                [4, 4],
+                [[5_000_000, 3_750_000], [4_250_000, 3_000_000], [5_750_000, 3_000_000]],
+                [5_400_000, 3_750_000],
+            ),
+            (
+                [pad(4_500_000, 1_000_000), pad(5_500_000, 1_000_000)],
+                [3, 3],
+                [[4_500_000, 3_750_000], [5_500_000, 3_750_000], [3_750_000, 3_000_000]],
+                [5_000_000, 3_750_000],
+            ),
+            (
+                [pad(5_000_000, 2_000_000), pad(5_700_000, 600_000)],
+                [4, 1],
+                [[5_000_000, 4_250_000], [3_750_000, 3_000_000], [6_250_000, 3_000_000]],
+                [5_700_000, 4_250_000],
+            ),
+        ] {
+            let (copper, found) = relieved(&pads);
+            assert_eq!(found, counts);
+            for at in spokes {
+                assert_eq!(copper.contains(at).unwrap(), Some(true), "a spoke at {at:?}");
+            }
+            assert_eq!(copper.contains(clear).unwrap(), Some(false), "no copper at {clear:?}");
+        }
     }
 
     #[test]

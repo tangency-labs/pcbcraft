@@ -47,24 +47,24 @@ fn a_waived_finding_is_listed_apart_until_the_waiver_goes() {
     let [pin, wire] = keys(&session);
     waive(&mut session, &wire, "  Reserved for the next revision ").unwrap();
     let after = report(&session);
-    assert_eq!((after.total_findings, after.waived.len(), after.stale_waivers.len()), (1, 1, 0));
+    assert_eq!((after.total_findings, after.waived.len(), after.stale_waivers.len()), (2, 1, 0));
     assert_eq!(after.no_connect().unwrap().wire_findings.len(), 0);
     let waived = &after.waived[0];
     assert_eq!((waived.id.key.as_str(), waived.reason.as_str()), (wire.as_str(), "Reserved for the next revision"));
     assert!(matches!(&waived.finding, Finding::WireEnd(finding) if finding.key == wire));
     session.apply("edit.undo", &Value::Null).unwrap();
-    assert_eq!((report(&session).total_findings, report(&session).waived.len()), (2, 0));
+    assert_eq!((report(&session).total_findings, report(&session).waived.len()), (3, 0));
     session.apply("edit.redo", &Value::Null).unwrap();
 
     waive(&mut session, &pin, "Not used").unwrap();
     let clean = report(&session);
-    assert_eq!((clean.total_findings, clean.total_errors(), clean.waived.len()), (0, 0, 2));
+    assert_eq!((clean.total_findings, clean.total_errors(), clean.waived.len()), (1, 0, 2));
     // The focused check of one rule knows nothing about waivers.
     let RuleResult::NoConnectCheck(focused) = erc::NO_CONNECT.evaluate(session.project().unwrap(), 0) else { panic!("another rule") };
     assert_eq!(focused.total_findings, 2);
 
     apply(&mut session, REMOVE, json!({"finding":{"key":pin}})).unwrap();
-    assert_eq!(report(&session).total_findings, 1);
+    assert_eq!(report(&session).total_findings, 2);
     assert!(matches!(apply(&mut session, REMOVE, json!({"finding":{"key":pin}})), Err(CommandError::NotFound(_))));
 }
 
@@ -299,4 +299,115 @@ fn waivers_and_review_comments_are_saved_together() {
     let left = save(&session);
     assert_eq!((&header(&left)["format"], header(&left).get("comments")), (&json!("pcbcraft-project/79"), None));
     assert!(project_owns_comments(&left[ENTRY_POINT]));
+}
+
+/// Single-pin and strict passive-only findings can be waived and turn stale when the net changes.
+#[test]
+fn net_population_findings_can_be_waived_including_strict_passive_only() {
+    let mut session = stub();
+    let single_key = report(&session).single_pin_net().unwrap().findings[0].key.clone();
+    waive(&mut session, &single_key, "Test point stub").unwrap();
+    let waived = report(&session);
+    assert_eq!((waived.single_pin_net().unwrap().total_findings, waived.waived.len()), (0, 1));
+    assert!(matches!(&waived.waived[0].finding, Finding::NetPopulation(f) if f.key == single_key));
+
+    resistor(&mut session, 25_400_000);
+    let first = session.project().unwrap().symbols()[0].terminals()[0];
+    let second = session.project().unwrap().symbols()[1].terminals()[0];
+    apply(&mut session, DRAW_WIRE, json!({"from":second.inspect(),"to":first.inspect(),"bends":[]})).unwrap();
+
+    let strict = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
+    assert_eq!(strict.single_pin_net().unwrap().total_findings, 0);
+    assert_eq!(strict.stale_waivers.len(), 1);
+    let passive_key = strict.passive_only_net().unwrap().findings[0].key.clone();
+    waive(&mut session, &passive_key, "Intentional passive divider").unwrap();
+    let strict_after = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
+    assert_eq!((strict_after.passive_only_net().unwrap().total_findings, strict_after.waived.len()), (0, 1));
+    assert!(matches!(&strict_after.waived[0].finding, Finding::NetPopulation(f) if f.key == passive_key));
+
+    let non_strict = report(&session);
+    assert!(non_strict.waived.is_empty());
+    let stale: Vec<_> = non_strict.stale_waivers.iter().map(|s| s.waiver.finding.key.as_str()).collect();
+    assert_eq!(stale, [single_key.as_str()]);
+
+    apply(&mut session, REMOVE, json!({"finding":{"key":single_key}})).unwrap();
+    let default_after = erc::run(session.project().unwrap(), session.revision());
+    assert!(default_after.waived.is_empty());
+    assert!(default_after.stale_waivers.is_empty());
+    let strict_rerun = erc::run_with_strict(session.project().unwrap(), session.revision(), true);
+    assert_eq!((strict_rerun.passive_only_net().unwrap().total_findings, strict_rerun.waived.len()), (0, 1));
+    assert!(strict_rerun.stale_waivers.is_empty());
+    assert!(matches!(&strict_rerun.waived[0].finding, Finding::NetPopulation(f) if f.key == passive_key));
+}
+
+/// Attaching an excluded `no_connect` terminal to a waived single-pin net changes the net's
+/// circuit fingerprint even though the net key, names, and physical pin count stay the same.
+#[test]
+fn attaching_excluded_terminal_invalidates_single_pin_waiver() {
+    let mut session = stub();
+    let pin_at = session.project().unwrap().symbols()[0].pins()[0];
+    apply(&mut session, crate::net_labels::ADD, json!({"name":"STUB","style":"local","x_nm":pin_at.x_nm,"y_nm":pin_at.y_nm})).unwrap();
+    let before = report(&session);
+    let before_finding = &before.single_pin_net().unwrap().findings[0];
+    let single_key = before_finding.key.clone();
+    let before_names = before_finding.net_names.clone();
+    assert!(single_key.starts_with("single_pin_net/net/"), "{single_key}");
+    waive(&mut session, &single_key, "Test point stub").unwrap();
+    let waived = report(&session);
+    assert_eq!((waived.single_pin_net().unwrap().total_findings, waived.waived.len()), (0, 1));
+
+    let nc_symbol = json!({
+        "format": "pcbcraft-symbol/1",
+        "id": "nc-pin",
+        "revision": 1,
+        "name": "nc-pin",
+        "reference_prefix": "U",
+        "default_value": "nc-pin",
+        "terminals": [{"id": "NC", "electrical_type": "no_connect"}],
+        "units": [{
+            "id": "main",
+            "drawing": [{"type": "rect", "min_nm": [-2_540_000, -1_270_000], "max_nm": [2_540_000, 1_270_000]}],
+            "pins": [{"terminal": "NC", "at_nm": [0, 0]}],
+        }],
+    });
+    session
+        .execute(
+            crate::library::sources::LOAD,
+            &json!({
+                "source": "erc-waiver-test-nc-pin",
+                "documents": {
+                    "library.json": r#"{"format":"pcbcraft-library/1","id":"erc-waiver-test","name":"ERC waiver test symbols","license":"MIT OR Apache-2.0"}"#,
+                    "symbols/nc-pin.json": nc_symbol.to_string(),
+                }
+            }),
+        )
+        .unwrap();
+    let definition = session.libraries().symbol("erc-waiver-test", "nc-pin", 1).unwrap();
+    let digest = crate::library::sources::symbol_digest(&definition).unwrap();
+    apply(
+        &mut session,
+        PLACE_SYMBOL,
+        json!({
+            "library": "erc-waiver-test",
+            "definition": "nc-pin",
+            "definition_revision": 1,
+            "definition_digest": digest,
+            "x_nm": 0,
+            "y_nm": 25_400_000,
+        }),
+    )
+    .unwrap();
+    let first = session.project().unwrap().symbols()[0].terminals()[0];
+    let nc = session.project().unwrap().symbols()[1].terminals()[0];
+    apply(&mut session, crate::CONNECT_PINS, json!({"from":nc.inspect(),"to":first.inspect()})).unwrap();
+
+    let changed = report(&session);
+    let single = changed.single_pin_net().unwrap();
+    assert_eq!(single.total_findings, 1);
+    assert_eq!(single.findings[0].key, single_key);
+    assert_eq!(single.findings[0].net_names, before_names);
+    assert_eq!(single.findings[0].total_pins, 1);
+    assert!(changed.waived.is_empty());
+    let stale: Vec<_> = changed.stale_waivers.iter().map(|s| (s.status, s.waiver.finding.key.as_str())).collect();
+    assert_eq!(stale, [(Stale::Changed, single_key.as_str())]);
 }

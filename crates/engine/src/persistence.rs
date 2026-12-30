@@ -25,23 +25,24 @@ pub(crate) use documents::{
     BOARD_ONLY_FORMAT, BOARD_TEXT_FORMAT, CURVED_DRAWING_BOARD_FORMAT, FILLED_DRAWING_BOARD_FORMAT, HATCHED_ZONE_BOARD_FORMAT,
     LOCAL_NETS_BOARD_FORMAT, MATCHING_MULTI_LAYER_BOARD_FORMAT, MIN_WIDTH_MATCHING_GROUP_BOARD_FORMAT, MULTI_LAYER_ZONE_BOARD_FORMAT,
     PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
-    STITCH_GROUP_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT, ZONE_MIN_WIDTH_BOARD_FORMAT,
-    check_omitted_entry_bytes, decode_documents_with_relation_policy, historical_documents, take_board_record_writes,
+    STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
+    ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes, decode_documents_with_relation_policy, design_rules_entry, historical_documents,
+    take_board_record_writes,
 };
 pub(crate) use documents::{
     BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
-    check_documents_size, design_rules_entry, document_row_framing_bytes, encode_documents_with_omitted_entry_bytes, newest_format,
-    oldest_written_format, simulation_setup_flagged,
+    check_documents_size, document_row_framing_bytes, encode_documents_with_omitted_bytes, newest_format, oldest_written_format, omitted_board_bytes,
+    omitted_entry_bytes, omitted_instances_bytes, simulation_setup_flagged,
 };
 pub mod layout;
 mod part_group_storage;
 pub use documents::{
-    CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents, DocumentsEncoder, ENTRY_POINT,
-    MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT, OLDEST_READABLE_PROJECT_FORMAT,
-    SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT, VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents,
-    document_format, document_limit, encode_documents, has_current_write_formats, is_document_path, migrate_board_layout, project_board_path,
-    project_instances_path, project_layout_root, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
-    project_registered_board_id,
+    BOM_PARTS_PROJECT_FORMAT, CURRENT_BOARD_FORMAT, CURRENT_INSTANCES_FORMAT, CURRENT_PROJECT_FORMAT, CURRENT_SHEET_FORMAT, Documents,
+    DocumentsEncoder, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_DOCUMENTS_BYTES, MAX_STORED_BYTES, MODEL_PROJECT_FORMAT,
+    OLDEST_READABLE_PROJECT_FORMAT, PAGE_REFERENCE_PROJECT_FORMAT, SIMULATION_PROJECT_FORMAT, SIMULATION_SETUP_PATH, STORAGE_PROJECT_FORMAT,
+    VARIANT_PROJECT_FORMAT, convert_legacy_documents, decode_documents, document_format, document_limit, encode_documents, has_current_write_formats,
+    is_document_path, migrate_board_layout, project_board_path, project_instances_path, project_layout_root, project_owns_comments,
+    project_owns_simulation_setup, project_owns_variants, project_registered_board_id,
 };
 mod packed;
 mod power_migration;
@@ -259,6 +260,8 @@ struct ComponentRecord<'a> {
     designator_locked: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     alternates: Option<Vec<crate::part_instances::alternates::Alternate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    bom_parts: Option<Vec<crate::part_instances::bom_parts::BomPart>>,
 }
 
 /// A schematic unit stores only its identity, owner and geometry.
@@ -453,6 +456,7 @@ fn migrate_to_4(document: Document2) -> Result<Document, String> {
             pin_functions: None,
             designator_locked: None,
             alternates: None,
+            bom_parts: None,
         });
         used.insert((definition.id.clone(), definition.revision()), definition);
     }
@@ -600,6 +604,9 @@ impl Encoder {
         }
         if project.components.values().any(|part| !part.alternates.is_empty()) {
             return Err("Alternate parts require split documents or a packed archive.".into());
+        }
+        if project.components.values().any(|part| !part.bom_parts.is_empty()) {
+            return Err("BOM-only parts require split documents or a packed archive.".into());
         }
         if !project.net_classes.definitions.is_empty() {
             return Err("Net classes require split documents or a packed archive.".into());
@@ -769,6 +776,7 @@ impl Encoder {
                     pin_functions: None,
                     designator_locked: None,
                     alternates: None,
+                    bom_parts: None,
                 };
                 let more = self.project.components.last_key_value().is_some_and(|(&last, _)| last != id);
                 write_record(&mut self.bytes, &record, more)?;
@@ -990,6 +998,9 @@ fn validate_with_hierarchy(
         if record.alternates.is_some() {
             return Err("Alternate parts require split project format 76.".into());
         }
+        if record.bom_parts.is_some() {
+            return Err(format!("BOM-only parts require {BOM_PARTS_PROJECT_FORMAT}."));
+        }
         if record.no_connects.is_some() {
             return Err("No-connect intent requires the split marker format.".into());
         }
@@ -1032,6 +1043,7 @@ fn validate_with_hierarchy(
                 part: None,
                 no_connects: BTreeMap::new(),
                 alternates: Vec::new(),
+                bom_parts: Vec::new(),
             },
         );
     }

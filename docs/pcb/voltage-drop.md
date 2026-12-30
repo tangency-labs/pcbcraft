@@ -9,10 +9,22 @@ the [track current capacity](track-capacity.md) check.
 The analysis is request-local like the capacity check: the load currents, the
 temperature rise that scales copper resistivity and the optional drop limit are
 the caller's hypothesis for that run, carried with `request` provenance, and
-never presented as authored intent. Authored declarations from
-[#305](https://github.com/tangency-labs/pcbcraft/issues/305) and calculated
-currents from a later SPICE integration will join as further input modes
-through the same provenance field.
+never presented as authored intent.
+
+Enter **Source (V)** in Layout or pass `"source_voltage": {"value":"5","unit":"V"}`
+for a signed DC supply. Leave it blank to use the addressed net's authored DC
+working voltage, relative to its authored reference. If the declaration needs
+review (for example, the net split or its reference was removed), the trial
+reports drops only unless you enter a supply. A peak AC value or a class
+requirement is not a DC supply. The report's `source_voltage.provenance` is
+`request` for an override or `net_intent` for the fallback. With neither, the
+report omits both `source_voltage` and the pin voltages.
+
+Each calculated load shows **Pin** beside its drop, including on parallel-via
+paths. Each `sink_voltage_v` endpoint is the supply minus the corresponding
+`drop_v` endpoint: a 5 V source and 0.12 V drop give 4.88 V at that pin.
+The optimistic drop gives the higher pin voltage. Layout lists voltages low to
+high; on loops these are scenario results, not guaranteed limits.
 
 ## Check a routed net in PCB Layout
 
@@ -29,6 +41,26 @@ A component rating is not a load current, and a total supply current does not
 specify how it divides among branches. A trial temperature rise is an explicit
 resistivity assumption, not a thermal prediction. The voltage budget is
 optional; without one the check does not make a pass/fail judgment.
+
+Some model refusals or missing facts can stop the trial before it checks
+reachability. For example, if a track’s copper thickness is unspecified and
+there are no model refusals, the trial returns **Unknown** without listing
+islands. Resolve the reported issues and run the trial again.
+
+If the reachability check finds a load that cannot reach the source, the trial
+is **Unsupported**. The card lists every island, starting with the one marked
+**(source)** and including islands with no requested load. Match the legend
+colors to visible tracks, via rings and pin rings on Layout. Hover over an
+island to see its pins. Closing the card or changing the board removes the
+highlight; run again after an edit.
+
+When the trial refuses to solve because a load is unreachable,
+`voltage_drop.islands` contains one entry per connected component: `source`
+(true only for the first entry, which contains the source pad), `pins`
+(footprint:pad names), `objects` (unique track, arc, via and
+zone UUIDs), and `fills` (zone UUID, layer UUID and zero-based retained island
+index triples). A zone can contribute separate pieces to different components.
+Other outcomes return an empty array.
 
 Start with the per-load results and the **Via current** table. On a tree, a drop
 interval that crosses the budget is inconclusive. On a network with loops, the
@@ -133,8 +165,11 @@ never silent:
   shift bounded by the overlap length; width-only overlaps on arcs are
   `unsupported` as ambiguous.
 - **Track ends inside a pad or via** join the land at the track's own end,
-  wherever inside the land it lies; the land's copper is ideal. The same copper
-  connectivity, without resistances, backs [route length](route-length.md).
+  wherever inside the land it lies; the land's copper is ideal and shorts track
+  pieces drawn wholly inside it. An end just outside the land counts as inside
+  when the track's copper around it reaches the land. The same copper connectivity, without
+  resistances, backs [route length](route-length.md), which counts those
+  pieces as drawn track length.
 - **Pad and pin barrels are not modeled**; vias are.
 - **Recesses are not removed from routed copper in the model.** It can return a
   drop for an intact modeled track even where machining would cut the actual

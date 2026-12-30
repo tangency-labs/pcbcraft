@@ -9,11 +9,11 @@
 //!
 //! The verdict is `match`, `mismatch` (opens, shorts or pads absent from the copper) or
 //! `incomplete` when the evidence cannot support a verdict: a required file is missing, the
-//! schematic and board are out of sync, or the package uses geometry or construction the
-//! check does not support. Missing or unreadable files, copper layers the board lacks and a
-//! board without a setup stop the comparison; when only the schematic and board, or the
-//! package's references, are out of sync, opens and shorts are still listed but the verdict
-//! stays incomplete.
+//! schematic and board are out of sync, the package is a panel of several copies, or it uses
+//! geometry or construction the check does not support. Missing or unreadable files, copper
+//! layers the board lacks, a multi-copy panel and a board without a setup stop the comparison;
+//! when only the schematic and board, or the package's references, are out of sync, opens and
+//! shorts are still listed but the verdict stays incomplete.
 
 mod contact;
 mod extract;
@@ -59,6 +59,8 @@ pub enum GapKind {
     OutOfSync,
     /// The package uses geometry or construction this check cannot evaluate.
     UnsupportedGeometry,
+    /// The package holds several copies of the board, whose pads share their names.
+    UnsupportedPanel,
 }
 
 /// One reason the verdict is incomplete, with a message for people.
@@ -173,10 +175,13 @@ pub(crate) struct Expected {
 }
 
 /// The files the board needs for a connectivity verdict.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Required {
     pub copper_layers: usize,
+    /// Whether the board has plated holes through every copper layer.
     pub plated_drill: bool,
+    /// The 1-based first and last copper layers of each blind or buried via file the board needs.
+    pub plated_spans: BTreeSet<[u8; 2]>,
     pub non_plated_drill: bool,
 }
 
@@ -193,8 +198,9 @@ impl PreparedCheck {
     /// Extract the copper connectivity of `package`, the package passed to
     /// [`BoardView::prepare_fabrication_check`], and compare it with the captured nets. This is
     /// the costly part: a union of every copper layer's marks, clipped to the profile, and a
-    /// contact search between islands, holes and pads. It cannot be interrupted, reads no
-    /// session state and returns the same report as [`BoardView::check_fabrication_package`].
+    /// contact search between islands, holes and pads. It cannot be interrupted, but its work is
+    /// bounded: a package that needs more gives an incomplete report. It reads no session state
+    /// and returns the same report as [`BoardView::check_fabrication_package`].
     pub fn run(self, package: &Package) -> Report {
         if let Some(report) = self.stopped {
             return report;
@@ -221,9 +227,9 @@ impl BoardView<'_> {
     }
 
     /// Check an already verified package, such as the one open in Manufacturing, against this
-    /// board's expected nets. Missing files, extra copper layers, a board without a setup or
-    /// unsupported geometry stop before comparing copper; otherwise opens, shorts and missing
-    /// pads decide the verdict. Edits nothing.
+    /// board's expected nets. Missing files, extra copper layers, a board without a setup, a
+    /// panel of several copies or unsupported geometry stop before comparing copper; otherwise
+    /// opens, shorts and missing pads decide the verdict. Edits nothing.
     pub fn check_fabrication_package(self, package: &Package) -> Report {
         self.prepare_fabrication_check(package).run(package)
     }
@@ -231,15 +237,27 @@ impl BoardView<'_> {
     /// The board side of [`Self::check_fabrication_package`]: the expected nets and the files
     /// the board needs, read from this view so the copper comparison can run without it, for
     /// example on a worker thread. Reading the accepted netlist is the only work here; when a
-    /// required file is missing or the board has no setup, the prepared check already holds its
-    /// `incomplete` report. Edits nothing.
+    /// required file is missing, the board has no setup or the package is a panel of several
+    /// copies, the prepared check already holds its `incomplete` report. Edits nothing.
     pub fn prepare_fabrication_check(self, package: &Package) -> PreparedCheck {
         let expected = self.expected_connectivity();
-        let stopped = match self.required_files() {
-            Err(message) => Some(vec![Gap { kind: GapKind::OutOfSync, message }]),
-            Ok(required) => Some(missing_files(package, required)).filter(|missing| !missing.is_empty()),
+        let mut gaps = match self.required_files() {
+            Err(message) => vec![Gap { kind: GapKind::OutOfSync, message }],
+            Ok(required) => missing_files(package, required),
         };
-        PreparedCheck { stopped: stopped.map(|gaps| Report::incomplete(&expected, gaps, Counts::default())), expected }
+        // Every copy writes the same references and pad numbers, so correct copies would look open.
+        let copies = package.layers.iter().map(|layer| layer.panel_copies).max().unwrap_or_default();
+        if copies > 1 {
+            gaps.push(Gap {
+                kind: GapKind::UnsupportedPanel,
+                message: format!(
+                    "The package is a panel of {copies} board copies whose pads share their names, so the check cannot tell the \
+                     copies apart. A single-board export can be checked, but that does not verify this panel."
+                ),
+            });
+        }
+        let stopped = (!gaps.is_empty()).then(|| Report::incomplete(&expected, gaps, Counts::default()));
+        PreparedCheck { stopped, expected }
     }
 
     /// The pads each accepted net must join, through the accepted terminal-to-pad mapping, keyed
@@ -346,20 +364,20 @@ impl BoardView<'_> {
         expected
     }
 
-    /// The copper layer count of the board setup and whether it has plated or non-plated holes.
-    /// Fails without a board setup, or when a drill size cannot be written.
+    /// The copper layer count of the board setup, whether it has plated through or non-plated
+    /// holes, and the layer pairs of its blind and buried via files. Fails without a board setup,
+    /// when a drill size cannot be written, or when a via ends on a layer that is not copper.
     fn required_files(self) -> Result<Required, String> {
         let setup = self.setup().ok_or("The board has no setup, so its copper layers are unknown.")?;
+        let (through, spans) = self.plated_drill_files(&super::super::copper_order(setup))?;
+        let plated_spans = spans.into_keys().map(|span| span.map(|layer| u8::try_from(layer).unwrap_or(u8::MAX))).collect();
         let copper_layers = setup.layers().iter().filter(|layer| layer.purpose == crate::board::setup::LayerPurpose::Copper).count();
-        Ok(Required {
-            copper_layers,
-            plated_drill: !self.plated_drill_hits()?.is_empty(),
-            non_plated_drill: !self.non_plated_drill_hits()?.is_empty(),
-        })
+        Ok(Required { copper_layers, plated_drill: !through.is_empty(), plated_spans, non_plated_drill: !self.non_plated_drill_hits()?.is_empty() })
     }
 }
 
-/// Each required file the package lacks, and any copper plot beyond the board's layer count.
+/// Each required file the package lacks, and any copper plot or via drill file beyond the
+/// board's layer count.
 /// An open or empty profile is unsupported construction.
 fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
     let mut gaps = Vec::new();
@@ -376,12 +394,24 @@ fn missing_files(package: &Package, required: Required) -> Vec<Gap> {
             message: format!("The package plots copper layer L{extra}, but the board has {} copper layers.", required.copper_layers),
         });
     }
+    if let Some([first, last]) = package.layers.iter().filter_map(|layer| layer.drilled).find(|[_, last]| usize::from(*last) > required.copper_layers)
+    {
+        gaps.push(Gap {
+            kind: GapKind::OutOfSync,
+            message: format!("The package drills vias from L{first} to L{last}, but the board has {} copper layers.", required.copper_layers),
+        });
+    }
     let has = |role: LayerRole| package.layers.iter().any(|layer| layer.role == role);
     if !has(LayerRole::Profile) {
         gaps.push(missing("The package has no board profile, so the board's extent is unknown.".into()));
     }
-    if required.plated_drill && !has(LayerRole::PlatedDrill) {
+    if required.plated_drill && !package.layers.iter().any(|layer| layer.role == LayerRole::PlatedDrill && layer.drilled.is_none()) {
         gaps.push(missing("The board has plated holes, but the package has no plated drill file.".into()));
+    }
+    for &[first, last] in &required.plated_spans {
+        if !package.layers.iter().any(|layer| layer.role == LayerRole::PlatedDrill && layer.drilled == Some([first, last])) {
+            gaps.push(missing(format!("The board has vias from L{first} to L{last}, but the package has no plated drill file for them.")));
+        }
     }
     if required.non_plated_drill && !has(LayerRole::NonPlatedDrill) {
         gaps.push(missing("The board has non-plated holes, but the package has no non-plated drill file.".into()));

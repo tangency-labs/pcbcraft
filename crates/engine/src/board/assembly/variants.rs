@@ -159,6 +159,14 @@ impl Variant {
         Ok(Cow::Owned(effective))
     }
 
+    /// A stored value override of `part` as this build's BOM shows it: a quantity of the listed
+    /// selection (the substitute, else Base's) in its display form, any other text as stored.
+    /// Reads the selection only, so a table can call it for every cell it draws.
+    pub(crate) fn shown_value<'v>(&self, part: &PartInstance, value: &'v str) -> Cow<'v, str> {
+        let selection = self.substitutions.get(&part.ordinal).or(part.part.as_ref());
+        selection.and_then(|selection| selection.display_primary_input(value)).map_or(Cow::Borrowed(value), Cow::Owned)
+    }
+
     /// `project` with every part as this build lists it ([`Self::effective`]), so that text which
     /// refers to a part, such as `${VALUE}` or `${R1:VALUE}`, resolves to this build's values.
     /// Only the part table differs; the authored project is not changed. The copy shares the
@@ -325,7 +333,7 @@ impl Variant {
 /// example a new custom field past the 64-field limit once the removed fields are gone, or a
 /// value field validation refuses), so the substitution is refused rather than listed without
 /// that field.
-fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
+pub(crate) fn substitute_into(part: &mut PartInstance, substitute: &Selection) -> Result<(), String> {
     part.alternates.clear();
     let record = substitute.manufacturer.as_ref();
     let ordering = [("manufacturer", record.map(|record| &record.manufacturer)), ("manufacturer_part_number", record.map(|record| &record.mpn))];
@@ -456,41 +464,11 @@ fn base_package(project: &Project, assignments: &BTreeMap<u64, Assignment>, part
     })
 }
 
-/// The first way `substitute` differs from the Base part's accepted package (see
-/// [`base_package`]; `assignments` are the project's effective package choices), checked in
-/// order: the package (its footprint key, then its footprint content, which must equal the
-/// footprint pinned in the project), the terminal functions (each terminal's name and electrical
-/// type, and the alternate function selected on the Base part, which the substitute must declare
-/// with the same type), then the terminal-to-pad map and unconnected pads. None means
-/// mapping-compatible; electrical suitability is not checked.
-pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance, substitute: &Selection) -> Option<String> {
-    let accepted = match base_package(project, assignments, part) {
-        Ok(accepted) => accepted,
-        Err(reason) => return Some(reason),
-    };
+/// The first way `substitute`'s symbol terminals differ from `part`'s live terminals: each
+/// terminal's name and electrical type, and any alternate function selected on `part`, which the
+/// substitute must declare with the same electrical type.
+pub(crate) fn terminal_mismatch(project: &Project, part: &PartInstance, substitute: &Selection) -> Option<String> {
     let choices = project.pin_functions.owner(part.ordinal);
-    let Some(id) = &substitute.package else { return Some("package: the substitute names no package".into()) };
-    let Some(package) = substitute.resolved.definition.packages.get(id) else {
-        return Some(format!("package: the substitute has no package {id}"));
-    };
-    let footprint = &package.footprint;
-    if (footprint.library.as_str(), footprint.id.as_str(), footprint.revision)
-        != (accepted.library.as_str(), accepted.definition.as_str(), accepted.definition_revision)
-    {
-        return Some(format!(
-            "package: the substitute's package {id} uses footprint {}/{} revision {}, Base uses {}/{} revision {}",
-            footprint.library, footprint.id, footprint.revision, accepted.library, accepted.definition, accepted.definition_revision
-        ));
-    }
-    // The same key can resolve to other content (a library source removed and added again), so
-    // the substitute's footprint must equal the one the project pinned and the board uses.
-    let pinned = project.assignment_definition(&accepted.key());
-    if pinned.is_none() || substitute.resolved.footprints.get(id) != pinned {
-        return Some(format!(
-            "package: the substitute's footprint {}/{} revision {} differs in content from the footprint pinned in this project",
-            footprint.library, footprint.id, footprint.revision
-        ));
-    }
     let symbol = match substitute.resolved.schematic_symbol() {
         Ok(symbol) => symbol,
         Err(error) => return Some(format!("terminal function: {error}")),
@@ -542,6 +520,46 @@ pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment
     }
     if let Some(extra) = symbol.pins.iter().find(|pin| !part.definition.pins.iter().any(|base| base.number == pin.number)) {
         return Some(format!("terminal function: the substitute adds terminal {} ({})", extra.number, extra.electrical_type.as_str()));
+    }
+    None
+}
+
+/// The first way `substitute` differs from the Base part's accepted package (see
+/// [`base_package`]; `assignments` are the project's effective package choices), checked in
+/// order: the package (its footprint key, then its footprint content, which must equal the
+/// footprint pinned in the project), the terminal functions (each terminal's name and electrical
+/// type, and the alternate function selected on the Base part, which the substitute must declare
+/// with the same type), then the terminal-to-pad map and unconnected pads. None means
+/// mapping-compatible; electrical suitability is not checked.
+pub(crate) fn mismatch(project: &Project, assignments: &BTreeMap<u64, Assignment>, part: &PartInstance, substitute: &Selection) -> Option<String> {
+    let accepted = match base_package(project, assignments, part) {
+        Ok(accepted) => accepted,
+        Err(reason) => return Some(reason),
+    };
+    let Some(id) = &substitute.package else { return Some("package: the substitute names no package".into()) };
+    let Some(package) = substitute.resolved.definition.packages.get(id) else {
+        return Some(format!("package: the substitute has no package {id}"));
+    };
+    let footprint = &package.footprint;
+    if (footprint.library.as_str(), footprint.id.as_str(), footprint.revision)
+        != (accepted.library.as_str(), accepted.definition.as_str(), accepted.definition_revision)
+    {
+        return Some(format!(
+            "package: the substitute's package {id} uses footprint {}/{} revision {}, Base uses {}/{} revision {}",
+            footprint.library, footprint.id, footprint.revision, accepted.library, accepted.definition, accepted.definition_revision
+        ));
+    }
+    // The same key can resolve to other content (a library source removed and added again), so
+    // the substitute's footprint must equal the one the project pinned and the board uses.
+    let pinned = project.assignment_definition(&accepted.key());
+    if pinned.is_none() || substitute.resolved.footprints.get(id) != pinned {
+        return Some(format!(
+            "package: the substitute's footprint {}/{} revision {} differs in content from the footprint pinned in this project",
+            footprint.library, footprint.id, footprint.revision
+        ));
+    }
+    if let Some(reason) = terminal_mismatch(project, part, substitute) {
+        return Some(reason);
     }
     let terminals: BTreeSet<&str> = accepted.mapping.keys().chain(package.mapping.keys()).map(String::as_str).collect();
     for terminal in terminals {
