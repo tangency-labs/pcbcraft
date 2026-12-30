@@ -153,6 +153,9 @@ impl PcbApp {
     }
     /// Validate on the editor thread, then reuse no-clobber disk publication and uncertain-save
     /// recovery. Completion never publishes a project edit or enables placement of an unresolved draft.
+    /// If a failed refresh kept the original library, a retry can only confirm files that
+    /// match the captured bytes exactly. Missing files leave the publication unconfirmed
+    /// until the library reloads successfully and the user retries.
     pub(crate) fn publish_part_document(
         &mut self,
         ctx: &egui::Context,

@@ -637,6 +637,9 @@ impl PcbApp {
     }
 
     /// Destination changes prepare an explicit derivative; only host-confirmed writes rebind it.
+    /// If a failed refresh kept the original library, a retry can only confirm files that
+    /// match the captured bytes exactly. Missing files leave the publication unconfirmed
+    /// until the library reloads successfully and the user retries.
     pub(crate) fn publish_library_item_as(
         &mut self,
         ctx: &Context,
@@ -755,6 +758,9 @@ impl PcbApp {
     }
 
     /// Start the import worker for [`Self::import_library_model`].
+    /// After a failed refresh, a retry can only confirm an exact match for the captured model
+    /// and its record in the retained library. If either file is missing, the import stays
+    /// unconfirmed until the library reloads successfully and the user retries.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_library_model_import(&mut self, ctx: &Context, params: &Value) -> Result<(), String> {
         use pcbcraft_engine::library::model_import;
@@ -834,6 +840,9 @@ impl PcbApp {
 
     /// Verify the unconfirmed model import without preparing another
     /// (`app.library_verify_model_import`, Parts Library › New › 3D model, Review edits).
+    /// While the library is retained after a failed refresh, verification only confirms files
+    /// that match the captured bytes exactly. Missing files leave the import unconfirmed
+    /// until the library reloads successfully and the user retries.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn verify_model_import(&mut self, ctx: &Context) -> Result<(), String> {
         if self.library_editors.busy() || self.library_sources.busy() || self.library_mutation_busy() {
