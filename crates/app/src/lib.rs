@@ -1309,7 +1309,7 @@ impl PcbApp {
     }
 
     /// Clear a placement advisory only when it belongs to the given view.
-    pub(super) fn clear_placement_notice_for(&mut self, view: ViewId) {
+    fn clear_placement_notice_for(&mut self, view: ViewId) {
         if self.placement_notice.as_ref().is_some_and(|(_, owner, _)| *owner == view) {
             self.placement_notice = None;
         }
