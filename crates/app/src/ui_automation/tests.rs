@@ -1603,7 +1603,10 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
     let handles = handles["handles"].as_array().unwrap();
     assert!(handles.iter().any(|target| target["name"] == format!("{scope}Move") && target["enabled"] == true), "{handles:?}");
-    assert!(handles.iter().all(|target| target["name"] == format!("{scope}Move")), "a sheet pin offers Move only: {handles:?}");
+    // A pin on the right edge offers Move and the mirror that moves it, X (#2124).
+    let names = [format!("{scope}Move"), format!("{scope}Mirror X")];
+    assert!(handles.iter().any(|target| target["name"] == names[1] && target["enabled"] == true), "{handles:?}");
+    assert!(handles.iter().all(|target| names.iter().any(|name| target["name"] == *name)), "a right-edge pin offers Move and Mirror X: {handles:?}");
     let revision = h.state().session.revision();
     click_handle(&mut h, &format!("{scope}Move"));
     let to = at(&mut h, 16 * G, 8 * G);
@@ -1621,6 +1624,19 @@ fn named_input_moves_a_sheet_pin_by_its_menu_and_by_a_drag() {
     assert_eq!(project.endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 0 }));
     assert_eq!(project.sheet_symbols()[0].at, Point { x_nm: 0, y_nm: 0 }, "the sheet stays");
     assert_eq!(h.state().session.revision(), revision + 2);
+
+    // On the top edge the menu offers Mirror Y, which moves the pin to the bottom edge.
+    let stub = at(&mut h, 6 * G, G / 2);
+    command(&mut h, "ui.click", json!({"window":0,"button":"right","target":stub})).unwrap();
+    assert_eq!(finish(&mut h)["state"], "completed");
+    h.run();
+    let handles = command(&mut h, "ui.handles", json!({"window":0,"prefix":scope})).unwrap();
+    let handles = handles["handles"].as_array().unwrap();
+    assert!(handles.iter().any(|target| target["name"] == format!("{scope}Mirror Y") && target["enabled"] == true), "{handles:?}");
+    assert!(!handles.iter().any(|target| target["name"] == format!("{scope}Mirror X")), "{handles:?}");
+    click_handle(&mut h, &format!("{scope}Mirror Y"));
+    assert_eq!(h.state().session.project().unwrap().endpoint_position(end), Some(Point { x_nm: 6 * G, y_nm: 10 * G }));
+    assert_eq!(h.state().session.revision(), revision + 3);
 }
 
 /// Wait for a named click's accepted UI pass before inspecting or sending more input.
