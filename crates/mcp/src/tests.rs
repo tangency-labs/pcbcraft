@@ -611,7 +611,10 @@ fn erc_run_and_report_are_shared_with_mcp() {
     assert_eq!(ran["erc_report"]["rules"][6]["rule"], "voltage_rating");
     assert_eq!(ran["erc_report"]["rules"][7]["rule"], "capacitor_polarity");
     crate::backend::call_session(&mut s, "engine.execute", &json!({"command":"project.rename","params":{"name":"Changed"},"inspect":false})).unwrap();
-    assert_eq!(call(&mut s, erc::REPORT), json!({"revision":s.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    assert_eq!(
+        call(&mut s, erc::REPORT),
+        json!({"revision":s.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+    );
 }
 
 /// Hierarchy pairing findings are returned through the shared `schematic.run_erc` and

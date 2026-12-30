@@ -85,7 +85,7 @@ fn open_bank() -> String {
 
 /// A two-pin custom symbol with optional declared simulation model, for testing pull-resistor
 /// recognition independently of bundled definitions.
-fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
+pub(in crate::erc) fn two_pin_symbol(id: &str, name: &str, second_type: ElectricalType, simulation_model: Option<&str>) -> String {
     let mut symbol = json!({
         "format": if simulation_model.is_some() { "pcbcraft-symbol/10" } else { "pcbcraft-symbol/1" },
         "id": id,
@@ -234,10 +234,11 @@ fn open_outputs_without_a_pull_warn_once_and_list_only_open_pins() {
     assert_eq!(session.inspect(), inspected_before);
 
     let rules = first["erc_report"]["rules"].as_array().unwrap();
-    let rule = rules.iter().find(|rule| rule["rule"] == RULE_ID).unwrap();
-    assert_eq!(rule["title"], "Missing pull resistors");
-    assert_eq!(rule["total_findings"], 1);
-    assert_eq!(rule["result"]["missing_pull_check"]["findings"][0]["severity"], "warning");
+    let last = rules.iter().find(|run| run["rule"] == RULE_ID).unwrap();
+    assert_eq!(last["rule"], RULE_ID);
+    assert_eq!(last["title"], "Missing pull resistors");
+    assert_eq!(last["total_findings"], 1);
+    assert_eq!(last["result"]["missing_pull_check"]["findings"][0]["severity"], "warning");
 
     let (report, status) = session.erc_report().unwrap();
     assert_eq!(status, erc::Status::Current);

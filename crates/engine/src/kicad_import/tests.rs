@@ -3,6 +3,52 @@ use crate::persistence::{decode_documents, encode_documents};
 
 const DIVIDER: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../kicad/tests/fixtures/divider.kicad_sch"));
 
+/// A finished file import replaces the open project as one undo step, with the project exactly
+/// as the importer built it. A read-only session refuses it and keeps what it has.
+#[test]
+fn a_finished_file_import_is_adopted_as_one_undo_step() {
+    let imported = import(DIVIDER, "Divider").unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"name": "Before"})).unwrap();
+    let before = session.snapshot().unwrap();
+    let revision = session.adopt_kicad_import(&imported).unwrap();
+    assert_eq!(revision, session.revision());
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &imported.project));
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
+
+    let mut reader = Session::with_scope(crate::SessionScope::ReadOnly);
+    reader.open_snapshot(before.clone());
+    let revision = reader.revision();
+    assert!(matches!(reader.adopt_kicad_import(&imported), Err(CommandError::OutOfScope { command: IMPORT_FILES })));
+    assert!(Arc::ptr_eq(&reader.snapshot().unwrap(), &before));
+    assert_eq!(reader.revision(), revision);
+}
+
+/// Importing the same files again over the project they gave keeps the object IDs the session
+/// reserved since then, so a later save cannot hand a retired ID out again.
+#[test]
+fn a_repeated_file_import_keeps_the_reserved_ids() {
+    let imported = import(DIVIDER, "Divider").unwrap();
+    let mut session = Session::default();
+    session.adopt_kicad_import(&imported).unwrap();
+    let wire = json!({
+        "from": {"x_nm": 254_000_000, "y_nm": 254_000_000},
+        "to": {"x_nm": 266_700_000, "y_nm": 254_000_000},
+        "bends": [],
+        "expected_revision": session.revision(),
+    });
+    session.apply("schematic.draw_wire", &wire).unwrap();
+    let reserved = session.snapshot().unwrap().numeric_id_high_water;
+    assert!(reserved > imported.project.numeric_id_high_water, "the edit reserved new IDs");
+
+    session.adopt_kicad_import(&imported).unwrap();
+    let again = session.snapshot().unwrap();
+    assert!(again.same_document(&imported.project));
+    assert_eq!(again.numeric_id_high_water, reserved);
+    assert_eq!(again.highest_id(), imported.project.highest_id(), "only the reservation is kept");
+}
+
 #[test]
 fn imported_filled_arc_keeps_its_solid_segment() {
     use crate::{
@@ -2232,6 +2278,27 @@ fn electrical_variables_check_the_finished_name_and_marker_kind() {
     let mixed = file("(label \"${SIGNAL}\" (at 0 0 0)) (global_label \"RESET\" (at 10 0 0) (shape input))");
     let error = import_with_settings(&mixed, "Expressions", Some(&settings)).unwrap_err();
     assert!(error.to_string().contains("different kinds of electrical marker"), "{error}");
+}
+
+/// A file import marks the project as replaced also when it gives the document the session
+/// opened, so a host that saves in place asks for Save As. Undo gives the opened project back
+/// with its save location, and Redo marks the replacement again.
+#[test]
+fn a_file_import_over_the_opened_project_is_a_replacement() {
+    let imported = import(DIVIDER, "Divider").unwrap();
+    let mut session = Session::default();
+    session.open_snapshot(Arc::clone(&imported.project));
+    session.apply("project.rename", &json!({"name": "Edited"})).unwrap();
+    assert!(!session.project_was_replaced());
+
+    session.adopt_kicad_import(&imported).unwrap();
+    assert!(session.snapshot().unwrap().same_document(&imported.project));
+    assert!(session.project_was_replaced(), "the import replaced the opened project");
+    session.apply("edit.undo", &json!({})).unwrap();
+    assert_eq!(session.snapshot().unwrap().name, "Edited");
+    assert!(!session.project_was_replaced());
+    session.apply("edit.redo", &json!({})).unwrap();
+    assert!(session.project_was_replaced());
 }
 
 /// A file with a two-pin part `L:Mcu`, whose pin 1 `I` (input) has `alternates` and is drawn with

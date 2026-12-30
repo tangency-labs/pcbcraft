@@ -434,7 +434,7 @@ impl PcbApp {
             540.0,
             &mut draft,
             |ui, draft| {
-                drawing = form(ui, draft, idle);
+                drawing = properties::label_column(ui, ui.available_width() * 0.4, |ui| form(ui, draft, idle));
                 if !stale
                     && let Some(panel) = &draft.content.panel
                     && let Some(board) = self.session.project().and_then(|p| p.board_view(draft.board))

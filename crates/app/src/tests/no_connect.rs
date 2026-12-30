@@ -970,7 +970,7 @@ fn erc_dialog_current_state_lists_the_session_report() {
     let check = report.no_connect().unwrap();
     assert_eq!((check.total_markers, check.total_findings), (1, 3));
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Label name conflicts"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts"
     ));
     h.get_by_label("No-connect markers: 1 · Findings: 3");
     assert!(h.query_by_label("No problems found.").is_none());
@@ -1010,7 +1010,7 @@ fn erc_dialog_shows_current_pin_conflicts_only() {
     assert_eq!((conflicts.error_count, conflicts.warning_count), (1, 0));
     let revision = ran.revision;
     h.get_by_label(&format!(
-        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Label name conflicts"
+        "Revision {revision} · No-connect and unconnected pins · Bus names and entries · Unmatched hierarchical labels · Undriven input nets · Conflicting drivers · Pin-type and interface conflicts · Capacitor polarity · Nets with several names · Missing pull resistors · Single-pin nets · Label name conflicts"
     ));
     let label = format!("error · output:output · {}", conflicts.findings[0].net);
     h.get_by_label_contains(&label);
@@ -1096,8 +1096,13 @@ fn erc_dialog_navigates_to_open_collectors_without_a_pull() {
     check_driver_row("open_collector", "2 open-collector/emitter pin(s) without a pull resistor (warning)");
 }
 
-/// Check Show navigation for a pair of `input` pins (undriven input), `output` pins (multiple
-/// drivers) or `open_collector` pins (missing pull), using the corresponding report's net name.
+#[test]
+fn erc_dialog_reruns_in_strict_mode_and_navigates_to_passive_pins() {
+    check_driver_row("passive", "2 passive pins only (warning)");
+}
+
+/// Check Show navigation for input, output, open-collector and strict passive-only pairs,
+/// using the corresponding report's net name.
 fn check_driver_row(kind: &str, summary: &str) {
     use pcbcraft_engine::{CONNECT_PINS, library::sources};
 
@@ -1128,12 +1133,23 @@ fn check_driver_row(kind: &str, summary: &str) {
     let mut h = Harness::builder().with_size(egui::vec2(1400., 900.)).build_ui_state(|ui, app: &mut PcbApp| app.frame(ui), app);
     h.run();
     open_erc(&mut h);
+    if kind == "passive" {
+        h.get_by_label("No problems found.");
+        assert!(h.query_by_label_contains("· Passive-only nets").is_none());
+        click(&mut h, "Strict (passive-only nets)");
+        h.get_by_label_contains("· Passive-only nets");
+        click(&mut h, "Voltage ratings…");
+        click(&mut h, "OK");
+        assert!(h.state().session.erc_report().unwrap().0.strict);
+        h.get_by_label_contains("· Passive-only nets");
+    }
     let (report, status) = h.state().session.erc_report().unwrap();
     assert_eq!(status, pcbcraft_engine::erc::Status::Current);
     assert_eq!(report.no_connect().unwrap().total_findings, 0);
     let expected = if kind == "output" { 2 } else { 1 };
     assert_eq!(report.total_findings, expected);
     let name = match kind {
+        "passive" => &report.passive_only_net().unwrap().findings[0].net_name,
         "input" => &report.undriven_input().unwrap().findings[0].net_name,
         "open_collector" => &report.missing_pull().unwrap().findings[0].net_name,
         _ => &report.multiply_driven().unwrap().findings[0].net_name,
@@ -1222,8 +1238,11 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     assert_eq!(read, json!({"revision":shown.revision,"status":"current","erc_report":serde_json::to_value(&*shown).unwrap()}));
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0), "reading never reruns");
     let check = &read["erc_report"]["rules"][0]["result"]["no_connect_check"];
-    // The dialog leaves out voltage ratings while no part was compared.
-    let titles = read["erc_report"]["rules"].as_array().unwrap().iter().filter(|rule| rule["rule"] != "voltage_rating");
+    // The report retains disabled rules. The dialog omits them and ratings with no parts to compare.
+    let rules = read["erc_report"]["rules"].as_array().unwrap();
+    let passive = rules.iter().find(|rule| rule["rule"] == "passive_only_net").unwrap();
+    assert_eq!(passive["result"]["passive_only_net_check"]["enabled"], false);
+    let titles = rules.iter().filter(|rule| rule["rule"] != "voltage_rating" && rule["rule"] != "passive_only_net");
     let titles = titles.map(|rule| rule["title"].as_str().unwrap()).collect::<Vec<_>>().join(" · ");
     h.get_by_label(&format!("Revision {} · {titles}", read["revision"]));
     h.get_by_label(&format!("No-connect markers: {} · Findings: {}", check["total_markers"], read["erc_report"]["total_findings"]));
@@ -1274,7 +1293,10 @@ fn erc_dialog_and_live_mcp_read_the_same_report() {
     let revision = h.state().session.revision();
     call(&mut h, "project.rename", json!({"name":"Changed"})).unwrap();
     let stale = call(&mut h, erc::REPORT, json!({})).unwrap();
-    assert_eq!(stale, json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"rerun":erc::RUN}));
+    assert_eq!(
+        stale,
+        json!({"revision":h.state().session.revision(),"status":"stale","report_revision":revision,"strict":false,"rerun":erc::RUN,"rerun_params":{"strict":false}})
+    );
     let source = h.state().views.active.input(&h.state().session).unwrap();
     h.state_mut().dialog = Dialog::NoConnects(Box::new(crate::no_connect::Inspection::new(source)));
     h.run();
@@ -1330,8 +1352,8 @@ fn erc_dialog_without_a_schematic_view_disables_actions_and_stays_open() {
     assert!(Arc::ptr_eq(&shown, &h.state().session.erc_report().unwrap().0));
 }
 
-/// Tab moves through the finding rows in order, then Run again, Voltage ratings and Close; Escape closes the
-/// dialog and keeps the session's report.
+/// Tab moves through the finding rows in order, then Run again, Strict, Voltage ratings and Close;
+/// Escape closes the dialog and keeps the session's report.
 #[test]
 fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     let mut h = marked_editor();
@@ -1341,8 +1363,19 @@ fn erc_dialog_keyboard_focus_moves_through_rows_then_actions() {
     h.run();
     assert!(h.get_by_label("Show J1 pin 2").is_focused());
     let waive = "Waive…";
-    for next in [waive, "Show J1 pin 3", waive, "Show J1 pin 4", waive, "Show J1 pin 1", "Remove marker", "Run again", "Voltage ratings…", "Close"]
-    {
+    for next in [
+        waive,
+        "Show J1 pin 3",
+        waive,
+        "Show J1 pin 4",
+        waive,
+        "Show J1 pin 1",
+        "Remove marker",
+        "Run again",
+        "Strict (passive-only nets)",
+        "Voltage ratings…",
+        "Close",
+    ] {
         h.key_press(Key::Tab);
         h.run();
         assert!(h.get_all_by_label(next).any(|node| node.is_focused()), "Tab reaches {next}");

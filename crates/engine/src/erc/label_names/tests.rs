@@ -186,7 +186,8 @@ fn erc_reports_the_placement_limit_and_preserves_total() {
             label(&mut s, main, "EN", "local", 150 * G);
         }
         let ran = s.execute(RUN, &json!({})).unwrap();
-        let report = &ran["erc_report"]["rules"][10]["result"]["label_names"];
+        let rules = ran["erc_report"]["rules"].as_array().unwrap();
+        let report = &rules.iter().find(|rule| rule["rule"] == erc::LABEL_NAMES.id).unwrap()["result"]["label_names"];
         assert_eq!(report["truncated"], total > 16);
         assert_eq!(report["total_findings"], 1);
         let usage = &report["findings"][0]["names"][0];

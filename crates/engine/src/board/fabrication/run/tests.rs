@@ -306,6 +306,7 @@ fn captured_fabrication_run_identifies_content_across_openings() {
     let later = first.generate().unwrap();
     assert_eq!(before, later);
     assert_eq!(super::super::zip(before.files()).unwrap(), super::super::zip(later.files()).unwrap());
+    assert_eq!(before.clone().into_archive().unwrap(), later.into_archive().unwrap());
     assert_ne!(first.captured_at_utc(), second.captured_at_utc());
     assert_eq!(first.project_guid(), second.project_guid());
     assert_eq!(first.source_revision(), second.source_revision());
