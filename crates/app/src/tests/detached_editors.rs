@@ -3284,3 +3284,61 @@ fn opening_a_sheet_from_a_detached_window_keeps_each_windows_panels() {
     assert!(!app.net_inspector.open, "the root window must keep its own closed Net Inspector");
     assert!(app.saved_editor_panels(HostId(1)).nets, "the detached window keeps its open Net Inspector");
 }
+
+/// An open Follow Board Edge dialog in a detached PCB window owns `window_dialog_host()` and
+/// disables main-window Preferences controls so Preferences cannot silently discard the draft.
+#[test]
+fn board_edge_route_in_detached_window_blocks_main_preferences() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let (mut h, peer) = multi_window();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    let layers = h.state().session.project().unwrap().boards().next().unwrap().layers();
+    let outline = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+    let front = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front)).unwrap().id;
+    let p = |x_nm, y_nm| Point { x_nm, y_nm };
+    let revision = h.state().session.revision();
+    h.state_mut().run(
+        pcbcraft_engine::ADD_DRAWING,
+        &json!({
+            "layer": outline,
+            "closed": true,
+            "points": [p(0, 0), p(20_000_000, 0), p(20_000_000, 20_000_000), p(0, 20_000_000)],
+            "expected_revision": revision,
+        }),
+    );
+    assert_eq!(h.state().message, None);
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open PCB Layout in new window");
+    h.run_steps(4);
+
+    let child = h.state().views.hosts[&HostId(1)].focused;
+    let drawn = h.state().views.active.id();
+    h.state_mut().views.bind(child);
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.state_mut().begin_board_edge_route();
+    h.state_mut().views.bind(drawn);
+    h.run_steps(4);
+
+    assert!(matches!(h.state().dialog, Dialog::BoardEdgeRoute(_)));
+    assert_eq!(h.state().window_dialog_host(), Some(HostId(1)));
+    assert_eq!(h.state().dialog_host(), HostId(1));
+    assert!(h.query_by_label("Preview edge route").is_none(), "dialog must render in the detached window");
+    child_rect(&peer, "Preview edge route");
+
+    let revision = h.state().session.revision();
+    focus(&mut h, &peer, false);
+    assert!(h.get_by_label("Preferences").accesskit_node().is_disabled());
+    let prefs = h.get_by_label("Preferences").rect().center();
+    window_click(&mut h, None, prefs);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::Comma);
+    h.run_steps(4);
+    assert!(matches!(h.state().dialog, Dialog::BoardEdgeRoute(_)), "Preferences must not replace the detached edge-route draft");
+    assert_eq!(h.state().session.revision(), revision);
+
+    let cancel = child_rect(&peer, "Cancel").center();
+    child_click_at(&mut h, &peer, cancel);
+    assert!(matches!(h.state().dialog, Dialog::None));
+    assert_eq!(h.state().window_dialog_host(), None);
+    assert!(!h.get_by_label("Preferences").accesskit_node().is_disabled());
+}

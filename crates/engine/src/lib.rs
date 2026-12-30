@@ -10916,7 +10916,6 @@ impl Session {
             | board::impedance::ESTIMATE_IMPEDANCE
             | board::impedance::SOLVE_ROUTED_NET
             | board::route::PLAN_ROUTE
-            | board::route::PLAN_EDGE_ROUTE
             | board::route_quality::ROUTE_QUALITY
             | EXPORT_FABRICATION
             | EXPORT_TEST_POINT_PLOT
@@ -11003,6 +11002,7 @@ impl Session {
             | board::matching_groups::REMOVE
             | board::matching_groups::INSPECT
             | DELETE_ITEMS => self.project.is_some(),
+            board::route::PLAN_EDGE_ROUTE => self.project.is_some() && board::route::EDGE_ROUTE_UNAVAILABLE.is_none(),
             // Lengths are routed on a board, so a schematic-only project has no report.
             board::matching_groups::report::REPORT
             // A rule set belongs to one board as well.
@@ -12822,6 +12822,9 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
+                board::route::PLAN_EDGE_ROUTE => {
+                    board::route::EDGE_ROUTE_UNAVAILABLE.unwrap_or("`pcb.plan_edge_route` can't run now").to_owned()
+                }
                 board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
@@ -14148,6 +14151,8 @@ impl Session {
         self.require_revision(params["expected_revision"].as_u64())
     }
 
+    /// Require `expected` to be present and match `self.revision`, returning
+    /// [`CommandError::StaleRevision`] when the expected revision is missing or mismatched.
     fn require_revision(&self, expected: Option<u64>) -> Result<(), CommandError> {
         if expected != Some(self.revision) {
             return Err(CommandError::StaleRevision { current: self.revision });
@@ -14155,6 +14160,10 @@ impl Session {
         Ok(())
     }
 
+    /// Parse `expected_revision` from `params` according to each command's contract:
+    /// `pcb.plan_edge_route` uses [`board::route::edge_revision`] (accepting exact integer-valued
+    /// floats below `2^53` and rejecting floating-point revisions at or above `2^53`), junction
+    /// commands use [`junction_revision`], and all other commands require a JSON `u64`.
     fn command_revision(id: &str, params: &Value) -> Option<u64> {
         let value = params.get(EXPECTED_REVISION.name)?;
         match id {

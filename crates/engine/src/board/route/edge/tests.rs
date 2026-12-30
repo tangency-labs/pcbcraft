@@ -11,10 +11,12 @@ use crate::{
 
 const PLAN: &str = super::super::PLAN_EDGE_ROUTE;
 
+/// Builds a nanometre board point for edge-route tests.
 fn p(x_nm: i64, y_nm: i64) -> Point {
     Point { x_nm, y_nm }
 }
 
+/// Creates a routed board fixture with a 40 mm square outline and a valid edge-route plan request.
 fn fixture() -> (Session, Value) {
     let mut session = routed_fixture();
     let drawing = outline_square(&mut session, -20, -20, 40);
@@ -24,6 +26,8 @@ fn fixture() -> (Session, Value) {
     (session, params)
 }
 
+/// Verifies planning rejects an arc-backed edge chord while accepting the adjacent straight edge
+/// without mutating the board snapshot.
 #[test]
 fn edge_route_rejects_an_arc_chord_but_keeps_the_adjacent_straight_edge() {
     let (mut session, mut params) = fixture();
@@ -80,6 +84,9 @@ fn edge_route_admission_matches_discovery() {
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
 }
 
+/// Verifies whole-valued floating-point coordinates, widths, gaps, and revisions match integer
+/// planning, while fractional, out-of-range, non-numeric, and stale inputs are rejected without
+/// changing the board snapshot, revision, or undo/redo history.
 #[test]
 fn edge_route_numeric_inputs_match_integer_plan() {
     let (mut session, params) = fixture();
@@ -117,6 +124,8 @@ fn edge_route_numeric_inputs_match_integer_plan() {
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), state);
 }
 
+/// Verifies floating-point revisions at or above `2^53` fail with `InvalidParams`, lower revisions
+/// return `StaleRevision`, and the exact integer revision succeeds without mutating snapshot or history.
 #[test]
 fn edge_route_keeps_adjacent_large_revisions_distinct() {
     let (mut session, mut params) = fixture();
@@ -138,6 +147,8 @@ fn edge_route_keeps_adjacent_large_revisions_distinct() {
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), (current, history.0, history.1));
 }
 
+/// Verifies planning is read-only and placement produces one DRC-clean native track at the
+/// requested gap that round-trips through persistence and reverses cleanly in one undo/redo step.
 #[test]
 fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
     let (mut session, params) = fixture();
@@ -170,6 +181,9 @@ fn straight_edge_route_preserves_gap_with_drc_and_one_undo() {
     assert_eq!(view(&session).tracks().len(), 1);
 }
 
+/// Verifies planning and placement (with or without `endpoint_contacts`) reject clearance
+/// violations against existing circular copper without mutating snapshot or history, and place
+/// cleanly while leaving clear arcs untouched.
 #[test]
 fn edge_route_checks_existing_circular_copper_without_editing_it() {
     // The proposed centerline is at -19.4 mm. The nearer arc leaves only 50 µm between copper edges.
@@ -205,6 +219,8 @@ fn edge_route_checks_existing_circular_copper_without_editing_it() {
     }
 }
 
+/// Verifies wrong-side placement, insufficient edge clearance, off-edge extents, out-of-range
+/// edge indices, and mid-span track obstacles are rejected without mutating the board.
 #[test]
 fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
     let (mut session, params) = fixture();
@@ -227,6 +243,8 @@ fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Verifies cutout edges reject the void side, track width updates the material-side centerline,
+/// and a wider track violating via clearance is refused while the narrower width places cleanly.
 #[test]
 fn edge_route_follows_cutout_material_and_rechecks_width_against_a_via() {
     let (mut session, mut params) = fixture();
@@ -259,6 +277,8 @@ fn edge_route_follows_cutout_material_and_rechecks_width_against_a_via() {
     assert_eq!(view(&session).tracks()[0].start, p(-11_000_000, -16_600_000));
 }
 
+/// Verifies outline clearance rejects a straight leg that clips an opposite concave notch wall
+/// and accepts a shortened extent that stays clear of the neck.
 #[test]
 fn edge_route_checks_the_opposite_concave_corner_of_a_narrow_neck() {
     let (mut session, mut params) = fixture();
@@ -281,6 +301,8 @@ fn edge_route_checks_the_opposite_concave_corner_of_a_narrow_neck() {
     assert!(session.execute(PLAN, &params).is_ok());
 }
 
+/// Verifies stale revisions, open outline drawings, and moved guides are rejected by both planning
+/// and previously generated placement payloads without placing any tracks.
 #[test]
 fn edge_route_refuses_open_moved_or_stale_guide_without_editing() {
     let (mut session, mut params) = fixture();
@@ -342,6 +364,8 @@ fn coprime_edge_inset_prepares_read_only_and_places() {
     assert_eq!(view(&s).tracks().len(), 1);
 }
 
+/// Verifies two distinct grid cells with the same projection along a diagonal edge are rejected
+/// in both extent orders without mutating snapshot, revision, or history.
 #[test]
 fn edge_route_refuses_distinct_cells_at_the_same_projected_position() {
     let (mut session, mut params) = fixture();
@@ -366,6 +390,8 @@ fn edge_route_refuses_distinct_cells_at_the_same_projected_position() {
     }
 }
 
+/// Verifies outward rounding on diagonal and odd-width edges preserves at least the requested gap
+/// and reversing `from`/`to` keeps the authored side and achieved offset.
 #[test]
 fn edge_route_rounding_is_conservative_and_reversed_extents_keep_side() {
     let edge = [p(0, 0), p(20_000_000, 10_000_000)];
@@ -379,6 +405,8 @@ fn edge_route_rounding_is_conservative_and_reversed_extents_keep_side() {
     assert_eq!((points[0].y_nm, gap), (600_001, 500_000.5));
 }
 
+/// Verifies an edge-boundary extent cell under outward diagonal rounding plans read-only in both
+/// directions and places a DRC-clean undoable track.
 #[test]
 fn edge_route_boundary_cell_under_rounding_plans_and_places() {
     let (mut session, mut params) = fixture();
@@ -433,6 +461,8 @@ fn edge_route_boundary_cell_under_rounding_plans_and_places() {
     assert!(view(&session).tracks().is_empty());
 }
 
+/// Verifies the closing edge of a closed outline plans on the authored side, while zero-length
+/// extents, out-of-segment points, and non-outline closed drawings are rejected with no edits.
 #[test]
 fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() {
     let (mut session, params) = fixture();
@@ -473,6 +503,10 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
     assert!(view(&session).tracks().is_empty());
 }
 
+/// Verifies symmetric endpoint contact succeeds in both directions for planning and `endpoint_contacts`
+/// placement while ordinary `ADD_TRACKS` refuses it, and verifies mid-span blockers (unrelated or
+/// same-island), front-layer clearance misses even with a back-layer stub, and conflicting endpoint
+/// nets are all rejected without mutating snapshot, revision, or history.
 #[test]
 fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_copper() {
     let (mut session, params) = fixture();
@@ -691,6 +725,8 @@ fn edge_route_endpoint_contact_does_not_excuse_a_returning_source_track() {
     assert!(session.execute(PLAN, &params).is_err());
 }
 
+/// Verifies planning and placement reject arcs returning across a clearance envelope or inner disk
+/// in both traversal directions and across leg lengths without mutating snapshot, revision, or history.
 #[test]
 fn edge_route_rejects_detached_arc_contact_regardless_of_leg_length() {
     // A 1.1 mm clearance envelope hides the return of the 250 µm semicircle.
@@ -735,6 +771,9 @@ fn edge_route_rejects_detached_arc_contact_regardless_of_leg_length() {
     }
 }
 
+/// Verifies planning and placement reject short returning arcs and collinear overlapping stacks
+/// inside the departure envelope in both directions without mutating state, while accepting an
+/// end-to-end collinear continuation.
 #[test]
 fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departure_envelope() {
     // Short 270-degree arc returning within the departure envelope on a 480 µm leg.
@@ -806,6 +845,10 @@ fn edge_route_rejects_short_arc_return_and_short_collinear_stack_inside_departur
     session.apply(ADD_TRACKS, &plan["edge_route_plan"]["placement"]).unwrap();
 }
 
+/// Verifies `ADD_TRACKS` with `endpoint_contacts: true` rejects multi-segment paths, missing or
+/// non-empty replacements, via moves, missing revision or width, layer changes, corner rounding,
+/// segment widths, same-net merge, and loop removal without mutating snapshot, revision, or
+/// history, and confirms `endpoint_contacts` is excluded from `pcb.route_circular_guide`'s prefix schema.
 #[test]
 fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     let (mut session, params) = fixture();
@@ -868,6 +911,8 @@ fn edge_route_endpoint_contacts_guard_rejects_broad_add_tracks_forms() {
     assert!(guide_schema["params"]["properties"]["prefix"]["properties"].get("endpoint_contacts").is_none());
 }
 
+/// Builds a single-board fixture with a custom concave U-shaped polygon pad at `(0, -19.4) mm`
+/// parameterized by notch depth (`inner_y`) and remote-arm face heights (`left_y`, `right_y`).
 fn concave_pad_fixture(inner_y: i64, [left_y, right_y]: [i64; 2]) -> Result<(Session, Value), CommandError> {
     use crate::board::{
         definition::PadShape,
@@ -921,6 +966,9 @@ fn concave_pad_fixture(inner_y: i64, [left_y, right_y]: [i64; 2]) -> Result<(Ses
     Ok((session, params))
 }
 
+/// Verifies planning and placement accept clear-notch pickups, dual-endpoint contacts, and
+/// detached faces at or beyond clearance, while rejecting disconnected mid-span crossings,
+/// tangencies, and clearance misses in both directions without mutating snapshot, revision, or history.
 #[test]
 fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave_pad() {
     for (inner_y, arm_y, extent, allowed) in [
@@ -974,6 +1022,9 @@ fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave
     }
 }
 
+/// Verifies planning (read-only) and undoable placement accept symmetric endpoint contact in both
+/// directions for a convex chamfered-rectangle pad and its equivalent zero-stroke polygon land
+/// without mutating snapshot, revision, or history during planning.
 #[test]
 fn edge_route_endpoint_contact_accepts_convex_chamfered_and_equivalent_polygon_land() {
     use crate::board::{

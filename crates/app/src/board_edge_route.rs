@@ -25,6 +25,8 @@ struct Guide {
 }
 
 impl Guide {
+    /// Capture `drawing` and the index of its first straight edge, returning `None` when every
+    /// edge of the drawing is a circular arc (no straight edge exists).
     fn new(drawing: Drawing) -> Option<Self> {
         let first_straight = (0..drawing.points.len()).find(|&i| !drawing.arcs.iter().any(|arc| arc.edge == i))?;
         Some(Self { drawing, first_straight })

@@ -1072,6 +1072,8 @@ mod nearest_pair_tests {
         Point { x_nm, y_nm }
     }
 
+    /// Verifies exact tip tangency yields a single station only under closed contact, returns
+    /// `None` for strict clearance or smaller radii, and expands to an interval above the gap.
     #[test]
     fn polygon_tip_tangency_is_a_single_station_only_for_closed_contact() {
         // The leg follows (3, 4); the tip is 100 µm along its normal at 4.2 mm.

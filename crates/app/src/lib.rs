@@ -1902,6 +1902,7 @@ impl PcbApp {
             #[cfg(not(target_arch = "wasm32"))]
             Dialog::StepExport(edit) => self.views.owner(edit.view),
             Dialog::BoardRenumber(edit) => self.views.owner(edit.source.view()),
+            Dialog::BoardEdgeRoute(draft) => self.views.owner(draft.source.view()),
             Dialog::StraightenTracks(edit) => self.views.owner(edit.source.view()),
             Dialog::Fanout(edit) => self.views.owner(edit.source.view()),
             Dialog::CommandSearch(search) => search.view.and_then(|view| self.views.owner(view)),
@@ -1918,7 +1919,6 @@ impl PcbApp {
             .or_else(|| self.rule_dialog_host())
             .or_else(|| match &self.dialog {
                 Dialog::BoardProperties(edit) => self.views.owner(edit.source.view()),
-                Dialog::BoardEdgeRoute(draft) => self.views.owner(draft.source.view()),
                 Dialog::OutlineCorners(edit) => self.views.owner(edit.source.view()),
                 Dialog::SelectMatching(edit) => self.views.owner(edit.source.view()),
                 Dialog::Code(edit) => self.views.owner(edit.source.view()),

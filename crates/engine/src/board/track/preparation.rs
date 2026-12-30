@@ -99,8 +99,10 @@ fn relation_islands_needed(capturing_review: bool, stage: crate::board::relation
 }
 
 /// Whether to capture an immutable copper-edit job for these command parameters: the copper
-/// commands of [`is_copper_edit`], a pitch alignment, or a contact-preserving `pcb.move_items`
-/// of tracks and vias only (`board::movement::is_copper_contact_move`).
+/// commands of [`is_copper_edit`], a pitch alignment, a contact-preserving `pcb.move_items` of
+/// tracks and vias only (`board::movement::is_copper_contact_move`), or the read-only
+/// `pcb.plan_edge_route` command. Admission here routes work through the cancellable copper
+/// preparation queue and does not imply a mutating edit.
 pub fn can_prepare_copper_edit(command: &str, params: &Value) -> bool {
     is_copper_edit(command)
         || is_pitch_edit(command, params)
@@ -2896,6 +2898,8 @@ pub(crate) mod tests {
         let query = json!({"board":placement["board"],"expected_revision":s.revision(),"drawing":drawing,"edge_index":0,
             "from":{"x_nm":-10000000,"y_nm":-20000000},"to":{"x_nm":0,"y_nm":-20000000},"side":"left",
             "layer":placement["layer"],"width_nm":200000,"offset_nm":500000});
+        assert!(!Session::default().available(PLAN_EDGE_ROUTE));
+        assert_eq!(s.available(PLAN_EDGE_ROUTE), EDGE_ROUTE_UNAVAILABLE.is_none());
         let before = s.snapshot().unwrap();
         let history = (s.revision(), s.undo.len(), s.redo.len());
         for job in [s.prepare_copper_edit(PLAN_EDGE_ROUTE, &query), s.prepare_edge_placement(&placement)] {

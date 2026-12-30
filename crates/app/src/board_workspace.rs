@@ -643,10 +643,7 @@ impl PcbApp {
                     && self.can_route()
                     && !editing
                     && !self.views.active.board.tracks.committing()
-                    && !self.views.active.board.tracks.tool
-                    && !self.views.active.board.tracks.pair.tool
-                    && !self.views.active.board.tracks.bundle.tool
-                    && !self.views.active.board.tracks.tune.tool,
+                    && !self.views.active.board.tracks.route_tool_armed(),
                 active: false,
                 menu_check: None,
             },

@@ -322,6 +322,53 @@ fn editing_board_edge_route_mid_preview_clears_busy_state_without_extra_input() 
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
 }
 
+/// Route › Follow Board Edge stays disabled while the radius-track tool is active so opening the
+/// dialog cannot silently discard an unfinished radius pick, and re-enables once the tool cancels.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn follow_board_edge_is_disabled_while_radius_tool_is_active() {
+    use pcbcraft_engine::board::setup::{LayerPurpose, Side};
+    let mut h = board();
+    let revision = h.state().session.revision();
+    h.state_mut().run(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":revision}));
+    h.run();
+    let front = h
+        .state()
+        .session
+        .project()
+        .unwrap()
+        .boards()
+        .next()
+        .unwrap()
+        .layers()
+        .into_iter()
+        .find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Front))
+        .unwrap()
+        .id;
+    h.state_mut().views.active.board.active_layer = Some(front.to_string());
+    h.run();
+
+    click(&mut h, "Route menu");
+    assert!(!h.get_by_label("Follow Board Edge").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().start_radius_route();
+    h.run();
+    assert!(h.state().views.active.board.tracks.radius.active);
+    assert!(h.state().views.active.board.tracks.route_tool_armed());
+    click(&mut h, "Route menu");
+    assert!(h.get_by_label("Follow Board Edge").accesskit_node().is_disabled());
+    h.key_press(Key::Escape);
+    h.run();
+
+    h.state_mut().views.active.board.tracks.cancel();
+    h.run();
+    assert!(!h.state().views.active.board.tracks.route_tool_armed());
+    click(&mut h, "Route menu");
+    assert!(!h.get_by_label("Follow Board Edge").accesskit_node().is_disabled());
+}
+
 /// The Layout action edits through the selected graphics and shared board transaction.
 /// A partial selection reports its gap without changing the board; Undo restores exact bytes.
 #[test]

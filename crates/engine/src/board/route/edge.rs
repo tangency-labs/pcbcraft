@@ -24,10 +24,14 @@ fn integer<T: TryFrom<i128>>(value: &Value) -> Option<T> {
     T::try_from(n).ok()
 }
 
+/// Parse a zero-based outline edge index (`0..=255`) from an integer-valued JSON number.
 pub(crate) fn outline_edge_index(value: &Value) -> Option<u8> {
     integer(value)
 }
 
+/// Parse an unsigned 64-bit revision from an integer-valued JSON number.
+/// Rejects floating-point representations at or above `2^53`, where `f64` cannot distinguish
+/// adjacent integer revision IDs.
 pub(crate) fn edge_revision(value: &Value) -> Option<u64> {
     let revision = integer(value)?;
     // At 2^53 and above, a parsed float can stand for a different integer token's value.
@@ -35,6 +39,8 @@ pub(crate) fn edge_revision(value: &Value) -> Option<u64> {
     (!value.is_f64() || revision < (1_u64 << 53)).then_some(revision)
 }
 
+/// Parse a board coordinate point from a JSON object with exactly the two keys `x_nm` and `y_nm`,
+/// requiring bounded, integer-valued nanometre coordinates (`wire::valid_point`).
 pub(crate) fn edge_point(value: &Value) -> Option<Point> {
     let obj = value.as_object()?;
     if obj.len() != 2 {
@@ -44,6 +50,7 @@ pub(crate) fn edge_point(value: &Value) -> Option<Point> {
     crate::wire::valid_point(&point).then_some(point)
 }
 
+/// Parse a signed whole-nanometre track width or edge gap from an integer-valued JSON number.
 pub(crate) fn edge_length(value: &Value) -> Option<i64> {
     integer(value)
 }

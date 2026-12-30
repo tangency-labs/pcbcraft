@@ -1474,6 +1474,10 @@ fn straight_edge_route_has_live_headless_parity() {
     check_edge_route_parity(true);
 }
 
+/// Verify live and headless MCP parity for `pcb.plan_edge_route` and `pcb.add_tracks`:
+/// `semicircle = true` builds a two-vertex semicircular outline with an arc on edge `0` and
+/// selects its closing straight diameter (`edge_index = 1`); `semicircle = false` builds a
+/// four-vertex square outline and selects edge `0`.
 fn check_edge_route_parity(semicircle: bool) {
     use pcbcraft_engine::{
         ADD_DRAWING, ADD_TRACKS, INITIALIZE_BOARD_SETUP,
