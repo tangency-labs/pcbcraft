@@ -18,6 +18,7 @@ mod library_updates;
 mod pin_contacts;
 #[cfg(not(target_arch = "wasm32"))]
 mod preroute;
+mod skills;
 
 use pcbcraft_engine::{CONNECT_PINS, PLACE_RESISTOR, PLACE_SYMBOL, Session};
 use serde_json::{Value, json};
@@ -2523,7 +2524,8 @@ fn discovery_reports_the_api_version_and_catalog_revision() {
     let revision = catalog_revision(commands.as_array().unwrap());
     assert_eq!(
         about,
-        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit"})
+        json!({"command_api_version": COMMAND_API_VERSION, "catalog_revision": revision, "capabilities": CAPABILITIES, "scope":"edit",
+               "skill_reference": [{"skill":"pcbcraft-schematic"}]})
     );
     assert!(about["capabilities"].as_array().unwrap().contains(&json!("command_api")));
     let filtered = call(&mut s, "list_commands", json!({"filter": "undo"}));
