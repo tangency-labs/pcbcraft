@@ -1900,18 +1900,19 @@ older header. The diagnostic single-file encoding refuses BOM-only parts.
 
 **Recovery before saving.** The separate
 [unsaved-work recovery store](#unsaved-work-recovery-store) uses the same split
-codec. When desktop **Recovery snapshots** is enabled, attaching a BOM-only part can
-record a `pcbcraft-project/88` snapshot or journal state before the first Save,
-without changing the saved project or its header. After a crash and a return to a
-`/87` or earlier build, that build may still open the last saved project yet be
-unable to recover any unsaved edits from that recovery entry—including unrelated
-earlier edits—because recovery replays the entry and decodes the resulting project
-as a whole instead of returning a partial prefix. Opening or downgrading the saved
-project does not convert the separate recovery entry. A failed recovery leaves the
-entry intact; choose **Keep for later** rather than **Discard**, and recover the
-entry in a `/88`-capable build (then **Save As**) or close PCBcraft and copy its
-`.pc`, `.journal` and `.lock` files outside the recovery folder before continuing on
-the older build. **Keep for later** does not protect an unlocked entry from
+codec. Desktop **Recovery snapshots** can record a snapshot or journal state before
+the first Save without changing the saved project or its header. An entry with
+BOM-only parts requires a build that supports `pcbcraft-project/88`. If the entry
+also contains a class via limit, it requires `pcbcraft-project/89`. A build that
+supports only `/88` may open the last saved project but cannot recover even unrelated
+edits from a `/89` entry. Recovery replays the entry and decodes the resulting project
+as a whole. Opening or downgrading the saved project does not convert the entry.
+
+A failed recovery leaves the entry intact. Choose **Keep for later** and recover
+the entry with a build that supports its format, then use **Save As**. Alternatively,
+close PCBcraft and copy the entry’s `.pc`, `.journal` and `.lock` files outside the
+recovery folder before continuing on the older build.
+**Keep for later** does not protect an unlocked entry from
 automatic cleanup (more than 14 days old or outside the newest 16 entries on desktop
 when another recorder starts). See
 [BOM-only parts](../editor-guide.md#bom-only-parts) and

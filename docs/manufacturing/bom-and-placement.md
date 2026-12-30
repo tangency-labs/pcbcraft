@@ -100,9 +100,10 @@ component's fitted state in the chosen build: when it is not fitted, their rows 
 `DNP` and the grouped BOM leaves them out.
 
 Projects with attached BOM-only parts save as `pcbcraft-project/88` unless a class via limit
-requires `pcbcraft-project/89`. Desktop
-**Recovery snapshots** can record a `/88` state before Save; a `/87` or earlier build
-cannot replay that whole recovery entry (including unrelated unsaved edits). See
+requires `pcbcraft-project/89`. Desktop **Recovery snapshots** use the same format
+before Save. Builds limited to `/87` cannot recover entries with BOM-only parts.
+Recovering an entry with both features requires a build that supports
+`/89`. A build limited to `/88` cannot recover even unrelated edits from that entry. See
 [BOM-only part records](../formats/native-project-storage.md#bom-only-part-records)
 for format compatibility and recovery guidance.
 
