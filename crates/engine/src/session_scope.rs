@@ -213,6 +213,7 @@ pub fn is_read_command(id: &str) -> bool {
             | sources::PREVIEW_LOCAL_SYMBOL
             | sources::PREPARE_PART_PUBLICATION
             | sources::PREPARE_PUBLICATION
+            | sources::PREPARE_CATEGORY_PUBLICATION
             | sources::PREPARE_MODEL_IMPORT
             | check::CHECK
             | sources::lifecycle::LOOKUP

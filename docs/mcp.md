@@ -507,6 +507,13 @@ definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
 
+`library.prepare_category_publication` creates a category or prepares its next
+revision, such as one that adds `pcbcraft:tolerance`, from a complete category
+record and the destination's documents. It refuses a stale `base_revision` and
+any change that would break a part pinning the base revision, keeps its reply
+with `inspect:false` and writes nothing; see
+[creating and revising a category](libraries/part-schema.md#creating-and-revising-a-category).
+
 `library.prepare_model_import` prepares a 3D model record and its asset
 identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). Its
 reply includes an `inspection` of what the reader saw: the solid count, the

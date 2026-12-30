@@ -1588,6 +1588,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::library::sources::PARSE_QUANTITY
                 | pcbcraft_engine::library::sources::PREPARE_PART_PUBLICATION
                 | pcbcraft_engine::library::sources::PREPARE_PUBLICATION
+                | pcbcraft_engine::library::sources::PREPARE_CATEGORY_PUBLICATION
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_REMAP
                 | pcbcraft_engine::library::sources::PREVIEW_PIN_TABLE
                 | pcbcraft_engine::library::sources::GENERATE_SYMBOL_FROM_PIN_TABLE

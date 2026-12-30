@@ -925,6 +925,11 @@ export interface CommandSignatures {
     "library": string;
     "package": string;
   }): unknown;
+  "library.prepare_category_publication"(options: {
+    "base_revision"?: number;
+    "category": object;
+    "documents": Record<string, string>;
+  }): unknown;
   "library.prepare_model_import"(options: {
     "allow_older"?: boolean;
     "base_revision"?: number;
