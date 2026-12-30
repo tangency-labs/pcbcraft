@@ -188,15 +188,26 @@ impl Store {
         self.materialize(id, destination, true)
     }
 
+    /// Resolve an unused destination that is outside existing project folders and this store.
+    /// Nothing is written, so a host can tell a refused destination from a version that cannot
+    /// be read. [`Self::restore`] and [`Self::export`] make the same check themselves.
+    pub fn check_destination(&self, destination: &Path) -> Result<PathBuf, String> {
+        let destination = super::conversion::new_destination(destination)?;
+        refuse_project_tree(&destination)?;
+        match fs::canonicalize(&self.root) {
+            Ok(root) if destination.starts_with(&root) => Err("Choose a destination outside the local history store.".to_owned()),
+            Ok(_) => Ok(destination),
+            // Without a store there is nothing to protect, and no version to write either.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(destination),
+            Err(e) => Err(error(e)),
+        }
+    }
+
     /// Validate the whole version before attempting publication. Release the history lock
     /// before writing to a user destination, so a slow export cannot hold the store busy.
     fn materialize(&self, id: &str, destination: &Path, export_folder: bool) -> Result<(), String> {
-        let destination = super::conversion::new_destination(destination)?;
-        refuse_project_tree(&destination)?;
+        let destination = self.check_destination(destination)?;
         let data = self.read(id)?;
-        if destination.starts_with(fs::canonicalize(&self.root).map_err(error)?) {
-            return Err("Choose a destination outside the local history store.".to_owned());
-        }
         match data {
             Data::Folder(documents) => super::conversion::publish(&destination, documents, Encoding::Json),
             Data::Archive(_, documents) if export_folder => super::conversion::publish(&destination, documents, Encoding::Json),

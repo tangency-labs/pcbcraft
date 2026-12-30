@@ -86,6 +86,28 @@ fn trial_fixture_with_layers(partial: bool, copper_layers: u8) -> (Harness<'stat
     (h, target, track.id, first, second)
 }
 
+/// A signed supply is local to the trial. Pin voltages are displayed in ascending order.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn voltage_drop_card_shows_pin_voltage_and_clears_override() {
+    let (mut h, target, track, source, load) = fixture();
+    let app = h.state_mut();
+    let root = app.session.history_root_revision();
+    let card = &mut app.views.active.board.voltage_drop;
+    card.bind(Opening { board: target, root }, &mut app.session, track);
+    let draft = card.draft.as_mut().unwrap();
+    draft.source = Some(source);
+    draft.loads.push(Load { pad: load, current: "500 mA".into() });
+    for (text, volts) in [("5000 mV", Some(5.)), ("-5 V", Some(-5.)), ("", None)] {
+        card.draft.as_mut().unwrap().supply = text.into();
+        card.run(&mut app.session);
+        let row = &card.report.as_ref().unwrap().loads[0];
+        assert_eq!(row.sink, volts.map(|v| Range { low: v - row.drop.high, high: v - row.drop.low }));
+    }
+    assert_eq!(voltage(4.88), "4.880 V");
+    assert_eq!(voltage(-4.88), "-4.880 V");
+}
+
 /// A refused trial highlights the disconnected stub and its pin, never a stale board.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -260,7 +282,8 @@ fn named_layout_voltage_drop_locate_width_and_rerun() {
     click(&mut h, &format!("{scope}:run"));
     let card = &h.state().views.active.board.voltage_drop;
     let report = card.report.as_ref().unwrap_or_else(|| panic!("{:?}", card.notice));
-    let original_drop = report.loads[0].1.low;
+    let original_drop = report.loads[0].drop.low;
+    assert!(report.loads[0].sink.is_none());
     assert!(original_drop > 0.);
     assert!(report.budget.is_none());
     assert!(!card.conditions, "successful run highlights results rather than an expanded form");
@@ -311,7 +334,7 @@ fn named_layout_voltage_drop_locate_width_and_rerun() {
     click(&mut h, &format!("{scope}:run"));
     let card = &h.state().views.active.board.voltage_drop;
     let report = card.report.as_ref().unwrap_or_else(|| panic!("{:?}", card.notice));
-    assert!((report.loads[0].1.low - original_drop * 0.5).abs() < 1e-12);
+    assert!((report.loads[0].drop.low - original_drop * 0.5).abs() < 1e-12);
     assert_eq!(card.draft.as_ref().unwrap().loads[0].current, "500 mA");
     assert_eq!(h.state().session.revision(), revision + 1);
     h.state_mut().run("edit.undo", &Value::Null);
@@ -374,8 +397,8 @@ fn voltage_drop_card_service_time() {
         let expected_budget = args.get("max_drop").map(|value| Quantity::Voltage.parse(&quantity(value)).unwrap().value().parse::<f64>().unwrap());
         assert_eq!(report.budget, expected_budget);
         assert_eq!(report.loads.len(), expected.len());
-        for ((_, range), value) in report.loads.iter().zip(&expected) {
-            assert!((range.low * 1000. - value).abs() < 1e-7);
+        for (row, value) in report.loads.iter().zip(&expected) {
+            assert!((row.drop.low * 1000. - value).abs() < 1e-7);
         }
         println!("sample={index} open_ms={opened:.6} rerun_ms={rerun:.6}");
     }
