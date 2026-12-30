@@ -927,15 +927,11 @@ impl Edit {
         Ok(node)
     }
 
-    /// Connect `pin` to the wire end `end` that it meets at `at`. A net label, hierarchical label
-    /// or sheet pin there already connects the pin by touching it, so the wire keeps that end;
-    /// merging would refuse two fixed identities.
+    /// Connect `pin` to the wire end `end` that it meets at `at`. A net label or hierarchical label
+    /// there already connects the pin by touching it, so the wire keeps that end. Any other end
+    /// is merged, which refuses a second fixed identity: a sheet pin does not connect by touch.
     fn attach(&mut self, end: WireEndpoint, pin: WireEndpoint, at: Point) -> Result<(), CommandError> {
-        if matches!(end, WireEndpoint::Terminal(_) | WireEndpoint::Junction(_)) {
-            self.merge(end, pin).map(|_| ())
-        } else {
-            self.attachments.check(at)
-        }
+        if matches!(end, WireEndpoint::NetLabel(_) | WireEndpoint::Label(_)) { self.attachments.check(at) } else { self.merge(end, pin).map(|_| ()) }
     }
 
     /// Merge coincident identities, retaining a pin over a junction and otherwise the older
@@ -1615,7 +1611,7 @@ impl Project {
         }
         let mut edit = Edit::new(self, revision);
         edit.pose_symbol(index, to, rotation, mirrored)?;
-        edit.project = edit.project.carried_labels(self).kept_anchor_routes(self)?;
+        edit.project = edit.project.carried_labels(self)?.kept_anchor_routes(self)?;
         edit.keep_label_contacts(self)?;
         // Only a new orientation can swap pins along their wires, so a plain drag skips this pass.
         // It runs before healing, which would merge collinear runs and hide the overlap.

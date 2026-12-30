@@ -333,7 +333,11 @@ impl Project {
     /// its point that did not shift with the part as a whole, such as one that only follows the
     /// pin. A label on a power pin stays too; that pin
     /// keeps its contacts by wires. Labels that already moved with the edit are left alone.
-    pub(crate) fn carried_labels(&self, before: &Project) -> Self {
+    ///
+    /// # Errors
+    /// Fails when a label would leave the range that labels are stored in. A pin can reach past
+    /// it, as only the part's own position is limited.
+    pub(crate) fn carried_labels(&self, before: &Project) -> Result<Self, CommandError> {
         let key = |at: Point| (at.x_nm, at.y_nm);
         let power: BTreeSet<_> = before.power_terminals().map(|(end, ..)| end).collect();
         // Old point to new point, for every point that holds a label to carry.
@@ -351,7 +355,7 @@ impl Project {
             }
         }
         if shifts.is_empty() {
-            return self.clone();
+            return Ok(self.clone());
         }
         let [old_anchors, new_anchors] = [before, self].map(|project| project.hierarchy_endpoints().collect::<BTreeMap<_, _>>());
         // Another pin of the shifted part may land on an old point; only what never moved holds.
@@ -407,7 +411,10 @@ impl Project {
             }
         }
         if shifts.is_empty() {
-            return self.clone();
+            return Ok(self.clone());
+        }
+        if !shifts.values().all(super::super::valid_point) {
+            return Err(CommandError::InvalidParams("a label on the moved part would leave the schematic bounds".into()));
         }
         let mut next = self.clone();
         let sheet = next.sheet_mut();
@@ -423,7 +430,7 @@ impl Project {
         }
         sheet.connectivity = Arc::default();
         next.named_graph = Arc::default();
-        next
+        Ok(next)
     }
 
     /// Keep pins that moved since `before` joined to the unselected labels at their old points;

@@ -378,6 +378,52 @@ fn a_carried_label_that_joins_another_net_is_reviewed() {
     }
 }
 
+/// A pin can reach past the range labels are stored in, so a move that would carry its label there
+/// is refused, by both move commands, and one that stops short of it saves and reopens.
+#[test]
+fn a_label_is_not_carried_past_the_schematic_bounds() {
+    let mut s = labelled_symbol(false);
+    let symbol = s.project().unwrap().symbols()[0].clone();
+    let edge = -(crate::schematic::MAX_CENTER_NM / p(1, 0).x_nm) * p(1, 0).x_nm;
+    let (before, revision) = (s.snapshot().unwrap(), s.revision());
+    for (command, params) in [
+        (MOVE_SYMBOL, json!({"symbol":symbol.id(),"x_nm":edge,"y_nm":0,"expected_revision":revision})),
+        (MOVE_ITEMS, json!({"items":{"symbols":[symbol.id()]},"dx_nm":edge,"dy_nm":0,"expected_revision":revision})),
+    ] {
+        let error = s.apply(command, &params).unwrap_err().to_string();
+        assert!(error.contains("leave the schematic bounds"), "{command}: {error}");
+        assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()), "{command}");
+    }
+    let inside = edge + symbol.position.x_nm - symbol.pins()[0].x_nm;
+    run(&mut s, MOVE_SYMBOL, json!({"symbol":symbol.id(),"x_nm":inside,"y_nm":0}));
+    assert!(labelled(s.project().unwrap(), "SIG", 0));
+    let saved = persistence::encode_documents(s.snapshot().unwrap()).unwrap();
+    persistence::decode_documents(&saved).unwrap();
+}
+
+/// A sheet pin does not connect a part's pin by touch, so a part moved onto a wire that ends on
+/// one is refused instead of being left silently unconnected there.
+#[test]
+fn a_pin_landing_on_a_wire_end_at_a_sheet_pin_is_not_left_unconnected() {
+    let mut s = session();
+    let main = s.project().unwrap().sheet_target().id();
+    run(&mut s, crate::hierarchy::CREATE_CHILD, json!({"sheet":main,"name":"Child","x_nm":0,"y_nm":0}));
+    let child = s.project().unwrap().sheets().nth(1).unwrap().target;
+    run(&mut s, crate::hierarchy::ADD_LABEL, json!({"sheet":child.id(),"name":"PORT","direction":"input","x_nm":0,"y_nm":0}));
+    let (end, at) = s.project().unwrap().hierarchy_endpoints().find(|(end, _)| matches!(end, WireEndpoint::SheetPin(_))).unwrap();
+    let away = Point { x_nm: at.x_nm + p(-20, 0).x_nm, y_nm: at.y_nm };
+    run(&mut s, DRAW_WIRE, json!({"sheet":main,"from":end.inspect(),"to":away,"bends":[]}));
+    run(&mut s, PLACE_SYMBOL, json!({"sheet":main,"definition":"resistor","x_nm":at.x_nm + p(60, 0).x_nm,"y_nm":at.y_nm + p(0, 60).y_nm}));
+    let symbol = s.project().unwrap().symbols()[0].clone();
+    let pin = symbol.pins()[0];
+    let to = Point { x_nm: symbol.position.x_nm + at.x_nm - pin.x_nm, y_nm: symbol.position.y_nm + at.y_nm - pin.y_nm };
+    let before = s.snapshot().unwrap();
+    let error =
+        s.apply(MOVE_SYMBOL, &json!({"sheet":main,"symbol":symbol.id(),"x_nm":to.x_nm,"y_nm":to.y_nm,"expected_revision":s.revision()})).unwrap_err();
+    assert!(error.to_string().contains("separate coincident fixed pins"), "{error}");
+    assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
+}
+
 /// When other nets close in every way out of the label, a turn is refused and changes nothing.
 #[test]
 fn a_turn_without_a_clear_route_to_the_label_is_refused() {
