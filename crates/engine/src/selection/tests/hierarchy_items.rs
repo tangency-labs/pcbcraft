@@ -561,8 +561,8 @@ fn a_hierarchical_label_is_not_pulled_off_a_wire_it_sits_along() {
     assert!(f.child().wires().iter().any(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))));
 }
 
-/// Rotating or mirroring a group that holds a hierarchical label but not the part whose pin it
-/// sits on is refused, as for a net label.
+/// Grabbing, rotating or mirroring a group that holds a hierarchical label but not the part whose
+/// pin it sits on is refused, as for a net label. **M** still takes the label off.
 #[test]
 fn a_hierarchical_label_is_not_turned_off_an_unselected_pin() {
     let mut f = fixture();
@@ -578,13 +578,60 @@ fn a_hierarchical_label_is_not_turned_off_an_unselected_pin() {
     assert!(nets.net_index_for_endpoint(terminal).is_some());
     let items = Selection { symbols: [f.child_symbol.clone()].into(), ..Selection::one_hierarchical_label(label) };
     let before = f.s.snapshot().unwrap();
-    for (verb, result) in
-        [("Rotating", f.transform(child, ROTATE_ITEMS, &items, None)), ("Mirroring", f.transform(child, MIRROR_ITEMS, &items, Some("horizontal")))]
-    {
+    for (verb, result) in [
+        ("Grabbing", f.grab_child(&items, 2 * G)),
+        ("Rotating", f.transform(child, ROTATE_ITEMS, &items, None)),
+        ("Mirroring", f.transform(child, MIRROR_ITEMS, &items, Some("horizontal"))),
+    ] {
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&format!("{verb} would disconnect label ON_PIN from an unselected pin")), "{error}");
     }
     assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    f.move_disconnected(child, &items, 2 * G, false).unwrap();
+    assert_eq!(f.anchor(label), Point { x_nm: pin.x_nm, y_nm: pin.y_nm + 2 * G });
+}
+
+/// A label wired to one of two stacked pins still holds the other by contact alone, so a group
+/// edit that leaves the pins is refused until a wire joins the pins to each other.
+#[test]
+fn a_label_wired_to_one_stacked_pin_does_not_drop_the_other() {
+    let mut f = fixture();
+    let child = f.child;
+    for y in [40, 45] {
+        let params = json!({"sheet":child.id(),"from":{"x_nm":0,"y_nm":y*G},"to":{"x_nm":5*G,"y_nm":y*G},"bends":[],"auto_heal":false,"expected_revision":f.s.revision()});
+        f.s.apply(DRAW_WIRE, &params).unwrap();
+    }
+    for _ in 0..2 {
+        let params =
+            json!({"sheet":child.id(),"definition":"resistor","x_nm":40*G,"y_nm":20*G,"connect_pins":false,"expected_revision":f.s.revision()});
+        f.s.apply(PLACE_SYMBOL, &params).unwrap();
+    }
+    let c = f.child();
+    let parts: Vec<_> = c.symbols().iter().filter(|symbol| symbol.position == at(40, 20)).collect();
+    let pin = parts[0].pins()[0];
+    let pins = [0, 1].map(|index: usize| WireEndpoint::Terminal(parts[index].terminals()[0]));
+    let label = f.add_label("STACKED", pin);
+    let items = Selection { symbols: [f.child_symbol.clone()].into(), ..Selection::one_hierarchical_label(label) };
+    // Turn the two spare wires into zero-length links, as a move onto the pins leaves them.
+    let linked = |pairs: &[[WireEndpoint; 2]]| {
+        let mut p = f.child();
+        for (y, ends) in [40, 45].into_iter().zip(pairs) {
+            let index = p.wires().iter().position(|wire| p.wire_path(wire).contains(&at(0, y))).unwrap();
+            let wire = &mut Arc::make_mut(&mut p.sheet_mut().wires)[index];
+            (wire.endpoints, wire.bends) = (*ends, None);
+        }
+        p.prune_junctions();
+        p.sheet_mut().connectivity = Arc::default();
+        p
+    };
+    let rotate = |p: &Project| items.rotated(p, f.s.revision(), Default::default());
+    let error = rotate(&linked(&[[WireEndpoint::Label(label), pins[0]]])).unwrap_err().to_string();
+    assert!(error.contains("would disconnect label STACKED from an unselected pin"), "{error}");
+    let turned = rotate(&linked(&[[WireEndpoint::Label(label), pins[0]], pins])).unwrap();
+    assert_ne!(turned.endpoint_position(WireEndpoint::Label(label)), Some(pin));
+    let nets = turned.connectivity();
+    let net = nets.net_index_for_endpoint(WireEndpoint::Label(label));
+    assert!(net.is_some() && pins.iter().all(|pin| nets.net_index_for_endpoint(*pin) == net));
 }
 
 /// Four turns restore a group whose exact center lies on a whole step on one axis and a half

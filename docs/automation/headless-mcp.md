@@ -1189,8 +1189,9 @@ result, also with `inspect: false`. A move keeps its connections by default, but
 some edits still change nets: `disconnect: true` leaves unselected wiring behind, so a
 label moved that way leaves its net, and a symbol moved onto another pin joins that
 net. A connected grab that would pull a selected net label or hierarchical label off an
-unselected wire is refused (select the wire too), and so is its dry run; a group rotation
-or mirror refuses the same for a hierarchical label. The report compares the
+unselected wire, or off an unselected pin that no wire joins to it, is refused (select the
+wire or symbol too), and so is its dry run. A group rotation or mirror refuses the pin
+case too, and the wire case for a hierarchical label. The report compares the
 project before and after the edit:
 
 ```json
