@@ -15,6 +15,7 @@ mod failure;
 mod guide;
 pub mod live;
 mod server;
+mod skills;
 pub mod timing;
 mod tools;
 
