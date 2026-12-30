@@ -182,7 +182,8 @@ impl Selection {
     /// on a tie. When all four tie, because the rounded point is the exact center, the pivot steps
     /// left from a half step and right from a whole one: a turn flips which it is, so the next
     /// turn undoes the shift and four turns restore the group. A group whose center is already such a point keeps it as its pivot, so four
-    /// turns restore it exactly.
+    /// turns restore it exactly. A selected wire with an end that stays put is the exception: its
+    /// route changes with each turn, which can move the next pivot.
     ///
     /// # Errors
     /// `InvalidParams` for a selection with no placed points or an overflowing pivot.
