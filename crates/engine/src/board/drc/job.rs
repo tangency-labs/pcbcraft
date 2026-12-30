@@ -470,7 +470,7 @@ impl CheckJob {
             }
             6 => {
                 let copper = self.zone_fill.as_ref().map_or(&self.copper, |fill| &fill.copper);
-                let ratsnest = view.ratsnest_with_copper(copper);
+                let ratsnest = view.ratsnest_for_check(copper);
                 super::push_unrouted(view, &ratsnest, &mut self.found);
                 if view.project().net_classes().has_max_via_count() {
                     self.ratsnest_summary = Some(super::via_count::RatsnestSummary::from_ratsnest(view, &ratsnest));

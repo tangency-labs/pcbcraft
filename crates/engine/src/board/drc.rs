@@ -1187,7 +1187,7 @@ impl BoardView<'_> {
         // The captured fill's copper, as the resumable job uses: a peer replacing the live fill
         // slot during this check cannot change which nets this report calls complete.
         let ratsnest = match &fill {
-            Some(fill) => self.ratsnest_with_copper(&fill.copper),
+            Some(fill) => self.ratsnest_for_check(&fill.copper),
             None => self.ratsnest(),
         };
         let connectivity = ratsnest.as_ref().ok().map(|result| ConnectivityCounts { airwires: result.lines.len(), missing: result.missing.len() });
