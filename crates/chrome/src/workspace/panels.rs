@@ -636,7 +636,8 @@ impl Panel {
         collapsed: bool,
         add: impl FnOnce(&mut Ui),
     ) -> (Rect, bool) {
-        let (rect, toggle, _) = self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, &[], |_| {}, |ui, _| add(ui));
+        let (rect, toggle, _) =
+            self.show_card(ui, id, title, canvas, dock, collapsed, dock.width(), 0.0, CardKind::Slot, &[], |_| {}, |ui, _| add(ui));
         (rect, toggle)
     }
 
@@ -856,10 +857,7 @@ impl Panel {
                             toolbar(ui);
                             let toolbar_height = (ui.next_widget_position().y - start).max(0.0);
                             let max_body = (body_height - toolbar_height).max(0.0);
-                            let area = egui::ScrollArea::vertical()
-                                .max_height(max_body)
-                                .min_scrolled_height(0.0)
-                                .auto_shrink([false, !fill]);
+                            let area = egui::ScrollArea::vertical().max_height(max_body).min_scrolled_height(0.0).auto_shrink([false, !fill]);
                             super::show_beside_scrollbar(ui, area, |ui| add(ui, max_body))
                         };
                         // Content that fits needs no more than the card's drawn height.
@@ -959,7 +957,8 @@ mod tests {
             for _ in 0..3 {
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     PanelStyle::Compact.publish(ui.ctx());
-                    rect = panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, &[], |_, _| {}).0;
+                    rect =
+                        panel.show_responsive(ui, Id::unique("embedded"), "DRC", canvas, canvas, collapsed, 344., "collapse", None, &[], |_, _| {}).0;
                 });
                 output.textures_delta.clear();
             }

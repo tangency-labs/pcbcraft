@@ -979,8 +979,19 @@ impl Drc {
         let summary = self.result.as_ref().filter(|ran| ran.current(session, board)).map(|ran| Self::report_summary(&ran.report));
         let collapsed_summary = if self.collapsed { self.collapsed_summary_candidates(board, session) } else { Vec::new() };
         let id = ui.scope_id().with("board_drc");
-        let (rect, collapse, header_close) =
-            panel.show_responsive(ui, id, "DRC", self.canvas, area, self.collapsed, 344., "board_drc:collapse", summary, &collapsed_summary, |ui, max_body| {
+        let (rect, collapse, header_close) = panel.show_responsive(
+            ui,
+            id,
+            "DRC",
+            self.canvas,
+            area,
+            self.collapsed,
+            344.,
+            "board_drc:collapse",
+            summary,
+            &collapsed_summary,
+            |ui, max_body| {
+                let body_top = ui.next_widget_position().y;
                 ui.horizontal(|ui| {
                     if self.waiting && pcbcraft_chrome::controls::button(ui, "Cancel check").clicked() {
                         cancel_deferred_frame |= self.cancel();
@@ -1150,8 +1161,8 @@ impl Drc {
                 // stepping backwards scrolled this page to its last finding. Size the inner
                 // scroll area from the card's maximum body height rather than the outer
                 // auto-shrinking clip rect, which would otherwise ratchet down each frame.
-                let body_bottom = ui.clip_rect().top() + max_body;
-                let list_height = (body_bottom - ui.next_widget_position().y - 4.).max(56.);
+                let controls_height = (ui.next_widget_position().y - body_top).max(0.);
+                let list_height = (max_body - controls_height - 4.).max(56.);
                 let mut list = egui::ScrollArea::vertical().id_salt("board_drc_list").min_scrolled_height(0.).max_height(list_height);
                 if std::mem::take(&mut self.reset_scroll) {
                     list = list.vertical_scroll_offset(0.);
@@ -1183,7 +1194,8 @@ impl Drc {
                     let usable = !self.waiting;
                     let before = self.waiver;
                     let reveal = self.reveal_waiver > 0;
-                    let (picked, waiver_clicked) = crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver, reveal);
+                    let (picked, waiver_clicked) =
+                        crate::board_waivers::lists(ui, report, ran.source.target(), usable, view.0, &mut self.waiver, reveal);
                     if waiver_clicked {
                         self.reveal_waiver = 3;
                     } else if self.reveal_waiver > 0 {
@@ -1205,7 +1217,8 @@ impl Drc {
                         action = Action::Rerun;
                     }
                 }
-            });
+            },
+        );
         self.panel = panel;
         self.rect = rect;
         if collapse {
@@ -1218,6 +1231,7 @@ impl Drc {
             }
             self.bookmark = None;
             self.restoring = false;
+            self.reveal_waiver = 0;
             cancel_deferred_frame |= self.deferred_frame_hint;
             cancel_deferred_frame |= self.cancel();
             self.clear_focus_hints();
