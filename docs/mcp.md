@@ -594,8 +594,9 @@ the editor's **U** action and including zones joined through the current ready f
 (run `pcb.refill_zones` first in headless sessions when pours should bridge runs)—so
 disconnected runs on the same net stay excluded until physically joined. Net targets
 explicitly resolve the whole net across all pads, routed copper and zones (including
-unfilled zones). Isolated pads or unassigned copper islands return their own island
-with `membership: null`; unknown or ambiguous copper UUIDs are refused. Export these
+unfilled zones). Unassigned pads or unassigned copper islands return their own island with
+`membership: null` (assigned isolated pads keep their `membership`); unknown or
+ambiguous copper UUIDs are refused. Export these
 results without editing.
 To replace a live PCB pane's selection instead, use `view.select_connectivity`
 with `view`, `target`, `expected_revision` and `history_root_revision`. Pads are
