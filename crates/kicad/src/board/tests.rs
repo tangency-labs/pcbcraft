@@ -589,3 +589,26 @@ fn dielectric_sublayers_share_a_gap_but_validate_fields_separately() {
     let incomplete = parse(&format!("{ply} add_sublayer (material Other)")).unwrap();
     assert!(matches!(incomplete.stackup.layers[..], [StackLayer::Dielectric { thickness_nm: None, .. }]));
 }
+
+/// Unused copper removal is read with its pad, on when written without a value or with `yes`,
+/// and leaves no general note.
+#[test]
+fn unused_copper_removal_is_read_with_its_pad() {
+    for (settings, expected) in [
+        ("", None),
+        ("(remove_unused_layers no) (keep_end_layers no)", None),
+        ("(remove_unused_layers yes) (keep_end_layers no)", Some((false, vec![]))),
+        ("(remove_unused_layers) (keep_end_layers) (zone_layer_connections)", Some((true, vec![]))),
+        ("(remove_unused_layer)", Some((false, vec![]))),
+        (r#"(keep_end_layers yes) (zone_layer_connections "In1.Cu" "In2.Cu")"#, Some((true, vec!["In1.Cu", "In2.Cu"]))),
+    ] {
+        let board = read_board(&format!(
+            r#"(kicad_pcb (version 20241229) (footprint "T:P" (layer "F.Cu") (at 0 0) (property "Reference" "J1")
+                (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu") {settings})))"#
+        ))
+        .unwrap();
+        let expected = expected.map(|(keep_ends, layers)| UnusedLands { keep_ends, zone_layers: layers.into_iter().map(str::to_owned).collect() });
+        assert_eq!(board.footprints[0].pads[0].unused_lands, expected, "{settings}");
+        assert!(board.notes.iter().all(|(note, _)| !note.contains("manufacturing settings")), "{settings}");
+    }
+}
