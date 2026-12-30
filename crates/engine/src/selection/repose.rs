@@ -157,10 +157,16 @@ impl Selection {
 
     /// The grid point nearest the center of the group's [`Self::pivot_points`], for picking up
     /// a group from outside the canvas so that point follows the pointer and the group stays on
-    /// the grid. `None` for a selection with no placed points in `project` or a center outside
+    /// the grid. Selected sheet symbols count with their whole outline here, although they never
+    /// take part in a rotate or mirror. `None` for a selection with no placed points in `project` or a center outside
     /// the coordinate range.
     pub fn grid_center(&self, project: &Project) -> Option<Point> {
-        let points = self.pivot_points(project);
+        let mut points = self.pivot_points(project);
+        for block in project.sheet_symbols().iter().filter(|block| self.sheets.contains(&format!("sheet-symbol-{}", block.id))) {
+            let size = project.sheet_symbol_size(block);
+            let far = Point { x_nm: block.at.x_nm.saturating_add(size.x_nm), y_nm: block.at.y_nm.saturating_add(size.y_nm) };
+            points.extend([block.at, far]);
+        }
         let center = |coordinate: fn(Point) -> i64| {
             let half = Self::doubled_span(&points, coordinate).ok()?.div_euclid(2);
             half.checked_add(GRID_NM / 2)?.div_euclid(GRID_NM).checked_mul(GRID_NM)
@@ -174,7 +180,9 @@ impl Selection {
     /// ([`round_doubled`]), so one symbol keeps its origin as Rotate Symbol does; when that
     /// leaves one axis on a whole step and the other on a half step, the candidate a step away
     /// on either axis nearest the exact center wins, the first in left, right, up, down order
-    /// on a tie. A group whose center is already such a point keeps it as its pivot, so four
+    /// on a tie. When all four tie, because the rounded point is the exact center, the pivot steps
+    /// left from a half step and right from a whole one: a turn flips which it is, so the next
+    /// turn undoes the shift and four turns restore the group. A group whose center is already such a point keeps it as its pivot, so four
     /// turns restore it exactly.
     ///
     /// # Errors
@@ -186,6 +194,11 @@ impl Selection {
         if (px.div_euclid(GRID_NM) - py.div_euclid(GRID_NM)).rem_euclid(2) == 0 {
             return Ok((px, py));
         }
+        let error_bounds = || CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned());
+        if (px, py) == (sx, sy) {
+            let step = if px.div_euclid(GRID_NM).rem_euclid(2) == 0 { GRID_NM } else { -GRID_NM };
+            return Ok((px.checked_add(step).ok_or_else(error_bounds)?, py));
+        }
         let error = |(x, y): (i64, i64)| (i128::from(x) - i128::from(sx)).abs() + (i128::from(y) - i128::from(sy)).abs();
         [
             px.checked_sub(GRID_NM).map(|x| (x, py)),
@@ -196,7 +209,7 @@ impl Selection {
         .into_iter()
         .flatten()
         .min_by_key(|&candidate| error(candidate))
-        .ok_or_else(|| CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned()))
+        .ok_or_else(error_bounds)
     }
 
     /// Turn the group a quarter turn on screen in direction `turn` about its grid-snapped center
@@ -229,13 +242,14 @@ impl Selection {
     /// end or wire they land on, as moved symbol pins do. Loose
     /// selected sheet pins land on their outline as [`Self::place_sheet_pins`] places them, and
     /// are then refused on other established nets as a move refuses them.
-    /// Refuse to move a label off a directly contacted pin or a selected route off a power pin
+    /// Refuse to move a net label or hierarchical label off a directly contacted pin, a
+    /// hierarchical label off an unselected wire it sits partway along, or a selected route off a power pin
     /// outside the selection, refuse to leave an unselected net or hierarchical label on another
     /// pin of a transformed symbol, and refuse when a wire following its pins would run over a
     /// label, power pin or pin of another net, or along another net's wire.
     pub(super) fn reposed(&self, project: &Project, repose: Repose, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         let map = |point: Point| repose.point(point);
-        let fixed_pins: BTreeSet<_> = if self.net_labels.is_empty() {
+        let fixed_pins: BTreeSet<_> = if self.net_labels.is_empty() && self.hierarchical_labels.is_empty() {
             BTreeSet::new()
         } else {
             project
@@ -247,12 +261,22 @@ impl Selection {
                 .collect()
         };
         // A bus label touches no pin, so moving it away from one disconnects nothing.
-        for label in project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id())) {
-            if fixed_pins.contains(&(label.at.x_nm, label.at.y_nm)) && map(label.at)? != label.at {
+        let labels = project.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
+        let labels = labels.map(|label| (label.name.as_str(), label.at));
+        // A hierarchical label wired to the pin it sits on keeps that wire, which stretches.
+        let wired = |end: WireEndpoint, at: Point| {
+            project
+                .wires()
+                .iter()
+                .map(|wire| wire.endpoints())
+                .any(|ends| ends.contains(&end) && ends.iter().all(|other| project.endpoint_position(*other) == Some(at)))
+        };
+        let ports = self.selected_ports(project).filter(|&(end, _, at)| !wired(end, at)).map(|(_, name, at)| (name, at));
+        for (name, at) in labels.chain(ports) {
+            if fixed_pins.contains(&(at.x_nm, at.y_nm)) && map(at)? != at {
                 return Err(CommandError::InvalidParams(format!(
-                    "{} would disconnect label {} from an unselected pin. Select the symbol too.",
-                    repose.verb(),
-                    label.name
+                    "{} would disconnect label {name} from an unselected pin. Select the symbol too.",
+                    repose.verb()
                 )));
             }
         }
@@ -343,12 +367,14 @@ impl Selection {
         }
         // Unselected wires that follow the transformed pins keep the fixed labels they passed.
         let next = next.kept_anchor_routes_except(project, &self.wires)?;
+        self.check_selected_label_contacts(project, &next, self.selected_ports(project), repose.verb())?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the transformed symbols, so their pins land against the original sheet.
         let transformed = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
         let next = next.linked_where_moved(project, &transformed, revision, landing)?;
         self.check_stationary_power_contacts(project, &next, repose.verb())?;
-        next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &self.net_labels, landing)?;
+        let moved_labels = self.net_labels.union(&self.hierarchical_labels).cloned().collect();
+        next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &moved_labels, landing)?;
         next.check_followed_wires(project, &self.wires, landing)?;
         next.check_followed_crossings(project, &self.wires)?;
         if !self.sheet_pins.is_empty() {

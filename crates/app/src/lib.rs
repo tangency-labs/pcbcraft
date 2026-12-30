@@ -3156,8 +3156,13 @@ impl PcbApp {
                             && let Some(source) = source
                             && let Some(pointer) = ui.input(|input| input.pointer.hover_pos()).filter(|point| rect.contains(*point))
                         {
-                            let origin = self.views.active.camera.snap(pointer, rect);
-                            self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                            // A sheet pin alone keeps its wires, as M over the pin and the ribbon's Move do.
+                            if let Some(pin) = items.single_sheet_pin() {
+                                self.hierarchy_action(source, hierarchy::Kind::SheetPin, pin, hierarchy::Action::Move);
+                            } else {
+                                let origin = self.views.active.camera.snap(pointer, rect);
+                                self.view_click(source, Click::MoveItems { items, origin, pickup: true, disconnect: true });
+                            }
                         }
                     }
                     // A label or sheet pin selected alone by a box or a modified click takes R, X

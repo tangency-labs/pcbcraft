@@ -148,12 +148,18 @@ impl Edit {
 impl Project {
     /// Partition electrical contacts at a validated selection boundary without moving geometry.
     /// Pins of selected sheet symbols, selected sheet pins and selected hierarchical labels
-    /// belong to the moving side, as symbol pins do.
+    /// belong to the moving side, as symbol pins do. The sheet pins in `resting`, by child label
+    /// ID, are selected but do not move, so every wire on them stays attached.
     /// Each cut creates one free junction shared by the wires on its detached side. A cut
     /// zero-length contact between touching pins is removed unless other wires meet there. Moving
     /// junctions keep their IDs (and attached intent); stationary routes retain their exact paths.
     /// The ordinary edit allocator bounds new IDs, and failure discards the entire candidate.
-    pub(crate) fn detached_selection(&self, items: &crate::selection::Selection, revision: u64) -> Result<Project, CommandError> {
+    pub(crate) fn detached_selection(
+        &self,
+        items: &crate::selection::Selection,
+        resting: &BTreeSet<u64>,
+        revision: u64,
+    ) -> Result<Project, CommandError> {
         let mut incident = BTreeMap::<WireEndpoint, (bool, bool)>::new();
         for wire in self.wires.iter() {
             let moving = items.wires.contains(&wire.id());
@@ -171,6 +177,9 @@ impl Project {
         let sheet_pins = items.moving_sheet_pins(self);
         let labels = items.hierarchical_label_ids();
         for (end, (moving_wires, fixed_wires)) in incident {
+            if matches!(end, WireEndpoint::SheetPin(id) if resting.contains(&id)) {
+                continue;
+            }
             let moving_owner = match end {
                 WireEndpoint::Terminal(pin) => items.symbols.contains(&format!("symbol-{}", pin.symbol)),
                 WireEndpoint::NetLabel(id) => items.net_labels.contains(&format!("net-label-{id}")),
@@ -248,7 +257,7 @@ impl Project {
         healing: Healing,
     ) -> Result<Project, CommandError> {
         let items = crate::selection::Selection::one_symbol(self.symbols[index].id());
-        let detached = self.detached_selection(&items, revision)?;
+        let detached = self.detached_selection(&items, &BTreeSet::new(), revision)?;
         let mut moved = detached.clone();
         let symbol = &mut Arc::make_mut(&mut moved.sheet_mut().symbols)[index];
         symbol.position = to;
