@@ -500,6 +500,44 @@ fn tenths(h: &Harness<'_, PcbApp>, x: i64, y: i64) -> Pos2 {
     h.state().views.active.camera.screen(Point { x_nm: x * GRID_NM / 10, y_nm: y * GRID_NM / 10 }, h.get_by_label("Schematic canvas").rect())
 }
 
+/// E with the pointer away from the drawing opens the same editor for a hierarchical label or a
+/// sheet picked by a plain click and for one that the item selection holds alone (#2123).
+#[test]
+fn e_edits_a_label_or_sheet_selected_alone() {
+    for sheet in [false, true] {
+        for boxed in [false, true] {
+            let (mut h, child, out) = label_harness();
+            if !sheet {
+                show_child(&mut h, child);
+            }
+            let id = if sheet { h.state().session.project().unwrap().sheet_symbols()[0].id } else { out };
+            let schematic = &mut h.state_mut().views.active.schematic;
+            schematic.selection = pcbcraft_engine::selection::Selection::default();
+            schematic.selected_hierarchy = None;
+            match (boxed, sheet) {
+                (true, true) => schematic.selection.sheets.insert(format!("sheet-symbol-{id}")),
+                (true, false) => schematic.selection.hierarchical_labels.insert(format!("label-{id}")),
+                (false, _) => {
+                    schematic.selected_hierarchy = Some((if sheet { crate::hierarchy::Kind::Sheet } else { crate::hierarchy::Kind::Label }, id));
+                    true
+                }
+            };
+            let canvas = h.get_by_label("Schematic canvas").rect();
+            h.hover_at(canvas.left_top() + vec2(40., 40.));
+            h.run();
+            assert!(matches!(h.state().dialog, crate::Dialog::None));
+            h.key_press(Key::E);
+            h.run();
+            let opened = match &h.state().dialog {
+                crate::Dialog::Hierarchy(_) => !sheet,
+                crate::Dialog::None => false,
+                _ => sheet,
+            };
+            assert!(opened, "sheet {sheet}, boxed {boxed}");
+        }
+    }
+}
+
 /// A window box that holds a sheet pin's stub and name but not its sheet selects the pin alone,
 /// under the Sheets filter. Ctrl+click adds and removes the pin, and a pin picked alone by a
 /// plain click joins a Ctrl box (#2123).

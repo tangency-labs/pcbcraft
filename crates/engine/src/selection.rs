@@ -857,7 +857,9 @@ impl Selection {
     /// ([`Self::doubled_pivot`]), so grid points stay on the grid and the same mirror twice
     /// restores it. That does not hold for a group with a loose sheet pin that landed elsewhere
     /// than its reflected position, off its outline or snapped to the grid: the pin does not
-    /// return, and the pivot of the second mirror can differ. Symbols compose the reflection with their pose as Mirror Symbol does,
+    /// return, and the pivot of the second mirror can differ. A selected wire with an end that
+    /// stays put can move the second pivot too, since its route is part of the group's box and
+    /// changes as the other end moves. Symbols compose the reflection with their pose as Mirror Symbol does,
     /// named-net anchors flip their text direction, hierarchical labels flip their facing
     /// across the axis, loose sheet pins land on the outline grid point nearest their reflected
     /// position, and buses and entries reflect rigidly; wires and refusals follow
