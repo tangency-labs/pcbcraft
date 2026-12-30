@@ -177,7 +177,8 @@ fn material_point(part: &Regions, core: &Regions) -> Option<Point> {
 
 /// A collapsing core itself locates the measurement. For a split, remove the slightly
 /// regrown survivors and require the disappearing strip to reach two distinct survivors:
-/// an unrelated vanishing tip is not a bridge.
+/// an unrelated vanishing tip is not a bridge. If a short point-pinch splits without
+/// leaving a long disappearing strip, locate the midpoint between the closest survivor pair.
 fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> Option<Point> {
     if first_split.is_empty() {
         return material_point(part, last_ok);
@@ -199,7 +200,26 @@ fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> 
             }
         }
     }
-    None
+    let survivors: Vec<Regions> = first_split.islands().collect();
+    if survivors.len() < 2 || survivors.len() > 16 {
+        return None;
+    }
+    let mut closest: Option<(f64, usize, usize)> = None;
+    for i in 0..survivors.len() {
+        for j in (i + 1)..survivors.len() {
+            if let Some(gap) = survivors[i].material_gap_nm(&survivors[j]).ok().flatten()
+                && closest.is_none_or(|(best, _, _)| gap < best)
+            {
+                closest = Some((gap, i, j));
+            }
+        }
+    }
+    let (gap, i, j) = closest?;
+    let grow = (gap / 2.0).ceil() as i64 + 10;
+    let grow_a = survivors[i].offset_line_arc(grow).or_else(|_| survivors[i].offset(grow)).ok()?;
+    let grow_b = survivors[j].offset_line_arc(grow).or_else(|_| survivors[j].offset(grow)).ok()?;
+    let pinch = grow_a.boolean(&grow_b, Operation::Intersection).ok()?;
+    material_point(part, &pinch)
 }
 
 /// A concentric ring collapses along an entire circle. Measure that circle directly,
