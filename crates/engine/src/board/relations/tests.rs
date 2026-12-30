@@ -2175,10 +2175,13 @@ fn a_eco_compat_exact_base_command_contracts() {
                 assert_eq!(definitions.pop(), Some(json!("capacitor-1206")));
                 assert_eq!(definitions.pop(), Some(json!("capacitor-0805")));
             }
-            // Optional report paging (#276), drill-spacing (#906), solder mask sliver (#1217),
-            // per-hole-kind drill range, and fabrication profile (#1282) inputs; every other check
-            // field is unchanged.
+            // Optional report filters, paging (#276), drill-spacing (#906), solder mask sliver
+            // (#1217), per-hole-kind drill range, and fabrication profile (#1282) inputs; every
+            // other check field is unchanged.
             crate::board::drc::CHECK_DESIGN => {
+                assert_eq!(props.remove("severities"), Some(json!({"type":"array","items":{"type":"string","enum":["error","warning"]}})));
+                assert_eq!(props.remove("kinds"), Some(json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}})));
+                assert_eq!(props.remove("nets"), Some(json!({"type":"array","items":board::drc::net_schema()})));
                 let profile = crate::board::drc::capability::profile_schema();
                 assert_eq!(props.remove("fabrication_profile"), Some(crate::command_api::contract_of(&profile)));
                 for field in ["offset", "after", "limit", "fingerprint", "hole_to_hole_nm", "hole_to_copper_nm", "min_mask_sliver_nm"] {

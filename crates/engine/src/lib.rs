@@ -641,6 +641,9 @@ enum ParamKind {
     CopperGap,
     /// A design-check page start in the canonical finding order, from 0.
     FindingOffset,
+    FindingSeverities,
+    FindingKinds,
+    FindingNets,
     /// Most findings one design-check page lists, from 1 to its listing cap.
     FindingLimit,
     /// An earlier design-check report's fingerprint, 32 lowercase hex digits.
@@ -1322,6 +1325,9 @@ impl ParamKind {
             Self::HoleDrillMin => json!({"type":"integer","minimum":0,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::HoleDrillMax => json!({"type":"integer","minimum":1,"maximum":board::rules::MAX_HOLE_DRILL_NM}),
             Self::CopperGap => json!({"type":"integer","minimum":1,"maximum":MAX_CENTER_NM}),
+            Self::FindingSeverities => json!({"type":"array","items":{"type":"string","enum":["error","warning"]}}),
+            Self::FindingKinds => json!({"type":"array","items":{"type":"string","enum":board::drc::FINDING_KINDS}}),
+            Self::FindingNets => json!({"type":"array","items":board::drc::net_schema()}),
             Self::FindingOffset => json!({"type":"integer","minimum":0,"maximum":board::drc::MAX_PAGE_OFFSET}),
             Self::FindingLimit => json!({"type":"integer","minimum":1,"maximum":board::drc::MAX_LISTED}),
             Self::FindingFingerprint => json!({"type":"string","pattern":"^[0-9a-f]{32}$"}),
@@ -2460,6 +2466,9 @@ impl ParamKind {
             Self::InstalledHeights => board::height::validate_heights(value),
             Self::CopperGap if value.as_i64().is_some_and(|n| (1..=MAX_CENTER_NM).contains(&n)) => Ok(()),
             Self::CopperGap => Err("must be a length above 0, within the board coordinate range; the tracks may not touch"),
+            Self::FindingSeverities => board::drc::parse_severities(value).map(drop),
+            Self::FindingKinds => board::drc::parse_kinds(value).map(drop),
+            Self::FindingNets => board::drc::parse_nets(value).map(drop),
             Self::FindingOffset if value.as_u64().is_some_and(|n| n <= board::drc::MAX_PAGE_OFFSET) => Ok(()),
             Self::FindingOffset => {
                 Err("must be an integer finding offset from 0 to 9000; read later findings with after set to the report's next cursor")
@@ -2469,7 +2478,7 @@ impl ParamKind {
             Self::FindingFingerprint if value.as_str().and_then(board::drc::Fingerprint::parse).is_some() => Ok(()),
             Self::FindingFingerprint => Err("must be the 32 lowercase hex digits of an earlier report's fingerprint"),
             Self::FindingCursor if value.as_str().and_then(board::drc::Cursor::parse).is_some() => Ok(()),
-            Self::FindingCursor => Err("must be the next cursor of an earlier report"),
+            Self::FindingCursor => Err("must be a compatible next cursor; restart without after"),
             Self::BoardSide if matches!(value.as_str(), Some("front" | "back")) => Ok(()),
             Self::BoardSide => Err("must be front or back"),
             Self::ViaMoves => {
@@ -8149,6 +8158,14 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         summary: "Check PCB design rules. Checks include clearance, track width, annular ring, optional hole spacing, solder mask slivers and parallel run limits, unrouted connections, outline, and courtyards. Edits nothing; execute returns the report, counting every finding and listing one page of the canonical finding order.",
         params: &[
             BOARD,
+            Param {
+                name: "severities",
+                required: false,
+                summary: "Only report these severities; empty means all",
+                kind: ParamKind::FindingSeverities,
+            },
+            Param { name: "kinds", required: false, summary: "Only report these finding kinds; empty means all", kind: ParamKind::FindingKinds },
+            Param { name: "nets", required: false, summary: "Only report these exact net names; empty means all", kind: ParamKind::FindingNets },
             Param {
                 name: "offset",
                 required: false,

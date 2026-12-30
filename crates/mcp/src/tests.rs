@@ -4780,6 +4780,53 @@ fn design_check_report_survives_suppressed_project_inspection() {
     assert_eq!(body(&call(&mut server, "inspect_project", json!({}))), before);
 }
 
+/// Filters survive lean MCP responses, and malformed arrays fail before checking.
+/// Native jobs return the same v1 or v2 report as a blocking check.
+#[test]
+fn design_check_filters_are_available_through_mcp() {
+    let mut server = server();
+    let created = body(&call(&mut server, "execute", json!({"command":"project.new","params":{"create_board":true}})));
+    let run = |server: &mut _, params| call(server, "execute", json!({"command":pcbcraft_engine::CHECK_DESIGN,"params":params,"inspect":false}));
+    let filter = json!({"severities":["error"],"kinds":["clearance"],"nets":["N1"]});
+    let response = body(&run(&mut server, filter.clone()));
+    assert_eq!(response["revision"], created["revision"]);
+    assert_eq!(response["design_check"]["filter"], filter);
+    assert_eq!(response["design_check"]["total"], 0);
+    // An empty board has neither copper nor a drawn outline to check.
+    let unfiltered = body(&run(&mut server, json!({})));
+    assert_eq!(unfiltered["design_check"]["total"], 0);
+    assert!(unfiltered["design_check"].get("filter").is_none());
+    assert!(unfiltered["design_check"].get("overall").is_none());
+    let unrestricted = body(&run(&mut server, json!({"nets":[]})));
+    assert_eq!(response["design_check"]["overall"], unrestricted["design_check"]["overall"]);
+    #[cfg(not(target_arch = "wasm32"))]
+    for (params, expected) in [(json!({}), &unfiltered), (json!({"nets":[]}), &unrestricted), (filter, &response)] {
+        let tool = crate::design_check::METHOD;
+        let start = body(&call(&mut server, tool, json!({"action":"start","params":params})));
+        let mut done = Value::Null;
+        for _ in 0..32 {
+            done = body(&call(&mut server, tool, json!({"action":"poll","job":start["job"]})));
+            if done["state"] == "completed" {
+                break;
+            }
+        }
+        assert_eq!(done["state"], "completed");
+        assert_eq!(done["design_check"], expected["design_check"]);
+    }
+    assert_eq!(response["design_check"]["overall"]["passed"], true);
+    for params in [
+        json!({"severities":["unknown"]}),
+        json!({"severities":"warning"}),
+        json!({"kinds":["unknown"]}),
+        json!({"kinds":"short"}),
+        json!({"nets":[" "]}),
+        json!({"nets":[null]}),
+        json!({"nets":["N\n1"]}),
+    ] {
+        assert_eq!(run(&mut server, params)["isError"], true);
+    }
+}
+
 /// The read-only assembly orientation report also survives suppressed project inspection.
 #[test]
 fn assembly_check_report_survives_suppressed_project_inspection() {

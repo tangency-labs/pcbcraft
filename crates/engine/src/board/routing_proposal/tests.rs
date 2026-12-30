@@ -450,10 +450,11 @@ fn routing_job_report_distinguishes_blocked_and_exhausted_searches() {
     }
 }
 
+/// A truncated baseline must not disqualify a clean candidate. Use a real continuation
+/// from two unrouted nets so this fixture does not depend on the opaque cursor encoding.
 #[test]
 fn routing_job_report_accepts_clean_candidate_despite_paginated_baseline() {
     use crate::board::drc::{Cursor, MAX_LISTED};
-    use base64::Engine as _;
 
     let mut fixture = routing_fixture();
     let target = fixture.session.project().unwrap().board_target().unwrap();
@@ -462,8 +463,8 @@ fn routing_job_report_accepts_clean_candidate_despite_paginated_baseline() {
     let mut drc = proposal.check_drc().unwrap();
     assert_eq!(drc.candidate.total, 0);
     // Simulate a truncated listing without building a thousand extra board objects.
-    let key = serde_json::to_vec(&(Kind::Unconnected, 0, 0, ["pad"], 0)).unwrap();
-    drc.baseline.next = Some(Cursor::parse(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)).unwrap());
+    let page = build_routing_fixture(true).session.check_design(&json!({"limit":1})).unwrap();
+    drc.baseline.next = Some(Cursor::parse(page["next"].as_str().unwrap()).unwrap());
     drc.baseline.total = MAX_LISTED + 1;
     drc.baseline.counts.insert(Kind::Unconnected, MAX_LISTED + 1);
     assert!(drc.checks_complete());
