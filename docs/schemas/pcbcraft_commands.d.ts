@@ -1,5 +1,5 @@
 // Generated from command-contracts.json by python scripts/generate_command_types.py. Do not edit.
-// Command API version 4
+// Command API version 5
 // Payload signatures only. Check list_commands for availability in this session.
 // Window commands need a live editor. Results without schemas are unknown.
 // Interfaces need no index signature; fresh literals may include extra keys.
@@ -341,6 +341,7 @@ export interface CommandSignatures {
   }): unknown;
   /** Window command. */
   "app.set_preferences"(options: {
+    "auto_heal_wires"?: boolean;
     "autosave_minutes"?: (0 | 1 | 5 | 10);
     "board_grid_style"?: ("off" | "dots" | "lines");
     "board_grid_visible"?: boolean;
@@ -713,6 +714,13 @@ export interface CommandSignatures {
   "library.check"(options: {
     "documents": Record<string, string>;
     "item"?: object;
+    "paste"?: {
+      "area_ratio_min_per_mille"?: number;
+      "coverage_max_ppm"?: number;
+      "coverage_min_ppm"?: number;
+      "exposed_pads"?: Record<string, Array<string>>;
+      "stencil_thickness_nm"?: number;
+    };
     "record"?: object;
     "severity"?: {
       "footprint.courtyard.enclosure"?: ("error" | "warning" | "info");
@@ -727,6 +735,7 @@ export interface CommandSignatures {
       "pad.number.repeated"?: ("error" | "warning");
       "pad.paste.area_ratio"?: ("error" | "warning" | "info");
       "pad.silkscreen.overlap"?: ("error" | "warning" | "info");
+      "paste.pad.coverage"?: ("error" | "warning" | "info");
       "symbol.contact.mixed"?: ("error" | "warning" | "info");
     };
     "stage"?: ("edit" | "publish" | "place");
@@ -915,6 +924,11 @@ export interface CommandSignatures {
     "definition_revision": number;
     "library": string;
     "package": string;
+  }): unknown;
+  "library.prepare_category_publication"(options: {
+    "base_revision"?: number;
+    "category": object;
+    "documents": Record<string, string>;
   }): unknown;
   "library.prepare_model_import"(options: {
     "allow_older"?: boolean;
@@ -1639,6 +1653,15 @@ export interface CommandSignatures {
         "mpn": string;
         "note"?: string;
       }>;
+      "bom_parts"?: Array<{
+        "datasheet"?: string;
+        "description"?: string;
+        "fields"?: Record<string, string>;
+        "manufacturer"?: string;
+        "mpn"?: string;
+        "quantity": number;
+        "value": string;
+      }>;
       "component": string;
       "fields"?: Record<string, (null | {
         "name": string;
@@ -2070,6 +2093,22 @@ export interface CommandSignatures {
       "unit": "A";
       "value": string;
     };
+    "method"?: ({
+      "chart_file"?: never;
+      "name": "ipc2221_v1";
+    } | {
+      "chart_file": {
+        "rise_k": string;
+        "rows": Array<{
+          "capacity_a": string;
+          "layer_class": ("inner" | "outer");
+          "thickness_nm": number;
+          "width_nm": number;
+        }>;
+        "source": string;
+      };
+      "name": "ipc2152_v1";
+    });
     "target": ({
       "anchor"?: never;
       "kind": "persistent";
@@ -2214,6 +2253,7 @@ export interface CommandSignatures {
     "accept_loss"?: Array<string>;
     "board"?: string;
     "confirm_remaps"?: Array<string>;
+    "confirm_removals"?: boolean;
     "exclude_changes"?: Array<number>;
     "expected_revision": number;
     "plan_token": string;
@@ -3102,6 +3142,11 @@ export interface CommandSignatures {
   }): unknown;
   "pcb.export_specctra_dsn"(options: {
     "board"?: string;
+  }): unknown;
+  "pcb.export_stackup_ipc2581"(options: {
+    "board"?: string;
+    "expected_revision"?: number;
+    "timestamp": string;
   }): unknown;
   "pcb.export_test_point_plot"(options: {
     "board": string;
@@ -4395,6 +4440,13 @@ export interface CommandSignatures {
       "relation": string;
     }>;
   }): unknown;
+  "pcb.preview_stackup_ipc2581"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "resolve_existing_footprints"?: boolean;
+    "stackup"?: string;
+    "xml": string;
+  }): unknown;
   "pcb.preview_update"(options: {
     "board"?: string;
     "exclude_changes"?: Array<number>;
@@ -4502,6 +4554,71 @@ export interface CommandSignatures {
       "relation": string;
     }>;
   }): unknown;
+  "pcb.propose_parallel_run_fix"(options: ({
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "layer"?: string;
+    "move_net"?: ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+    "nets"?: Array<({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    })>;
+    "tracks"?: Array<string>;
+  } & ({
+    "nets": unknown;
+    "tracks"?: never;
+  } | {
+    "nets"?: never;
+    "tracks": unknown;
+  }))): unknown;
   "pcb.propose_swaps"(options: {
     "board"?: string;
     "footprints"?: Array<string>;
@@ -5334,6 +5451,11 @@ export interface CommandSignatures {
     "property": ("width_nm" | "diameter_nm" | "drill_nm" | "locked");
     "value": (number | boolean);
   }): unknown;
+  "pcb.set_removal_limit"(options: {
+    "board"?: string;
+    "expected_revision": number;
+    "limit": number;
+  }): unknown;
   "pcb.set_rules"(options: {
     "board": string;
     "expected_revision": number;
@@ -5856,6 +5978,38 @@ export interface CommandSignatures {
     "reason": string;
     "replaces"?: string;
   }): unknown;
+  "pcb.widen_necks"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "target"?: ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+    "tracks"?: Array<string>;
+  }): unknown;
   "project.adopt_lifecycle"(options: {
     "assertion": string;
     "assertion_revision": number;
@@ -6054,6 +6208,9 @@ export interface CommandSignatures {
     "board"?: string;
     "name"?: string;
   }): unknown;
+  "rules.export_template"(options: {
+    "board"?: string;
+  }): unknown;
   "rules.import_set"(options: {
     "acceptance": string;
     "apply_looser_limits"?: boolean;
@@ -6113,6 +6270,7 @@ export interface CommandSignatures {
     "direction": ("input" | "output" | "bidirectional" | "tri_state" | "passive");
     "expected_revision": number;
     "name": string;
+    "orientation"?: ("right" | "down" | "left" | "up");
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -6602,6 +6760,7 @@ export interface CommandSignatures {
     "expected_revision": number;
     "id": string;
     "name": string;
+    "orientation"?: ("right" | "down" | "left" | "up");
     "sheet"?: string;
     "x_nm": number;
     "y_nm": number;
@@ -7145,7 +7304,9 @@ export interface CommandSignatures {
       "terminal": string;
     };
   }): unknown;
-  "schematic.run_erc"(options: Record<string, never>): unknown;
+  "schematic.run_erc"(options: {
+    "strict"?: boolean;
+  }): unknown;
   "schematic.set_bus"(options: {
     "dry_run"?: boolean;
     "expected_revision": number;
@@ -7967,6 +8128,11 @@ export interface CommandSignatures {
     "window": number;
   }): unknown;
   /** Window command. */
+  "window.set_catalog_collection"(options: {
+    "collection": string;
+    "window": number;
+  }): unknown;
+  /** Window command. */
   "window.set_catalog_mode"(options: {
     "mode": ("expanded" | "compact");
     "repeat"?: boolean;
@@ -7980,6 +8146,13 @@ export interface CommandSignatures {
   /** Window command. */
   "window.set_net_inspector_query"(options: {
     "query": string;
+    "window": number;
+  }): unknown;
+  /** Window command. */
+  "window.set_net_inspector_row"(options: {
+    "net": string;
+    "open": boolean;
+    "section": ("connected" | "across_sheets");
     "window": number;
   }): unknown;
   /** Window command. */

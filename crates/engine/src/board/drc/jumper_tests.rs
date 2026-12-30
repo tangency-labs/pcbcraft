@@ -351,6 +351,17 @@ fn jumper_waiver_and_blind_via_share_one_board_format() {
     assert_eq!(record["rules"]["format"], "pcbcraft-rules/2");
     assert_eq!(encode_documents(decode_documents(&combined).unwrap()).unwrap(), combined);
 
+    limited.apply(crate::SET_REMOVAL_LIMIT, &json!({"board":board,"limit":4,"expected_revision":limited.revision()})).unwrap();
+    let with_limit = encode_documents(limited.snapshot().unwrap()).unwrap();
+    let limit_record: Value = serde_json::from_slice(&with_limit[&path]).unwrap();
+    assert_eq!(limit_record["format"], "pcbcraft-board/102");
+    assert_eq!(limit_record["removal_limit"], 4);
+    assert_eq!(limit_record["vias"][0]["span"], span);
+    assert_eq!(limit_record["rules"]["format"], "pcbcraft-rules/2");
+    assert_eq!(encode_documents(decode_documents(&with_limit).unwrap()).unwrap(), with_limit);
+    limited.apply("edit.undo", &Value::Null).unwrap();
+    assert_eq!(encode_documents(limited.snapshot().unwrap()).unwrap(), combined);
+
     let id = &reopened["waived"][0]["waiver"];
     s.apply(waivers::REMOVE_WAIVER, &json!({"board":board,"waiver":id,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), plain);

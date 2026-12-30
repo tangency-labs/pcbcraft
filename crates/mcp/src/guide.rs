@@ -38,7 +38,7 @@ const STEPS: &[(&str, &[&str], &str)] = &[
     (
         "Update the board from the schematic",
         &[PREVIEW_UPDATE, APPLY_UPDATE],
-        "Preview the update, then apply it with the preview's plan token. A preview with blockers is applied only in part, and only when Preview or Apply names `exclude_changes` (an empty list is enough); Apply's `board_update_result` says how many changes remain.",
+        "Preview the update, then apply it with the preview's plan token. A preview with blockers is applied only in part, and only when Preview or Apply names `exclude_changes` (an empty list is enough); Apply's `board_update_result` says how many changes remain. When selected removals in `removal_safety` exceed its `limit` (after any `exclude_changes` passed to Preview or Apply), Apply refuses without changing the board and keeps the preview plan available; show the user the remaining removals and obtain their confirmation before retrying with `confirm_removals` set to `true`, or exclude removals with `exclude_changes`.",
     ),
     (
         "Place footprints",

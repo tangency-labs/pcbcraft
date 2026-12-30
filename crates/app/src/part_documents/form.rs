@@ -973,17 +973,21 @@ fn package_form(
         let mut terminal = cache.pad_terminal.get(pad).cloned().unwrap_or_default();
         let before = terminal.clone();
         let selected = cache.option_labels.get(terminal.as_str()).map(String::as_str).unwrap_or("Unassigned");
-        let response = controls::Choice::from_id_salt(ui.scope_id().with(pad))
+        let current = cache.option_terminals.iter().position(|id| *id == terminal).and_then(|index| cache.options.get(index));
+        let handle = format!("{scope}:pad:{pad}");
+        let mut choice = pcbcraft_chrome::filter_choice::FilterChoice::new(ui.scope_id().with(pad), &cache.options)
             .selected_text(selected)
             .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for (id, name) in &cache.options {
-                    if pcbcraft_chrome::MenuItem::new(name).choice(id.as_str() == terminal).show(ui) {
-                        terminal = id.clone();
-                    }
-                }
-            })
-            .response;
+            .hint("Filter terminals")
+            .named(&handle);
+        if let Some(current) = current {
+            choice = choice.current(current.key());
+        }
+        let shown = choice.show(ui);
+        if let Some(id) = shown.picked.and_then(|index| cache.option_terminals.get(index)) {
+            terminal = id.clone();
+        }
+        let response = shown.response;
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), format!("Terminal for pad {pad}")));
         if terminal != before {
             for pads in package.mapping.values_mut() {

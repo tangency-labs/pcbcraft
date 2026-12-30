@@ -75,6 +75,37 @@ fn wire_ends(h: &Harness<'_, PcbApp>) -> Vec<[pcbcraft_engine::schematic::WireEn
     h.state().session.project().unwrap().wires().iter().map(|wire| wire.endpoints()).collect()
 }
 
+/// Enter places a symbol or a group where the arrows shifted it, not at the pointer itself.
+#[test]
+fn enter_places_a_moving_item_at_its_shifted_position() {
+    for group in [false, true] {
+        let mut h = wired_editor();
+        let origin = first_symbol(&h);
+        let step = h.state().views.active.camera.snap_nm();
+        if group {
+            h.state_mut().select_all_schematic();
+        } else {
+            let symbol = h.state().session.project().unwrap().symbols()[0].id();
+            h.state_mut().select(Selection::one_symbol(symbol));
+        }
+        h.hover_at(screen(&h, origin));
+        h.run();
+        h.key_press(Key::G);
+        h.run();
+        h.hover_at(screen(&h, shifted(origin, 0, 6 * GRID_NM)));
+        h.run();
+        h.key_press(Key::ArrowRight);
+        h.run();
+        let revision = h.state().session.revision();
+        h.key_press(Key::Enter);
+        h.run();
+        assert_eq!(h.state().message, None);
+        assert!(h.state().views.active.schematic.tool.is_none(), "group {group}");
+        assert_eq!(h.state().session.revision(), revision + 1, "group {group}");
+        assert_eq!(first_symbol(&h), shifted(origin, step, 6 * GRID_NM), "group {group}");
+    }
+}
+
 /// Right held with a repeat, then Shift+Down, move a selected symbol two and ten grid steps
 /// with its wire still attached. The held key is one undo step and Shift+Down another.
 #[test]

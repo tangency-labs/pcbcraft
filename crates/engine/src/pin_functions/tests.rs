@@ -235,11 +235,11 @@ fn pin_function_preview_and_apply_refuse_native_project_overflow() {
     let mut request = params(&session, json!("ADC_IN"));
     request["dry_run"] = json!(true);
     let preview = session.execute(SET, &request).unwrap_err();
-    assert!(matches!(&preview, crate::CommandError::InvalidParams(reason) if reason.contains("encoded document exceeds its size limit")));
+    assert!(matches!(&preview, crate::CommandError::InvalidParams(reason) if crate::limits::reports_document_overflow(reason)));
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
     request["dry_run"] = json!(false);
     let apply = session.apply(SET, &request).unwrap_err();
-    assert!(matches!(&apply, crate::CommandError::InvalidParams(reason) if reason.contains("encoded document exceeds its size limit")));
+    assert!(matches!(&apply, crate::CommandError::InvalidParams(reason) if crate::limits::reports_document_overflow(reason)));
     assert!(Arc::ptr_eq(&session.snapshot().unwrap(), &before));
     assert_eq!(session.revision(), revision);
     assert_eq!((session.undo.len(), session.redo.len()), history);

@@ -177,7 +177,7 @@ fn bulk_field_edit_cannot_publish_an_unsaveable_project() {
             "dry_run":dry_run,"expected_revision":session.revision()
         });
         let error = session.execute(crate::part_instances::SET_FIELDS, &params).unwrap_err();
-        assert!(matches!(&error, CommandError::InvalidParams(message) if message == "Encoded instance document exceeds its size limit."), "{error}");
+        assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error}");
         assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
         assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
     }
@@ -208,11 +208,12 @@ fn designator_lock_real_document_limit_and_authority_precedence() {
     let before = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
     let error = session.execute(SET_SYMBOL_FIELDS, &params(session.revision())).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message == "Encoded instance document exceeds its size limit."), "{error}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error}");
     assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
     assert_eq!((session.revision(), session.undo.len(), session.redo.len()), history);
     lock(&mut session, true);
-    assert_eq!(persistence::encode_documents(session.snapshot().unwrap()).unwrap_err(), "Encoded instance document exceeds its size limit.");
+    let error = persistence::encode_documents(session.snapshot().unwrap()).unwrap_err();
+    assert!(crate::limits::reports_document_overflow(&error), "{error}");
     let oversized = session.snapshot().unwrap();
     let history = (session.revision(), session.undo.len(), session.redo.len());
     let error = session.execute(SET_SYMBOL_FIELDS, &params(0)).unwrap_err();

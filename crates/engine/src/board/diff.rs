@@ -124,6 +124,7 @@ pub enum BoardData {
     BoardNets,
     /// The schematic connections the board last accepted.
     AcceptedConnections,
+    RemovalLimit,
     PackageChoices,
     /// The same library footprint revision with different contents.
     FootprintDefinitions,
@@ -249,6 +250,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
     let Board {
         relations,
         dimension_follow,
+        removal_limit,
         reference_intent,
         local_nets,
         pour_keepouts,
@@ -304,6 +306,7 @@ fn other_data(before: &Board, after: &Board, renamed: bool) -> Vec<BoardData> {
         (assembly_profiles != &after.assembly_profiles, BoardData::AssemblyProfiles),
         (local_nets != &after.local_nets, BoardData::BoardNets),
         (baseline != &after.baseline, BoardData::AcceptedConnections),
+        (removal_limit != &after.removal_limit, BoardData::RemovalLimit),
         (choices_differ, BoardData::PackageChoices),
         (definitions_differ, BoardData::FootprintDefinitions),
         (drawing_layers_differ, BoardData::DrawingLayers),

@@ -73,6 +73,7 @@ mod display_units;
 #[cfg(not(target_arch = "wasm32"))]
 mod easyeda_import;
 mod editor_views;
+mod enter_places;
 #[cfg(not(target_arch = "wasm32"))]
 mod example_projects;
 mod fabrication_check;
@@ -2528,6 +2529,12 @@ fn the_wire_menu_cancel_button_and_escape_both_discard_the_preview() {
         assert!(harness.query_by_label("Wire · Click corners · Enter finish · Space flip · Esc cancel").is_none());
         click_pin(&mut harness, 1, 0);
         assert_eq!(harness.state().session().inspect(), before);
+        // That click may start a new wire; W would now act as a click on it, so leave the tool.
+        for _ in 0..2 {
+            harness.key_press(Key::Escape);
+            harness.run();
+        }
+        assert!(harness.state().views.active.schematic.tool.is_none());
     }
 }
 
@@ -3618,6 +3625,8 @@ fn finishing_project_open_dismisses_unapplied_preferences_and_stops_capture() ->
 // Compile the native integration predicate here so app tests exercise the shipped patch.
 #[path = "../../../vendor/egui-winit/src/canvas_shortcut.rs"]
 mod native_canvas_shortcut;
+#[cfg(not(target_arch = "wasm32"))]
+mod schematic_net_folds;
 mod schematic_pdf_export;
 #[cfg(not(target_arch = "wasm32"))]
 mod step_export_menu;
