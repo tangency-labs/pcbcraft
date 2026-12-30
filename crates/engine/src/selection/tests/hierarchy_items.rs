@@ -586,6 +586,48 @@ fn a_hierarchical_label_is_not_pulled_off_a_wire_it_sits_along() {
     assert!(f.child().wires().iter().any(|wire| wire.endpoints().contains(&WireEndpoint::Label(f.out))));
 }
 
+/// Rotating or mirroring a group that would pull a net label off an unselected wire it sits
+/// partway along is refused and changes nothing, as for a grab. With the wire selected the label
+/// turns with it and stays on its net.
+#[test]
+fn a_net_label_is_not_turned_off_a_wire_it_sits_along() {
+    let mut f = fixture();
+    let child = f.child;
+    let params = json!({"sheet":child.id(),"from":{"x_nm":0,"y_nm":40*G},"to":{"x_nm":10*G,"y_nm":40*G},"bends":[],"auto_heal":false,"expected_revision":f.s.revision()});
+    f.s.apply(DRAW_WIRE, &params).unwrap();
+    let params = json!({"sheet":child.id(),"name":"ALONG","style":"local","x_nm":5*G,"y_nm":40*G,"expected_revision":f.s.revision()});
+    f.s.apply(crate::net_labels::ADD, &params).unwrap();
+    let params = json!({"sheet":child.id(),"text":"NOTE","x_nm":15*G,"y_nm":50*G,"expected_revision":f.s.revision()});
+    f.s.apply(crate::sheet_text::ADD, &params).unwrap();
+    let c = f.child();
+    let label = c.net_labels()[0].id;
+    let wire = c.wires().iter().find(|wire| crate::wire::path_contains_point(&c.wire_path(wire), at(5, 40))).unwrap();
+    let (wire_id, end) = (wire.id(), wire.endpoints()[0]);
+    assert!(!wire.endpoints().contains(&WireEndpoint::NetLabel(label)));
+    let joined = |p: &Project| {
+        let nets = p.connectivity();
+        let net = nets.net_index_for_endpoint(WireEndpoint::NetLabel(label));
+        net.is_some() && net == nets.net_index_for_endpoint(end)
+    };
+    assert!(joined(&c));
+    let mut items = Selection { texts: [c.texts()[0].object_id()].into(), ..Selection::one_net_label(label) };
+    let before = f.s.snapshot().unwrap();
+    for (verb, result) in [
+        ("Grabbing", f.grab_child(&items, 2 * G)),
+        ("Rotating", f.transform(child, ROTATE_ITEMS, &items, None)),
+        ("Mirroring", f.transform(child, MIRROR_ITEMS, &items, Some("horizontal"))),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("{verb} would pull label ALONG off an unselected wire")), "{error}");
+    }
+    assert!(Arc::ptr_eq(&before, &f.s.snapshot().unwrap()));
+    items.wires.insert(wire_id);
+    f.transform(child, ROTATE_ITEMS, &items, None).unwrap();
+    assert!(joined(&f.child()));
+    f.transform(child, MIRROR_ITEMS, &items, Some("horizontal")).unwrap();
+    assert!(joined(&f.child()));
+}
+
 /// Grabbing, rotating or mirroring a group that holds a hierarchical label but not the part whose
 /// pin it sits on is refused, as for a net label. **M** still takes the label off.
 #[test]
