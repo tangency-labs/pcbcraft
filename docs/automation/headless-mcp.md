@@ -1202,8 +1202,8 @@ label moved that way leaves its net, and a symbol moved onto another pin joins t
 net. A connected grab that would pull a selected net label or hierarchical label off an
 unselected wire is refused (select the wire too), and so is its dry run. So is one that
 takes such a label off a pin it sits on and leaves the two on different nets (select the
-part or sheet symbol too). A group rotation or mirror refuses the pin
-case too, and the wire case for a hierarchical label. The report compares the
+part or sheet symbol too). A group rotation or mirror refuses both cases too. The
+report compares the
 project before and after the edit:
 
 ```json
