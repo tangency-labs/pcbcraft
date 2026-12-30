@@ -267,7 +267,8 @@ Only a chosen `.kicad_pro` brings these classes and the board limits. A `.kicad_
 that the KiCad project refuses, or report spacing that it allows. The import report says so and
 names a `.kicad_pro` of the same name next to the board. Importing that file instead brings its
 rules, together with the schematic and board of the same name, so the report advises it only
-when those are the files you chose.
+when those are the files you chose. The project's board is the one with a lowercase `.kicad_pcb`
+extension: on Linux, `Main.KICAD_PCB` is a different file, so choosing it brings no such advice.
 
 Nets are matched by their KiCad names on the board, from the exact assignments and the
 patterns in the project file. A pattern works as a `*`/`?` wildcard, as a regular expression

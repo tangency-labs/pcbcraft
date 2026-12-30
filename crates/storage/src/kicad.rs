@@ -161,17 +161,19 @@ pub fn import_with_progress(
 /// DRC could otherwise pass spacing that the source's rules refuse.
 ///
 /// The note names the project file next to `board` with the same name. It advises importing that
-/// file only if this takes the same board and `schematic`, since a project file always brings
-/// its own companions. The file is only looked up, never opened: the choice of source stays
-/// with the user.
+/// file only if this takes the same `board` and `schematic`, since a project file always brings
+/// its own companions, by their lowercase extensions. A board chosen as `Main.KICAD_PCB` can
+/// therefore be another file than the project's. The files are only looked up, never opened:
+/// the choice of source stays with the user.
 fn note_default_rules(imported: &mut Imported, board: &Path, schematic: Option<&Path>) {
     let project = board.with_extension("kicad_pro");
     let companion = board.with_extension("kicad_sch");
     let hint = match project.file_name().map(|name| name.to_string_lossy()) {
         Some(name) if project.is_file() => {
             let same =
-                |chosen: &Path| matches!((chosen.canonicalize(), companion.canonicalize()), (Ok(chosen), Ok(companion)) if chosen == companion);
-            if companion.is_file() && schematic.is_none_or(same) {
+                |chosen: &Path, taken: &Path| matches!((chosen.canonicalize(), taken.canonicalize()), (Ok(chosen), Ok(taken)) if chosen == taken);
+            let same_board = same(board, &project.with_extension("kicad_pcb"));
+            if same_board && companion.is_file() && schematic.is_none_or(|chosen| same(chosen, &companion)) {
                 format!("; import \"{name}\" to use its rules")
             } else {
                 format!("; \"{name}\" next to the board was not read")
@@ -695,7 +697,8 @@ mod tests {
     /// A board imported without its project file reports that it has default rules, whether it is
     /// chosen alone or beside a schematic. A chosen project file, or a schematic without a board,
     /// adds no such note. The note advises importing the project file next to the board only when
-    /// that takes the same board and schematic.
+    /// that takes the same board and schematic. A project file takes the board with a lowercase
+    /// extension, so one chosen as `Main.KICAD_PCB` gets no such advice where that is another file.
     #[test]
     fn a_board_without_its_project_file_reports_the_default_rules() {
         const NOTE: &str = "KiCad board rules and net classes not read without a .kicad_pro, so the board has PCBCraft's default rules";
@@ -743,6 +746,24 @@ mod tests {
         write("Routed.kicad_pcb", board);
         assert_eq!(import("Main.kicad_sch", Some("Routed.kicad_pcb")), noted(""));
         assert_eq!(import("Main.kicad_pro", None), (vec![], Some(500_000)));
+
+        // Where names differ by case, the project file doesn't take a board chosen with an
+        // uppercase extension: it finds no board, or another one.
+        std::fs::create_dir(file("case")).unwrap();
+        write("case/Main.KICAD_PCB", board);
+        write("case/Main.kicad_pro", settings);
+        write("case/Main.kicad_sch", schematic);
+        if file("case/Main.kicad_pcb").exists() {
+            return; // The file system ignores case, so both names are the same board.
+        }
+        for other_board in [false, true] {
+            if other_board {
+                write("case/Main.kicad_pcb", board);
+            }
+            assert_eq!(import("case/Main.KICAD_PCB", None), unread, "other board: {other_board}");
+            assert_eq!(import("case/Main.kicad_sch", Some("case/Main.KICAD_PCB")), unread, "other board: {other_board}");
+        }
+        assert_eq!(import("case/Main.kicad_pcb", None), advice);
     }
 
     /// A board that matches its schematic's parts isn't refused for them while the schematic is
