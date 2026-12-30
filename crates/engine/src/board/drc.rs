@@ -54,9 +54,9 @@ pub const MAX_PAGE_OFFSET: u64 = (MAX_RETAINED - MAX_LISTED) as u64;
 /// Longest accepted `after` cursor text, bounding what one request can make the check compare.
 pub const MAX_CURSOR_LEN: usize = 16 * 1024;
 
-/// Which window of the canonical finding order (kind, position, items, discovery order) one
-/// report lists: `limit` findings from canonical position `offset`, or the `limit` findings
-/// after an earlier report's `next` cursor. The same board, rules, copper pour state and page
+/// One window of the canonical finding order described by [`BoardView::check_design`].
+/// A report lists `limit` findings from position `offset`, or the `limit` findings after an
+/// earlier report's `next` cursor. The same board, rules, copper pour state and page
 /// always list the same findings, so consecutive pages neither overlap nor skip. Removing or
 /// refilling pours keeps the revision but can change the findings, so every report carries a
 /// [`Fingerprint`] of its complete finding set; a page request that names the first page's
@@ -499,8 +499,8 @@ pub struct Report {
     pub relations: Option<RelationAdvisory>,
 }
 
-/// Canonical finding order: kind, position, items, then discovery order, which makes every key
-/// unique and matches the synchronous stable sort.
+/// The sort key for [`BoardView::check_design`]. The item slot holds a digest for both
+/// via-count kinds. The final discovery ordinal makes the key unique.
 type Key = (Kind, i64, i64, Vec<String>, usize);
 
 /// Count every finding while retaining at most [`Page::retained`] of them: the smallest keys,
@@ -1030,7 +1030,9 @@ impl BoardView<'_> {
     }
 
     /// Check this board against `rules`, counting every finding and listing the first
-    /// [`MAX_LISTED`] in canonical order (kind, position, items).
+    /// [`MAX_LISTED`] in canonical order by kind, position (x, then y), items and discovery order.
+    /// To keep page cursors bounded, `via_count` and `via_count_unavailable` use a digest of
+    /// the full finding in place of the item list when positions tie within a kind.
     /// The board's saved hole-spacing, solder-mask and parallel-run rules, if any, still apply.
     pub fn check_design(self, rules: Rules) -> Report {
         let mut effective = self.effective_rules();
