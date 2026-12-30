@@ -183,13 +183,10 @@ fn material_point(part: &Regions, core: &Regions) -> Option<Point> {
     on_copper(start_nm.map(|v| v.round() as i64))
 }
 
-/// A collapsing core itself locates the measurement. For a split, remove the slightly
-/// regrown survivors and require the disappearing strip to reach two distinct survivors:
-/// an unrelated vanishing tip is not a bridge.
-fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> Option<Point> {
-    if first_split.is_empty() {
-        return material_point(part, last_ok);
-    }
+/// Locate a disappearing bridge strip between two distinct survivors of `first_split`.
+/// Returns `None` if regrowing or differencing fails, if the pair count exceeds 256, or
+/// if no disappearing strip connects two survivors on copper.
+fn disappeared_bridge_point(part: &Regions, last_ok: &Regions, first_split: &Regions) -> Option<Point> {
     const GROW_NM: i64 = 101;
     let grown = first_split.offset_line_arc(GROW_NM).or_else(|_| first_split.offset(GROW_NM)).ok()?;
     let disappeared = last_ok.boolean(&grown, Operation::Difference).ok()?;
@@ -202,12 +199,75 @@ fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> 
             if strip.material_gap_nm(&survivor).ok()?? <= GROW_NM as f64 + 1.0 {
                 contacts += 1;
                 if contacts == 2 {
-                    return material_point(part, &strip);
+                    if let Some(point) = material_point(part, &strip) {
+                        return Some(point);
+                    }
+                    break;
                 }
             }
         }
     }
     None
+}
+
+/// Locate a sharp point-pinch split analytically from the closest boundary pair between
+/// distinct survivors of `first_split`, without offsetting sharp cusps. Requires the
+/// witness to lie strictly inside `part` and within 4 nm of `last_ok`.
+fn pinch_midpoint(part: &Regions, last_ok: &Regions, first_split: &Regions) -> Option<Point> {
+    let survivors: Vec<Regions> = first_split.islands().collect();
+    if !(2..=16).contains(&survivors.len()) {
+        return None;
+    }
+    let valid = |point: [i64; 2]| {
+        let on_part = part.contains(point).ok()? == Some(true);
+        let near_ok = last_ok.signed_point_margin_nm([point[0] as f64, point[1] as f64]).ok()?? <= 4.0;
+        (on_part && near_ok).then_some(Point { x_nm: point[0], y_nm: point[1] })
+    };
+    let touching_vertex = |a: &Regions, b: &Regions| {
+        let boundaries = a.boundaries().ok()?;
+        for edge in boundaries.iter().flat_map(|boundary| &boundary.outer).take(256) {
+            let start = match *edge {
+                Edge::Line { start_nm } | Edge::Arc { start_nm, .. } => start_nm,
+            };
+            if b.signed_point_margin_nm(start).ok().flatten().is_some_and(|margin| margin <= 1.0)
+                && let Some(point) = valid(start.map(|v| v.round() as i64))
+            {
+                return Some(point);
+            }
+        }
+        None
+    };
+    let mut pairs = Vec::new();
+    for (i, left) in survivors.iter().enumerate() {
+        for right in &survivors[i + 1..] {
+            match left.nearest_boundary_points_nm(right) {
+                Ok(Some([p, q])) => pairs.push(((q[0] - p[0]).hypot(q[1] - p[1]), p, q)),
+                Ok(None) if left.material_gap_nm(right).ok().flatten() == Some(0.0) => {
+                    if let Some(point) = touching_vertex(left, right).or_else(|| touching_vertex(right, left)) {
+                        return Some(point);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, p, q) in pairs {
+        if let Some(point) = valid([p[0].midpoint(q[0]).round() as i64, p[1].midpoint(q[1]).round() as i64]) {
+            return Some(point);
+        }
+    }
+    None
+}
+
+/// A collapsing core itself locates the measurement. For a split, first try locating a
+/// disappearing bridge strip between two distinct survivors, then fall back to an analytic
+/// closest-survivor midpoint when a sharp point-pinch splits without a usable strip.
+fn throat_location(part: &Regions, last_ok: &Regions, first_split: &Regions) -> Option<Point> {
+    if first_split.is_empty() {
+        return material_point(part, last_ok);
+    }
+    disappeared_bridge_point(part, last_ok, first_split).or_else(|| pinch_midpoint(part, last_ok, first_split))
 }
 
 /// A concentric ring collapses along an entire circle. Measure that circle directly,
@@ -266,20 +326,23 @@ fn disconnected_pad(core: &Regions, pads: &[PadCopper]) -> Result<Option<usize>,
     Ok(None)
 }
 
-/// Locate a disappearing connection to a same-net pad on `part` from the last surviving
-/// intersection before erosion severed the pad connection.
-fn pad_throat_location(part: &Regions, last_ok: &Regions, pad: &Regions) -> Option<Point> {
-    let contact = last_ok.boolean(pad, Operation::Intersection).ok()?;
-    material_point(part, &contact)
-}
-
 /// Detect whether a filled pour island has a connecting throat, whole-island width, or
-/// same-net pad connection (such as a thermal spoke) narrower than `required_nm`.
+/// same-net pad connection (such as a thermal spoke or partial corner overlap) narrower
+/// than `required_nm`.
+///
+/// Contacting same-net pads that extend outside the island are united with it before erosion
+/// so the combined copper geometry measures actual transverse throats (catching narrow
+/// thermal spokes and diagonal corner junctions without mistaking wide shallow overlaps for
+/// narrow necks). If an external same-net pad disappears under erosion without splitting the
+/// combined copper, the island returns an error so callers count it as `zones_unchecked`
+/// rather than reporting `ok` or fabricating a neck width. Pads proved wholly inside the
+/// island do not alter its boundary, so the concentric-ring shortcut still applies when no
+/// external pad contacts the island.
 ///
 /// A split can be temporary: the smaller lobe can disappear before the requested erosion.
 /// Probe opposing-boundary contacts in order, then the largest radius strictly below the
-/// requirement. Only refine the first detected event (region split/collapse or loss of
-/// contact with a same-net pad), never bisect across later lobe loss.
+/// requirement. Only refine the first detected split/collapse, never bisect across later
+/// lobe loss.
 fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) -> Result<Option<(i64, Point)>, String> {
     let check_radius = (required_nm - 1) / 2;
     if region.is_empty() {
@@ -290,7 +353,18 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
     }
     let mut narrowest: Option<(i64, Point)> = None;
     for part in region.islands() {
-        if let Some((width, point)) = annulus(&part) {
+        let mut external_pads = Vec::new();
+        for (pad, bounds) in same_net_pads {
+            if !part.covers_box(*bounds).map_err(|e| e.to_string())?
+                && contacts_pad(&part, pad, *bounds)?
+                && !pad.boolean(&part, Operation::Difference).map_err(|e| e.to_string())?.is_empty()
+            {
+                external_pads.push((pad.clone(), *bounds));
+            }
+        }
+        if external_pads.is_empty()
+            && let Some((width, point)) = annulus(&part)
+        {
             if width <= 0 || part.contains([point.x_nm, point.y_nm]).map_err(|e| e.to_string())? != Some(true) {
                 return Err("Cannot locate the annular pour centerline".into());
             }
@@ -299,56 +373,60 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             }
             continue;
         }
-        let mut part_pads = Vec::new();
-        for (pad, bounds) in same_net_pads {
-            if contacts_pad(&part, pad, *bounds)? {
-                part_pads.push((pad.clone(), *bounds));
+        let combined = if external_pads.is_empty() {
+            part
+        } else {
+            let mut inputs = Vec::with_capacity(1 + external_pads.len());
+            inputs.push(part);
+            inputs.extend(external_pads.iter().map(|(pad, _)| pad.clone()));
+            let united = Regions::union_all(&inputs).map_err(|e| e.to_string())?;
+            if united.region_count() != 1 {
+                return Err("Cannot combine pour island with contacting pads".into());
             }
-        }
+            united
+        };
         let mut probes = BTreeSet::from([check_radius]);
-        if !part.is_convex() {
-            for radius in part.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
+        if !combined.is_convex() {
+            for radius in combined.erosion_contact_radii_nm(check_radius - 1, 64).map_err(|e| e.to_string())? {
                 // A zero-width contact can still be joined at kernel tolerance. Check just beyond it too.
                 probes.extend([radius, radius + 1]);
             }
         }
         let mut lo = 0;
-        let mut last_ok = part.clone();
+        let mut last_ok = combined.clone();
         let mut event = None;
         for radius in probes {
-            let core = erode(&part, radius)?;
-            let lost_pad = if core.region_count() == 1 { disconnected_pad(&core, &part_pads)? } else { None };
-            if core.region_count() != 1 || lost_pad.is_some() {
-                event = Some((radius, core, lost_pad));
+            let core = erode(&combined, radius)?;
+            if core.region_count() != 1 {
+                event = Some((radius, core));
                 break;
+            }
+            if disconnected_pad(&core, &external_pads)?.is_some() {
+                return Err("External same-net pad vanished before splitting the pour".into());
             }
             lo = radius;
             last_ok = core;
         }
-        let Some((mut hi, mut first_split, mut lost_pad)) = event else { continue };
+        let Some((mut hi, mut first_split)) = event else { continue };
         for _ in 0..POUR_WIDTH_SEARCH_STEPS {
             if hi - lo <= 1 {
                 break;
             }
             let mid = lo + (hi - lo) / 2;
-            let eroded = erode(&part, mid)?;
-            let mid_lost_pad = if eroded.region_count() == 1 { disconnected_pad(&eroded, &part_pads)? } else { None };
-            if eroded.region_count() == 1 && mid_lost_pad.is_none() {
+            let eroded = erode(&combined, mid)?;
+            if eroded.region_count() == 1 {
+                if disconnected_pad(&eroded, &external_pads)?.is_some() {
+                    return Err("External same-net pad vanished before splitting the pour".into());
+                }
                 lo = mid;
                 last_ok = eroded;
             } else {
                 hi = mid;
                 first_split = eroded;
-                lost_pad = mid_lost_pad;
             }
         }
         let actual_width_nm = (2 * hi).clamp(1, required_nm - 1);
-        let location = if let Some(pad_index) = lost_pad {
-            pad_throat_location(&part, &last_ok, &part_pads[pad_index].0)
-        } else {
-            throat_location(&part, &last_ok, &first_split)
-        }
-        .ok_or("Cannot locate the pour bottleneck")?;
+        let location = throat_location(&combined, &last_ok, &first_split).ok_or("Cannot locate the pour bottleneck")?;
         if narrowest.is_none_or(|(best_width, _)| actual_width_nm < best_width) {
             narrowest = Some((actual_width_nm, location));
         }

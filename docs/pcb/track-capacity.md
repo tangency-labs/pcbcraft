@@ -99,15 +99,21 @@ connectivity and pour measurements, even if a new fill finishes during the scan:
   radius whose diameter is below the requirement. This catches a split even
   when one lobe disappears at a larger offset. Erosion estimates widths in 2 nm
   steps; changes between whole-nanometre probes can be missed. A split needs
-  a disappearing bridge between survivors, a collapse uses the last surviving
-  core, a narrow same-net pad connection (such as a thermal spoke) that vanishes
-  before splitting the pour uses the last surviving contact with that pad, and
-  all locations are checked against the original copper. For a
-  concentric circular ring the check rounds the difference of the radii to the
-  nearest nm and verifies a point on the centerline instead of eroding it. A parallel
-  path can keep a local constriction from separating the island. Unavailable
-  fill, unsupported geometry, exceeded measurement budgets (including more than
-  64 distinct contact radii per part), or a missing location witness count toward
+  a disappearing bridge between survivors (or an analytic closest-survivor
+  midpoint for sharp point-pinch splits), a collapse uses the last surviving
+  core, and contacting same-net pads that extend outside the island are united
+  with it before erosion so narrow thermal spokes and partial corner overlaps
+  are measured across the combined copper without mistaking wide shallow edge
+  overlaps for narrow necks, with all locations checked against the copper. If
+  an external same-net pad vanishes under erosion without splitting the
+  combined copper, the island counts toward `zones_unchecked` rather than
+  returning `ok` or reporting a fabricated width. For a concentric circular
+  ring with no contacting external same-net pads, the check rounds the
+  difference of the radii to the nearest nm and verifies a point on the
+  centerline instead of eroding it. A parallel path can keep a local
+  constriction from separating the island. Unavailable fill, unsupported
+  geometry, exceeded measurement budgets (including more than 64 distinct
+  contact radii per part), or a missing location witness count toward
   `zones_unchecked` rather than passing cleanly.
 
 ### Via counts at layer changes
