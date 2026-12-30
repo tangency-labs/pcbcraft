@@ -262,7 +262,7 @@ mod tests {
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         crate::install(&ctx);
-        let note_text = "Replaced the BME280 display name and default value so the schematic label matches the updated Bosch datasheet revision.";
+        let note_text = "Replaced the BME280 display name and default value so the schematic label matches the updated Bosch datasheet revision and avoids confusion with the earlier BMP280 pressure-only sensor variant on Sensor node assemblies.";
         let long_before = "BME280 environmental sensor old long description value for wrapping check";
         let long_after = "BME280 environmental sensor updated long description value for wrapping check";
         let mut nodes = std::collections::HashMap::new();
@@ -294,20 +294,23 @@ mod tests {
             output.textures_delta.clear();
             if let Some(update) = output.platform_output.accesskit_update {
                 for (id, node) in update.nodes {
-                    if let (Some(label), Some(bounds)) = (node.label(), node.bounds()) {
+                    if matches!(node.role(), egui::Role::Button | egui::Role::Label)
+                        && let (Some(text), Some(bounds)) = (node.label().or_else(|| node.value()), node.bounds())
+                    {
                         nodes.insert(
                             id,
-                            (
-                                label.to_owned(),
-                                Rect::from_min_max(pos2(bounds.x0 as f32, bounds.y0 as f32), pos2(bounds.x1 as f32, bounds.y1 as f32)),
-                            ),
+                            (text.to_owned(), Rect::from_min_max(pos2(bounds.x0 as f32, bounds.y0 as f32), pos2(bounds.x1 as f32, bounds.y1 as f32))),
                         );
                     }
                 }
             }
         }
-        let rect_of =
-            |name: &str| nodes.values().find(|(label, _)| label == name).map(|(_, rect)| *rect).unwrap_or_else(|| panic!("missing label {name:?}"));
+        let rect_of = |name: &str| {
+            nodes.values().find(|(label, _)| label == name).map(|(_, rect)| *rect).unwrap_or_else(|| {
+                let available: Vec<&str> = nodes.values().map(|(label, _)| label.as_str()).collect();
+                panic!("missing label {name:?}; available: {available:?}");
+            })
+        };
 
         let back = rect_of("Back to Parts Library");
         let reload = rect_of("Reload available revisions");
@@ -331,6 +334,7 @@ mod tests {
         assert!(undo.top() > row2_after.bottom(), "Undo sits in the footer below content");
         assert!(note_heading.top() > part_header.bottom(), "note heading grouped under part header");
         assert!(note_rect.top() > note_heading.bottom(), "note text sits under note heading");
+        assert!(note_rect.height() > row2_after.height() * 1.5, "long publisher note wraps onto multiple lines: {note_rect:?}");
         assert!(field_hdr.top() > note_rect.bottom(), "field columns sit under publisher note");
 
         assert!((field_hdr.left() - row1_field.left()).abs() < 1.5 && (row1_field.left() - row2_field.left()).abs() < 1.5);
