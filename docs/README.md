@@ -71,6 +71,7 @@ before treating an older plan as implemented behavior.
 | QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
 | Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
+| Return necked tracks to their preferred width where it fits | [Widen necked tracks](pcb/widen-necks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Add a meander from the canvas with the pointer | [Length tuning: Tune length tool](pcb/length-tuning.md#tune-length-tool) |
@@ -117,7 +118,9 @@ supported versions and deferred work before extending a format or consumer.
 | EasyEDA Pro interchange | [Overview](formats/easyeda-pro-interchange.md) · [EasyEDA Pro board and schematic reader and import](formats/easyeda-pro-reader.md): `.epru`/`.epro2` framing, supported board/footprint and schematic conversion, reported omissions and refusals · [Board export](formats/easyeda-pro-export.md): `pcb.export_easyeda_pro` and `pcbcraft-cli export-easyeda` |
 | EasyEDA Pro schematic export | [Schematic export, observed format and unverified areas](formats/easyeda-pro-schematic-export.md) |
 | Specctra interchange | [DSN export for external autorouters](formats/specctra-dsn-export.md) |
+| IDF interchange | [IDF 3.0 board and library export for mechanical tools](formats/idf-export.md) |
 | Netlist export | [JSON netlist format](formats/netlist-format.md) · [Schema, format 1](schemas/netlist-v1.schema.json) · [Schema, format 2 (board)](schemas/netlist-v2.schema.json) |
+| Physical stack exchange | [IPC-2581 stack-only commands, mappings and qualification limits](stackup-ipc2581.md) |
 | Schematic document output | [Schematic PDF](manufacturing/schematic-pdf.md) |
 | Object identities | [Identity inventory](formats/object-identity.md) |
 | Object queries | [Syntax, diagnostics, and read-only board copper evaluation](design/object-queries.md), without UI |

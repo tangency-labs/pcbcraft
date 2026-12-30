@@ -7,9 +7,12 @@ matching needs to compare paths in time. It reads the board's stackup and
 changes nothing. The report is identical headless and live and is kept with
 `inspect: false`.
 
+To find the width for a target impedance, use `inverse_width` in
+[`pcb.calculate_impedance`](board-materials.md#outer-layer-microstrip), which runs the same model.
+
 This is a closed-form estimate with a stated scope, not a field solver.
-Stripline, differential pairs, coplanar lines and field solving are not covered
-yet ([#257](https://github.com/tangency-labs/pcbcraft/issues/257)).
+This command does not cover stripline, differential pairs, coplanar lines or field
+solving yet ([#257](https://github.com/tangency-labs/pcbcraft/issues/257)).
 
 ## Request
 
@@ -121,7 +124,8 @@ The report-level `width_nm` and `band` below are estimate-specific.
 `pcb.calculate_impedance` puts trial dimensions in `trial`, adds `qualified`
 and `external` states and reports `missing_inputs` for missing data. Unsupported
 stack geometry yields no `cross_section`; an unsupported method for a complete
-section returns that section for reuse.
+section returns that section for reuse, except for an
+[outer-layer trace over hatched copper](board-materials.md#outer-layer-microstrip).
 
 For `pcb.estimate_impedance` specifically, `impedance` can carry:
 
