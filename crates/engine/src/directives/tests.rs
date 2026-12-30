@@ -461,3 +461,94 @@ fn check_split_storage_limits(create_board: bool, topology_changed: bool) {
     assert!(reopened.schematic_directives()[0].topology_changed);
     assert_eq!(reopened.net_registry.records.len(), base.net_registry.records.len() + 1);
 }
+
+/// In a schematic-only project, directives, the net registry and net classes share `project.json`.
+/// Direct `electrical_intent.set` edits (including dry runs) must preflight the shared native
+/// document size limit when directives are present, refusing overflow atomically while allowing an
+/// exact fit that saves and reopens cleanly.
+#[test]
+fn direct_net_intent_edit_checks_shared_document_limits_when_directives_present() {
+    use crate::{
+        nets::{NetAddress, intent},
+        persistence::MAX_DOCUMENT_BYTES,
+        schematic::{GRID_NM, fields::Field},
+    };
+    let (mut session, directive, class) = fixture();
+    set(&mut session, vec![directive.clone()]).unwrap();
+
+    let spacing = 12 * GRID_NM;
+    for index in 0..MAX_DOCUMENT_BYTES.div_ceil(64 * 2048) {
+        edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":(index % 64) as i64 * spacing,"y_nm":(index / 64 + 1) as i64 * spacing}));
+    }
+    let mut base = Project::clone(session.project().unwrap());
+    base.prepare_no_connect_metadata().unwrap();
+    for part in Arc::make_mut(&mut base.components).values_mut() {
+        for index in 1..=64 {
+            part.metadata.fields.insert(Uuid::from_u128(index).to_string(), Field { name: format!("Padding {index}"), value: String::new() });
+        }
+    }
+    let base_arc = Arc::new(base.clone());
+    let base_len = encode_documents(base_arc).unwrap()[ENTRY_POINT].len();
+
+    let pad = |target: usize| {
+        let mut project = base.clone();
+        let mut remaining = target.checked_sub(base_len).expect("project already exceeds target");
+        for part in Arc::make_mut(&mut project.components).values_mut() {
+            for field in part.metadata.fields.values_mut() {
+                let count = remaining.min(2048);
+                field.value = "x".repeat(count);
+                remaining -= count;
+            }
+        }
+        assert_eq!(remaining, 0);
+        let project = Arc::new(project);
+        assert_eq!(encode_documents(project.clone()).unwrap()[ENTRY_POINT].len(), target);
+        project
+    };
+
+    let address = NetAddress { project: base.id(), scope: base.net_scope(), net: directive.net };
+    let net_target = json!({"kind":"net","address":address});
+    let class_target = json!({"kind":"net_class","project":base.id(),"class":class});
+    let values = json!({"working_voltage":{"magnitude":{"value":"24","unit":"V"},"basis":"dc","reference":{"kind":"earth"}}});
+
+    for target in [net_target, class_target] {
+        let params = |s: &Session, dry_run: bool| {
+            json!({"version":1,"expected_revision":s.revision(),"target":target,"intent":values,"dry_run":dry_run})
+        };
+
+        let mut probe = Session::default();
+        probe.open_snapshot(Arc::new(base.clone()));
+        let probe_params = params(&probe, false);
+        probe.apply(intent::SET, &probe_params).unwrap();
+        let growth = encode_documents(probe.snapshot().unwrap()).unwrap()[ENTRY_POINT].len() - base_len;
+        assert!(growth > 1);
+
+        // Overflow is refused on both dry-run and real writes without touching snapshot, revision or history.
+        let mut over_session = Session::default();
+        let over = pad(MAX_DOCUMENT_BYTES - 1);
+        over_session.open_snapshot(over.clone());
+        let rev = over_session.revision();
+        let undo = over_session.undo.len();
+        for dry_run in [true, false] {
+            let err = over_session.apply(intent::SET, &params(&over_session, dry_run)).unwrap_err();
+            assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("size limit")), "{err:?}");
+            assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
+            assert_eq!(over_session.revision(), rev);
+            assert_eq!(over_session.undo.len(), undo);
+        }
+
+        // Exact headroom passes dry run without publishing, then publishes, saves and reopens cleanly.
+        let mut fit_session = Session::default();
+        let fit = pad(MAX_DOCUMENT_BYTES - growth);
+        fit_session.open_snapshot(fit.clone());
+        let rev = fit_session.revision();
+        assert_eq!(fit_session.apply(intent::SET, &params(&fit_session, true)).unwrap(), rev);
+        assert!(Arc::ptr_eq(&fit, &fit_session.snapshot().unwrap()));
+        assert_eq!(fit_session.apply(intent::SET, &params(&fit_session, false)).unwrap(), rev + 1);
+        let saved = encode_documents(fit_session.snapshot().unwrap()).unwrap();
+        assert_eq!(saved[ENTRY_POINT].len(), MAX_DOCUMENT_BYTES);
+        let reopened = decode_documents(&saved).unwrap();
+        assert_eq!(reopened.schematic_directives(), std::slice::from_ref(&directive));
+        assert_eq!(reopened.inspect_electrical_intent(&target).unwrap()["intent"], values);
+    }
+}

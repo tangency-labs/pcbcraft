@@ -81,10 +81,10 @@ fn is_named_network(network: &Network) -> bool {
     !network.names.is_empty() || network.anchors.first().is_some_and(|anchor| anchor.kind != AnchorKind::Terminal)
 }
 
-/// Collect persistent net IDs referenced by differential pairs, unresolved ambiguity choices,
-/// authored working-voltage references (on nets or net classes) or board objects in `before`, so
-/// an unnamed network carrying such references is never treated as a disposable anonymous network
-/// during merge reconciliation.
+/// Collect persistent net IDs referenced by schematic directives, differential pairs, unresolved
+/// ambiguity choices, authored working-voltage references (on nets or net classes) or board
+/// objects in `before`, so an unnamed network carrying such references is never treated as a
+/// disposable anonymous network during merge reconciliation.
 fn collect_referenced_ids(before: &Project, registry: &Registry, old_scope: Scope) -> BTreeSet<Uuid> {
     let mut ids = BTreeSet::new();
     for directive in before.schematic_directives() {
@@ -149,11 +149,11 @@ impl<'a> RetainContext<'a> {
     /// When multiple parents join, an existing named net still retains its ID if it is the sole
     /// named parent, `chosen` selects `after_index` as its continuation, and every other parent is
     /// a wholly absorbed unnamed network (not split into another result) without authored net
-    /// intent, class bindings, appearance overrides or external references (pairs, ambiguity
-    /// branches, working-voltage references, zones, explicit vias or matching groups). Joins
-    /// between two named nets, two unnamed nets, any splitting unnamed parent, or any unnamed net with
-    /// authored state or external references remain real merges and receive a fresh ID with
-    /// lineage to all sources.
+    /// intent, class bindings, appearance overrides or external references (schematic directive
+    /// targets, pairs, ambiguity branches, working-voltage references, zones, explicit vias or
+    /// matching groups). Joins between two named nets, two unnamed nets, any splitting unnamed
+    /// parent, or any unnamed net with authored state or external references remain real merges
+    /// and receive a fresh ID with lineage to all sources.
     fn source(&mut self, after_index: usize, parents: &[usize]) -> Option<&'a Record> {
         if let &[source] = parents {
             return self.by_source.get(&source).filter(|record| self.chosen.get(&record.id) == Some(&Some(after_index)));
@@ -403,9 +403,14 @@ impl Project {
     ///
     /// Wholly joining one or more anonymous, unauthored networks (not split across multiple
     /// results, and with no authored name, class bindings, authored intent, appearance override or
-    /// external pair/ambiguity/voltage/board references) into a single named net whose chosen
-    /// continuation is the resulting network retains that named net's persistent ID and retires
-    /// the absorbed anonymous records as merged into it.
+    /// external schematic-directive/pair/ambiguity/voltage/board references) into a single named
+    /// net whose chosen continuation is the resulting network retains that named net's persistent
+    /// ID and retires the absorbed anonymous records as merged into it.
+    ///
+    /// Stored schematic directives retain their original target net IDs; any declaration targeting
+    /// a net that splits or merges during reconciliation is marked `topology_changed = true` in
+    /// `schematic_directives` so it requires explicit review even if its primary anchor kept the
+    /// UUID.
     ///
     /// Board zones and explicit via assignments on an identity this edit retires with a unique
     /// active successor (a merge or an explicit ambiguity resolution) follow that successor in
@@ -426,7 +431,8 @@ impl Project {
         Ok(())
     }
 
-    /// Reconcile the registry itself; see [`Self::reconcile_nets`] for the contract.
+    /// Reconcile the net registry and flag affected `schematic_directives`; see
+    /// [`Self::reconcile_nets`] for the contract.
     fn reconcile_registry(&mut self, before: Option<&Project>, relocated: &BTreeMap<Anchor, Anchor>) -> Result<(), CommandError> {
         let Some(before) = before.filter(|before| before.same_document(self)) else {
             return self.net_registry.validate(self).map_err(CommandError::InvalidParams);
