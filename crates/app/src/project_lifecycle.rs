@@ -1356,19 +1356,15 @@ mod tests {
             .unwrap();
         // Place an initial resistor so we have another component on the same sheet to select.
         let rev = h.state().session.revision();
-        h.state_mut()
-            .session
-            .execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": -40_640_000, "y_nm": 0, "expected_revision": rev}))
-            .unwrap();
+        h.state_mut().session.execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": -40_640_000, "y_nm": 0, "expected_revision": rev})).unwrap();
         h.run();
         let (other_component, other_symbol, other_reference, pin_target) = {
             let project = h.state().session.project().unwrap();
             let symbol = project.symbols().first().unwrap();
             let sheet = project.sheet_target();
             let terminal = symbol.terminals()[0];
-            let source = pcbcraft_engine::board::correspondence::Source::Terminal(
-                pcbcraft_engine::board::correspondence::TerminalTarget { sheet, terminal },
-            );
+            let source =
+                pcbcraft_engine::board::correspondence::Source::Terminal(pcbcraft_engine::board::correspondence::TerminalTarget { sheet, terminal });
             (symbol.component_id().to_owned(), symbol.id(), project.reference(symbol), source)
         };
         let other_selected = format!("{other_reference} selected · R rotate · E edit fields · Del delete");
@@ -1453,16 +1449,8 @@ mod tests {
             h.state_mut().open_schematic_pdf();
             h.run();
             click(&mut h, "Export");
-            let file = h
-                .state_mut()
-                .fabrication_exports
-                .captured_file
-                .take()
-                .expect("schematic PDF export must capture the file");
-            h.state_mut()
-                .fabrication_exports
-                .complete_captured(Ok(crate::board_outputs::Outcome::Saved(file.0.into())))
-                .unwrap();
+            let file = h.state_mut().fabrication_exports.captured_file.take().expect("schematic PDF export must capture the file");
+            h.state_mut().fabrication_exports.complete_captured(Ok(crate::board_outputs::Outcome::Saved(file.0.into()))).unwrap();
             h.run();
             assert_eq!(h.state().session.revision(), rev);
             assert!(h.state().placement_notice.is_none(), "export completion must clear placement_notice");

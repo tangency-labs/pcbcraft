@@ -2841,9 +2841,7 @@ impl PcbApp {
                 // tool, paste, file job or file notice needs the bar, and beside the hint of a
                 // selection made before the placement (later selection changes clear it in the owning
                 // view).
-                let mut placement_notice = (!self.home
-                    && self.views.active.workspace == Workspace::Schematic
-                    && !self.fabrication_exports.busy())
+                let mut placement_notice = (!self.home && self.views.active.workspace == Workspace::Schematic && !self.fabrication_exports.busy())
                     .then(|| {
                         self.placement_notice.as_ref().filter(|(rev, view, _)| *rev == self.session.revision() && *view == self.views.active.id())
                     })
