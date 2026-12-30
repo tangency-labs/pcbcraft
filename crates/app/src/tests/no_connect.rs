@@ -1686,10 +1686,8 @@ fn erc_dialog_shows_omission_notice_for_shortened_waived_label_findings() {
     assert!(h.query_by_label(NOTICE).is_none(), "64 waived spellings fit within the detail limit");
 
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        net_labels::ADD,
-        &json!({"sheet":main.id(),"name":spelling(64),"style":"local","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":rev}),
-    );
+    h.state_mut()
+        .run(net_labels::ADD, &json!({"sheet":main.id(),"name":spelling(64),"style":"local","x_nm":0,"y_nm":20 * GRID_NM,"expected_revision":rev}));
     let rev = h.state().session.revision();
     h.state_mut().run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected spellings","expected_revision":rev}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
@@ -1734,10 +1732,8 @@ fn erc_dialog_shows_omission_notice_for_shortened_waived_label_findings() {
     assert!(h.query_by_label(NOTICE).is_none(), "16 waived placements fit within the detail limit");
 
     let rev = h.state().session.revision();
-    h.state_mut().run(
-        net_labels::ADD,
-        &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":15 * 4 * GRID_NM,"y_nm":0,"expected_revision":rev}),
-    );
+    h.state_mut()
+        .run(net_labels::ADD, &json!({"sheet":sheets[0].id(),"name":"EN","style":"local","x_nm":15 * 4 * GRID_NM,"y_nm":0,"expected_revision":rev}));
     let rev = h.state().session.revision();
     h.state_mut().run(waivers::WAIVE, &json!({"finding":{"key":key},"reason":"Expected placements","expected_revision":rev}));
     assert!(h.state().message.is_none(), "{:?}", h.state().message);
