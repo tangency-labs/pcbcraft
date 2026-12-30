@@ -1266,7 +1266,8 @@ fn dry_run_and_apply_share_document_size_limit_and_worker_preparation() {
     let before = s.snapshot().unwrap();
     let rev = s.revision();
     let can_undo = s.inspect()["can_undo"].clone();
-    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
+    let maximum = crate::persistence::MAX_DOCUMENT_BYTES;
+    let overflow = format!("limit document_bytes ({maximum}) exceeded: count {}", maximum + 1);
 
     // Case 1: Narrower route keeps the wide old loop (`kept_narrower`), exceeding the document limit.
     // Both `dry_run: true` and `dry_run: false` must refuse identically during preparation.
@@ -1281,7 +1282,7 @@ fn dry_run_and_apply_share_document_size_limit_and_worker_preparation() {
             "expected_revision": rev,
         });
         let err = s.execute(ADD_TRACKS, &params).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg == &overflow), "dry_run={dry_run}: {err:?}");
         assert!(std::sync::Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), rev);
         assert_eq!(s.inspect()["can_undo"], can_undo);

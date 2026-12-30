@@ -374,6 +374,39 @@ tolerance requirement must be above 0% and at most 100%. Percent text in the
 Value, as in `11k 1%`, is still refused; the message names
 `pcbcraft:tolerance`.
 
+### Creating and revising a category
+
+`library.prepare_category_publication` creates a category or prepares its next
+revision, so an older category can gain a field such as `pcbcraft:tolerance`.
+Pass the complete `pcbcraft-category/1` record as `category`, the destination
+library's native `documents` (including `library.json`) and, to revise an
+existing category, its latest revision as `base_revision`. The record's
+`library` is `user` or the destination library. Its `revision` is replaced by
+the next free revision.
+
+The command checks the record with the normal category rules and then refuses:
+
+- a missing `base_revision` for a category that exists, or one that is not the
+  latest revision, so a change is never published over a revision you haven't seen
+- `pcbcraft:tolerance` declared as anything but a ratio quantity in unit `1`
+- a field whose type, quantity or unit differs from the same field ID in a
+  destination or loaded category, including the base revision. Add a new field
+  ID instead; the refusal names the parts that use the old field
+- a field change under which a destination part that pins the base revision, or
+  an orderable of such a part, would no longer be valid: for example a removed
+  field the part fixes or uses as its primary value, or a narrower choice list.
+  Each affected record is named with its problem
+- a record with the same name, license and fields as its base
+
+The result lists the new `revision`, the `base` reference, a `fields` review
+(`added` with the field `after`, `removed` with the field `before`, or `changed`
+with both) and the
+`dependents`: parts in the destination that pin the base revision. Those parts
+keep their pin until a new part revision adopts the category revision; the
+command never rewrites them. It returns one new document, such as
+`categories/resistor-r2.json`, and writes nothing; see
+[publishing native items](native-library-sources.md#edit-and-publish-native-items).
+
 ### Device supply range
 
 A reusable device can declare an inclusive `supply_min`, `supply_max`, or both

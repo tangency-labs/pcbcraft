@@ -313,7 +313,7 @@ impl Edit {
         }
     }
 
-    /// Finished thickness is derived from all strata. Fitting changes only unlocked dielectric
+    /// Laminate thickness is derived from all strata. Fitting changes only unlocked dielectric
     /// gaps and refuses missing copper, nonpositive remaining thickness or contradictory tolerance.
     pub(super) fn fit(&mut self) -> Result<(), String> {
         let candidate = &self.candidate;
@@ -406,6 +406,12 @@ impl Edit {
         if let Some(error) = Self::stratum_details(ui, candidate, self.selected_stratum, self.unit, &mut metal_switch) {
             self.error = Some(error);
         }
+        properties::section(ui, "Finished board");
+        form::card(ui, |ui| {
+            form::named_text(ui, "Finished board thickness", &mut candidate.finished.text, "board_setup:stackup:finished_thickness");
+            form::named_text(ui, "Finished board tolerance", &mut candidate.finished_tolerance.text, "board_setup:stackup:finished_tolerance");
+            ui.label("Enter the fabricator’s finished dimensions, not the laminate sum. Leave unknown values blank.");
+        });
         Self::solder_masks(ui, candidate, self.unit);
         Self::layer_groups(ui, candidate);
         if let Some(metal) = metal_switch {
@@ -670,8 +676,8 @@ impl Edit {
                             automation::publish(ui, &trigger, format!("{handle}:role"));
                         });
                     }
+                    form::named_text(ui, "Thickness tolerance", &mut candidate.tolerance[i].text, format!("{handle}:tolerance"));
                     if let Stratum::Dielectric { .. } = stratum {
-                        form::named_text(ui, "Thickness tolerance", &mut candidate.tolerance[i].text, format!("{handle}:tolerance"));
                         form::named_text(ui, "Material label", &mut candidate.material_labels[i], format!("{handle}:material_label"));
                         let mut kind = match candidate.constructions[i] {
                             Some(Construction::Core { .. }) => 1,

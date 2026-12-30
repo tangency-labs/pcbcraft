@@ -224,6 +224,23 @@ impl PadLand {
         self.analytic.as_ref().map(|land| land.regions.as_ref())
     }
 
+    /// Unite pad-owned outlines with this land in the same coordinate frame. Apertures
+    /// still inherit the original land, not the additional copper.
+    pub(super) fn copper_union<'a>(&self, outlines: impl Iterator<Item = &'a [Point]>) -> Result<pcbcraft_geometry::planar::Regions, String> {
+        use pcbcraft_geometry::planar::Regions;
+
+        let mut material = vec![if let Some(material) = self.analytic_material() {
+            material.clone()
+        } else {
+            self.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).map_err(|e| e.to_string())?
+        }];
+        for outline in outlines {
+            let points: Vec<_> = outline.iter().map(|p| [p.x_nm, p.y_nm]).collect();
+            material.push(Regions::polygon(&points).map_err(|e| e.to_string())?);
+        }
+        Regions::union_all(&material).map_err(|e| e.to_string())
+    }
+
     /// Lazily tessellate placed analytic copper once for the layout's 500 nm tolerance.
     pub fn analytic_layout_mesh(&self) -> Option<&pcbcraft_geometry::planar::DisplayMesh> {
         let land = self.analytic.as_ref()?;
@@ -1103,7 +1120,6 @@ impl<'a> BoardView<'a> {
 /// routing, connectivity, clearance or fabrication. Keep original lands for apertures.
 fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
     use super::user_artwork::CopperOwner;
-    use pcbcraft_geometry::planar::Regions;
 
     let mut overlays = std::collections::BTreeMap::<_, Vec<_>>::new();
     for path in &placed.user_graphics {
@@ -1116,16 +1132,7 @@ fn attach_pad_copper(placed: &mut FootprintView<'_>) -> Result<(), String> {
         let error = |reason: &str| format!("Copper artwork on {} pad {number}: {reason}", placed.reference);
         let index = placed.pads.iter().position(|pad| pad.number == number).ok_or_else(|| error("the owner pad is missing."))?;
         let base = placed.pads[index].copper_land_on(layer).ok_or_else(|| error("the owner pad has no land on this copper layer."))?;
-        let mut material = vec![if let Some(material) = base.analytic_material() {
-            material.clone()
-        } else {
-            base.contour().planar_region(|p| [p.x_nm, p.y_nm], 0).map_err(|e| error(&e.to_string()))?
-        }];
-        for outline in outlines {
-            let points: Vec<_> = outline.points.iter().map(|p| [p.x_nm, p.y_nm]).collect();
-            material.push(Regions::polygon(&points).map_err(|e| error(&e.to_string()))?);
-        }
-        let united = Regions::union_all(&material).map_err(|e| error(&e.to_string()))?;
+        let united = base.copper_union(outlines.into_iter().map(|outline| outline.points.as_slice())).map_err(|e| error(&e))?;
         if united.region_count() != 1 {
             return Err(error("the artwork and pad land must form one connected copper region."));
         }

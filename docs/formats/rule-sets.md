@@ -25,11 +25,13 @@ On the command line:
 pcbcraft-cli rules export source.pc rules.json
 pcbcraft-cli rules preview target.pc rules.json
 pcbcraft-cli rules import target.pc rules.json target-with-rules.pc
+pcbcraft-cli rules diff before.json after.json [--json]
 ```
 
 `import` writes a new project and never changes the one it reads. `preview` and `import` list every
 difference, and exit with 3 when the import is refused. Add `--remove-missing` or `--looser` for the
-options below (`remove_missing` and `apply_looser_limits`).
+options below (`remove_missing` and `apply_looser_limits`). `diff` compares two rule set files
+without opening a project and lists each changed rule once; add `--json` for the structured output.
 
 Through MCP, as one Undo step in the open project:
 
@@ -48,6 +50,53 @@ Through MCP, as one Undo step in the open project:
 
 The import is one Undo step. If anything is wrong, nothing changes. Importing the same file again
 changes nothing and adds no Undo step.
+
+## Templates without object names
+
+To share the engineering rules without the project's names or UUIDs, write a **template**:
+
+```sh
+pcbcraft-cli rules export source.pc template.json --template
+```
+
+Over MCP, run `rules.export_template` with an optional `board` and save the returned `template`
+object. Both exports are read-only. A template is **not** an importable rule set: the references
+have no destination yet. Use ordinary export if you need to preview, import or diff rule sets.
+
+```json
+{
+  "format": "pcbcraft-rule-template/1",
+  "net_classes": [
+    {"rules": {"clearance_nm": 200000}, "clearance_to": {"1": 400000}},
+    {"rules": {"min_track_width_nm": 120000}}
+  ],
+  "scoped_rules": [
+    {
+      "kind": "min_track_width_nm", "scope": {"boards": [0], "net_classes": [1], "nets": [0]},
+      "value_nm": 300000, "priority": 1, "enabled": {"live": true, "full": true}
+    }
+  ]
+}
+```
+
+The first class requires 400000 nm clearance to the second. The width rule only selects net slot 0
+on the exported board and in the second class. Removing any of those terms would widen its scope.
+
+- `net_classes` and `scoped_rules` are required arrays, possibly empty, ordered by source ID on
+  export. Positions count from zero. Class references in scopes, `clearance_to` keys and parallel
+  runs point into `net_classes`. A null in a parallel run still means any net.
+- Board and net slots are separate sequences without gaps. Board 0 is reserved for the exported
+  board. Other boards and nets get slots in order of first use. A repeated slot of the same kind
+  refers to the same object throughout this file, not across independent exports. Present scope
+  lists are nonempty, ascending and free of duplicates.
+- The optional `board` section and rule values use the same fields, integer nanometres and checks
+  as a rule set, including drill and slot limits. A board without saved rules has no `board`
+  section. Otherwise all 11 base values are written, even those equal to the built-in defaults.
+  Neither the rule set nor the template includes fabrication profiles or class memberships.
+
+The [template schema](../schemas/rule-template-v1.schema.json) uses the dimension definitions in
+[the rule set schema](../schemas/rule-set.schema.json); register both by `$id`. The engine's
+`RuleTemplate::decode` also checks slot references, value ranges and the 1 MiB size limit.
 
 ## The file
 
@@ -178,15 +227,18 @@ and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 
-All three take an optional `board`, and need a project with a board.
+`rules.export_set`, `rules.export_template`, `rules.preview_set_import` and `rules.import_set` take an optional `board`, and
+need a project with a board. `rules.diff` compares two documents directly and needs no open project.
 
 | Command | Parameters | Returns |
 | --- | --- | --- |
 | `rules.export_set` | `name`, the project's name when omitted | `revision` and `rule_set` |
+| `rules.export_template` | No extra parameters | `revision` and `template` |
 | `rules.preview_set_import` | `document`, `remove_missing`, `apply_looser_limits` | The preview below. Edits nothing |
 | `rules.import_set` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
+| `rules.diff` | `before` and `after` documents | `revision`, `mapping`, `entries` (each changed rule once, with `fields`) and `summary` (`added`, `changed`, `removed`) |
 
-Read-only sessions can export and preview.
+Read-only sessions can export, preview and diff.
 
 | Field of the preview | Meaning |
 | --- | --- |

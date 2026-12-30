@@ -76,6 +76,22 @@ impl From<&WireAppearance> for Navigation {
     }
 }
 
+impl From<&erc::multiple_net_names::Anchor> for Navigation {
+    /// Select the power symbol or the label that brings the name; an object ID that does not parse
+    /// still centres on the anchor.
+    fn from(anchor: &erc::multiple_net_names::Anchor) -> Self {
+        let selection = match anchor.kind {
+            erc::multiple_net_names::AnchorKind::Power => Selection::one_symbol(anchor.object.clone()),
+            erc::multiple_net_names::AnchorKind::GlobalLabel | erc::multiple_net_names::AnchorKind::LocalLabel => anchor
+                .object
+                .strip_prefix("net-label-")
+                .and_then(|id| id.parse::<u64>().ok())
+                .map_or_else(Selection::default, Selection::one_net_label),
+        };
+        Self { sheet: anchor.sheet, selection, at: anchor.at }
+    }
+}
+
 impl From<&erc::hierarchy_pairing::Appearance> for Navigation {
     fn from(at: &erc::hierarchy_pairing::Appearance) -> Self {
         Self { sheet: at.sheet, selection: Selection::default(), at: at.at }
@@ -331,6 +347,10 @@ fn rule_label(rule: &str) -> &'static str {
         erc::pin_conflict::RULE_ID => "Connection types conflict",
         erc::voltage_rating::VOLTAGE_RATING_EXCEEDED => "Voltage rating exceeded",
         erc::capacitor_polarity::RULE_ID => "Reversed capacitor",
+        erc::multiple_net_names::RULE_ID => "Net has more than one name",
+        erc::missing_pull::RULE_ID => "Open-collector/emitter net has no pull resistor",
+        "single_pin_net" => "Net has only one pin",
+        "passive_only_net" => "Net has only passive pins",
         "bus_unnamed" => "Bus has no label",
         "bus_label_conflict" => "Bus labels name different members",
         "bus_entry_unlabeled" => "Wire at the bus entry has no name",
@@ -438,6 +458,33 @@ impl<'a> Rows<'a> {
                 let positions = finding.appearances.iter().map(Navigation::from).collect();
                 row(finding.reference.clone(), finding.message.clone(), positions, finding.rule)
             }
+            Finding::MultipleNetNames(finding) => {
+                let label = finding.names.join(" / ");
+                let summary = format!(
+                    "{label} · resolved as {} ({}) · {} ({})",
+                    finding.net_name,
+                    finding.resolution,
+                    rule_label(finding.rule),
+                    finding.severity
+                );
+                row(label, summary, finding.anchors.iter().map(Navigation::from).collect(), finding.rule)
+            }
+            Finding::MissingPull(finding) => {
+                let label = finding.net_name.clone();
+                let summary = format!("{label} · {} open-collector/emitter pin(s) without a pull resistor (warning)", finding.total_open_pins);
+                let positions = finding.open_pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
+            Finding::NetPopulation(finding) => {
+                let label = finding.net_name.clone();
+                let summary = if finding.rule == erc::SINGLE_PIN_NET.id {
+                    format!("{label} · Only one pin (warning)")
+                } else {
+                    format!("{label} · {} passive pins only (warning)", finding.total_pins)
+                };
+                let positions = finding.pins.iter().flat_map(|pin| &pin.appearances).map(Navigation::from).collect();
+                row(label, summary, positions, finding.rule)
+            }
         }
     }
 
@@ -500,6 +547,15 @@ impl<'a> Rows<'a> {
         }
         if let Some(check) = report.multiply_driven() {
             rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultiplyDriven(found.clone()))));
+        }
+        if let Some(check) = report.multiple_net_names() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MultipleNetNames(found.clone()))));
+        }
+        if let Some(check) = report.missing_pull() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::MissingPull(found.clone()))));
+        }
+        for check in [report.single_pin_net(), report.passive_only_net()].into_iter().flatten() {
+            rows.extend(check.findings.iter().map(|found| self.open(&found.key, None, &Finding::NetPopulation(found.clone()))));
         }
         if let Some(ratings) = report.voltage_rating() {
             rows.extend(ratings.findings.iter().map(|found| self.open(&found.key, None, &Finding::VoltageRating(found.clone()))));
@@ -568,12 +624,12 @@ impl PcbApp {
     /// project data, history or revision; MCP's `schematic.erc_report` then returns the same report.
     pub(super) fn run_erc(&mut self) {
         let Some(source) = self.views.active.input(&self.session) else { return };
-        self.run_erc_from(source);
+        self.run_erc_strict(source, false);
     }
 
-    /// Run ERC and show its report as [`Self::run_erc`] does, for a given sheet view.
-    pub(super) fn run_erc_from(&mut self, source: ViewInput) {
-        self.run(erc::RUN, &json!({}));
+    /// Run ERC with the requested strict-mode setting and show its report.
+    pub(super) fn run_erc_strict(&mut self, source: ViewInput, strict: bool) {
+        self.run(erc::RUN, &json!({"strict": strict}));
         if self.message.is_none() {
             self.dialog = Dialog::NoConnects(Box::new(Inspection::new(source)));
         }
@@ -634,6 +690,7 @@ impl PcbApp {
             }
         };
         let (mut navigate, mut remove, mut close, mut rerun, mut ratings_form) = (None::<Navigation>, None::<Attachment>, false, false, false);
+        let mut strict = ran.as_ref().is_some_and(|(report, _)| report.strict);
         let mut waive = None::<erc_waivers::Draft>;
         let mut unwaive = None::<FindingId>;
         let closing = shell::dialog_width(ctx, "erc_report", "Electrical rules check", 540., |ui| {
@@ -642,7 +699,11 @@ impl PcbApp {
                     let rule_titles = ran
                         .rules
                         .iter()
-                        .filter(|rule| ratings.is_some() || rule.result.voltage_rating().is_none())
+                        .filter(|rule| match &rule.result {
+                            erc::RuleResult::VoltageRating(_) => ratings.is_some(),
+                            erc::RuleResult::PassiveOnlyNetCheck(report) => report.enabled,
+                            _ => true,
+                        })
                         .map(|rule| rule.title)
                         .collect::<Vec<_>>()
                         .join(" · ");
@@ -700,7 +761,11 @@ impl PcbApp {
                     + ran.multiply_driven().map_or(0, |report| report.findings.len())
                     + ran.undriven_input().map_or(0, |report| report.findings.len())
                     + polarity.map_or(0, |report| report.findings.len())
-                    + ratings.map_or(0, |report| report.findings.len());
+                    + ran.multiple_net_names().map_or(0, |report| report.findings.len())
+                    + ratings.map_or(0, |report| report.findings.len())
+                    + ran.missing_pull().map_or(0, |report| report.findings.len())
+                    + ran.single_pin_net().map_or(0, |report| report.findings.len())
+                    + ran.passive_only_net().map_or(0, |report| report.findings.len());
                 ui.label(format!("Showing {shown_markers} marker records and {shown_findings} findings."));
                 // Unchecked parts are not findings, so their own list says when it is cut short.
                 if let Some(ratings) = ratings.filter(|report| report.not_checked.len() < report.total_not_checked) {
@@ -747,7 +812,10 @@ impl PcbApp {
                 }
             });
             ui.horizontal(|ui| {
-                rerun = ui.add_enabled_ui(input.is_some(), |ui| controls::button(ui, "Run again")).inner.clicked();
+                ui.add_enabled_ui(input.is_some(), |ui| {
+                    rerun = controls::button(ui, "Run again").clicked();
+                    rerun |= controls::checkbox(ui, &mut strict, "Strict (passive-only nets)").changed();
+                });
                 ratings_form =
                     controls::named_button(ui, input.is_some(), "Voltage ratings…", crate::dialog_target!("no_connect_check", "voltage_ratings"))
                         .clicked();
@@ -755,7 +823,7 @@ impl PcbApp {
             });
         });
         if rerun && input.is_some() {
-            self.run(erc::RUN, &json!({}));
+            self.run(erc::RUN, &json!({"strict": strict}));
             self.dialog = Dialog::NoConnects(inspection);
             return;
         }
@@ -767,7 +835,7 @@ impl PcbApp {
         if let Some(finding) = unwaive {
             self.run(REMOVE, &json!({"finding":finding,"expected_revision":self.session.revision()}));
             if self.message.is_none() {
-                self.run(erc::RUN, &json!({}));
+                self.run(erc::RUN, &json!({"strict": strict}));
             }
             self.dialog = Dialog::NoConnects(inspection);
             return;

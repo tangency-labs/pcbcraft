@@ -988,7 +988,7 @@ fn metal_base_reopens_current_and_preserves_board_bytes_on_schematic_save() {
     let snapshot = crate::project_files::metal_base_test_snapshot();
     let board_path = snapshot.board_document_path().unwrap();
     let mut original = encode_documents(snapshot).unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&original[&board_path]).unwrap()["format"], "pcbcraft-board/102");
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&original[&board_path]).unwrap()["format"], "pcbcraft-board/103");
     original.get_mut(&board_path).unwrap().extend_from_slice(b"\n \t");
     let root = dir.path().join("metal-base");
     let archive = dir.path().join("metal-base.pc");

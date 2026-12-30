@@ -757,8 +757,8 @@ fn grouped_boards_use_a_header_above_format_85() {
         Err(error) if error.contains("relation witnesses on slanted edges require pcbcraft-board/87")
     ));
     assert!(matches!(
-        relabel(&grouped, "pcbcraft-board/103"),
-        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/103; this version reads formats up to pcbcraft-board/102")
+        relabel(&grouped, "pcbcraft-board/104"),
+        Err(error) if error.contains("saved by a newer PCBCraft in format pcbcraft-board/104; this version reads formats up to pcbcraft-board/103")
     ));
 }
 

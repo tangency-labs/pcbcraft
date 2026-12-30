@@ -106,7 +106,7 @@ pub(crate) struct CachedPreview {
     snapshot: Arc<Project>,
     opening: u64,
     request: SetupRequest,
-    report: SetupPreview,
+    pub(in crate::board) report: SetupPreview,
 }
 
 impl CachedPreview {
@@ -149,11 +149,23 @@ impl Session {
         self.refuse_stale(PREVIEW_BOARD_SETUP, params)?;
         self.validate_project_command(PREVIEW_BOARD_SETUP, params)?;
         self.check_revision(params)?;
+        let preview = self.prepare_board_setup_preview(params, None)?;
+        authorize()?;
+        self.setup_preview = Some(preview);
+        Ok(())
+    }
+
+    /// Preserve pruning evidence when the importer has already normalized the candidate.
+    pub(in crate::board) fn prepare_board_setup_preview(
+        &self,
+        params: &Value,
+        imported_pruning: Option<Vec<super::groups::PrunedGroupMembership>>,
+    ) -> Result<CachedPreview, CommandError> {
         let snapshot = self.snapshot().ok_or_else(|| CommandError::Unavailable("no project is open".into()))?;
         let (request, pruned) = SetupRequest::parse(&snapshot, params)?;
         let before = snapshot.board_setup().ok_or_else(|| CommandError::Unavailable("initialize board setup first".into()))?;
         let target = snapshot.resolve_board(params.get("board").and_then(Value::as_str))?;
-        let mut changes = changes(&snapshot, before, &request, pruned)?;
+        let mut changes = changes(&snapshot, before, &request, imported_pruning.unwrap_or(pruned))?;
         let refusal = self
             .board_setup_candidate(params)
             .and_then(|candidate| candidate.map(|(project, _reference_only)| self.prepare_change(project)).transpose())
@@ -175,9 +187,7 @@ impl Session {
         };
         serde_json::to_writer(ReportSize::new(MAX_REPORT_BYTES), &report)
             .map_err(|e| CommandError::Unavailable(format!("board setup preview is too large to review: {e}")))?;
-        authorize()?;
-        self.setup_preview = Some(CachedPreview { snapshot, opening: self.history_root_revision, request, report });
-        Ok(())
+        Ok(CachedPreview { snapshot, opening: self.history_root_revision, request, report })
     }
 
     /// Check optional review authority before any adoption. The token freezes the canonical

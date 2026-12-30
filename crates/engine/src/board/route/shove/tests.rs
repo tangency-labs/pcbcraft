@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod arcs;
+mod local_contact;
 
 fn p(x: i64, y: i64) -> Point {
     Point { x_nm: x * 100_000, y_nm: y * 100_000 }
@@ -879,6 +880,54 @@ fn shove_checks_fixed_segments_and_vias_against_the_outline() {
         let plan = s.plan_route(&query, &request, DEFAULT_BUDGET, &|| false).unwrap();
         assert_eq!(plan.outcome == Outcome::Reached, valid, "{piece:?}: {plan:?}");
         assert!(plan.replacements.is_empty());
+    }
+}
+
+/// A gesture via within clearance of an unlocked neighbor is left to the shove solver, which
+/// pushes the neighbor clear, while Walkaround refuses the via and a locked neighbor still
+/// blocks it before solving (#1927).
+#[test]
+fn shove_displaces_a_movable_neighbor_of_a_gesture_via() {
+    for (mode, locked, moves) in
+        [(Mode::Shove, false, true), (Mode::ShoveVias, false, true), (Mode::Walkaround, false, false), (Mode::Shove, true, false)]
+    {
+        let mut s = board();
+        let id = add(&mut s, vec![p(0, 0), p(100, 0)], 250_000)[0];
+        if locked {
+            s.apply(SET_COPPER_LOCKED, &json!({"board":view(&s).target.board,"tracks":[id],"locked":true,"expected_revision":s.revision()})).unwrap();
+        }
+        let [front, back, ..] = copper_layers(&s)[..] else { panic!("two copper layers") };
+        // A 0.6 mm via 0.5 mm above the 0.25 mm track leaves a 0.075 mm gap.
+        let (start, via) = (p(50, 30), p(50, 5));
+        let request = Request {
+            head: via,
+            target: p(80, 5),
+            origin: Some((start, front)),
+            layer: back,
+            mode,
+            fixed: vec![
+                FixedCopper::Segment { start, end: via, layer: front, width_nm: 250_000 },
+                FixedCopper::Via { at: via, diameter_nm: 600_000 },
+            ],
+            ..request(&s)
+        };
+        let plan = s.plan_route(&query(&s), &request, DEFAULT_BUDGET, &|| false).unwrap();
+        if moves {
+            assert!(!plan.start_blocked, "{mode:?}: {plan:?}");
+            assert_eq!(plan.outcome, Outcome::Reached, "{mode:?}: {plan:?}");
+            assert!(plan.replacements.iter().any(|replacement| replacement.track == id), "{mode:?}: {plan:?}");
+            // The pushed track keeps the rule's clearance from the via.
+            let clearance = query(&s).authority().rules().values.clearance_nm as f64;
+            let via_copper = Contour::capsule(via, via, 300_000.);
+            for replacement in plan.replacements.iter().filter(|replacement| replacement.track == id) {
+                for leg in replacement.points.windows(2) {
+                    assert!(Contour::capsule(leg[0], leg[1], 125_000.).gap(&via_copper) >= clearance, "{mode:?}: {replacement:?}");
+                }
+            }
+        } else {
+            assert!(plan.start_blocked, "{mode:?} locked {locked}: {plan:?}");
+            assert_eq!(plan.points, vec![via], "{mode:?}");
+        }
     }
 }
 

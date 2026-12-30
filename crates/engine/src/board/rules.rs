@@ -322,6 +322,11 @@ impl Values {
             length_in_range(field, value, min, max)?;
         }
         self.validate_hole_limits()?;
+        self.validate_via_bounds()
+    }
+
+    /// Reject reversed or impossible via bounds after tightening hard minimums.
+    pub(super) fn validate_via_bounds(&self) -> Result<(), String> {
         if self.max_via_diameter_nm < self.min_via_diameter_nm {
             return Err("Maximum via diameter must be at least the minimum via diameter.".into());
         }
@@ -662,6 +667,8 @@ pub enum Source {
     Board { rule: Uuid },
     /// Diagnostic override used for this request only.
     Request,
+    /// A profile entry that raised this minimum for one design check.
+    FabricationProfile { profile: Uuid, revision: u32, entry: super::drc::capability::Limit },
 }
 
 // Unlike stored records, inspection and DRC expose even the implicit bounds.

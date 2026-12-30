@@ -35,6 +35,8 @@ mod native;
 mod stand_in;
 #[cfg(target_arch = "wasm32")]
 mod web;
+#[cfg(target_arch = "wasm32")]
+pub(crate) use web::error_message as browser_error_message;
 
 /// Guard only the chooser, not directory probes or loading. Acquire before checking for
 /// abandonment so a worker cannot show an unguarded dialog after its job is detached.

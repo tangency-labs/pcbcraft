@@ -670,11 +670,11 @@ impl Planning {
                     }));
                 }
                 let points = ready.points();
-                if points.len() > MAX_PATH_POINTS {
+                if let Err(error) = pcbcraft_engine::board::track::validate_path_point_count(points.len()) {
                     wanted.action = None;
                     wanted.clear_finish();
                     wanted.first_section_replan = false;
-                    return Some(Err("Route has too many vertices".into()));
+                    return Some(Err(error));
                 }
                 if points.len() >= 2 {
                     match validation {
@@ -952,6 +952,59 @@ mod tests {
         let draft = state.draft.take().unwrap();
         let command = add(&mut state, draft, false, true, false).unwrap();
         assert_eq!(command.params["merge_same_net"], true);
+    }
+
+    /// Only the combined prefix and continuation count; the first overflow never awaits preparation.
+    #[test]
+    fn route_finish_names_the_first_excess_vertex_before_preparation() {
+        let (s, view, mut draft) = fixture();
+        let source = view.input(&s);
+        let sizes = (250_000, 600_000, 300_000);
+        let maximum = MAX_PATH_POINTS;
+        for count in [maximum, maximum + 1] {
+            draft.points = (0..count - 1).map(|index| Point { x_nm: index as i64 * 250_000, y_nm: 0 }).collect();
+            let head = *draft.points.last().unwrap();
+            let target = Point { x_nm: head.x_nm + 250_000, y_nm: 0 };
+            let mut planning = Planning::default();
+            planning.request(
+                &draft,
+                view.board.target.unwrap(),
+                target,
+                Bend::default(),
+                sizes,
+                Some(Action::Vertex { finish: true, remove_loops_modifier: false }),
+            );
+            let key = planning.wanted.as_ref().unwrap().key.clone();
+            planning.accept(
+                key,
+                Ok(Some(Plan {
+                    adjusted_target: None,
+                    start_blocked: false,
+                    start_blocker: None,
+                    narrowed: None,
+                    replacements: Vec::new(),
+                    via_moves: Vec::new(),
+                    shove: None,
+                    points: vec![head, target],
+                    outcome: Outcome::Reached,
+                    blocker: None,
+                    collisions: Default::default(),
+                    probes: 0,
+                })),
+            );
+            let result = planning.poll(&s, source, Some(&draft.layer), sizes, None);
+            if count == maximum {
+                assert!(result.is_none(), "a fitting route must wait for validation");
+                planning.mark_preparation_requested();
+                let adoption = planning.poll(&s, source, Some(&draft.layer), sizes, Some(Ok(()))).unwrap().unwrap();
+                assert_eq!(adoption.points.len(), count);
+                assert!(matches!(adoption.action, Action::Vertex { finish: true, remove_loops_modifier: false }));
+            } else {
+                assert_eq!(result.unwrap().unwrap_err(), format!("limit path_points ({maximum}) exceeded: count {count}"));
+            }
+            assert!(!planning.committing());
+            assert_eq!(s.revision(), draft.source.revision);
+        }
     }
 
     /// Retain the exact widths after adoption and use them for both paint and the editor's

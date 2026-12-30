@@ -571,3 +571,34 @@ fn curved_open_outline_and_technical_layer_drawings_use_own_layer_and_function()
     .unwrap();
     assert_eq!(view(&s).fabrication_outputs().unwrap(), after_silk);
 }
+
+/// A silkscreen circle, drawn as two semicircles, exports as two exact G02 arcs on its own Gerber
+/// file, and no other fabrication file changes.
+#[test]
+fn silkscreen_circle_exports_two_true_arcs() {
+    let mut s = blank_board();
+    outline(&mut s);
+    let silk = view(&s).layers().into_iter().find(|layer| layer.purpose == LayerPurpose::Silkscreen && layer.side == Some(Side::Front)).unwrap().id;
+    let before = view(&s).fabrication_outputs().unwrap();
+    let arcs = [0, 1].map(|edge| json!({"edge": edge, "center": pt_json(10_000_000, 8_000_000), "direction": "clockwise"}));
+    s.apply(
+        ADD_DRAWING,
+        &json!({
+            "layer": silk,
+            "points": [pt_json(13_000_000, 8_000_000), pt_json(7_000_000, 8_000_000)],
+            "arcs": arcs,
+            "closed": true,
+            "stroke_nm": 250_000,
+            "expected_revision": s.revision(),
+        }),
+    )
+    .unwrap();
+    let after = view(&s).fabrication_outputs().unwrap();
+    assert_eq!(before.len(), after.len());
+    let changed: Vec<_> = before.iter().zip(&after).filter(|(a, b)| a.contents != b.contents).map(|(_, b)| b.name.as_str()).collect();
+    assert_eq!(changed.len(), 1, "{changed:?}");
+    assert!(changed[0].ends_with(SILK_TOP_FILE.0));
+    let half = |start, end| ReadArc { start, end, center: pt(10_000_000, -8_000_000), clockwise: true, width: 250_000 };
+    let (right, left) = (pt(13_000_000, -8_000_000), pt(7_000_000, -8_000_000));
+    assert_eq!(read_gerber(&after, SILK_TOP_FILE).arcs, [half(right, left), half(left, right)]);
+}
