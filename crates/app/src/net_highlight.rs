@@ -189,16 +189,16 @@ impl crate::PcbApp {
             || (!items.vias.is_empty()
                 && !board.layers().iter().any(|layer| layer.purpose == pcbcraft_engine::board::setup::LayerPurpose::Copper && !hidden(&layer.id)))
         {
-            return Err("Show the net's copper layers and enable its edit selection filters first.".into());
+            return Err("Show the target's copper layers and enable its edit selection filters first.".into());
         }
         if selection.pads.len() > crate::inspection_selection::MAX_TARGETS {
-            return Err("This net exceeds the 256-pad inspection limit. Use pcb.resolve_connectivity for the complete set.".into());
+            return Err("This selection exceeds the 256-pad inspection limit. Use pcb.resolve_connectivity for the complete set.".into());
         }
         let count = selection.pads.len();
         let sources = selection.pads.into_iter().map(|pad| Source::Pad(PadTarget { board: board.target, pad }));
         let pads = crate::inspection_selection::shown_among(view, &self.session, sources);
         if count != 0 && (!view.filters.pads || pads.len() != count) {
-            return Err("Enable the Pads selection filter and show the net's pad layers first.".into());
+            return Err("Enable the Pads selection filter and show the target's pad layers first.".into());
         }
         let copper = crate::board_clipboard::copper(items);
         view.board.selection.clear();

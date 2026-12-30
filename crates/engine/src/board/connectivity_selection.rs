@@ -1,8 +1,15 @@
-//! Snapshot-local, whole-net selection, independent of the display and asynchronous pour cache.
-use super::{Pad, clipboard::BoardSelection, track::CopperPresentation, view::BoardView};
+//! Snapshot-local connected-island and explicit whole-net selection.
+use super::{
+    Pad,
+    clipboard::BoardSelection,
+    fill::{Fill, IslandComponent},
+    track::CopperPresentation,
+    view::BoardView,
+};
 use crate::{CommandError, Session};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 /// Read the exact pad and authored copper identities without changing selection or history.
@@ -101,64 +108,148 @@ impl BoardView<'_> {
         }
     }
 
-    /// Select by accepted membership, never a display name. Use authored contacts like board
-    /// queries, so a pending, suppressed or completed pour selects the same authored objects.
+    /// Resolve connected copper for a pad or copper target (matching `BoardView::copper` and the
+    /// editor's `U` action, including zones joined through the current ready fill), or resolve the
+    /// whole net for an explicit `Target::Net`.
     pub fn resolve_connectivity(self, target: Target) -> Result<Selection, String> {
         self.resolve_connectivity_inner(target).map_err(ResolveError::into_message)
     }
 
-    /// Refuse teardrops board-wide, even before returning an unassigned pad alone. Reject unknown
-    /// or ambiguous targets and copper without a unique net; surface failed copper queries as
-    /// unavailable rather than returning a partial selection.
+    /// Refuse teardrops board-wide, even before returning an isolated pad or copper item alone.
+    /// Reject unknown or ambiguous targets; surface failed copper geometry as unavailable rather
+    /// than returning a partial selection.
     fn resolve_connectivity_inner(self, target: Target) -> Result<Selection, ResolveError> {
         self.require_no_teardrops().map_err(ResolveError::Unavailable)?;
         let invalid = |msg: &str| ResolveError::Invalid(msg.into());
+        // Capture one ready fill snapshot so copper islands and zone-island components agree.
+        let fill = self.filled_zones().and_then(Result::ok);
+        if fill.is_none() {
+            super::track::lands(self).iter().try_for_each(super::track::Land::validate_material).map_err(ResolveError::Unavailable)?;
+        }
+        let presentation = self.copper_presentation_with_fill(true, fill.as_deref()).map_err(ResolveError::Unavailable)?;
         let mut result = Selection::default();
-        let pad_member = if let Target::Pad { footprint, pad } = &target {
-            let placement = self.footprint(footprint).ok_or_else(|| invalid("Unknown footprint."))?;
-            let land = placement.pads.iter().find(|p| p.number == *pad).ok_or_else(|| invalid("Unknown pad."))?;
-            let Some(member) = land.net_membership else {
-                result.pads.push(Pad::parse(footprint, pad).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
-                return Ok(result);
-            };
-            Some(member)
-        } else {
-            None
-        };
-        let zone_net = match &target {
-            Target::Copper { id } => self.copper_target_zone_net(*id).map_err(invalid)?,
-            _ => None,
-        };
-        let intent = self.project().accepted_net_memberships();
-        let routed = self.copper_query_memberships(&intent).map_err(ResolveError::Unavailable)?;
-        let member = match target {
+        match target {
             Target::Net { index } => {
-                if !intent.names.contains_key(&index) && self.net_membership_name(index).is_none() {
+                let known = presentation.accepted_intent.as_ref().is_some_and(|intent| intent.names.contains_key(&index))
+                    || self.net_membership_name(index).is_some();
+                if !known {
                     return Err(invalid("Unknown board net."));
                 }
-                index
+                result.membership = Some(index);
+                for footprint in self.footprints() {
+                    for land in footprint.pads.iter().filter(|p| p.net_membership == Some(index)) {
+                        result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
+                    }
+                }
+                let belongs = |id: &Uuid| {
+                    presentation.copper.island_for(id).and_then(|island| presentation.net_memberships.get(island).copied().flatten()) == Some(index)
+                };
+                result.items.tracks.extend(self.tracks().iter().map(|item| item.id).filter(belongs));
+                result.items.arcs.extend(self.arc_tracks().iter().map(|item| item.id).filter(belongs));
+                result.items.vias.extend(self.vias().iter().map(|item| item.id).filter(belongs));
+                result
+                    .items
+                    .zones
+                    .extend(self.zones().iter().filter(|zone| presentation.zone_membership(zone.net) == Some(index)).map(|zone| zone.id));
+                Ok(result)
             }
-            Target::Copper { id } => match zone_net {
-                Some(net) => intent.ids.get(&net),
-                None => routed.get(&id),
+            Target::Pad { footprint, pad } => {
+                let placement = self.footprint(&footprint).ok_or_else(|| invalid("Unknown footprint."))?;
+                let land = placement.pads.iter().find(|p| p.number == pad).ok_or_else(|| invalid("Unknown pad."))?;
+                let Some(&island) = presentation.copper.pads.get(&(footprint.clone(), pad.clone())) else {
+                    result.membership = land.net_membership;
+                    result.pads.push(Pad::parse(&footprint, &pad).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
+                    return Ok(result);
+                };
+                self.collect_copper_islands(&presentation, fill.as_deref(), BTreeSet::from([IslandComponent::Copper(island)]), None, &mut result)?;
+                Ok(result)
             }
-            .copied()
-            .ok_or_else(|| invalid("Unknown copper or no unambiguous net."))?,
-            Target::Pad { .. } => pad_member.ok_or_else(|| invalid("Unknown pad."))?,
-        };
-        result.membership = Some(member);
-        for footprint in self.footprints() {
-            for land in footprint.pads.iter().filter(|p| p.net_membership == Some(member)) {
-                result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
+            Target::Copper { id } => {
+                let zone_net = self.copper_target_zone_net(id).map_err(invalid)?;
+                if let Some(net) = zone_net {
+                    let mut components = BTreeSet::new();
+                    if let Some(fill) = fill.as_deref() {
+                        for (z, zone) in fill.zones.iter().enumerate().filter(|(_, zone)| zone.id == id) {
+                            for i in 0..zone.islands.len() {
+                                if let Some(component) = zone_island_component(fill, z, i) {
+                                    components.insert(component);
+                                }
+                            }
+                        }
+                    }
+                    result.items.zones.insert(id);
+                    self.collect_copper_islands(&presentation, fill.as_deref(), components, presentation.zone_membership(net), &mut result)?;
+                    return Ok(result);
+                }
+                let island = presentation.copper.island_for(&id).ok_or_else(|| invalid("Unknown copper UUID."))?;
+                self.collect_copper_islands(&presentation, fill.as_deref(), BTreeSet::from([IslandComponent::Copper(island)]), None, &mut result)?;
+                Ok(result)
             }
         }
-        let belongs = |id: &Uuid| routed.get(id) == Some(&member);
-        result.items.tracks.extend(self.tracks().iter().map(|item| item.id).filter(belongs));
-        result.items.arcs.extend(self.arc_tracks().iter().map(|item| item.id).filter(belongs));
-        result.items.vias.extend(self.vias().iter().map(|item| item.id).filter(belongs));
-        result.items.zones.extend(self.zones().iter().filter(|zone| intent.ids.get(&zone.net) == Some(&member)).map(|zone| zone.id));
-        Ok(result)
     }
+
+    /// Populate `result` with every pad, track, arc, via and filled zone sharing a physical
+    /// component in `components`.
+    fn collect_copper_islands(
+        self,
+        presentation: &CopperPresentation,
+        fill: Option<&Fill>,
+        components: BTreeSet<IslandComponent>,
+        zone_membership: Option<usize>,
+        result: &mut Selection,
+    ) -> Result<(), ResolveError> {
+        let invalid = |msg: &str| ResolveError::Invalid(msg.into());
+        let islands: BTreeSet<usize> = components
+            .iter()
+            .filter_map(|component| match *component {
+                IslandComponent::Copper(island) => Some(island),
+                IslandComponent::Floating(_) => None,
+            })
+            .collect();
+        let mut memberships = BTreeSet::new();
+        let mut unknown = false;
+        if let Some(member) = zone_membership {
+            memberships.insert(member);
+        }
+        for &island in &islands {
+            match presentation.net_memberships.get(island).copied().flatten() {
+                Some(member) => {
+                    memberships.insert(member);
+                }
+                None => unknown = true,
+            }
+        }
+        if !unknown && memberships.len() == 1 {
+            result.membership = memberships.into_iter().next();
+        }
+        if !islands.is_empty() {
+            for footprint in self.footprints() {
+                for land in &footprint.pads {
+                    if presentation.copper.pads.get(&(footprint.id.clone(), land.number.clone())).is_some_and(|island| islands.contains(island)) {
+                        result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
+                    }
+                }
+            }
+            let in_island = |id: &Uuid| presentation.copper.island_for(id).is_some_and(|island| islands.contains(&island));
+            result.items.tracks.extend(self.tracks().iter().map(|item| item.id).filter(in_island));
+            result.items.arcs.extend(self.arc_tracks().iter().map(|item| item.id).filter(in_island));
+            result.items.vias.extend(self.vias().iter().map(|item| item.id).filter(in_island));
+        }
+        if let Some(fill) = fill {
+            for (z, zone) in fill.zones.iter().enumerate() {
+                if (0..zone.islands.len()).any(|i| zone_island_component(fill, z, i).is_some_and(|component| components.contains(&component))) {
+                    result.items.zones.insert(zone.id);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the completed graph component for a retained zone island across both native and
+/// browser-worker fills.
+fn zone_island_component(fill: &Fill, zone: usize, island: usize) -> Option<IslandComponent> {
+    fill.island_connectivity(zone, island).map(|info| info.component).or_else(|| fill.island_component(zone, island))
 }
 
 impl Session {

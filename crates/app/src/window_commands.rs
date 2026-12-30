@@ -2195,7 +2195,7 @@ mod live {
         WindowCommand {
             id: "view.select_connectivity",
             title: "Select Connected Copper",
-            summary: "Select connected copper in a PCB pane. Select tracks, arcs, vias and zones on a net and inspect its pads without selecting whole footprints.",
+            summary: "Select connected copper in a PCB pane. Pad and copper targets select their connected copper island including ready pours; net targets select the whole net, inspecting pads without selecting whole footprints.",
             params: &[
                 VIEW,
                 Param { name: "target", summary: "Board pad, copper UUID or net membership", required: true, kind: Kind::ConnectivityTarget },

@@ -1701,10 +1701,16 @@ pub(super) fn show(
             }
             if let Some((owner, target)) = &state.connectivity_menu
                 && *owner == source
-                && MenuItem::new("Select Connected Copper").show(ui)
             {
-                out.connected = Some(target.clone());
-                return;
+                let label = if matches!(target, pcbcraft_engine::board::connectivity_selection::Target::Net { .. }) {
+                    "Select Whole Net"
+                } else {
+                    "Select Connected Copper"
+                };
+                if MenuItem::new(label).show(ui) {
+                    out.connected = Some(target.clone());
+                    return;
+                }
             }
             if let Some(params) = crate::board_fanout::selection(state, project.target, inspection)
                 && MenuItem::new("Fan out to planes").show(ui)

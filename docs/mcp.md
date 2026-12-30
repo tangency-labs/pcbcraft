@@ -589,16 +589,21 @@ Use `pcb.resolve_connectivity` in the CLI, headless MCP or live editor with
 `board`, `expected_revision` and a PCB `target` as above, or `{"kind":"net","index":0}`
 using the board membership index, not schematic net order. It returns `board`,
 `revision`, `membership`, qualified `pads` and UUID arrays `tracks`, `arcs`, `vias`
-and `zones`. It uses authored copper contacts and active zone assignments, not
-cached fill geometry or net names. Unassigned pads return only themselves;
-ambiguous or unassigned copper is refused. Export these results without editing.
+and `zones`. Pad and copper targets follow physical connected copper islands—matching
+the editor's **U** action and including zones joined through the current ready fill
+(run `pcb.refill_zones` first in headless sessions when pours should bridge runs)—so
+disconnected runs on the same net stay excluded until physically joined. Net targets
+explicitly resolve the whole net across all pads, routed copper and zones (including
+unfilled zones). Isolated pads or unassigned copper islands return their own island
+with `membership: null`; unknown or ambiguous copper UUIDs are refused. Export these
+results without editing.
 To replace a live PCB pane's selection instead, use `view.select_connectivity`
 with `view`, `target`, `expected_revision` and `history_root_revision`. Pads are
 inspection targets, not whole-footprint edit selections. `inspect_editor` reports
 `inspection_selection` and `board.edit_selection` per view. Show the required
 copper layers and enable the corresponding selection filters, including **Pads**
 for pad inspection and locked items when needed. Hidden or filtered targets and
-nets over the 256-pad inspection limit leave the selection unchanged. The read
+selections over the 256-pad inspection limit leave the selection unchanged. The read
 command `pcb.resolve_connectivity` has no such inspection limit.
 
 After `view.select_inspection` or a canvas pick of a pin or pad,

@@ -286,8 +286,15 @@ fn query_by_net_and_layer_includes_native_arcs_and_matches_hand_filter() {
     assert_eq!(selection.items.arcs, BTreeSet::from([front_accepted_arc, back_accepted_arc]));
     assert_eq!(selection.items.tracks.len(), 2);
     assert_eq!(selection.items.vias.len(), 1);
-    assert!(board.resolve_connectivity(Target::Copper { id: front_isolated_arc }).is_err());
-    assert_eq!(selection, board.resolve_connectivity(Target::Net { index: selection.membership.unwrap() }).unwrap());
+    assert!(selection.pads.is_empty(), "disconnected pads on the same net stay out of a copper pick");
+    let isolated = board.resolve_connectivity(Target::Copper { id: front_isolated_arc }).unwrap();
+    assert_eq!(isolated.membership, None);
+    assert!(isolated.pads.is_empty());
+    assert_eq!(isolated.items.arcs, BTreeSet::from([front_isolated_arc]));
+    assert!(isolated.items.tracks.is_empty() && isolated.items.vias.is_empty() && isolated.items.zones.is_empty());
+    let whole_net = board.resolve_connectivity(Target::Net { index: selection.membership.unwrap() }).unwrap();
+    assert_eq!(whole_net.items, selection.items);
+    assert_eq!(whole_net.pads.len(), 3, "an explicit net target includes disconnected pads on the net");
 
     for (layer_id, expected_arc) in [(front, front_accepted_arc), (back, back_accepted_arc)] {
         let name = board.layers().into_iter().find(|layer| layer.id == layer_id).unwrap().name;

@@ -318,16 +318,22 @@ fn connectivity_selection_refuses_oversized_net_without_disabling_toggle() {
     let id = app.views.active.id();
     let board = app.views.active.board.target.unwrap();
     let view = app.session.project().unwrap().board_view(board).unwrap();
-    let footprint = view.footprints().find(|fp| fp.pads.iter().all(|pad| pad.net_membership.is_some())).unwrap().id;
-    let target = |pad: &str| json!({"kind":"pad","footprint":footprint,"pad":pad});
-    let parse = |pad| pcbcraft_engine::board::connectivity_selection::Target::parse(&target(pad)).unwrap();
-    app.select_connectivity(id, parse("1")).unwrap();
+    let footprint = view.footprints().find(|fp| fp.pads.iter().all(|pad| pad.net_membership.is_some())).unwrap();
+    let net_of = |pad: &str| footprint.pads.iter().find(|p| p.number == pad).unwrap().net_membership.unwrap();
+    let (net_256, net_257) = (net_of("1"), net_of("2"));
+    let net_target = |index: usize| json!({"kind":"net","index":index});
+    let parse = |value: &Value| pcbcraft_engine::board::connectivity_selection::Target::parse(value).unwrap();
+    let pad_target = json!({"kind":"pad","footprint":footprint.id,"pad":"2"});
+    let single_params = json!({"board":board.board,"target":pad_target,"expected_revision":app.session.revision()});
+    let single = app.session.execute(pcbcraft_engine::board::connectivity_selection::RESOLVE, &single_params).unwrap();
+    assert_eq!(single["pads"].as_array().unwrap().len(), 1, "unrouted pad target stays on its isolated pad");
+    app.select_connectivity(id, parse(&net_target(net_256))).unwrap();
     let before = app.views.active.inspection.clone();
     assert_eq!(before.len(), 256);
-    let params = json!({"board":board.board,"target":target("2"),"expected_revision":app.session.revision()});
+    let params = json!({"board":board.board,"target":net_target(net_257),"expected_revision":app.session.revision()});
     let result = app.session.execute(pcbcraft_engine::board::connectivity_selection::RESOLVE, &params).unwrap();
     assert_eq!(result["pads"].as_array().unwrap().len(), 257);
-    assert!(app.select_connectivity(id, parse("2")).unwrap_err().contains("pcb.resolve_connectivity"));
+    assert!(app.select_connectivity(id, parse(&net_target(net_257))).unwrap_err().contains("pcb.resolve_connectivity"));
     assert_eq!(app.views.active.inspection, before);
     app.select_inspection(id, vec![before[0]], "toggle").unwrap();
     assert_eq!(app.views.active.inspection, before[1..]);
@@ -440,6 +446,198 @@ fn connectivity_context_menu_targets_filtered_or_locked_track_without_falling_th
     assert_eq!(h.state().message, None);
     let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
     assert!(selected.tracks.contains(&net_b_track));
+}
+
+/// Two disconnected runs on the same net must stay separate under pad/copper picks, right-click
+/// Select Connected Copper and U until a ready pour joins them, while whole-net highlight and
+/// explicit net-target selection keep covering the whole net.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_selection_stays_on_connected_island_until_pour_joins_runs() {
+    let mut h = super::board_ratsnest::board(true);
+    let ctx = h.ctx.clone();
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut value: Value| {
+        value["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &value);
+        assert_eq!(h.state().message, None, "{id}");
+    };
+    edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (board_id, front, outline, zone_target, fp_a, fp_b, pad_a, pad_b, membership) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let front =
+            v.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front)).unwrap().id;
+        let outline = v.layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let fps: Vec<_> = v.footprints().collect();
+        let p_a = fps[0].pads.iter().find(|p| p.number == "2").unwrap();
+        let p_b = fps[1].pads.iter().find(|p| p.number == "2").unwrap();
+        let target = v.net_class_target_for_copper(&format!("{}:2", fps[0].id)).unwrap().unwrap();
+        (v.target.board, front, outline, target, fps[0].id.clone(), fps[1].id.clone(), p_a.center, p_b.center, p_a.net_membership.unwrap())
+    };
+    let box_points = [[-4_000_000, -4_000_000], [14_000_000, -4_000_000], [14_000_000, 6_000_000], [-4_000_000, 6_000_000]]
+        .map(|[x_nm, y_nm]| Point { x_nm, y_nm });
+    edit(&mut h, pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":box_points,"closed":true}));
+    let end_a = Point { x_nm: pad_a.x_nm, y_nm: pad_a.y_nm + 3_000_000 };
+    let end_b = Point { x_nm: pad_b.x_nm, y_nm: pad_b.y_nm + 3_000_000 };
+    edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[pad_a,end_a]}));
+    edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[pad_b,end_b]}));
+    h.run();
+
+    let (track_a, track_b) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let a = v.tracks().iter().find(|t| t.start == pad_a || t.end == pad_a).unwrap().id;
+        let b = v.tracks().iter().find(|t| t.start == pad_b || t.end == pad_b).unwrap().id;
+        assert_ne!(a, b);
+        (a, b)
+    };
+    let mid_a = Point { x_nm: pad_a.x_nm, y_nm: (pad_a.y_nm + end_a.y_nm) / 2 };
+    let empty_canvas = Point { x_nm: 5_000_000, y_nm: -2_000_000 };
+    let pad_a_target = json!({"kind":"pad","footprint":fp_a,"pad":"2"});
+    let pad_b_target = json!({"kind":"pad","footprint":fp_b,"pad":"2"});
+    let track_a_target = json!({"kind":"copper","id":track_a});
+    let track_b_target = json!({"kind":"copper","id":track_b});
+    let net_target = json!({"kind":"net","index":membership});
+    let read = pcbcraft_engine::board::connectivity_selection::RESOLVE;
+
+    let screen = |h: &Harness<'_, PcbApp>, at: Point| h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+    let right_click = |h: &mut Harness<'_, PcbApp>, at: Point| {
+        let pos = screen(h, at);
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+    };
+
+    // Before the pour: Run A and Run B share one net, so pad/copper picks stay on their own island.
+    let resolve = |h: &mut Harness<'_, PcbApp>, target: &Value| {
+        let rev = h.state().session.revision();
+        h.state_mut().session.execute(read, &json!({"board":board_id,"expected_revision":rev,"target":target})).unwrap()
+    };
+    let run_a = resolve(&mut h, &pad_a_target);
+    assert_eq!(run_a["membership"], json!(membership));
+    assert_eq!(run_a["pads"].as_array().unwrap().len(), 1);
+    assert_eq!(run_a["tracks"], json!([track_a]));
+    assert_eq!(run_a["zones"], json!([]));
+    assert_eq!(resolve(&mut h, &track_a_target), run_a);
+    let run_b = resolve(&mut h, &pad_b_target);
+    assert_eq!(run_b["pads"].as_array().unwrap().len(), 1);
+    assert_eq!(run_b["tracks"], json!([track_b]));
+    assert_eq!(resolve(&mut h, &track_b_target), run_b);
+
+    // Explicit net target resolves both disconnected runs at once.
+    let whole_before = resolve(&mut h, &net_target);
+    assert_eq!(whole_before["pads"].as_array().unwrap().len(), 2);
+    assert_eq!(whole_before["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(whole_before["zones"], json!([]));
+
+    // Whole-net highlight still illuminates the whole net without changing edit selection.
+    let view_id = h.state().views.active.id();
+    let revision = h.state().session.revision();
+    let opening = h.state().session.history_root_revision();
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.highlight_net",
+            &json!({"view":view_id.0,"expected_revision":revision,"history_root_revision":opening,"target":pad_a_target}),
+        )
+        .unwrap();
+    h.run();
+    assert_eq!(h.state().views.net_probe_for(view_id, &h.state().session).unwrap().board_membership, Some(membership));
+
+    // U and right-click Select Connected Copper agree: only Run A enters edit selection.
+    h.state_mut().views.active.filters.pads = true;
+    h.hover_at(screen(&h, mid_a));
+    h.run();
+    h.key_press(Key::U);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track_a]));
+
+    right_click(&mut h, mid_a);
+    click(&mut h, "Select Connected Copper");
+    h.run();
+    assert_eq!(h.state().message, None);
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a]));
+    assert!(selected.zones.is_empty());
+    assert_eq!(h.state().views.active.inspection.len(), 1);
+
+    // Right-clicking empty canvas with the net highlighted explicitly selects the whole net.
+    right_click(&mut h, empty_canvas);
+    click(&mut h, "Select Whole Net");
+    h.run();
+    assert_eq!(h.state().message, None);
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a, track_b]));
+    assert_eq!(h.state().views.active.inspection.len(), 2);
+
+    // Add a pour covering both runs. While unfilled, Run B stays out of Run A's connected selection.
+    edit(
+        &mut h,
+        ADD_ZONE,
+        json!({"target":zone_target,"layer":front,"points":box_points,"options":Options{connection:Connection::Solid,..Options::default()}}),
+    );
+    h.state_mut().session.execute(pcbcraft_engine::board::fill::UNFILL_ZONES, &json!({"board":board_id})).unwrap();
+    let zone_id = {
+        let p = h.state().session.project().unwrap();
+        p.board_view(p.board_target().unwrap()).unwrap().zones()[0].id
+    };
+    let unfilled_a = resolve(&mut h, &pad_a_target);
+    assert_eq!(unfilled_a["tracks"], json!([track_a]));
+    assert_eq!(unfilled_a["zones"], json!([]));
+    let unfilled_rev = h.state().session.revision();
+    let unfilled_opening = h.state().session.history_root_revision();
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":unfilled_rev,"history_root_revision":unfilled_opening,"target":pad_a_target}),
+        )
+        .unwrap();
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a]));
+    assert!(selected.zones.is_empty());
+    let unfilled_whole = resolve(&mut h, &net_target);
+    assert_eq!(unfilled_whole["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(unfilled_whole["zones"], json!([zone_id]));
+
+    // Refill the pour so it physically bridges Run A and Run B; now both runs and the zone enter selection.
+    h.state_mut().session.execute(pcbcraft_engine::board::fill::REFILL_ZONES, &json!({"board":board_id})).unwrap();
+    h.run();
+    {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        assert!(v.filled_zones().unwrap().is_ok());
+        assert!(v.ratsnest().unwrap().lines.is_empty(), "the pour physically joins both runs");
+    }
+    let before_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    let joined_rev = h.state().session.revision();
+    let joined = resolve(&mut h, &pad_a_target);
+    assert_eq!(joined["pads"].as_array().unwrap().len(), 2);
+    assert_eq!(joined["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(joined["zones"], json!([zone_id]));
+    for target in [&track_a_target, &track_b_target, &json!({"kind":"copper","id":zone_id}), &net_target] {
+        assert_eq!(resolve(&mut h, target), joined);
+    }
+
+    h.hover_at(screen(&h, mid_a));
+    h.run();
+    h.key_press(Key::U);
+    h.run();
+    assert_eq!(h.state().views.active.board.tracks.selected, std::collections::BTreeSet::from([track_a, track_b]));
+
+    right_click(&mut h, mid_a);
+    click(&mut h, "Select Connected Copper");
+    h.run();
+    assert_eq!(h.state().message, None);
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a, track_b]));
+    assert_eq!(selected.zones, std::collections::BTreeSet::from([zone_id]));
+    assert_eq!(h.state().views.active.inspection.len(), 2);
+    assert_eq!(h.state().session.revision(), joined_rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
 }
 
 #[test]

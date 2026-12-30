@@ -1729,14 +1729,17 @@ net into view in the chosen direction. Zoom, keyboard focus and edit selection
 stay with their panes. **Highlight only** leaves both cameras in place.
 
 To select rather than just highlight, right-click a pad, track, arc, via or zone
-edge in PCB Layout and choose **Select Connected Copper**. With a net highlighted,
-you can also right-click empty canvas to select that net. This replaces the pane's
-selection across visible layers, including unfilled zones, and inspects the pads without
-selecting their entire footprints. An isolated pad selects just that pad. Selection
-alone never edits the board. Enable **Pads** and show the pads' copper layers when
-selecting a net with pads. If a target is hidden or filtered, or the net has more
-than 256 pads, the previous selection stays in place. For larger nets, use
-`pcb.resolve_connectivity` to list the full set. Check selected zones before deleting.
+edge in PCB Layout and choose **Select Connected Copper**. Like **U**, this follows
+physically connected copper islands—including copper joined through ready zone pours—so
+disconnected runs on the same net stay unselected until connected. With a net highlighted,
+right-click empty canvas and choose **Select Whole Net** to select every pad, routed run
+and zone (including unfilled zones) on that net. Either action replaces the pane's
+selection across visible layers and inspects reached pads without selecting their entire
+footprints. An isolated pad selects just that pad. Selection alone never edits the board.
+Enable **Pads** and show the pads' copper layers when the selection includes pads. If a
+target is hidden or filtered, or the selection has more than 256 pads, the previous
+selection stays in place. For larger sets, use `pcb.resolve_connectivity` to list the
+full set. Check selected zones before deleting.
 
 To see where the route changes layers, open the
 [3D Net Inspector](pcb/board-3d-view.md#net-inspector-and-opacity).
