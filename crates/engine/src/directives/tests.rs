@@ -267,7 +267,7 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     assert!(crate::clipboard::validate_candidate(solo.clone()).is_ok());
     add_one_byte(&mut solo);
     let error = crate::clipboard::validate_candidate(solo).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 
     // Directives and design rules sum together against MAX_DOCUMENT_BYTES.
     let mut combined = base;
@@ -277,7 +277,7 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     assert!(crate::clipboard::validate_candidate(combined.clone()).is_ok());
     add_one_byte(&mut combined);
     let error = crate::clipboard::validate_candidate(combined).unwrap_err();
-    assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
+    assert!(matches!(&error, CommandError::InvalidParams(message) if crate::limits::reports_document_overflow(message)), "{error:?}");
 }
 
 /// Every record that selects an earlier project format stays optional in project/89: a Simulation
@@ -442,11 +442,11 @@ fn check_split_storage_limits(create_board: bool, topology_changed: bool) {
     over_session.open_snapshot(over.clone());
     let rev = over_session.revision();
     let cut_err = cut(&mut over_session).unwrap_err();
-    assert!(matches!(&cut_err, CommandError::InvalidParams(msg) if msg.contains("size limit")), "{cut_err:?}");
+    assert!(matches!(&cut_err, CommandError::InvalidParams(msg) if crate::limits::reports_document_overflow(msg)), "{cut_err:?}");
     assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
     assert_eq!(over_session.revision(), rev);
     let del_err = over_session.apply(crate::DELETE_WIRE, &json!({"wire":middle,"expected_revision":rev})).unwrap_err();
-    assert!(matches!(&del_err, CommandError::InvalidParams(msg) if msg.contains("size limit")), "{del_err:?}");
+    assert!(matches!(&del_err, CommandError::InvalidParams(msg) if crate::limits::reports_document_overflow(msg)), "{del_err:?}");
     assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
     assert_eq!(over_session.revision(), rev);
 
@@ -530,7 +530,7 @@ fn direct_net_intent_edit_checks_shared_document_limits_when_directives_present(
         let undo = over_session.undo.len();
         for dry_run in [true, false] {
             let err = over_session.apply(intent::SET, &params(&over_session, dry_run)).unwrap_err();
-            assert!(matches!(&err, CommandError::InvalidParams(msg) if msg.contains("size limit")), "{err:?}");
+            assert!(matches!(&err, CommandError::InvalidParams(msg) if crate::limits::reports_document_overflow(msg)), "{err:?}");
             assert!(Arc::ptr_eq(&over, &over_session.snapshot().unwrap()));
             assert_eq!(over_session.revision(), rev);
             assert_eq!(over_session.undo.len(), undo);
