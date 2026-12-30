@@ -164,3 +164,84 @@ fn radius_route_joins_unassigned_endpoints() {
         assert_eq!(copper.tracks[&track.id], copper.arcs[&arc.id]);
     }
 }
+
+/// The routing minimum is not a restriction on authored or imported arc records.
+#[test]
+fn radius_route_preserves_existing_tight_arcs() {
+    let mut s = fixture();
+    let arc = ArcTrack {
+        id: Uuid::from_u128(42),
+        layer: copper_layers(&s)[0],
+        width_nm: 400_000,
+        center: p(5 * MM, 5 * MM),
+        start: p(5 * MM + 150_000, 5 * MM),
+        end: p(5 * MM, 5 * MM + 150_000),
+        direction: Direction::Clockwise,
+    };
+    let authored = json!({"board":view(&s).target.board,"expected_revision":s.revision(),"arcs":[arc]});
+    s.apply(super::super::arc::SET_ARCS, &authored).unwrap();
+    let saved = encode_documents(s.snapshot().unwrap()).unwrap();
+    let mut reopened = Session::default();
+    reopened.open_snapshot(decode_documents(&saved).unwrap());
+    assert_eq!(view(&reopened).arc_tracks(), &[arc]);
+    let mut request = params(&reopened);
+    request["width_nm"] = json!(400_000);
+    request["radius_nm"] = json!(150_000);
+    let error = reopened.execute(ROUTE_RADIUS, &request).unwrap_err();
+    assert!(matches!(error, CommandError::RadiusTooSmall { .. }));
+    assert_eq!(encode_documents(reopened.snapshot().unwrap()).unwrap(), saved);
+}
+
+/// Requesting an arc centerline radius smaller than half the track width returns a blocked
+/// refusal naming the width, requested radius and minimum radius without mutating state.
+#[test]
+fn radius_route_blocks_radius_smaller_than_half_width() {
+    let mut s = fixture();
+    let before = encode_documents(s.snapshot().unwrap()).unwrap();
+    let revision = s.revision();
+    for (width_nm, radius_nm, min_radius_nm) in [(400_000, 199_999, 200_000), (250_001, 125_000, 125_001)] {
+        for dry_run in [true, false] {
+            let mut req = params(&s);
+            req["width_nm"] = json!(width_nm);
+            req["radius_nm"] = json!(radius_nm);
+            req["dry_run"] = json!(dry_run);
+            let error = s.execute(ROUTE_RADIUS, &req).unwrap_err();
+            assert_eq!(error.code(), crate::error_codes::ErrorCode::InvalidParams);
+            assert!(matches!(error, CommandError::RadiusTooSmall { .. }), "{error:?}");
+            let message = error.to_string();
+            assert!(message.contains("blocked"), "{message}");
+            assert!(message.contains(&width_nm.to_string()), "{message}");
+            assert!(message.contains(&radius_nm.to_string()), "{message}");
+            assert!(message.contains(&min_radius_nm.to_string()), "{message}");
+            assert_eq!(
+                error.details(),
+                json!({
+                    "reason": "radius_too_small",
+                    "width_nm": width_nm,
+                    "radius_nm": radius_nm,
+                    "min_radius_nm": min_radius_nm,
+                })
+            );
+            assert_eq!(s.revision(), revision);
+            assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+        }
+    }
+    // The first supported integer radius and its successor keep the requested value.
+    for (width_nm, radius_nm, tangent) in [
+        (400_000, 200_000, p(11 * MM, 10 * MM)),
+        (400_000, 200_001, p(11 * MM, 10 * MM)),
+        (400_000, 200_000, p(11 * MM, 11 * MM)),
+        (250_001, 125_001, p(11 * MM, 10 * MM)),
+        (250_001, 125_002, p(11 * MM, 10 * MM)),
+    ] {
+        let mut req = params(&s);
+        req["width_nm"] = json!(width_nm);
+        req["radius_nm"] = json!(radius_nm);
+        req["tangent"] = json!(tangent);
+        req["dry_run"] = json!(true);
+        let preview = s.execute(ROUTE_RADIUS, &req).unwrap();
+        assert_eq!(preview["radius_route"]["radius_nm"], json!(radius_nm));
+        assert_eq!(s.revision(), revision);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), before);
+    }
+}

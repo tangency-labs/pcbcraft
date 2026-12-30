@@ -390,7 +390,7 @@ impl Document {
             button(Icon::Mirror, "Mirror X", selected),
             button(Icon::Delete, "Delete", selected),
         ];
-        let extra = [button(Icon::Mirror, "Mirror Y", selected), button(Icon::Fit, "Set origin", enabled && self.selected.is_some())];
+        let extra = [button(Icon::MirrorVertical, "Mirror Y", selected), button(Icon::Fit, "Set origin", enabled && self.selected.is_some())];
         if let Some(index) = workspace::ribbon_group_with_menu(ui, "Modify", &tools, &extra) {
             match index {
                 0 => self.begin_move(),
@@ -2382,6 +2382,72 @@ mod tests {
         assert_eq!(h.state().library_editors.documents[&id].session.revision(), revision + 1);
         crate::tests::click(&mut h, "Undo Library Edit");
         assert_eq!(corner(&h), (min, max));
+    }
+
+    /// Closing a pin's expanded properties without Apply, by its Close button or by Escape,
+    /// discards the edited fields. Unapplied fields refuse every canvas gesture, so a draft left
+    /// behind by the closed dialog froze the Symbol Editor canvas: the pin could not be dragged.
+    #[test]
+    fn closing_pin_properties_without_apply_leaves_the_canvas_usable() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        for escape in [false, true] {
+            let mut app = crate::PcbApp::default();
+            app.new_library_item(Kind::Symbol);
+            let id = app.library_editors.active.unwrap();
+            let pin = {
+                let doc = app.library_editors.documents.get_mut(&id).unwrap();
+                let item = doc.session.snapshot();
+                let pin = *item.objects.iter().find(|(_, p)| matches!(p, Primitive::Pin { .. })).expect("a new symbol has a pin").0;
+                doc.select(Some(pin)).unwrap();
+                pin
+            };
+            let mut h = egui_kittest::Harness::builder()
+                .with_size(egui::vec2(1400.0, 900.0))
+                .build_ui_state(|ui, app: &mut crate::PcbApp| app.frame(ui), app);
+            h.run();
+            h.get_by_label("More properties…").scroll_to_me();
+            h.run();
+            crate::tests::click(&mut h, "More properties…");
+            assert!(matches!(h.state().dialog, crate::Dialog::LibraryProperties(..)), "escape={escape}");
+            let enabled = "an enabled pin length field";
+            h.query_all_by_label("Length (mm)").find(|node| !node.accesskit_node().is_disabled()).expect(enabled).click();
+            h.run();
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.query_all_by_label("Length (mm)").find(|node| !node.accesskit_node().is_disabled()).expect(enabled).type_text("3.81");
+            h.run();
+            assert!(h.state().library_editors.documents[&id].pending(), "escape={escape}: the dialog holds an unapplied length");
+            if escape {
+                // The first Escape may only release the focused field.
+                for _ in 0..2 {
+                    if matches!(h.state().dialog, crate::Dialog::LibraryProperties(..)) {
+                        h.key_press(egui::Key::Escape);
+                        h.run();
+                    }
+                }
+            } else {
+                crate::tests::click(&mut h, "Close");
+            }
+            assert!(matches!(h.state().dialog, crate::Dialog::None), "escape={escape}: the dialog closed");
+            let doc = &h.state().library_editors.documents[&id];
+            assert!(!doc.pending(), "escape={escape}: closing without Apply discards the unapplied fields");
+            let item = doc.session.snapshot();
+            let at = item.objects[&pin].anchor();
+            let revision = doc.session.revision();
+            assert_eq!(revision, 0, "escape={escape}: nothing was applied");
+
+            // The canvas still takes a drag: the pin moves one grid step away from the body.
+            let area = h.get_by_label("Library canvas").rect();
+            let (from, to, target) = {
+                let doc = &h.state().library_editors.documents[&id];
+                let step = doc.camera.snap_nm();
+                let target = Point { x_nm: at.x_nm + if at.x_nm < 0 { -step } else { step }, y_nm: at.y_nm };
+                (doc.camera.screen(at, area), doc.camera.screen(target, area), target)
+            };
+            drag(&mut h, from, to, false);
+            let doc = &h.state().library_editors.documents[&id];
+            assert_eq!(doc.session.snapshot().objects[&pin].anchor(), target, "escape={escape}: the canvas moved the pin");
+            assert_eq!(doc.session.revision(), revision + 1, "escape={escape}");
+        }
     }
 
     /// All painted shapes of the last frame, with nested shape lists flattened, in paint order.

@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+### 0.4.0 highlights
+
+PCBcraft 0.4.0 lets you carry a circuit from one project to another, review changes on the schematic and board, and send a populated board to mechanical CAD as a STEP assembly. On the board, you can now see where a copper pour lost its connection and how much of a differential pair runs uncoupled.
+
+#### Trace a net in 3D
+
+Select a net in the schematic, PCB Layout or the [3D Net Inspector](docs/pcb/board-3d-view.md#net-inspector-and-opacity) to highlight it across all three views. In 3D, the rest of the assembly fades so you can follow the gold path through vias and inner copper layers. Adjust the opacity of individual layers or groups of objects to see what’s underneath.
+
+#### Reuse circuits and review changes
+
+- Save a sheet or selection as a [reusable schematic block](docs/schematic/reusable-blocks.md). Insert the `.pcblock` file into another design and edit the copy independently.
+- Pin [review comments](docs/review-comments.md) to a component, a board object or a location. Replies and resolution status stay with the project.
+- [Compare board revisions](docs/pcb/board-object-diff.md) to see how routed lengths and connectivity changed. Compare rule sets separately with `rules.diff`.
+
+#### Place and route the board
+
+- Review proposed pin and gate swaps that could shorten connections. You can also swap equivalent units of the same component.
+- Move a footprint without dragging its tracks, edit [reference text](docs/pcb/bulk-reference-text.md) across a selection, and draw or resize circles and arcs on technical layers.
+- Check coupled length, uncoupled length and skew in the PCB Layout status bar while working on differential pairs. Length tuning now respects the net class’s board-edge clearance.
+- Shove handles pushed tracks that meet their own net, and blocked Walkaround routes no longer double back. Track endpoints stay on pad centers through odd-angle footprint rotations.
+
+#### Find electrical and layout problems
+
+- Highlight floating and split copper islands. Thermal spokes stop at neighboring relief gaps, and pours follow round cutouts at clearances below one micrometre.
+- Check courtyard overlaps during placement and flag copper that connects to a pin without a net. Use [scoped design rules](docs/pcb/design-rules.md) to apply a dimension to selected objects or boards.
+- Check [decoupling distances](docs/pcb/decoupling.md) and read absolute load-pin voltages in voltage-drop reports.
+- Compare component [voltage ratings](docs/schematic/voltage-ratings.md) with declared working voltages. When an ERC finding is intentional, [record a waiver](docs/schematic/erc-waivers.md) so reviewers can still see the reason.
+
+#### Exchange designs and prepare manufacturing files
+
+- [Export an AP242 STEP assembly](docs/pcb/step-export.md) with the board, placed 3D models and optional outer copper. The [mass report](docs/pcb/board-mass.md) estimates weight by assembly variant and identifies parts missing mass data.
+- KiCad import retains net classes and alternate pin functions. It reports ambiguous connections, including shared pins wired to different nets across units.
+- IPC-2581 export gives parts with modified pads distinct packages. Specctra DSN export preserves rounded and stroked pad outlines for clearance checks in Freerouting.
+- Live and headless MCP can return fabrication and assembly ZIPs. MCP clients can also list, restore and export local saved versions.
+
+#### Compatibility
+
+The universal macOS disk image includes Intel and Apple silicon builds of the editor and its bundled CLI. The app requires macOS 11 or later and uses ad-hoc signing without Apple notarization.
+
+Keep a backup before saving projects that must still open in older versions. Features such as review comments, decoupling ties and ERC waivers use newer [project records](docs/formats/native-project-storage.md) that older readers may not recognize.
+
+## 0.3.0 · 2026-12-18
+
 ### 0.3.0 highlights
 
 PCBcraft 0.3.0 brings interactive SPICE simulation to the desktop schematic and adds curved traces, differential-pair routing and length tuning to PCB Layout. The new split workspace lets you keep the schematic, board and populated 3D view open together.

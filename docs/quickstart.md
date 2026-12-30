@@ -878,6 +878,21 @@ definition requires a new revision and explicit reference changes.
 The Board setup dialog uses these same commands; live and headless MCP share them.
 The [representation plan](design/pcb-representation.md) describes the remaining work.
 
+To exchange only the physical stack, describe `pcb.export_stackup_ipc2581` and
+`pcb.preview_stackup_ipc2581`. Export takes a UTC timestamp and returns XML; it
+does not save a file. Preview takes XML text and the current revision and returns
+a candidate, warnings, transient material properties and a setup review token.
+Review these before passing that exact candidate and token to `pcb.set_board_setup`;
+Cancel uses `pcb.cancel_board_setup_preview`. Unqualified external Dk/Df/Tg are
+reported, not stored. The Board setup **Profiles** page exposes the same
+preview-before-apply import and applied-setup export actions for `.xml`/`.cvg`
+files. Desktop export creates a new file atomically without overwriting an existing
+file. Web export starts a download; the browser handles saving and filename conflicts.
+Apply or discard layer, stackup and material edits first. An untouched
+preview can be replaced by another import but blocks export. Strict schema and
+external-file qualification are not yet established. Read the
+[stackup exchange guide](stackup-ipc2581.md) for required dimensions and limits.
+
 For the open desktop window instead, choose **Help → Connect AI assistants… →
 Enable local connection** and copy its configuration into your MCP client. If
 the CLI is not on PATH, replace the configuration's command with the absolute
@@ -1009,7 +1024,8 @@ Library and View ribbon tabs, canvas, Browser and Properties. Switch back to
 **Schematic** or **PCB layout** through the same picker; the definition's history
 and pending fields remain available when you return. Select a primitive
 on the canvas or in Browser, edit its Properties and choose **Apply**.
-**More properties…** expands the same draft; lengths accept mm, mil or inches.
+**More properties…** expands the same draft; closing it without **Apply**
+discards the unapplied fields. Lengths accept mm, mil or inches.
 All four editors share wheel/pinch zoom up to 102400%; **View → Fit**
 frames the definition in the canvas clear of the panels.
 The picker’s split and window icons open a definition beside the current pane

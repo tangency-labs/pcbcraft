@@ -18,6 +18,7 @@ jobs:
     with:
       artifact-prefix: pcbcraft-nightly-${{ github.sha }}
       nightly: true
+      linux-runner: ${{ vars.CI_RUNNER_LINUX_PACKAGE }}
 
   nightly-release:
     name: Publish Nightly prerelease

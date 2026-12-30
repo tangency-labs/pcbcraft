@@ -24,6 +24,8 @@
   standard/custom component fields and population/exclusion attributes, move/delete symbols.
 - edit references, values, component fields and footprint assignments on several components as
   one undo step, with a dry run listing every change (`part.set_fields`).
+- attach [BOM-only parts](../editor-guide.md#bom-only-parts) such as screws to a component in its
+  Symbol Properties or with `part.set_fields`; they stay out of the netlist and go with the component.
 - a component table (Capture → Modify → Edit Component Fields) with one row per physical component,
   display-only filter and column sort, and a grouped field or footprint edit that is previewed
   before it is applied as one undo step; agents read the same rows with `part.inspect_fields`.
@@ -244,8 +246,11 @@ against the [default conflict table](../schematic/erc-pin-conflict-table.md), re
 one warning or error per conflicting net. It also warns once per wired or named net with an
 open-collector or open-emitter pin that lacks a push-pull driver, rail connection or recognised
 two-pin pull resistor (a bundled resistor or a two-pin passive symbol with a resistor simulation
-model; arrays, other custom symbols, rail polarity and do-not-populate are not checked).
-Use **Show** to navigate to a receiver, conflicting driver or open pin. The `pin_conflict` rule also reports each conflicting type
+model; arrays, other custom symbols, rail polarity and do-not-populate are not checked). A wired
+or named net that reaches only one pin also raises a warning. Toggle **Strict (passive-only
+nets)** to check nets that connect two or more passive pins and nothing else. Use **Show** to
+navigate to a receiver, conflicting driver, open pin or net pin. The `pin_conflict` rule also
+reports each conflicting type
 pair, including sheet-local interface conflicts, with navigable endpoints. ERC compares
 [part voltage ratings](../schematic/voltage-ratings.md) with declared net voltages. `schematic.waive_erc_finding` accepts
 [one finding with a reason](../schematic/erc-waivers.md) until what that finding depends on changes.
