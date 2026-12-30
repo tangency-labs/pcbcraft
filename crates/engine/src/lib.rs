@@ -7277,7 +7277,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::connectivity_selection::RESOLVE,
         title: "Resolve Board Connectivity",
-        summary: "List connected pads and copper on a board. Pad and copper targets resolve their connected island including ready pours; net targets resolve the whole net without changing the project or view selection.",
+        summary: "List connected pads and copper on a board. Pad and routed targets resolve one connected island including ready pours, unsplit zones resolve their component (split zones are refused), and net targets resolve the whole net without changing the project or view selection.",
         params: &[
             BOARD,
             Param { required: false, ..EXPECTED_REVISION },

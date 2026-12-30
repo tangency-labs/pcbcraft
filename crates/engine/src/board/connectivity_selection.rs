@@ -109,8 +109,9 @@ impl BoardView<'_> {
     }
 
     /// Resolve connected copper for a pad or copper target (matching `BoardView::copper` and the
-    /// editor's `U` action, including zones joined through the current ready fill), or resolve the
-    /// whole net for an explicit `Target::Net`.
+    /// editor's `U` action, including zones joined through the current ready fill; refusing a zone
+    /// whose retained fill spans multiple disconnected components), or resolve the whole net for
+    /// an explicit `Target::Net`.
     pub fn resolve_connectivity(self, target: Target) -> Result<Selection, String> {
         self.resolve_connectivity_inner(target).map_err(ResolveError::into_message)
     }
@@ -161,7 +162,7 @@ impl BoardView<'_> {
                     result.pads.push(Pad::parse(&footprint, &pad).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
                     return Ok(result);
                 };
-                self.collect_copper_islands(&presentation, fill.as_deref(), BTreeSet::from([IslandComponent::Copper(island)]), None, &mut result)?;
+                self.collect_copper_island(&presentation, fill.as_deref(), Some(IslandComponent::Copper(island)), None, &mut result)?;
                 Ok(result)
             }
             Target::Copper { id } => {
@@ -177,67 +178,57 @@ impl BoardView<'_> {
                             }
                         }
                     }
+                    if components.len() > 1 {
+                        return Err(invalid("Zone spans multiple disconnected copper islands. Pick a pad or route, or select the whole net instead."));
+                    }
                     result.items.zones.insert(id);
-                    self.collect_copper_islands(&presentation, fill.as_deref(), components, presentation.zone_membership(net), &mut result)?;
+                    let component = components.into_iter().next();
+                    self.collect_copper_island(&presentation, fill.as_deref(), component, presentation.zone_membership(net), &mut result)?;
                     return Ok(result);
                 }
                 let island = presentation.copper.island_for(&id).ok_or_else(|| invalid("Unknown copper UUID."))?;
-                self.collect_copper_islands(&presentation, fill.as_deref(), BTreeSet::from([IslandComponent::Copper(island)]), None, &mut result)?;
+                self.collect_copper_island(&presentation, fill.as_deref(), Some(IslandComponent::Copper(island)), None, &mut result)?;
                 Ok(result)
             }
         }
     }
 
-    /// Populate `result` with every pad, track, arc, via and filled zone sharing a physical
-    /// component in `components`.
-    fn collect_copper_islands(
+    /// Populate `result` with every pad, track, arc, via and filled zone sharing the single
+    /// physical `component`, if any.
+    fn collect_copper_island(
         self,
         presentation: &CopperPresentation,
         fill: Option<&Fill>,
-        components: BTreeSet<IslandComponent>,
+        component: Option<IslandComponent>,
         zone_membership: Option<usize>,
         result: &mut Selection,
     ) -> Result<(), ResolveError> {
         let invalid = |msg: &str| ResolveError::Invalid(msg.into());
-        let islands: BTreeSet<usize> = components
-            .iter()
-            .filter_map(|component| match *component {
-                IslandComponent::Copper(island) => Some(island),
-                IslandComponent::Floating(_) => None,
-            })
-            .collect();
-        let mut memberships = BTreeSet::new();
-        let mut unknown = false;
-        if let Some(member) = zone_membership {
-            memberships.insert(member);
-        }
-        for &island in &islands {
-            match presentation.net_memberships.get(island).copied().flatten() {
-                Some(member) => {
-                    memberships.insert(member);
-                }
-                None => unknown = true,
-            }
-        }
-        if !unknown && memberships.len() == 1 {
-            result.membership = memberships.into_iter().next();
-        }
-        if !islands.is_empty() {
+        let island = match component {
+            Some(IslandComponent::Copper(island)) => Some(island),
+            Some(IslandComponent::Floating(_)) | None => None,
+        };
+        result.membership = match (zone_membership, island) {
+            (Some(zone_member), Some(island)) => presentation.net_memberships.get(island).copied().flatten().filter(|&m| m == zone_member),
+            (None, Some(island)) => presentation.net_memberships.get(island).copied().flatten(),
+            (zone_member, None) => zone_member,
+        };
+        if let Some(island) = island {
             for footprint in self.footprints() {
                 for land in &footprint.pads {
-                    if presentation.copper.pads.get(&(footprint.id.clone(), land.number.clone())).is_some_and(|island| islands.contains(island)) {
+                    if presentation.copper.pads.get(&(footprint.id.clone(), land.number.clone())) == Some(&island) {
                         result.pads.push(Pad::parse(&footprint.id, &land.number).ok_or_else(|| invalid("Invalid pad."))?.on_board(self.target.board));
                     }
                 }
             }
-            let in_island = |id: &Uuid| presentation.copper.island_for(id).is_some_and(|island| islands.contains(&island));
+            let in_island = |id: &Uuid| presentation.copper.island_for(id) == Some(island);
             result.items.tracks.extend(self.tracks().iter().map(|item| item.id).filter(in_island));
             result.items.arcs.extend(self.arc_tracks().iter().map(|item| item.id).filter(in_island));
             result.items.vias.extend(self.vias().iter().map(|item| item.id).filter(in_island));
         }
-        if let Some(fill) = fill {
+        if let (Some(fill), Some(component)) = (fill, component) {
             for (z, zone) in fill.zones.iter().enumerate() {
-                if (0..zone.islands.len()).any(|i| zone_island_component(fill, z, i).is_some_and(|component| components.contains(&component))) {
+                if (0..zone.islands.len()).any(|i| zone_island_component(fill, z, i) == Some(component)) {
                     result.items.zones.insert(zone.id);
                 }
             }

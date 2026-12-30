@@ -1730,8 +1730,11 @@ stay with their panes. **Highlight only** leaves both cameras in place.
 
 To select rather than just highlight, right-click a pad, track, arc, via or zone
 edge in PCB Layout and choose **Select Connected Copper**. Like **U**, this follows
-physically connected copper islands—including copper joined through ready zone pours—so
-disconnected runs on the same net stay unselected until connected. With a net highlighted,
+one physically connected copper island—including copper joined through ready zone
+pours—so disconnected runs on the same net stay unselected until connected. If a
+zone's fill is split into multiple disconnected islands, **Select Connected Copper**
+on its edge refuses without changing the selection; pick a pad or route on one island,
+or highlight the net and choose **Select Whole Net**. With a net highlighted,
 right-click empty canvas and choose **Select Whole Net** to select every pad, routed run
 and zone (including unfilled zones) on that net. Either action replaces the pane's
 selection across visible layers and inspects reached pads without selecting their entire

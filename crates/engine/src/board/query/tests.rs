@@ -817,3 +817,39 @@ fn connectivity_selection_refuses_a_board_with_teardrops() {
         );
     }
 }
+
+/// An isolated unassigned pad returns `membership: None`, whereas routing it to a uniquely
+/// assigned pad gives the shared island's membership even when targeting the unassigned pad.
+#[test]
+fn connectivity_selection_reports_island_membership_for_unassigned_pad_touching_assigned_island() {
+    use crate::board::connectivity_selection::Target;
+
+    let mut session = fixture();
+    let front = copper_layers(&session)[0];
+    let (unassigned_fp, unassigned_pad, unassigned_at, assigned_at, assigned_membership) = {
+        let board = view(&session);
+        let (ufp, up, uat) = board
+            .footprints()
+            .find_map(|fp| {
+                fp.pads.iter().find(|pad| pad.net_membership.is_none()).map(|pad| (fp.id.clone(), pad.number.clone(), pad.center))
+            })
+            .unwrap();
+        let (aat, amem) = board
+            .footprints()
+            .find_map(|fp| fp.pads.iter().find_map(|pad| pad.net_membership.map(|m| (pad.center, m))))
+            .unwrap();
+        (ufp, up, uat, aat, amem)
+    };
+    let target = Target::Pad { footprint: unassigned_fp, pad: unassigned_pad };
+
+    let isolated = view(&session).resolve_connectivity(target.clone()).unwrap();
+    assert_eq!(isolated.membership, None);
+    assert_eq!(isolated.pads.len(), 1);
+    assert!(isolated.items.is_empty());
+
+    route(&mut session, front, &[unassigned_at, assigned_at]).unwrap();
+    let joined = view(&session).resolve_connectivity(target).unwrap();
+    assert_eq!(joined.membership, Some(assigned_membership));
+    assert!(joined.pads.len() >= 2);
+    assert!(!joined.items.tracks.is_empty());
+}

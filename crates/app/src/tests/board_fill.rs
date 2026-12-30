@@ -640,6 +640,256 @@ fn connectivity_selection_stays_on_connected_island_until_pour_joins_runs() {
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
 }
 
+/// A zone split into disconnected fill islands must be refused by UUID on both read and live
+/// selection paths without altering prior selection, while pad/route picks stay on their own
+/// island and explicit net selection/highlighting still work; bridging the split allows the zone
+/// UUID to select the joined island.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn connectivity_selection_refuses_split_zone_until_bridged() {
+    use pcbcraft_engine::CommandError;
+
+    let mut h = super::board_ratsnest::board(true);
+    let ctx = h.ctx.clone();
+    let edit = |h: &mut Harness<'_, PcbApp>, id: &str, mut value: Value| {
+        value["expected_revision"] = json!(h.state().session.revision());
+        h.state_mut().run(id, &value);
+        assert_eq!(h.state().message, None, "{id}");
+    };
+    edit(&mut h, pcbcraft_engine::INITIALIZE_BOARD_SETUP, json!({"copper_layers":2,"resolve_existing_footprints":true}));
+    let (board_id, front, outline, zone_target, fp_a, fp_b, pad_a, pad_b, membership) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let front =
+            v.layers().iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(pcbcraft_engine::board::setup::Side::Front)).unwrap().id;
+        let outline = v.layers().iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
+        let fps: Vec<_> = v.footprints().collect();
+        let p_a = fps[0].pads.iter().find(|p| p.number == "2").unwrap();
+        let p_b = fps[1].pads.iter().find(|p| p.number == "2").unwrap();
+        let target = v.net_class_target_for_copper(&format!("{}:2", fps[0].id)).unwrap().unwrap();
+        (v.target.board, front, outline, target, fps[0].id.clone(), fps[1].id.clone(), p_a.center, p_b.center, p_a.net_membership.unwrap())
+    };
+    let rect = |left, right, top, bottom| {
+        [[left, top], [right, top], [right, bottom], [left, bottom]].map(|[x, y]: [i64; 2]| Point { x_nm: x * 1_000_000, y_nm: y * 1_000_000 })
+    };
+    edit(&mut h, pcbcraft_engine::ADD_DRAWING, json!({"layer":outline,"points":rect(-4, 14, -4, 6),"closed":true}));
+    let end_a = Point { x_nm: pad_a.x_nm, y_nm: pad_a.y_nm + 3_000_000 };
+    let end_b = Point { x_nm: pad_b.x_nm, y_nm: pad_b.y_nm + 3_000_000 };
+    edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[pad_a,end_a]}));
+    edit(&mut h, pcbcraft_engine::ADD_TRACKS, json!({"layer":front,"width_nm":250_000,"points":[pad_b,end_b]}));
+    // A single zone exterior with a vertical cutout extending past both board edges splits its fill
+    // into two disconnected islands, one touching Run A and the other touching Run B.
+    edit(
+        &mut h,
+        ADD_ZONE,
+        json!({
+            "target": zone_target,
+            "layer": front,
+            "points": rect(-6, 16, -6, 8),
+            "holes": [rect(4, 6, -5, 7)],
+            "options": Options { connection: Connection::Solid, ..Options::default() }
+        }),
+    );
+    h.state_mut().session.execute(pcbcraft_engine::board::fill::REFILL_ZONES, &json!({"board":board_id})).unwrap();
+    h.query_all_by_label("Fit board").next().unwrap().click();
+    h.run();
+
+    let (track_a, track_b, zone_id) = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        let fill = v.filled_zones().unwrap().unwrap();
+        assert_eq!(fill.zones.len(), 1);
+        assert_eq!(fill.zones[0].islands.len(), 2, "cutout must split the zone into two islands");
+        assert_eq!(v.ratsnest().unwrap().lines.len(), 1, "split islands must leave Run A and Run B disconnected");
+        let a = v.tracks().iter().find(|t| t.start == pad_a || t.end == pad_a).unwrap().id;
+        let b = v.tracks().iter().find(|t| t.start == pad_b || t.end == pad_b).unwrap().id;
+        (a, b, v.zones()[0].id)
+    };
+    let read = pcbcraft_engine::board::connectivity_selection::RESOLVE;
+    let pad_a_target = json!({"kind":"pad","footprint":fp_a,"pad":"2"});
+    let pad_b_target = json!({"kind":"pad","footprint":fp_b,"pad":"2"});
+    let track_a_target = json!({"kind":"copper","id":track_a});
+    let track_b_target = json!({"kind":"copper","id":track_b});
+    let zone_copper_target = json!({"kind":"copper","id":zone_id});
+    let net_target = json!({"kind":"net","index":membership});
+    let zone_edge = Point { x_nm: 0, y_nm: -6_000_000 };
+
+    let resolve = |h: &mut Harness<'_, PcbApp>, target: &Value| {
+        let rev = h.state().session.revision();
+        h.state_mut().session.execute(read, &json!({"board":board_id,"expected_revision":rev,"target":target}))
+    };
+    let right_click = |h: &mut Harness<'_, PcbApp>, at: Point| {
+        let pos = h.state().views.active.camera.screen(at, h.get_by_label("PCB canvas").rect());
+        h.hover_at(pos);
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.run();
+        }
+    };
+
+    // Pad and track picks stay on their own physical island (plus the zone whose island touches it).
+    let run_a = resolve(&mut h, &pad_a_target).unwrap();
+    assert_eq!(run_a["pads"].as_array().unwrap().len(), 1);
+    assert_eq!(run_a["tracks"], json!([track_a]));
+    assert_eq!(run_a["zones"], json!([zone_id]));
+    assert_eq!(resolve(&mut h, &track_a_target).unwrap(), run_a);
+    let run_b = resolve(&mut h, &pad_b_target).unwrap();
+    assert_eq!(run_b["pads"].as_array().unwrap().len(), 1);
+    assert_eq!(run_b["tracks"], json!([track_b]));
+    assert_eq!(run_b["zones"], json!([zone_id]));
+    assert_eq!(resolve(&mut h, &track_b_target).unwrap(), run_b);
+
+    // Establish a prior live selection on Run A before testing split-zone refusals.
+    let view_id = h.state().views.active.id();
+    let split_rev = h.state().session.revision();
+    let split_opening = h.state().session.history_root_revision();
+    let before_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    h.state_mut().views.active.filters.pads = true;
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":split_rev,"history_root_revision":split_opening,"target":pad_a_target}),
+        )
+        .unwrap();
+    h.run();
+    let prior_selection = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(prior_selection.tracks, std::collections::BTreeSet::from([track_a]));
+    assert_eq!(prior_selection.zones, std::collections::BTreeSet::from([zone_id]));
+    let prior_inspection = h.state().views.active.inspection.clone();
+    assert_eq!(prior_inspection.len(), 1);
+
+    // Split zone UUID is refused on the read path, live command, and zone-edge context menu
+    // without disturbing prior selection, inspection, revision, or board bytes.
+    let err = resolve(&mut h, &zone_copper_target).unwrap_err();
+    assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains("disconnected")), "{err:?}");
+
+    let err = h
+        .state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":split_rev,"history_root_revision":split_opening,"target":zone_copper_target}),
+        )
+        .unwrap_err();
+    assert!(err.contains("disconnected"), "{err}");
+    assert_eq!(crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap()), prior_selection);
+    assert_eq!(h.state().views.active.inspection, prior_inspection);
+
+    right_click(&mut h, zone_edge);
+    click(&mut h, "Select Connected Copper");
+    h.run();
+    assert!(h.state().message.as_deref().is_some_and(|msg| msg.contains("disconnected")), "{:?}", h.state().message);
+    assert_eq!(crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap()), prior_selection);
+    assert_eq!(h.state().views.active.inspection, prior_inspection);
+    assert_eq!(h.state().session.revision(), split_rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before_bytes);
+
+    // Explicit whole-net resolution, whole-net highlight, and whole-net selection still succeed.
+    let whole_split = resolve(&mut h, &net_target).unwrap();
+    assert_eq!(whole_split["pads"].as_array().unwrap().len(), 2);
+    assert_eq!(whole_split["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(whole_split["zones"], json!([zone_id]));
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.highlight_net",
+            &json!({"view":view_id.0,"expected_revision":split_rev,"history_root_revision":split_opening,"target":zone_copper_target}),
+        )
+        .unwrap();
+    assert_eq!(h.state().views.net_probe_for(view_id, &h.state().session).unwrap().board_membership, Some(membership));
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":split_rev,"history_root_revision":split_opening,"target":net_target}),
+        )
+        .unwrap();
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a, track_b]));
+    assert_eq!(selected.zones, std::collections::BTreeSet::from([zone_id]));
+    assert_eq!(h.state().views.active.inspection.len(), 2);
+
+    // Bridge the two islands with an overlapping same-net pour and refill; now both islands share
+    // one connected component and picking the zone UUID succeeds on read and live paths.
+    h.state_mut().message = None;
+    edit(
+        &mut h,
+        ADD_ZONE,
+        json!({
+            "target": zone_target,
+            "layer": front,
+            "points": rect(2, 8, 1, 4),
+            "options": Options { connection: Connection::Solid, ..Options::default() }
+        }),
+    );
+    h.state_mut().session.execute(pcbcraft_engine::board::fill::REFILL_ZONES, &json!({"board":board_id})).unwrap();
+    h.run();
+    let bridge_id = {
+        let p = h.state().session.project().unwrap();
+        let v = p.board_view(p.board_target().unwrap()).unwrap();
+        assert!(v.ratsnest().unwrap().lines.is_empty(), "bridging pour must join both split islands");
+        v.zones().iter().find(|z| z.id != zone_id).unwrap().id
+    };
+    let joined_rev = h.state().session.revision();
+    let joined_opening = h.state().session.history_root_revision();
+    let joined_bytes = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+
+    let joined = resolve(&mut h, &zone_copper_target).unwrap();
+    assert_eq!(joined["pads"].as_array().unwrap().len(), 2);
+    assert_eq!(joined["tracks"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        joined["zones"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect::<std::collections::BTreeSet<_>>(),
+        [zone_id.to_string(), bridge_id.to_string()].iter().map(String::as_str).collect()
+    );
+    assert_eq!(resolve(&mut h, &pad_a_target).unwrap(), joined);
+    assert_eq!(resolve(&mut h, &json!({"kind":"copper","id":bridge_id})).unwrap(), joined);
+
+    // Reset selection to an isolated pad first so live zone-UUID selection visibly replaces it.
+    let isolated_pad = json!({"kind":"pad","footprint":fp_a,"pad":"1"});
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":joined_rev,"history_root_revision":joined_opening,"target":isolated_pad}),
+        )
+        .unwrap();
+    assert!(crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap()).is_empty());
+
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":joined_rev,"history_root_revision":joined_opening,"target":zone_copper_target}),
+        )
+        .unwrap();
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a, track_b]));
+    assert_eq!(selected.zones, std::collections::BTreeSet::from([zone_id, bridge_id]));
+    assert_eq!(h.state().views.active.inspection.len(), 2);
+
+    // Zone-edge right-click Select Connected Copper now succeeds too.
+    h.state_mut()
+        .run_window_command(
+            &ctx,
+            "view.select_connectivity",
+            &json!({"view":view_id.0,"expected_revision":joined_rev,"history_root_revision":joined_opening,"target":isolated_pad}),
+        )
+        .unwrap();
+    h.run();
+    right_click(&mut h, zone_edge);
+    click(&mut h, "Select Connected Copper");
+    h.run();
+    assert_eq!(h.state().message, None);
+    let selected = crate::board_clipboard::selection(&h.state().views.active.board, h.state().session.project().unwrap());
+    assert_eq!(selected.tracks, std::collections::BTreeSet::from([track_a, track_b]));
+    assert_eq!(selected.zones, std::collections::BTreeSet::from([zone_id, bridge_id]));
+    assert_eq!(h.state().views.active.inspection.len(), 2);
+    assert_eq!(h.state().session.revision(), joined_rev);
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), joined_bytes);
+}
+
 #[test]
 fn automatic_fill_updates_real_canvas_and_ratsnest_without_an_authored_edit() {
     let mut h = board();
