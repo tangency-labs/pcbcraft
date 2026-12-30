@@ -939,10 +939,12 @@ impl PcbApp {
     /// Read the first folder to completion. For an offline read, restore it without refreshing.
     pub(crate) fn refresh_test_folder(&mut self, ctx: &egui::Context, offline: bool) {
         let registration = self.library_sources.registered[0].clone();
-        let root = std::path::PathBuf::from(&registration.path);
-        let away = root.with_file_name("away");
         if offline {
-            std::fs::rename(&root, &away).unwrap();
+            // Windows can keep the fixture directory open after a deletion preview.
+            // Make only the refresh read a missing path, leaving the live folder intact.
+            let missing = std::path::Path::new(&registration.path).join("missing-refresh-folder");
+            assert!(!missing.try_exists().unwrap());
+            self.library_sources.registered[0].path = missing.to_str().unwrap().to_owned();
         }
         self.library_workspace_command(ctx, "app.library_source", &json!({"action":"refresh","source":registration.source})).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -952,7 +954,7 @@ impl PcbApp {
         }
         assert!(!self.library_sources.busy());
         if offline {
-            std::fs::rename(away, root).unwrap();
+            self.library_sources.registered[0].path = registration.path;
         }
         assert_eq!(self.library_sources.kept_last_loaded(self.session.libraries(), &registration.source), offline);
     }
