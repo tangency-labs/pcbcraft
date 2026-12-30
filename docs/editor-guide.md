@@ -238,7 +238,9 @@ filter buttons above the cards limit them: **Light** or **Dark**, **Standard** o
 leave with the other filters kept. Click a button again to turn it off. When no
 theme matches, the picker says so; **Clear filters** shows every theme again.
 Filters only change which cards show, never the theme in use, and they are not
-saved.
+saved. The two buttons beside
+the filters show the cards as a **Carousel**, one row with arrows, or as a **Grid**,
+which is the default. That choice lasts while the app runs.
 
 A theme changes the interface: panels, text, accents, fields, the Home page and
 dialogs. It also sets the schematic canvas, paper and drawing colours. The stackup material colours keep PCBCraft's own, picked by the
@@ -247,6 +249,7 @@ the same page, described under [PCB colour scheme](#pcb-colour-scheme).
 Agents choose a theme with `app.set_preferences` `theme_file` (an ID from
 `inspect_editor` `preferences.themes`), import one with `theme_import`, or click
 the live targets `preferences:theme:<id>` and `preferences:theme_import`. The
+layout buttons are `preferences:theme_layout:carousel` and `:grid`, and the
 filter buttons are `preferences:theme_filter:light`, `:dark`, `:standard`,
 `:high_contrast` and `:imported`.
 
@@ -435,6 +438,9 @@ form, the catalog closes and leaves a preview on the canvas; click to place it,
 the sheet, including Power entries with their chosen net name. **Cancel**, **Esc** or the header's **×** closes the large form without
 changing the project. On narrower hosts, a Library selector replaces its
 navigation pane; the smallest forms have Parts and Preview tabs.
+Drag a divider in the results table's header to widen a column and
+double-click it to restore the automatic width; the catalog remembers the
+widths, and each divider is the live target `dialog:column_divider:catalog_parts:{index}`.
 
 **Repeat placement**, enabled by default for new settings, keeps the chosen part or power symbol
 active after each placement, preserving its rotation until **Esc**. With it off,
@@ -455,6 +461,11 @@ Both presentations keep the same library, query, selection, result density and
 custom power name, and reopening uses the last presentation. The compact catalog
 stays open after Place or a drag onto the sheet. **A** focuses its search; **Esc**
 releases search focus before another Escape cancels a canvas tool.
+
+A live MCP client reads each window's search text in `inspect_editor` as
+`catalog_query` and sets it with `window.set_catalog_query`, in either
+presentation. The command leaves the catalog as typing in **Search parts**
+does and places nothing; see [editing through live MCP](mcp.md#editing-through-live-mcp).
 
 Drag the compact header to float the catalog or release it near an edge to dock.
 Its **…** menu also offers **Float**, **Dock left** and **Dock right**. The chevron
@@ -550,6 +561,9 @@ undriven inputs, conflicting drivers, open-collector or open-emitter nets withou
 [pin-type and interface conflicts](schematic/erc-pin-conflict-table.md),
 and, for part categories with a rating rule, [voltage ratings](schematic/voltage-ratings.md)
 against the declared net voltages. Parts it cannot compare are listed as not checked.
+An input tied to a power symbol, or held through a resistor to one or to a driven net, is not
+reported as undriven. The resistor is recognised as for a pull, below, but one marked
+do-not-populate does not count here.
 For open-collector and open-emitter nets, a pull must be a bundled resistor or a two-pin passive
 symbol with a resistor simulation model connecting the net to a power symbol or a net with a
 `power_out` pin (see the [ERC rule reference](automation/board-commands.md#electrical-rules-check)).
@@ -854,6 +868,45 @@ or the single selected component when the pointer is elsewhere. Opening a link
 changes neither the project nor undo history; text entry, dialogs and active tools
 retain their keyboard input. Local document paths remain plain field values.
 
+### BOM-only parts
+
+The **BOM-only parts** tab of the expanded form attaches hardware such as screws,
+standoffs and heatsinks to the component. It is listed in the
+[bill of materials](manufacturing/bom-and-placement.md#bom-only-parts) without a
+symbol or footprint of its own, and stays out of the netlist and the placement file.
+
+1. Choose **Add BOM-only part** and enter its **Value** and **Quantity**, such as
+   `M3 screw` and `4`. **Manufacturer**, **MPN**, **Datasheet** and **Description** are optional.
+2. Choose **Save BOM-only parts**. If you also edited **General**, then choose **OK** to
+   apply those edits; **OK** asks you to save or reset the BOM-only parts first.
+   If only the BOM-only parts changed, **OK** saves them by itself.
+
+A component holds up to 32 BOM-only parts, each with a whole quantity from 1 to 10,000.
+Identical entries are refused; increase the quantity instead. **Remove** drops an entry
+and **Reset BOM-only parts** restores the saved list. When an entry is refused, your
+entries stay in the form with the reason. Deleting the component removes its BOM-only
+parts, and Undo restores both. The compact **Properties** card shows a summary of the
+saved parts. Agents use `bom_parts` in
+[`part.set_fields`](automation/part-commands.md), which can also
+set custom fields on them.
+
+Saving a project with BOM-only parts uses `pcbcraft-project/88`; removing the last
+BOM-only part and saving again returns to the format required by the remaining
+features. When desktop **Recovery snapshots** is enabled, attaching a BOM-only part
+can record a `/88` recovery state before you save, without changing the saved
+project. After a crash and a return to a `/87` or earlier build, that older build
+may still open the last saved project, yet it cannot recover any unsaved work
+(including unrelated edits) from a recovery entry whose replayed state contains an
+attachment, because recovery decodes the resulting project as a whole. A failed
+recovery leaves the entry intact; choose **Keep for later** rather than **Discard**,
+and recover the entry in a `/88`-capable build or copy its recovery files to a
+separate location before continuing on the older build, because **Keep for later**
+does not protect an unlocked entry from automatic cleanup (more than 14 days old or
+outside the newest 16 entries). See
+[native project storage](formats/native-project-storage.md#bom-only-part-records).
+
+### Library data, field text and attributes
+
 Placing a native part, or choosing or clearing its orderable part, fills these
 fields from the pinned library records in the same undo step. See
 [library data in instance fields](libraries/part-schema.md#library-data-in-instance-fields).
@@ -877,11 +930,19 @@ dragging; release commits its position and angle together, and Escape discards b
 restores automatic placement and default appearance for that field.
 
 The attributes beside placement record population and output/simulation exclusions.
+A part with **Do not populate** stays wired and connected as before, but the canvas draws
+each of its units in dimmed ink with a thin cross over the body and a small **DNP** tag after
+the reference (beside the body's top right corner when the reference is hidden). Selection and
+highlight colours still apply over the dimming. While a variant is previewed, the marks follow
+what that build fits instead. The Properties card shows the part's own *Do not populate* setting
+under the reference and value, and the [schematic PDF](manufacturing/schematic-pdf.md#fitted-parts-and-variants)
+prints the same marks.
 Board
 exclusion prevents new placement. With reviewed board updates enabled, excluding
 an existing placement stages its removal for Apply; otherwise remove its footprint before excluding
 its component. **Exclude from bill of materials** leaves the part out of both
-[BOM files](manufacturing/bom-and-placement.md) and **Exclude from pick-and-place files** out of
+[BOM files](manufacturing/bom-and-placement.md), though its attached
+[BOM-only parts](#bom-only-parts) stay listed, and **Exclude from pick-and-place files** out of
 the placement file only. **Exclude from simulation** leaves the part's model out of
 [Simulation](schematic/simulation.md) while its wires still define their nets. Power symbols
 such as GND and VCC still join their nets with this setting enabled, and GND can still set the
@@ -1013,7 +1074,10 @@ connected to a pad or set the active layer. The **Layers** panel also controls v
 
 Use the workspace picker to switch editors or select an open view in the title bar.
 Split schematic headers show the workspace and sheet name, such as **Schematic · Main**.
-Each tree remembers which branches you expanded. The chevron at the right of the
+Each tree remembers which branches you expanded. A live MCP client reads the
+folding rows a window's Browser shows in `inspect_editor` as `browser_nodes`, and
+expands or folds one with `window.set_browser_node`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). The chevron at the right of the
 Browser header folds the panel.
 With a Browser row focused, the Left and Right arrow keys fold and unfold it,
 and editor shortcuts still work for the active pane. Browsing never changes the
@@ -1022,7 +1086,12 @@ the Browser. The ribbon's **View** tab shows or hides the Browser and Net Inspec
 opens the Parts Catalog, and fits the view. The Net Inspector is also a
 collapsible card of tree rows. It has expandable named nets, their
 individual pins and a separate unconnected-pin section. Search filters nets or
-pins without changing the project. In PCB Layout the Net Inspector lists the
+pins without changing the project. The search field keeps at most 512 bytes of
+text. A live MCP client reads each window's search
+text in `inspect_editor` as `net_inspector_query` and sets it with
+`window.set_net_inspector_query`; see
+[editing through live MCP](mcp.md#editing-through-live-mcp). In PCB Layout the
+Net Inspector lists the
 board's nets alongside Properties. Each eye hides or shows that net's airwires
 in the view. See
 [hiding one net's airwires](pcb/board-ratsnest.md#hiding-one-nets-airwires). Each ribbon group's caption, such as
@@ -1268,7 +1337,11 @@ To author the default for future placements, edit the definition's reference
 offset in the Footprint Editor. **Layout → Modify → Tidy Reference Text** moves
 the selected footprints' default references that cover pads, other references
 or the board edge to the first clear side of the footprint, in one undo step;
-see [Tidy reference text](pcb/tidy-reference-text.md).
+see [Tidy reference text](pcb/tidy-reference-text.md). With two or more footprints
+selected, **Properties** offers their shared reference text settings (visibility,
+font, height, stroke width, rotation and alignment) with **Mixed** values and
+per-setting **Reset**; see
+[Edit the reference text of several footprints](pcb/bulk-reference-text.md).
 
 **Layout → Board → Setup** and **Layers → Board setup…** share a revision-bound
 Craft settings form, including on a board with no saved stackup. The first opening
@@ -1338,7 +1411,14 @@ open path with Enter. Rectangle uses two opposite corners. Both use the grid
 and nearby graphic vertices, with the current Track / line width as the physical
 stroke. Esc cancels unfinished geometry before exiting the tool.
 
-On copper, these tools create conductive linework: a rectangle outline becomes
+**Draw → Circle** takes a center and a point on the rim. **Arc** takes a center, a
+start and an end direction, and keeps the shorter sweep. Both work on **Board
+Outline** and on every other visible layer except copper, with the same grid,
+line width and Esc behavior. Drag the rim of a circle or single arc to resize it,
+drag its center handle to move it, or click its diameter or radius to type an
+exact value.
+
+On copper, lines and rectangles create conductive linework: a rectangle outline becomes
 four connected segments. It participates in connectivity, short checks, DRC and
 fabrication and uses the ordinary copper selection/editing tools. Filled copper
 zones use **Layout → Place → Zone** to draw
@@ -1352,13 +1432,14 @@ remain documentation in the native board.
 
 Select **Board Outline** when drawing the physical boundary. Its centerline
 continues to define the board edge; a closed boundary is required for fabrication.
-Board drawings also support exact circular-arc edges (such as rounded corners or
-two-arc circular cut-outs), authored through MCP or command calls. DRC measures
+Board drawings support exact circular-arc edges, such as rounded corners or
+two-arc circular cut-outs. Draw them with **Circle**, **Arc** or **Corners →
+Round**, or author them through MCP or command calls. DRC measures
 edge clearance against the circular arcs, not their chords. For containment it
 uses the same sweeps and closes quantized joins with a radial step of at most
-1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas displays and picks standalone circular arcs
-and circles along their curves. Compound paths with arcs still use straight
-chords on the canvas. Moving a curved drawing translates its arc centers.
+1 nm; points on a curved contour's boundary are outside its fill. The 2D canvas
+displays and picks arcs along their curves, in circles, single arcs and longer
+paths. Moving a curved drawing translates its arc centers.
 The 3D viewer samples curved board outlines for the substrate and clips mask
 and silkscreen to the same profile. A circle inside a larger outline leaves
 a through cutout. If a footprint contributes any outline path, even a closed

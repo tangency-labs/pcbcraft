@@ -42,12 +42,12 @@ fn set(s: &mut Session, list: Vec<Directive>) -> Result<(), CommandError> {
     s.set_schematic_directives(s.project().unwrap().id(), s.revision(), list)
 }
 
-/// Verify loose-folder and packed round trips, format `/88`, current-format detection and
+/// Verify loose-folder and packed round trips, format `/89`, current-format detection and
 /// `Session::inspect` output for a single directive.
 fn round_trip(s: &Session, directive: &Directive) {
     let snapshot = s.snapshot().unwrap();
     let documents = encode_documents(snapshot.clone()).unwrap();
-    assert_eq!(crate::persistence::document_format(&documents[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/88"));
+    assert_eq!(crate::persistence::document_format(&documents[ENTRY_POINT]).as_deref(), Some("pcbcraft-project/89"));
     let reopened = decode_documents(&documents).unwrap();
     assert!(crate::persistence::has_current_write_formats(&documents, &reopened));
     assert_eq!(reopened.schematic_directives(), std::slice::from_ref(directive));
@@ -57,7 +57,7 @@ fn round_trip(s: &Session, directive: &Directive) {
     assert_eq!(s.inspect()["project"]["schematic_directives"], json!([directive]));
 }
 
-/// Directives are undoable requests stored under project/88 without creating board rules or pairs,
+/// Directives are undoable requests stored under project/89 without creating board rules or pairs,
 /// block referenced class removal, follow net identity across rename and board creation, flag
 /// review when a target is retired, and restore prior bytes when cleared.
 #[test]
@@ -150,15 +150,15 @@ fn command_checks_authority_and_reports_registry_disagreements_after_reopen() {
 }
 
 /// Native decoding rejects null, empty, duplicate, nil-UUID, invalid-property, out-of-range,
-/// self-referencing, unknown-field, wrong-format, and omitted-in-88 `schematic_directives` records.
+/// self-referencing, unknown-field, wrong-format, and omitted-in-89 `schematic_directives` records.
 #[test]
 fn malformed_or_dangling_native_records_are_refused() {
     let (mut s, d, _) = fixture();
     set(&mut s, vec![d.clone()]).unwrap();
     let mut docs = encode_documents(s.snapshot().unwrap()).unwrap();
     let stored: Value = serde_json::from_slice(&docs[ENTRY_POINT]).unwrap();
-    assert_eq!(stored["format"], "pcbcraft-project/88");
-    for earlier in ["pcbcraft-project/68", "pcbcraft-project/79", "pcbcraft-project/86", "pcbcraft-project/87"] {
+    assert_eq!(stored["format"], "pcbcraft-project/89");
+    for earlier in ["pcbcraft-project/68", "pcbcraft-project/79", "pcbcraft-project/86", "pcbcraft-project/87", "pcbcraft-project/88"] {
         let mut wrong_format = stored.clone();
         wrong_format["format"] = json!(earlier);
         docs.insert(ENTRY_POINT.into(), serde_json::to_vec(&wrong_format).unwrap());
@@ -280,10 +280,11 @@ fn geometry_checks_count_saved_directive_bytes_against_the_document_limits() {
     assert!(matches!(&error, CommandError::InvalidParams(message) if message.contains("size limit")), "{error:?}");
 }
 
-/// Every record that selects an earlier project format stays optional in project/88: a Simulation
-/// setup, review comments, class drill limits, schematic matching groups and sizing targets all
-/// round-trip beside directives, omitted-entry byte accounting covers dependent `"comments": true`
-/// and `"simulation_setup": true` flags, and clearing directives restores the exact earlier bytes.
+/// Every record that selects an earlier project format stays optional in project/89: a Simulation
+/// setup, review comments, class drill limits, schematic matching groups, sizing targets and
+/// BOM-only parts all round-trip beside directives, omitted-entry byte accounting covers dependent
+/// `"comments": true` and `"simulation_setup": true` flags, and clearing directives restores the
+/// exact earlier bytes.
 #[test]
 fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_deltas() {
     use crate::persistence::{omitted_entry_bytes, omitted_instances_bytes, project_owns_comments, project_owns_simulation_setup};
@@ -307,7 +308,7 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
         let stripped_docs = encode_documents(Arc::new(stripped)).unwrap();
         assert_eq!(entry_bytes + registry_bytes, saved[ENTRY_POINT].len() - stripped_docs[ENTRY_POINT].len(), "{format}");
         let entry: Value = serde_json::from_slice(&saved[ENTRY_POINT]).unwrap();
-        assert_eq!(entry["format"], "pcbcraft-project/88");
+        assert_eq!(entry["format"], "pcbcraft-project/89");
         assert_eq!(entry["comments"], if comments { json!(true) } else { Value::Null });
         assert_eq!(entry["simulation_setup"], if setup { json!(true) } else { Value::Null });
         assert_eq!(project_owns_comments(&saved[ENTRY_POINT]), comments);
@@ -343,6 +344,14 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
         json!({"version":1,"target":target,"intent":{"maximum_continuous_current":{"value":"2","unit":"A"}}}),
     );
     check(&mut session, "pcbcraft-project/86", true, true);
+    edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":25_400_000}));
+    let component = session.project().unwrap().components().next().unwrap().id();
+    edit(
+        &mut session,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[{"component":component,"bom_parts":[{"value":"M3 screw","quantity":2}]}]}),
+    );
+    check(&mut session, "pcbcraft-project/88", true, true);
 }
 
 /// A topology edit (such as `schematic.cut` or `schematic.delete_wire`) whose net reconciliation

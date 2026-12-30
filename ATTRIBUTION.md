@@ -131,6 +131,18 @@ PCBcraft uses the segment intersection, spatial index and parallel offset APIs o
 
 Native copper fills use [Rayon 1.12.0](https://github.com/rayon-rs/rayon) (MIT OR Apache-2.0) to share a bounded worker pool across independent geometry calculations.
 
+## STEP length units of a read body
+
+The rule in `crates/geometry/src/kernel.rs` that finds which representation
+context a read STEP body takes its length unit from (`representation` and
+`length_units`) follows the private item index of the STEP reader in
+[SolidCraft](https://github.com/tangency-labs/solidcraft)
+(`solidcore/crates/solidcore-step/src/topology.rs`) at the pinned commit
+`dd93d97dabb9425838c3523bcd2a2a827ea37c09` (Copyright (c) 2026 SolidCraft
+contributors, MIT OR Apache-2.0), so the unit PCBcraft reports is the unit that
+reader applied. The unit factor itself comes from the reader's public
+`units::context`.
+
 ## Mouse drag navigation
 
 The optional middle-button drag zoom and right-button drag pan in
@@ -1031,7 +1043,10 @@ and `c553365a2197a689e749389a6fbf707a38df9b61` (`move.svg`, `mirror.svg`,
 `list.svg`, `configuration_table.svg`), MIT OR Apache-2.0, copyright 2026 SolidCraft
 contributors. Both projects' license texts and SolidCraft's NOTICE are retained
 beside the assets, included in About's Toolbar licenses, and copied into the web
-build's `ribbon-notices/` directory. Save, Undo and Redo remain in upstream's app bar with their existing menu glyphs. This is a bounded UI/artwork adaptation; the chrome module remains
+build's `ribbon-notices/` directory. `mirror-vertical.svg` is a derivative of
+`mirror.svg` made in this repository, its path coordinates transposed so the
+pair mirrors across a horizontal axis for Mirror Y; it keeps the same licence and
+is recorded in `provenance.json`. Save, Undo and Redo remain in upstream's app bar with their existing menu glyphs. This is a bounded UI/artwork adaptation; the chrome module remains
 replaceable by the shared Craft UI layer.
 
 SVG rendering adds `egui_extras` 0.36.2 with only its `svg` feature, using
@@ -2326,7 +2341,7 @@ SolidCraft contributors). PCBcraft implements the workflow independently
 against its own release assets and desktop shell.
 
 The Linux AppImage packager and runtime use [Backhand 0.25.5](https://github.com/wcampbell0x2a/backhand/tree/bf678c7f923799a57d972cf695daf69d8c6ddafb)
-(MIT OR Apache-2.0) for the SquashFS payload, with its LZ4 feature enabled.
+(MIT OR Apache-2.0) for the SquashFS payload, with its gzip feature enabled.
 The AppImage includes the runtime and app dependency notices in
 `usr/share/doc/pcbcraft/THIRD-PARTY-LICENSES.txt`.
 

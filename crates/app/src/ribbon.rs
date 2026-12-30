@@ -268,7 +268,13 @@ const CAPTURE: &[Group] = &[
             tool_hint_key(Action::Move, "Move", Icon::Move, "Move selected object", keymap::SCHEMATIC_MOVE),
             tool(Action::Rotate, "Rotate", Icon::Rotate, "Rotate selected object", Some(keymap::SCHEMATIC_ROTATE)),
             tool_hint_key(Action::MirrorHorizontal, "Mirror X", Icon::Mirror, "Mirror selected symbol left to right", keymap::SCHEMATIC_MIRROR_X),
-            tool_hint_key(Action::MirrorVertical, "Mirror Y", Icon::Mirror, "Mirror selected symbol top to bottom", keymap::SCHEMATIC_MIRROR_Y),
+            tool_hint_key(
+                Action::MirrorVertical,
+                "Mirror Y",
+                Icon::MirrorVertical,
+                "Mirror selected symbol top to bottom",
+                keymap::SCHEMATIC_MIRROR_Y,
+            ),
         ],
         extras: &[
             tool(Action::Delete, "Delete", Icon::Delete, "Delete selected items", Some(keymap::EDIT_DELETE)),
@@ -784,6 +790,21 @@ mod tests {
         let tool = modify.tools.iter().chain(modify.extras).find(|tool| tool.action == Action::ReplaceText).expect("Modify offers Find and Replace");
         let path = format!("{} → {} → {}", crate::RIBBON_TABS[0], modify.title, tool.label);
         assert!(crate::preferences::BROWSER_SHORTCUT_HELP.contains(&path), "{path}");
+    }
+
+    /// Mirror X and Mirror Y show distinct glyphs, so the top-to-bottom mirror is recognizable.
+    #[test]
+    fn mirror_axes_use_distinct_icons() {
+        let icon = |action: Action| {
+            CAPTURE
+                .iter()
+                .flat_map(|group| group.tools.iter().chain(group.extras))
+                .find(|tool| tool.action == action)
+                .map(|tool| tool.icon)
+                .unwrap_or_else(|| panic!("Capture offers {action:?}"))
+        };
+        assert_eq!(icon(Action::MirrorHorizontal), Icon::Mirror);
+        assert_eq!(icon(Action::MirrorVertical), Icon::MirrorVertical);
     }
 
     /// Editing and project actions have one tab owner, even when planned controls are disabled.

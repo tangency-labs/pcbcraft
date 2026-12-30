@@ -127,6 +127,15 @@ pub(crate) enum Declared {
 }
 
 impl Project {
+    /// Only a current DC declaration on the net itself can supply a trial, not a class requirement.
+    pub(crate) fn net_dc_volts(&self, net: Uuid) -> Option<f64> {
+        let voltage = self.net_registry.record(net)?.authored_intent.voltage.as_ref()?;
+        if voltage.basis != VoltageBasis::Dc || !voltage.review_reasons(self, Some(net)).is_empty() {
+            return None;
+        }
+        voltage.magnitude_volts.0.parse().ok()
+    }
+
     /// The voltage declared on an active net itself, else the one its classes agree on. A class
     /// that measures against this very net says nothing about it.
     pub(crate) fn declared_voltage(&self, net: Uuid) -> Declared {

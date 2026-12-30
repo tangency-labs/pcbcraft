@@ -893,7 +893,7 @@ fn clearing_board_net_sizing_targets_on_both_sides_steps_the_project_format_back
     }
 }
 
-/// Schematic directives need `pcbcraft-project/88` in the merged project too, beside a first
+/// Schematic directives need `pcbcraft-project/89` in the merged project too, beside a first
 /// comment from the other copy. When each copy clears a different directive, the header steps back.
 #[test]
 fn schematic_directives_select_the_merged_project_format() {
@@ -937,7 +937,7 @@ fn schematic_directives_select_the_merged_project_format() {
     for (ours, theirs) in [(&comments, &directed), (&directed, &comments)] {
         let merged = merge(&plain, ours, theirs, None).unwrap().documents;
         let entry = &parse(&merged).unwrap()[ENTRY_POINT];
-        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/88"), &json!(true)));
+        assert_eq!((&entry["format"], &entry["comments"]), (&json!("pcbcraft-project/89"), &json!(true)));
         let session = open(&merged);
         assert_eq!(session.project().unwrap().review_comments().len(), 1);
         assert_eq!(session.project().unwrap().schematic_directives(), std::slice::from_ref(&d1));

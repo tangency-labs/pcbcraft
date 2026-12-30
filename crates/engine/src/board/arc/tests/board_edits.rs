@@ -234,3 +234,26 @@ fn commands_without_arc_support_keep_their_refusal() {
     }
     assert!(UNSUPPORTED.contains("replace them with straight ones"));
 }
+
+/// A part that holds a circular track cannot take it along, but it can move without its tracks.
+/// The arc stays as drawn and its end is listed.
+#[test]
+fn a_part_that_holds_an_arc_end_moves_without_its_tracks() {
+    let mut s = routed_fixture();
+    let board = view(&s).target.board;
+    let [_, middle, _] = parts(&s);
+    let top = pad(&s, &middle, "2");
+    let arc = right_bulge(&s, top, Point { y_nm: top.y_nm + 10_000_000, ..top });
+    s.apply(SET_ARCS, &params(&s, std::slice::from_ref(&arc))).unwrap();
+    let mut request = json!({"footprint":middle,"x_nm":8_000_000,"y_nm":-4_000_000,"rotation":0,"drag_tracks":false});
+    one_step(&mut s, crate::SET_FOOTPRINT_TRANSFORM, request.clone());
+    s.apply("edit.undo", &json!({})).unwrap();
+    request["expected_revision"] = json!(s.revision());
+    let reply = s.execute(crate::SET_FOOTPRINT_TRANSFORM, &request).unwrap();
+    assert_eq!(
+        reply["detached_tracks"],
+        json!({"board":board,"count":1,"truncated":false,
+            "ends":[{"track":arc.id,"end":"start","at":top,"footprint":middle,"pad":"2"}]})
+    );
+    assert_eq!(view(&s).arc_tracks(), [arc]);
+}

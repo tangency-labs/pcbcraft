@@ -201,11 +201,11 @@ class NightlyPublicationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for platform, extensions in (("linux-x86_64", ("AppImage", "tar.gz", "deb", "rpm")),
-                                         ("windows-x64", ("zip",)), ("macos-aarch64", ("dmg",))):
+                                         ("windows-x64", ("zip",)), ("macos-universal", ("dmg",))):
                 packages = root / "packages" / f"pcbcraft-nightly-built-{platform}"
                 packages.mkdir(parents=True)
                 paths = [packages / f"pcbcraft-0.1.1-{platform}.{extension}" for extension in extensions]
-                if platform != "macos-aarch64" or notarized:
+                if platform != "macos-universal" or notarized:
                     suffix = "tar.gz" if platform == "linux-x86_64" else "zip"
                     paths.append(packages / f"pcbcraft-0.1.1-{platform}-cli.{suffix}")
                 for path in paths:
@@ -248,7 +248,7 @@ class NightlyPublicationTests(unittest.TestCase):
     def test_notarized_mac_cli_is_included_when_available(self):
         result, calls = self.publish(notarized=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(any(name.endswith("-macos-aarch64-cli.zip") for name in calls[-3]))
+        self.assertTrue(any(name.endswith("-macos-universal-cli.zip") for name in calls[-3]))
 
     def test_build_ahead_of_nightly_uploads_then_advances_tag_without_force(self):
         result, calls = self.publish()
@@ -257,7 +257,7 @@ class NightlyPublicationTests(unittest.TestCase):
         upload, move, edit = calls[-3:]
         self.assertEqual(upload[:3], ["release", "upload", "nightly"])
         self.assertTrue(any(name.endswith("-linux-x86_64.AppImage") for name in upload))
-        self.assertFalse(any("macos-aarch64-cli" in name for name in upload))
+        self.assertFalse(any("macos-universal-cli" in name for name in upload))
         for suffix in ("linux-x86_64-cli.tar.gz", "windows-x64-cli.zip"):
             self.assertTrue(any(name.endswith(suffix) for name in upload))
         self.assertEqual(move, ["api", "--method", "PATCH", "repos/tangency-labs/pcbcraft/git/refs/tags/nightly",
