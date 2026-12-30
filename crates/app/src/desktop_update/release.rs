@@ -48,7 +48,7 @@ impl Package {
             &[Self::AppImage, Self::Deb, Self::Rpm, Self::Tar]
         } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
             &[Self::Zip]
-        } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        } else if cfg!(target_os = "macos") {
             &[Self::Dmg]
         } else {
             &[]
@@ -87,7 +87,7 @@ impl Package {
             Self::Rpm => "linux-x86_64.rpm",
             Self::Tar => "linux-x86_64.tar.gz",
             Self::Zip => "windows-x64.zip",
-            Self::Dmg => "macos-aarch64.dmg",
+            Self::Dmg => "macos-universal.dmg",
         };
         format!("pcbcraft-{version}-{suffix}")
     }

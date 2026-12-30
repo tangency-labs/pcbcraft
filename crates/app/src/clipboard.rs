@@ -528,6 +528,7 @@ impl PcbApp {
             ui,
             &candidate,
             &sources,
+            &self.views.active.schematic.variant_preview,
             self.session.revision(),
             self.views.active.id(),
             &mut self.views.active.camera,

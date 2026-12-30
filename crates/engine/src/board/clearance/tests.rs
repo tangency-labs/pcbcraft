@@ -136,7 +136,7 @@ fn compare(s: &Session, clearance_nm: i64) {
         .pairs()
         .decisions
         .into_iter()
-        .filter(|d| d.clearance_violation)
+        .filter(|d| d.reportable())
         .map(|d| {
             let mut names = vec![q.objects()[d.first.unwrap()].name.clone(), q.objects()[d.second].name.clone()];
             names.sort();
