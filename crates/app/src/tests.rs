@@ -2527,6 +2527,12 @@ fn the_wire_menu_cancel_button_and_escape_both_discard_the_preview() {
         assert!(harness.query_by_label("Wire · Click corners · Enter finish · Space flip · Esc cancel").is_none());
         click_pin(&mut harness, 1, 0);
         assert_eq!(harness.state().session().inspect(), before);
+        // That click may start a new wire; W would now act as a click on it, so leave the tool.
+        for _ in 0..2 {
+            harness.key_press(Key::Escape);
+            harness.run();
+        }
+        assert!(harness.state().views.active.schematic.tool.is_none());
     }
 }
 

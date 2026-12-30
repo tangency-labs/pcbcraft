@@ -436,7 +436,7 @@ pub(super) fn zone_material(zone: &Zone) -> Result<Regions, String> {
     if zone.holes.is_empty() {
         return Regions::polygon(&zone.points.iter().map(|point| [point.x_nm, point.y_nm]).collect::<Vec<_>>()).map_err(|e| e.to_string());
     }
-    super::zones::material(&zone.points, &zone.holes)
+    super::zones::projected_material(&zone.points, &zone.holes)
 }
 
 /// Prefix a finding about one layer of a zone on several layers with that layer's name, so
@@ -537,7 +537,9 @@ fn zone_fill(
     let excluded = footprint_keepouts.iter().filter(|(_, allowed)| !allowed.contains(&zone.net)).map(|(area, _)| area);
     for keepout in view.pour_keepouts().iter().chain(excluded).filter(|area| area.layers.contains(&layer)) {
         check_cancel(canceled)?;
-        let region = super::zones::material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
+        // A saved keepout may predate the minimum area, and rounding may take a placed footprint
+        // area just under it.
+        let region = super::zones::projected_material(&keepout.points, &keepout.holes).map_err(|e| format!("{}: {e}", keepout.name))?;
         if bounds.zip(region.bounds_nm()).is_some_and(|(stock, exclusion)| near(stock, exclusion, cuts::BOUND_RESERVE_NM)) {
             cuts.push(Keepout::plane(region));
         }

@@ -70,10 +70,20 @@ equals `id` follows the [net identity](../design/net-identity.md) continuation r
 
 A wire, a shared pin of a multi-unit part or another connection can join anchors
 that carry different names, such as a +3V3 and a +5V power symbol. The net keeps
-one name in the netlist and loses the others. **Analyze → ERC** reports such a net
-once, with its names and the power symbols and labels that bring them; **Show**
-goes to the first of them. Two different power symbol names on one net are an
-error; any other pair of names is a warning.
+one primary alias in the netlist—picked by the primary alias selection rule
+`bytewise_smallest_name` (the UTF-8 bytewise smallest authored name)—and loses
+the others. When another net in the project resolves to the same primary name
+(for example, local nets on two sheets that both pick `BUS`), display naming
+qualifies each colliding net with the encoded occurrence path of the anchor that
+declares its primary name (`<path>::<primary>`, such as `Main::BUS` and
+`Main/Child::BUS`), and appends a short `~<digest>` suffix if equal paths still
+collide; see [generated names and copper labels](#generated-names-and-copper-labels).
+**Analyze → ERC** reports such a net once, showing its resolved display name
+(`net_name`, including any qualifier), the primary alias selection rule
+(`resolution`: `bytewise_smallest_name`), all conflicting names, and the power
+symbols and labels that bring them; **Show** goes to the first of them. Two
+different power symbol names on one net are an error; any other pair of names is
+a warning.
 
 Power symbols and global labels name the net on every sheet, so two different
 global names conflict wherever they meet. A local label names the net on its own
