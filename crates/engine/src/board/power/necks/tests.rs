@@ -503,6 +503,135 @@ fn diamond_land_is_unchecked_not_measured_by_its_envelope() {
     assert_eq!(report["totals"]["pads_unchecked"], 1);
 }
 
+/// Failed pad-owned copper artwork projection leaves the bare land without an analytic overlay.
+/// On a zero-zone board with an adequate route, the check must refuse with the projection error
+/// rather than passing as `ok` or emitting a bare-land `pad_entry` finding.
+#[test]
+fn failed_pad_artwork_projection_refuses_instead_of_measuring_bare_land() {
+    use crate::{
+        CommandError,
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let (mut session, net, layer) = routed(true);
+    assert!(view(&session).zones().is_empty());
+    let target = net_target(&session, net);
+    set_intent(&mut session, target.clone(), inputs("0.5", "10"));
+    let need = required(&session, layer, "0.5");
+    assert!(need < 200_000);
+    assert!(pad_min(&session, layer) >= need);
+    assert_eq!(row(&necks(&mut session), net)["status"], "ok");
+
+    let first = view(&session).footprints().next().unwrap();
+    let footprint = first.id.clone();
+    let pad_number = routed_pad(&session).number;
+    assert!(first.pads.iter().any(|pad| pad.number == pad_number && pad.net_membership.is_some()));
+
+    let mut snapshot = session.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = physical.footprints()[0].key().unwrap();
+    let mut definition = physical.definitions[&key].as_ref().clone();
+    definition.revision += 1;
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: pad_number.clone() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle { min: Point { x_nm: 0, y_nm: 5_000_000 }, max: Point { x_nm: 500_000, y_nm: 5_500_000 } },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    physical.footprints[0].definition_revision = definition.revision;
+    physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+    session.open_snapshot(snapshot);
+
+    let placed = view(&session).footprint(&footprint).unwrap();
+    let expected = placed.pad_copper_error.unwrap();
+    assert!(expected.contains(&format!("pad {pad_number}: the artwork and pad land must form one connected copper region")), "{expected}");
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    let error = session.execute(CURRENT_NECKS, &json!({})).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(ref reason) if reason == &expected), "{error}");
+    assert_eq!(session.revision(), revision);
+    assert!(Arc::ptr_eq(&before, &session.snapshot().unwrap()));
+
+    // Even when the net requires wider copper than the bare land, the failed projection
+    // must still refuse rather than inventing a bare-land `pad_entry` finding.
+    let narrowest = pad_min(&session, layer);
+    let capacity = ipc2221_capacity_a(narrowest * 2, 35_000, 10., CopperClass::Outer);
+    let high_current = format!("{}", capacity.ceil() as i64);
+    assert!(required(&session, layer, &high_current) > narrowest);
+    set_intent(&mut session, target, inputs(&high_current, "10"));
+    let error = session.execute(CURRENT_NECKS, &json!({})).unwrap_err();
+    assert!(matches!(error, CommandError::Unavailable(ref reason) if reason == &expected), "{error}");
+}
+
+/// Successfully projected pad-owned copper artwork attaches analytic material and counts as
+/// `pads_unchecked`, never passing as `ok` or emitting a bare-land `pad_entry` finding.
+#[test]
+fn projected_pad_artwork_is_unchecked_not_measured_as_bare_land() {
+    use crate::{
+        board::{
+            definition::USER_ARTWORK_FORMAT,
+            user_artwork::{Artwork, CopperOwner, LayerRef, LocalSide},
+        },
+        library_graphics::{Fill, Geometry, Graphic},
+    };
+    let (mut session, net, layer) = routed(true);
+    let target = net_target(&session, net);
+    set_intent(&mut session, target.clone(), inputs("0.5", "10"));
+    let first = view(&session).footprints().next().unwrap();
+    let footprint = first.id.clone();
+    let pad_number = routed_pad(&session).number;
+
+    let mut snapshot = session.snapshot().unwrap();
+    let physical = Arc::make_mut(&mut Arc::make_mut(&mut snapshot).board);
+    let key = physical.footprints()[0].key().unwrap();
+    let mut definition = physical.definitions[&key].as_ref().clone();
+    let pad_center = definition.pads.iter().find(|pad| pad.number == pad_number).unwrap().center;
+    definition.revision += 1;
+    definition.format = USER_ARTWORK_FORMAT.into();
+    definition.layer_artwork.push(Artwork::Shape {
+        layer: LayerRef::Copper { side: LocalSide::Mounting, owner: CopperOwner::Pad { number: pad_number.clone() } },
+        shape: Graphic {
+            geometry: Geometry::Rectangle {
+                min: Point { x_nm: pad_center.x_nm - 100_000, y_nm: pad_center.y_nm },
+                max: Point { x_nm: pad_center.x_nm + 100_000, y_nm: pad_center.y_nm + 1_000_000 },
+            },
+            stroke_nm: 0,
+            fill: Fill::Solid,
+        },
+    });
+    physical.footprints[0].definition_revision = definition.revision;
+    physical.definitions.insert((key.0, key.1, definition.revision), Arc::new(definition));
+    session.open_snapshot(snapshot);
+
+    let placed = view(&session).footprint(&footprint).unwrap();
+    assert_eq!(placed.pad_copper_error, None);
+    let land = placed.pads.iter().find(|pad| pad.number == pad_number).unwrap().copper_land_on(layer).unwrap();
+    assert!(land.analytic_material().is_some());
+
+    let report = necks(&mut session);
+    let affected = row(&report, net);
+    assert_eq!(affected["status"], "pads_unchecked");
+    assert_eq!(affected["pads_checked"], 0);
+    assert_eq!(affected["pads_unchecked"], 1);
+    assert_eq!(affected["segments_checked"], 1);
+    assert_eq!(report["findings"], json!([]));
+
+    let narrowest = pad_min(&session, layer);
+    let capacity = ipc2221_capacity_a(narrowest * 2, 35_000, 10., CopperClass::Outer);
+    let high_current = format!("{}", capacity.ceil() as i64);
+    assert!(required(&session, layer, &high_current) > narrowest);
+    set_intent(&mut session, target, inputs(&high_current, "10"));
+    let report = necks(&mut session);
+    assert_eq!(row(&report, net)["pad_entries"], 0);
+    assert_eq!(report["totals"]["pads_unchecked"], 1);
+}
+
 #[test]
 fn legacy_marker_on_an_adequate_route_is_unchecked_not_conductive() {
     let mut session = crate::board::ratsnest::tests::legacy_marker_fixture();

@@ -740,9 +740,10 @@ and its location. Version 2 also lists `via_transitions` with `actual_vias`
 and `required_vias` per parallel group and emits `via_count` for shortfalls
 at the thin plating assumption. Conflicting class targets, incomplete intent,
 split nets, missing board copper, unavailable zone fill, unsupported via checks
-and unknown copper thickness are reported, not passes. Ambiguous routes and
-unsupported pad shapes or artwork count as unchecked. A zone can be checked by
-net ID without a routed pad or via. The command takes only
+and unknown copper thickness are reported, not passes. Ambiguous routes,
+unsupported pad shapes and projected pad artwork count as unchecked; failed pad
+artwork projection refuses the check. A zone can be checked by net ID without a
+routed pad or via. The command takes only
 an optional `board`, is read-only, and keeps its report with `inspect: false`.
 See
 [Current necks](pcb/track-capacity.md#current-necks).

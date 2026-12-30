@@ -85,11 +85,12 @@ connectivity and pour measurements, even if a new fill finishes during the scan:
   `pad_min_dimension_nm`) and `required_width_nm`. This compares the land only;
   it does not model the track-to-pad junction. The dimension is the smaller
   of the unrotated width and height for rectangles, rounded rectangles, circles
-  and ovals without added copper artwork. Other shapes and artwork are not
-  measured from their envelopes. A pad with any entered land of unsupported
-  shape or without a usable requirement counts once in `pads_unchecked` rather
-  than `pads_checked`. Center-only legacy markers also count as unchecked by
-  logical net membership, without connecting copper.
+  and ovals without added copper artwork. Complex lands and successfully
+  projected pad artwork are not measured from their envelopes and count once
+  in `pads_unchecked` rather than `pads_checked`, as do entered lands without a
+  usable requirement. If pad artwork cannot be projected, the check refuses
+  with that error instead of measuring the bare land. Center-only legacy markers
+  also count as unchecked by logical net membership, without connecting copper.
 - A filled pour island of a scanned net whose connecting throat (or whole
   island) is narrower than its layer's requirement is a `pour_neck` finding
   carrying the zone identifier, `actual_width_nm`, `required_width_nm`, layer
@@ -182,7 +183,7 @@ rest, with totals and omitted counts as in the capacity report.
 
 The command is read-only, returns the same result headless and live, keeps
 its report when MCP suppresses ordinary project inspection, and refuses boards
-with teardrops like the capacity check.
+with teardrops or invalid pad copper/net-tie geometry.
 
 ## Using your own IPC-2152 chart
 
