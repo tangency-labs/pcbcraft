@@ -248,7 +248,6 @@ impl Selection {
     /// label, power pin or pin of another net, or along another net's wire.
     pub(super) fn reposed(&self, project: &Project, repose: Repose, revision: u64, landing: crate::wire::Landing) -> Result<Project, CommandError> {
         let map = |point: Point| repose.point(point);
-        self.check_labels_on_pins(project, |at| Ok(map(at)? != at), repose.verb())?;
         let mut poses = Vec::new();
         for (index, symbol) in project.symbols().iter().enumerate() {
             if self.symbols.contains(&symbol.id()) {
@@ -336,6 +335,7 @@ impl Selection {
         }
         // Unselected wires that follow the transformed pins keep the fixed labels they passed.
         let next = next.kept_anchor_routes_except(project, &self.wires)?;
+        self.check_labels_on_pins(project, &next, repose.verb())?;
         self.check_selected_label_contacts(project, &next, self.selected_ports(project), repose.verb())?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the transformed symbols, so their pins land against the original sheet.
