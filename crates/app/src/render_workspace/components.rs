@@ -68,6 +68,44 @@ fn local_mesh(
     Some(Arc::new(local))
 }
 
+/// Models taken from `jobs` ahead of the one being awaited. Taking a model starts its import,
+/// so the depth bounds the imports in flight. Models still come out in placement order.
+#[cfg(any(target_arch = "wasm32", test))]
+struct Ahead<I: Iterator> {
+    jobs: I,
+    taken: std::collections::VecDeque<I::Item>,
+    depth: usize,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl<I: Iterator> Ahead<I> {
+    /// Keep `imports` models in flight, the awaited one included: two when it is absent or
+    /// zero, and at most eight.
+    fn new(jobs: I, imports: Option<u32>) -> Self {
+        let depth = imports.filter(|&limit| limit > 0).map_or(2, |limit| limit.min(8) as usize);
+        Self { jobs, taken: std::collections::VecDeque::new(), depth }
+    }
+
+    /// The next model in placement order, started earlier or taken now.
+    fn next(&mut self) -> Option<I::Item> {
+        self.taken.pop_front().or_else(|| self.jobs.next())
+    }
+
+    /// Start the models that follow the one about to be awaited, up to the depth. The count
+    /// covers every following model, whether or not it needs an import.
+    fn fill(&mut self) {
+        while self.taken.len() + 1 < self.depth {
+            let Some(job) = self.jobs.next() else { break };
+            self.taken.push_back(job);
+        }
+    }
+
+    /// The models already started and not yet consumed, for the caller to wait out.
+    fn started(self) -> std::collections::VecDeque<I::Item> {
+        self.taken
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 mod browser;
 
@@ -454,4 +492,37 @@ fn kicad_back_connector_pins_follow_the_drill_row() {
     }
     let body = transform(Vec3::new(-0.5, 1., 1.));
     assert!((body.x - 9.).abs() < 1e-8 && (body.z + 2.6).abs() < 1e-8);
+}
+
+/// The look-ahead starts as many models as the import limit allows, keeps placement order and
+/// hands back what it started so nothing is left running.
+#[test]
+fn look_ahead_starts_models_up_to_the_import_limit_in_placement_order() {
+    use std::cell::Cell;
+    let run = |imports: Option<u32>| {
+        let pulled = Cell::new(0);
+        let mut ahead = Ahead::new((0..12).inspect(|_| pulled.set(pulled.get() + 1)), imports);
+        let mut order = Vec::new();
+        let mut in_flight = Vec::new();
+        for _ in 0..3 {
+            order.extend(ahead.next());
+            ahead.fill();
+            in_flight.push(pulled.get() - order.len() + 1);
+        }
+        order.extend(ahead.started());
+        (in_flight, order, pulled.get())
+    };
+    // Two unless told otherwise: the awaited model and the next one, as before.
+    for imports in [None, Some(0), Some(2)] {
+        assert_eq!(run(imports), (vec![2, 2, 2], vec![0, 1, 2, 3], 4), "{imports:?}");
+    }
+    assert_eq!(run(Some(1)), (vec![1, 1, 1], vec![0, 1, 2], 3));
+    assert_eq!(run(Some(4)), (vec![4, 4, 4], vec![0, 1, 2, 3, 4, 5], 6));
+    assert_eq!(run(Some(8)), (vec![8, 8, 8], (0..10).collect(), 10));
+    assert_eq!(run(Some(99)).0, vec![8, 8, 8]);
+    // The look-ahead stops at the last model.
+    let mut short = Ahead::new(0..3, Some(8));
+    assert_eq!(short.next(), Some(0));
+    short.fill();
+    assert_eq!(short.started(), [1, 2]);
 }

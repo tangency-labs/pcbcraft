@@ -14,6 +14,7 @@ runs:
   using: composite
   steps:
     - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      if: env.PCBCRAFT_PERSISTENT_CARGO_HOME == ''
       with:
         python-version: '3.12'
     - id: config
@@ -35,6 +36,7 @@ runs:
         restore-keys: pcbcraft-cargo-sources-v2-
         enableCrossOsArchive: true
     - name: Restore Cargo sources outside the checkout
+      if: env.PCBCRAFT_PERSISTENT_CARGO_HOME == ''
       shell: bash
       run: python -B scripts/ci/cargo_source_snapshot.py restore
     - name: Fetch locked Cargo sources for all targets

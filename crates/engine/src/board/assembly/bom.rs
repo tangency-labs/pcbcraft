@@ -39,7 +39,7 @@ const VARIANT: Param = Param {
 pub(crate) const BOM_COMMAND: Command = Command {
     id: BOM,
     title: "List BOM",
-    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Grouped: fitted parts with equal cells share a row with their references and quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Refused when the selected rows contain duplicate references. Returns the column headers, rows of cell text, designator-prefix categories with counts and numeric subtotals, and grand totals without editing.",
+    summary: "List the project BOM. It is read from the schematic; no board is needed. Per part (default): one row per physical part not excluded from the BOM or the board, in natural reference order, with Value, Footprint (the package choice), Manufacturer, MPN, Datasheet, Description, Tolerance (only when a part states pcbcraft:tolerance), a column per custom field, DNP, Component ID and Quantity. Each BOM-only part attached to a component (bom_parts of part.set_fields) has its own row with its quantity under the component's reference, even when the component is excluded from the BOM or the board; it follows the component's fitted state. A BOM Only (attachment) column before Datasheet marks these rows Yes; it is present only with attached parts or a custom field named BOM Only. Grouped: fitted parts with equal cells share a row with their references and summed quantity. A variant's fitted choices replace Base do-not-populate, and its field overrides and substituted parts replace the Base cells of those parts; a variant with substituted parts adds Substitution (mapping-compatible) and Electrical suitability (not verified) columns before DNP. Refused when the selected rows contain duplicate references. Returns the column headers, rows of cell text, designator-prefix categories with counts and numeric subtotals, and grand totals without editing.",
     params: &[GROUPED, VARIANT],
 };
 
@@ -199,11 +199,25 @@ fn reference_prefix(reference: &str) -> Option<String> {
     (len > 0).then(|| trimmed[..len].to_ascii_uppercase())
 }
 
+/// A grouped BOM-only row escapes single owners that contain a comma or start with a backslash,
+/// independent of quantity.
+fn single_owner(references: &str, grouped: bool, bom_only: bool) -> Option<&str> {
+    if !grouped || !bom_only {
+        return None;
+    }
+    let owner = references.strip_prefix('\\')?;
+    (owner.contains(',') || owner.starts_with('\\')).then_some(owner)
+}
+
 /// Category key of a BOM row's Reference/References cell. A grouped row belongs to a prefix
 /// category only when every reference in it shares that prefix; otherwise it goes to `Other`.
-fn row_category(references: &str, quantity: usize) -> CategoryKey {
-    // Tables::grouped isolates references containing commas. Only multi-part rows use commas as separators.
-    if quantity == 1 {
+fn row_category(references: &str, quantity: usize, grouped: bool, bom_only: bool) -> CategoryKey {
+    if let Some(owner) = single_owner(references, grouped, bom_only) {
+        return reference_prefix(owner).map_or(CategoryKey::Other, CategoryKey::Prefix);
+    }
+    // Per-part rows always carry one component's reference, even when a BOM-only part has quantity > 1.
+    // Tables::grouped isolates references containing commas.
+    if !grouped || quantity == 1 {
         return reference_prefix(references).map_or(CategoryKey::Other, CategoryKey::Prefix);
     }
     let mut shared: Option<String> = None;
@@ -319,11 +333,14 @@ impl BomView {
     /// for every numeric custom field column, without altering `grid.header` or `grid.rows`.
     fn from_grid(revision: u64, grouped: bool, variant: Value, grid: Grid, contents: Vec<super::Contents>) -> Self {
         let quantity_col = grid.header.len().saturating_sub(1);
+        let bom_only =
+            grid.header.iter().zip(&contents).position(|(name, kind)| name == super::BOM_ONLY_HEADER && matches!(kind, super::Contents::Generated));
         let mut by_key: BTreeMap<CategoryKey, Vec<usize>> = BTreeMap::new();
         let mut total_quantity = 0usize;
         for (index, row) in grid.rows.iter().enumerate() {
             let quantity = row.get(quantity_col).and_then(|q| q.parse::<usize>().ok()).unwrap_or(0);
-            let key = row_category(row.first().map_or("", String::as_str), quantity);
+            let attached = bom_only.and_then(|column| row.get(column)).is_some_and(|mark| mark == super::BOM_ONLY_VALUE);
+            let key = row_category(row.first().map_or("", String::as_str), quantity, grouped, attached);
             by_key.entry(key).or_default().push(index);
             total_quantity += quantity;
         }

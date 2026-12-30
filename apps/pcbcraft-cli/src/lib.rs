@@ -31,7 +31,7 @@ use pcbcraft_engine::{
     schematic::Point,
 };
 use pcbcraft_mcp::{
-    Backend, Failure, Headless, LocalVersions, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
+    Backend, Failure, Headless, ImportKicad, LocalVersions, ProjectVersions, ReadCopy, Save, SaveAs, SavedProject, Server,
     live::{Remote, TOKEN_ENV, check_reply_size},
     timing::{TimingSink, format_summary, summarize_file},
 };
@@ -64,8 +64,9 @@ const USAGE: &str = "Usage: pcbcraft-cli mcp [--read-only] [--project FILE_OR_FO
                         project's Git versions with file.versions and file.restore_version,
                         list the versions earlier desktop saves replaced with file.local_versions
                         and write one as a separate project with file.restore_local_version,
-                        and compare a saved copy against the board or its accepted design with
-                        file.compare_board or file.compare_design.
+                        compare a saved copy against the board or its accepted design with
+                        file.compare_board or file.compare_design, and import a KiCad project,
+                        root schematic or standalone board from disk with file.import_kicad.
                         --recovery enables local recovery commands in an empty session.
                         --connect reads the editor's credential from
                         --token-file, or else from PCBCRAFT_CONTROL_TOKEN.
@@ -1192,8 +1193,8 @@ fn print_comparison(report: Result<Value, String>, success: &str) -> ExitCode {
 /// whose `file.save` writes back to the opened project through [`save_in_place`]. `file.versions`
 /// and `file.restore_version` read the repository of the opened project, `file.local_versions` and
 /// `file.restore_local_version` read its local history, `file.compare_board` reads prepared copies,
-/// and `file.compare_design` reads saved addresses. Read-only sessions refuse these commands as out
-/// of scope.
+/// and `file.compare_design` reads saved addresses. `file.import_kicad` reads KiCad files through
+/// [`read_kicad`]. Read-only sessions refuse these commands as out of scope.
 fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) -> Headless {
     let source_folder = source.and_then(project_folder);
     let (project, mut saved, original) = match opened {
@@ -1213,6 +1214,24 @@ fn headless(scope: SessionScope, source: Option<&Path>, opened: Option<Opened>) 
             pcbcraft_storage::preview_saved(path)
                 .map_err(|error| Failure::new(ErrorCode::Unavailable, format!("could not open {}: {error}", path.display())))
         }))
+        .with_import_kicad(ImportKicad::new(read_kicad))
+}
+
+/// Read and convert KiCad files for `file.import_kicad` with the importer `import-kicad` and
+/// the desktop use, and the same model linking as `import-kicad` without `--models`. Nothing is
+/// written or locked. A design the importer refuses keeps the importer's own code, such as
+/// `invalid_params` or `cap_exceeded`; any other failure, such as an input, companion or board
+/// that is missing or may not be read, is `unavailable`. The message is the importer's, which
+/// names the file.
+fn read_kicad(source: &Path, board: Option<&Path>) -> Result<pcbcraft_engine::kicad_import::Imported, Failure> {
+    use pcbcraft_storage::kicad::{ImportStage, ModelOptions, import_with_progress};
+    let mut refused = None;
+    import_with_progress(source, board, None, Some(&ModelOptions::default()), &mut |stage| {
+        if let ImportStage::Refused { code, .. } = stage {
+            refused = Some(code);
+        }
+    })
+    .map_err(|message| Failure::new(refused.unwrap_or(ErrorCode::Unavailable), message))
 }
 
 /// Read the Git versions of the project opened from `source` for `file.versions` and

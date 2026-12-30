@@ -322,9 +322,11 @@
   [Force vectors](../pcb/board-ratsnest.md#force-vectors).
 - `pcb.analyze_track_capacity` checks every routed track of one addressed net, straight or arc,
   against a requested current and allowed temperature rise with the published IPC-2221
-  relationship. Vias, pads and zones are named as not checked, unknown copper thickness stays
-  unknown, and the read-only report is identical headless and live; see
-  [Track current capacity](../pcb/track-capacity.md).
+  relationship by default, or with an IPC-2152 chart the caller supplies in the request; no chart
+  data is bundled. Vias, pads and zones are named as not checked, unknown copper thickness stays
+  unknown, and the read-only report is identical headless and live for requests within live MCP's
+  64 KiB first-frame limit (larger charts run headless on a saved copy rather than splitting the
+  chart); see [Track current capacity](../pcb/track-capacity.md).
 - `pcb.inspect_region` lists the footprints, pads, tracks, arcs, vias and zones of one board that
   meet a rectangle, optionally on one copper layer, in pages bounded by records and bytes whose
   continuations are tied to one revision; see
@@ -394,6 +396,10 @@
   autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
+- `pcb.export_idf` writes the board as IDF 3.0 board and library files for mechanical tools: outline,
+  cutouts, drilled holes, keepouts and placements with side and rotation, and each part's courtyard
+  outline with its recorded height. Parts without a height are listed, not given one. Importing IDF
+  and a GUI entry are not available yet. See [IDF export](../formats/idf-export.md).
 - **File → Export EasyEDA Pro Board…** and `pcb.export_easyeda_pro` write the board as an EasyEDA Pro `.epru` row database: outline,
   top-side footprints with pad nets, tracks and vias; content it cannot write is listed in its
   findings, and footprints or pads it cannot express exactly refuse the export. See

@@ -39,6 +39,13 @@ pub const SCHEMATIC_MIN_GRID_SPACING: f32 = 5.0;
 /// Space around the contents when fitting the schematic to its viewport.
 pub const SCHEMATIC_FIT_MARGIN: f32 = 28.0;
 pub const SCHEMATIC_SYMBOL_STROKE: f32 = 1.6;
+/// Opacity of a Do not populate symbol's body, pins and fields over the paper, applied to the
+/// themed ink so the dimming matches in dark and light themes and its text stays readable.
+pub const SCHEMATIC_DNP_OPACITY: f32 = 0.5;
+/// Width of the thin cross drawn over a Do not populate symbol's body, in logical points.
+pub const SCHEMATIC_DNP_CROSS_STROKE: f32 = 1.0;
+/// Size of the `DNP` tag after a Do not populate symbol's reference, relative to that reference.
+pub const SCHEMATIC_DNP_TAG_SCALE: f32 = 0.8;
 /// PCBcraft Next's minimum catalog extent, in schematic grid units, and maximum scale.
 pub const SCHEMATIC_PREVIEW_EXTENT: egui::Vec2 = egui::vec2(10.0, 64.0 / SCHEMATIC_GRID_SPACING);
 pub const SCHEMATIC_PREVIEW_MAX_STEP: f32 = 1.4 * SCHEMATIC_GRID_SPACING;
