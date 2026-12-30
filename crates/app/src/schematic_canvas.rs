@@ -1513,7 +1513,7 @@ pub(crate) fn show(
         && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_GRAB)
         && let Some(pointer) = response.hover_pos()
     {
-        if selected.len() > 1 {
+        if selected.len() > 1 || grabs_alone(selected, filters) {
             return Some(Click::MoveItems { items: selected.clone(), origin: camera.snap(pointer, rect), pickup: true, disconnect: false });
         }
         if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_some() {
@@ -1539,7 +1539,11 @@ pub(crate) fn show(
             }
         }
         if filters.symbols && fields::at(ui, project, camera, rect, pointer, sources).is_none() {
-            return grab_symbol(project, camera, rect, pointer, true, selected);
+            // Off every symbol, the selected one comes to the pointer, as M brings it.
+            return grab_symbol(project, camera, rect, pointer, true, selected).or_else(|| {
+                let symbol = project.symbols().iter().find(|symbol| selected.single_symbol() == Some(symbol.id().as_str()))?;
+                Some(Click::Grab(symbol.clone(), Vec2::ZERO, true))
+            });
         }
     }
     if tool.is_none()
@@ -1725,6 +1729,16 @@ fn join_row(ui: &mut Ui, painter: &Painter, rect: Rect, camera: &Camera, join: w
         wires::paint_join_preview(painter, rect, camera, &join);
     }
     response.clicked().then_some(Click::JoinWires(join))
+}
+
+/// Whether G picks up this lone selection as a group of one: a text note, a drawing, a bus or a
+/// bus entry whose kind the selection filters allow. As for a group and for M on a lone drawing
+/// or bus, it goes before a wire handle or symbol under the pointer. A sheet pin there takes the
+/// key earlier, in `hierarchy::input`. A symbol and a wire have their own grab.
+fn grabs_alone(selected: &Selection, filters: crate::selection_filters::Filters) -> bool {
+    (filters.text && selected.single_text().is_some())
+        || (filters.graphics && selected.single_graphic().is_some())
+        || (filters.wires && (selected.single_bus().is_some() || selected.single_bus_entry().is_some()))
 }
 
 /// The wire start a plain primary click at `pointer` offers with no tool active, with its sheet
