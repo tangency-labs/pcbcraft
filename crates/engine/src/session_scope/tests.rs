@@ -187,6 +187,7 @@ fn catalog_reads_succeed_and_authoring_commands_are_refused() {
                     "constraints":{"holes":{"min_finished_plated_hole_nm":200_000}}}})
             }
             crate::rule_set::EXPORT => json!({"board":board,"name":"Review rules"}),
+            crate::rule_set::EXPORT_TEMPLATE => json!({"board":board}),
             crate::rule_set::PREVIEW => {
                 let document = control.execute(crate::rule_set::EXPORT, &json!({})).unwrap()["rule_set"].clone();
                 json!({"board":board,"document":document})

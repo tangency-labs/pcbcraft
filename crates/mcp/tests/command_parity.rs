@@ -791,6 +791,7 @@ fn rule_set_cases(coverage: &mut Coverage) {
         &s,
         &[
             ("rules.export_set", Payload("rule_set"), json!({"board":board})),
+            ("rules.export_template", Payload("template"), json!({"board":board})),
             ("rules.preview_set_import", Payload("rows"), request),
             ("rules.import_set", Edit, import),
             ("rules.diff", Payload("entries"), diff_request),

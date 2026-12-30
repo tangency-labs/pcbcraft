@@ -36514,6 +36514,19 @@
         "type": "object"
       }
     },
+    "rules.export_template": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "board": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      }
+    },
     "rules.import_set": {
       "params": {
         "additionalProperties": false,

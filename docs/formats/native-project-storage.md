@@ -733,7 +733,9 @@ rule record. Earlier historical headers reject rules.
 See [board-rules.md](../pcb/board-rules.md) for validation, resolution and reset behavior.
 To reuse board limits, net classes and scoped rules without copying the fabrication profile,
 export a [rule set](rule-sets.md). Its [JSON Schema](../schemas/rule-set.schema.json) is
-versioned independently of the saved board format.
+versioned independently of the saved board format. For rules without object names or IDs,
+export a [template](rule-sets.md#templates-without-object-names) using the separate
+[template schema](../schemas/rule-template-v1.schema.json).
 
 Board format `pcbcraft-board/21` adds a `pcbcraft-origin/1` placement origin with a
 stable UUID and one anchor: `board_zero`, `outline_lower_left`, or a `point` with

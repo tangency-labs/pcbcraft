@@ -7241,6 +7241,12 @@ evaluates one width or gap trial; returns one status, the method block, the cove
         ],
     },
     Command {
+        id: rule_set::EXPORT_TEMPLATE,
+        title: "Export Rule Template",
+        summary: "Export a rule template without object names or IDs. Returns pcbcraft-rule-template/1 with local slots for board, class and net references. Edits nothing.",
+        params: &[BOARD],
+    },
+    Command {
         id: rule_set::PREVIEW,
         title: "Preview Rule Set Import",
         summary: "Compare a rule set with a board and its project without editing. Returns what each ID in the document maps to, every added, changed, removed or kept value, the references without a match, and the acceptance digest rules.import_set needs.",
@@ -10889,6 +10895,7 @@ impl Session {
             board::matching_groups::report::REPORT
             // A rule set belongs to one board as well.
             | rule_set::EXPORT
+            | rule_set::EXPORT_TEMPLATE
             | rule_set::PREVIEW
             | rule_set::IMPORT => self.project.as_ref().is_some_and(|p| p.board_target().is_some()),
             INITIALIZE_BOARD_SETUP => self.project.as_ref().is_some_and(|p| p.board.setup.is_none()),
@@ -11586,6 +11593,10 @@ impl Session {
         if id == rule_set::EXPORT {
             self.validate_project_command(id, params)?;
             return self.export_rule_set(params);
+        }
+        if id == rule_set::EXPORT_TEMPLATE {
+            self.validate_project_command(id, params)?;
+            return self.export_rule_template(params);
         }
         if id == rule_set::PREVIEW {
             self.validate_project_command(id, params)?;
@@ -12690,6 +12701,7 @@ impl Session {
                 | board::matching_groups::INSPECT
                 | board::matching_groups::report::REPORT
                 | rule_set::EXPORT
+                | rule_set::EXPORT_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
                     if self.project.is_some() =>
@@ -12730,6 +12742,7 @@ impl Session {
                 | design_rules::INSPECT
                 | design_rules::KINDS
                 | rule_set::EXPORT
+                | rule_set::EXPORT_TEMPLATE
                 | rule_set::PREVIEW
                 | rule_set::IMPORT
                 | net_classes::RESOLVE
@@ -13213,6 +13226,9 @@ impl Session {
             }
             rule_set::EXPORT => {
                 self.export_rule_set(params)?;
+            }
+            rule_set::EXPORT_TEMPLATE => {
+                self.export_rule_template(params)?;
             }
             rule_set::PREVIEW => {
                 self.preview_rule_set(params)?;

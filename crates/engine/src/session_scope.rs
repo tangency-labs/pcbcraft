@@ -168,6 +168,7 @@ pub fn is_read_command(id: &str) -> bool {
             | design_rules::INSPECT
             | design_rules::KINDS
             | crate::rule_set::EXPORT
+            | crate::rule_set::EXPORT_TEMPLATE
             | crate::rule_set::PREVIEW
             | crate::rule_set::DIFF
             | net_classes::RESOLVE

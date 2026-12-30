@@ -892,7 +892,9 @@ using or changing the board's rules; see
 `rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
 document. `rules.preview_set_import` compares such a document with the open project,
 `rules.import_set` applies it in one undo step, and `rules.diff` compares two documents directly
-without opening a project; see [Rule sets](formats/rule-sets.md).
+without opening a project; see [Rule sets](formats/rule-sets.md). To share rules without object
+names or IDs, use `rules.export_template` and save its [template](formats/rule-sets.md#templates-without-object-names)
+object instead. Its slots are not bound to a project, so it cannot be imported as a rule set.
 
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
