@@ -85,7 +85,18 @@ pub fn pane(
         content.set_clip_rect(ui.clip_rect().intersect(body_inner));
         content.spacing_mut().item_spacing = vec2(t.space_8, t.space_8);
         content.spacing_mut().scroll = egui::style::ScrollStyle::solid();
-        body(&mut content);
+        // A short split pane can leave less height than the selection controls plus the
+        // change/refusal viewport; let the whole middle region scroll while header and footer
+        // remain fixed, matching `crate::pcb_update`.
+        egui::ScrollArea::vertical()
+            .id_salt("library_adoption_body_scroll")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .max_height(body_inner.height())
+            .auto_shrink([false, false])
+            .show(&mut content, |ui| {
+                crate::workspace::describe_scroll_viewport(ui);
+                body(ui);
+            });
     }
 
     if has_footer && footer_rect.is_positive() {

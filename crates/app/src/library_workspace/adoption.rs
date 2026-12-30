@@ -242,6 +242,11 @@ impl Review {
         self.selected = self.candidates.iter().map(|row| row.id.clone()).collect();
     }
 
+    #[cfg(test)]
+    pub(super) fn refusal_for_test(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
     /// Take a ready result only while the pane and its command are still eligible.
     fn poll(&mut self, app: &mut PcbApp, ctx: &egui::Context) {
         let Some((kind, pending)) = &mut self.pending else { return };
