@@ -467,7 +467,14 @@ fn adoption_preview_shows_the_exact_changes_before_apply() {
     click(&mut h, &label);
     click(&mut h, "Preview selected updates");
     wait_for_adoption_ui(&mut h, "Review selected updates");
-    h.get_by_label(&format!("name: {name} → GUI renamed symbol"));
+    h.get_by_label("Field");
+    h.get_by_label("Before");
+    h.get_by_label("After");
+    let field_rect = h.get_by_label("name").rect();
+    let before_rect = h.get_by_label(&name).rect();
+    let after_rect = h.get_by_label("GUI renamed symbol").rect();
+    assert!((field_rect.top() - before_rect.top()).abs() < 2.0 && (before_rect.top() - after_rect.top()).abs() < 2.0);
+    assert!(field_rect.right() < before_rect.left() && before_rect.right() < after_rect.left());
     h.get_by_label("Drawing changed; pins and connection points stay the same.");
     assert!(!h.get_by_label("Apply reviewed updates").accesskit_node().is_disabled());
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
@@ -492,7 +499,11 @@ fn adoption_review_names_the_package_of_a_changed_model() {
     );
     h.run();
     h.get_by_label("U1: demo/part r1 → r2");
-    h.get_by_label("3D model, package qfn48: none → demo/qfn48 r1");
+    let field = h.get_by_label("3D model, package qfn48").rect();
+    let before = h.get_by_label("none").rect();
+    let after = h.get_by_label("demo/qfn48 r1").rect();
+    assert!((field.top() - before.top()).abs() < 2.0 && (before.top() - after.top()).abs() < 2.0);
+    assert!(field.right() < before.left() && before.right() < after.left());
 }
 
 /// A source with no newer revision gives an explicit empty state and no reviewable rows.
@@ -2311,9 +2322,9 @@ fn adoption_review_virtualizes_large_candidate_and_change_lists() {
     assert!(crate::tests::fully_visible(&h, "Apply reviewed updates"), "Apply reviewed updates must remain inside the viewport");
 }
 
-/// Paginated change rows with long wrapped notes scroll inside a bounded viewport on a standard
-/// desktop window so Apply reviewed updates and Undo adoption stay inside the pane clip rect and
-/// remain directly clickable by pointer.
+/// Paginated change rows with long wrapped notes scroll inside a bounded viewport at 1280 × 800
+/// so Back/Reload stay fixed in the header, Apply/Undo stay fixed in the footer, content has
+/// consistent margins, and field changes align in Field / Before / After columns under the note.
 #[test]
 fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
     use pcbcraft_engine::{
@@ -2325,7 +2336,7 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
     };
 
     let mut h = fixture(1280.);
-    h.set_size(egui::vec2(1280., 900.));
+    h.set_size(egui::vec2(1280., 800.));
     let manifest = new_library("review-scroll", "Review scroll", "MIT OR Apache-2.0").unwrap();
     let first = prepare(Arc::new(Draft::new(DraftKind::Symbol).unwrap()), &manifest, 0, None, false).unwrap();
     let mut documents = first.documents().clone();
@@ -2372,7 +2383,7 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
                 _ => None,
             })
             .expect("adoption pane background paints with the pane clip rect");
-        assert!(clip.bottom() < 900.0, "expected pane clip rect above the status bar, got {clip:?}");
+        assert!(clip.bottom() < 800.0, "expected pane clip rect above the status bar, got {clip:?}");
         clip
     };
     let top_reason_rect = |h: &Harness<'_, PcbApp>| {
@@ -2393,12 +2404,31 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
     h.get_by_label("Change page 1 of 2");
 
     let preview_clip = pane_clip(&h);
+    let back = h.get_by_label("Back to Parts Library").rect();
+    let reload = h.get_by_label("Reload available revisions").rect();
+    assert!((back.center().y - reload.center().y).abs() < 2.0, "Back and Reload must stay grouped on one header row");
     let apply = h.get_by_label("Apply reviewed updates").rect();
     assert!(preview_clip.contains_rect(apply), "Apply reviewed updates clipped outside pane: apply={apply:?}, clip={preview_clip:?}");
     assert!(crate::tests::fully_visible(&h, "Apply reviewed updates"));
+    assert!(apply.top() > back.bottom(), "Apply button must sit in the footer below the header");
 
     let preview_row_before = top_reason_rect(&h);
+    assert!(
+        preview_row_before.left() >= preview_clip.left() + 16.0,
+        "content must keep consistent left margin: row={preview_row_before:?}, clip={preview_clip:?}"
+    );
     assert!(preview_clip.contains_rect(preview_row_before), "first preview change row should start inside pane clip");
+    let note_label = format!("Release detail {}", "wrapped change note ".repeat(45).trim_end());
+    let note_rect =
+        h.query_all_by_label(&note_label).map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).expect("wrapped publisher note is rendered");
+    assert!(note_rect.height() > 24.0, "long publisher note should wrap across multiple lines: {note_rect:?}");
+    assert!(note_rect.right() <= preview_clip.right() - 16.0, "wrapped note must keep right margin: {note_rect:?}, clip={preview_clip:?}");
+    let field_col = h.query_all_by_label("Field").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let before_col = h.query_all_by_label("Before").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let after_col = h.query_all_by_label("After").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    assert!(field_col.top() >= note_rect.bottom(), "field columns must sit underneath the publisher note");
+    assert!(field_col.right() < before_col.left() && before_col.right() < after_col.left(), "Field/Before/After columns must be side by side");
+
     h.hover_at(preview_row_before.center());
     h.run();
     h.event(egui::Event::MouseWheel {
@@ -2414,6 +2444,8 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
         preview_row_after.top() < preview_row_before.top() - 20.0,
         "preview change rows should scroll inside bounded viewport: before={preview_row_before:?}, after={preview_row_after:?}"
     );
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "scrolling preview must not shift header Back button");
+    assert_eq!(h.get_by_label("Reload available revisions").rect(), reload, "scrolling preview must not shift header Reload button");
     assert_eq!(h.get_by_label("Apply reviewed updates").rect(), apply, "scrolling preview changes must not shift Apply button");
 
     crate::tests::same_frame_click(&mut h, apply.center());
@@ -2426,9 +2458,23 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
     let undo = h.get_by_label("Undo adoption").rect();
     assert!(result_clip.contains_rect(undo), "Undo adoption clipped outside pane: undo={undo:?}, clip={result_clip:?}");
     assert!(crate::tests::fully_visible(&h, "Undo adoption"));
+    assert!(undo.top() > back.bottom(), "Undo button must sit in the footer below the header");
 
     let result_row_before = top_reason_rect(&h);
+    assert!(result_row_before.left() >= result_clip.left() + 16.0, "result content must keep consistent left margin");
     assert!(result_clip.contains_rect(result_row_before), "first result change row should start inside pane clip");
+    let result_note_rect = h
+        .query_all_by_label(&note_label)
+        .map(|n| n.rect())
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect("result wrapped publisher note is rendered");
+    assert!(result_note_rect.height() > 24.0, "result publisher note should wrap across multiple lines: {result_note_rect:?}");
+    assert!(result_note_rect.right() <= result_clip.right() - 16.0, "result note must keep right margin");
+    let result_field_col = h.query_all_by_label("Field").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let result_before_col = h.query_all_by_label("Before").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    let result_after_col = h.query_all_by_label("After").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top())).unwrap();
+    assert!(result_field_col.top() >= result_note_rect.bottom(), "result field columns must sit underneath the publisher note");
+    assert!(result_field_col.right() < result_before_col.left() && result_before_col.right() < result_after_col.left());
     h.hover_at(result_row_before.center());
     h.run();
     h.event(egui::Event::MouseWheel {
@@ -2444,6 +2490,8 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
         result_row_after.top() < result_row_before.top() - 20.0,
         "result change rows should scroll inside bounded viewport: before={result_row_before:?}, after={result_row_after:?}"
     );
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "scrolling result must not shift header Back button");
+    assert_eq!(h.get_by_label("Reload available revisions").rect(), reload, "scrolling result must not shift header Reload button");
     assert_eq!(h.get_by_label("Undo adoption").rect(), undo, "scrolling result changes must not shift Undo button");
 
     crate::tests::same_frame_click(&mut h, undo.center());
