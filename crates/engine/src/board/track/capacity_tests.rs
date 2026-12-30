@@ -5,7 +5,7 @@ use crate::{
     ADD_DRAWING, ADD_TRACKS, ADD_VIA, CHECK_DESIGN, INITIALIZE_BOARD_SETUP, SET_VIA_NET,
     board::{
         clearance::FORBID_SYNCHRONOUS_GEOMETRY,
-        clipboard::{COPY, CUT, DELETE},
+        clipboard::{COPY, CUT, DELETE, PASTE},
         track::tests::{copper_layers, routed_fixture, view},
     },
     edits::{CommittedEdit, EditObserver},
@@ -221,8 +221,8 @@ fn board_validation_names_the_track_and_via_limits() {
     };
     let mut tracks: Vec<_> = (0..=MAX_TRACKS).map(track).collect();
     let mut vias: Vec<_> = (0..=MAX_VIAS).map(via).collect();
-    assert_eq!(validate(project, &mut tracks, &mut []), Err(format!("a board can hold at most {MAX_TRACKS} track segments")));
-    assert_eq!(validate(project, &mut [], &mut vias), Err(format!("a board can hold at most {MAX_VIAS} vias")));
+    assert_eq!(validate(project, &mut tracks, &mut []), Err(format!("limit tracks ({MAX_TRACKS}) exceeded: count {}", MAX_TRACKS + 1)));
+    assert_eq!(validate(project, &mut [], &mut vias), Err(format!("limit vias ({MAX_VIAS}) exceeded: count {}", MAX_VIAS + 1)));
 }
 
 /// Published parameter schemas let a client send a whole board's tracks and vias in one call.
@@ -471,16 +471,33 @@ fn board_at_the_track_and_via_limits_saves_reloads_and_checks_clean() {
     let board = &s.project().unwrap().board;
     assert_eq!((board.tracks.len(), board.vias.len()), (MAX_TRACKS, MAX_VIAS));
 
+    let snapshot = s.snapshot().unwrap();
+    let revision = s.revision();
+    let history = (s.undo.len(), s.redo.len());
+    let documents = encode_documents(snapshot.clone()).unwrap();
     let extra = [at(5 * MM + MM, 5 * MM + MM), at(5 * MM + 2 * MM, 5 * MM + MM)];
-    let error = s.apply(ADD_TRACKS, &json!({"layer":copper[0],"points":extra,"expected_revision":s.revision()})).unwrap_err();
-    assert!(matches!(&error, crate::CommandError::InvalidParams(_)), "{error:?}");
-    assert!(error.to_string().contains(&format!("a board can hold at most {MAX_TRACKS} track segments")), "{error}");
-    let error = s.apply(ADD_VIA, &json!({"at":extra[0],"expected_revision":s.revision()})).unwrap_err();
-    assert!(matches!(&error, crate::CommandError::InvalidParams(_)), "{error:?}");
-    assert!(error.to_string().contains(&format!("a board can hold at most {MAX_VIAS} vias")), "{error}");
-    let error = s.apply(crate::board::clipboard::PASTE, &json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":s.revision()})).unwrap_err();
-    assert!(matches!(&error, crate::CommandError::InvalidParams(_)), "{error:?}");
-    assert!(error.to_string().contains(&format!("a board can hold at most {MAX_TRACKS} track segments")), "{error}");
+    for (command, params, name, maximum, count) in [
+        (ADD_TRACKS, json!({"layer":copper[0],"points":extra,"expected_revision":revision}), "tracks", MAX_TRACKS, MAX_TRACKS + 1),
+        (ADD_VIA, json!({"at":extra[0],"expected_revision":revision}), "vias", MAX_VIAS, MAX_VIAS + 1),
+        (
+            PASTE,
+            json!({"text":text,"x_nm":0,"y_nm":0,"expected_revision":revision}),
+            "tracks",
+            MAX_TRACKS,
+            MAX_TRACKS + (COLUMNS * (VERTICES - 1)) as usize,
+        ),
+    ] {
+        let error = s.apply(command, &params).unwrap_err();
+        assert!(
+            matches!(&error, crate::CommandError::InvalidParams(message) if message == &format!("limit {name} ({maximum}) exceeded: count {count}")),
+            "{error}"
+        );
+        assert!(Arc::ptr_eq(&snapshot, &s.snapshot().unwrap()));
+        assert_eq!(s.revision(), revision);
+        assert_eq!((s.undo.len(), s.redo.len()), history);
+        assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), documents);
+    }
+    drop(documents);
 
     let board = &s.project().unwrap().board;
     let everything = json!({
@@ -600,8 +617,13 @@ fn classified_capacity_board(track_count: usize) -> (Project, Value, Point, [Uui
     (project, target, source, [front, back])
 }
 
-/// Refusals must not replace Arc identity, push history, raise revision or publish a committed edit.
+/// Count-limit refusals must name the bound and leave the session unchanged.
 fn check_atomic_refusals(s: &mut Session, commands: &[(&str, Value, String)]) {
+    check_atomic_refusals_with(s, commands, |reason, expected| reason.contains(expected.as_str()));
+}
+
+/// Refusals must not replace Arc identity, push history, raise revision or publish a committed edit.
+fn check_atomic_refusals_with<T>(s: &mut Session, commands: &[(&str, Value, T)], check: impl Fn(&str, &T) -> bool) {
     let snapshot = s.snapshot().unwrap();
     let revision = s.revision();
     let history = (s.undo.len(), s.redo.len());
@@ -611,7 +633,7 @@ fn check_atomic_refusals(s: &mut Session, commands: &[(&str, Value, String)]) {
         let mut params = params.clone();
         params["expected_revision"] = json!(revision);
         let error = s.apply(command, &params).unwrap_err();
-        assert!(matches!(&error, crate::CommandError::InvalidParams(reason) if reason.contains(expected.as_str())), "{command}: {error:?}");
+        assert!(matches!(&error, crate::CommandError::InvalidParams(reason) if check(reason, expected)), "{command}: {error:?}");
         assert_eq!(s.revision(), revision);
         assert!(Arc::ptr_eq(&s.snapshot().unwrap(), &snapshot));
         assert_eq!((s.undo.len(), s.redo.len()), history);
@@ -628,7 +650,7 @@ fn count_overflows_refuse_before_classified_source_geometry() {
     let saved = encode_documents(Arc::new(project.clone())).unwrap();
     s.open_snapshot(decode_documents(&saved).unwrap());
     let extra = [source, at(source.x_nm + MM, source.y_nm)];
-    let via_limit = format!("a board can hold at most {MAX_VIAS} vias");
+    let via_limit = format!("limit vias ({MAX_VIAS}) exceeded: count {}", MAX_VIAS + 1);
     FORBID_SYNCHRONOUS_GEOMETRY.set(true);
     check_atomic_refusals(
         &mut s,
@@ -638,9 +660,32 @@ fn count_overflows_refuse_before_classified_source_geometry() {
             (
                 ADD_TRACKS,
                 json!({"layer":front,"points":[extra[0],extra[1],at(source.x_nm + 2 * MM, source.y_nm)]}),
-                format!("a board can hold at most {MAX_TRACKS} track segments"),
+                format!("limit tracks ({MAX_TRACKS}) exceeded: count {}", MAX_TRACKS + 1),
             ),
         ],
+    );
+    FORBID_SYNCHRONOUS_GEOMETRY.set(false);
+}
+
+/// A new segment fits alone, but splitting an existing segment in the same route needs one more slot,
+/// and must refuse before resolving classified source defaults or cloning the board.
+#[test]
+fn compound_route_counts_replacement_growth_atomically() {
+    let (project, _, source, [front, _]) = classified_capacity_board(MAX_TRACKS - 1);
+    let original = &project.board.tracks[0];
+    let path = [original.start, at(original.start.x_nm + 100_000, original.start.y_nm), original.end];
+    let omitted_width = json!({"layer":front,"points":[source,at(source.x_nm + MM, source.y_nm)],
+        "replacements":[{"track":original.id,"points":path}]});
+    let explicit_width = json!({"layer":front,"width_nm":200_000,"points":[source,at(source.x_nm + MM, source.y_nm)],
+        "replacements":[{"track":original.id,"points":path}]});
+    let mut s = Session::default();
+    s.open_snapshot(Arc::new(project));
+    let expected = format!("limit tracks ({MAX_TRACKS}) exceeded: count {}", MAX_TRACKS + 1);
+    FORBID_SYNCHRONOUS_GEOMETRY.set(true);
+    check_atomic_refusals_with(
+        &mut s,
+        &[(ADD_TRACKS, omitted_width, expected.as_str()), (ADD_TRACKS, explicit_width, expected.as_str())],
+        |reason, expected| reason == *expected,
     );
     FORBID_SYNCHRONOUS_GEOMETRY.set(false);
 }
@@ -685,22 +730,22 @@ fn board_document_budget_refuses_addition_locking_and_via_assignment_atomically(
     s.apply(SET_COPPER_LOCKED, &json!({"board":board,"tracks":[track_ids[0]],"locked":true,"expected_revision":s.revision()})).unwrap();
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap()[&path].len(), saved[&path].len() + lock_growth);
     s.apply("edit.undo", &Value::Null).unwrap();
-    let byte_limit = format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20);
-    check_atomic_refusals(
+    check_atomic_refusals_with(
         &mut s,
         &[
-            (ADD_TRACKS, json!({"layer":front,"points":[at(-700 * MM,-900 * MM),at(-699 * MM,-900 * MM)],"width_nm":200_000}), byte_limit.clone()),
-            (SET_COPPER_LOCKED, json!({"board":board,"tracks":track_ids,"locked":true}), byte_limit.clone()),
-            (SET_VIA_NET, json!({"board":board,"vias":via_ids,"target":target}), byte_limit.clone()),
+            (ADD_TRACKS, json!({"layer":front,"points":[at(-700 * MM,-900 * MM),at(-699 * MM,-900 * MM)],"width_nm":200_000}), ()),
+            (SET_COPPER_LOCKED, json!({"board":board,"tracks":track_ids,"locked":true}), ()),
+            (SET_VIA_NET, json!({"board":board,"vias":via_ids,"target":target}), ()),
             (
                 super::super::arc::SET_ARCS,
                 json!({"board":board,"arcs":[{
                     "id":Uuid::from_u128(u128::MAX),"layer":front,"width_nm":250_000,
                     "center":at(0,0),"start":at(5 * MM,0),"end":at(0,5 * MM),"direction":"clockwise"
                 }]}),
-                byte_limit,
+                (),
             ),
         ],
+        |reason, _| crate::limits::reports_document_overflow(reason),
     );
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
@@ -771,13 +816,14 @@ fn board_document_budget_refuses_pad_mark_on_unrouted_board_atomically() {
     let saved = encode_documents(Arc::new(project)).unwrap();
     assert_eq!(MAX_DOCUMENT_BYTES - saved[&path].len(), 32);
     s.open_snapshot(decode_documents(&saved).unwrap());
-    check_atomic_refusals(
+    check_atomic_refusals_with(
         &mut s,
         &[(
             crate::board::test_points::SET_TEST_POINT,
             json!({"board":board,"target":{"kind":"pad","footprint":pad,"pad":"1"},"purpose":"assembly","sides":"top"}),
-            format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20),
+            (),
         )],
+        |reason, _| crate::limits::reports_document_overflow(reason),
     );
     assert_eq!(encode_documents(s.snapshot().unwrap()).unwrap(), saved);
 }
@@ -1053,10 +1099,7 @@ fn teardrop_preview_and_apply_share_the_native_board_budget() {
         |revision, dry_run| json!({"board":target.board,"expected_revision":revision,"dry_run":dry_run,"edits":{"add":[intent],"remove":[]}});
     let preview = session.execute(EDIT_TEARDROPS, &params(revision, true));
     let applied = session.execute(EDIT_TEARDROPS, &params(revision, false));
-    assert!(
-        matches!(&preview, Err(crate::CommandError::InvalidParams(reason)) if reason.contains(&format!("board document exceeds the {} MiB limit", MAX_DOCUMENT_BYTES >> 20))),
-        "{preview:?}"
-    );
+    assert!(matches!(&preview, Err(crate::CommandError::InvalidParams(reason)) if crate::limits::reports_document_overflow(reason)), "{preview:?}");
     assert_eq!(preview.unwrap_err(), applied.unwrap_err());
     assert!(Arc::ptr_eq(&snapshot, &session.snapshot().unwrap()));
     assert_eq!(session.revision(), revision);

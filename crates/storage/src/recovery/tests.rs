@@ -2700,6 +2700,16 @@ fn snapshot_republishes_when_non_empty_journal_returns_to_base_with_damaged_reco
     assert_eq!(journal.snapshot(state_a), Ok(false));
 }
 
+/// Verify a document-byte overflow diagnostic, allowing an optional `<path>: ` prefix.
+fn assert_document_overflow(error: &str) {
+    let maximum = pcbcraft_engine::persistence::MAX_DOCUMENT_BYTES;
+    let prefix = format!("limit document_bytes ({maximum}) exceeded: count ");
+    let valid = error
+        .split_once(&prefix)
+        .is_some_and(|(path, count)| (path.is_empty() || path.ends_with(": ")) && count.parse::<usize>().is_ok_and(|count| count > maximum));
+    assert!(valid, "unexpected error: {error}");
+}
+
 /// Coalescing consecutive edits keeps earlier pending edits until the replacement encodes: if the
 /// newest edit fails to encode, the newest encodable pending edit is still recorded and the fault
 /// for the failed edit is reported; if the newest edit encodes, only it is written.
@@ -2728,7 +2738,7 @@ fn coalescing_keeps_newest_encodable_edit_when_replacement_fails_to_encode() {
 
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     let err = rx.recv().unwrap().unwrap_err();
-    assert!(err.contains("size limit"), "unexpected error: {err}");
+    assert_document_overflow(&err);
     assert_eq!(mailbox.state.lock().unwrap().fault.as_ref().map(|f| f.message.as_str()), Some(err.as_str()));
 
     let recovered = recover(dir.path(), "entry").unwrap();
@@ -2803,7 +2813,7 @@ fn compaction_keeps_newest_encodable_state_when_latest_fails_to_encode() {
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     a_rx.recv().unwrap().unwrap();
     let err = rx.recv().unwrap().unwrap_err();
-    assert!(err.contains("size limit"), "unexpected error: {err}");
+    assert_document_overflow(&err);
     assert_eq!(mailbox.state.lock().unwrap().fault.as_ref().map(|f| f.message.as_str()), Some(err.as_str()));
 
     let recovered = recover(dir.path(), "entry").unwrap();
@@ -2867,7 +2877,7 @@ fn multi_compaction_fallback_covers_only_retained_candidates() {
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     a_rx.recv().unwrap().unwrap();
     let err = rx.recv().unwrap().unwrap_err();
-    assert!(err.contains("size limit"), "unexpected error: {err}");
+    assert_document_overflow(&err);
     assert_eq!(mailbox.state.lock().unwrap().fault.as_ref().map(|f| f.message.as_str()), Some(err.as_str()));
 
     let recovered = recover(dir.path(), "entry").unwrap();
@@ -2916,8 +2926,8 @@ fn explicit_opened_reusing_same_arc_never_steals_compacted_fallbacks() {
     mailbox.close(None);
 
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
-    assert!(rx1.recv().unwrap().unwrap_err().contains("size limit"));
-    assert!(rx2.recv().unwrap().unwrap_err().contains("size limit"));
+    assert_document_overflow(&rx1.recv().unwrap().unwrap_err());
+    assert_document_overflow(&rx2.recv().unwrap().unwrap_err());
 
     // The compacted entry kept its own fallbacks and recorded `Burst 32`, rather than having them
     // stolen by the earlier explicit `Opened(shared_bad)`.
@@ -3020,7 +3030,7 @@ fn compaction_across_opened_writes_fallback_as_snapshot_and_closes_on_total_fail
 
     record(dir.path(), "entry", &mailbox, &|| {}, None).unwrap();
     old_rx.recv().unwrap().unwrap();
-    assert!(rx.recv().unwrap().unwrap_err().contains("size limit"));
+    assert_document_overflow(&rx.recv().unwrap().unwrap_err());
     let recovered = recover(dir.path(), "entry").unwrap();
     assert_eq!(recovered.stop, None);
     assert_eq!(recovered.project.name, "New Edit 1");
@@ -3067,7 +3077,7 @@ fn compaction_across_opened_writes_fallback_as_snapshot_and_closes_on_total_fail
 
     record(dir2.path(), "entry", &mailbox2, &|| {}, None).unwrap();
     init_rx.recv().unwrap().unwrap();
-    assert!(fail_rx.recv().unwrap().unwrap_err().contains("size limit"));
+    assert_document_overflow(&fail_rx.recv().unwrap().unwrap_err());
     after_rx.recv().unwrap().unwrap();
     let recovered2 = recover(dir2.path(), "entry").unwrap();
     assert_eq!(recovered2.stop, None);

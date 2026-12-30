@@ -572,8 +572,10 @@ impl Fragment {
             ("bus entries", "sheet", destination.bus_entries().len(), self.project.bus_entries().len(), crate::buses::MAX_ENTRIES),
         ];
         if let Some((items, scope, present, added, max)) = limits.into_iter().find(|&(_, _, present, added, max)| present + added > max) {
+            let name = if items == "named labels" { "net_labels" } else { items };
+            let count = present + added;
             return Err(CommandError::CapExceeded(format!(
-                "paste exceeds the limit of {max} {items} per {scope}: the {scope} has {present} and the paste adds {added}"
+                "limit {name} ({max}) exceeded: count {count}; paste exceeds the limit of {max} {items} per {scope}: the {scope} has {present} and the paste adds {added}"
             )));
         }
         if options.net_name_suffix.len() > 200 || options.net_name_suffix.chars().any(char::is_control) {

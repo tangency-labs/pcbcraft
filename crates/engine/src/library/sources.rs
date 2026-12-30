@@ -98,6 +98,9 @@ pub const COMPARE_PARTS: &str = "library.compare_parts";
 pub const PREPARE_PART_PUBLICATION: &str = "library.prepare_part_publication";
 /// Prepare drawing documents through the same durable host boundary.
 pub const PREPARE_PUBLICATION: &str = "library.prepare_publication";
+/// Validate a new category or a later category revision into immutable documents with a field
+/// review and the destination parts that pin the base revision; only a host writes them.
+pub const PREPARE_CATEGORY_PUBLICATION: &str = "library.prepare_category_publication";
 /// Validate inline STEP bytes and metadata into a model record and its asset; only a host writes them.
 pub const PREPARE_MODEL_IMPORT: &str = "library.prepare_model_import";
 /// Validate an explicit draft pin remap and inspect current placed nets without changing a project.
@@ -512,7 +515,7 @@ const SOURCE: Param = Param {
     required: true,
     kind: ParamKind::LibrarySource,
 };
-pub(crate) const COMMANDS: [Command; 31] = [
+pub(crate) const COMMANDS: [Command; 32] = [
     Command {
         id: PREVIEW_PIN_REMAP,
         title: "Preview symbol pin remap",
@@ -798,6 +801,31 @@ pub(crate) const COMMANDS: [Command; 31] = [
         ],
     },
     Command {
+        id: PREPARE_CATEGORY_PUBLICATION,
+        title: "Prepare category publication",
+        summary: "Validate a new category or the next revision of one into an immutable native document, listing field changes and the destination parts that pin the base revision. No files are written and no part is rewritten.",
+        params: &[
+            Param {
+                name: "category",
+                summary: "Complete pcbcraft-category/1 record; its library is user or the destination and its revision is replaced",
+                required: true,
+                kind: ParamKind::CategoryDraft,
+            },
+            Param {
+                name: "documents",
+                summary: "Destination native documents including library.json and the base revision's dependent parts",
+                required: true,
+                kind: ParamKind::LibraryDocuments,
+            },
+            Param {
+                name: "base_revision",
+                summary: "Latest published revision this edit is based on; omit to create a new category",
+                required: false,
+                kind: ParamKind::DefinitionRevision,
+            },
+        ],
+    },
+    Command {
         id: PREPARE_MODEL_IMPORT,
         title: "Prepare 3D model import",
         summary: "Read inline STEP bytes and return a validated model record and its asset identity for a native library, with an inspection of what the reader saw: solid count, file length units and the bounding box in the model frame. Headless only; the bytes are not echoed, and no files are written or paths accepted.",
@@ -980,7 +1008,7 @@ pub(crate) const COMMANDS: [Command; 31] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste coverage and area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -996,6 +1024,12 @@ pub(crate) const COMMANDS: [Command; 31] = [
                 summary: "Severity per rule ID for this run; required rules go no lower than warning",
                 required: false,
                 kind: ParamKind::CheckSeverities,
+            },
+            Param {
+                name: "paste",
+                summary: "Paste coverage band (ppm), stencil thickness (nm), minimum area ratio (per_mille) and optional explicit exposed pads",
+                required: false,
+                kind: ParamKind::CheckPaste,
             },
         ],
     },
@@ -3137,6 +3171,17 @@ impl Session {
                 )
                 .and_then(|prepared| prepared.in_library(&destination).map(|prepared| prepared.inspect()))
                 .map_err(fail)
+            }
+            PREPARE_CATEGORY_PUBLICATION => {
+                let fail = CommandError::InvalidParams;
+                let category: super::parts::Category = serde_json::from_value(params["category"].clone()).map_err(|e| fail(e.to_string()))?;
+                let documents: Documents = serde_json::from_value(params["documents"].clone()).map_err(|e| fail(e.to_string()))?;
+                let base = params
+                    .get("base_revision")
+                    .and_then(Value::as_u64)
+                    .map(|revision| u32::try_from(revision).map_err(|e| fail(e.to_string())))
+                    .transpose()?;
+                super::category_publication::prepare(&category, &documents, &self.libraries, base).map(|prepared| prepared.inspect()).map_err(fail)
             }
             PREPARE_MODEL_IMPORT => super::model_import::execute(params, &self.libraries).map_err(CommandError::InvalidParams),
             PREPARE_PUBLICATION => {
