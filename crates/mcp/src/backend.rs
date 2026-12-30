@@ -1549,6 +1549,7 @@ fn should_execute_without_inspection(id: &str, params: &Value) -> bool {
                 | pcbcraft_engine::REPLACE_TRACK_PATH
                 | pcbcraft_engine::SET_PROPERTY
                 | pcbcraft_engine::STRAIGHTEN_TRACKS
+                | pcbcraft_engine::WIDEN_NECKS
                 | pcbcraft_engine::TUNE_TRACK_LENGTH
                 | pcbcraft_engine::TUNE_PAIR_LENGTH
                 | pcbcraft_engine::PROPOSE_PARALLEL_RUN_FIX

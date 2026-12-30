@@ -1155,6 +1155,7 @@ fn board_cases(coverage: &mut Coverage) {
                 Payload("tune_track_length"),
                 json!({"track":track,"add_length_nm":2_000_000,"amplitude_max_nm":1_500_000,"spacing_nm":250_000,"side":"right","dry_run":true,"expected_revision":null}),
             ),
+            ("pcb.widen_necks", Payload("widen_necks"), json!({"tracks":[track],"dry_run":true,"expected_revision":null})),
         ],
     );
     let state = seed(&mut s, "pcb.add_via", json!({"board":board,"at":{"x_nm":15_000_000,"y_nm":15_000_000}}));

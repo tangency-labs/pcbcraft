@@ -5978,6 +5978,38 @@ export interface CommandSignatures {
     "reason": string;
     "replaces"?: string;
   }): unknown;
+  "pcb.widen_necks"(options: {
+    "board"?: string;
+    "dry_run"?: boolean;
+    "expected_revision": number;
+    "target"?: ({
+      "anchor"?: never;
+      "kind": "persistent";
+      "net": string;
+      "project": string;
+      "scope": {
+        "id": string;
+        "kind": ("schematic" | "board");
+      };
+    } | {
+      "anchor": {
+        "kind": ("label" | "port" | "terminal");
+        "object": number;
+        "occurrence": string;
+        "project": string;
+        "scope": {
+          "id": string;
+          "kind": ("board" | "schematic");
+        };
+        "terminal": string;
+      };
+      "kind": "derived";
+      "net"?: never;
+      "project"?: never;
+      "scope"?: never;
+    });
+    "tracks"?: Array<string>;
+  }): unknown;
   "project.adopt_lifecycle"(options: {
     "assertion": string;
     "assertion_revision": number;

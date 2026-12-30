@@ -71,6 +71,7 @@ before treating an older plan as implemented behavior.
 | QR codes on silkscreen | [QR codes](pcb/qr-codes.md) |
 | Routed length per net, between two pads or through series parts | [Route length](pcb/route-length.md) · [Signal paths](pcb/route-length.md#signal-paths-through-series-parts) |
 | Remove detours and needless corners from routes | [Straighten tracks](pcb/straighten-tracks.md) |
+| Return necked tracks to their preferred width where it fits | [Widen necked tracks](pcb/widen-necks.md) |
 | Lengthen a net with a meander on one segment | [Length tuning](pcb/length-tuning.md) |
 | Lengthen a differential pair, both tracks together | [Length tuning: differential pairs](pcb/length-tuning.md#differential-pairs) |
 | Add a meander from the canvas with the pointer | [Length tuning: Tune length tool](pcb/length-tuning.md#tune-length-tool) |
