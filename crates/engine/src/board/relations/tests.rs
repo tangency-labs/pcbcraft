@@ -2124,9 +2124,11 @@ fn a_eco_compat_exact_base_command_contracts() {
                     "footprint.courtyard.enclosure",
                     "footprint.pin1.missing",
                     "pad.silkscreen.overlap",
+                    "paste.pad.coverage",
                 ] {
                     assert!(severity.remove(rule).is_some(), "missing optional rule {rule}");
                 }
+                assert!(props.remove("paste").is_some());
             }
             update::PREVIEW_UPDATE => {
                 assert!(props.remove("remap_choices").is_some());

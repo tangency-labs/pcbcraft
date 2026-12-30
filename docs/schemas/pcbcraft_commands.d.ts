@@ -714,6 +714,13 @@ export interface CommandSignatures {
   "library.check"(options: {
     "documents": Record<string, string>;
     "item"?: object;
+    "paste"?: {
+      "area_ratio_min_per_mille"?: number;
+      "coverage_max_ppm"?: number;
+      "coverage_min_ppm"?: number;
+      "exposed_pads"?: Record<string, Array<string>>;
+      "stencil_thickness_nm"?: number;
+    };
     "record"?: object;
     "severity"?: {
       "footprint.courtyard.enclosure"?: ("error" | "warning" | "info");
@@ -728,6 +735,7 @@ export interface CommandSignatures {
       "pad.number.repeated"?: ("error" | "warning");
       "pad.paste.area_ratio"?: ("error" | "warning" | "info");
       "pad.silkscreen.overlap"?: ("error" | "warning" | "info");
+      "paste.pad.coverage"?: ("error" | "warning" | "info");
       "symbol.contact.mixed"?: ("error" | "warning" | "info");
     };
     "stage"?: ("edit" | "publish" | "place");

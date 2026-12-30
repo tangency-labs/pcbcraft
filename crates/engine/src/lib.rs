@@ -382,6 +382,8 @@ enum ParamKind {
     CheckStage,
     /// Library check severities keyed by rule ID.
     CheckSeverities,
+    /// Paste coverage band, stencil thickness, area-ratio floor and explicit exposed pads.
+    CheckPaste,
     LibraryQuery,
     LibraryKind,
     LibraryQuantity,
@@ -1030,6 +1032,7 @@ impl ParamKind {
             Self::LibraryKind => json!({"type":"string","enum":["symbol","footprint","category","part","manufacturer_part","model"]}),
             Self::CheckStage => json!({"type":"string","enum":["edit","publish","place"]}),
             Self::CheckSeverities => library::check::severity_schema(),
+            Self::CheckPaste => library::check::paste_schema(),
             Self::LibraryQuantity => {
                 json!({"type":"string","enum":["resistance","capacitance","inductance","voltage","current","power","frequency","time","length","temperature","ratio"]})
             }
@@ -1803,6 +1806,13 @@ impl ParamKind {
                 Ok(())
             }
             Self::CheckSeverities => Err("must map at most 64 rule IDs to error, warning or info"),
+            Self::CheckPaste
+                if value.is_object()
+                    && serde_json::from_value::<library::check::PasteOptions>(value.clone()).is_ok_and(|options| options.validate().is_ok()) =>
+            {
+                Ok(())
+            }
+            Self::CheckPaste => Err("must contain valid paste check thresholds and bounded exposed_pads entries"),
             Self::LibraryQuantity if serde_json::from_value::<library::parts::Quantity>(value.clone()).is_ok() => Ok(()),
             Self::LibrarySource => Err("must be a portable source or library ID"),
             Self::LibraryDocuments | Self::CheckDocuments => Err("must contain bounded native path-to-text entries"),

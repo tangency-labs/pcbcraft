@@ -2833,6 +2833,15 @@ fn library_check_is_read_only_and_matches_engine_report() {
         assert_eq!(report["findings"][0]["subject"]["source"]["kind"], "draft");
         assert_eq!(report["blocks_publish"], false);
     }
+    // Explicitly select one ordinary surface pad to exercise paste options on a draft
+    // without relying on the largest-pad heuristic or a particular bundled footprint.
+    let paste_params = json!({"documents":{},"item":item,"paste":{"exposed_pads":{(item.id.clone()):["1"]}},
+        "stage":"publish","severity":{"paste.pad.coverage":"error"}});
+    let direct = editor.execute(check::CHECK, &paste_params).unwrap();
+    assert_eq!(direct["totals"]["paste.pad.coverage"], 1);
+    assert_eq!(direct["blocks_publish"], true);
+    let result = call(&mut s, "execute", json!({"command":check::CHECK,"params":paste_params}));
+    assert_eq!(body(&result), direct);
     assert_eq!(body(&call(&mut s, "inspect_project", json!({}))), before);
 }
 

@@ -980,7 +980,7 @@ pub(crate) const COMMANDS: [Command; 31] = [
     Command {
         id: super::check::CHECK,
         title: "Check library items",
-        summary: "Report typed pad-number, package-map, annular-ring, paste area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
+        summary: "Report typed pad-number, package-map, annular-ring, paste coverage and area-ratio, courtyard, silkscreen and pin-1 findings for transported documents and optional drafts. No files, project edit or history step.",
         params: &[
             Param {
                 name: "documents",
@@ -996,6 +996,12 @@ pub(crate) const COMMANDS: [Command; 31] = [
                 summary: "Severity per rule ID for this run; required rules go no lower than warning",
                 required: false,
                 kind: ParamKind::CheckSeverities,
+            },
+            Param {
+                name: "paste",
+                summary: "Paste coverage band (ppm), stencil thickness (nm), minimum area ratio (per_mille) and optional explicit exposed pads",
+                required: false,
+                kind: ParamKind::CheckPaste,
             },
         ],
     },
