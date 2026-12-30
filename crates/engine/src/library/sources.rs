@@ -1762,6 +1762,8 @@ type RevisionHistory = BTreeMap<Key, Option<sha2::digest::Output<Sha256>>>;
 pub struct Catalog {
     generation: u64,
     sources: BTreeMap<String, Arc<NativeSource>>,
+    /// Catalog generation at the last successful install of each external source.
+    installed_at: BTreeMap<String, u64>,
     /// Trusted delivery origin, assigned only by the embedded-source adapter.
     builtin: BTreeSet<String>,
     unavailable: BTreeSet<String>,
@@ -2270,6 +2272,11 @@ impl Catalog {
     pub fn has_available_source(&self, id: &str) -> bool {
         self.sources.contains_key(id) && self.source_available(id)
     }
+    /// Generation that installed this available external entry. Reloading even identical
+    /// documents replaces it, while changes to other sources leave it unchanged.
+    pub fn source_generation(&self, id: &str) -> Option<u64> {
+        self.installed_at.get(id).copied().filter(|_| self.source_available(id))
+    }
     /// Resolve the latest unambiguous native symbol through the same index as an exact revision.
     pub fn latest_symbol(&self, library: &str, id: &str) -> Option<Arc<SymbolDefinition>> {
         self.sources
@@ -2504,6 +2511,7 @@ impl Catalog {
         self.unavailable.remove(id);
         self.rebuild_conflicts();
         self.generation = self.generation.wrapping_add(1);
+        self.installed_at.insert(id.into(), self.generation);
         Ok(())
     }
     /// Whether installing `bytes` of native documents as source `id` stays within
@@ -2534,6 +2542,7 @@ impl Catalog {
         if self.sources.remove(id).is_none() {
             return Err("Unknown native source ID".into());
         }
+        self.installed_at.remove(id);
         self.observed.remove(id);
         self.changed_assertions.remove(id);
         self.seen_assertions.remove(id);

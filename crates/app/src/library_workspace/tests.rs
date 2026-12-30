@@ -3088,7 +3088,7 @@ fn waited_refresh_failure_keeps_the_last_loaded_library_until_a_retry_succeeds()
     assert!(error.contains("did not reload") && error.ends_with(NOTE), "{reply}");
     assert!(app.session.libraries().has_available_source(&source), "the library last loaded stays in use");
     assert_eq!(row(&app), loaded);
-    assert!(app.library_sources.kept_last_loaded(&source));
+    assert!(app.library_sources.kept_last_loaded(app.session.libraries(), &source));
     let followed = crate::window_commands::inspect_editor(&app)["library_sources"]["sources"][source.as_str()].clone();
     assert!(followed.as_str().is_some_and(|status| status.ends_with(NOTE)), "{followed}");
 
@@ -3104,7 +3104,7 @@ fn waited_refresh_failure_keeps_the_last_loaded_library_until_a_retry_succeeds()
     assert_eq!(reloaded["footprints"], footprints, "{reply}");
     assert_eq!(row(&app)["footprints"], footprints);
     assert_eq!(app.library_sources.statuses[&source], "Available");
-    assert!(!app.library_sources.kept_last_loaded(&source));
+    assert!(!app.library_sources.kept_last_loaded(app.session.libraries(), &source));
 }
 
 /// With no project open, a refresh of a registered local folder can be followed in

@@ -2360,3 +2360,20 @@ fn placed_package_opens_a_copy_without_changing_the_project() {
     assert_ne!(part.id, selection.resolved.definition.id);
     assert_eq!(app.session.revision(), before);
 }
+
+/// Restoring the directory alone cannot authorize a publication from an open editor.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn failed_refresh_blocks_publication_until_reloaded() {
+    let (mut app, _temp, id) = fixture();
+    let ctx = egui::Context::default();
+    let revision = app.library_editors.parts[&id].session.revision();
+    app.refresh_test_folder(&ctx, true);
+    assert!(app.publish_library_item(&ctx, id, revision, "workshop", false).is_err());
+    assert!(!app.library_editors.publisher.busy());
+    assert!(app.inspect_library_destinations().as_array().unwrap().is_empty());
+    app.refresh_test_folder(&ctx, false);
+    app.publish_library_item(&ctx, id, revision, "workshop", false).unwrap();
+    finish(&mut app, &ctx);
+    assert!(!app.library_editors.parts[&id].dirty());
+}

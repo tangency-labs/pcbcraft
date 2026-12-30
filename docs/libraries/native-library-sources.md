@@ -125,10 +125,15 @@ previewed and placed, and the source shows the error followed by **Showing the
 library as last loaded. Refresh to try again.** The project and its Undo history
 are not changed. **Refresh** after the folder returns loads its current content
 and clears the error; **Relocate** points the source at its new location.
-**Delete library** stays disabled until a read succeeds, also when a retry is
-refused or set aside because other library sources changed meanwhile. A
-source that could not be read at startup has no loaded library to keep and
-supplies no items until a read succeeds.
+The last loaded copy is read-only. You cannot publish to it, delete its items
+or delete the library until a refresh or relocation succeeds. Restoring the
+folder alone is not enough. A refused or discarded retry keeps the notice,
+even if another library changed during the read.
+
+A live `library.load_source` that replaces the entry under the same source ID
+does not inherit the old warning or the restriction. A reader that disconnects
+before reporting a result still withdraws the source unless it was already
+showing its last loaded copy. A folder missing at startup has no copy to show.
 
 On desktop, choosing an empty folder in **Add library** offers **Create a library
 here** instead of an error: the **New library** form opens with that folder

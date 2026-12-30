@@ -364,7 +364,9 @@ impl PcbApp {
     }
     /// Only available, registered native folders with nonreserved identities advertise publication.
     pub(crate) fn writable_libraries(&self) -> Vec<(String, String)> {
-        self.library_access().writable()
+        let mut destinations = self.library_access().writable();
+        destinations.retain(|(source, _)| !self.library_sources.kept_last_loaded(self.session.libraries(), source));
+        destinations
     }
 
     /// New items inherit the explicitly selected writable collection; this is a suggestion,
