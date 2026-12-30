@@ -575,6 +575,11 @@ symbol with a resistor simulation model connecting the net to a power symbol or 
 Resistor arrays and other custom symbols without a resistor simulation model still warn, and rail
 polarity and do-not-populate are not checked; use **Show** to navigate to an open pin and
 **Waive…** to accept the finding.
+ERC warns when local, global or power-symbol names differ only in case (for example `CLK`
+and `clk`) or when local and global labels use the same exact spelling (excluding power
+symbols). Both warnings compare names across sheets after resolving variables, even on
+separate nets, and exclude bus labels and hierarchical labels. **Show** selects the first
+listed label or power symbol. The check does not join or rename nets.
 **Waive…** [accepts a finding with a reason](schematic/erc-waivers.md), which takes it out of the count.
 Choose **Show** to navigate to a no-connect, unmatched label or pin-conflict finding.
 **Show pin conflict** opens the sheet and centers on the first participating pin, sheet pin
