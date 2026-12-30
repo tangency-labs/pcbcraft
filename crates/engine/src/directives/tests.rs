@@ -346,11 +346,7 @@ fn directives_keep_the_records_of_earlier_project_formats_and_account_for_flag_d
     check(&mut session, "pcbcraft-project/86", true, true);
     edit(&mut session, crate::PLACE_RESISTOR, json!({"x_nm":0,"y_nm":25_400_000}));
     let component = session.project().unwrap().components().next().unwrap().id();
-    edit(
-        &mut session,
-        crate::part_instances::SET_FIELDS,
-        json!({"edits":[{"component":component,"bom_parts":[{"value":"M3 screw","quantity":2}]}]}),
-    );
+    edit(&mut session, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":component,"bom_parts":[{"value":"M3 screw","quantity":2}]}]}));
     check(&mut session, "pcbcraft-project/88", true, true);
 }
 
