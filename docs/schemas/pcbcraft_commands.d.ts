@@ -1009,6 +1009,8 @@ export interface CommandSignatures {
   "library.preview_adoption"(options: {
     "expected_revision": number;
     "instances": Array<string>;
+    "note_offset"?: number;
+    "preview"?: string;
   }): unknown;
   "library.preview_bsdl"(options: {
     "footprints"?: Record<string, {

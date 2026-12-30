@@ -2409,6 +2409,14 @@
     "library.preview_adoption": {
       "params": {
         "additionalProperties": false,
+        "dependentRequired": {
+          "note_offset": [
+            "preview"
+          ],
+          "preview": [
+            "note_offset"
+          ]
+        },
         "properties": {
           "expected_revision": {
             "minimum": 0,
@@ -2423,6 +2431,15 @@
             "minItems": 1,
             "type": "array",
             "uniqueItems": true
+          },
+          "note_offset": {
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "preview": {
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
           }
         },
         "required": [

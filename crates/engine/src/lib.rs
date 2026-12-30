@@ -3150,6 +3150,10 @@ impl Command {
             // End pads fan out both tracks or neither.
             schema["dependentRequired"] = json!({"end_positive": ["end_negative"], "end_negative": ["end_positive"]});
         }
+        if self.id == library::sources::PREVIEW_ADOPTION {
+            // Continuing a publisher-note review supplies both the review token and page offset, or neither.
+            schema["dependentRequired"] = json!({"note_offset": ["preview"], "preview": ["note_offset"]});
+        }
         if self.id == review_comments::ADD {
             schema["not"] = review_comments::add_place_exclusion();
             schema["if"] = review_comments::add_needs_at();
