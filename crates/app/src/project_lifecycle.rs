@@ -407,6 +407,8 @@ impl PcbApp {
             }
             if self.session.revision() != before {
                 self.message = None;
+                self.file_notice = None;
+                self.placement_notice = None;
                 self.views.sync(&self.session);
             }
         }
@@ -545,8 +547,10 @@ mod tests {
             finish(h);
         };
         h.state_mut().message = Some("Previous command error".into());
+        h.state_mut().file_notice = Some("Project saved".into());
         focus_assertion(&mut h, false);
         assert!(h.state().message.is_none(), "successful adoption must clear a previous command error");
+        assert!(h.state().file_notice.is_none(), "successful adoption must clear a stale file notice");
         h.get_by_label("1 adopted assessment(s) · 0 lifecycle finding(s)");
         click(&mut h, "Close");
 
@@ -1315,5 +1319,156 @@ mod tests {
         offline.get_by_label(expected_part_dialog.as_str());
         offline.get_by_label(expected_symbol_dialog.as_str());
         click(&mut offline, "Close");
+    }
+
+    /// Selection changes routed outside `PcbApp::select` (Power Tree / Variants `reveal_component`,
+    /// BOM problem rows `show_components`, Shift/Ctrl pin inspection `select_inspection`, and
+    /// selection filters dropping a selected item) clear the owning view's placement advisory,
+    /// while a finished schematic PDF export clears the advisory and shows `"Saved schematic PDF"`.
+    #[test]
+    fn editor_placement_notice_clears_on_external_selection_filters_and_exports() {
+        let mut h = harness();
+        click(&mut h, "File");
+        click(&mut h, "New Project");
+        h.state_mut().session.apply("project.new", &json!({"create_board":true})).unwrap();
+        h.run();
+        let (definition, _, drawing, _) = fixture(h.state_mut());
+        let mut policy = Policy::standard();
+        for state in &mut policy.states {
+            if state.id == "obsolete" {
+                state.on_place = OnPlace::Warn;
+            }
+        }
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .execute(
+                lifecycle::ADOPT,
+                &json!({
+                    "library": drawing.address.library,
+                    "assertion": drawing.address.id,
+                    "assertion_revision": drawing.address.revision,
+                    "digest": drawing.digest().unwrap(),
+                    "policy": policy,
+                    "expected_revision": rev,
+                }),
+            )
+            .unwrap();
+        // Place an initial resistor so we have another component on the same sheet to select.
+        let rev = h.state().session.revision();
+        h.state_mut()
+            .session
+            .execute(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm": -40_640_000, "y_nm": 0, "expected_revision": rev}))
+            .unwrap();
+        h.run();
+        let (other_component, other_symbol, other_reference, pin_target) = {
+            let project = h.state().session.project().unwrap();
+            let symbol = project.symbols().first().unwrap();
+            let sheet = project.sheet_target();
+            let terminal = pcbcraft_engine::schematic::wiring::Terminal::new(symbol.id(), "1").unwrap();
+            let source = pcbcraft_engine::board::correspondence::Source::Terminal(
+                pcbcraft_engine::board::correspondence::TerminalTarget { sheet, terminal },
+            );
+            (symbol.component_id().to_owned(), symbol.id(), project.reference(symbol), source)
+        };
+        let other_selected = format!("{other_reference} selected · R rotate · E edit fields · Del delete");
+
+        let place_warned = |h: &mut egui_kittest::Harness<'_, PcbApp>, offset_x: f32| -> (u64, String) {
+            let app = h.state_mut();
+            app.parts.set_repeat(false);
+            app.begin_template(Placement::new(definition.clone()));
+            h.run();
+            let point = h.get_by_label("Schematic canvas").rect().center() + egui::vec2(offset_x, 0.0);
+            click_canvas_at(h, point);
+            let app = h.state();
+            assert!(app.message.is_none());
+            let (revision, _, notice) = app.placement_notice.clone().expect("warned placement must set placement_notice");
+            assert_eq!(revision, app.session.revision());
+            h.get_by_label(notice.as_str());
+            (revision, notice)
+        };
+
+        // 1. Power Tree / Variants (`reveal_component`) clears the advisory on the same sheet.
+        let (rev, notice) = place_warned(&mut h, -200.0);
+        h.state_mut().reveal_component(&other_component);
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label(other_selected.as_str());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.state_mut().select(pcbcraft_engine::selection::Selection::default());
+        h.run();
+
+        // 2. BOM problem row (`show_components`) clears the advisory on the same sheet.
+        let (rev, notice) = place_warned(&mut h, -120.0);
+        let ctx = h.ctx.clone();
+        let project = h.state().session.project().unwrap().clone();
+        assert!(h.state_mut().show_components(&ctx, &project, &other_component));
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().placement_notice.is_none());
+        h.get_by_label(other_selected.as_str());
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.state_mut().select(pcbcraft_engine::selection::Selection::default());
+        h.run();
+
+        // 3. Shift/Ctrl-click pin inspection (`select_inspection` add and toggle) clears the advisory.
+        let active_id = h.state().views.active.id();
+        h.state_mut().set_selection_filters(active_id, &json!({"pins": true})).unwrap();
+        h.run();
+        for mode in ["add", "toggle"] {
+            let (rev, notice) = place_warned(&mut h, if mode == "add" { -40.0 } else { 40.0 });
+            h.state_mut().select_inspection(active_id, vec![pin_target], mode).unwrap();
+            h.run();
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().placement_notice.is_none(), "select_inspection({mode}) must clear placement_notice");
+            assert!(h.query_by_label(notice.as_str()).is_none());
+        }
+        h.state_mut().select(pcbcraft_engine::selection::Selection::default());
+        h.run();
+
+        // 4. A selection filter that drops a selected item clears the advisory in the owning view.
+        h.state_mut().select(pcbcraft_engine::selection::Selection::one_symbol(other_symbol));
+        h.run();
+        let (rev, notice) = place_warned(&mut h, 120.0);
+        assert_eq!(h.state().views.active.schematic.selection.len(), 1);
+        h.get_by_label(other_selected.as_str());
+        h.get_by_label(notice.as_str());
+        h.state_mut().set_selection_filters(active_id, &json!({"symbols": false})).unwrap();
+        h.run();
+        assert_eq!(h.state().session.revision(), rev);
+        assert!(h.state().views.active.schematic.selection.is_empty());
+        assert!(h.state().placement_notice.is_none(), "filter pruning selection must clear placement_notice");
+        assert!(h.query_by_label(notice.as_str()).is_none());
+        h.state_mut().set_selection_filters(active_id, &json!({"symbols": true})).unwrap();
+        h.run();
+
+        // 5. A finished schematic PDF export with nothing selected and Repeat off clears the
+        //    advisory and displays "Saved schematic PDF" in the status bar.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (rev, notice) = place_warned(&mut h, 200.0);
+            assert!(h.state().views.active.schematic.selection.is_empty());
+            assert!(h.state().views.active.schematic.tool.is_none());
+            h.state_mut().open_schematic_pdf();
+            h.run();
+            click(&mut h, "Export");
+            let file = h
+                .state_mut()
+                .fabrication_exports
+                .captured_file
+                .take()
+                .expect("schematic PDF export must capture the file");
+            h.state_mut()
+                .fabrication_exports
+                .complete_captured(Ok(crate::board_outputs::Outcome::Saved(file.0.into())))
+                .unwrap();
+            h.run();
+            assert_eq!(h.state().session.revision(), rev);
+            assert!(h.state().placement_notice.is_none(), "export completion must clear placement_notice");
+            assert_eq!(h.state().file_notice.as_deref(), Some("Saved schematic PDF"));
+            h.get_by_label("Saved schematic PDF");
+            assert!(h.query_by_label(notice.as_str()).is_none());
+        }
     }
 }

@@ -1843,6 +1843,21 @@ impl PcbApp {
         shapes
     }
 
+    /// Route explicit component navigation across open documents and clear any schematic
+    /// placement advisory whose sheet selection was replaced.
+    pub(super) fn reveal_component(&mut self, key: &str) {
+        self.views.reveal_component(key, &self.session);
+        if self.session.project().is_some()
+            && let Some((_, owner, _)) = &self.placement_notice
+            && self
+                .views
+                .view(*owner)
+                .is_some_and(|view| matches!(view.target(), Some(DocumentTarget::Sheet(_))) && view.snapshot(&self.session).is_some())
+        {
+            self.placement_notice = None;
+        }
+    }
+
     /// Route explicit selection through the coordinator with the current follow policy. A new
     /// selection replaces the excluded-objects hint of an earlier click.
     pub(super) fn select(&mut self, selection: Selection) {

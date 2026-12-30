@@ -250,7 +250,7 @@ impl PcbApp {
             }
         });
         if let Some((index, modifiers)) = clicked {
-            self.views.reveal_component(keys[index], &self.session);
+            self.reveal_component(keys[index]);
             crate::component_table::click(&mut table.selected, &mut table.anchor, &keys, index, modifiers);
         }
         if export {

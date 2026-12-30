@@ -356,7 +356,7 @@ such a revision with `schematic.place_symbol`, `schematic.place_part` or
 inspected. With `inspect: false`, those placement replies omit inline findings
 (including for deprecated or obsolete revisions mapped to `warn`); call
 `project.lifecycle_findings` to read them.
-`schematic.paste` and `part.set_selection` report no finding; parts they add or
+`schematic.paste` and `part.set_selection` report no finding; any findings for parts they add or
 change, like parts already placed, appear in `project.lifecycle_findings`.
 **File → Project Lifecycle…** inspects assertions, edits project policy
 placement actions on an existing or standard mapping, adopts assessments and

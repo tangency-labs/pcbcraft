@@ -660,7 +660,7 @@ including each unit's symbol ID, display reference and position. With inspection
 any placement warnings accompany these details and the inspected project.
 With `inspect: false`, placement skips inspection and omits inline findings;
 use `project.lifecycle_findings` to read them. `schematic.paste` and `part.set_selection`
-report no finding either; their parts appear in `project.lifecycle_findings`.
+report no finding either; any findings for their parts appear in `project.lifecycle_findings`.
 
 In the editor, **File → Project Lifecycle…** shows current policy mappings and
 lifecycle findings, even offline. To adopt an assertion, load its publishing

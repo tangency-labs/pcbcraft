@@ -237,6 +237,7 @@ impl PcbApp {
                     }
                     self.message = None;
                     self.file_notice = None;
+                    self.placement_notice = None;
                     self.repaint_editors(ctx);
                 }
                 Err(error) => {

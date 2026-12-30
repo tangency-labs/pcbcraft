@@ -1308,11 +1308,16 @@ impl PcbApp {
         }
     }
 
-    /// Clear a placement advisory only when it belongs to the currently active view.
-    fn clear_active_placement_notice(&mut self) {
-        if self.placement_notice.as_ref().is_some_and(|(_, view, _)| *view == self.views.active.id()) {
+    /// Clear a placement advisory only when it belongs to the given view.
+    pub(super) fn clear_placement_notice_for(&mut self, view: ViewId) {
+        if self.placement_notice.as_ref().is_some_and(|(_, owner, _)| *owner == view) {
             self.placement_notice = None;
         }
+    }
+
+    /// Clear a placement advisory only when it belongs to the currently active view.
+    fn clear_active_placement_notice(&mut self) {
+        self.clear_placement_notice_for(self.views.active.id());
     }
 
     /// Start a symbol preview at the current project revision.
@@ -2833,9 +2838,12 @@ impl PcbApp {
                 }
                 // A warned placement's advisory never replaces another schematic hint. It shows in
                 // place of the PlaceSymbol hint while Repeat keeps the tool armed, otherwise when no
-                // tool, paste or file job needs the bar, and beside the hint of a selection made
-                // before the placement (any later selection clears it through `select`).
-                let mut placement_notice = (!self.home && self.views.active.workspace == Workspace::Schematic)
+                // tool, paste, file job or file notice needs the bar, and beside the hint of a
+                // selection made before the placement (later selection changes clear it in the owning
+                // view).
+                let mut placement_notice = (!self.home
+                    && self.views.active.workspace == Workspace::Schematic
+                    && !self.fabrication_exports.busy())
                     .then(|| {
                         self.placement_notice.as_ref().filter(|(rev, view, _)| *rev == self.session.revision() && *view == self.views.active.id())
                     })
@@ -2972,6 +2980,7 @@ impl PcbApp {
                 } else if let Some(tool) = &self.views.active.schematic.tool {
                     if matches!(tool, Tool::PlaceSymbol { component: None, .. })
                         && !self.files.busy()
+                        && self.file_notice.is_none()
                         && let Some(notice) = placement_notice.take()
                     {
                         ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
@@ -3027,14 +3036,15 @@ impl PcbApp {
                     }));
                 } else if self.files.busy() {
                     ui.label(dim("File operation in progress"));
-                } else if let Some(notice) = placement_notice.take() {
-                    ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
                 } else if let Some(notice) = &self.file_notice {
                     ui.label(dim(notice.as_str()));
+                } else if let Some(notice) = placement_notice.take() {
+                    ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
                 }
-                // Only a selection hint can have answered above with no tool, paste, file job or
-                // error: keep the fresher advisory visible beside it.
+                // Only a selection hint can have answered above with no tool, paste, file job,
+                // file notice or error: keep the fresher advisory visible beside it.
                 if self.message.is_none()
+                    && self.file_notice.is_none()
                     && filter_hint.is_none()
                     && self.views.active.schematic.tool.is_none()
                     && !self.views.active.schematic.clipboard.active()
@@ -5122,6 +5132,7 @@ impl PcbApp {
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::Saved(_)) }) => {
                 // A later save replaces the previous review status, not unrelated errors.
                 self.message.take_if(|message| message.starts_with(manufacturing::EXPORT_OPEN_ERROR));
+                self.placement_notice = None;
                 self.file_notice = Some(format!("Saved {}", kind.label()));
             }
             #[cfg(not(target_arch = "wasm32"))]
@@ -5137,6 +5148,7 @@ impl PcbApp {
             }
             #[cfg(any(test, target_arch = "wasm32"))]
             Some(board_outputs::Completed { kind, result: Ok(board_outputs::Outcome::DownloadRequested) }) => {
+                self.placement_notice = None;
                 self.file_notice = Some(format!("Requested {} download; check your browser", kind.label()));
             }
             Some(board_outputs::Completed { result: Ok(board_outputs::Outcome::Cancelled), .. }) | None => {}
@@ -5159,6 +5171,7 @@ impl PcbApp {
             }
             Ok(text) | Err(text) => text,
         };
+        self.placement_notice = None;
         self.file_notice = Some(match self.file_notice.take() {
             Some(project) => format!("{project} · {text}"),
             None => text,

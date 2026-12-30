@@ -195,6 +195,7 @@ impl PcbApp {
     /// Show the STEP result after project polling, preserving a simultaneous save notice.
     pub(super) fn finish_step_export_notice(&mut self) {
         let Some(saved) = self.saved_step_notice.take() else { return };
+        self.placement_notice = None;
         self.file_notice = Some(match self.file_notice.take() {
             Some(project) => format!("{project} · {saved}"),
             None => saved,

@@ -276,7 +276,12 @@ impl PcbApp {
         let open = params.get("open").map(|v| v.as_bool().ok_or("`open` must be true or false")).transpose()?;
         let project = view.snapshot(&self.session);
         let view = self.views.view_mut(id).ok_or("The addressed view closed")?;
+        let mut schematic_selection_changed = false;
         if next != view.filters {
+            let before_inspection_len = view.inspection.len();
+            let before_selection = view.schematic.selection.clone();
+            let had_leg = view.schematic.selected_leg.is_some();
+            let had_hierarchy = view.schematic.selected_hierarchy.is_some();
             view.release_input();
             view.filters = next;
             if !next.pins || !next.pads {
@@ -291,6 +296,11 @@ impl PcbApp {
                 view.schematic.whole_wire_drag = false;
             }
             view.schematic.selected_hierarchy = view.schematic.selected_hierarchy.filter(|(kind, _)| kind.allowed(next));
+            schematic_selection_changed = view.workspace == Workspace::Schematic
+                && (view.inspection.len() != before_inspection_len
+                    || view.schematic.selection != before_selection
+                    || view.schematic.selected_leg.is_some() != had_leg
+                    || view.schematic.selected_hierarchy.is_some() != had_hierarchy);
             if !next.footprints {
                 view.board.selection.clear();
                 view.board.reference = Default::default();
@@ -319,6 +329,9 @@ impl PcbApp {
         }
         if let Some(collapsed) = collapsed {
             view.filters_collapsed = collapsed;
+        }
+        if schematic_selection_changed {
+            self.clear_placement_notice_for(id);
         }
         Ok(())
     }

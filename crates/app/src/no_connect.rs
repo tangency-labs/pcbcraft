@@ -858,6 +858,7 @@ impl PcbApp {
                 if let Some(host) = self.views.owner(id) {
                     ctx.send_viewport_cmd_to(crate::editor_windows::viewport(host), egui::ViewportCommand::Focus);
                 }
+                self.clear_placement_notice_for(id);
             }
             return;
         }
