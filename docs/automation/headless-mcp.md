@@ -893,10 +893,112 @@ No plan is created or applied. An empty board without a baseline starts from emp
 input with a notice; a populated board without one returns `unavailable`.
 Neither source measures copper connectivity or routed lengths.
 
+#### Import a KiCad project
+
+An editable session can import KiCad files from disk with `file.import_kicad`, using
+the live command's `path` and `board` parameters. The session then holds the imported
+project, so the next request can inspect it, check it or edit it. It works with or
+without `--project`:
+
+```sh
+pcbcraft-cli mcp
+```
+
+```json
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_sch"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_sch","board":"/absolute/path/layout/Routed.kicad_pcb"}}
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pcb"}}
+```
+
+| Input | What is read |
+| --- | --- |
+| `.kicad_pro` | The project settings, the same-name `.kicad_sch` with its child sheets and, when it exists, the same-name `.kicad_pcb` |
+| Root `.kicad_sch` | The schematic and its child sheets |
+| Standalone `.kicad_pcb` | The board alone, without a schematic |
+| Any other name | The file as a root schematic, with its child sheets |
+
+`path` and `board` must be absolute. `board` pairs a project file or a root schematic
+with a `.kicad_pcb` of any name in any folder; a standalone board takes no `board`.
+
+Before a file is read, the session checks only the form of the parameters: `path` is
+present, `path` and a given `board` are absolute and at most 4096 characters, and no
+other parameter is sent. It does not check a file's name or type first. The suffix of
+`path` selects how the file is read, in any letter case: `.kicad_pro` as project
+settings, `.kicad_pcb` as a standalone board and every other name, with or without a
+suffix, as a root schematic. `board` is read as a board whatever its name.
+
+Each reader then checks the content only as far as it needs it, after the file was
+read. A schematic or a board that does not parse as one returns `invalid_params`, and
+a board that is not UTF-8 text returns `unavailable`. Project settings need only be a
+JSON object: other JSON returns `invalid_params`, but a `.kicad_pro` that holds an
+unrelated JSON object is accepted, and the import goes on with the same-name
+schematic and the settings the object does not give left at their defaults. So a mistyped
+path can make the session read another file the process may read, up to the size
+limit of the kind it is read as.
+
+The conversion, its limits and its refusals are the ones of the
+[KiCad import](../schematic/kicad-import.md) on the desktop and in
+`pcbcraft-cli import-kicad`, and the session holds the same project those write.
+The reply is complete when the call returns, also with `inspect: false`:
+
+```json
+{"revision":31,"report":[{"what":"other board drawings left out","count":1}]}
+```
+
+`report` lists what the import left out or changed, as
+`project.import_kicad_schematic` does: the `[{what, count}]` shape is stable and the
+descriptions may be reworded. A project file without a same-name board imports the
+schematic and reports `matching KiCad board file not found`.
+
+The import is one edit, so `edit.undo` returns to the project that was open. The
+session's saved location does not change: write the imported project with
+`file.save_as`. `file.save` refuses after an import, also when the import gives
+the same document the session opened, so it never writes over the opened
+project; after `edit.undo` back to that project it works again. Model files are linked, not embedded, as `import-kicad` does
+without `--models`.
+
+Importing the same files again replaces the project with the same document: the
+object IDs the session reserved in between stay reserved, so a later save never
+gives a retired ID to a new object.
+
+The session finishes an import it has started, also when the client stops waiting
+for the reply. If no reply arrives, read `revision` and `project` with
+`inspect_project` before sending the import again: a second import is a second
+edit and a second Undo step.
+
+The session reads every file with the permissions of the `pcbcraft-cli` process.
+It reads the inputs in the table above and, for a board, the 3D model files its
+footprints name: files beside the board, and stock models through the KiCad
+preferences and `*_3DMODEL_DIR` environment variables of that process, as
+[STEP models](../schematic/kicad-import.md#step-models) describes. A linked model
+adds its SHA-256 and size to the project, not its bytes. Child sheets must be
+regular files inside the root schematic's folder. On Linux and macOS a sheet or a folder that is replaced by a
+link while the import runs is refused, not read from outside that folder. Nothing
+is written or locked. The import fails as a whole, and
+the open project, its revision and its Undo history stay as they were, when:
+
+- `path` is missing, `path` or a given `board` is relative or longer than 4096
+  characters, or another parameter is sent: `invalid_params`. `board` is optional.
+- The input or the same-name schematic of a project file is missing, or a project
+  file or a board may not be read or is not a regular file, such as a folder or a
+  pipe: `unavailable`, with the file and the reason. A pipe is refused without
+  being read, so it cannot hold up the session.
+- The importer refuses the design, a schematic or child sheet may not be read, a
+  child sheet is missing or lies outside the root schematic's folder, or the
+  project settings are not a JSON object: `invalid_params`, with every reason the
+  importer found.
+- Project settings are over 4 MiB, a sheet is over 8 MiB, or another schematic or
+  conversion limit is exceeded: `cap_exceeded`.
+- The board is over a limit of the board reader, such as an ASCII `.kicad_pcb` over
+  96 MiB (`the board is larger than 96 MiB`) or one with more footprints, pads or zone
+  records than it reads: `invalid_params`, not `cap_exceeded`, with the limit in the
+  message. Do not tell a board size limit from a refused board by the code.
+
 Every other `file.` command still returns `needs_live_editor`. `list_commands`,
 `describe_command` and `describe_commands` list `file.save`, `file.save_as`, `file.versions`,
 `file.restore_version`, `file.local_versions`, `file.restore_local_version`,
-`file.compare_board` and `file.compare_design` with the session's scope; a `--read-only`
+`file.compare_board`, `file.compare_design` and `file.import_kicad` with the session's scope; a `--read-only`
 session refuses them with `out_of_scope`.
 
 To give a reviewer only command-level read access, start a separate headless process:

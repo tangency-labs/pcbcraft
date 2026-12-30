@@ -753,6 +753,7 @@ fn overlap_sites_keep_the_disk_inside_every_filled_zone() {
             dropped: 0,
             removed: Vec::new(),
             clearance_nm: 200_000,
+            edge_clearance_nm: 0,
         }
     };
     let collect = |zones: &[&ZoneFill]| {

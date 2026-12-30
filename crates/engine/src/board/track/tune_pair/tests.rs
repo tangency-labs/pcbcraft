@@ -350,6 +350,29 @@ fn a_dry_run_changes_nothing() {
     }
 }
 
+/// With `at_most`, a cap the run cannot hold fills it, and every cap at and just above the
+/// boundary between bump counts gets a requested length that never falls as the cap grows and
+/// never passes it: the pair path uses the same cap rule as a single track (#2100).
+#[test]
+fn at_most_on_a_pair_never_gets_less_for_a_larger_cap() {
+    let (mut f, tracks) = routed();
+    let request = |s: &mut Session, cap: i64| {
+        let reply = tune(s, tuning(f.pair, tracks, json!({"add_length_nm":cap,"at_most":true,"dry_run":true}))).unwrap();
+        reply["tune_pair_length"]["requested_added_nm"].as_i64().unwrap()
+    };
+    let filled = request(&mut f.s, 900 * MM);
+    assert!(filled > 0 && filled < 900 * MM, "{filled}");
+    // The cap one bump's full height reaches, and the caps around it, step by step.
+    let one = request(&mut f.s, 4 * MM);
+    let mut previous = 0;
+    for cap in (one - 3..=one + 3).chain([filled - 1, filled, filled + 1]) {
+        let add = request(&mut f.s, cap);
+        assert!(add <= cap && add >= previous, "cap {cap}: {add} after {previous}");
+        previous = add;
+    }
+    assert_eq!(previous, filled, "a cap past what the run holds gets all of it");
+}
+
 /// One straight test track from `a` to `b` on `layer`, `width` wide.
 fn track(layer: u128, width_nm: i64, a: Point, b: Point) -> Track {
     Track { id: Uuid::from_u128(1), locked: false, layer: Uuid::from_u128(layer), width_nm, start: a, end: b }

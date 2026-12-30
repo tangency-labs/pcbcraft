@@ -70,6 +70,8 @@ pub enum ToolIcon {
     Move,
     Rotate,
     Mirror,
+    /// Top-to-bottom mirror (Mirror Y): the Mirror glyph across a horizontal axis.
+    MirrorVertical,
     Rules,
     Erc,
     Annotate,
@@ -2002,6 +2004,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, icon: ToolIcon, center: Pos2, size: 
         | ToolIcon::Move
         | ToolIcon::Rotate
         | ToolIcon::Mirror
+        | ToolIcon::MirrorVertical
         | ToolIcon::Rules
         | ToolIcon::Erc
         | ToolIcon::Annotate

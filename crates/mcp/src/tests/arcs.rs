@@ -112,3 +112,98 @@ fn circular_arc_diffs_and_native_bytes_match_live_and_headless() {
     replay_transform.apply(TRANSFORM_ARCS, &transform_params).unwrap();
     assert_eq!(encode_documents(replay_transform.snapshot().unwrap()).unwrap(), encode_documents(editor.0.snapshot().unwrap()).unwrap());
 }
+
+/// Both numeric and circular-guide radius routes return the same structured blocked refusal
+/// on headless and live MCP when the centerline radius is below half the track width.
+#[test]
+fn radius_route_blocked_radius_matches_live_and_headless() {
+    use pcbcraft_engine::board::circular_guide::{ROUTE_GUIDE, circles};
+    use pcbcraft_engine::board::drawing::ADD_DRAWING;
+    use pcbcraft_engine::board::radius_route::ROUTE_RADIUS;
+    let mut setup = Session::default();
+    setup.apply("project.new", &json!({"create_board":true})).unwrap();
+    setup.apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"expected_revision":setup.revision()})).unwrap();
+    let board = setup.project().unwrap().board_target().unwrap();
+    let view = setup.project().unwrap().board_view(board).unwrap();
+    let copper = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Copper).unwrap().id;
+    let silk = view.layers().into_iter().find(|l| l.purpose == LayerPurpose::Silkscreen).unwrap().id;
+    setup
+        .apply(
+            ADD_DRAWING,
+            &json!({
+                "board": board.board,
+                "layer": silk,
+                "closed": true,
+                "stroke_nm": 100_000,
+                "points": [{"x_nm": 7_000_000, "y_nm": 10_000_000}, {"x_nm": 13_000_000, "y_nm": 10_000_000}],
+                "arcs": [
+                    {"edge": 0, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"},
+                    {"edge": 1, "center": {"x_nm": 10_000_000, "y_nm": 10_000_000}, "direction": "clockwise"}
+                ],
+                "expected_revision": setup.revision()
+            }),
+        )
+        .unwrap();
+    let guide = circles(setup.project().unwrap().board_view(board).unwrap()).remove(0);
+    let snapshot = setup.snapshot().unwrap();
+    let expected_bytes = encode_documents(snapshot.clone()).unwrap();
+    let mut headless = Headless::with_project(snapshot.clone());
+    let mut live = Session::default();
+    live.open_snapshot(snapshot);
+    let mut editor = OpenEditor(live);
+    let version = pcbcraft_engine::command_api::COMMAND_API_VERSION;
+    let rev = editor.0.revision();
+    let cases = [
+        (
+            ROUTE_RADIUS,
+            json!({
+                "board": board.board,
+                "expected_revision": rev,
+                "layer": copper,
+                "start": {"x_nm": 10_000_000, "y_nm": 10_000_000},
+                "tangent": {"x_nm": 11_000_000, "y_nm": 10_000_000},
+                "toward": {"x_nm": 12_000_000, "y_nm": 12_000_000},
+                "radius_nm": 150_000,
+                "width_nm": 400_000,
+            }),
+        ),
+        (
+            ROUTE_GUIDE,
+            json!({
+                "board": board.board,
+                "expected_revision": rev,
+                "guide": guide.address,
+                "layer": copper,
+                "from": {"x_nm": 20_000_000, "y_nm": 10_000_000},
+                "to": {"x_nm": 20_000_000, "y_nm": 20_000_000},
+                "clearance_nm": 2_650_000,
+                "width_nm": 400_000,
+                "inside": true,
+            }),
+        ),
+    ];
+    for (command, mut params) in cases {
+        for dry_run in [true, false] {
+            params["dry_run"] = json!(dry_run);
+            let payload = json!({"command": command, "version": version, "inspect": false, "params": params});
+            let h = headless.call("engine.execute", payload.clone()).unwrap_err();
+            let l = call_editor(&mut editor, &json!({"method": "engine.execute", "params": payload})).unwrap_err();
+            assert_eq!(h, l);
+            assert_eq!(h.code(), "invalid_params");
+            assert!(h.message().contains("blocked"), "{}", h.message());
+            assert!(h.message().contains("400000"), "{}", h.message());
+            assert!(h.message().contains("150000"), "{}", h.message());
+            assert_eq!(
+                h.details(),
+                &json!({
+                    "reason": "radius_too_small",
+                    "width_nm": 400_000,
+                    "radius_nm": 150_000,
+                    "min_radius_nm": 200_000,
+                })
+            );
+            assert_eq!(editor.0.revision(), rev);
+            assert_eq!(encode_documents(editor.0.snapshot().unwrap()).unwrap(), expected_bytes);
+        }
+    }
+}

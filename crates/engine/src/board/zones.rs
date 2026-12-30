@@ -443,9 +443,7 @@ impl PourKeepoutSteps {
             validate_outline_edges(ring, self.edge, end, &mut self.twice_area)?;
             self.edge = end;
             if end == ring.len() {
-                if self.twice_area == 0 {
-                    return Err("A zone must enclose a nonzero area.".into());
-                }
+                nonzero_area(self.twice_area)?;
                 self.edge = 0;
                 self.twice_area = 0;
                 self.ring += 1;
@@ -505,15 +503,94 @@ fn validate_outline_edges(points: &[Point], start: usize, end: usize, area: &mut
     }
     Ok(())
 }
-/// Require at least three distinct bounded vertices, nonzero area and no crossing/touching edges.
+/// Smallest area, in square nanometres, that a new or changed zone outline or hole may enclose.
+/// The planar kernel cannot build a face from a loop only a few nanometres across, and one such
+/// zone would make the whole board's fill unavailable. Stored rings below it still open, so the
+/// board can be repaired; [`refuse_small_rings`] checks an edit.
+pub const MIN_AREA_NM2: i128 = 1_000_000;
+
+/// Refuse a ring whose accumulated twice-signed area, from [`validate_outline_edges`], is zero.
+fn nonzero_area(twice_area: i128) -> Result<(), String> {
+    if twice_area == 0 { Err("A zone must enclose a nonzero area.".into()) } else { Ok(()) }
+}
+
+/// Refuse a ring whose accumulated twice-signed area, from [`validate_outline_edges`], is zero or
+/// encloses less than [`MIN_AREA_NM2`].
+fn enclosed_area(twice_area: i128) -> Result<(), String> {
+    nonzero_area(twice_area)?;
+    if twice_area.abs() < 2 * MIN_AREA_NM2 {
+        Err("A zone outline must enclose at least 1 µm²; this one is too small to fill.".into())
+    } else {
+        Ok(())
+    }
+}
+
+/// Twice the signed area of a closed ring of bounded vertices.
+fn twice_signed_area(ring: &[Point]) -> i128 {
+    (0..ring.len())
+        .map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+        .map(|(a, b)| i128::from(a.x_nm) * i128::from(b.y_nm) - i128::from(b.x_nm) * i128::from(a.y_nm))
+        .sum()
+}
+
+/// Refuse an edit that gives a zone an outline or hole smaller than [`MIN_AREA_NM2`]. A ring
+/// that `before` already holds is left alone, whichever zone holds it now: a board saved
+/// without the minimum takes other edits and can be repaired zone by zone.
+///
+/// # Errors
+///
+/// Names the zone and the ring rule.
+pub(crate) fn refuse_small_rings(before: &super::Board, after: &super::Board) -> Result<(), String> {
+    for zone in &after.zones {
+        for ring in std::iter::once(&zone.points).chain(&zone.holes) {
+            if let Err(why) = enclosed_area(twice_signed_area(ring))
+                && !before.zones.iter().any(|earlier| earlier.points == *ring || earlier.holes.contains(ring))
+            {
+                return Err(format!("Zone {}: {why}", zone.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Remove the holes that leave out less than [`MIN_AREA_NM2`], and return how many there were.
+/// Import uses this so that a negligible hole cannot cost the whole area around it. A hole
+/// counts by its own area when it is a simple polygon, else by its bounding box, so a larger
+/// invalid hole stays and is refused.
+pub(crate) fn drop_negligible_holes(holes: &mut Vec<Vec<Point>>) -> usize {
+    let extent = |values: &mut dyn Iterator<Item = i64>| {
+        values
+            .fold(None, |range: Option<(i64, i64)>, value| Some(range.map_or((value, value), |(low, high)| (low.min(value), high.max(value)))))
+            .map_or(0, |(low, high)| i128::from(high) - i128::from(low))
+    };
+    let before = holes.len();
+    holes.retain(|ring| {
+        let area = if validate_simple_polygon(ring).is_ok() {
+            twice_signed_area(ring).abs() / 2
+        } else {
+            extent(&mut ring.iter().map(|point| point.x_nm)) * extent(&mut ring.iter().map(|point| point.y_nm))
+        };
+        area >= MIN_AREA_NM2
+    });
+    before - holes.len()
+}
+
+/// Require at least three distinct bounded vertices, an area of at least [`MIN_AREA_NM2`] and no
+/// crossing/touching edges: a zone outline, hole or other copper-area ring.
 pub fn validate_outline(points: &[Point]) -> Result<(), String> {
     validate_outline_vertices(points)?;
     let mut area = 0i128;
     validate_outline_edges(points, 0, points.len(), &mut area)?;
-    if area == 0 {
-        return Err("A zone must enclose a nonzero area.".into());
-    }
-    Ok(())
+    enclosed_area(area)
+}
+/// Require a simple polygon with at least three distinct bounded vertices, nonzero area and no
+/// crossing/touching edges, without the zone minimum area; for drawn outlines such as component
+/// outlines in fabrication output.
+pub fn validate_simple_polygon(points: &[Point]) -> Result<(), String> {
+    validate_outline_vertices(points)?;
+    let mut area = 0i128;
+    validate_outline_edges(points, 0, points.len(), &mut area)?;
+    nonzero_area(area)
 }
 /// Total authored vertices across a zone's exterior outline and any enclosed holes.
 fn zone_point_count(zone: &Zone) -> usize {
@@ -547,14 +624,32 @@ fn validate_holes_topology(points: &[Point], holes: &[Vec<Point>]) -> Result<pcb
     }
     Ok(material)
 }
-/// Validate the authored exterior and holes and build the corresponding planar material.
+/// Validate a new exterior and its holes, with the minimum area, and build their planar material.
 pub(crate) fn material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    ring_material(points, holes, validate_outline)
+}
+
+/// Build the planar material of stored rings, or of rings projected from authored ones such as a
+/// placed footprint's rule area. A stored ring may predate [`MIN_AREA_NM2`], and placement rounds
+/// vertices to whole nanometres, which can take a ring slightly below it, so only the
+/// simple-polygon and topology rules apply here.
+pub(crate) fn projected_material(points: &[Point], holes: &[Vec<Point>]) -> Result<pcbcraft_geometry::planar::Regions, String> {
+    ring_material(points, holes, validate_simple_polygon)
+}
+
+/// Check the vertex budget and each ring with `ring`, then the holes' topology, and build the
+/// planar material.
+fn ring_material(
+    points: &[Point],
+    holes: &[Vec<Point>],
+    ring: fn(&[Point]) -> Result<(), String>,
+) -> Result<pcbcraft_geometry::planar::Regions, String> {
     if holes.iter().fold(points.len(), |total, ring| total.saturating_add(ring.len())) > MAX_POINTS {
         return Err("A zone's exterior and holes may contain up to 256 vertices in total.".into());
     }
-    validate_outline(points)?;
+    ring(points)?;
     for hole in holes {
-        validate_outline(hole)?;
+        ring(hole)?;
     }
     validate_holes_topology(points, holes)
 }
@@ -638,12 +733,12 @@ impl ZoneValidation {
     /// Check one zone's electrical owner, shape and cumulative point contribution.
     pub(crate) fn row(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
         self.owner(project, z)?;
-        if z.holes.is_empty() { validate_outline(&z.points) } else { material(&z.points, &z.holes).map(|_| ()) }
+        if z.holes.is_empty() { validate_simple_polygon(&z.points) } else { projected_material(&z.points, &z.holes).map(|_| ()) }
     }
 
     /// Check one zone's cumulative point and layer contribution, identity, net, copper layers
     /// (nonempty, distinct, ascending and all copper on this board) and options,
-    /// leaving its outline and holes to [`validate_outline`], [`material`] or [`ZoneValidationSteps`].
+    /// leaving its outline and holes to [`validate_simple_polygon`], [`projected_material`] or [`ZoneValidationSteps`].
     fn owner(&mut self, project: &Project, z: &Zone) -> Result<(), String> {
         self.points = self.points.saturating_add(zone_point_count(z));
         if self.points > MAX_TOTAL_POINTS {
@@ -758,9 +853,7 @@ impl ZoneValidationSteps {
                 *budget -= 1;
                 self.edge_cursor = end;
                 if self.edge_cursor == z.points.len() {
-                    if self.area == 0 {
-                        return Err("A zone must enclose a nonzero area.".into());
-                    }
+                    nonzero_area(self.area)?;
                     self.edge_cursor = 0;
                     self.area = 0;
                     if z.holes.is_empty() {
@@ -781,9 +874,7 @@ impl ZoneValidationSteps {
                 *budget -= 1;
                 self.edge_cursor = end;
                 if self.edge_cursor == hole.len() {
-                    if self.area == 0 {
-                        return Err("A zone must enclose a nonzero area.".into());
-                    }
+                    nonzero_area(self.area)?;
                     self.ring_cursor += 1;
                     self.edge_cursor = 0;
                     self.area = 0;

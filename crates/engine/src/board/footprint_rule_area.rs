@@ -52,6 +52,14 @@ pub enum Restriction {
     Footprints,
 }
 
+/// Check a footprint's local rule areas: the count and point totals, distinct valid IDs, names,
+/// restrictions, layers, offsets within the footprint range, and simple rings. Rings follow
+/// the simple-polygon rules of [`zones::projected_material`] but not the 1 µm² minimum of
+/// stored board zones, so a saved footprint revision that met the earlier rules still opens.
+///
+/// # Errors
+///
+/// Names the geometry limit, the invalid area, or the ring rule a boundary or hole breaks.
 pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
     let mut ids = BTreeSet::new();
     if areas.len() > MAX_AREAS || areas.iter().map(point_count).sum::<usize>() > zones::MAX_TOTAL_POINTS {
@@ -78,7 +86,9 @@ pub(crate) fn validate(areas: &[RuleArea]) -> Result<(), String> {
         {
             return Err(format!("Invalid footprint rule area {:?}.", area.id));
         }
-        zones::material(&area.boundary, &area.holes)?;
+        // Footprint-local rings keep the simple-polygon rules without the zone minimum area, so a
+        // saved footprint revision that met them still opens.
+        zones::projected_material(&area.boundary, &area.holes)?;
     }
     Ok(())
 }
@@ -183,7 +193,7 @@ pub(crate) fn refuse_collapsed_placements(before: &super::Board, after: &super::
         let project = |ring: &[Point]| ring.iter().map(|point| footprint.point(*point)).collect::<Vec<_>>();
         for area in &definition.rule_areas {
             let holes: Vec<_> = area.holes.iter().map(|ring| project(ring)).collect();
-            zones::material(&project(&area.boundary), &holes).map_err(|why| {
+            zones::projected_material(&project(&area.boundary), &holes).map_err(|why| {
                 let side = if footprint.bottom { "back" } else { "front" };
                 let name = placed_name(footprint, area);
                 format!(
@@ -276,7 +286,7 @@ pub(super) fn placed(view: BoardView<'_>, includes: impl Fn(&RuleArea) -> bool) 
 pub(super) struct PlacedArea {
     pub area: PourKeepout,
     pub owner: String,
-    disallow: Vec<Restriction>,
+    pub(super) disallow: Vec<Restriction>,
     pub exception: Exception,
 }
 
@@ -374,7 +384,7 @@ impl CopperKeepouts {
         let mut parsed = Vec::with_capacity(areas.len());
         for placed in areas {
             let area = placed.area;
-            let region = zones::material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
+            let region = zones::projected_material(&area.points, &area.holes).map_err(|e| format!("{}: {e}", area.name))?;
             let bounds = region.bounds_nm().ok_or_else(|| format!("{} has no material", area.name))?;
             parsed.push(CopperKeepout {
                 owner: placed.owner,

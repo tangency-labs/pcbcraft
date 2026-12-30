@@ -599,6 +599,20 @@ Headless sessions refuse window commands with a reason. The exceptions are
 its snapshot back to that project, and `file.save_as`, which writes it as a new
 project; see [saving a headless session](automation/headless-mcp.md#save-a-headless-session).
 
+An editable headless session also runs `file.import_kicad` with the same `path` and
+`board` parameters as the live command in the table above. It reads a `.kicad_pro`
+with its companions, a root `.kicad_sch` with its child sheets or a standalone
+`.kicad_pcb`, and returns when the import is done, with the new `revision` and the
+conversion `report`. No dialog, operation ID or follow-up call is involved:
+
+```json
+{"command":"file.import_kicad","params":{"path":"/absolute/path/Amplifier.kicad_pro"}}
+```
+
+A refused import leaves the open project unchanged. See
+[importing a KiCad project in headless MCP](automation/headless-mcp.md#import-a-kicad-project)
+for the inputs, the reply and the refusals.
+
 The native live connection also exposes `ui.handles`, `ui.at`, `ui.project`,
 `ui.window`, `ui.resize`, `ui.screenshot` and queued pointer, keyboard, text and
 wheel input through `execute`. `ui.screenshot` returns a PNG of the main window or one
@@ -697,7 +711,9 @@ definitions. An invalid or repeated electrical target rejects the entire edit.
 
 `pcb.analyze_track_capacity` checks every routed track of one addressed net
 against a requested current and an allowed temperature rise with the published
-IPC-2221 relationship. The request takes a scoped net target, persistent or
+IPC-2221 relationship by default. Select `method.name: ipc2152_v1` and supply
+parsed JSON in `method.chart_file` for chart lookup instead. Missing data never
+falls back to the formula. The request takes a scoped net target, persistent or
 derived as the net-class chooser accepts, a current in exact amperes and a
 temperature rise in exact kelvin. The versioned reply reports one row per segment — width, finished
 copper thickness with basis, outer or inner class, typed capacity and status —
@@ -707,7 +723,11 @@ shared segment-and-finding listing budget truncates a very large net. Vias, pads
 named as not checked, unknown copper thickness stays unknown, and branch
 currents are not resolved, so every segment is checked against the full
 requested current. The command is read-only, works headless and live, and
-keeps its report with `inspect: false`. See
+keeps its report with `inspect: false`. Charts whose live request (including
+the envelope and token) exceeds the 64 KiB (65,536-byte) first-frame limit are
+refused before reaching the editor with `connection_failed`; run headless
+analysis on a saved copy instead of splitting the chart, because splitting
+changes the lookup. See
 [Track current capacity](pcb/track-capacity.md) for the method, sources and
 net resolution.
 
@@ -829,6 +849,16 @@ flipped up. Existing copper, zones, holes and pads it cannot write are listed in
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
 
+`pcb.export_idf` writes the board as IDF 3.0 board (`.emn`) and library
+(`.emp`) files for mechanical tools, in millimetres from the placement origin
+with Y up: the outline with cutouts and thickness, drilled holes, keepouts from
+footprint rule areas, and each part's placement with side and rotation. A
+part's outline is its courtyard and its height comes from the courtyard's
+recorded height band; a part without a recorded height is listed in `findings`
+and left out, never given an invented height. Bottom-side rotations follow the
+IDF rule (flip about the part's Y axis, then turn in its own frame). It edits
+nothing, gives the same bytes for the same board and project name, and keeps
+its reply with `inspect: false`; see [IDF export](formats/idf-export.md).
 `pcb.export_ipc2581` writes the board as one IPC-2581 revision C file with its
 layers, stackup, copper, mask, paste, legend, holes, nets, placements and BOM,
 for Base or the assembly variant `variant` names. It is refused where the Gerber
