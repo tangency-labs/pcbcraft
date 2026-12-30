@@ -69,6 +69,10 @@ path contains `=` or `%`: rename the folder or file first. **Not Now** asks
 again the next time.
 **Don’t Ask Again** stops the offer.
 
+Before you add or update the entry, check the path in the dialog. The launcher
+runs whatever file is at that path. Keep the AppImage in a folder that only
+you or a trusted administrator can change.
+
 To add, update or remove the entry later, choose
 **Help → Application Menu Entry…**. After you move or rename the AppImage, open
 it from its new location and click **Update Menu Entry**. Until then the menu

@@ -328,7 +328,15 @@ impl MenuEntry {
                     ));
                 }
             }
-            ui.label(shell::dim(format!("This AppImage: {}", image.display())));
+            ui.add(egui::Label::new(shell::dim(format!("This AppImage: {}", image.display()))).wrap());
+            let write = match self.status {
+                Some(Status::Missing) | None => Some(("Add to Menu", dialog_target!("menu_entry", "add"))),
+                Some(Status::Outdated { .. }) => Some(("Update Menu Entry", dialog_target!("menu_entry", "update"))),
+                _ => None,
+            };
+            if write.is_some() {
+                ui.add(egui::Label::new("The launcher runs whatever file is at this path. Keep the AppImage in a folder only you or a trusted administrator can change.").wrap());
+            }
             match &self.message {
                 Some(Ok(message)) => {
                     ui.label(message);
@@ -339,11 +347,6 @@ impl MenuEntry {
                 None => {}
             }
             ui.horizontal(|ui| {
-                let write = match self.status {
-                    Some(Status::Missing) | None => Some(("Add to Menu", dialog_target!("menu_entry", "add"))),
-                    Some(Status::Outdated { .. }) => Some(("Update Menu Entry", dialog_target!("menu_entry", "update"))),
-                    _ => None,
-                };
                 if let Some((label, target)) = write
                     && named_button(ui, true, label, target).clicked()
                 {

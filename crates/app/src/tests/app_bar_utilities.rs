@@ -133,11 +133,13 @@ fn update_indicator_opens_the_available_release_from_home() {
 /// stops the offer, and Help still adds the entry, updates it after a move and removes it.
 #[test]
 fn appimage_menu_entry_is_offered_once_and_managed_from_help() {
+    const WARNING: &str =
+        "The launcher runs whatever file is at this path. Keep the AppImage in a folder only you or a trusted administrator can change.";
     use crate::menu_entry::{Folders, MenuEntry};
     let root = tempfile::tempdir().unwrap();
     let folders = Folders::new(root.path().join("share"), Vec::new());
     let entry = root.path().join("share/applications/io.tangencylabs.pcbcraft.desktop");
-    let image = root.path().join("Downloads/PCBcraft.AppImage");
+    let image = root.path().join("Downloads/".repeat(12)).join("PCBcraft.AppImage");
     let mut h = harness();
     h.run();
     assert!(matches!(h.state().dialog, Dialog::None), "no offer outside an AppImage");
@@ -150,6 +152,8 @@ fn appimage_menu_entry_is_offered_once_and_managed_from_help() {
     h.run();
     assert!(matches!(h.state().dialog, Dialog::MenuEntry), "the first launch offers the entry");
     h.get_by_label("Add PCBcraft to your application menu to start this AppImage from the launcher.");
+    let warning = h.get_by_label(WARNING).rect();
+    assert!(warning.height() > h.get_by_label("Add to Menu").rect().height(), "the warning wraps");
     click(&mut h, "Don’t Ask Again");
     assert!(matches!(h.state().dialog, Dialog::None));
     assert!(!h.state().preferences.offer_appimage_menu_entry);
@@ -161,15 +165,18 @@ fn appimage_menu_entry_is_offered_once_and_managed_from_help() {
     choose(&mut h, "Help", "Application Menu Entry…");
     click(&mut h, "Add to Menu");
     h.get_by_label("PCBcraft is now in your application menu.");
+    assert!(h.query_by_label(WARNING).is_none());
     h.get_by_label("PCBcraft is in your application menu and starts this AppImage.");
     assert!(entry.exists());
     click(&mut h, "Close");
     assert!(matches!(h.state().dialog, Dialog::None));
 
-    let moved = root.path().join("Apps/PCBcraft.AppImage");
+    let moved = root.path().join("Applications/".repeat(12)).join("PCBcraft.AppImage");
     h.state_mut().menu_entry = MenuEntry::with_target(moved.clone(), folders.clone());
     choose(&mut h, "Help", "Application Menu Entry…");
     h.get_by_label(&format!("The application menu entry starts {}. Update it to start this AppImage.", image.display()));
+    let warning = h.get_by_label(WARNING).rect();
+    assert!(warning.height() > h.get_by_label("Update Menu Entry").rect().height(), "the warning wraps");
     click(&mut h, "Update Menu Entry");
     h.get_by_label("PCBcraft is in your application menu and starts this AppImage.");
     assert_eq!(crate::menu_entry::status(&folders, &moved), crate::menu_entry::Status::Current);
