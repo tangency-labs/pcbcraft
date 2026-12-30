@@ -538,6 +538,26 @@ fn e_edits_a_label_or_sheet_selected_alone() {
     }
 }
 
+/// With a hierarchical label selected alone, E over a symbol still edits that symbol.
+#[test]
+fn e_over_a_symbol_ignores_a_label_selected_alone() {
+    let (mut h, child, out) = label_harness();
+    show_child(&mut h, child);
+    let project = h.state().session.project().unwrap().for_sheet(child).unwrap();
+    let (symbol, at) = (project.symbols()[0].id(), project.symbols()[0].position);
+    let schematic = &mut h.state_mut().views.active.schematic;
+    schematic.selection = pcbcraft_engine::selection::Selection::one_hierarchical_label(out);
+    schematic.selected_hierarchy = None;
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let pointer = h.state().views.active.camera.screen(at, canvas);
+    h.hover_at(pointer);
+    h.run();
+    h.key_press(Key::E);
+    h.run();
+    assert!(!matches!(h.state().dialog, crate::Dialog::Hierarchy(_)));
+    assert_eq!(h.state().views.active.schematic.selection.single_symbol(), Some(symbol.as_str()));
+}
+
 /// A window box that holds a sheet pin's stub and name but not its sheet selects the pin alone,
 /// under the Sheets filter. Ctrl+click adds and removes the pin, and a pin picked alone by a
 /// plain click joins a Ctrl box (#2123).

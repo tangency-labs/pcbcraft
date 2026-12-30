@@ -988,15 +988,6 @@ pub(super) fn input(
             return Some(Some(Click::HierarchyAction(kind, id, action)));
         }
     }
-    // E edits a label or sheet that a box or Ctrl+click selects alone, as after a plain click.
-    if target.is_none()
-        && let Some((kind, id)) = lone_item(group)
-        && kind.allowed(filters)
-        && kind.exists(project, id)
-        && keymap.consume(ui.ctx(), crate::keymap::SCHEMATIC_EDIT)
-    {
-        return Some(Some(Click::HierarchyAction(kind, id, Action::Edit)));
-    }
     // Shift, Ctrl or Command with a click on a sheet body, hierarchical label or sheet pin adds
     // or toggles it in the selection.
     if let Some((kind, id, _)) = hovered
