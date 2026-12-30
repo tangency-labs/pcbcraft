@@ -2903,8 +2903,17 @@ mod tests {
     fn navigation_row_labels_fit_the_settings_label_column() {
         let ctx = egui::Context::default();
         pcbcraft_chrome::install(&ctx);
-        let labels =
-            ["Scrolling", "Horizontal pan", "Vertical pan", "Zoom direction", "Zoom speed", "Zoom around", "Middle-button drag", "Right-button drag"];
+        let labels = [
+            "Scrolling",
+            "Two-finger scroll pans",
+            "Horizontal pan",
+            "Vertical pan",
+            "Zoom direction",
+            "Zoom speed",
+            "Zoom around",
+            "Middle-button drag",
+            "Right-button drag",
+        ];
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let t = pcbcraft_chrome::Tokens::get();
             let column = t.form_label_width * 2.0 + t.space_8;
