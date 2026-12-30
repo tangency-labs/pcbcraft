@@ -28,6 +28,11 @@ fn square(x: i64, y: i64, side: i64) -> OutlineContour {
     OutlineContour::straight(&[p(x, y), p(x + side, y), p(x + side, y + side), p(x, y + side)])
 }
 
+/// The flattened board with its sub-micron guard removed, as fill removes it with the clearance.
+fn guarded(stock: &FlatMaterial) -> Regions {
+    stock.board.offset_line_arc(-stock.guard_nm).unwrap()
+}
+
 /// An outline of disjoint closed contours, each its own boundary-meeting component.
 fn outline(polygons: Vec<OutlineContour>) -> Outline {
     let count = polygons.len();
@@ -124,6 +129,7 @@ fn straight_outlines_keep_their_exact_material() {
     let squares = outline(vec![square(0, 0, 20_000_000), square(5_000_000, 5_000_000, 5_000_000)]);
     let flat = squares.flattened_material(0).unwrap();
     assert_eq!(flat.chord_error_nm, 0);
+    assert_eq!(flat.guard_nm, 0);
     assert_eq!(flat.board, squares.closed_material().unwrap().0);
 }
 
@@ -134,6 +140,7 @@ fn a_circular_cut_out_is_a_flattened_void_of_the_board() {
     let center = p(10_000_000, 10_000_000);
     let material = outline(vec![square(0, 0, 20_000_000), circle(center, 2_000_000)]).flattened_material(1_000).unwrap();
     assert_eq!(material.chord_error_nm, OUTLINE_CHORD_ERROR_NM);
+    assert_eq!(material.guard_nm, 0);
     let beside = |dx: i64, dy: i64| [center.x_nm + dx, center.y_nm + dy];
     assert_eq!(material.board.contains(beside(0, 0)).unwrap(), Some(false));
     // On the diagonal, midway between chord ends: the most a chord can cut off the circle.
@@ -170,9 +177,9 @@ fn a_notch_tangent_to_the_board_sides_flattens_to_valid_material() {
     assert_eq!(material.board.contains([1_000_000, 30_000_000]).unwrap(), Some(true));
     let disc = Regions::circle([15_000_000, 0], 30_000_000).unwrap();
     for rule in [0, 500] {
-        let stock = shape.flattened_material(rule).unwrap();
-        assert!(stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
-        assert_eq!(stock.board.contains([15_000_000, 15_002_000]).unwrap(), Some(true));
+        let stock = guarded(&shape.flattened_material(rule).unwrap());
+        assert!(stock.boolean(&disc, Operation::Intersection).unwrap().is_empty());
+        assert_eq!(stock.contains([15_000_000, 15_002_000]).unwrap(), Some(true));
     }
 }
 
@@ -190,8 +197,12 @@ fn submicron_rules_keep_the_true_circular_void_empty() {
     let disc = Regions::circle([10_000_000, 10_000_000], 2_000_000).unwrap();
     for rule in [0, 500] {
         let stock = shape.flattened_material(rule).unwrap();
-        assert!(stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
-        assert_eq!(stock.board.contains([11_002_000, 10_000_000]).unwrap(), Some(true));
+        assert_eq!(stock.guard_nm, 500);
+        // The chords alone reach into the void; the guard is what removes that stock.
+        assert!(!stock.board.boolean(&disc, Operation::Intersection).unwrap().is_empty());
+        let stock = guarded(&stock);
+        assert!(stock.boolean(&disc, Operation::Intersection).unwrap().is_empty());
+        assert_eq!(stock.contains([11_002_000, 10_000_000]).unwrap(), Some(true));
     }
 }
 
@@ -206,7 +217,7 @@ fn exact_material_preserves_original_arcs_without_submicron_inset() {
     let exact_area = exact.area().unwrap().value_nm2;
     assert!((exact_area - expected).abs() < 1e3, "exact area {exact_area} nm² != {expected} nm²");
     // Fill stock at sub-micron clearance is strictly smaller (chords + 500 nm inset).
-    let flat_zero = circular.flattened_material(0).unwrap().board.area().unwrap().value_nm2;
+    let flat_zero = guarded(&circular.flattened_material(0).unwrap()).area().unwrap().value_nm2;
     assert!(flat_zero < exact_area - 1e9, "flat stock {flat_zero} should stay strictly smaller than exact {exact_area}");
 
     // Outer square, circular cut-out, and nested inner square island.

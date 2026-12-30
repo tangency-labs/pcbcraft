@@ -38,7 +38,7 @@ both PCB Layout and the 3D viewer for that layer.
 | --- | --- | --- |
 | Set up | Copper count, stackup and materials, silkscreen settings | Layout › Board › Setup |
 | Place | Assign packages, place, move (M or drag), rotate (R), flip to the bottom side (F), exact X/Y/rotation/side in Properties, align and distribute | Layout › Place / Modify, Properties |
-| Draw | Active-layer lines and rectangles, Board Outline circles and arcs, corner rounds and chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
+| Draw | Active-layer lines and rectangles, circles and arcs on any layer except copper, corner rounds and chamfers, numeric dimensions and [silkscreen QR codes](pcb/qr-codes.md) | Draw, Properties |
 | Route | Tracks with an explicit width and clearance-aware 45° walkaround, **Shift+Left Click** or **Place next section** (with dimmed-tail preview while holding **Shift** or hovering the button, and **Ctrl+Shift+Click** for off-grid placement) to commit only the first previewed leg. Stable snapping to pads, track ends, circular arc ends and midpoints, and vias. Through vias with V or PgUp/PgDn mid-route, plus standalone vias | Layout › Route |
 | Modify | Click, box and U (connected) selection. Selection filters for tracks and vias. M and selection moves, held track drags and D with the [active router policy](pcb/route-planning.md#track-shove), width and via size in Properties, per-track/via locks, Delete. [Circular arcs](pcb/circular-copper-records.md#editing-circular-tracks-in-pcb-layout) are selected, moved, rotated, deleted and given a width or layer the same way | Layout › Modify, Properties |
 | Inspect | Net highlight (`), ruler (Ctrl+Shift+M), DRC with canvas markers, [DC voltage drop](pcb/voltage-drop.md#check-a-routed-net-in-pcb-layout) for a selected track's network, board summary when nothing is selected | Analyze, Properties |
@@ -79,6 +79,14 @@ whole shape, select it and drag its center handle or press **M**.
 For an open chain, click a segment to edit its length. Its second point
 moves along the segment and the next segment shares that point. Separate
 drawings do not stay connected when you resize them.
+
+**Circle** and **Arc** work the same way on every visible layer except copper,
+including silkscreen, mechanical, fabrication and user layers. The new shape uses
+the current line width and stays selected, so you can click its diameter or radius
+or drag its rim straight away. Unlike a Board Outline cut-out, a technical drawing
+may cross the board edge or another graphic. It does not change the board edge,
+clearance to the edge or copper zones. On a copper or hidden layer both tools are unavailable, and
+switching to one cancels an unfinished shape.
 
 **Track / line width** sets the stroke for new drawings. To change an
 existing path, select it and edit **Properties → Line width**. This changes
@@ -195,6 +203,17 @@ and save the package. Open the **Manufacturing** workspace and choose **Open ZIP
 to inspect the package you saved. Toggle layers separately to review copper,
 silkscreen, the board outline, drill hits and the assembly layers.
 
+For a bare-board panel, leave assembly layers off and choose **Repeat board in a panel**.
+Set rows, columns and gap, then expand **Copy rotations** for clockwise quarter turns
+in reading order. **Rails and registration** adds edge strips, top-side fiducials
+and non-plated tooling holes. Measure their centres right and down from the panel's
+top left. Include Board Outline, top copper, top mask and drill to see all these features.
+Check the displayed minimum gap before generating. **Save recipe** records the layout
+as one undoable project edit. Reopening the recipe and generating again uses the
+current board, not a frozen copy. The profile contains closed contours; it does not
+add breakaway tabs or scoring. **Check connectivity** in Manufacturing reports a panel
+of several copies as unsupported.
+
 [![Manufacturing preview of the LED flasher ZIP showing the verified package, preflight, layer toggles, and plated drill sizes and counts.](book/images/manufacturing-review.png)](book/images/manufacturing-review.png)
 
 ## Preview the board in 3D
@@ -309,10 +328,27 @@ use the open board geometry, including edits before Save.
 - <a name="align-to-a-reference-footprint"></a>[Align to a reference footprint](pcb/align-to-reference-footprint.md)
 - <a name="match-repeated-blocks"></a>[Match repeated blocks](pcb/match-repeated-blocks.md)
 - <a name="tidy-reference-text"></a>[Tidy reference text](pcb/tidy-reference-text.md)
+- <a name="bulk-reference-text"></a>[Edit the reference text of several footprints](pcb/bulk-reference-text.md)
 - <a name="placed-footprint-locks"></a>[Placed-footprint locks](pcb/locks.md#placed-footprint-locks) and
   <a name="fixed-tracks-and-vias"></a>[fixed tracks and vias](pcb/locks.md#fixed-tracks-and-vias)
 - <a name="fabrication-drill-files"></a>[Fabrication drill files](manufacturing/drill-files.md)
 - [Circular copper records, transforms and clipboard](pcb/circular-copper-records.md)
+
+## Place a footprint array
+
+Select 1–64 unlocked footprints linked to schematic parts, then choose **Modify › Place Array…**.
+The original selection occupies the first slot. Choose 2–256 slots and add at most 512 footprints
+in total. For example, one footprint in a 2 × 3 grid adds five new parts.
+
+- **Grid:** Choose the corner occupied by the original selection. Enter rows and columns,
+  then set the row and column pitch. A repeated axis needs a nonzero pitch. Copies keep their orientation.
+- **Circular:** Enter the count and center relative to board zero or the saved placement origin.
+  Choose the direction and either even spacing or an angle step. Copies rotate with the step by
+  default; change **Copy rotation** to keep the original orientation instead.
+
+Check the preview and courtyard warnings. **Cancel** leaves the project unchanged. **Place**
+adds the footprints and their new schematic counterparts with new references. Undo once to
+remove both sets of copies.
 
 ## Place a via array
 
@@ -333,16 +369,16 @@ out-of-range or coincident centers, a new short, or exceeding the board limit of
 | Slice | Stored formats | Stored |
 | --- | --- | --- |
 | 1. Footprint moves carry copper | none | — |
-| 2. Board rules (implemented) | board/59–/73, /75, /79–/97 | Board-scoped rule records |
+| 2. Board rules (implemented) | board/59–/73, /75, /79–/101 | Board-scoped rule records |
 | 2. Net classes (implemented) | project/20 for definitions; project/21 with bindings; instances/3 for board-owned bindings | Project class definitions and assignments to persistent net IDs; consumers add no saved vocabulary |
 | 3. Clearance while routing | none | — |
-| 4. Zones | board/59–/73, /75, /79–/97 | Zone outlines and island-removal settings; fills are not stored |
+| 4. Zones | board/59–/73, /75, /79–/101 | Zone outlines and island-removal settings; fills are not stored |
 | 5. Push-and-shove | none | — |
-| Placed-footprint lock metadata | [board/59–/73, /75, /79–/97](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
-| Named layer groups | [board/59–/73, /75, /79–/97](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
-| Via stitch groups | [board/86–/95, /97](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
+| Placed-footprint lock metadata | [board/59–/73, /75, /79–/101](formats/native-project-storage.md#placed-footprint-lock-metadata) | Optional placement lock flags |
+| Named layer groups | [board/59–/73, /75, /79–/101](formats/native-project-storage.md#named-layer-groups) | Authored named groups |
+| Via stitch groups | [board/86–/95, /97–/101](formats/native-project-storage.md#via-stitch-groups) | Optional stitch group UUID on each via |
 
-Current saves use board/59–/73, /75 or /79–/97 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, 92 with a parallel run limit, 93 with a pair member or pair skew limit, 94 with non-default `silkscreen.text_readability`, 95 with a hatched zone, 96 with reference-only dimensions, or 97 with waived findings), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
+Current saves use board/59–/73, /75 or /79–/101 according to board features (59 by default, 60 with pad overrides, 61 with board-only footprints, 62 with filled silkscreen polygons, 63 with zone holes, 64 with copper-pour keepouts, 65 with standalone silkscreen text, 66 with local nets, 67 with windowed paste openings, 68 with via protection, 69 with a zone minimum width, 70 with a zone on several copper layers, 71 with length-matching groups, 72 with solder mask entries, 73 with a zone's nonzero `min_unconnected_island_area_nm2`, 75 with a zone minimum width together with a zone on several copper layers, length-matching groups or a solder mask entry, 79 with a multi-layer zone and length-matching groups or solder mask entries, 80 with a driving placement dimension, 81 with a multi-layer zone and an island area limit, 82 with an island area limit and a minimum width or driving dimension, 83 with reference intent, 84 with exact reference review lineage, 85 with drawing arcs, 86 with via stitch groups, 87 with a dimension on a slanted edge, 88 with a solder mask rule, 89 with a matching-group path member, 90 with Keep layout, 91 with a QR code, 92 with a parallel run limit, 93 with a pair member or pair skew limit, 94 with non-default `silkscreen.text_readability`, 95 with a hatched zone, 96 with reference-only dimensions, 97 with waived findings, 98 with drill or slot limits or their waivers, 99 with a blind or buried via, 100 with a jumper waiver, or 101 with an outline-tied plane), even when no zone uses connection-based island removal. Board/43 and earlier supported boards load with the option off and
 adopt the current format for their contents on Save. Subsequent no-op saves preserve current bytes. See the
 [native board format](formats/native-project-storage.md#current-board-records).
 

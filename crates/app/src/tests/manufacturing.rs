@@ -217,6 +217,27 @@ fn output_setup_is_shared_and_generates_only_the_saved_selection() {
     assert!(matches!(h.state().dialog, Dialog::None));
 }
 
+#[test]
+fn output_setup_saves_a_panel_as_one_recipe_edit() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    click(&mut h, "Repeat board in a panel");
+    click(&mut h, "Save recipe");
+    let recipe = &h.state().session.project().unwrap().output_recipes()[0];
+    let panel = recipe.content.panel.as_ref().unwrap();
+    assert_eq!((panel.rows, panel.columns, panel.spacing_nm), (2, 2, 2_000_000));
+    click(&mut h, "Cancel");
+    h.state_mut().session.apply("edit.undo", &json!(null)).unwrap();
+    assert!(h.state().session.project().unwrap().output_recipes().is_empty());
+}
+
 /// Two resistors joined by one net on terminal 1, with an accepted netlist, a two-layer setup and
 /// a closed outline, under live control. Returns the board's front copper layer and the pad
 /// centres of the net's unrouted connection.
@@ -366,6 +387,68 @@ fn manufacturing_checks_package_connectivity_through_named_input() {
     let checked = check_package(&mut h, view, &routed, &bytes);
     assert_eq!(checked["report"]["verdict"], "match", "{checked:#}");
     assert!(h.query_by_label_contains("Match · 1 nets").is_some());
+}
+
+/// Through live MCP in the open app, `format: "zip"` returns both archives as base64 without a
+/// save dialog or an edit. Each unpacks to the members its `manifest.json` lists, with their
+/// sizes and SHA-256 values; they are the archives the desktop export saves. The fabrication
+/// ZIP opens in Manufacturing review and the assembly ZIP holds the BOM and placement files.
+#[test]
+fn live_mcp_zip_exports_open_in_manufacturing_review() {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    let (mut h, _, _) = connectivity_harness();
+    let revision = h.state().session.revision();
+    let mut archives = Vec::new();
+    for (id, key) in [(pcbcraft_engine::EXPORT_FABRICATION, "fabrication"), (pcbcraft_engine::EXPORT_ASSEMBLY, "assembly")] {
+        let plain = command(&mut h, id, json!({})).unwrap();
+        assert!(plain[key]["files"].is_array() && plain[key].get("file").is_none(), "{plain}");
+        let reply = command(&mut h, id, json!({"format":"zip"})).unwrap();
+        let file = &reply[key]["file"];
+        assert_eq!(file["encoding"], "base64", "{reply}");
+        let name = file["name"].as_str().unwrap().to_owned();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(file["contents"].as_str().unwrap()).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.as_slice())).unwrap();
+        let mut members = std::collections::BTreeMap::new();
+        for index in 0..archive.len() {
+            let mut member = archive.by_index(index).unwrap();
+            let mut contents = Vec::new();
+            member.read_to_end(&mut contents).unwrap();
+            members.insert(member.name().unwrap().into_owned(), contents);
+        }
+        let manifest: pcbcraft_engine::board::fabrication::Manifest = serde_json::from_slice(&members["manifest.json"]).unwrap();
+        assert_eq!(manifest.files.len() + 1, members.len());
+        for artifact in &manifest.files {
+            let contents = &members[&artifact.name];
+            assert_eq!(artifact.size_bytes, contents.len() as u64, "{}", artifact.name);
+            assert_eq!(artifact.sha256, format!("{:x}", Sha256::digest(contents)), "{}", artifact.name);
+        }
+        let saved = h.state().session.export_board_archive(id, &json!({})).unwrap();
+        assert_eq!(bytes, saved.bytes(), "{id}");
+        archives.push((name, bytes, members));
+    }
+    assert_eq!(h.state().session.revision(), revision, "exporting edits nothing");
+    assert!(h.state().fabrication_exports.captured.is_none(), "no save dialog was started");
+
+    let (name, _, members) = &archives[1];
+    let stem = name.strip_suffix("-assembly.zip").unwrap();
+    for suffix in ["-BOM.csv", "-BOM_Grouped.csv", "-Placement.csv"] {
+        assert!(!members[&format!("{stem}{suffix}")].is_empty(), "{suffix}");
+    }
+
+    let (name, bytes, _) = &archives[0];
+    assert!(name.ends_with("-fabrication.zip"), "{name}");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, bytes).unwrap();
+    click(&mut h, "Choose workspace");
+    click(&mut h, "Open Manufacturing beside current view");
+    let view = h.state().views.active.id();
+    open_package(&mut h, view, &path);
+    let state = inspect_pane(h.state(), view);
+    assert_eq!(state["package"]["filename"], name.as_str(), "{state:#}");
+    assert_eq!(h.state().session.revision(), revision);
 }
 
 /// A check belongs to the package it started on. When another package opens while the check is
@@ -580,6 +663,26 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
 
+/// Folder saves and publication finish on workers. Poll through the same UI path as the
+/// scenario and distinguish a stalled worker from an error returned by a completed job.
+#[cfg(target_os = "linux")]
+fn wait_for_output_job<'a, T>(
+    h: &mut Harness<'a, PcbApp>,
+    job: &str,
+    busy: impl Fn(&PcbApp) -> bool,
+    mut tick: impl FnMut(&mut Harness<'a, PcbApp>) -> T,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tick(h);
+        if !busy(h.state()) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{job} still busy after 60 seconds: {:?}", h.state().message);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Output Setup publishes a saved, unmodified recipe as an atomic fabrication package folder on
 /// Linux: Create succeeds on a fresh destination, a second publish to the same destination shows
 /// the error and offers Replace, Replace atomically updates the package, and warning/error
@@ -595,14 +698,8 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     let root = parent.path().join("working-project");
     let app = h.state_mut();
     app.files.save_to(&app.session, SaveFormat::Folder, root.clone(), &egui::Context::default()).unwrap();
-    for _ in 0..200 {
-        h.run();
-        if !h.state().files.busy() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(h.state().files.archive_source(&h.state().session), Some(root.as_path()));
+    wait_for_output_job(&mut h, "project save", |app| app.files.busy(), Harness::run);
+    assert_eq!(h.state().files.archive_source(&h.state().session), Some(root.as_path()), "project save failed: {:?}", h.state().message);
     let revision = h.state().session.revision();
     h.state_mut()
         .session
@@ -677,14 +774,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     let destination = exports.join(&stem);
 
     let wait_idle = |h: &mut Harness<'_, PcbApp>| {
-        for _ in 0..200 {
-            h.run();
-            if !h.state().fabrication_exports.busy() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!h.state().fabrication_exports.busy(), "export worker did not finish in time");
+        wait_for_output_job(h, "folder publication", |app| app.fabrication_exports.busy(), Harness::run);
     };
 
     // A managed subtree is not an export location, even when the picker returns it directly.
@@ -898,14 +988,14 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     assert!(!h.state().fabrication_exports.busy());
     h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap();
     assert!(h.state().files.busy());
-    for _ in 0..200 {
-        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
-        if !h.state().files.busy() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!h.state().files.busy());
+    wait_for_output_job(
+        &mut h,
+        "live project save",
+        |app| app.files.busy(),
+        |h| {
+            h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        },
+    );
     assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     h.run();
     assert_eq!(h.state().message, None);
@@ -1101,14 +1191,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
         let app = h.state_mut();
         app.files.save_to(&app.session, SaveFormat::Folder, saved_root, &egui::Context::default()).unwrap();
     }
-    for _ in 0..200 {
-        h.run();
-        if !h.state().files.busy() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!h.state().files.busy(), "project save did not finish");
+    wait_for_output_job(&mut h, "project save", |app| app.files.busy(), Harness::run);
     assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     assert!(matches!(h.state().dialog, Dialog::About));
     assert!(h.state().pending_package.is_some());

@@ -18,6 +18,9 @@ a publication failure, run that workflow manually from `main`.
 
 ## What runs when
 
+The table describes upstream runs. Forks default to standard GitHub-hosted
+runners for release CI, desktop packages and browser deployment builds.
+
 | Stage/event | Work |
 | --- | --- |
 | Draft PR | No CI jobs |
@@ -145,6 +148,8 @@ runners are `ubuntu-latest`, `windows-latest` and `macos-latest`.
 Custom Windows builds must be x64 MSVC executables compatible with the presenting
 `windows-latest` desktop. `CI_BUILD_JOBS` defaults to four on Linux, and
 `CI_BUILD_JOBS_WINDOWS` and `CI_BUILD_JOBS_MACOS` default to two.
+Set `CI_BUILD_JOBS_LINUX` to override `CI_BUILD_JOBS` for the native Linux test job
+without changing parallelism for WebAssembly or the web build.
 
 ## Scheduled fuzzing
 
@@ -192,7 +197,7 @@ publishes desktop packages from `main` independently of the full CI suite.
 
 Versioned releases use the standalone **Release PCBcraft** workflow. It selects
 and pins the current `release` commit, tests the native workspace on all three
-Blacksmith platforms, builds the packages and stages or publishes only when all
+platforms, builds the packages and stages or publishes only when all
 those jobs pass. Release branch pushes do not trigger a duplicate CI run, and CI
 does not stage releases or gate that workflow. The release tests do not run the
 desktop-only Windows window presentation smoke test. See

@@ -293,7 +293,7 @@ pub(super) fn input(
         return None;
     }
     let hit_at = |p| at(ui.ctx(), project, camera, rect, p, filters).cloned();
-    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(&hit_at);
+    let hit = response.hover_pos().or_else(|| response.interact_pointer_pos()).and_then(hit_at);
     if secondary_click {
         let context_hit = if let Some(p) = routed { hit_at(p) } else { hit.clone() };
         ui.data_mut(|data| match &context_hit {
@@ -320,7 +320,12 @@ pub(super) fn input(
                         keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
                         Action::Mirror(MirrorAxis::Horizontal),
                     ),
-                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    (
+                        "Mirror Y",
+                        ToolIcon::MirrorVertical,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y),
+                        Action::Mirror(MirrorAxis::Vertical),
+                    ),
                     ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
                 ] {
                     let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);

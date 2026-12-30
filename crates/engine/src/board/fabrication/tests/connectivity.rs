@@ -367,6 +367,19 @@ fn a_board_without_a_baseline_keeps_its_placed_references() {
     assert_eq!(expected.references, placed);
 }
 
+/// The shipped sensor-node example has a pour whose read-back trapezoids, with the rest of its
+/// top copper, are more than one kernel union may take at once (#1885). Its unmodified export is
+/// still checked on both copper layers and matches the schematic nets.
+#[test]
+fn the_sensor_node_example_export_matches_its_nets() {
+    let mut s = crate::Session::default();
+    s.open_snapshot(crate::persistence::decode_packed(include_bytes!("../../../../../../examples/sensor-node.pc")).unwrap().project);
+    assert_eq!(s.execute(REFILL_ZONES, &json!({})).unwrap()["zone_fill"]["result"]["state"], "ready");
+    let report = check(&s, &export(&s));
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+    assert_eq!(report.checked.copper_layers, [1, 2]);
+}
+
 /// A blind via goes back through Manufacturing. An ACCEPTED via from Top to Inner 1 stands over the
 /// other net's Bottom track: its drill joins the Top and Inner 1 copper it reaches, not that track,
 /// so the export still matches the schematic nets.
@@ -413,4 +426,38 @@ fn a_missing_blind_or_through_drill_file_leaves_the_check_incomplete() {
     let report = check(&s, &beyond);
     assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
     assert!(report.incomplete.iter().any(|gap| gap.kind == GapKind::OutOfSync && gap.message.contains("L1 to L5")), "{report:#?}");
+}
+
+/// Correctly routed panel copies repeat every pad name on separate copper, so the check calls a
+/// panel of several copies unsupported instead of listing opens. One rotated copy has unique
+/// names and is still compared.
+#[test]
+fn a_panel_of_several_copies_is_unsupported_rather_than_open() {
+    let mut s = four_layer_board();
+    let mut configuration = full_recipe(&s, "panel");
+    configuration["panel"] = json!({"rows":1,"columns":2,"spacing_nm":2 * MM,"rotations":[0,90]});
+    let files = s.export_fabrication(&json!({"configuration":configuration})).unwrap();
+    let report = check(&s, &files);
+    assert_eq!(report.verdict, Verdict::Incomplete, "{report:#?}");
+    assert!(report.opens.is_empty() && report.shorts.is_empty() && report.missing_pads.is_empty(), "{report:#?}");
+    let [gap] = &report.incomplete[..] else { panic!("one gap: {report:#?}") };
+    assert_eq!(gap.kind, GapKind::UnsupportedPanel);
+    assert!(gap.message.contains("panel of 2 board copies"), "{}", gap.message);
+    let reply = s.execute(CHECK_CONNECTIVITY, &json!({"files":files})).unwrap();
+    assert_eq!(reply["connectivity"]["incomplete"][0]["kind"], "unsupported_panel", "{reply:#}");
+
+    // Blank lines before and between the copy comments of every file leave the panel recognized.
+    let mut spaced = files.clone();
+    for file in spaced.iter_mut().filter(|file| file.name.ends_with(".gbr") || file.name.ends_with(".drl")) {
+        let contents = file.contents.replace("G04 Panel copy ", "\n  G04 Panel copy ").replace("; Panel copy ", "\n; Panel copy ");
+        assert_eq!(contents.matches("\n\n").count() + usize::from(contents.starts_with('\n')), 2, "{}", file.name);
+        file.contents = contents;
+    }
+    assert_eq!(check(&s, &spaced), report);
+    assert_eq!(s.execute(CHECK_CONNECTIVITY, &json!({"files":spaced})).unwrap(), reply);
+
+    configuration["panel"] = json!({"rows":1,"columns":1,"spacing_nm":0,"rotations":[90]});
+    let report = check(&s, &s.export_fabrication(&json!({"configuration":configuration})).unwrap());
+    assert_eq!(report.verdict, Verdict::Match, "{report:#?}");
+    assert_eq!((report.checked.nets, report.checked.pads, report.checked.plated_holes), (2, 6, 5));
 }
