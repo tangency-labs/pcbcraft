@@ -2,7 +2,8 @@
 
 Place a sheet with **S** or **Sheets → Subsheet**, then click its top-left
 corner on the canvas. The form can create a named child or place an existing
-unparented sheet. Creation and placement are one undo step. The Browser displays
+unparented sheet. A new child's name starts as a free **Sheet N** suggestion,
+selected so typing replaces it. Creation and placement are one undo step. The Browser displays
 children beneath their parents, while every document keeps its UUID and filename.
 Each child has one parent; repeated instances and cycles are refused.
 
@@ -11,7 +12,8 @@ to the parent in the same pane. Browser navigation works in both schematic and
 PCB workspaces, and other panes/windows keep their own document and camera.
 
 Inside the child, use **H** or **Sheets → Hierarchical label**, click an anchor position
-and enter a name and direction. The label exposes a matching pin on the parent's
+and enter a name and direction. The name starts empty; **OK** and Enter do nothing
+until you type one. The label exposes a matching pin on the parent's
 sheet symbol automatically. Placing the child label exactly on a wire end or
 segment connects it without redrawing the wire, and placing it on a symbol pin, or
 a pin on it, connects that pin as a local label would. At a crossing the label joins
@@ -35,7 +37,8 @@ occurrence; while repeated instances are refused, every sheet has exactly one. S
 [named nets and power symbols](net-labels.md) for local/global names and supplies.
 
 Names are case-sensitive and unique within a child. Label properties (**E** while
-hovering, or **Properties…** in its context menu) update the parent pin's name
+hovering, or **Properties…** in its context menu) open with the current name
+selected, and update the parent pin's name
 and direction without changing its identity. Input, bidirectional and passive
 pins occupy the left edge; output and tri-state pins occupy the right.
 
@@ -165,7 +168,7 @@ read-only sessions may run it.
 
 In the schematic, select the symbols and net labels to move (wires follow their
 ends), then choose **Move to New Sheet…** from the canvas context menu or the **Sheets** ribbon
-group's menu. The form suggests a free sheet name and shows the preview for the
+group's menu. The form suggests a free sheet name, selected so typing replaces it, and shows the preview for the
 name in the field: how many symbols, wires, junctions and net labels move, the
 ports with their names and directions (generated names are marked), the nets
 that stay connected by a global or power name, and any part whose units end up
