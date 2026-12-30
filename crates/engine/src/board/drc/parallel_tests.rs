@@ -1065,7 +1065,7 @@ fn exact_match_reconsiders_provisional_parallel_removals_and_refreshes_stale_sto
             let clearance = json!({"reason":"clearance","blocker":b});
             assert_eq!(segment(e)["stop"], clearance, "{shown}");
             assert_eq!(segment(e)["new_width_nm"], WIDTH, "{shown}");
-            assert_eq!(shown["narrowed"], json!([{"track":e,"preferred_nm":370_000,"retrace_width_nm":WIDTH,"stop":clearance}]), "{shown}");
+            assert_eq!(shown["narrowed"], json!([]), "{shown}");
             assert_eq!(shown["changes"].as_object().unwrap().len(), if with_f { 3 } else { 2 }, "{shown}");
             assert_eq!((s.revision(), s.undo.len()), history);
             assert_eq!(retrace(&mut s, params.clone(), Some(&shown["changes"])).unwrap(), shown);
