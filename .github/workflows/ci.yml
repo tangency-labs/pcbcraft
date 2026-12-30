@@ -261,8 +261,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.wasi == 'true'
     runs-on: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && 'blacksmith-8vcpu-ubuntu-2404' || vars.CI_RUNNER || 'ubuntu-latest' }}
-    # A cold cache must build the engine and geometry test dependency graphs.
-    timeout-minutes: 40
+    # A cold build can spend 34 minutes compiling and testing the engine alone.
+    # Leave time for the separate geometry build and tests on hosted runners.
+    timeout-minutes: 65
     env:
       CARGO_BUILD_JOBS: ${{ github.repository == 'tangency-labs/pcbcraft' && github.ref == 'refs/heads/release' && '8' || vars.CI_BUILD_JOBS || '4' }}
       CARGO_TARGET_WASM32_WASIP1_RUNNER: node --no-warnings ${{ github.workspace }}/scripts/wasi-test-runner.cjs

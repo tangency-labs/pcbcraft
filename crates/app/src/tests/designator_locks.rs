@@ -220,7 +220,9 @@ fn designator_lock_native_save_limit_preserves_disk_and_recovers() {
     files.finish_stand_in(path.clone());
     if let Some(Update::Error(error)) = files.poll(&mut session, &ctx) {
         // The schematic-only entry point closes with embedded instance records.
-        assert_eq!(error, "Encoded instance document exceeds its size limit.");
+        let prefix = format!("limit document_bytes ({}) exceeded: count ", persistence::MAX_DOCUMENT_BYTES);
+        let count = error.strip_prefix(&prefix).and_then(|count| count.parse::<usize>().ok());
+        assert!(count.is_some_and(|count| count > persistence::MAX_DOCUMENT_BYTES), "{error}");
     } else {
         panic!("Save did not report its encoding refusal");
     }

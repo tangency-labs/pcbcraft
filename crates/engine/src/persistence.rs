@@ -18,7 +18,7 @@ use crate::{
 mod archive;
 pub(crate) mod assets;
 pub use archive::ArchiveEncoder;
-pub use assets::{MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_model_asset_path};
+pub use assets::{MAX_ASSET_BYTES, MAX_MODEL_ASSET_BYTES, MAX_MODEL_ASSETS_BYTES, is_asset_path, is_model_asset_path};
 mod documents;
 #[cfg(test)]
 pub(crate) use documents::{
@@ -27,7 +27,7 @@ pub(crate) use documents::{
     PAD_OVERRIDE_BOARD_FORMAT, POUR_KEEPOUT_BOARD_FORMAT, READ_EARLY_RELATION_HEADERS, READABLE_TEXT_BOARD_FORMAT, RELATIONS_BOARD_FORMAT,
     STITCH_GROUP_BOARD_FORMAT, TIED_PLANE_BOARD_FORMAT, VIA_PROTECTION_BOARD_FORMAT, WINDOWED_PASTE_BOARD_FORMAT, ZONE_HOLES_BOARD_FORMAT,
     ZONE_MIN_WIDTH_BOARD_FORMAT, check_omitted_entry_bytes, decode_documents_with_relation_policy, design_rules_entry, historical_documents,
-    take_board_record_writes,
+    schematic_directives_entry, take_board_record_writes,
 };
 pub(crate) use documents::{
     BoardSizeCheck, COMMENT_FLAG_FORMATS, PairDocumentBudget, PairDocumentProbe, RouteBudget, RouteProbe, UNUSED_DOCUMENT, check_board_document_size,
@@ -667,6 +667,7 @@ impl Encoder {
             || !project.board.vias.is_empty()
             || project.board.rules.is_some()
             || !project.design_rules.is_empty()
+            || !project.schematic_directives.is_empty()
             || project.board.placement_origin.is_some()
             || !project.board.assembly_profiles.is_empty()
             || !project.assembly_profiles.is_empty()
@@ -868,9 +869,12 @@ fn write_record(bytes: &mut Vec<u8>, record: &impl Serialize, more: bool) -> Res
 pub fn read_bytes(mut input: impl Read) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     (&mut input).take(4).read_to_end(&mut bytes)?;
-    let limit = Encoding::detect(&bytes).input_limit();
+    let encoding = Encoding::detect(&bytes);
+    let limit = encoding.input_limit();
     input.take((limit + 1 - bytes.len()) as u64).read_to_end(&mut bytes)?;
-    if bytes.len() > limit {
+    if encoding == Encoding::Json {
+        crate::limits::check("document_bytes", limit, bytes.len()).map_err(|message| io::Error::new(io::ErrorKind::InvalidData, message))?;
+    } else if bytes.len() > limit {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "project exceeds the native file size limit"));
     }
     Ok(bytes)
@@ -966,9 +970,9 @@ fn validate_with_hierarchy(
     if name.is_empty() || name.trim() != name || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
         return Err("invalid project name".to_owned());
     }
-    if records.len() > MAX_SYMBOLS || sheet.symbols.len() > MAX_SYMBOLS || sheet.wires.len() > MAX_WIRES {
-        return Err("project exceeds the symbol or wire limit".to_owned());
-    }
+    crate::limits::check("part_instances", MAX_SYMBOLS, records.len())?;
+    crate::limits::check("symbols", MAX_SYMBOLS, sheet.symbols.len())?;
+    crate::limits::check("wires", MAX_WIRES, sheet.wires.len())?;
     if symbol_definitions.len() > records.len() {
         return Err("project saves more symbol definitions than it has components".to_owned());
     }
@@ -1251,6 +1255,7 @@ fn validate_with_hierarchy(
         net_records_proof: Default::default(),
         net_classes: Arc::default(),
         design_rules: Arc::default(),
+        schematic_directives: Arc::default(),
         parameters: Arc::default(),
         assembly_profiles: Arc::default(),
         local_library: Arc::default(),

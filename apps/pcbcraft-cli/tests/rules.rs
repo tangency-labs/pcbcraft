@@ -85,6 +85,34 @@ fn rules_move_to_another_project() {
     assert_eq!(fs::read(path("target.pc")).unwrap(), target, "the input is never changed");
 }
 
+/// A template is a separate, read-only export. It cannot be treated as a bound rule set.
+#[test]
+fn rules_export_template_uses_slots_and_preserves_inputs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mut source = project(Some(250_000));
+    class(&mut source, "Private power");
+    let original = save(&source, &path("source.pc"));
+    let args = ["rules", "export", "source.pc", "template.json", "--template"];
+    let result = run(dir.path(), &args);
+    assert!(result.status.success(), "{}", text(&result.stderr));
+    let bytes = fs::read(path("template.json")).unwrap();
+    assert!(!text(&bytes).contains("Private power"));
+    let template: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(template, source.execute("rules.export_template", &json!({})).unwrap()["template"]);
+    assert_eq!(template["net_classes"], json!([{"rules":{"clearance_nm":300_000}}]));
+    assert_eq!(template["board"]["values"]["clearance_nm"], 250_000);
+    assert!(!run(dir.path(), &args).status.success());
+    assert_eq!(fs::read(path("template.json")).unwrap(), bytes);
+    let import = run(dir.path(), &["rules", "import", "source.pc", "template.json", "out.pc"]);
+    assert_eq!(import.status.code(), Some(1));
+    assert!(!path("out.pc").exists());
+    let duplicate = run(dir.path(), &["rules", "export", "source.pc", "bad.json", "--template", "--template"]);
+    assert_eq!(duplicate.status.code(), Some(2));
+    assert!(!path("bad.json").exists());
+    assert_eq!(fs::read(path("source.pc")).unwrap(), original);
+}
+
 /// A looser limit is kept and listed, unless `--looser` is given.
 #[test]
 fn a_looser_limit_needs_the_option() {

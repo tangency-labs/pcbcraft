@@ -72,6 +72,7 @@ part that was not turned before reports `rotation` with only `after`.
 (layers and stackup), `rules`, `matching_groups`, `waivers`, `pour_keepouts`,
 `via_protection`, `silkscreen_style`, `placement_origin`, `placement_dimensions`,
 `reference_intent`, `assembly_profiles`, `board_nets`, `accepted_connections`,
+`removal_limit` (the [Update PCB limit](single-board-update.md#confirming-removals)),
 `package_choices`, `footprint_definitions`, `drawing_layers` and `board_name`. An
 empty list means that all of it is equal. A package choice that came or went with
 its part's placement is left out, as is a footprint definition that only one

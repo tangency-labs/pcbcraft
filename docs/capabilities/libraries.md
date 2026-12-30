@@ -61,6 +61,9 @@
   through MCP and in the 3D view's Models panel, reading the bytes and running the
   STEP reader off the editor thread.
 - Native part placement and typed requirements.
+- New categories and later category revisions, such as one that adds `pcbcraft:tolerance`,
+  [prepared through MCP](../libraries/part-schema.md#creating-and-revising-a-category) for the
+  same publication path as parts; there is no desktop category editor yet.
 - External footprint assignment.
 - Complete project pinning and offline reopen after source relocation/removal.
 - [source guide](../libraries/native-library-sources.md).
@@ -298,12 +301,13 @@ place. Undo restores the old package in one step.
 The shared read-only `library.check` command reports repeated footprint pad
 numbers, incomplete or inconsistent package maps, plated and non-plated annular
 rings below the IPC-2221A minimums, resolved paste apertures with an area ratio
-of 0.66 or less (IPC-7525), missing or non-enclosing courtyards, silkscreen over
+of 0.66 or less by default (IPC-7525), exposed-pad paste coverage outside the
+configured band (50–80% by default), missing or non-enclosing courtyards, silkscreen over
 mounting lands and missing pin-1 markers, in transported library documents, a
 footprint draft or a part draft. Each finding names its rule, exact subject, authored pad
 occurrences, protruding fabrication rectangle or artwork indices when applicable,
-measured value, limit and basis, with the standard clause for
-measured rules. On desktop, **Check library** in the Parts Library checks the
+measured value, limit and basis, with the standard clause or project rule
+behind the limit. On desktop, **Check library** in the Parts Library checks the
 selected native folder on a worker. Automation uses headless MCP, including
 read-only sessions and `inspect: false`; the command is not offered through live
 editor MCP. The check changes nothing and does not relax loading or publication;
