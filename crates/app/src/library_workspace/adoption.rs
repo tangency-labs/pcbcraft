@@ -243,6 +243,13 @@ impl Review {
     }
 
     #[cfg(test)]
+    pub(super) fn select_matching_for_test(&mut self, prefix: &str) {
+        self.selected = self.candidates.iter().filter(|row| row.label.starts_with(prefix)).map(|row| row.id.clone()).collect();
+        self.preview = None;
+        self.refusal = None;
+    }
+
+    #[cfg(test)]
     pub(super) fn refusal_for_test(&self) -> Option<&str> {
         self.refusal.as_deref()
     }
@@ -344,7 +351,7 @@ impl Review {
             return;
         }
         if let Some(result) = &self.result {
-            let max_height = ui.available_height().max(80.0);
+            let max_height = ui.available_height().max(120.0);
             show_changes(ui, "library-adoption-result-rows", None, &result.report, &mut self.change_page, max_height);
             return;
         }
@@ -354,7 +361,7 @@ impl Review {
             ui.label("No supported updates from loaded sources.");
         } else {
             let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
-            let max_height = if self.preview.is_some() {
+            let max_height = if self.preview.is_some() || self.refusal.is_some() {
                 (ui.available_height() * 0.24).clamp(72.0, 128.0)
             } else {
                 (ui.available_height() * 0.45).clamp(120.0, 280.0)
@@ -364,6 +371,7 @@ impl Review {
                     .id_salt("library-adoption-candidates")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .content_margin(egui::Margin::symmetric(Tokens::get().space_8 as i8, Tokens::get().space_4 as i8))
+                    .min_scrolled_height(max_height)
                     .max_height(max_height)
                     .auto_shrink([false, true])
                     .show_rows(ui, row_height, self.candidates.len(), |ui, range| {
@@ -394,6 +402,7 @@ impl Review {
                     .id_salt("library-adoption-refusal")
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                     .content_margin(egui::Margin::same(Tokens::get().space_8 as i8))
+                    .min_scrolled_height(160.0)
                     .max_height(160.0)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
@@ -403,7 +412,7 @@ impl Review {
             });
         }
         let Some(preview) = self.preview.clone() else { return };
-        let max_height = ui.available_height().max(80.0);
+        let max_height = ui.available_height().max(120.0);
         show_changes(ui, "library-adoption-preview-rows", Some("Review selected updates"), &preview.report, &mut self.change_page, max_height);
     }
 }
@@ -472,12 +481,13 @@ fn show_changes(ui: &mut egui::Ui, id_salt: &str, section_title: Option<&str>, r
         });
     }
     let start = *page * CHANGES_PER_PAGE;
-    let scroll_height = (ui.available_height() - t.space_16 - 2.0).min(max_height).max(60.0);
+    let scroll_height = (ui.available_height() - t.space_16 - 2.0).clamp(120.0, max_height.max(120.0));
     library_adoption::list_frame(ui, id_salt, |ui| {
         egui::ScrollArea::vertical()
             .id_salt((id_salt, *page))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .content_margin(egui::Margin::same(t.space_8 as i8))
+            .min_scrolled_height(scroll_height)
             .max_height(scroll_height)
             .auto_shrink([false, true])
             .show(ui, |ui| {

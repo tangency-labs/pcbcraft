@@ -2500,9 +2500,9 @@ fn adoption_review_scrolls_long_notes_without_clipping_action_buttons() {
     assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
 }
 
-/// In a short top/bottom split pane, the outer review body scrolls so publisher notes,
-/// aligned Field / Before / After values, and refusal text below the selection controls
-/// remain reachable without resizing while header and footer actions stay fixed.
+/// In a 25% top/bottom split pane at 1280 × 800, the outer review body scrolls so publisher
+/// notes, aligned Field / Before / After values, and refusal text (including its publisher note)
+/// below the selection controls remain reachable without resizing while header and footer stay fixed.
 #[test]
 fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
     use pcbcraft_engine::{
@@ -2525,6 +2525,21 @@ fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
     let long_note = format!("Short pane note {}", "wrapped detail ".repeat(20).trim_end());
     let change = Change { reason: Reason::ErrorFix, note: long_note.clone() };
     documents.insert(format!("{}.pcrelease.json", path.strip_suffix(".json").unwrap()), change.encode_record(native).unwrap());
+
+    // Add a second symbol whose r2 changes reference_prefix so Preview returns a real refusal
+    // carrying its publisher note beside the refusal reason.
+    let mut incompatible_draft = Draft::new(DraftKind::Symbol).unwrap();
+    incompatible_draft.name = "Short split incompatible symbol".into();
+    incompatible_draft.reference_prefix = "J".into();
+    let bad_first = prepare(Arc::new(incompatible_draft), &manifest, 0, None, false).unwrap();
+    documents.extend(bad_first.documents().clone());
+    let mut bad_next = bad_first.item().as_ref().clone();
+    bad_next.reference_prefix = "K".into();
+    let bad_later = prepare(Arc::new(bad_next), &manifest, 1, Some(1), false).unwrap();
+    let (bad_path, bad_native) = bad_later.documents().iter().next().unwrap();
+    let refusal_note = "Refusal note for incompatible prefix change";
+    let bad_change = Change { reason: Reason::Specification, note: refusal_note.into() };
+    documents.insert(format!("{}.pcrelease.json", bad_path.strip_suffix(".json").unwrap()), bad_change.encode_record(bad_native).unwrap());
     documents.insert("library.json".into(), manifest);
     {
         let app = h.state_mut();
@@ -2542,17 +2557,28 @@ fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
                 )
                 .unwrap();
         }
+        let bad_item = bad_first.item();
+        let bad_symbol = app.session.libraries().symbol(&bad_item.library, &bad_item.id, bad_item.revision).unwrap();
+        let bad_digest = sources::symbol_digest(&bad_symbol).unwrap();
+        app.session
+            .apply(
+                pcbcraft_engine::PLACE_SYMBOL,
+                &json!({"library":bad_symbol.library,"definition":bad_symbol.id,
+                    "definition_revision":bad_symbol.revision(),"definition_digest":bad_digest,
+                    "x_nm":100_000_000,"y_nm":0,"expected_revision":app.session.revision()}),
+            )
+            .unwrap();
     }
     h.run();
 
     click(&mut h, "Review library updates");
     wait_for_adoption_ui(&mut h, "Available library revisions");
-    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_all_for_test();
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_matching_for_test("U");
     h.run();
     click(&mut h, "Preview selected updates");
     wait_for_adoption_ui(&mut h, "Review selected updates");
 
-    // Split top/bottom and size the window so the library pane is a short (~160 pt) split pane.
+    // Shrink the open ten-update preview to a 25% top/bottom split at 1280 × 800.
     let ctx = h.ctx.clone();
     let lib_view = h.state().views.active.id();
     h.state_mut().run_window_command(&ctx, "view.open_beside", &json!({"view": lib_view.0, "side": "bottom"})).unwrap();
@@ -2561,18 +2587,29 @@ fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
     h.state_mut().run_window_command(&ctx, "app.set_workspace", &json!({"view": other.0, "workspace": "schematic"})).unwrap();
     h.state_mut().finish_view_actions(&ctx);
     h.state_mut().activate_editor(&ctx, lib_view);
-    h.set_size(egui::vec2(1280., 440.));
+    h.run();
+    let divider = h.get_by_label("Resize editor panes").rect().center();
+    h.drag_at(divider);
+    h.run();
+    h.hover_at(divider + egui::vec2(0.0, -300.0));
+    h.run();
+    h.drop_at(divider + egui::vec2(0.0, -300.0));
     h.run();
 
-    let back = h.get_by_label("Back to Parts Library").rect();
-    let apply = h.get_by_label("Apply reviewed updates").rect();
-    let body_top = back.bottom() + 6.0;
-    let body_bottom = apply.top() - 6.0;
-    assert!(body_bottom > body_top, "short split pane should keep a positive body band between header and footer");
-    let body_center = egui::pos2(back.left() + 40.0, (body_top + body_bottom) * 0.5);
+    let pane_rect = h.state().views.hosts[&h.state().views.main].rects.iter().find(|(id, _)| *id == lib_view).unwrap().1;
+    assert!(pane_rect.height() <= 170.0, "expected 25% top/bottom split pane <= 170 pt tall, got {pane_rect:?}");
 
-    let scroll_body = |h: &mut Harness<'_, PcbApp>, delta_y: f32| {
-        h.hover_at(body_center);
+    let back = h.get_by_label("Back to Parts Library").rect();
+    let reload = h.get_by_label("Reload available revisions").rect();
+    let apply = h.get_by_label("Apply reviewed updates").rect();
+    assert!(pane_rect.contains_rect(back) && pane_rect.contains_rect(reload), "header actions must stay inside short split pane");
+    assert!(pane_rect.contains_rect(apply), "footer Apply must stay inside short split pane");
+    let body_top = back.bottom() + 4.0;
+    let body_bottom = apply.top() - 4.0;
+    assert!(body_bottom > body_top + 20.0, "short split pane should keep a usable body band: top={body_top}, bottom={body_bottom}");
+
+    let scroll_body = |h: &mut Harness<'_, PcbApp>, point: egui::Pos2, delta_y: f32| {
+        h.hover_at(point);
         h.run();
         h.event(egui::Event::MouseWheel {
             source: egui::MouseWheelSource::Unknown,
@@ -2584,67 +2621,77 @@ fn adoption_review_in_short_split_pane_scrolls_to_notes_fields_and_refusal() {
         h.run();
     };
 
-    // Scroll the outer body down until the publisher note and changed field value enter the visible band.
+    // Scroll down without resizing until the publisher note and changed field value enter the visible band.
+    let preview_center = egui::pos2(pane_rect.center().x, (body_top + body_bottom) * 0.5);
     let mut reached_note = false;
     let mut reached_field = false;
-    for _ in 0..20 {
+    for _ in 0..48 {
         if let Some(r) = h.query_all_by_label(&long_note).map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top()))
             && r.bottom() > body_top
             && r.top() < body_bottom
         {
+            assert!(r.left() >= pane_rect.left() + 16.0 && r.right() <= pane_rect.right() - 16.0, "note margins broken: {r:?}");
             reached_note = true;
         }
         if let Some(r) = h.query_all_by_label("Short split renamed symbol").map(|n| n.rect()).min_by(|a, b| a.top().total_cmp(&b.top()))
             && r.bottom() > body_top
             && r.top() < body_bottom
         {
+            assert!(r.left() >= pane_rect.left() + 16.0 && r.right() <= pane_rect.right() - 16.0, "field margins broken: {r:?}");
             reached_field = true;
         }
         if reached_note && reached_field {
             break;
         }
-        scroll_body(&mut h, -48.0);
+        scroll_body(&mut h, preview_center, -40.0);
     }
     assert!(reached_note, "scrolling short split pane must bring publisher note into view without resizing");
     assert!(reached_field, "scrolling short split pane must bring field values into view without resizing");
-    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "header must stay fixed while body scrolls");
-    assert_eq!(h.get_by_label("Apply reviewed updates").rect(), apply, "footer must stay fixed while body scrolls");
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "header Back must stay fixed while body scrolls");
+    assert_eq!(h.get_by_label("Reload available revisions").rect(), reload, "header Reload must stay fixed while body scrolls");
+    assert_eq!(h.get_by_label("Apply reviewed updates").rect(), apply, "footer Apply must stay fixed while body scrolls");
 
-    // Mutate the project so Apply produces a refusal, then scroll to reach the refusal text.
-    h.state_mut().session.record_local_edit("stale preview for refusal");
-    crate::tests::same_frame_click(&mut h, apply.center());
-    for _ in 0..20 {
+    // Trigger a real refusal in the same 25% split pane without resizing, then scroll to reach it.
+    h.state_mut().views.active.library.as_mut().unwrap().adoption.as_mut().unwrap().select_matching_for_test("J");
+    h.run();
+    let refusal_body_bottom = pane_rect.bottom();
+    let refusal_center = egui::pos2(pane_rect.center().x, (body_top + refusal_body_bottom) * 0.5);
+    let mut preview_button = None;
+    for _ in 0..32 {
+        let rect = h.get_by_label("Preview selected updates").rect();
+        if rect.top() >= body_top && rect.bottom() <= refusal_body_bottom {
+            preview_button = Some(rect);
+            break;
+        }
+        scroll_body(&mut h, refusal_center, if rect.top() < body_top { 40.0 } else { -40.0 });
+    }
+    let preview_button = preview_button.expect("Preview selected updates must remain reachable by scrolling in the short split pane");
+    crate::tests::same_frame_click(&mut h, preview_button.center());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         h.run();
         if h.state().views.active.library.as_ref().and_then(|l| l.adoption.as_ref()).is_some_and(|a| a.refusal_for_test().is_some()) {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    let refusal_text = h.state().views.active.library.as_ref().and_then(|l| l.adoption.as_ref()).and_then(|a| a.refusal_for_test()).unwrap().to_owned();
+    let refusal_text =
+        h.state().views.active.library.as_ref().and_then(|l| l.adoption.as_ref()).and_then(|a| a.refusal_for_test()).unwrap().to_owned();
+    assert!(refusal_text.contains("changes the reference prefix"), "expected incompatible prefix refusal, got {refusal_text}");
+    assert!(refusal_text.contains(refusal_note), "refusal must retain publisher note, got {refusal_text}");
+
     let mut reached_refusal = false;
-    for _ in 0..20 {
-        if let Some(n) = h.query_by_label(&refusal_text) {
-            let r = n.rect();
-            if r.bottom() > body_top && r.top() < body_bottom {
-                reached_refusal = true;
-                break;
-            }
+    for _ in 0..48 {
+        if h.query_all_by_label(&refusal_text).map(|n| n.rect()).any(|r| {
+            r.bottom() > body_top && r.top() < refusal_body_bottom && r.left() >= pane_rect.left() + 16.0 && r.right() <= pane_rect.right() - 16.0
+        }) {
+            reached_refusal = true;
+            break;
         }
-        scroll_body(&mut h, 48.0);
-    }
-    if !reached_refusal {
-        for _ in 0..20 {
-            if let Some(n) = h.query_by_label(&refusal_text) {
-                let r = n.rect();
-                if r.bottom() > body_top && r.top() < body_bottom {
-                    reached_refusal = true;
-                    break;
-                }
-            }
-            scroll_body(&mut h, -48.0);
-        }
+        scroll_body(&mut h, refusal_center, -40.0);
     }
     assert!(reached_refusal, "scrolling short split pane must bring refusal text into view without resizing");
+    assert_eq!(h.get_by_label("Back to Parts Library").rect(), back, "header Back must stay fixed while scrolling refusal");
 }
 
 /// Library notices sit in the painted status bar at the bottom of the window, not in the

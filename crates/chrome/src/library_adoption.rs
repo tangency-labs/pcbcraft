@@ -47,9 +47,20 @@ pub fn pane(
     let t = Tokens::get();
     let full = ui.available_rect_before_wrap();
     let margin = t.space_16;
-    let header_height = kit::header_height().max(t.form_header_height).min(full.height());
+    let default_header = kit::header_height().max(t.form_header_height);
+    let default_footer = t.form_footer_height;
+    // Short split panes tighten bar padding while keeping full button height so the scrollable
+    // body retains a readable viewport between the fixed header and footer, without shifting the
+    // header height when the footer appears or hides.
+    let compact = full.height() < default_header + default_footer + t.control_height * 4.0;
+    let compact_bar = t.control_height + t.space_4 * 2.0;
+    let header_height = if compact { default_header.min(compact_bar) } else { default_header }.min(full.height());
     let header_rect = Rect::from_min_size(full.min, vec2(full.width(), header_height));
-    let footer_height = if has_footer { t.form_footer_height.min((full.height() - header_height).max(0.0)) } else { 0.0 };
+    let footer_height = if has_footer {
+        if compact { default_footer.min(compact_bar) } else { default_footer }.min((full.height() - header_height).max(0.0))
+    } else {
+        0.0
+    };
     let body_bottom = (full.bottom() - footer_height).max(header_rect.bottom());
     let body_rect = Rect::from_min_max(pos2(full.left(), header_rect.bottom()), pos2(full.right(), body_bottom));
     let footer_rect = Rect::from_min_max(pos2(full.left(), body_bottom), full.max);
@@ -58,7 +69,8 @@ pub fn pane(
     ui.painter().rect_filled(body_rect, 0, t.dialog_body);
 
     let mut action = HeaderAction::default();
-    let header_inner = header_rect.shrink2(vec2(margin, t.space_6));
+    let header_pad_y = if compact { t.space_4 } else { t.space_6 };
+    let header_inner = header_rect.shrink2(vec2(margin, header_pad_y));
     if header_inner.is_positive() {
         ui.scope_builder(
             UiBuilder::new().id_salt("library_adoption_header").max_rect(header_inner).layout(Layout::left_to_right(Align::Center)),
@@ -79,18 +91,22 @@ pub fn pane(
     }
     ui.painter().hline(header_rect.x_range(), header_rect.bottom(), Stroke::new(1.0, t.dialog_rule));
 
-    let body_inner = body_rect.shrink2(vec2(margin, t.space_12));
+    let body_pad_y = if compact { t.space_6 } else { t.space_12 };
+    let body_inner = body_rect.shrink2(vec2(margin, 0.0));
     if body_inner.is_positive() {
         let mut content = ui.new_child(UiBuilder::new().id_salt("library_adoption_body").max_rect(body_inner).layout(Layout::top_down(Align::Min)));
         content.set_clip_rect(ui.clip_rect().intersect(body_inner));
         content.spacing_mut().item_spacing = vec2(t.space_8, t.space_8);
         content.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         // A short split pane can leave less height than the selection controls plus the
-        // change/refusal viewport; let the whole middle region scroll while header and footer
-        // remain fixed, matching `crate::pcb_update`.
+        // change/refusal viewport; keep vertical padding inside the scroll content and allow
+        // shrinking below egui's 64 pt default so the entire middle region remains reachable
+        // while header and footer stay fixed, matching `crate::pcb_update`.
         egui::ScrollArea::vertical()
             .id_salt("library_adoption_body_scroll")
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .content_margin(Margin::symmetric(0, body_pad_y as i8))
+            .min_scrolled_height(0.0)
             .max_height(body_inner.height())
             .auto_shrink([false, false])
             .show(&mut content, |ui| {
@@ -102,7 +118,8 @@ pub fn pane(
     if has_footer && footer_rect.is_positive() {
         ui.painter().rect_filled(footer_rect, 0, t.dialog_footer);
         ui.painter().hline(footer_rect.x_range(), footer_rect.top(), Stroke::new(1.0, t.dialog_rule));
-        let footer_inner = footer_rect.shrink2(vec2(margin, t.space_8));
+        let footer_pad_y = if compact { t.space_4 } else { t.space_8 };
+        let footer_inner = footer_rect.shrink2(vec2(margin, footer_pad_y));
         if footer_inner.is_positive() {
             ui.scope_builder(
                 UiBuilder::new().id_salt("library_adoption_footer").max_rect(footer_inner).layout(Layout::right_to_left(Align::Center)),
