@@ -222,6 +222,11 @@
 - Modify › Straighten Tracks… and `pcb.straighten_tracks` remove detours and needless corners from
   selected tracks, or from a whole net through the command, between the points a route must keep.
   The change of each net is shown first. See [Straighten tracks](../pcb/straighten-tracks.md).
+- `pcb.widen_necks` returns straight segments narrower than their net's preferred width to that
+  width where the full width keeps every clearance, the board edge and rule areas, without moving
+  the centerline. A preview lists each section with the object or rule that keeps it narrow;
+  applying takes the reviewed tracks and the preview's revision in one undo step. It has no menu
+  item yet. See [Widen necked tracks](../pcb/widen-necks.md).
 - `pcb.replace_track_path` replaces one connected run of segments with a new path between the
   same two ends, such as a meander, in one undo step, with the short, lock and rule-area checks
   of `pcb.add_tracks`. It has no canvas tool yet.
@@ -281,12 +286,13 @@
   embedded microstrip (which needs the other side's dielectric model) return `unsupported` with
   `reasons`, no `estimate` or `cross_section`, and never reach a solver. For single-ended
   [`symmetric_stripline` and `asymmetric_stripline`](../pcb/board-materials.md#single-ended-stripline),
+  and outer-layer [`surface_microstrip`](../pcb/board-materials.md#outer-layer-microstrip),
   use `forward` with `width_nm` or `inverse_width` with `target_z0_milliohm`. For
   [`edge_coupled_stripline`](../pcb/board-materials.md#edge-coupled-stripline), use `forward` with
   `width_nm` and `gap_nm` or `inverse_gap` with `width_nm` and `target_zdiff_milliohm` to obtain
   `estimate.zdiff_ohms`, `estimate.even_ohms`, `estimate.odd_ohms` and `estimate.gap_nm`. Other
   complete structures—including `edge_coupled_microstrip` (unsupported until follow-up work builds
-  on #1235's single-ended microstrip model)—return `unsupported`. A complete result returns the typed `cross_section` it used: signal copper thickness, Dk, one
+  on #1235's single-ended microstrip model)—return `unsupported`. A complete result, except the refusal for an outer trace over hatched copper, returns the typed `cross_section` it used: signal copper thickness, Dk, one
   dielectric span per reference side, and for surface topologies the cover. Pass that `cross_section`
   back with a new `width_nm` or `gap_nm` to try another trial without resolving the stackup again; it
   replaces `signal_layer`, `reference_layers`, `topology`, `selector` and the cover inputs.
@@ -393,7 +399,8 @@
   filter keeps only findings located inside it, while net rows and their per-net finding counts
   still cover the whole net. See [Route quality report](../pcb/route-quality.md).
 - `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an external
-  autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
+  autorouter, with net-class rules as `(class ...)` blocks and locked tracks and vias as fixed
+  wiring; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
 - `pcb.export_idf` writes the board as IDF 3.0 board and library files for mechanical tools: outline,
@@ -739,7 +746,8 @@ linked schematic parts; findings without bounded objects center the PCB on the
 marker, and out-of-date rows do not navigate. Uncheck individual changes to leave
 them for a later review. Rows needed together share a choice, missing footprint
 choices and pad-override conflicts do not block independent updates, and checked
-removals of locked footprints are refused by name. By default, the dialog hands
+removals of locked footprints are refused by name. Above the undoable per-board
+[removal limit](../pcb/single-board-update.md#confirming-removals) (default 10), the dialog and MCP list the selected parts and require explicit confirmation. By default, the dialog hands
 accepted unplaced parts to a spaced cursor group for one-click placement, with
 quarter-turn rotation and cancellation. Package assignment returns to the review;
 previously unchecked choices require a fresh review. Compatible pad numbers are

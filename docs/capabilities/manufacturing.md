@@ -106,6 +106,12 @@
   orientation. Footprint editor authoring, placement export and design-check waivers are not part
   of this check.
 
+- [IPC-2581 stackup exchange](../stackup-ipc2581.md) supports revision C export and
+  revision B/C import review through Board setup **Profiles** and MCP. Adoption
+  uses ordinary setup Apply. External Dk/Df/Tg without a stated basis are reported,
+  not stored. Strict schema validation and external-board qualification have not
+  been run. This is not full-board IPC-2581 import/export.
+
 ## Remaining scope
 
 - The manifest does not identify a board revision. Straight slots are routed in the drill files. A

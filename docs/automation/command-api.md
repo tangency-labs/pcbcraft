@@ -66,7 +66,7 @@ one round trip) when inspecting multiple commands, or `describe_command` for an
 individual command's full descriptor. Builds from before the `detail` option was added reject that
 argument, so omit it when requesting full descriptors from those builds. A
 second text part reads
-`{"command_api_version": 4, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
+`{"command_api_version": 5, "catalog_revision": "<64 hex digits>", "capabilities": ["command_api", "error_codes", "version_check", "deprecation_warnings"]}`,
 plus `scope` in a headless session. The result's `structuredContent` holds the
 same fields and the listed commands under `commands`, so a client that reads
 only `structuredContent` gets the same list as the first text part. Both lists
@@ -276,6 +276,13 @@ The version applies to the entire command API, so a client pinned to version 3
 can receive `version_mismatch` even on unrelated commands such as `edit.undo`.
 Refresh `list_commands`, check the schemas for the commands you use and update
 the pin to the version the editor reports.
+
+### Version 5
+
+`pcb.apply_update` now refuses selected part removals above the board's limit
+without `confirm_removals: true`. Check the [selected removal list](../pcb/single-board-update.md#confirming-removals)
+from `pcb.preview_update` before confirming. The default limit is 10; change it
+with `pcb.set_removal_limit`. Refresh discovery before updating a version pin.
 
 ### Deprecated commands and parameters
 

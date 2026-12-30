@@ -641,16 +641,20 @@ fn reads_only(method: &str, params: &Value) -> bool {
 }
 
 /// Whether a read command replaces a review proposal the editor session holds for Apply: the
-/// Board Setup preview, the board update preview, the annotation preview and the library adoption
-/// preview. Sent for an earlier session, one of these would displace the proposal a reviewer is
-/// about to apply in the new one, so it waits for an inspection like an edit. The Cancel commands
-/// stay reads: they need the token of the proposal they cancel, which an earlier session never
-/// held.
+/// Board Setup preview, the IPC-2581 stackup preview, the board update preview, the annotation
+/// preview and the library adoption preview. Sent for an earlier session, one of these would
+/// displace the proposal a reviewer is about to apply in the new one, so it waits for an
+/// inspection like an edit. The Cancel commands stay reads: they need the token of the proposal
+/// they cancel, which an earlier session never held.
 #[cfg(not(target_arch = "wasm32"))]
 fn replaces_pending_review(command: &str) -> bool {
     matches!(
         command,
-        pcbcraft_engine::PREVIEW_BOARD_SETUP | pcbcraft_engine::PREVIEW_UPDATE | pcbcraft_engine::annotation::PREVIEW | PREVIEW_ADOPTION
+        pcbcraft_engine::PREVIEW_BOARD_SETUP
+            | pcbcraft_engine::PREVIEW_STACKUP_IPC2581
+            | pcbcraft_engine::PREVIEW_UPDATE
+            | pcbcraft_engine::annotation::PREVIEW
+            | PREVIEW_ADOPTION
     )
 }
 
@@ -835,7 +839,7 @@ fn check_window_version(editor: &dyn Editor, id: &str, stated: &Value) -> Result
 /// limit returns a tool error without applying the edit. Headless-only engine commands are left out
 /// of the catalog and refused as unavailable before any other check or work.
 pub fn call_editor(editor: &mut dyn Editor, request: &Value) -> Result<Value, Failure> {
-    call_editor_with_package_commit(editor, request, || Ok(()))
+    call_editor_with_reply_limit(editor, request, MAX_REPLY_BYTES)
 }
 
 /// Prepare the replacement before asking the host for permission to publish it.
@@ -883,15 +887,21 @@ fn is_assignment_preview(id: &str, params: &Value) -> bool {
 }
 
 /// Dispatch through the same live policy, letting the host authorize effectful package completion,
-/// group rebinds, bulk component edits, compact Board Setup Apply, and adoption after preparation and reply-size
-/// validation. Adoption previews also ask for authorization because they supersede the pending
-/// review; other previews and no-ops do not invoke the supplied authorization.
+/// group rebinds, bulk component edits, Board Setup Apply (when editing or clearing a staged preview),
+/// Board Setup or IPC-2581 preview publication, and library adoption (including adoption previews) after
+/// preparation and reply-size checks. Dry runs, other previews, and no-ops that neither edit the
+/// project nor change a staged review do not invoke the supplied authorization.
 pub fn call_editor_with_package_commit(
     editor: &mut dyn Editor,
     request: &Value,
     authorize: impl FnOnce() -> Result<(), Failure>,
 ) -> Result<Value, Failure> {
     call_editor_with_commit_limit(editor, request, MAX_REPLY_BYTES, authorize)
+}
+
+/// Dispatch with the receiving transport's framed JSON limit.
+pub(crate) fn call_editor_with_reply_limit(editor: &mut dyn Editor, request: &Value, reply_limit: usize) -> Result<Value, Failure> {
+    call_editor_with_commit_limit(editor, request, reply_limit, || Ok(()))
 }
 
 /// Check an assignment `dry_run` preview against the live reply budget, reporting the exact
@@ -989,6 +999,13 @@ pub(crate) fn call_editor_with_commit_limit(
             }
             if let Some(failure) = editor.refusal_failure(id) {
                 return Err(failure);
+            }
+            if id == pcbcraft_engine::PREVIEW_STACKUP_IPC2581 {
+                check_deferred_version(id, params)?;
+                return editor.session().preview_stackup_ipc2581_with_reply_check(&params["params"], |result| {
+                    check_execute_reply_size(request, result, reply_limit)?;
+                    authorize()
+                });
             }
             if matches!(id, pcbcraft_engine::UNFILL_ZONES | pcbcraft_engine::REFILL_ZONES) {
                 check_deferred_version(id, params)?;
@@ -1314,6 +1331,22 @@ pub(crate) fn call_editor_with_commit_limit_timed(
                 });
                 let wall_ns = elapsed_ns(exec_start);
                 timing.execute_ns = timing.execute_ns.saturating_add(wall_ns.saturating_sub(size_ns));
+                timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
+                return result;
+            } else if id == pcbcraft_engine::PREVIEW_STACKUP_IPC2581 {
+                let version = check_deferred_version(id, params);
+                timing.editor_dispatch_ns = timing.editor_dispatch_ns.saturating_add(elapsed_ns(dispatch_start));
+                version?;
+                let exec_start = Instant::now();
+                let mut size_ns = 0;
+                let result = editor.session().preview_stackup_ipc2581_with_reply_check(&params["params"], |reply| {
+                    let size_start = Instant::now();
+                    let checked = check_execute_reply_size(request, reply, reply_limit);
+                    size_ns = elapsed_ns(size_start);
+                    checked?;
+                    authorize()
+                });
+                timing.execute_ns = timing.execute_ns.saturating_add(elapsed_ns(exec_start).saturating_sub(size_ns));
                 timing.reply_size_check_ns = timing.reply_size_check_ns.saturating_add(size_ns);
                 return result;
             } else if id == pcbcraft_engine::PREVIEW_BOARD_SETUP {
