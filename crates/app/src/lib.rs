@@ -4210,6 +4210,12 @@ impl PcbApp {
             }
             if self.session.available(CONNECT_PINS) && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_WIRE) {
                 self.draw_wire_shortcut();
+            } else if self.views.active.workspace == Workspace::Schematic
+                && !self.views.active.is_simulation()
+                && self.session.available(pcbcraft_engine::buses::DRAW)
+                && self.keymap.consume(ctx, keymap::SCHEMATIC_DRAW_BUS)
+            {
+                self.begin_bus();
             }
         }
         // Check Redo before Undo so a shifted Redo chord (Ctrl+Shift+Z) wins over Undo.

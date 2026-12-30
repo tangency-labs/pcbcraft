@@ -149,6 +149,47 @@ fn idle_and_placement_context_menus_keep_input_and_repeat_choices() {
     assert!(h.state().views.active.schematic.selection.is_empty());
 }
 
+/// The bus shortcut and the ribbon arm the same persistent tool. Its crosshair belongs to
+/// the canvas, including before the first point and after finishing a chain.
+#[test]
+fn bus_shortcut_uses_the_wiring_cursor_and_respects_remapping() {
+    let mut h = editor();
+    let canvas = h.get_by_label("Schematic canvas").rect();
+    let from = canvas.center() - egui::vec2(140., 100.);
+    let to = from + egui::vec2(250., 0.);
+    h.hover_at(from);
+    h.key_press(Key::B);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Bus { .. })));
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    click_canvas_at(&mut h, from);
+    h.hover_at(to);
+    h.run();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    click_canvas_at(&mut h, to);
+    h.key_press(Key::Enter);
+    h.run();
+    assert_eq!(h.state().session.project().unwrap().buses().len(), 1);
+    assert!(matches!(&h.state().views.active.schematic.tool, Some(Tool::Bus { points, .. }) if points.is_empty()));
+    // click_canvas_at ends with PointerGone. Only hide the arrow again on re-entry.
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    h.hover_at(to);
+    h.run();
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    h.key_press(Key::Escape);
+    h.hover_at(canvas.center());
+    h.run();
+    assert_ne!(h.output().platform_output.cursor_icon, egui::CursorIcon::None);
+    h.state_mut().keymap.bind(keymap::SCHEMATIC_DRAW_BUS, "F6", false).unwrap();
+    h.key_press(Key::B);
+    h.run();
+    assert!(h.state().views.active.schematic.tool.is_none());
+    h.key_press(Key::F6);
+    h.run();
+    assert!(matches!(h.state().views.active.schematic.tool, Some(Tool::Bus { .. })));
+    assert_eq!(h.state().keymap.effective(keymap::BOARD_POUR_COPPER).as_deref(), Some("B"));
+}
+
 /// Finishing one wire clears its route draft but retains the drawing mode. The next route
 /// starts independently, and each completion is exactly one shared undo step.
 #[test]
