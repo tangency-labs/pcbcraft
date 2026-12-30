@@ -1072,7 +1072,9 @@ fn adequate_filled_pour_bridge_passes() {
 
 /// A solid pour that only overlaps a same-net pad at a narrow corner forms a diagonal throat
 /// narrower than the requirement and must report a `pour_neck` (never `ok`), whereas a broad
-/// shallow edge overlap whose join width exceeds the requirement must pass with no finding.
+/// shallow edge overlap whose join width exceeds the requirement must pass with no finding,
+/// and an external narrow pad that vanishes without splitting the pour must fail as unchecked
+/// instead of returning `ok` or fabricating a width.
 #[test]
 fn partial_pad_to_pour_overlap_checks_actual_join_width() {
     use pcbcraft_geometry::planar::Regions;
@@ -1083,9 +1085,18 @@ fn partial_pad_to_pour_overlap_checks_actual_join_width() {
     // Corner overlap: [0, 180_000]^2 has a diagonal throat of sqrt(2) * 180_000 ≈ 254_558 nm.
     let corner_pad = rect(-820_000, -820_000, 180_000, 180_000);
     let corner_bounds = corner_pad.bounds_nm().unwrap();
-    let (actual, location) = super::pour_neck(&pour, required_nm, &[(corner_pad, corner_bounds)]).unwrap().expect("narrow corner overlap must be flagged");
+    let (actual, location) =
+        super::pour_neck(&pour, required_nm, &[(corner_pad, corner_bounds)]).unwrap().expect("narrow corner overlap must be flagged");
     assert!((254_556..=254_562).contains(&actual), "expected ~254_558 nm diagonal throat, got {actual}");
     assert_eq!(pour.contains([location.x_nm, location.y_nm]).unwrap(), Some(true));
+
+    // Exact-integer 3-4-5 diagonal overlap: [0, 120_000] x [0, 160_000] has a 200_000 nm throat.
+    let exact_pad = rect(-880_000, -840_000, 120_000, 160_000);
+    let exact_bounds = exact_pad.bounds_nm().unwrap();
+    let (exact_actual, exact_location) =
+        super::pour_neck(&pour, required_nm, &[(exact_pad, exact_bounds)]).unwrap().expect("exact diagonal corner overlap must be flagged");
+    assert!((199_998..=200_002).contains(&exact_actual), "expected ~200_000 nm diagonal throat, got {exact_actual}");
+    assert_eq!(pour.contains([exact_location.x_nm, exact_location.y_nm]).unwrap(), Some(true));
 
     // Wide flat join: 50_000 nm overlap along a 1_000_000 nm edge exceeds required_nm.
     let flat_pad = rect(-950_000, 1_500_000, 50_000, 2_500_000);
@@ -1093,5 +1104,13 @@ fn partial_pad_to_pour_overlap_checks_actual_join_width() {
     assert!(
         super::pour_neck(&pour, required_nm, &[(flat_pad, flat_bounds)]).unwrap().is_none(),
         "broad 1 mm flat join must not produce a spurious pour_neck"
+    );
+
+    // Narrow external overhang pad vanishes under erosion without splitting: counts as unchecked.
+    let narrow_pad = rect(-100_000, 1_500_000, 50_000, 2_500_000);
+    let narrow_bounds = narrow_pad.bounds_nm().unwrap();
+    assert!(
+        super::pour_neck(&pour, required_nm, &[(narrow_pad, narrow_bounds)]).is_err(),
+        "external pad vanishing without a split must be unchecked, not ok or a fabricated width"
     );
 }
