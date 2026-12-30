@@ -375,9 +375,12 @@ preserved and remain reportable.
 
 `schematic.run_erc` runs every rule in the ERC registry in a fixed order and
 keeps the result as the session's ERC report. Both ERC commands require an
-open project, take no parameters, work with `inspect:false` and do not change
+open project, work with `inspect:false` and do not change
 project data, revision or undo history. A successful run returns `revision`,
-`status` (set to `"current"`) and `erc_report`.
+`status` (set to `"current"`) and `erc_report`. Pass `{"strict":true}` to
+`schematic.run_erc` to include passive-only nets, or toggle **Strict** in the
+ERC dialog to rerun in that mode. `erc_report.strict` records the choice for
+that run only (default `false`). `schematic.erc_report` takes no parameters.
 
 The `erc_report` object contains `project`, the `revision` it ran on,
 `total_findings` and a `rules` array. [Waived findings](../schematic/erc-waivers.md)
@@ -404,10 +407,13 @@ The rules, in this order, are:
 - `undriven_input`: `result.undriven_input_check` warns once per wired or named net
   with an `input` but no `output`, `bidirectional`, `tri_state`, `open_collector`,
   `open_emitter` or `power_out` driver. The selected function determines the
-  type, falling back to the primary type. Each finding names the net and
-  lists up to 64 receiving terminals with sheet positions, `total_receivers`
-  and `receivers_truncated`. The report keeps up to 256 findings with exact
-  totals. Pins sharing a contact without a wire or name stay in the no-connect check.
+  type, falling back to the primary type. A power symbol on the net supplies its
+  inputs. So does a resistor, recognised as for `missing_pull` below and not
+  marked do-not-populate, whose other end is on a net with a driver or a power
+  symbol, such as a pull-up, pull-down or series resistor; a capacitor or a chain
+  of resistors does not. Each finding names the net and lists up to 64 receiving
+  terminals with sheet positions, `total_receivers` and `receivers_truncated`. The
+  report keeps up to 256 findings with exact totals. Pins sharing a contact without a wire or name stay in the no-connect check.
 - `multiply_driven`: `result.multiply_driven_check` checks the same six physical
   driver types against the [default conflict table](../schematic/erc-pin-conflict-table.md).
   A net gets one finding at the highest non-OK severity, with `conflicting_pairs`
@@ -438,11 +444,15 @@ The rules, in this order, are:
 - `multiple_net_names`: `result.multiple_net_names_check` reports once per net
   that carries [more than one name](../schematic/net-labels.md#several-names-on-one-net).
   Each finding has `severity` (`error` when two power symbol names meet,
-  otherwise `warning`), `net_id`, `net_name`, the sorted `names` and
-  `power_names`, and up to 64 `anchors`, each with `kind` (`power`,
-  `global_label` or `local_label`), `name`, `sheet`, `object` and `at`, plus
-  `total_anchors` and `anchors_truncated`. The report keeps up to 256 findings
-  with exact `total_findings` and `total_errors`.
+  otherwise `warning`), `net_id`, `net_name` (the resolved display name: the
+  chosen primary alias, qualified as `<path>::<primary>`—and `~<digest>` if
+  equal paths also collide—when another net in the project shares that primary
+  name), `resolution` (`"bytewise_smallest_name"`, the primary alias selection
+  rule that picks the UTF-8 bytewise smallest authored name before project-wide
+  qualification), the sorted `names` and `power_names`, and up to 64 `anchors`,
+  each with `kind` (`power`, `global_label` or `local_label`), `name`, `sheet`,
+  `object` and `at`, plus `total_anchors` and `anchors_truncated`. The report
+  keeps up to 256 findings with exact `total_findings` and `total_errors`.
 - `missing_pull`: `result.missing_pull_check` warns once per wired or named net
   with an `open_collector` or `open_emitter` pin and no pull resistor. An
   `output` or `power_out` pin on the net exempts it, since it drives both
@@ -464,13 +474,25 @@ The rules, in this order, are:
   sheet positions,
   `total_open_pins` and `open_pins_truncated`. The report keeps up to 256
   findings with exact totals.
+- `single_pin_net`: `result.single_pin_net_check` warns when a wire or name
+  reaches just one logical component pin. Look for a stub or a misspelled
+  label. Unwired, unnamed pins stay with the no-connect check. A power symbol's
+  declared supply terminal and pins of type `no_connect` do not count as
+  physical connections.
+- `passive_only_net`: `result.passive_only_net_check` is disabled by default
+  (`enabled: false`). Strict mode warns once per wired or named net with at
+  least two pins, all passive. Such nets can be intentional, for example a
+  junction between two resistors. Both rules list up to 256 findings and 64
+  addressed `pins` per finding with `total_pins` and `pins_truncated`.
 
-Two runs on one revision return identical bytes.
+Two runs in the same mode on one revision return identical bytes.
 
 `schematic.erc_report` reads the cached report without running anything.
 Before the first run it returns `status: "not_run"`. After an edit, Undo or
-Redo it returns `status: "stale"` and `report_revision`, with no findings.
-In both cases `rerun` names the command to run next. Closing, opening,
+Redo it returns `status: "stale"`, `report_revision`, `strict` (the previous
+run's mode), and `rerun_params` (`{"strict": ...}`), with no findings.
+In both cases `rerun` names the command to run next; pass `rerun_params` on a
+stale report to repeat the previous mode. Closing, opening,
 creating or importing a project discards the previous project's report. The
 ERC dialog shows the same report and allows live MCP to read it while the
 dialog is open; edits remain blocked by the dialog.

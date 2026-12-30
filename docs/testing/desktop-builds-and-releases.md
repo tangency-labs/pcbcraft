@@ -17,7 +17,7 @@ and checks the branch again before staging the draft.
 | --- | --- |
 | Linux x86-64 | AppImage, RPM, DEB, and portable tarball with the editor and CLI, built on Ubuntu 22.04 |
 | Windows x64 | Portable ZIP with `pcbcraft.exe` and `pcbcraft-cli.exe`, built with MSVC |
-| macOS Apple silicon | DMG with `PCBCraft.app` and its bundled CLI |
+| macOS Intel and Apple silicon | DMG with `PCBCraft.app` and its bundled CLI |
 
 The desktop package shares one engine between the editor and CLI. Keep
 `pcbcraft-cli` beside the editor when moving a portable installation. It runs
@@ -157,11 +157,26 @@ the packaged binaries. Keep the `--symbols` directory apart from the output
 directory. The desktop workflow passes `--symbols` only when the checked-out
 packager offers it, so a release commit from before this option still packages
 with its own packager. On an AArch64 Linux host, use
-`linux-aarch64` in the same commands. Use `windows-x64` or `macos-aarch64` for
-those native platforms, without `--symbols` or the line-table setting. On Windows,
-use `python` if the interpreter is installed under that name. If Cargo uses a
-different target directory, point `--bin-dir` at its release directory. Choose
-a new output directory for each run.
+`linux-aarch64` in the same commands. Use `windows-x64` on Windows without
+`--symbols` or the line-table setting. Choose a new output directory for each run.
+
+### Universal macOS build
+
+On an Intel or Apple silicon Mac with the Apple Command Line Tools installed,
+build both targets into the same Cargo target directory.
+
+```sh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=11.0 PCBCRAFT_PACKAGED_BUILD=1 cargo build --locked --release \
+  --target aarch64-apple-darwin --target x86_64-apple-darwin \
+  -p pcbcraft -p pcbcraft-cli -p pcbcraft-cli-bundle
+python3 -B scripts/package-desktop.py macos-universal --bin-dir target/release --output dist/preview
+```
+
+The packager reads both target trees beside `target/release`. It combines the
+editor and its CLI launcher with `lipo`, verifies both architectures before
+signing, and runs the bundled CLI on the build host. Executing the other slice
+requires a compatible machine.
 
 ### Linux on AArch64
 
