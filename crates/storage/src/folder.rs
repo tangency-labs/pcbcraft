@@ -2,7 +2,7 @@
 
 use pcbcraft_engine::persistence::{
     Documents, ENTRY_POINT, MAX_DOCUMENT_BYTES, MAX_DOCUMENTS, MAX_STORED_BYTES, SIMULATION_SETUP_PATH, decode_documents, document_limit,
-    is_document_path, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
+    is_asset_path, is_document_path, is_model_asset_path, project_owns_comments, project_owns_simulation_setup, project_owns_variants,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -472,7 +472,7 @@ fn recover(root: &Path, checkpoint: &mut impl FnMut(&str) -> Result<(), String>)
         // This checkpoint exercises a directory being replaced after resolution. Publication
         // remains bound to the captured parent, and the final consistency check refuses adoption.
         checkpoint(&format!("resolved:{relative}"))?;
-        let current = bound.parent.read(&bound.name, document_limit(&relative)).map_err(error)?;
+        let current = read_bound(&bound, &relative).map_err(|e| format!("{relative}: {e}"))?;
         if current != before && current != after {
             return Err(format!("{relative} changed during recovery; publication stopped."));
         }
@@ -691,8 +691,8 @@ fn scan(
         if !is_document_path(&relative) || !metadata.is_file() {
             return Err(format!("{relative}: unexpected project file"));
         }
-        let limit = document_limit(&relative);
-        documents.insert(relative, read_regular(&path, limit)?);
+        let bytes = read_regular_entry(&path, document_limit(&relative), is_asset_path(&relative))?;
+        documents.insert(relative, bytes);
         if documents.len() > MAX_DOCUMENTS * multiplier || documents.values().map(Vec::len).sum::<usize>() > MAX_STORED_BYTES * multiplier {
             return Err("Project folder exceeds its document or size limit.".to_owned());
         }
@@ -809,6 +809,17 @@ fn bind_document(root: &crate::bound::Directory, relative: &str, create: bool) -
     Err("Missing project document leaf".into())
 }
 
+/// Read a bound document or binary asset with its corresponding size limit and diagnostic.
+fn read_bound(bound: &BoundDocument, relative: &str) -> std::io::Result<Option<Vec<u8>>> {
+    if is_model_asset_path(relative) {
+        bound.parent.read(&bound.name, document_limit(relative))
+    } else if is_asset_path(relative) {
+        bound.parent.read_asset(&bound.name)
+    } else {
+        bound.parent.read_document(&bound.name)
+    }
+}
+
 /// Open an existing project directory one no-follow component at a time, as [`bind_document`]
 /// binds a document's parent. `None` when a component is missing; nothing is created.
 fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Option<crate::bound::Directory>, String> {
@@ -823,7 +834,7 @@ fn bind_directory(root: &crate::bound::Directory, relative: &str) -> Result<Opti
 /// Read through the same no-follow parent binding used for writes, preserving absence.
 fn bound_existing(root: &crate::bound::Directory, relative: &str) -> Result<Option<Vec<u8>>, String> {
     let Some(bound) = bind_document(root, relative, false)? else { return Ok(None) };
-    bound.parent.read(&bound.name, document_limit(relative)).map_err(|error| format!("{relative}: {error}"))
+    read_bound(&bound, relative).map_err(|error| format!("{relative}: {error}"))
 }
 
 /// Refuse symlinked or non-directory roots and owned subdirectories.
@@ -842,13 +853,21 @@ fn existing(path: &Path) -> Result<Option<Vec<u8>>, String> {
 
 /// Bound the actual bytes read even if a file grows after its metadata is inspected.
 fn read_regular(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    read_regular_entry(path, limit, false)
+}
+
+fn read_regular_entry(path: &Path, limit: usize, is_asset: bool) -> Result<Vec<u8>, String> {
     if !fs::symlink_metadata(path).map_err(error)?.is_file() {
         return Err(format!("{}: not a regular file", path.display()));
     }
     let mut bytes = Vec::new();
     File::open(path).map_err(error)?.take(limit as u64 + 1).read_to_end(&mut bytes).map_err(error)?;
     if bytes.len() > limit {
-        return Err(format!("{}: exceeds size limit", path.display()));
+        return Err(if is_asset {
+            format!("{}: asset payload is empty or exceeds its size limit", path.display())
+        } else {
+            format!("{}: {}", path.display(), crate::document_size_error(limit, bytes.len()))
+        });
     }
     Ok(bytes)
 }
@@ -1211,5 +1230,65 @@ mod tests {
         assert_eq!(crate::open(&root).err().as_deref(), Some(expected));
         assert_eq!(crate::open(&root.join(ENTRY_POINT)).err().as_deref(), Some(expected));
         assert_eq!(crate::preview(&root).err().as_deref(), Some(expected));
+    }
+
+    /// Oversized binary project assets above `MAX_ASSET_BYTES` or `MAX_DOCUMENT_BYTES` are refused
+    /// as asset payloads during folder scan, open, preview and journal recovery, never misreported
+    /// as the 18 MiB JSON `document_bytes` limit.
+    #[test]
+    fn oversized_binary_project_asset_is_refused_without_document_bytes_on_folder_open_and_recovery() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("board");
+        let documents = pinning("workshop", "resistor");
+        save(&root, None, &documents, &mut |_| Ok(())).unwrap();
+
+        let payload = b"packaged asset bytes";
+        let asset_hash = digest(payload);
+        let asset_path = format!("assets/{asset_hash}");
+        let disk_asset = root.join("assets").join(&asset_hash);
+        fs::create_dir_all(disk_asset.parent().unwrap()).unwrap();
+
+        for size in [pcbcraft_engine::persistence::MAX_ASSET_BYTES + 1, MAX_DOCUMENT_BYTES + 1] {
+            File::create(&disk_asset).unwrap().set_len(size as u64).unwrap();
+            let suffix = format!("{asset_hash}: asset payload is empty or exceeds its size limit");
+            for error in [
+                load(&root).unwrap_err(),
+                crate::open(&root).unwrap_err(),
+                crate::open(&root.join(ENTRY_POINT)).unwrap_err(),
+                crate::preview(&root).unwrap_err(),
+            ] {
+                assert!(error.ends_with(&suffix), "{error}");
+                assert!(!error.contains("document_bytes"), "{error}");
+                assert!(!error.contains(r"\\?\"), "{error}");
+            }
+        }
+        fs::remove_file(&disk_asset).unwrap();
+
+        // Interrupt a save that adds the asset so recovery reads `assets/<64-hex>` through both
+        // `bound_existing` (pre-check) and the post-resolve bound read.
+        let mut with_asset = documents.clone();
+        with_asset.insert(asset_path.clone(), payload.to_vec());
+        let interrupted = save(&root, Some(&documents), &with_asset, &mut |step| {
+            if step == "journal" { Err("stop after journal".into()) } else { Ok(()) }
+        });
+        assert_eq!(interrupted.unwrap_err(), "stop after journal");
+
+        // Pre-check path (`bound_existing`): oversized asset already on disk during recovery.
+        File::create(&disk_asset).unwrap().set_len((MAX_DOCUMENT_BYTES + 1) as u64).unwrap();
+        let pre_error = load(&root).unwrap_err();
+        assert_eq!(pre_error, format!("{asset_path}: asset payload is empty or exceeds its size limit"));
+        assert!(!pre_error.contains("document_bytes"), "{pre_error}");
+        fs::remove_file(&disk_asset).unwrap();
+
+        // Post-resolve path: oversized asset appears after `bind_document` resolves its parent.
+        let post_error = recover(&root, &mut |step| {
+            if step == format!("resolved:{asset_path}") {
+                File::create(&disk_asset).unwrap().set_len((MAX_DOCUMENT_BYTES + 1) as u64).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(post_error, format!("{asset_path}: asset payload is empty or exceeds its size limit"));
+        assert!(!post_error.contains("document_bytes"), "{post_error}");
     }
 }

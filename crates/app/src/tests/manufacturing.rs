@@ -663,6 +663,26 @@ fn an_assembly_drawing_refusal_shows_the_engine_reason_in_the_status_bar() {
     assert!(shown.top() > 900. - 48., "reason drawn at {shown:?}, not in the bottom status bar");
 }
 
+/// Folder saves and publication finish on workers. Poll through the same UI path as the
+/// scenario and distinguish a stalled worker from an error returned by a completed job.
+#[cfg(target_os = "linux")]
+fn wait_for_output_job<'a, T>(
+    h: &mut Harness<'a, PcbApp>,
+    job: &str,
+    busy: impl Fn(&PcbApp) -> bool,
+    mut tick: impl FnMut(&mut Harness<'a, PcbApp>) -> T,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        tick(h);
+        if !busy(h.state()) {
+            return;
+        }
+        assert!(std::time::Instant::now() < deadline, "{job} still busy after 60 seconds: {:?}", h.state().message);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 /// Output Setup publishes a saved, unmodified recipe as an atomic fabrication package folder on
 /// Linux: Create succeeds on a fresh destination, a second publish to the same destination shows
 /// the error and offers Replace, Replace atomically updates the package, and warning/error
@@ -678,14 +698,8 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     let root = parent.path().join("working-project");
     let app = h.state_mut();
     app.files.save_to(&app.session, SaveFormat::Folder, root.clone(), &egui::Context::default()).unwrap();
-    for _ in 0..200 {
-        h.run();
-        if !h.state().files.busy() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(h.state().files.archive_source(&h.state().session), Some(root.as_path()));
+    wait_for_output_job(&mut h, "project save", |app| app.files.busy(), Harness::run);
+    assert_eq!(h.state().files.archive_source(&h.state().session), Some(root.as_path()), "project save failed: {:?}", h.state().message);
     let revision = h.state().session.revision();
     h.state_mut()
         .session
@@ -760,14 +774,7 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     let destination = exports.join(&stem);
 
     let wait_idle = |h: &mut Harness<'_, PcbApp>| {
-        for _ in 0..200 {
-            h.run();
-            if !h.state().fabrication_exports.busy() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(!h.state().fabrication_exports.busy(), "export worker did not finish in time");
+        wait_for_output_job(h, "folder publication", |app| app.fabrication_exports.busy(), Harness::run);
     };
 
     // A managed subtree is not an export location, even when the picker returns it directly.
@@ -981,14 +988,14 @@ fn output_setup_publishes_and_replaces_fabrication_package_folder() {
     assert!(!h.state().fabrication_exports.busy());
     h.state_mut().run_window_command(&ctx, "file.save", &json!({})).unwrap();
     assert!(h.state().files.busy());
-    for _ in 0..200 {
-        h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
-        if !h.state().files.busy() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!h.state().files.busy());
+    wait_for_output_job(
+        &mut h,
+        "live project save",
+        |app| app.files.busy(),
+        |h| {
+            h.state_mut().native_project_tick(&ctx, std::time::Duration::ZERO);
+        },
+    );
     assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     h.run();
     assert_eq!(h.state().message, None);
@@ -1184,14 +1191,7 @@ fn project_new_discards_deferred_and_open_package_replacement_prompts() {
         let app = h.state_mut();
         app.files.save_to(&app.session, SaveFormat::Folder, saved_root, &egui::Context::default()).unwrap();
     }
-    for _ in 0..200 {
-        h.run();
-        if !h.state().files.busy() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(!h.state().files.busy(), "project save did not finish");
+    wait_for_output_job(&mut h, "project save", |app| app.files.busy(), Harness::run);
     assert!(!h.state().files.dirty(&h.state().session), "{:?}", h.state().message);
     assert!(matches!(h.state().dialog, Dialog::About));
     assert!(h.state().pending_package.is_some());

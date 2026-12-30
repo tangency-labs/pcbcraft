@@ -193,7 +193,7 @@ fn refuses_what_the_segment_cannot_hold() {
     assert!(plan(&spec(100)).unwrap_err().contains("less than one bump"));
     let mut points = spec(15_000_000);
     points.max_points = 10;
-    assert!(plan(&points).unwrap_err().contains("holds at most 1 bumps"));
+    assert!(plan(&points).unwrap_err().contains("point limit allows at most 1 bumps"));
     let mut chamfer = spec(1_000_000);
     chamfer.chamfer_nm = Some(250_000);
     assert!(plan(&chamfer).unwrap_err().contains("chamfer_nm"));
@@ -265,4 +265,84 @@ fn capacity_is_the_most_the_segment_holds_at_full_height() {
     let mut short = spec(0);
     short.end.x_nm = 1_500_000;
     assert!(capacity(&short).unwrap_err().contains("one bump needs at least"));
+}
+
+/// A cap gets the most some bump count adds up to it. On a 4 mm segment holding three bumps of
+/// 0.45 to 0.6 mm, 0.9 mm falls between one and two bumps and gets one full-height bump; as the
+/// cap grows the result never falls, never passes the cap, and plans in both layouts (#2100).
+#[test]
+fn at_most_takes_the_most_a_bump_count_reaches_under_the_cap() {
+    let mut base = spec(0);
+    (base.end.x_nm, base.spacing_nm, base.amplitude_max_nm) = (4_000_000, 100_000, 600_000);
+    let (least, one) = (bump_gain(450_000., 150_000.), bump_gain(600_000., 150_000.).floor() as i64);
+    assert_eq!(at_most(&base, 900_000).unwrap(), one);
+    // A cap exactly at two bumps' lowest length gets two bumps, in both layouts.
+    let two = (2. * least).ceil() as i64;
+    assert_eq!(at_most(&base, two).unwrap(), two);
+    for layout in [Layout::Spread, Layout::Packed] {
+        let mut at = base;
+        (at.add_nm, at.layout) = (two, layout);
+        assert_eq!(plan(&at).unwrap().bumps, 2, "{layout:?}");
+    }
+    // Just above one bump's floored top, which the planner can still take by rounding, the
+    // result stays at that top rather than rising for one cap and falling for the next.
+    for layout in [Layout::Spread, Layout::Packed] {
+        for cap in [one, one + 1, one + 2] {
+            assert_eq!(at_most(&Spec { layout, ..base }, cap).unwrap(), one, "{layout:?} cap {cap}");
+        }
+    }
+    // Below one bump of the minimum amplitude the cap comes back for `plan` to refuse.
+    assert_eq!(at_most(&base, 500_000).unwrap(), 500_000);
+    let most = capacity(&base).unwrap();
+    for layout in [Layout::Spread, Layout::Packed] {
+        let mut previous = 0;
+        let mut cap = least.ceil() as i64 + 1;
+        while cap <= most + 500_000 {
+            let add = at_most(&Spec { layout, ..base }, cap).unwrap();
+            assert!(add <= cap && add >= previous, "{layout:?} cap {cap}: {add} after {previous}");
+            let mut at = base;
+            (at.add_nm, at.layout) = (add, layout);
+            let meander = plan(&at).unwrap_or_else(|error| panic!("{layout:?} cap {cap}, add {add}: {error}"));
+            assert!((meander.added_nm - add as f64).abs() <= 1., "{layout:?} cap {cap}");
+            previous = add;
+            cap += 7_919;
+        }
+        assert_eq!(previous, most, "{layout:?}: a cap past the capacity gets all of it");
+    }
+}
+
+/// A cap at the lowest length of two bumps, which the planner accepts by rounding each bump's
+/// height to the nanometre, gets two bumps rather than one, in both layouts.
+#[test]
+fn at_most_keeps_a_count_the_planner_accepts_by_rounding() {
+    let mut base = spec(0);
+    (base.end.x_nm, base.width_nm, base.spacing_nm) = (30_000_000, 250_000, 750_000);
+    (base.amplitude_min_nm, base.amplitude_max_nm) = (Some(1_500_000), 1_500_000);
+    let two = 2. * bump_gain(1_500_000., 500_000.);
+    let cap = two.floor() as i64;
+    assert!(two.ceil() as i64 > cap, "the case needs a fractional two-bump length: {two}");
+    for layout in [Layout::Spread, Layout::Packed] {
+        let at = Spec { layout, ..base };
+        assert!(plan(&Spec { add_nm: cap, ..at }).is_ok(), "{layout:?}: the planner accepts {cap}");
+        assert_eq!(at_most(&at, cap).unwrap(), cap, "{layout:?}");
+        assert_eq!(plan(&Spec { add_nm: cap, ..at }).unwrap().bumps, 2, "{layout:?}");
+    }
+}
+
+/// When the point limit, not the segment's length, caps the bumps, the refusal names the limit.
+#[test]
+fn the_point_limit_is_named_when_it_caps_the_bumps() {
+    let mut few = spec(15_000_000);
+    few.max_points = 2 + 8 * 2;
+    let error = plan(&few).unwrap_err();
+    assert!(error.contains("the path point limit allows at most 2 bumps"), "{error}");
+    // Where the segment and the point limit both allow the same count, the limit is named too:
+    // a longer segment would not hold more.
+    let mut tied = spec(15_000_000);
+    tied.end.x_nm = 4_000_000;
+    tied.max_points = 2 + 8 * 2;
+    let error = plan(&tied).unwrap_err();
+    assert!(error.contains("the path point limit allows at most 2 bumps"), "{error}");
+    let error = plan(&spec(60_000_000)).unwrap_err();
+    assert!(error.contains("the segment holds at most"), "{error}");
 }

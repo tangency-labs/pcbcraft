@@ -15,11 +15,12 @@ import threading
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+MAC_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin")
 TARGETS = {
     "linux-x86_64": "x86_64-unknown-linux-gnu",
     "linux-aarch64": "aarch64-unknown-linux-gnu",
     "windows-x64": "x86_64-pc-windows-msvc",
-    "macos-aarch64": "aarch64-apple-darwin",
+    "macos-universal": "macos-universal",
 }
 # nFPM takes Go architecture names and writes each package format's own name for them.
 LINUX_PACKAGE_ARCHITECTURES = {"linux-x86_64": "amd64", "linux-aarch64": "arm64"}
@@ -47,6 +48,9 @@ def command(*args, capture=False, env=None, timeout=None):
 
 def native_dependencies(target, programs=PROGRAMS):
     """Select the desktop and CLI dependency closure from the locked platform metadata."""
+    if target == "macos-universal":
+        packages = {p["id"]: p for triple in MAC_TARGETS for p in native_dependencies(triple, programs)}
+        return sorted(packages.values(), key=lambda p: (p["name"], p["version"], p["id"]))
     metadata = json.loads(command("cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target, capture=True))
     packages = {package["id"]: package for package in metadata["packages"]}
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
@@ -162,19 +166,20 @@ def smoke_cancellation(cli, work):
             reader.join(timeout=10)
 
 
-def package_macos(work, artifacts, resources, desktop, launcher):
-    """Use the existing signed bundle and DMG pipeline with the generated preview resources."""
+def package_macos(work, artifacts, resources, target_root):
+    """Stage both Rust target trees for the existing universal packager."""
     target_dir = work / "macos"
-    binaries = target_dir / TARGETS["macos-aarch64"] / "release"
-    binaries.mkdir(parents=True)
-    for binary in (desktop, launcher):
-        (binaries / binary.name).symlink_to(binary)
+    for triple in MAC_TARGETS:
+        binaries = target_dir / triple / "release"
+        binaries.mkdir(parents=True)
+        for name in ("pcbcraft", "pcbcraft-cli-bundle"):
+            (binaries / name).symlink_to(target_root / triple / "release" / name)
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir), DIST=str(artifacts), PCBCRAFT_PACKAGE_RESOURCES=str(resources))
-    command("bash", "packaging/macos/package.sh", "--arch", "aarch64", "--skip-build", env=env)
+    command("bash", "packaging/macos/package.sh", "--arch", "universal", "--skip-build", env=env)
     return target_dir / "macos-package/dmg/PCBCraft.app/Contents/MacOS/pcbcraft-cli"
 
 
-def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
+def optional_macos_cli(work, artifacts, resources, target_root, standalone, version):
     """Publish only the accepted standalone ZIP. Its failure must leave the verified DMG intact."""
     if os.environ.get("MACOS_SIGN_IDENTITY", "-") in ("", "-") or not all(
         os.environ.get(key) for key in ("APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID")
@@ -182,7 +187,9 @@ def optional_macos_cli(work, artifacts, resources, cli, standalone, version):
         return
     try:
         shutil.copytree(resources, standalone)
-        shutil.copy2(cli, standalone / cli.name)
+        cli = standalone / "pcbcraft-cli"
+        command("lipo", "-create", "-output", cli, *(target_root / triple / "release/pcbcraft-cli" for triple in MAC_TARGETS))
+        command("lipo", cli, "-verify_arch", "arm64", "x86_64")
         archive = work / (standalone.name + ".zip")
         command("bash", "packaging/macos/package-cli.sh", standalone, archive, timeout=360)
         smoke_cli(standalone / cli.name, version, work)
@@ -342,7 +349,7 @@ def package(platform, bin_dir, output, symbols=None):
         raise ValueError(f"Keep the symbols directory apart from the output directory: {symbols}")
     target = TARGETS[platform]
     host = next(line.removeprefix("host: ") for line in command("rustc", "-vV", capture=True).splitlines() if line.startswith("host: "))
-    if host != target:
+    if host not in (MAC_TARGETS if platform == "macos-universal" else (target,)):
         raise ValueError(f"{platform} preview requires a native {target} runner, got {host}")
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
     suffix = ".exe" if platform.startswith("windows-") else ""
@@ -365,9 +372,9 @@ def package(platform, bin_dir, output, symbols=None):
         standalone = work / (stem + "-cli")
         archive_format = "zip" if suffix else "gztar"
         if platform.startswith("macos-"):
-            signed_cli = package_macos(work, artifacts, resources, desktop, launcher)
+            signed_cli = package_macos(work, artifacts, resources, bin_dir.parent)
             smoke_cli(signed_cli, version, work)
-            optional_macos_cli(work, artifacts, resources, cli, standalone, version)
+            optional_macos_cli(work, artifacts, resources, bin_dir.parent, standalone, version)
         else:
             shutil.copytree(resources, standalone)
             shutil.copy2(cli, standalone / cli.name)

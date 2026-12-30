@@ -3411,6 +3411,7 @@ fn routed_secondary_click_cancels_text_placement() {
             None,
             filters,
             &crate::keymap::Keymap::default(),
+            false,
         );
     });
     output.textures_delta.clear();
@@ -3435,6 +3436,7 @@ fn routed_secondary_click_cancels_text_placement() {
             None,
             filters,
             &crate::keymap::Keymap::default(),
+            false,
         );
     });
     output.textures_delta.clear();

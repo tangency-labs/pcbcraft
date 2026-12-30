@@ -46,6 +46,7 @@ struct WireZone {
     dropped: usize,
     removed: Vec<RemovedIsland>,
     clearance_nm: i64,
+    edge_clearance_nm: i64,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -238,7 +239,8 @@ fn same_material(a: &Fill, b: &Fill) -> bool {
         && a.problems == b.problems
         && a.zones.len() == b.zones.len()
         && a.zones.iter().zip(&b.zones).all(|(x, y)| {
-            (x.id, x.net, x.layer, x.dropped, x.clearance_nm) == (y.id, y.net, y.layer, y.dropped, y.clearance_nm)
+            (x.id, x.net, x.layer, x.dropped, x.clearance_nm, x.edge_clearance_nm)
+                == (y.id, y.net, y.layer, y.dropped, y.clearance_nm, y.edge_clearance_nm)
                 && x.removed == y.removed
                 && x.islands.len() == y.islands.len()
                 && x.islands.iter().zip(&y.islands).all(|(m, n)| m.region == n.region && m.contacts == n.contacts)
@@ -318,6 +320,7 @@ fn encode_fill(fill: &Fill, source: &str) -> Result<WireFill, String> {
                 dropped: zone.dropped,
                 removed: zone.removed.clone(),
                 clearance_nm: zone.clearance_nm,
+                edge_clearance_nm: zone.edge_clearance_nm,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -460,6 +463,7 @@ fn decode_fill(wire: WireFill, view: BoardView<'_>, source: &str) -> Result<Fill
             dropped: zone.dropped,
             removed: zone.removed,
             clearance_nm: zone.clearance_nm,
+            edge_clearance_nm: zone.edge_clearance_nm,
         });
     }
     // Every layer of every active zone has exactly one entry.

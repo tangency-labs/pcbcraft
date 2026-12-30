@@ -26,6 +26,11 @@ const STROKE_NM: i64 = 180_000;
 const LABEL_NM: i64 = GRID_NM;
 /// Line width of the cross over a part that is not fitted.
 const CROSS_NM: i64 = 3 * STROKE_NM;
+/// The tag printed after the reference of a part that is not fitted, so the state survives
+/// grayscale printing and reads without the cross.
+pub(crate) const DNP_TAG: &str = "DNP";
+/// Height of that tag beside the body when the reference is hidden.
+const DNP_TAG_NM: i64 = LABEL_NM * 4 / 5;
 /// Distance of the variant's note from the sheet border, clear of the frame's zone marks.
 const NOTE_INSET_NM: i64 = 8_000_000;
 /// Page references read smaller than the label they follow.
@@ -460,8 +465,9 @@ fn draw_shapes(page: &mut Drawing, symbol: &SymbolPlacement, shapes: Vec<Shape>,
 /// With a `variant` the fields show its values, and references in them resolve through
 /// `resolver`, the sheet with that build's part values. A power marker's fields name its net, so
 /// it prints its authored fields, ignoring any variant override of the marker itself, and they
-/// resolve through the authored `sheet`, as net labels do. A part the build does not fit is
-/// crossed out; the result says whether this one was.
+/// resolve through the authored `sheet`, as net labels do. A part the build does not fit (in
+/// Base, one marked Do not populate) prints in a lighter ink, is crossed out in full ink and
+/// carries a `DNP` tag after its reference; the result says whether this one was.
 fn draw_symbol(
     sheet: &Project,
     resolver: &Project,
@@ -470,8 +476,42 @@ fn draw_symbol(
     variant: Option<&Variant>,
 ) -> Result<bool, PdfError> {
     let mut bounds = [symbol.position.y_nm; 2];
-    draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds)?;
-    let Some(base) = sheet.component(symbol) else { return Ok(false) };
+    let crossed =
+        sheet.component(symbol).is_some_and(|base| !variant.map_or(!base.metadata.attributes.do_not_populate, |variant| variant.fitted(base)));
+    if crossed {
+        page.pdf.dim(true);
+    }
+    let drawn = draw_shapes(page, symbol, sheet.symbol_graphics(symbol), &mut bounds);
+    let drawn = drawn.and_then(|()| draw_fields(sheet, resolver, page, symbol, variant, bounds));
+    if crossed {
+        page.pdf.dim(false);
+    }
+    let Some(tag) = drawn? else { return Ok(false) };
+    if crossed {
+        let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
+        page.path([low, high], CROSS_NM, false, Fill::None);
+        page.path([Point { x_nm: low.x_nm, y_nm: high.y_nm }, Point { x_nm: high.x_nm, y_nm: low.y_nm }], CROSS_NM, false, Fill::None);
+        draw_dnp_tag(page, symbol, tag)?;
+    }
+    Ok(crossed)
+}
+
+/// Where the `DNP` tag of a printed symbol goes: after its printed reference (anchor, height,
+/// page angle, alignment and printed width), or `None` when the reference is hidden.
+type ReferenceInk = Option<(Point, i64, u16, TextAlign, i64)>;
+
+/// Print the instance fields and no-connect marks of a placed symbol whose body is drawn, with
+/// `bounds` the vertical extent of that body. `Ok(None)` when the symbol has no part, else where
+/// its reference printed.
+fn draw_fields(
+    sheet: &Project,
+    resolver: &Project,
+    page: &mut Drawing,
+    symbol: &SymbolPlacement,
+    variant: Option<&Variant>,
+    bounds: [i64; 2],
+) -> Result<Option<ReferenceInk>, PdfError> {
+    let Some(base) = sheet.component(symbol) else { return Ok(None) };
     let power = symbol.definition.power_terminal().is_some();
     let part = match variant {
         Some(_) if power => Cow::Borrowed(base),
@@ -482,6 +522,7 @@ fn draw_symbol(
     let value = part.display_value();
     let fields = [("reference", "Reference", reference.as_str()), ("value", "Value", value.as_ref())];
     let names = if power { sheet } else { resolver };
+    let mut printed_reference = None;
     for (i, (id, name, value)) in
         fields.into_iter().chain(part.metadata.fields.iter().map(|(id, f)| (id.as_str(), f.name.as_str(), f.value.as_str()))).enumerate()
     {
@@ -507,6 +548,9 @@ fn draw_symbol(
                 layout.align,
             ),
         };
+        if i == 0 {
+            printed_reference = Some((anchor, layout.height_nm, layout.rotation, align, page.printed_width(layout.height_nm, &shown, false)?));
+        }
         page.text(anchor, layout.height_nm, layout.rotation, align, &shown)?;
     }
     for (terminal, at) in symbol.terminals().into_iter().zip(symbol.pins()) {
@@ -514,13 +558,32 @@ fn draw_symbol(
             page.no_connect(at);
         }
     }
-    let crossed = !variant.map_or(!base.metadata.attributes.do_not_populate, |variant| variant.fitted(base));
-    if crossed {
-        let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
-        page.path([low, high], CROSS_NM, false, Fill::None);
-        page.path([Point { x_nm: low.x_nm, y_nm: high.y_nm }, Point { x_nm: high.x_nm, y_nm: low.y_nm }], CROSS_NM, false, Fill::None);
-    }
-    Ok(crossed)
+    Ok(Some(printed_reference))
+}
+
+/// Print `DNP` slightly smaller than the reference, a gap past its end along its reading
+/// direction and at its angle. With the reference hidden, the tag sits upright beside the
+/// body's top right corner instead, so the state still prints in grayscale.
+fn draw_dnp_tag(page: &mut Drawing, symbol: &SymbolPlacement, reference: ReferenceInk) -> Result<(), PdfError> {
+    let (at, degrees) = match reference {
+        Some((anchor, height, degrees, align, width)) => {
+            let gap = height / 2;
+            let along = (match align {
+                TextAlign::Start => width + gap,
+                TextAlign::Middle => width / 2 + gap,
+                TextAlign::End => gap,
+            }) as f64;
+            // Page angles turn counterclockwise; sheet Y points down.
+            let (sin, cos) = f64::from(degrees).to_radians().sin_cos();
+            (Point { x_nm: anchor.x_nm + (along * cos).round() as i64, y_nm: anchor.y_nm - (along * sin).round() as i64 }, degrees)
+        }
+        None => {
+            let [low, high] = body_bounds(symbol, &symbol.unit_definition().drawing);
+            (Point { x_nm: high.x_nm + DNP_TAG_NM / 2, y_nm: low.y_nm - DNP_TAG_NM / 2 }, 0)
+        }
+    };
+    let height = reference.map_or(DNP_TAG_NM, |(_, height, ..)| height * 4 / 5);
+    page.literal_text(at, height, degrees, TextAlign::Start, DNP_TAG)
 }
 
 /// Name the printed variant, and explain the crosses on a page that has any, in the lower left

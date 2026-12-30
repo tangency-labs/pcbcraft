@@ -1,13 +1,15 @@
 //! Request-local current-capacity evaluation for routed copper, and the pure DC
 //! computation behind the voltage-drop analysis.
 //!
-//! The evaluation applies the published IPC-2221 current-capacity
+//! The evaluation uses a supplied IPC-2152 chart or the published IPC-2221 current-capacity
 //! relationship for rectangular copper cross-sections. It is pure
 //! computation over resolved geometry: the command adapter supplies the
 //! addressed net's segment widths, the stackup's finished copper
 //! thicknesses and each layer's outer or inner classification, and
 //! receives per-segment statuses that report unknown inputs instead of
 //! guessing them.
+
+pub(crate) mod chart;
 
 use super::{
     setup::{BoardSetup, ThicknessBasis},
@@ -108,6 +110,8 @@ pub(crate) enum SegmentStatus {
     /// The layer's copper thickness is unspecified, so no capacity is
     /// calculated. This is a reported unknown, never a pass.
     UnknownThickness,
+    /// No chart coverage for the segment's class, thickness or width.
+    OutsideChart,
 }
 
 impl SegmentStatus {
@@ -117,6 +121,7 @@ impl SegmentStatus {
             Self::Within => "within",
             Self::Exceeded => "exceeded",
             Self::UnknownThickness => "unknown_thickness",
+            Self::OutsideChart => "outside_chart",
         }
     }
 }
@@ -345,7 +350,13 @@ impl BoardView<'_> {
     /// pads and zone copper are not checked and the method block names that. A
     /// board whose copper presentation is unavailable, such as one carrying
     /// teardrops, refuses with that reason instead of guessing.
-    pub(crate) fn track_capacity(self, membership: usize, current_a: f64, rise_k: f64) -> Result<CapacityRows, CommandError> {
+    fn track_capacity(
+        self,
+        membership: usize,
+        current_a: f64,
+        rise_k: f64,
+        chart: Option<(&chart::Chart<'_>, &str)>,
+    ) -> Result<CapacityRows, CommandError> {
         let presentation = self.copper_presentation(false).map_err(CommandError::Unavailable)?;
         let facts = StackFacts::collect(self.project().board_setup());
         let mut rows = CapacityRows { segments: Vec::new(), findings: Vec::new() };
@@ -358,14 +369,33 @@ impl BoardView<'_> {
             }
             let (thickness, basis) = facts.thickness.get(&layer).copied().unzip();
             let class = facts.class(layer);
-            let evaluated = evaluate(width_nm, thickness, rise_k, class, current_a);
-            if evaluated.status == SegmentStatus::Exceeded {
-                let capacity = evaluated.capacity_a.unwrap_or_default();
+            // The default IPC-2221 branch keeps its original output exactly: the
+            // finding message prints the requested current and a four-decimal
+            // capacity. Only the opt-in chart branch has its own wording.
+            let (status, capacity, thickness_nm, message) = if let Some((table, requested)) = chart {
+                let capacity = thickness.and_then(|nm| table.lookup(class, nm, width_nm));
+                let status = match capacity {
+                    None if thickness.is_none() => SegmentStatus::UnknownThickness,
+                    None => SegmentStatus::OutsideChart,
+                    Some(limit) if chart::greater(requested, limit) => SegmentStatus::Exceeded,
+                    Some(_) => SegmentStatus::Within,
+                };
+                let message = capacity
+                    .map(|limit| format!("Requested {requested} A exceeds the {limit} A user-supplied IPC-2152 chart capacity of a routed track."));
+                (status, capacity.map(str::to_owned), thickness, message)
+            } else {
+                let evaluated = evaluate(width_nm, thickness, rise_k, class, current_a);
+                let message = evaluated
+                    .capacity_a
+                    .map(|capacity| format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity));
+                (evaluated.status, evaluated.capacity_a.map(|capacity| format!("{capacity}")), evaluated.thickness_nm, message)
+            };
+            if let (SegmentStatus::Exceeded, Some(limit), Some(message)) = (status, &capacity, message) {
                 rows.findings.push(json!({
                     "kind": "track_capacity",
-                    "message": format!("Requested {} A exceeds the {:.4} A IPC-2221 capacity of a routed track.", current_a, capacity),
+                    "message": message,
                     "items": [id.to_string()],
-                    "detail": {"capacity": {"value": format!("{capacity}"), "unit": "A"}, "layer_class": class.as_str()},
+                    "detail": {"capacity": {"value": limit, "unit": "A"}, "layer_class": class.as_str()},
                 }));
             }
             rows.segments.push(json!({
@@ -373,10 +403,10 @@ impl BoardView<'_> {
                 "layer": layer,
                 "layer_class": class.as_str(),
                 "width_nm": width_nm,
-                "thickness_nm": evaluated.thickness_nm,
+                "thickness_nm": thickness_nm,
                 "thickness_basis": basis,
-                "capacity": evaluated.capacity_a.map(|capacity| json!({"value": format!("{capacity}"), "unit": "A"})),
-                "status": evaluated.status.as_str(),
+                "capacity": capacity.map(|value| json!({"value": value, "unit": "A"})),
+                "status": status.as_str(),
             }));
         }
         Ok(rows)
@@ -490,7 +520,12 @@ impl Session {
             return Err(CommandError::InvalidParams("The allowed temperature rise must be positive.".into()));
         }
         let name = view.net_membership_name(membership);
-        let rows = view.track_capacity(membership, current_a, rise_k)?;
+        let chart = params.get("method").map(chart::parse).transpose().map_err(|reason| CommandError::InvalidParams(reason.into()))?.flatten();
+        if chart.as_ref().is_some_and(|table| table.rise != params["temperature_rise"]["value"]) {
+            return Err(CommandError::InvalidParams("The supplied chart rise_k must match temperature_rise exactly.".into()));
+        }
+        let requested = canonical_input(&params["current"], Quantity::Current).map_err(|reason| CommandError::InvalidParams(reason.into()))?;
+        let rows = view.track_capacity(membership, current_a, rise_k, chart.as_ref().map(|table| (table, requested)))?;
         // Findings are the actionable rows, so they are listed first from half the shared
         // budget and segments fill the remainder; both totals and omitted counts are
         // reported so a truncated net stays reviewable within the reply limit.
@@ -502,7 +537,7 @@ impl Session {
         let findings_omitted = total_findings - listed_findings;
         let segments = rows.segments;
         let findings = rows.findings;
-        Ok(json!({
+        let mut report = json!({
             "revision": self.revision(),
             "track_capacity": {
                 "version": REPORT_VERSION,
@@ -529,7 +564,16 @@ impl Session {
                 "finding_total": total_findings,
                 "findings_omitted": findings_omitted
             }
-        }))
+        });
+        if let Some(table) = chart {
+            report["track_capacity"]["method"] = json!({
+                "name":"ipc2152_v1", "sources":[table.source], "provenance":"user_supplied",
+                "lookup":"exact rise, class and finished thickness; narrower bounding width without extrapolation",
+                "not_checked":["vias","pads","zones"],
+                "assumption":"full requested current per segment; chart applicability and thermal performance are not verified"
+            });
+        }
+        Ok(report)
     }
 }
 
