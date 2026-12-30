@@ -395,10 +395,11 @@ fn dry_run_and_apply_share_document_size_limit() {
     let before = s.snapshot().unwrap();
     let revision = s.revision();
     let history = (s.undo.len(), s.redo.len());
-    let limit_mib = format!("{} MiB", crate::persistence::MAX_DOCUMENT_BYTES >> 20);
+    let maximum = crate::persistence::MAX_DOCUMENT_BYTES;
+    let overflow = format!("limit document_bytes ({maximum}) exceeded: count {}", maximum + 1);
     for dry_run in [true, false] {
         let err = fence(s, json!({"target": fx.gnd_target, "tracks": [leg], "dry_run": dry_run})).unwrap_err();
-        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg.contains(&limit_mib)), "dry_run={dry_run}: {err:?}");
+        assert!(matches!(err, CommandError::InvalidParams(ref msg) if msg == &overflow), "dry_run={dry_run}: {err:?}");
         assert!(Arc::ptr_eq(&before, &s.snapshot().unwrap()));
         assert_eq!(s.revision(), revision);
         assert_eq!((s.undo.len(), s.redo.len()), history);
