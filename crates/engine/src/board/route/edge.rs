@@ -86,7 +86,7 @@ fn parallel_points(edge: [Point; 2], span: [Point; 2], left: bool, width: i64, o
     {
         return Err(invalid("Route extents must lie at distinct positions along the selected straight edge."));
     }
-    let (nx, ny) = if left { (-dy, dx) } else { (dy, -dx) };
+    let (nx, ny) = if left { (dy, -dx) } else { (-dy, dx) };
     let len = (len2 as f64).sqrt();
     let diameter = i128::from(offset) * 2 + i128::from(width);
     let away = |component: i128| {

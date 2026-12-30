@@ -1508,7 +1508,7 @@ fn check_edge_route_parity(semicircle: bool) {
     session.open_snapshot(project);
     let mut live = OpenEditor { session, blocked: false };
     let params = json!({"command":PLAN_EDGE_ROUTE,"inspect":false,"params":{"board":board.board,"drawing":drawing,"edge_index":usize::from(semicircle),
-        "from":p(2_000_000,0),"to":p(12_000_000,0),"side":"left","layer":copper,"width_nm":200_000,"offset_nm":500_000,
+        "from":p(2_000_000,0),"to":p(12_000_000,0),"side":"right","layer":copper,"width_nm":200_000,"offset_nm":500_000,
         "expected_revision":live.session.revision()}});
     let before = live.session.snapshot().unwrap();
     let revision = live.session.revision();

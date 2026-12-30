@@ -4204,7 +4204,7 @@ fn named_board_edge_route_previews_cancels_and_places_one_track() {
 
     click_handle(&mut h, "board_edge_route:outline");
     click_handle(&mut h, &format!("board_edge_route:outline:{drawing_id}"));
-    click_handle(&mut h, "board_edge_route:side:right");
+    click_handle(&mut h, "board_edge_route:side:left");
     click_handle(&mut h, "button:Preview edge route");
     for _ in 0..60 {
         h.step();
@@ -4213,7 +4213,7 @@ fn named_board_edge_route_previews_cancels_and_places_one_track() {
     assert!(command(&mut h, "ui.at", json!({"window":0,"handle":"button:Place edge route"})).unwrap_err().contains("disabled"));
     assert_eq!(h.state().session.revision(), revision);
 
-    click_handle(&mut h, "board_edge_route:side:left");
+    click_handle(&mut h, "board_edge_route:side:right");
     click_handle(&mut h, "button:Preview edge route");
     for _ in 0..60 {
         if h.query_by_label("Preview gap: 500000.000 nm").is_some() {

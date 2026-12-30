@@ -21,7 +21,7 @@ fn fixture() -> (Session, Value) {
     let mut session = routed_fixture();
     let drawing = outline_square(&mut session, -20, -20, 40);
     let params = json!({"board":view(&session).target.board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
-        "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"left","layer":copper_layers(&session)[0],
+        "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"right","layer":copper_layers(&session)[0],
         "width_nm":200_000,"offset_nm":500_000});
     (session, params)
 }
@@ -226,7 +226,7 @@ fn edge_route_checks_existing_circular_copper_without_editing_it() {
 fn edge_route_refuses_wrong_side_short_gap_and_obstacle() {
     let (mut session, params) = fixture();
     let initial = encode_documents(session.snapshot().unwrap()).unwrap();
-    for (name, value) in [("side", json!("right")), ("offset_nm", json!(0)), ("from", json!(p(-10_000_000, -20_000_001))), ("edge_index", json!(4))] {
+    for (name, value) in [("side", json!("left")), ("offset_nm", json!(0)), ("from", json!(p(-10_000_000, -20_000_001))), ("edge_index", json!(4))] {
         let mut bad = params.clone();
         bad[name] = value;
         assert!(session.execute(PLAN, &bad).is_err(), "{bad}");
@@ -255,9 +255,9 @@ fn edge_route_follows_cutout_material_and_rechecks_width_against_a_via() {
     params["from"] = json!(p(-11_000_000, -16_000_000));
     params["to"] = json!(p(-5_000_000, -16_000_000));
     params["expected_revision"] = json!(session.revision());
-    // The authored left side is inside the hole, unlike the outer contour.
+    // The authored right side is inside the hole, unlike the outer contour.
     assert!(session.execute(PLAN, &params).is_err());
-    params["side"] = json!("right");
+    params["side"] = json!("left");
     for width in [200_000, 400_000] {
         params["width_nm"] = json!(width);
         let plan = session.execute(PLAN, &params).unwrap();
@@ -406,6 +406,8 @@ fn edge_route_rounding_is_conservative_and_reversed_extents_keep_side() {
     assert!((500_000. ..500_002.).contains(&gap), "{gap}");
     assert_eq!(parallel_points(edge, [b, a], true, 200_001, 500_000).unwrap(), ([points[1], points[0]], gap));
     let (points, gap) = parallel_points([p(0, 0), p(20_000_000, 0)], [p(0, 0), p(10_000_000, 0)], true, 200_001, 500_000).unwrap();
+    assert_eq!((points[0].y_nm, gap), (-600_001, 500_000.5));
+    let (points, gap) = parallel_points([p(0, 0), p(20_000_000, 0)], [p(0, 0), p(10_000_000, 0)], false, 200_001, 500_000).unwrap();
     assert_eq!((points[0].y_nm, gap), (600_001, 500_000.5));
 }
 
@@ -431,7 +433,7 @@ fn edge_route_boundary_cell_under_rounding_plans_and_places() {
     params["edge_index"] = json!(0);
     params["from"] = json!(p(5_000_001, 5_000_000));
     params["to"] = json!(p(8_000_000, 8_000_000));
-    params["side"] = json!("left");
+    params["side"] = json!("right");
     params["width_nm"] = json!(200_000);
     params["offset_nm"] = json!(131_736_323);
     params["expected_revision"] = json!(revision);
@@ -474,7 +476,7 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
     let (mut session, params) = fixture();
     let before = session.snapshot().unwrap();
     let state = (session.revision(), session.undo.len(), session.redo.len());
-    // Edge 3 is the closing edge from (-20, 20) to (-20, -20) mm; left normal points inward (+X).
+    // Edge 3 is the closing edge from (-20, 20) to (-20, -20) mm; right normal points inward (+X).
     let mut closing = params.clone();
     closing["edge_index"] = json!(3);
     closing["from"] = json!(p(-20_000_000, 10_000_000));
@@ -953,7 +955,7 @@ fn concave_pad_fixture(inner_y: i64, [left_y, right_y]: [i64; 2]) -> Result<(Ses
         )?;
     let drawing = outline_square(&mut session, -20, -20, 40);
     let params = json!({"board":view(&session).target.board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
-        "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"left","layer":copper_layers(&session)[0],
+        "from":p(-10_000_000,-20_000_000),"to":p(0,-20_000_000),"side":"right","layer":copper_layers(&session)[0],
         "width_nm":200_000,"offset_nm":500_000});
     let footprint = view(&session).footprints().next().ok_or_else(|| CommandError::NotFound("fixture footprint".into()))?.id;
     let u_shape = [
@@ -1099,7 +1101,7 @@ fn edge_route_endpoint_contact_accepts_convex_chamfered_and_equivalent_polygon_l
             let case = format!("encoding={encoding} reversed={reversed}");
             let [from, to] = if reversed { [0, -10_000_000] } else { [-10_000_000, 0] };
             let req = json!({"board":board,"expected_revision":session.revision(),"drawing":drawing,"edge_index":0,
-                "from":p(from,-20_000_000),"to":p(to,-20_000_000),"side":"left","layer":layer,
+                "from":p(from,-20_000_000),"to":p(to,-20_000_000),"side":"right","layer":layer,
                 "width_nm":200_000,"offset_nm":500_000});
             let points = [p(from, -19_400_000), p(to, -19_400_000)];
             let placement = json!({"board":board,"expected_revision":session.revision(),"layer":layer,

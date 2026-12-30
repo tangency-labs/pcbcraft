@@ -108,7 +108,7 @@ impl PcbApp {
             guide,
             start: 100,
             end: 900,
-            left: true,
+            left: false,
             width: rules.preferred_track_width_nm,
             offset: rules.edge_clearance_nm.max(500_000),
             plan: None,

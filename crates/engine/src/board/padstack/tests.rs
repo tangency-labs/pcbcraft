@@ -132,7 +132,7 @@ fn edge_route_validates_against_resolved_pad_contour_on_each_face() {
     let request = |layer, revision| {
         json!({"board":board,"expected_revision":revision,"drawing":drawing,"edge_index":0,
             "from":{"x_nm":6_000_000,"y_nm":8_000_000},"to":{"x_nm":9_500_000,"y_nm":8_000_000},
-            "side":"left","layer":layer,"width_nm":200_000,"offset_nm":450_000})
+            "side":"right","layer":layer,"width_nm":200_000,"offset_nm":450_000})
     };
 
     // Pad 1 sits at (8.73, 10) mm with a 1.5 mm circle on front (y >= 9.25 mm) and a 2.5 mm

@@ -4355,7 +4355,7 @@ mod copper_tests {
         let revision = app.session.revision();
         let drawing = before.boards().next().unwrap().drawings()[0].id;
         let params = json!({"board":copper["params"]["params"]["board"],"drawing":drawing,"edge_index":0,"layer":copper["params"]["params"]["layer"],
-            "width_nm":200_000,"offset_nm":500_000,"side":"left","from":p(2_000_000,0),"to":p(18_000_000,0),"expected_revision":revision});
+            "width_nm":200_000,"offset_nm":500_000,"side":"right","from":p(2_000_000,0),"to":p(18_000_000,0),"expected_revision":revision});
         let body = json!({"method":"engine.execute","params":{"command":PLAN_EDGE_ROUTE,"params":params,"inspect":false}});
         assert!(app.defer_copper(&body));
         let (r, reply, authority) = request(&app, body.clone());

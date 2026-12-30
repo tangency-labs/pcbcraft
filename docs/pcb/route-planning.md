@@ -172,8 +172,11 @@ first straight edge without renumbering vertices. For example, a semicircle’s
 straight diameter is eligible, but an arc cannot be followed as a chord. Outlines
 made entirely of arcs are omitted. The dialog lists the edge’s authored endpoints.
 Set the start and end along that edge (in thousandths, rounded to the nearest
-whole nanometre on each axis), the width, the side and the copper-to-edge gap. Left/right refer to the
-stored vertex order with positive Y, independent of start/end order or a flipped view.
+whole nanometre on each axis), the width, the side and the copper-to-edge gap. Left and right are
+as seen looking along the edge in its stored vertex order from the top view (with y growing down),
+independent of start/end order or a flipped view: a segment from (0, 0) to (10 mm, 0) runs left to
+right across the screen, so `left` is above it (toward negative y) and `right` is below it (toward
+positive y).
 Preview shows the exact centerline before placement. Cancel leaves no copper behind.
 
 The command `pcb.plan_edge_route` takes a current `board` UUID and

@@ -205,7 +205,7 @@ fn straight_board_edge_tool_places_same_authored_offset_in_mirrored_bottom_view(
         let edge = layers.iter().find(|l| l.purpose == LayerPurpose::Outline).unwrap().id;
         let back = layers.iter().find(|l| l.purpose == LayerPurpose::Copper && l.side == Some(Side::Back)).unwrap().id;
         let revision = h.state().session.revision();
-        // Edge 0 runs downward along x = 20 mm; its authored Left normal points inward (-X),
+        // Edge 0 runs downward along x = 20 mm; its authored Right normal points inward (-X),
         // which maps left on screen unmirrored and right on screen in mirrored bottom view.
         h.state_mut().run(
             ADD_DRAWING,
@@ -294,21 +294,21 @@ fn editing_board_edge_route_mid_preview_clears_busy_state_without_extra_input() 
     click(&mut h, "Preview edge route");
     h.get_by_label("Checking copper clearance…");
     assert!(h.get_by_label("Preview edge route").accesskit_node().is_disabled());
-    let right = h.get_by_label("Right").rect().center();
-    h.event(egui::Event::PointerMoved(right));
+    let left = h.get_by_label("Left").rect().center();
+    h.event(egui::Event::PointerMoved(left));
     for pressed in [true, false] {
-        h.event(egui::Event::PointerButton { pos: right, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.event(egui::Event::PointerButton { pos: left, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
     }
     h.step();
     assert!(h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero());
     h.run();
-    assert_eq!(h.get_by_label("Right").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    assert_eq!(h.get_by_label("Left").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
     assert!(h.query_by_label("Checking copper clearance…").is_none());
     assert!(!h.get_by_label("Preview edge route").accesskit_node().is_disabled());
     assert!(h.get_by_label("Place edge route").accesskit_node().is_disabled());
     assert_eq!(h.state().session.revision(), revision);
     assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
-    click(&mut h, "Left");
+    click(&mut h, "Right");
     click(&mut h, "Preview edge route");
     for _ in 0..60 {
         if h.query_by_label("Preview gap: 500000.000 nm").is_some() {

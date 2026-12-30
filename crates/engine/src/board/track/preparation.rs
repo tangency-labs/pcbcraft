@@ -2896,7 +2896,7 @@ pub(crate) mod tests {
         let drawing = crate::board::drc::tests::outline_square(&mut s, -20, -20, 40);
         let placement = params(&s);
         let query = json!({"board":placement["board"],"expected_revision":s.revision(),"drawing":drawing,"edge_index":0,
-            "from":{"x_nm":-10000000,"y_nm":-20000000},"to":{"x_nm":0,"y_nm":-20000000},"side":"left",
+            "from":{"x_nm":-10000000,"y_nm":-20000000},"to":{"x_nm":0,"y_nm":-20000000},"side":"right",
             "layer":placement["layer"],"width_nm":200000,"offset_nm":500000});
         assert!(!Session::default().available(PLAN_EDGE_ROUTE));
         assert_eq!(s.available(PLAN_EDGE_ROUTE), EDGE_ROUTE_UNAVAILABLE.is_none());

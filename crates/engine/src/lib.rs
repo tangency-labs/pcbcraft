@@ -8008,7 +8008,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
             Param {
                 name: "side",
                 required: true,
-                summary: "Left or right normal in authored coordinates, relative to the drawing's edge direction",
+                summary: "Side of the authored edge in top-view coordinates (y grows down): a left-to-right edge has left toward negative y and right toward positive y",
                 kind: ParamKind::OutlineEdgeSide,
             },
             Param { name: "layer", required: true, summary: "Copper layer UUID of the addressed board", kind: ParamKind::DrawingId },
