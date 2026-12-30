@@ -34,6 +34,7 @@ pub(crate) struct CachedPlan {
     proposed: Baseline,
     changes: Preview,
     selection: Selection,
+    removal_safety: RemovalSafety,
     excluded: BTreeSet<u32>,
     /// Whether Preview received `exclude_changes` at all, even `[]`. Kept apart from the
     /// parsed set: naming the field on Preview or Apply is the caller's consent to apply
@@ -76,6 +77,8 @@ pub struct BoardUpdatePreview<'a> {
     pub changes: &'a Preview,
     /// Choices aligned with component changes, removed nets, added nets and promoted nets, in that order.
     pub change_choices: &'a [ChangeChoice],
+    /// Safety information for the preview selection.
+    pub removal_safety: &'a RemovalSafety,
     /// True when no package choice or placed-pad override blocks the update,
     /// including a no-op. Views use `changes.is_noop()`
     /// separately when displaying whether there is anything to accept.
@@ -95,7 +98,14 @@ pub struct BoardUpdatePreview<'a> {
 
 impl<'a> BoardUpdatePreview<'a> {
     /// Borrow the mandatory native fields, independently of any physical candidate.
-    fn native(base: &Base, accepted: &'a Baseline, proposed: &'a Baseline, changes: &'a Preview, change_choices: &'a [ChangeChoice]) -> Self {
+    fn native(
+        base: &Base,
+        accepted: &'a Baseline,
+        proposed: &'a Baseline,
+        changes: &'a Preview,
+        change_choices: &'a [ChangeChoice],
+        removal_safety: &'a RemovalSafety,
+    ) -> Self {
         Self {
             plan_token: base.token,
             revision: base.revision,
@@ -104,6 +114,7 @@ impl<'a> BoardUpdatePreview<'a> {
             source: &proposed.source,
             changes,
             change_choices,
+            removal_safety,
             can_apply: changes.blockers.is_empty(),
             details: ComponentDetails { proposed: &proposed.components, accepted: &accepted.components, changes: &changes.components },
             relation_detail: None,
@@ -168,6 +179,57 @@ impl Serialize for ComponentDetails<'_> {
     }
 }
 
+/// An accepted part that would be removed by the reviewed selection.
+#[derive(Debug, Serialize)]
+pub struct RemovalPart {
+    /// Reference from the accepted board, not the pending schematic.
+    pub reference: String,
+    /// Stable component address, independent of annotation.
+    pub part_id: String,
+    /// Preview-local dependency group, so callers can further narrow the selection.
+    pub choice: u32,
+}
+
+/// One entry per selected removal, including accepted but unplaced parts.
+#[derive(Debug, Serialize)]
+pub struct RemovalSafety {
+    /// Parts in the accepted predecessor.
+    pub accepted_parts: usize,
+    /// Greatest count permitted without explicit confirmation.
+    pub limit: usize,
+    /// Unblocked removals after preview exclusions.
+    pub parts: Vec<RemovalPart>,
+}
+
+impl RemovalSafety {
+    /// Count removed parts individually, skipping blocked and preview-excluded groups.
+    /// Boards without a saved override use the fixed default, independent of board size.
+    fn new(accepted: &Baseline, changes: &Preview, selection: &Selection, excluded: &BTreeSet<u32>, limit: Option<u32>) -> Self {
+        let parts = changes
+            .components
+            .iter()
+            .zip(&selection.choices)
+            .filter_map(|(change, choice)| {
+                let ComponentChange::Removed { component } = change else { return None };
+                if choice.blocked_by.is_some() || excluded.contains(&choice.id) {
+                    return None;
+                }
+                Some(RemovalPart {
+                    reference: accepted.components[component].reference.clone(),
+                    part_id: format!("component-{component}"),
+                    choice: choice.id,
+                })
+            })
+            .collect();
+        Self { accepted_parts: accepted.components.len(), limit: limit.unwrap_or(super::DEFAULT_REMOVAL_LIMIT) as usize, parts }
+    }
+
+    /// Apply-time exclusions can narrow but never widen the preview selection.
+    pub fn selected_parts<'a>(&'a self, excluded: &'a BTreeSet<u32>) -> impl Iterator<Item = &'a RemovalPart> {
+        self.parts.iter().filter(move |part| !excluded.contains(&part.choice))
+    }
+}
+
 impl CachedPlan {
     /// Require the exact immutable opening/input, not merely coincident UUIDs or revisions.
     fn matches(&self, session: &Session) -> bool {
@@ -176,7 +238,8 @@ impl CachedPlan {
 
     /// Borrow the complete report for size checking or explicit preview inspection.
     fn report(&self) -> BoardUpdatePreview<'_> {
-        let mut report = BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes, &self.selection.choices);
+        let mut report =
+            BoardUpdatePreview::native(&self.base, &self.accepted, &self.proposed, &self.changes, &self.selection.choices, &self.removal_safety);
         if let Payload::Checked { prepared, intent_digest } = &self.payload {
             report.relation_detail = (!prepared.disclosure.is_empty()).then_some(&prepared.disclosure);
             report.candidate_digest = prepared.digest.as_deref();
@@ -204,6 +267,21 @@ impl CachedPlan {
 }
 
 impl Session {
+    /// Store a non-default threshold on this board, without applying a pending plan.
+    pub(crate) fn set_removal_limit(&mut self, params: &Value) -> Result<(), CommandError> {
+        self.check_revision(params)?;
+        let project = self.open_project()?;
+        project.resolve_board(params.get("board").and_then(Value::as_str))?;
+        let limit = parse_removal_limit(&params["limit"]).map_err(|message| CommandError::InvalidParams(message.into()))?;
+        let setting = (limit != super::DEFAULT_REMOVAL_LIMIT).then_some(limit);
+        if project.board.removal_limit == setting {
+            return Ok(());
+        }
+        let mut next = project.clone();
+        Arc::make_mut(&mut next.board).removal_limit = setting;
+        self.change(next)
+    }
+
     /// Borrow only the current ECO tag of the common review slot.
     fn eco_plan(&self) -> Option<&CachedPlan> {
         match &self.update_plan {
@@ -265,7 +343,8 @@ impl Session {
         let base = Base::new(self, snapshot.clone(), target)?;
         #[cfg(test)]
         relations::probes::hit(relations::probes::Op::NativeReportBound);
-        BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices).check_bound()?;
+        let removal_safety = RemovalSafety::new(&accepted, &changes, &selection, &excluded, snapshot.board.removal_limit);
+        BoardUpdatePreview::native(&base, &accepted, &proposed, &changes, &selection.choices, &removal_safety).check_bound()?;
         // The default review covers exactly the GUI's checked, unblocked rows.
         // Keep the report available even if those rows cannot be accepted together:
         // the user can still exclude more changes or resolve a blocker.
@@ -335,6 +414,7 @@ impl Session {
             proposed,
             changes,
             selection,
+            removal_safety,
             excluded,
             partial_consent,
             target: plan_target,
@@ -356,7 +436,8 @@ impl Session {
     /// publishes only its retained candidate; selective subsets and LegacyLazy derive a physical
     /// candidate on Apply. A preview with blockers applies only part of the update, so it
     /// needs `exclude_changes` (even `[]`) on Preview or Apply; without it Apply refuses and
-    /// changes nothing, as an all-or-nothing update would.
+    /// changes nothing, as an all-or-nothing update would. Selected removals above the board's
+    /// limit require `confirm_removals: true`; refusal retains the plan for retry.
     pub(crate) fn apply_board_update(&mut self, params: &Value) -> Result<(), CommandError> {
         self.check_revision(params)?;
         let token = plan_token(params)?;
@@ -372,7 +453,17 @@ impl Session {
         }
         let requested = params.get("exclude_changes").map(parse_exclude_changes).transpose()?;
         let partial_consent = plan.partial_consent || requested.is_some();
-        if let Some(mut excluded) = requested.filter(|ids| !ids.is_empty()) {
+        let extra = requested.unwrap_or_default();
+        let safety = &plan.removal_safety;
+        let removals = safety.selected_parts(&extra).count();
+        if removals > safety.limit && params.get("confirm_removals").and_then(Value::as_bool) != Some(true) {
+            return Err(CommandError::InvalidParams(format!(
+                "Board update would remove {removals} of {} accepted parts (limit {}). Exclude removals or explicitly set confirm_removals to true.",
+                safety.accepted_parts, safety.limit
+            )));
+        }
+        if !extra.is_empty() {
+            let mut excluded = extra;
             // Apply may narrow the reviewed selection, never restore a row deferred by this token.
             excluded.extend(&plan.excluded);
             let selected = plan.selection.baseline(&plan.accepted, &plan.proposed, &plan.changes, &excluded).map_err(CommandError::InvalidParams)?;
@@ -507,6 +598,16 @@ fn partial_refusal(changes: &Preview) -> String {
     let message = "Resolve the preview's package blockers and preview again.";
     let reason = changes.blockers.first().map_or_else(|| message.to_owned(), |blocker| blocker.refusal(message));
     format!("{reason} Pass exclude_changes to Preview or Apply (an empty list is enough) to apply only the unblocked changes.")
+}
+
+/// JSON Schema accepts integral floats such as 11.0. Every u32 is exact in f64;
+/// check the range and fraction before converting for both validation and execution.
+pub(crate) fn parse_removal_limit(value: &Value) -> Result<u32, &'static str> {
+    value
+        .as_f64()
+        .filter(|n| n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(n))
+        .map(|n| n as u32)
+        .ok_or("must be a nonnegative 32-bit integer")
 }
 
 /// Validate an explicit list of unique positive preview-local choice IDs.

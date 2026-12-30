@@ -458,7 +458,11 @@ impl Action {
                         || (self == Self::Move && app.views.active.schematic.selected_hierarchy.is_some())
                         || (self == Self::Rotate
                             && matches!(app.views.active.schematic.selected_hierarchy, Some((crate::hierarchy::Kind::Label, _))))
-                        || (self == Self::Rotate && matches!(app.views.active.schematic.selected_bus(), Some(crate::bus::Item::Entry(_)))))
+                        || match app.views.active.schematic.selected_bus() {
+                            Some(crate::bus::Item::Bus(_)) => self == Self::Move,
+                            Some(crate::bus::Item::Entry(_)) => true,
+                            None => false,
+                        })
             }
             Self::MirrorHorizontal | Self::MirrorVertical => {
                 schematic
@@ -729,6 +733,10 @@ impl PcbApp {
                     if let Some(source) = self.views.active.input(&self.session) {
                         self.graphic_action(source, graphic, crate::sheet_graphics::Action::Move);
                     }
+                } else if action == Action::Move
+                    && let Some(item) = self.views.active.schematic.selected_bus()
+                {
+                    self.pick_up_bus_item(item);
                 } else {
                     self.edit_selected(if action == Action::Move { SymbolAction::DisconnectMove } else { SymbolAction::Rotate });
                 }

@@ -120,6 +120,80 @@ fn open(h: &mut Harness<'_, PcbApp>) {
     named(h, "board_setup:page:reference_planes");
 }
 
+/// The IPC preview must review the same explicit replacement as Apply, not refuse the saved
+/// plane default for a layer that the incoming stack removes. Undo restores the default too.
+#[test]
+fn ipc2581_preview_reviews_removed_plane_default() {
+    let (mut h, f) = fixture(1200.);
+    let session = &h.state().session;
+    let setup = session.project().unwrap().board_setup().unwrap();
+    let inner = setup.layers().iter().find(|l| l.id == f.layers[1]).unwrap().name.clone();
+    let params = json!({"board": f.board, "expected_revision": session.revision(), "setup": setup,
+        "reference_intent": {"plane_defaults": [{"layer": f.layers[1], "net": f.ground}]}});
+    rpc(&mut h, SET_BOARD_SETUP, params).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    import_two_layers(&mut h);
+    let Dialog::BoardSetup(edit) = &h.state().dialog else { panic!("setup") };
+    let preview = edit.ipc_preview.as_ref().unwrap();
+    assert!(preview.can_apply, "{:?}", preview.refusal);
+    assert!(preview.warnings.iter().any(|w| w.contains("plane default") && w.contains(&inner)));
+    assert!(preview.replacement_params.get("reference_intent").is_some());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    assert!(matches!(h.state().dialog, Dialog::None));
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.setup().unwrap().copper_stack().count(), 2);
+    assert!(board.reference_intent().plane_defaults().is_empty());
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
+/// Stage a two-layer stack that retires both inner layers of the reference fixture.
+fn import_two_layers(h: &mut Harness<'_, PcbApp>) {
+    let xml = r#"<IPC-2581 revision="C"><Ecad><CadHeader units="MM"/><CadData>
+        <Layer name="Top" layerFunction="SIGNAL"/><Layer name="core" layerFunction="DIELCORE"/>
+        <Layer name="Bottom" layerFunction="SIGNAL"/><Stackup name="two"><StackupGroup name="g">
+        <StackupLayer layerOrGroupRef="Top" thickness="0.035"/><StackupLayer layerOrGroupRef="core" thickness="1.53"/>
+        <StackupLayer layerOrGroupRef="Bottom" thickness="0.035"/></StackupGroup></Stackup></CadData></Ecad></IPC-2581>"#;
+    click(h, "Board setup");
+    page(h, "Profiles");
+    h.state_mut().deliver_ipc2581_import_for_test(xml.into());
+    h.run();
+}
+
+/// A valid reference edit after import must not silently drop the token and use ordinary Apply.
+#[test]
+fn ipc2581_changed_reference_requires_matching_review() {
+    let (mut h, f) = fixture(1200.);
+    let profile = Uuid::from_u128(0x26337);
+    let session = &h.state().session;
+    let params = json!({"board": f.board, "expected_revision": session.revision(), "setup": session.project().unwrap().board_setup().unwrap(),
+        "reference_intent": {"profiles": [{"id": profile, "name": "Return", "signals": [{"signal_layer": f.layers[0],
+            "below": {"layer": f.layers[3], "net": f.ground}}]}]}});
+    rpc(&mut h, SET_BOARD_SETUP, params).unwrap();
+    let before = encode_documents(h.state().session.snapshot().unwrap()).unwrap();
+    import_two_layers(&mut h);
+    let original = h.state().session.board_setup_preview().unwrap();
+    assert!(original.can_apply);
+    let token = original.plan_token;
+    page(&mut h, "Reference planes");
+    click(&mut h, "Remove reference profile");
+    assert!(h.get_by_role_and_label(egui::Role::Button, "Apply board setup").accesskit_node().is_disabled());
+    page(&mut h, "Profiles");
+    assert!(h.query_by_label("IPC-2581 stackup staged for review. Click Apply board setup to adopt.").is_none());
+    click(&mut h, "Refresh IPC-2581 preview");
+    let refreshed = h.state().session.board_setup_preview().unwrap();
+    assert_ne!(refreshed.plan_token, token);
+    assert!(refreshed.changes.reference_intent.as_ref().unwrap().is_empty());
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+    click(&mut h, "Apply board setup");
+    let board = h.state().session.project().unwrap().boards().next().unwrap();
+    assert_eq!(board.setup().unwrap().copper_stack().count(), 2);
+    assert!(board.reference_intent().is_empty());
+    click(&mut h, "Undo");
+    assert_eq!(encode_documents(h.state().session.snapshot().unwrap()).unwrap(), before);
+}
+
 /// Reference profiles stage with physical setup; browsing, Cancel and no-op apply preserve
 /// exact board bytes, and clearing the final records is explicit and undoable.
 #[test]

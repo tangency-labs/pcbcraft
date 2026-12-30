@@ -1274,3 +1274,114 @@ fn selective_apply_long_checkbox_row_wraps_and_toggles() {
     h.get_by_label(&long_label);
     assert!(h.query_by_label(short_label).is_none());
 }
+
+/// A collapsed limit draft explains why Apply is disabled. Use the same named controls as live MCP.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn removal_limit_draft_stays_visible_until_saved() {
+    use super::assembly_export::live_click;
+
+    let mut h = fixture(true);
+    edit(&mut h, pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, json!({}));
+    let symbol = h.state().session.project().unwrap().symbols()[0].id();
+    edit(&mut h, pcbcraft_engine::DELETE_SYMBOL, json!({"symbol":symbol}));
+    let ctx = h.ctx.clone();
+    h.state_mut().live_control = Some(crate::live_control::LiveControl::start(&ctx).unwrap());
+    h.state_mut().automation.observing = true;
+    open(&mut h);
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    let toggle = "board_update:removal_limit";
+    live_click(&mut h, toggle);
+    live_click(&mut h, "board_update:limit_value");
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.run();
+    h.event(egui::Event::Text("20".into()));
+    h.run();
+    live_click(&mut h, toggle);
+    let warning = "Unsaved limit. Open Removal limit to save a new value or re-enter 10.";
+    h.get_by_label(warning);
+    assert!(h.query_by_label("Save removal limit").is_none());
+    assert!(h.get_by_label("Update PCB").accesskit_node().is_disabled());
+    assert_eq!(h.state().session.cached_board_update().unwrap().removal_safety.limit, 10);
+    live_click(&mut h, toggle);
+    live_click(&mut h, "board_update:save_limit");
+    assert_eq!(h.state().session.cached_board_update().unwrap().removal_safety.limit, 20);
+    assert!(h.query_by_label(warning).is_none());
+    assert!(!h.get_by_label("Update PCB").accesskit_node().is_disabled());
+}
+
+/// Require explicit confirmation in a short host and clear it after changing checked rows.
+#[test]
+fn over_limit_removals_require_fresh_dialog_confirmation() {
+    let mut h = fixture(true);
+    let session = &mut h.state_mut().session;
+    let package = session.project().unwrap().footprint_catalog().into_iter().find(|pkg| pkg.id == "resistor-0402").unwrap();
+    for index in 1..12 {
+        session.apply(pcbcraft_engine::PLACE_RESISTOR, &json!({"x_nm":index * 10_000_000,"y_nm":0,"expected_revision":session.revision()})).unwrap();
+        let component = session.project().unwrap().components().last().unwrap().id();
+        session
+            .apply(
+                ASSIGN_FOOTPRINT,
+                &json!({"component":component,"library":package.library,"definition":package.id,
+            "definition_revision":package.revision,"mapping":{"1":"1","2":"2"},"expected_revision":session.revision()}),
+            )
+            .unwrap();
+    }
+    session.apply(pcbcraft_engine::INITIALIZE_UPDATE_BASELINE, &json!({"expected_revision":session.revision()})).unwrap();
+    let symbols: Vec<_> = session.project().unwrap().symbols().iter().take(11).map(|symbol| symbol.id()).collect();
+    for symbol in symbols {
+        session.apply(pcbcraft_engine::DELETE_SYMBOL, &json!({"symbol":symbol,"expected_revision":session.revision()})).unwrap();
+    }
+    let before = session.snapshot().unwrap();
+    let revision = session.revision();
+    h.set_size(egui::vec2(620.0, 650.0));
+    h.run();
+    open(&mut h);
+    let expected = h
+        .state()
+        .session
+        .cached_board_update()
+        .unwrap()
+        .removal_safety
+        .parts
+        .iter()
+        .map(|part| format!("{} ({})", part.reference, part.part_id))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 11);
+    h.get_by_label(&expected[0]);
+    let confirm = "Confirm part removals";
+    let first = "Remove footprint R1: basic-components / resistor-0402 · r4.";
+    let primary = "Update PCB";
+    h.get_by_label("This update would remove 11 of 12 accepted parts (limit 10). Uncheck removals or confirm to continue.");
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Enter);
+    h.run();
+    assert!(Arc::ptr_eq(&before, &h.state().session.snapshot().unwrap()));
+
+    click(&mut h, confirm);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.query_by_label(confirm).is_none());
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, first);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    assert_eq!(h.state().session.revision(), revision);
+
+    click(&mut h, confirm);
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    h.get_by_label(confirm).focus();
+    h.run();
+    h.key_press(Key::Space);
+    h.run();
+    assert!(h.get_by_label(primary).accesskit_node().is_disabled());
+    h.key_press(Key::Space);
+    h.run();
+    assert!(!h.get_by_label(primary).accesskit_node().is_disabled());
+    click(&mut h, "Place new footprints after updating");
+    click(&mut h, primary);
+    assert_eq!(h.state().session.revision(), revision + 1);
+    assert_eq!(h.state().session.project().unwrap().footprint_assignments().len(), 1);
+}

@@ -18,6 +18,18 @@ Mixed copper belongs to plane and signal. Preview reports
 members of removed copper by proposed group UUID, even for newly added groups.
 See [layer groups](pcb/board-materials.md#layer-groups).
 
+`pcb.export_stackup_ipc2581` returns revision C stack-only XML and named unmapped
+fields. It requires a caller-supplied UTC `timestamp` and does not write a file.
+`pcb.preview_stackup_ipc2581` takes revision B/C `xml` and `expected_revision`, with
+optional `board`, `stackup` selector and populated-board consent. Its result
+includes the normalized `setup`, `warnings`, transient `reported_properties` and
+`board_setup_preview`, also with `inspect: false`. Apply that exact candidate with
+`pcb.set_board_setup` and its token; Cancel uses the ordinary setup-preview command.
+Unqualified external Dk/Df/Tg values are reported, not stored. Both commands are
+reads and also run in a `--read-only` session; that session still refuses the
+`pcb.set_board_setup` adoption. See the
+[exchange contract and qualification limits](stackup-ipc2581.md).
+
 The built-in Assistant instructions and the server instructions sent to external
 MCP clients ask agents working in a live editor to keep the area they are editing
 visible, unless the user requests otherwise. Agents are asked to inspect the
@@ -234,9 +246,9 @@ everything but reads with `stale_revision`, because the new session may hold a
 different project or revision. This refusal carries `details.session_changed`
 set to `true` and no `current_revision`: a revision of the earlier session means
 nothing in the new one. A preview that replaces a pending review
-(`pcb.preview_board_setup`, `pcb.preview_update`, `annotate.preview`, `library.preview_adoption`) waits for
-the inspection like an edit, so a request made for the earlier session cannot
-displace a proposal under review in the new one. A read of the
+(`pcb.preview_board_setup`, `pcb.preview_stackup_ipc2581`, `pcb.preview_update`,
+`annotate.preview`, `library.preview_adoption`) waits for the inspection like an edit, so a request
+made for the earlier session cannot displace a proposal under review in the new one. A read of the
 `pcbcraft://project` resource is a project inspection too. Send the inspection on its own and build the next edit from its
 answer; an edit placed after it in the same batch runs without that check. An
 edit or save cut off by the restart ends in
@@ -495,6 +507,13 @@ definition pinned in the open project. It keeps its reply with `inspect:false`
 and changes nothing; see
 [reading a symbol definition](libraries/native-library-sources.md#reading-a-symbol-definition).
 
+`library.prepare_category_publication` creates a category or prepares its next
+revision, such as one that adds `pcbcraft:tolerance`, from a complete category
+record and the destination's documents. It refuses a stale `base_revision` and
+any change that would break a part pinning the base revision, keeps its reply
+with `inspect:false` and writes nothing; see
+[creating and revising a category](libraries/part-schema.md#creating-and-revising-a-category).
+
 `library.prepare_model_import` prepares a 3D model record and its asset
 identity from STEP bytes sent as `step_base64` (at most 8 MiB decoded). Its
 reply includes an `inspection` of what the reader saw: the solid count, the
@@ -555,12 +574,14 @@ A pane lists every document it keeps, such as each schematic sheet it has shown;
 | `view.set_grid`, `view.select`, `view.select_footprints` | Status-bar grid spacing (`spacing_nm`) and snapping (`snap`; `false` places at the exact pointer position, while pins, pads, track ends and vias still attract), remembered separately for schematic and PCB views and reported per view as `grid_spacing_nm` and `grid_snap`; click and box selection in a schematic; footprint and Browser selection in a PCB view; optional `element: "reference"` selects one placement's text and Properties. `view.select_footprints` addressed to a 3D Render pane selects in a PCB Layout pane of the board it shows, as clicking the parts there does; `inspect_editor` reports the footprints the pane highlights as `selected_footprints`, even before the preview has drawable geometry. A current report highlight takes precedence over the PCB Layout selection or schematic cross-probe without changing the PCB Layout edit selection |
 | `view.set_selection_filters` | Per-view Selection filters checkboxes, `collapsed` and `open` card state. On PCB views, optional `include_locked: false` excludes locked footprints, tracks and vias from selection (default: `true`); project inspection is unchanged. Selection commands refuse disabled targets |
 | `view.set_panel_position` | `panel`: `browser`, `layers`, `properties`, `selection_filters`, `net_inspector`, `comments` or `pour_inspector` (PCB Layout only); `position`: `left`, `right` or `floating`, with optional logical `x`/`y` offsets when floating. A floating Browser or inspector also takes `width` and `height` together. `inspect_editor` reports each view's `panel_positions`. Properties also supports definition panes. |
+| `window.set_net_inspector_row` | The arrow of one net row in the schematic Net Inspector, by window ID. Takes `section` (`connected` for a net under **Connected nets**, `across_sheets` for a net under **Across sheets**), `net`, the row's net name as the card shows it, up to 4096 characters, and `open`: `true` expands the row and `false` folds it. `inspect_editor` reports the folding rows each window's card shows, top to bottom, as `net_inspector_rows` entries `{section, net, open, folded}`. It lists at most 64 rows of a window, and the rows of all windows together take at most 1 MiB of a reply; a window counts the rows it shows but does not list in `net_inspector_rows_omitted`. A reply that still does not fit its frame lists no rows and counts them all there. The command also reaches a shown row that is not listed. While a search is active the card lists only the nets it matches and shows each of them open: `open` stays `true`, `folded` tells the recorded fold, and the fold shows once the search is cleared. The rows are those of the project as it is now, also when the card has not drawn since an edit. The card must be open and expanded in a schematic view and must show the row: an unknown name, a net the search hides, a connected net without pins and a net of the other section are refused, and so is a name that two or more shown connected nets share, and nothing changes. A search that hides all but one of the nets with that name leaves a single row, which the command accepts. The PCB Layout form of the card has no folding rows. Keyboard focus, the selection, the project and its history stay as they were |
 | `arrangement.select`, `arrangement.create`, `arrangement.rename`, `arrangement.delete` | **File → Layouts**: **Activate**, **New arrangement**, **Duplicate…**, **Rename…** and **Delete…** |
+| `window.set_catalog_collection` | The Parts Catalog's **Libraries** rows and its **Library** list, by window ID. `collection` is `all` for **All libraries** or `library:<ID>` for one loaded library, with the `library` ID that `library.list_sources` reports. It leaves the catalog as the control does: another library selects among its own parts, and the library the catalog already shows changes nothing. A library the catalog does not list is refused. The catalog must be showing in a schematic view, as the expanded chooser or the compact dock: a call is refused while a Parts Library, Manufacturing or 3D pane or Home covers the view, and while the compact dock is collapsed to its header (`window.set_catalog_mode` expands it). The command also runs while the expanded chooser holds other commands. Search text, category, presentation, keyboard focus, library sources, the project and its history stay as they were, and nothing is placed. `inspect_editor` reports each window's `catalog_collection`, also while its catalog is closed; a library whose source was removed stays reported until another is chosen |
 | `window.set_catalog_mode`, `window.set_catalog_query` | The Parts Catalog's **Dock** and **Expand** controls and its **Search parts** field, by window ID. `window.set_catalog_query` takes `query`, one line of at most 512 UTF-8 bytes (the schema's `maxLength` counts characters, so a text with multibyte characters can pass it and still be refused); an empty text clears the search. It leaves the catalog as typing does: a new text selects among its own results, and the text the field already holds changes nothing. The catalog must be showing in a schematic view, as the expanded chooser or the compact dock: a call is refused while a Parts Library, Manufacturing or 3D pane or Home covers the view, and while the compact dock is collapsed to its header (`window.set_catalog_mode` expands it). The command also runs while the expanded chooser holds other commands. Library, category, presentation, keyboard focus, the project and its history stay as they were, and nothing is placed. `inspect_editor` reports each window's `catalog_mode`, `repeat_placement` and `catalog_query`, also while its catalog is closed |
 | `ui.handles`, `ui.click` | In the PCB Layout Browser, expand `browser:<view>:zones:<board UUID>` and select `browser:<view>:zone:<board UUID>:<zone UUID>`. Each authored zone has one target across all its layers. |
 | `window.set_net_inspector_query` | The Net Inspector's search field, by window ID: **Search nets or pins** in a schematic view, **Search nets** in PCB Layout. Takes `query`, one line of at most 512 UTF-8 bytes with no control character (a tab is one) and no Unicode line or paragraph separator; an empty text clears the search. It leaves the card as typing does: a search opens the nets it matches, and clearing it shows the rows folded as they were. The card must be open and expanded in a schematic or PCB Layout view, and Home must not cover the main window. Keyboard focus, the selection, the highlighted net, the project and its history stay as they were. `inspect_editor` reports each window's `net_inspector_query`, also while its card is closed or folded; the field keeps at most 512 bytes of typed or pasted text, so the reported text stays within the limit |
 | `window.set_panel`, `window.set_ribbon_tab`, `window.close` | Browser/Parts/Nets/Comments/Properties/Selection filters toggles and card collapse (`open`, `collapsed` or both. PCB Layout also accepts `layers` and `pours` for the Layers and Pour Inspector cards. `collapsed` folds the focused view's Browser, Properties, Net Inspector, Comments or Selection filters card to its header as the card's header button does, and `inspect_editor` reports each window's `panels_collapsed`; the Parts Catalog has no card to collapse), ribbon tabs (Capture, Sheets, Analyze, Libraries and View for schematics; Layout, Draw, Analyze, Manufacture, Libraries and View for PCB; `manage` remains an alias for `sheets`, and PCB `route` remains an alias for `layout`), closing a non-last window |
-| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
+| `app.set_preferences`, `app.set_home` | **Preferences** (theme, scale, units, panel style, grid opacity, PCB grid style, schematic grid outside paper, paper background mode, per-theme sheet/canvas colours, PCB canvas colour schemes, Auto-heal wires, selection following, navigation, recovery snapshot and save-to-project intervals) and **Home**. Explicit grid visibility takes precedence over an accompanying Off style or zero opacity |
 | `file.save` | **File → Save** for a project that already has a location |
 | `file.close` | **Close Project** returns to Home. If the project is dirty, the editor asks the user whether to save, discard, or cancel. Use `inspect_editor` to check the result. |
 | `file.save_as`, `file.open` | **File → Save As** and **File → Open** with an absolute `path` instead of the picker. Save As takes `format` `folder` or `archive` (`.pc` is added when missing) and refuses an existing file or project folder, while an empty folder becomes the project folder; an Untitled project takes the destination's name. Open accepts a project folder, its entry point or a `.pc` archive and is refused while the project has unsaved changes. Both run in the background through the editor's file workers: keep the `file.operation.id` the reply reports and follow `inspect_editor` until `file.last.id` is at least that ID. Read `file.last.status` only when the IDs are equal; a greater `file.last.id` means a later job replaced the result, so report it as unavailable rather than taking that job's outcome as yours. A failed or abandoned job keeps the current design, unsaved state and history. An unavailable result says nothing about the outcome: the earlier job may have saved or opened, and that is not undone, so inspect the project and `file.location` before going on |
@@ -629,6 +650,12 @@ it never changes project documents or project Undo, and writes no project file
 during the call. Enabling `save_to_project_minutes` lets the editor later save
 an eligible dirty project to its existing location on that schedule without
 another command.
+
+`auto_heal_wires` is the **Auto-heal wires** toggle of **Preferences → Schematic**
+and the schematic Modify menu; `inspect_editor` reports it under `preferences`.
+It is the value the editor's own tools pass. A project command a client sends
+keeps its own optional `auto_heal`, which defaults to `true` whatever the
+preference is.
 
 ### Inspecting large projects
 
@@ -699,7 +726,7 @@ The edit promotes an eligible derived net in the same Undo step and rejects stal
 revisions. The commands work in live and headless sessions and share the command
 path used by schematic Properties. The overrides are persisted against the
 [logical net registry](formats/native-project-storage.md#net-wire-appearance).
-These are additions to command API version 1.
+These commands were introduced as compatible additions in command API version 1.
 
 Use `nets.set_properties` to edit up to 64 distinct current logical nets in one
 Undo step. Send `targets`, `expected_revision` and a `changes` object with an
@@ -842,9 +869,9 @@ and after. Refusals match `pcb.tune_track_length`; see
 
 `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
 external autorouter: copper layers, the outline as the boundary, placed
-footprints with their pads as padstacks, nets, the default rules and one
-`(class ...)` block per distinct set of net-class rules, in micrometres with Y
-flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+footprints with their pads as padstacks, nets, the default rules, one
+`(class ...)` block per distinct set of net-class rules, and locked tracks and vias
+as fixed wiring, in micrometres with Y flipped up. Unlocked copper, zones, holes and pads it cannot write are listed in
 `findings`, never dropped silently. It edits nothing, gives the same bytes for
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).
@@ -872,7 +899,9 @@ using or changing the board's rules; see
 `rules.export_set` returns a board's limits, the net classes and the scoped design rules as one
 document. `rules.preview_set_import` compares such a document with the open project,
 `rules.import_set` applies it in one undo step, and `rules.diff` compares two documents directly
-without opening a project; see [Rule sets](formats/rule-sets.md).
+without opening a project; see [Rule sets](formats/rule-sets.md). To share rules without object
+names or IDs, use `rules.export_template` and save its [template](formats/rule-sets.md#templates-without-object-names)
+object instead. Its slots are not bound to a project, so it cannot be imported as a rule set.
 
 `pcb.route_pair` routes both tracks of a saved differential pair along one
 centerline at multiples of 45°, `width_nm` wide and `gap_nm` apart edge to edge,
