@@ -12822,9 +12822,7 @@ impl Session {
             );
         if !handler_checks_state && !self.available(id) {
             return Err(CommandError::Unavailable(match id {
-                board::route::PLAN_EDGE_ROUTE => {
-                    board::route::EDGE_ROUTE_UNAVAILABLE.unwrap_or("`pcb.plan_edge_route` can't run now").to_owned()
-                }
+                board::route::PLAN_EDGE_ROUTE => board::route::EDGE_ROUTE_UNAVAILABLE.unwrap_or("`pcb.plan_edge_route` can't run now").to_owned(),
                 board::matching_groups::CREATE
                 | board::matching_groups::UPDATE
                 | board::matching_groups::REMOVE
