@@ -518,7 +518,8 @@ fn edge_route_supports_closing_edge_and_refuses_degenerate_or_outside_extents() 
 }
 
 /// Verifies symmetric endpoint contact succeeds in both directions for planning and `endpoint_contacts`
-/// placement while ordinary `ADD_TRACKS` refuses it, and verifies mid-span blockers (unrelated or
+/// placement while ordinary `ADD_TRACKS` keeps its pickup-only rule (accepting contact at `points[0]`
+/// and refusing contact at the route's far end), and verifies mid-span blockers (unrelated or
 /// same-island), front-layer clearance misses even with a back-layer stub, and conflicting endpoint
 /// nets are all rejected without mutating snapshot, revision, or history.
 #[test]
@@ -581,6 +582,10 @@ fn edge_route_endpoint_contact_is_symmetric_and_blocks_mid_span_or_conflicting_c
     }
     let ordinary_forward = direct_placement(&session, false, false);
     assert!(matches!(session.apply(ADD_TRACKS, &ordinary_forward), Err(CommandError::InvalidParams(msg)) if msg.contains("clearance")));
+    assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), stub_bytes);
+    let ordinary_reversed = direct_placement(&session, true, false);
+    session.apply(ADD_TRACKS, &ordinary_reversed).unwrap();
+    session.apply("edit.undo", &json!({})).unwrap();
     assert_eq!(encode_documents(session.snapshot().unwrap()).unwrap(), stub_bytes);
 
     // Mid-span blockers stay refused in both directions: first an unrelated track, then a
@@ -982,9 +987,11 @@ fn concave_pad_fixture(inner_y: i64, [left_y, right_y]: [i64; 2]) -> Result<(Ses
     Ok((session, params))
 }
 
-/// Verifies planning and placement accept clear-notch pickups, dual-endpoint contacts, and
-/// detached faces at or beyond clearance, while rejecting disconnected mid-span crossings,
-/// tangencies, and clearance misses in both directions without mutating snapshot, revision, or history.
+/// Verifies planning and placement accept clear-notch pickups, dual-endpoint contacts, a
+/// non-touching near miss whose clearance violation stays connected to the authorized endpoint,
+/// and detached faces at or beyond clearance, while rejecting disconnected mid-span crossings,
+/// tangencies, and detached clearance misses in both directions without mutating snapshot,
+/// revision, or history.
 #[test]
 fn edge_route_endpoint_contact_rejects_disconnected_mid_span_crossing_of_concave_pad() {
     for (inner_y, arm_y, extent, allowed) in [
