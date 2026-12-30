@@ -1397,9 +1397,9 @@ pub(crate) fn show(
     if (pickup && response.clicked_by(egui::PointerButton::Primary))
         || (symbol_move && !pickup && response.drag_stopped_by(egui::PointerButton::Primary))
     {
-        return Some(Click::FinishMove(
-            moved.map(|(_, point)| point).filter(|_| input_enabled && response.contains_pointer() && group_preview.is_some()),
-        ));
+        // Without a preview the engine refuses this move. It is sent all the same, so the
+        // command reports the reason instead of the symbol jumping back in silence.
+        return Some(Click::FinishMove(moved.map(|(_, point)| point).filter(|_| input_enabled && response.contains_pointer())));
     }
 
     if matches!(tool, Some(Tool::NoConnect { .. })) && lost_focus {
