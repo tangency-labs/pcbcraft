@@ -1343,10 +1343,11 @@ impl Drc {
                 // auto-shrinking clip rect, which would otherwise ratchet down each frame.
                 let outer_clip = ui.clip_rect();
                 let controls_height = (ui.next_widget_position().y - body_top).max(0.);
-                let list_height = (max_body - controls_height - 4.).max(96.0_f32.min(max_body));
+                let min_list_height = 56.0_f32.min(max_body);
+                let list_height = (max_body - controls_height - 4.).max(min_list_height);
                 let mut list = egui::ScrollArea::vertical()
                     .id_salt("board_drc_list")
-                    .min_scrolled_height(list_height)
+                    .min_scrolled_height(min_list_height)
                     .max_height(list_height)
                     .auto_shrink([false, true]);
                 if std::mem::take(&mut self.reset_scroll) && scroll_to.is_none() {
