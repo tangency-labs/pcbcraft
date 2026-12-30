@@ -301,6 +301,7 @@ impl Session {
         let project = self.open_project()?;
         let board = project.resolve_board(params.get("board").and_then(Value::as_str))?;
         let view = project.board_view(board).ok_or_else(|| CommandError::Unavailable("Board unavailable.".into()))?;
+        view.require_pad_group_geometry_support().map_err(CommandError::Unavailable)?;
         // A fill job can publish while we scan. Use the same snapshot for connectivity and widths.
         let fill = view.completed_zone_fill().map(|(_, fill)| fill);
         let presentation = view.copper_presentation_from(fill.as_deref()).map_err(CommandError::Unavailable)?;
@@ -631,7 +632,7 @@ impl Session {
                     ],
                     "checked": ["tracks", "arc_tracks", "pad_entry", "filled_zones"],
                     "not_checked": ["vias"],
-                    "pad_coverage": "rectangular, rounded rectangular, circular and oval lands without added copper artwork; other entered lands count as unchecked",
+                    "pad_coverage": "rectangular, rounded rectangular, circular and oval lands without added copper artwork; other entered lands count as unchecked, and failed pad artwork projection refuses the check",
                     "assumption": "every routed segment, entered pad and filled zone island of a net carries the net's full authored current; an estimate that does not establish ampacity"
                 },
                 "nets": nets,

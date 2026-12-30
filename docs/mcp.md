@@ -738,8 +738,9 @@ narrower than the IPC-2221A width that intent requires on their layer.
 Findings carry `actual_width_nm` and `required_width_nm` with the item and its
 location. Conflicting class targets, incomplete intent, split nets, missing
 board copper, unavailable zone fill and unknown copper thickness are per-net
-statuses, never passes. Ambiguous routes and unsupported pad shapes or artwork
-count as unchecked. A zone can be checked by net ID without a routed pad or
+statuses, never passes. Ambiguous routes, unsupported pad shapes and projected
+pad artwork count as unchecked; failed pad artwork projection refuses the check.
+A zone can be checked by net ID without a routed pad or
 via. Vias are named as not checked. The command takes only
 an optional `board`, is read-only, and keeps its report with `inspect: false`.
 See
