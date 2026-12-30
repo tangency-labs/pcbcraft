@@ -188,6 +188,39 @@ impl PcbApp {
         Ok(())
     }
 
+    /// Choose the library of `host`'s Parts Catalog as its **Libraries** row or its **Library**
+    /// list does, in the expanded chooser or the compact dock. The window's focused view must be
+    /// a schematic and its catalog must be showing, as the controls are only there to click. A
+    /// Parts Library, Manufacturing or 3D pane taken over the schematic hides the catalog, so it
+    /// is refused as any other view is, and so is the main window while Home takes the place of
+    /// its workspace. A compact dock collapsed to its header shows no list either and is refused
+    /// until it is expanded. `collection` must be a choice the controls offer. A refusal changes
+    /// nothing. Search text, category, presentation, keyboard focus, placement, library sources,
+    /// the project and its history are never touched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn set_catalog_collection(&mut self, host: crate::editor_layout::HostId, collection: &str) -> Result<(), String> {
+        self.catalog_window(host)?;
+        if self.views.hosts.get(&host).and_then(|host| self.views.view(host.focused)).is_some_and(|view| view.auxiliary()) {
+            return Err("The Parts Catalog is available in a schematic view.".into());
+        }
+        if self.home && host == self.views.main {
+            return Err("Home is showing. Return to the workspace first (app.set_home).".into());
+        }
+        if !self.host_panels(host).parts {
+            return Err("Open the Parts Catalog with window.set_catalog_mode or window.set_panel before choosing its library.".into());
+        }
+        if self.host_catalog_header_only(host) {
+            return Err(
+                "The compact Parts Catalog is collapsed to its header. Expand it with window.set_catalog_mode before choosing its library.".into()
+            );
+        }
+        let sources = self.session.libraries().inspect();
+        self.bind_editor_host(host);
+        let result = self.parts.set_collection(collection, &sources);
+        self.bind_editor_host(self.views.main);
+        result
+    }
+
     /// Refuse a window whose focused view is not a project schematic: the Parts Catalog belongs
     /// to schematic capture, and its commands leave every other view alone.
     #[cfg(not(target_arch = "wasm32"))]
@@ -2364,6 +2397,20 @@ mod live {
             ],
         },
         WindowCommand {
+            id: "window.set_catalog_collection",
+            title: "Catalog Library",
+            summary: "Choose the library the Parts Catalog lists, as its Libraries row or Library list does, in the expanded chooser or the compact dock. The catalog must be showing in a schematic view. Keeps its search text, category, presentation and keyboard focus, adds or removes no library, places nothing and leaves the project and its history unchanged. inspect_editor reports each window's catalog_collection.",
+            params: &[
+                WINDOW,
+                Param {
+                    name: "collection",
+                    summary: "`all` or `library:<ID>` of a loaded library, as inspect_editor reports catalog_collection",
+                    required: true,
+                    kind: Kind::Text(256),
+                },
+            ],
+        },
+        WindowCommand {
             id: "window.set_catalog_query",
             title: "Catalog Search Text",
             summary: "Set the Parts Catalog's search text as typing in Search parts does, in the expanded chooser or the compact dock; an empty text clears it. The catalog must be showing in a schematic view. Keeps its library, category, presentation and keyboard focus, places nothing and leaves the project and its history unchanged. inspect_editor reports each window's catalog_query.",
@@ -3117,6 +3164,7 @@ mod live {
                     "net_inspector_query": app.host_net_inspector_query(*id),
                     "panels_collapsed": panels_collapsed(app, host.focused, &panels),
                     "catalog_mode": panels.catalog_mode,
+                    "catalog_collection": app.host_catalog_collection(*id),
                     "catalog_query": app.host_catalog_query(*id),
                     "repeat_placement": panels.repeat_placement,
                     "net_inspector_rows": net_inspector_rows,
@@ -3423,6 +3471,7 @@ mod live {
             if (id.starts_with("arrangement.")
                 || id == "window.set_panel"
                 || id == "window.set_net_inspector_query"
+                || id == "window.set_catalog_collection"
                 || id == "window.set_catalog_mode"
                 || id == "window.set_catalog_query"
                 || (id.starts_with("view.")
@@ -3969,6 +4018,9 @@ mod live {
                             app.parts.set_repeat(repeat);
                         }
                     });
+                }
+                ("window.set_catalog_collection", _, Some(host)) => {
+                    self.set_catalog_collection(host, params["collection"].as_str().ok_or("`collection` must be a library choice")?)?
                 }
                 ("window.set_catalog_query", _, Some(host)) => {
                     self.set_catalog_query(host, params["query"].as_str().ok_or("`query` must be search text")?)?

@@ -47807,6 +47807,28 @@
       },
       "scope": "window"
     },
+    "window.set_catalog_collection": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "collection": {
+            "maxLength": 256,
+            "minLength": 1,
+            "type": "string"
+          },
+          "window": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "window",
+          "collection"
+        ],
+        "type": "object"
+      },
+      "scope": "window"
+    },
     "window.set_catalog_mode": {
       "params": {
         "additionalProperties": false,
