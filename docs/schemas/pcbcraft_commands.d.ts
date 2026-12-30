@@ -3127,6 +3127,7 @@ export interface CommandSignatures {
     })));
     "format"?: "zip";
     "recipe"?: string;
+    "skip_unfitted_paste"?: boolean;
     "variant"?: (null | string);
   }): unknown;
   "pcb.export_fabrication_drawing"(options: {
