@@ -312,6 +312,64 @@ fn output_setup_saved_recipe_neutral_net_names_preserves_headers_and_changes_onl
     assert!(saw_non_copper_gerber, "expected at least one non-copper Gerber (mask/outline/silkscreen)");
 }
 
+/// Output Setup warns when both "Replace Gerber net names" and "IPC-D-356A test netlist" are
+/// checked, clears the warning whenever either option is unchecked or reset on recipe load, and
+/// leaves Generate ZIP enabled.
+#[test]
+fn output_setup_warns_when_neutral_net_names_and_test_netlist_are_both_checked() {
+    let mut h = board_harness();
+    let revision = h.state().session.revision();
+    h.state_mut()
+        .session
+        .apply(pcbcraft_engine::INITIALIZE_BOARD_SETUP, &json!({"copper_layers":2,"resolve_existing_footprints":true,"expected_revision":revision}))
+        .unwrap();
+    let warning = crate::output_setup::NEUTRAL_TEST_NETLIST_WARNING;
+    click(&mut h, "Choose workspace");
+    click(&mut h, "PCB Layout");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+
+    // Neither option checked: no warning.
+    assert!(h.query_by_label(warning).is_none());
+
+    // Only "Replace Gerber net names" checked: no warning.
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_none());
+    click(&mut h, "Replace Gerber net names");
+
+    // Only "IPC-D-356A test netlist" checked: no warning.
+    click(&mut h, "IPC-D-356A test netlist");
+    assert!(h.query_by_label(warning).is_none());
+
+    // Both checked: warning appears while Generate ZIP stays enabled.
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_some());
+    assert!(!h.get_by_label("Generate ZIP").accesskit_node().is_disabled());
+
+    // Unchecking either option hides the warning immediately.
+    click(&mut h, "IPC-D-356A test netlist");
+    assert!(h.query_by_label(warning).is_none());
+    click(&mut h, "IPC-D-356A test netlist");
+    assert!(h.query_by_label(warning).is_some());
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_none());
+
+    // Loading a saved recipe with the test netlist enabled keeps the warning hidden until
+    // "Replace Gerber net names" is ticked again, and switching recipes clears it.
+    click(&mut h, "Save recipe");
+    click(&mut h, "Cancel");
+    click_ribbon(&mut h, "Configure fabrication outputs", "Board", "Output Setup");
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "Fabrication");
+    assert!(h.query_by_label(warning).is_none());
+    click(&mut h, "Replace Gerber net names");
+    assert!(h.query_by_label(warning).is_some());
+    h.get_by_role_and_label(egui::Role::ComboBox, "Recipe").click();
+    h.run();
+    click(&mut h, "New recipe");
+    assert!(h.query_by_label(warning).is_none());
+}
+
 #[test]
 fn output_setup_saves_a_panel_as_one_recipe_edit() {
     let mut h = board_harness();

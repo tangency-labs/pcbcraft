@@ -1680,7 +1680,7 @@ displayed configuration, or call `pcb.export_fabrication` with `neutral_net_name
 The option defaults to off and is not saved in recipes. **Publish as folder…**
 is disabled while it is selected because folders use saved recipes. The manifest records
 `neutral_net_names: true` without the mapping. A separate IPC-D-356A test netlist
-still uses design names. Each distinct net name on the
+still uses design names, and Output Setup warns when both options are checked. Each distinct net name on the
 board's copper is then written as `N1`, `N2`, ... in ascending order of the
 design names, compared by Unicode code point, so the same board always gives the
 same neutral names. Only the `.N` values change: empty `.N` stays empty, copper

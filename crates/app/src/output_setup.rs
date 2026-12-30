@@ -206,6 +206,9 @@ fn form(ui: &mut Ui, draft: &mut Draft, idle: bool) -> Option<Printed> {
             .on_hover_text("For this ZIP only, generate from the displayed settings. Does not rename nets in the IPC-D-356A test netlist.");
         ui.label(shell::dim("Gerber X2 · millimeters"));
     });
+    if draft.neutral_net_names && draft.content.test_netlist {
+        controls::warning(ui, &format!("{scope}:neutral_test_netlist_warning"), NEUTRAL_TEST_NETLIST_WARNING);
+    }
     let mut enabled = draft.content.panel.is_some();
     ui.horizontal_wrapped(|ui| {
         if controls::named_checkbox(ui, &mut enabled, "Repeat board in a panel", format!("{scope}:panel")).changed() {
@@ -743,6 +746,10 @@ impl PcbApp {
         Ok(())
     }
 }
+
+/// Shown in Output Setup when both Gerber net-name replacement and the IPC-D-356A test netlist
+/// are checked, so the user sees before generating that the test netlist keeps design net names.
+pub(crate) const NEUTRAL_TEST_NETLIST_WARNING: &str = "The test netlist in this ZIP still includes your original net names.";
 
 #[cfg(not(target_arch = "wasm32"))]
 const NEUTRAL_ZIP_ONLY: &str = "Replace Gerber net names applies to Generate ZIP only.";
