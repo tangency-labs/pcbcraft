@@ -46,9 +46,9 @@ impl PcbApp {
         self.run(pcbcraft_engine::SWAP_FOOTPRINTS, &params);
     }
 
-    /// Move the focused view's selected footprints' default reference text clear of pads, other
-    /// references and the board edge through the shared `pcb.tidy_footprint_references` command,
-    /// as one undo step. References the user moved stay put; refusals appear in the status bar.
+    /// Move the focused view's selected footprints' default reference text clear of pads, open
+    /// vias, other references and the board edge through the shared
+    /// `pcb.tidy_footprint_references` command, as one undo step. References the user moved stay put; refusals appear in the status bar.
     pub(super) fn tidy_reference_text(&mut self) {
         let Some(target) = self.views.active.board.target else { return };
         let params = serde_json::json!({
@@ -418,7 +418,7 @@ impl PcbApp {
         let tidy = RibbonTool {
             icon: ToolIcon::Text,
             label: "Tidy Reference Text",
-            description: "Move selected footprints' default reference text clear of pads, other references and the board edge",
+            description: "Move selected footprints' default reference text clear of pads, open vias, other references and the board edge",
             shortcut: "",
             enabled: enabled && !editing && count > 0,
             active: false,
