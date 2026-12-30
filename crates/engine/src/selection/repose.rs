@@ -335,12 +335,12 @@ impl Selection {
         }
         // Unselected wires that follow the transformed pins keep the fixed labels they passed.
         let next = next.kept_anchor_routes_except(project, &self.wires)?;
-        self.check_labels_on_pins(project, &next, repose.verb())?;
         self.check_selected_label_contacts(project, &next, self.selected_ports(project), repose.verb())?;
         let next = next.healed(&base, revision, crate::wire::Healing { auto_heal: false, landing })?;
         // `base` already has the transformed symbols, so their pins land against the original sheet.
         let transformed = poses.iter().filter_map(|&(index, ..)| project.symbols().get(index)).map(|symbol| symbol.ordinal).collect();
         let next = next.linked_where_moved(project, &transformed, revision, landing)?;
+        self.check_labels_on_pins(project, &next, repose.verb())?;
         self.check_stationary_power_contacts(project, &next, repose.verb())?;
         let moved_labels = self.net_labels.union(&self.hierarchical_labels).cloned().collect();
         next.check_label_contacts(project, &poses.iter().map(|&(index, ..)| index).collect::<Vec<_>>(), &moved_labels, landing)?;

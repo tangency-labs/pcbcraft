@@ -545,13 +545,15 @@ impl Selection {
         };
         let moved = self.moved(&base, delta)?.kept_anchor_routes(&base)?;
         if !disconnect {
-            self.check_labels_on_pins(&base, &moved, "Grabbing")?;
             let labels = base.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
             let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
             self.check_selected_label_contacts(&base, &moved, labels.chain(self.selected_ports(&base)), "Grabbing")?;
         }
         let healing = healing.into();
         let next = moved.healed(&base, revision, healing)?;
+        if !disconnect {
+            self.check_labels_on_pins(&base, &next, "Grabbing")?;
+        }
         next.check_followed_wires(project, &self.wires, healing.landing)?;
         if !self.sheets.is_empty() || !self.sheet_pins.is_empty() {
             next.review_sheet_pins(project, healing.landing)?;
@@ -658,18 +660,16 @@ impl Selection {
         next.validate_hierarchy().map_err(CommandError::InvalidParams)
     }
 
-    /// Refuse an edit from `before` to `after` that would take a selected net label or
-    /// hierarchical label off a pin that stays where it is, when nothing else joins the two
-    /// afterwards. A net label contacts component pins and sheet pins, a hierarchical label only
-    /// component pins, and a bus label none. A pin stays on the label's net when wires join it to
-    /// the label, directly or through other endpoints, because those wires stretch, or when it is
-    /// still connected in `after`, as by a selected wire that moved with the label. `after` need
-    /// not be healed. `verb` (such as "Grabbing") starts the refusal.
+    /// Refuse an edit from `before` to its finished, healed result `after` that takes a selected
+    /// net label or hierarchical label off a pin it sat on and leaves the two on different nets.
+    /// A net label contacts component pins and sheet pins, a hierarchical label only component
+    /// pins, and a bus label none. The nets of `after` decide, so a pin that wires still join to
+    /// the label is fine, and a pin that also moved, but not with the label, is not exempt.
+    /// `verb` (such as "Grabbing") starts the refusal.
     fn check_labels_on_pins(&self, before: &Project, after: &Project, verb: &str) -> Result<(), CommandError> {
         let labels = before.net_labels().iter().filter(|label| label.style.contact() && self.net_labels.contains(&label.object_id()));
         let labels = labels.map(|label| (WireEndpoint::NetLabel(label.id), label.name.as_str(), label.at));
-        let leaving = |(end, _, at): &(WireEndpoint, &str, Point)| after.endpoint_position(*end).is_some_and(|to| to != *at);
-        let labels: Vec<_> = labels.chain(self.selected_ports(before)).filter(leaving).collect();
+        let labels: Vec<_> = labels.chain(self.selected_ports(before)).collect();
         if labels.is_empty() {
             return Ok(());
         }
@@ -678,29 +678,22 @@ impl Selection {
         let sheet_pins = before.sheet_symbols().iter().flat_map(|block| before.sheet_pins(block));
         let pins: Vec<_> = terminals
             .chain(sheet_pins.map(|pin| (WireEndpoint::SheetPin(pin.label.id), pin.at)))
-            .filter(|(pin, at)| anchors.contains(&(at.x_nm, at.y_nm)) && after.endpoint_position(*pin) == Some(*at))
+            .filter(|(_, at)| anchors.contains(&(at.x_nm, at.y_nm)))
             .collect();
         for (end, name, at) in labels {
-            let port = matches!(end, WireEndpoint::Label(_));
-            let mut held: Vec<_> =
-                pins.iter().filter(|(pin, to)| *to == at && !(port && matches!(pin, WireEndpoint::SheetPin(_)))).map(|(pin, _)| *pin).collect();
-            if held.is_empty() {
-                continue;
-            }
-            let joined = joined_by_wires(before, end);
-            held.retain(|pin| !joined.contains(pin));
-            if held.is_empty() {
-                continue;
-            }
-            let mut result = after.clone();
-            result.sheet_mut().connectivity = Arc::default();
-            result.named_graph = Arc::default();
-            let nets = result.connectivity();
-            let net = nets.net_index_for_endpoint(end);
-            if net.is_none() || held.iter().any(|pin| nets.net_index_for_endpoint(*pin) != net) {
-                return Err(CommandError::InvalidParams(format!(
-                    "{verb} would disconnect label {name} from an unselected pin. Select the symbol too."
-                )));
+            let to = after.endpoint_position(end);
+            for &(pin, _) in pins.iter().filter(|(_, from)| *from == at) {
+                let sheet_pin = matches!(pin, WireEndpoint::SheetPin(_));
+                // Still at one point, the two keep their contact without a look at the nets.
+                if sheet_pin && matches!(end, WireEndpoint::Label(_)) || after.endpoint_position(pin) == to {
+                    continue;
+                }
+                let nets = after.connectivity();
+                let net = nets.net_index_for_endpoint(end);
+                if net.is_none() || nets.net_index_for_endpoint(pin) != net {
+                    let (kind, owner) = if sheet_pin { ("a sheet pin", "its sheet symbol") } else { ("an unselected pin", "the symbol") };
+                    return Err(CommandError::InvalidParams(format!("{verb} would disconnect label {name} from {kind}. Select {owner} too.")));
+                }
             }
         }
         Ok(())
