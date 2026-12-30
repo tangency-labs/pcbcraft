@@ -82,11 +82,11 @@ impl RuleCsvDocument {
         }
         let text = std::str::from_utf8(bytes).map_err(|_| "Rules CSV must be valid UTF-8.".to_owned())?;
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-        let rows = parse_csv(text)?;
-        let Some((header, data_rows)) = rows.split_first() else {
+        let mut parser = CsvParser::new(text);
+        let Some(header) = parser.next_row()? else {
             return Err("Rules CSV is empty.".into());
         };
-        if header.row.len() != CSV_HEADER.len() || header.row.iter().zip(CSV_HEADER).any(|(actual, expected)| actual != expected) {
+        if header.columns != CSV_HEADER.len() || header.fields.iter().zip(CSV_HEADER).any(|(actual, expected)| actual != expected) {
             return Err(format!("Line {}: expected CSV header \"{}\".", header.line, CSV_HEADER.join(",")));
         }
 
@@ -115,13 +115,10 @@ impl RuleCsvDocument {
         let mut seen_memberships: BTreeSet<ClassMembership> = BTreeSet::new();
         let mut saw_membership_row = false;
 
-        for parsed in data_rows {
+        while let Some(parsed) = parser.next_row()? {
             let line = parsed.line;
             let [record_type, id, name, field, value, length_nm, priority, enabled_live, enabled_full, scope_boards, scope_net_classes, scope_nets] =
-                parsed.row.as_slice()
-            else {
-                return Err(format!("Line {line}: expected {} columns, found {}.", CSV_HEADER.len(), parsed.row.len()));
-            };
+                parsed.as_columns()?;
 
             match record_type.as_str() {
                 "meta" => {
@@ -729,134 +726,181 @@ fn unguard_csv_text(text: &str) -> String {
     text.to_owned()
 }
 
-/// One parsed CSV row with its 1-based starting line number.
-struct ParsedRow {
+/// One parsed CSV row with its 1-based starting line number and exact column count.
+///
+/// At most `CSV_HEADER.len()` cells are retained in `fields` so malformed rows with many extra
+/// commas still report the exact column count without unbounded per-column allocations.
+struct ParsedRow<'a> {
     line: usize,
-    row: Vec<String>,
+    columns: usize,
+    fields: &'a [String],
 }
 
-/// Strict RFC 4180 CSV parser accepting both CRLF and LF line endings.
-fn parse_csv(text: &str) -> Result<Vec<ParsedRow>, String> {
-    if text.is_empty() {
-        return Ok(Vec::new());
+impl<'a> ParsedRow<'a> {
+    /// Require exactly `CSV_HEADER.len()` columns and return them as a fixed-size array reference.
+    fn as_columns(&self) -> Result<&'a [String; CSV_HEADER.len()], String> {
+        if self.columns != CSV_HEADER.len() {
+            return Err(format!("Line {}: expected {} columns, found {}.", self.line, CSV_HEADER.len(), self.columns));
+        }
+        self.fields.try_into().map_err(|_| format!("Line {}: expected {} columns, found {}.", self.line, CSV_HEADER.len(), self.columns))
     }
-    let bytes = text.as_bytes();
-    let mut rows = Vec::new();
-    let mut pos = 0;
-    let mut line = 1usize;
+}
 
-    while pos < bytes.len() {
-        let row_line = line;
-        let mut fields = Vec::with_capacity(CSV_HEADER.len());
+/// Streaming strict RFC 4180 CSV parser accepting both CRLF and LF line endings.
+struct CsvParser<'a> {
+    text: &'a str,
+    pos: usize,
+    line: usize,
+    fields: Vec<String>,
+}
+
+impl<'a> CsvParser<'a> {
+    /// Start reading rows from `text` at line 1.
+    fn new(text: &'a str) -> Self {
+        Self { text, pos: 0, line: 1, fields: Vec::with_capacity(CSV_HEADER.len()) }
+    }
+
+    /// Parse the next CSV row into the reusable field buffer.
+    fn next_row(&mut self) -> Result<Option<ParsedRow<'_>>, String> {
+        let bytes = self.text.as_bytes();
+        if self.pos >= bytes.len() {
+            return Ok(None);
+        }
+        self.fields.clear();
+        let row_line = self.line;
+        let mut columns = 0usize;
+
         loop {
-            if pos < bytes.len() && bytes[pos] == b'"' {
-                pos += 1;
+            let keep = columns < CSV_HEADER.len();
+            if self.pos < bytes.len() && bytes[self.pos] == b'"' {
+                self.pos += 1;
                 let mut value = String::new();
                 let mut closed = false;
-                while pos < bytes.len() {
-                    match bytes[pos] {
+                while self.pos < bytes.len() {
+                    match bytes[self.pos] {
                         b'"' => {
-                            if pos + 1 < bytes.len() && bytes[pos + 1] == b'"' {
-                                value.push('"');
-                                pos += 2;
+                            if self.pos + 1 < bytes.len() && bytes[self.pos + 1] == b'"' {
+                                if keep {
+                                    value.push('"');
+                                }
+                                self.pos += 2;
                             } else {
-                                pos += 1;
+                                self.pos += 1;
                                 closed = true;
                                 break;
                             }
                         }
                         b'\r' => {
-                            if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
-                                value.push_str("\r\n");
-                                pos += 2;
+                            if self.pos + 1 < bytes.len() && bytes[self.pos + 1] == b'\n' {
+                                if keep {
+                                    value.push_str("\r\n");
+                                }
+                                self.pos += 2;
                             } else {
-                                value.push('\r');
-                                pos += 1;
+                                if keep {
+                                    value.push('\r');
+                                }
+                                self.pos += 1;
                             }
-                            line += 1;
+                            self.line += 1;
                         }
                         b'\n' => {
-                            value.push('\n');
-                            pos += 1;
-                            line += 1;
+                            if keep {
+                                value.push('\n');
+                            }
+                            self.pos += 1;
+                            self.line += 1;
                         }
                         _ => {
-                            let ch = text[pos..].chars().next().ok_or_else(|| format!("Line {line}: invalid UTF-8 sequence."))?;
-                            value.push(ch);
-                            pos += ch.len_utf8();
+                            let ch = self.text[self.pos..].chars().next().ok_or_else(|| format!("Line {}: invalid UTF-8 sequence.", self.line))?;
+                            if keep {
+                                value.push(ch);
+                            }
+                            self.pos += ch.len_utf8();
                         }
                     }
                 }
                 if !closed {
                     return Err(format!("Line {row_line}: unterminated quoted CSV field."));
                 }
-                fields.push(value);
-                if pos >= bytes.len() {
+                if keep {
+                    self.fields.push(value);
+                }
+                columns += 1;
+                if self.pos >= bytes.len() {
                     break;
                 }
-                match bytes[pos] {
+                match bytes[self.pos] {
                     b',' => {
-                        pos += 1;
-                        if pos >= bytes.len() {
-                            fields.push(String::new());
+                        self.pos += 1;
+                        if self.pos >= bytes.len() {
+                            if columns < CSV_HEADER.len() {
+                                self.fields.push(String::new());
+                            }
+                            columns += 1;
                             break;
                         }
                     }
                     b'\r' => {
-                        if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
-                            pos += 2;
-                            line += 1;
+                        if self.pos + 1 < bytes.len() && bytes[self.pos + 1] == b'\n' {
+                            self.pos += 2;
+                            self.line += 1;
                             break;
                         }
-                        return Err(format!("Line {line}: unexpected bare carriage return."));
+                        return Err(format!("Line {}: unexpected bare carriage return.", self.line));
                     }
                     b'\n' => {
-                        pos += 1;
-                        line += 1;
+                        self.pos += 1;
+                        self.line += 1;
                         break;
                     }
-                    _ => return Err(format!("Line {line}: unexpected character after closing quote.")),
+                    _ => return Err(format!("Line {}: unexpected character after closing quote.", self.line)),
                 }
             } else {
-                let start = pos;
-                while pos < bytes.len() && !matches!(bytes[pos], b',' | b'\r' | b'\n' | b'"') {
-                    pos += 1;
+                let start = self.pos;
+                while self.pos < bytes.len() && !matches!(bytes[self.pos], b',' | b'\r' | b'\n' | b'"') {
+                    self.pos += 1;
                 }
-                if pos < bytes.len() && bytes[pos] == b'"' {
-                    return Err(format!("Line {line}: unexpected quote in unquoted CSV field."));
+                if self.pos < bytes.len() && bytes[self.pos] == b'"' {
+                    return Err(format!("Line {}: unexpected quote in unquoted CSV field.", self.line));
                 }
-                fields.push(text[start..pos].to_owned());
-                if pos >= bytes.len() {
+                if keep {
+                    self.fields.push(self.text[start..self.pos].to_owned());
+                }
+                columns += 1;
+                if self.pos >= bytes.len() {
                     break;
                 }
-                match bytes[pos] {
+                match bytes[self.pos] {
                     b',' => {
-                        pos += 1;
-                        if pos >= bytes.len() {
-                            fields.push(String::new());
+                        self.pos += 1;
+                        if self.pos >= bytes.len() {
+                            if columns < CSV_HEADER.len() {
+                                self.fields.push(String::new());
+                            }
+                            columns += 1;
                             break;
                         }
                     }
                     b'\r' => {
-                        if pos + 1 < bytes.len() && bytes[pos + 1] == b'\n' {
-                            pos += 2;
-                            line += 1;
+                        if self.pos + 1 < bytes.len() && bytes[self.pos + 1] == b'\n' {
+                            self.pos += 2;
+                            self.line += 1;
                             break;
                         }
-                        return Err(format!("Line {line}: unexpected bare carriage return."));
+                        return Err(format!("Line {}: unexpected bare carriage return.", self.line));
                     }
                     b'\n' => {
-                        pos += 1;
-                        line += 1;
+                        self.pos += 1;
+                        self.line += 1;
                         break;
                     }
-                    _ => return Err(format!("Line {line}: unexpected character after unquoted CSV field.")),
+                    _ => return Err(format!("Line {}: unexpected character after unquoted CSV field.", self.line)),
                 }
             }
         }
-        rows.push(ParsedRow { line: row_line, row: fields });
+        Ok(Some(ParsedRow { line: row_line, columns, fields: &self.fields }))
     }
-    Ok(rows)
 }
 
 /// Refuse non-empty values in columns that a record type does not use.
