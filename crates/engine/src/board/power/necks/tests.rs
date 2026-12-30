@@ -1113,4 +1113,65 @@ fn partial_pad_to_pour_overlap_checks_actual_join_width() {
         super::pour_neck(&pour, required_nm, &[(narrow_pad, narrow_bounds)]).is_err(),
         "external pad vanishing without a split must be unchecked, not ok or a fabricated width"
     );
+
+    // Wide pad with a tiny overhang mostly inside the pour must still pass cleanly.
+    let tiny_overhang_pad = rect(-50_000, 1_500_000, 950_000, 2_500_000);
+    let tiny_overhang_bounds = tiny_overhang_pad.bounds_nm().unwrap();
+    assert!(
+        super::pour_neck(&pour, required_nm, &[(tiny_overhang_pad, tiny_overhang_bounds)]).unwrap().is_none(),
+        "wide pad mostly inside a wide pour must not be flagged or marked unchecked"
+    );
+
+    // Narrow pad reaching deeply into a wide pour (1 mm outside, 1 mm inside, 200_000 nm wide)
+    // must not report ok even though its buried portion overlaps the pour's surviving core.
+    let deep_narrow_pad = rect(-1_000_000, 1_500_000, 1_000_000, 1_700_000);
+    let deep_narrow_bounds = deep_narrow_pad.bounds_nm().unwrap();
+    assert!(
+        super::pour_neck(&pour, required_nm, &[(deep_narrow_pad, deep_narrow_bounds)]).is_err(),
+        "narrow pad reaching deeply into a wide pour must count as unchecked, not ok"
+    );
+}
+
+/// A narrow pour strip or narrow annular ring touched by a wide same-net pad must never
+/// report `ok` when the pour itself vanishes under erosion while the pad's core survives.
+#[test]
+fn narrow_pour_beside_wide_pad_never_reports_ok() {
+    use pcbcraft_geometry::planar::{Operation, Regions};
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+
+    // Narrow strip (200_000 nm wide) overlapped by a 1 mm wide pad; required 300_387 nm.
+    let strip = rect(0, 0, 3_000_000, 200_000);
+    let wide_pad = rect(-900_000, -400_000, 100_000, 600_000);
+    let wide_pad_bounds = wide_pad.bounds_nm().unwrap();
+    let strip_res = super::pour_neck(&strip, 300_387, &[(wide_pad, wide_pad_bounds)]);
+    assert!(
+        !matches!(strip_res, Ok(None)),
+        "narrow strip beside wide pad must not report ok, got {strip_res:?}"
+    );
+
+    // Narrow 100_000 nm ring touched by a 1.2 mm pad; required 200_000 nm.
+    let outer = Regions::circle([0, 0], 600_000).unwrap();
+    let inner = Regions::circle([0, 0], 500_000).unwrap();
+    let ring = outer.boolean(&inner, Operation::Difference).unwrap();
+    let ring_pad = rect(450_000, -600_000, 1_650_000, 600_000);
+    let ring_pad_bounds = ring_pad.bounds_nm().unwrap();
+    let ring_res = super::pour_neck(&ring, 200_000, &[(ring_pad, ring_pad_bounds)]);
+    assert!(
+        !matches!(ring_res, Ok(None)),
+        "narrow ring touched by wide pad must not report ok, got {ring_res:?}"
+    );
+}
+
+/// A pour whose exact width equals an odd `required_nm` must never be falsely reported as a
+/// neck at any tested position.
+#[test]
+fn odd_exact_width_pour_passes_across_positions() {
+    use pcbcraft_geometry::planar::Regions;
+    let rect = |x0, y0, x1, y1| Regions::polygon(&[[x0, y0], [x1, y0], [x1, y1], [x0, y1]]).unwrap();
+    let required_nm = 300_387;
+    for offset in [0_i64, 1, 7, 13, 100, 123_457, -50_003, 999_999] {
+        let pour = rect(offset, offset, offset + 2_000_000, offset + required_nm);
+        let res = super::pour_neck(&pour, required_nm, &[]).unwrap();
+        assert!(res.is_none(), "exact odd width {required_nm} at offset {offset} must pass, got {res:?}");
+    }
 }

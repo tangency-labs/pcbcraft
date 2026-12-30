@@ -308,10 +308,22 @@ fn contacts_pad(region: &Regions, pad: &Regions, pad_bounds: [f64; 4]) -> Result
 /// Planar copper region and cached bounding box for one pad on a zone's layer.
 type PadCopper = (Regions, [f64; 4]);
 
-/// Return the first pad in `pads` that `core` no longer contacts, if any.
-fn disconnected_pad(core: &Regions, pads: &[PadCopper]) -> Result<Option<usize>, String> {
-    for (index, (pad, bounds)) in pads.iter().enumerate() {
-        if !contacts_pad(core, pad, *bounds)? {
+/// Contacting external pad together with its portion outside the pour island.
+struct ExternalPad {
+    pad: Regions,
+    pad_bounds: [f64; 4],
+    outside: Regions,
+    outside_bounds: [f64; 4],
+}
+
+/// Return the first external pad whose outside portion vanished under erosion at `radius`
+/// (unless the pad itself is wide enough to survive erosion and remains connected to `core`),
+/// or `None` if every external pad still has surviving copper.
+fn disconnected_pad(core: &Regions, pads: &[ExternalPad], radius: i64) -> Result<Option<usize>, String> {
+    for (index, entry) in pads.iter().enumerate() {
+        if !contacts_pad(core, &entry.outside, entry.outside_bounds)?
+            && (erode(&entry.pad, radius)?.is_empty() || !contacts_pad(core, &entry.pad, entry.pad_bounds)?)
+        {
             return Ok(Some(index));
         }
     }
@@ -323,20 +335,23 @@ fn disconnected_pad(core: &Regions, pads: &[PadCopper]) -> Result<Option<usize>,
 /// than `required_nm`.
 ///
 /// Contacting same-net pads that extend outside the island are united with it before erosion
-/// so the combined copper geometry measures actual transverse throats (catching narrow
+/// so the combined copper geometry checks actual transverse throats (catching narrow
 /// thermal spokes and diagonal corner junctions without mistaking wide shallow overlaps for
-/// narrow necks). If an external same-net pad disappears under erosion without splitting the
-/// combined copper, the island returns an error so callers count it as `zones_unchecked`
-/// rather than reporting `ok` or fabricating a neck width. Pads proved wholly inside the
-/// island do not alter its boundary, so the concentric-ring shortcut still applies when no
-/// external pad contacts the island.
+/// narrow necks). If the outside part of a contacting pad, or the pour itself outside the
+/// external pads, vanishes under erosion while other copper survives unsplit, the island
+/// returns an error so callers count it as `zones_unchecked` rather than reporting `ok` or
+/// fabricating a neck width. Pads proved wholly inside the island do not alter its boundary,
+/// so the concentric-ring shortcut still applies when no external pad contacts the island.
+///
+/// Uses `check_radius = ((required_nm - 2) / 2).max(0)` so an exact odd-width pour retains
+/// at least a 3 nm core and is never falsely flagged due to 1 nm kernel rounding (at the
+/// cost that a pour 1 nm below an odd requirement can pass).
 ///
 /// A split can be temporary: the smaller lobe can disappear before the requested erosion.
-/// Probe opposing-boundary contacts in order, then the largest radius strictly below the
-/// requirement. Only refine the first detected split/collapse, never bisect across later
-/// lobe loss.
+/// Probe opposing-boundary contacts in order, then `check_radius`. Only refine the first
+/// detected split/collapse, never bisect across later lobe loss.
 fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) -> Result<Option<(i64, Point)>, String> {
-    let check_radius = (required_nm - 1) / 2;
+    let check_radius = ((required_nm - 2) / 2).max(0);
     if region.is_empty() {
         return Err("No filled material to measure".into());
     }
@@ -347,11 +362,12 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
     for part in region.islands() {
         let mut external_pads = Vec::new();
         for (pad, bounds) in same_net_pads {
-            if !part.covers_box(*bounds).map_err(|e| e.to_string())?
-                && contacts_pad(&part, pad, *bounds)?
-                && !pad.boolean(&part, Operation::Difference).map_err(|e| e.to_string())?.is_empty()
-            {
-                external_pads.push((pad.clone(), *bounds));
+            if !part.covers_box(*bounds).map_err(|e| e.to_string())? && contacts_pad(&part, pad, *bounds)? {
+                let outside = pad.boolean(&part, Operation::Difference).map_err(|e| e.to_string())?;
+                if !outside.is_empty() {
+                    let outside_bounds = outside.bounds_nm().map_err(|e| e.to_string())?;
+                    external_pads.push(ExternalPad { pad: pad.clone(), pad_bounds: *bounds, outside, outside_bounds });
+                }
             }
         }
         if external_pads.is_empty()
@@ -365,17 +381,27 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             }
             continue;
         }
-        let combined = if external_pads.is_empty() {
-            part
+        let (combined, pour_outside_pads) = if external_pads.is_empty() {
+            (part, None)
         } else {
+            let mut pad_regions = Vec::with_capacity(external_pads.len());
+            pad_regions.extend(external_pads.iter().map(|entry| entry.pad.clone()));
+            let pads_union = Regions::union_all(&pad_regions).map_err(|e| e.to_string())?;
+            let pour_outside = part.boolean(&pads_union, Operation::Difference).map_err(|e| e.to_string())?;
+            let pour_outside_pads = if pour_outside.is_empty() {
+                None
+            } else {
+                let bounds = pour_outside.bounds_nm().map_err(|e| e.to_string())?;
+                Some((pour_outside, bounds))
+            };
             let mut inputs = Vec::with_capacity(1 + external_pads.len());
             inputs.push(part);
-            inputs.extend(external_pads.iter().map(|(pad, _)| pad.clone()));
+            inputs.extend(pad_regions);
             let united = Regions::union_all(&inputs).map_err(|e| e.to_string())?;
             if united.region_count() != 1 {
                 return Err("Cannot combine pour island with contacting pads".into());
             }
-            united
+            (united, pour_outside_pads)
         };
         let mut probes = BTreeSet::from([check_radius]);
         if !combined.is_convex() {
@@ -393,8 +419,13 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
                 event = Some((radius, core));
                 break;
             }
-            if disconnected_pad(&core, &external_pads)?.is_some() {
+            if disconnected_pad(&core, &external_pads, radius)?.is_some() {
                 return Err("External same-net pad vanished before splitting the pour".into());
+            }
+            if let Some((pour_outside, pour_bounds)) = &pour_outside_pads
+                && !contacts_pad(&core, pour_outside, *pour_bounds)?
+            {
+                return Err("Pour island vanished beside external same-net pad without splitting".into());
             }
             lo = radius;
             last_ok = core;
@@ -407,8 +438,13 @@ fn pour_neck(region: &Regions, required_nm: i64, same_net_pads: &[PadCopper]) ->
             let mid = lo + (hi - lo) / 2;
             let eroded = erode(&combined, mid)?;
             if eroded.region_count() == 1 {
-                if disconnected_pad(&eroded, &external_pads)?.is_some() {
+                if disconnected_pad(&eroded, &external_pads, mid)?.is_some() {
                     return Err("External same-net pad vanished before splitting the pour".into());
+                }
+                if let Some((pour_outside, pour_bounds)) = &pour_outside_pads
+                    && !contacts_pad(&eroded, pour_outside, *pour_bounds)?
+                {
+                    return Err("Pour island vanished beside external same-net pad without splitting".into());
                 }
                 lo = mid;
                 last_ok = eroded;
