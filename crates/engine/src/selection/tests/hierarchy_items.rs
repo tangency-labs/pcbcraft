@@ -650,3 +650,22 @@ fn a_sheet_pin_that_stays_put_keeps_its_wire() {
     assert_eq!(away(5 * G, 0), (old_pin, true));
     assert_eq!(away(5 * G, 2 * G), (Point { x_nm: old_pin.x_nm, y_nm: old_pin.y_nm + 2 * G }, false));
 }
+
+/// On a group whose exact center lies on a whole step on one axis and a half step on the other,
+/// a turn each way restores it in either order, and so do four clockwise turns.
+#[test]
+fn clockwise_and_counterclockwise_undo_each_other_on_an_odd_span() {
+    for (name, second) in [("half step in x", at(33, 30)), ("half step in y", at(30, 33)), ("odd whole step", at(32, 33))] {
+        let mut f = fixture();
+        let ids = [f.add_label("A", at(30, 30)), f.add_label("B", second)];
+        let items = Selection { hierarchical_labels: ids.iter().map(|id| format!("label-{id}")).collect(), ..Selection::default() };
+        for turns in [vec![true, false], vec![false, true], vec![true; 4]] {
+            for (index, clockwise) in turns.iter().enumerate() {
+                let params = json!({"sheet":f.child.id(),"items":items,"clockwise":clockwise,"expected_revision":f.s.revision()});
+                f.s.apply(ROTATE_ITEMS, &params).unwrap();
+                let restored = ids.map(|id| f.anchor(id)) == [at(30, 30), second];
+                assert_eq!(restored, index + 1 == turns.len(), "{name}, {turns:?}, turn {}", index + 1);
+            }
+        }
+    }
+}

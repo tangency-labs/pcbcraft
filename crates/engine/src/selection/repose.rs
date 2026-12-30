@@ -87,8 +87,8 @@ impl Repose {
 
 /// Turn `point` a quarter turn on screen about the pivot whose doubled coordinates are
 /// `doubled`: counterclockwise x′ = y + (Px − Py) / 2 and y′ = (Px + Py) / 2 − x, clockwise
-/// x′ = (Px + Py) / 2 − y and y′ = x − (Px − Py) / 2. Both halves are exact when the doubled coordinates are grid steps of the same parity. Checked
-/// arithmetic and the individual-edit bounds refuse an overflowing result.
+/// x′ = (Px + Py) / 2 − y and y′ = x − (Px − Py) / 2. Both halves are exact when the doubled
+/// coordinates are grid steps of the same parity. Checked arithmetic and the individual-edit bounds refuse an overflowing result.
 fn turned(point: Point, doubled: (i64, i64), turn: QuarterTurn) -> Result<Point, CommandError> {
     let (px, py) = doubled;
     let next = px.checked_sub(py).zip(px.checked_add(py)).and_then(|(difference, sum)| {
@@ -180,14 +180,16 @@ impl Selection {
     /// ([`round_doubled`]), so one symbol keeps its origin as Rotate Symbol does; when that
     /// leaves one axis on a whole step and the other on a half step, the candidate a step away
     /// on either axis nearest the exact center wins, the first in left, right, up, down order
-    /// on a tie. When all four tie, because the rounded point is the exact center, the pivot steps
-    /// left from a half step and right from a whole one: a turn flips which it is, so the next
-    /// turn undoes the shift and four turns restore the group. A group whose center is already such a point keeps it as its pivot, so four
-    /// turns restore it exactly.
+    /// on a tie. When all four tie, because the rounded point is the exact center, a
+    /// counterclockwise turn steps left when the center's x is on a half step and right when it
+    /// is on a whole one, and a clockwise turn steps up and down. A turn flips which it is, so
+    /// the next turn the same way undoes the shift, four turns restore the group, and a turn the
+    /// other way uses the same pivot and restores it at once. A group whose center is already
+    /// such a point keeps it as its pivot, with the same results.
     ///
     /// # Errors
     /// `InvalidParams` for a selection with no placed points or an overflowing pivot.
-    fn doubled_turn_pivot(&self, project: &Project) -> Result<(i64, i64), CommandError> {
+    fn doubled_turn_pivot(&self, project: &Project, turn: QuarterTurn) -> Result<(i64, i64), CommandError> {
         let points = self.pivot_points(project);
         let (sx, sy) = (Self::doubled_span(&points, |point| point.x_nm)?, Self::doubled_span(&points, |point| point.y_nm)?);
         let (px, py) = (round_doubled(sx)?, round_doubled(sy)?);
@@ -197,7 +199,11 @@ impl Selection {
         let error_bounds = || CommandError::InvalidParams("rotation exceeds schematic coordinate bounds".to_owned());
         if (px, py) == (sx, sy) {
             let step = if px.div_euclid(GRID_NM).rem_euclid(2) == 0 { GRID_NM } else { -GRID_NM };
-            return Ok((px.checked_add(step).ok_or_else(error_bounds)?, py));
+            return match turn {
+                QuarterTurn::Counterclockwise => px.checked_add(step).map(|x| (x, py)),
+                QuarterTurn::Clockwise => py.checked_add(step).map(|y| (px, y)),
+            }
+            .ok_or_else(error_bounds);
         }
         let error = |(x, y): (i64, i64)| (i128::from(x) - i128::from(sx)).abs() + (i128::from(y) - i128::from(sy)).abs();
         [
@@ -225,7 +231,7 @@ impl Selection {
             return Err(CommandError::InvalidParams("Sheet symbols cannot be rotated. Deselect them and rotate the rest.".into()));
         }
         self.validate_marker_owners(project)?;
-        let doubled = self.doubled_turn_pivot(project)?;
+        let doubled = self.doubled_turn_pivot(project, turn)?;
         self.reposed(project, Repose::Turn { doubled, turn }, revision, landing)
     }
 
