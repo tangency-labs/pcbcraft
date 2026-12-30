@@ -394,7 +394,8 @@
   filter keeps only findings located inside it, while net rows and their per-net finding counts
   still cover the whole net. See [Route quality report](../pcb/route-quality.md).
 - `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an external
-  autorouter, with net-class rules as `(class ...)` blocks; content it cannot write is listed in
+  autorouter, with net-class rules as `(class ...)` blocks and locked tracks and vias as fixed
+  wiring; content it cannot write is listed in
   its findings. Reading routes back from `.ses` and a GUI entry are not available yet. See
   [Specctra DSN export](../formats/specctra-dsn-export.md).
 - `pcb.export_idf` writes the board as IDF 3.0 board and library files for mechanical tools: outline,

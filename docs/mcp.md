@@ -848,9 +848,9 @@ and after. Refusals match `pcb.tune_track_length`; see
 
 `pcb.export_specctra_dsn` writes the board as a Specctra `.dsn` design for an
 external autorouter: copper layers, the outline as the boundary, placed
-footprints with their pads as padstacks, nets, the default rules and one
-`(class ...)` block per distinct set of net-class rules, in micrometres with Y
-flipped up. Existing copper, zones, holes and pads it cannot write are listed in
+footprints with their pads as padstacks, nets, the default rules, one
+`(class ...)` block per distinct set of net-class rules, and locked tracks and vias
+as fixed wiring, in micrometres with Y flipped up. Unlocked copper, zones, holes and pads it cannot write are listed in
 `findings`, never dropped silently. It edits nothing, gives the same bytes for
 the same board, and keeps its reply with `inspect: false`; see
 [Specctra DSN export](formats/specctra-dsn-export.md).

@@ -8630,7 +8630,7 @@ evaluates one width or gap trial; returns one status, the method block, the cove
     Command {
         id: board::specctra::EXPORT_SPECCTRA_DSN,
         title: "Export Specctra DSN",
-        summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules and net-class rules. Content the file leaves out, such as existing copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
+        summary: "Generate a Specctra .dsn design of the board for an external autorouter: outline, copper layers, placed footprints with their pads, nets, default rules, net-class rules, and locked tracks and vias as fixed wiring. Content the file leaves out, such as unlocked copper, zones and holes, is listed in findings. Edits nothing; execute returns the file's name and text.",
         params: &[BOARD],
     },
     Command {
@@ -12389,8 +12389,8 @@ impl Session {
     /// Track merge, straightening and unroute refuse active
     /// teardrops at admission for both preview and apply. Fabrication checks its copper support in
     /// the writer because a configured run can leave copper out, and the test-point report checks
-    /// copper only when it needs to resolve a marked via. The Specctra export writes no routed
-    /// copper and reports arcs and teardrops among what it leaves out, so it runs on any board.
+    /// copper only when it needs to resolve a marked via. The Specctra export reports arcs,
+    /// teardrops and locked copper it cannot resolve among what it leaves out, so they never block it.
     /// State-specific setup diagnostics remain with handlers.
     fn validate_project_command(&self, id: &str, params: &Value) -> Result<(), CommandError> {
         let command = command(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
