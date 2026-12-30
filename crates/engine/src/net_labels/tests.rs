@@ -525,7 +525,7 @@ fn save_name_adoption_invalidates_only_changed_electrical_erc() {
         let original = s.snapshot().unwrap();
         let saved = Arc::new(original.renamed("Saved").unwrap());
         apply(&mut s, crate::sheet_text::ADD, json!({"text":"Edit during save","x_nm":0,"y_nm":40 * G,"height_nm":1_270_000}));
-        s.run_erc().unwrap();
+        s.run_erc(false).unwrap();
         let revision = s.revision();
         assert!(s.adopt_saved_name(&original, &saved));
         assert_eq!(s.revision(), revision + u64::from(variable));

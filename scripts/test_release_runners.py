@@ -6,13 +6,15 @@ import unittest
 from test_pages_gate import jobs, WORKFLOW, WEB_BUILD
 
 
-def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None):
+def runner(block, ref, variables, stage_pages=False, repository="tangency-labs/pcbcraft", matrix=None, event="push", linux_runner=""):
     """Evaluate the workflow's literal or bounded branch/variable runner expression."""
     value = re.search(r"^    runs-on: (.+)$", block, re.MULTILINE)[1]
     if not value.startswith("${{"):
         return value
     expression = value[3:-2].strip().replace("github.ref", repr(ref)).replace("inputs.stage-pages", repr(stage_pages))
     expression = expression.replace("github.repository", repr(repository))
+    expression = expression.replace("github.event_name", repr(event))
+    expression = expression.replace("inputs.linux-runner", repr(linux_runner))
     for key, label in (matrix or {}).items():
         expression = expression.replace("matrix." + key, repr(label))
     expression = re.sub(r"vars\.([A-Z_]+)", lambda match: repr(variables.get(match[1], "")), expression)
@@ -45,6 +47,17 @@ class ReleaseRunnerTests(unittest.TestCase):
                     else:
                         self.assertTrue(selected.startswith("blacksmith-"), selected)
 
+    def test_dedicated_mac_runner_covers_fork_ci_and_both_matrices(self):
+        variables = dict(CI_RUNNER_MACOS="pcbcraft-mac", CI_RUNNER_MACOS_RELEASE="pcbcraft-mac")
+        for filename, job, platform in (("ci.yml", "macos-tests", None),
+                                        ("release.yml", "tests", "macos"),
+                                        ("desktop-preview.yml", "package", "macos-universal")):
+            block = jobs(WORKFLOW.with_name(filename))[job]
+            matrix = dict(platform=platform, runner="upstream", hosted="macos-26")
+            for branch in ("main", "release"):
+                self.assertEqual(runner(block, "refs/heads/" + branch, variables, repository="fork/pcbcraft", matrix=matrix),
+                                 "pcbcraft-mac")
+
     def test_package_and_test_matrices_select_each_platform(self):
         for filename, job, linux in (("desktop-preview.yml", "package", "ubuntu-22.04"),
                                      ("release.yml", "tests", "ubuntu-24.04")):
@@ -72,6 +85,66 @@ class ReleaseRunnerTests(unittest.TestCase):
                 for ref, stage in (("refs/heads/release", False), ("refs/tags/v1.0.0", True)):
                     with self.subTest(workflow=workflow.name, job=name, ref=ref):
                         self.assertEqual(runner(block, ref, {}, stage, "fork/pcbcraft"), expected)
+
+    def test_local_linux_only_for_main_native_push_and_dispatch(self):
+        variables = {"CI_RUNNER_LINUX_NATIVE": "pcbcraft-linux"}
+        for event, ref, expected in (
+            ("push", "refs/heads/main", "pcbcraft-linux"),
+            ("workflow_dispatch", "refs/heads/main", "pcbcraft-linux"),
+            ("workflow_dispatch", "refs/heads/topic", "ubuntu-latest"),
+            ("pull_request", "refs/pull/1/merge", "ubuntu-latest"),
+            ("pull_request", "refs/heads/main", "ubuntu-latest"),
+            ("merge_group", "refs/heads/main", "ubuntu-latest"),
+        ):
+            block = jobs(WORKFLOW)["linux-tests"]
+            self.assertEqual(runner(block, ref, variables, repository="fork/pcbcraft", event=event), expected)
+        for name, block in jobs(WORKFLOW).items():
+            if name != "linux-tests":
+                self.assertNotIn("CI_RUNNER_LINUX_NATIVE", block)
+
+    def test_local_linux_limits_compilation_independently_of_test_threads(self):
+        """Keep the same compiler memory budget for both jobs on pcbcraft-linux."""
+        for workflow, job in ((WORKFLOW, "linux-tests"), (WORKFLOW.with_name("release.yml"), "tests")):
+            with self.subTest(workflow=workflow.name):
+                block = jobs(workflow)[job]
+                step = block.split("runner.name == 'pcbcraft-linux'", 1)[1].split("\n      - ", 1)[0]
+                self.assertIn('echo "CARGO_BUILD_JOBS=3" >> "$GITHUB_ENV"', step)
+                self.assertIn('echo "RUST_TEST_THREADS=6" >> "$GITHUB_ENV"', step)
+
+    def test_linux_release_and_nightly_use_separate_persistent_runners(self):
+        tests = jobs(WORKFLOW.with_name("release.yml"))["tests"]
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        variables = {"CI_RUNNER_LINUX_NATIVE": "pcbcraft-linux"}
+        linux = dict(platform="linux", runner="upstream", hosted="ubuntu-24.04")
+        jammy = dict(platform="linux-x86_64", runner="upstream", hosted="ubuntu-22.04")
+        for branch in ("main", "release", "topic"):
+            ref = "refs/heads/" + branch
+            self.assertEqual(runner(tests, ref, variables, repository="fork/pcbcraft", matrix=linux,
+                                    event="workflow_dispatch"),
+                             "ubuntu-24.04" if branch == "topic" else "pcbcraft-linux")
+            self.assertEqual(runner(tests, ref, variables, repository="fork/pcbcraft", matrix=linux,
+                                    event="pull_request"), "ubuntu-24.04")
+        for repo, expected in (("fork/pcbcraft", "pcbcraft-linux-packages"), ("tangency-labs/pcbcraft", "upstream")):
+            self.assertEqual(runner(package, "refs/heads/main", variables, repository=repo, matrix=jammy,
+                                    linux_runner="pcbcraft-linux-packages"), expected)
+        for filename, job in (("nightly.yml", "nightly-packages"), ("release.yml", "packages")):
+            self.assertIn("vars.CI_RUNNER_LINUX_PACKAGE", jobs(WORKFLOW.with_name(filename))[job])
+        for block in (tests, package):
+            self.assertIn("CARGO_TARGET_DIR=$HOME/pcbcraft-target", block)
+        self.assertIn("ubuntu:22.04", package)
+        self.assertNotIn('"target/release/$program"', package)
+
+    def test_mac_parallelism_controls(self):
+        ci = jobs(WORKFLOW)["macos-tests"]
+        release = jobs(WORKFLOW.with_name("release.yml"))["tests"]
+        package = jobs(WORKFLOW.with_name("desktop-preview.yml"))["package"]
+        for block in (ci, release):
+            self.assertIn("vars.CI_BUILD_JOBS_MACOS", block)
+            self.assertIn("runner.environment == 'self-hosted' && vars.CI_TEST_THREADS_MACOS || '2'", block)
+            self.assertIn('echo "RUST_TEST_THREADS=$MAC_TEST_THREADS" >> "$GITHUB_ENV"', block)
+        self.assertIn("matrix.platform == 'macos' && vars.CI_BUILD_JOBS_MACOS", release)
+        self.assertIn("runner.environment == 'self-hosted' && vars.CI_BUILD_JOBS_MACOS || '2'", package)
+        self.assertIn('--jobs "$MAC_BUILD_JOBS"', package)
 
     def test_published_browser_build_uses_blacksmith(self):
         block = jobs(WEB_BUILD)["build"]

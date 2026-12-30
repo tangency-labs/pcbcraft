@@ -36,6 +36,7 @@ routine feature verification.
 | --- | --- |
 | Geometry queries, connectivity, DRC or validated engine commands | `board_perf` with the [CPU collection and comparison commands](#record-native-evidence); the CPU example also has a [browser runner](#record-browser-evidence) |
 | Editor input, routing interaction, painting or live MCP edits | `board_perf_window` and browser `rendered.html`, with [rendered replay and comparison](#rendered-native-and-browser-replay) |
+| Number of STEP imports the browser 3D viewer runs at once | `tools/performance/step_imports.mjs` with the [browser STEP import limit](#browser-step-import-limit) procedure, on each machine class the decision is for |
 | Memory/allocation costs, including a new index or worker implementation | Add [process-resource collection](#extended-workloads-and-process-resources) to the affected workload; keep profiler timings separate |
 | Native idle/exposure behavior or the recorded Wayland stall | Use the [idle and presentation diagnostics](#idle-and-presentation-diagnostics) and preserve failed instances for investigation |
 | Harness correctness or ordinary CI verification | Run the short [harness verification](#harness-verification); it validates replay, failure paths and saved evidence without collecting full GPU baselines |
@@ -536,6 +537,7 @@ cargo clippy --locked -p pcbcraft-app --features performance-harness --all-targe
 cargo check --locked -p pcbcraft-app --features performance-harness --example board_perf_web --target wasm32-unknown-unknown
 python3 -B -m unittest discover -s scripts -p 'test*performance*.py'
 node --no-warnings --experimental-vm-modules --test scripts/test-performance-page.cjs scripts/test-rendered-performance-page.cjs
+node --test scripts/test_board_preview_worker.mjs scripts/test_step_imports.mjs
 ```
 
 Run the repository's ordinary required checks as well. CI smoke tests establish
@@ -1051,3 +1053,170 @@ They are initial regression checks, not estimates of hardware GPU performance
 or portable CI requirements. `reference_check.pass` requires both limits. The
 field `reference_check` is null when the machine label, adapter, device type,
 backend or driver information differs, or when debug assertions are enabled.
+
+### Browser STEP import limit
+
+The browser viewer imports missing STEP models in workers, two at a time. Each
+worker has its own WebAssembly memory, so a higher limit can finish sooner and
+still cost memory or smoothness. `tools/performance/step_imports.mjs` measures
+that trade-off in the packaged editor, in a real Chrome, for limits from 1 to 8.
+The shipped limit stays two: the script changes it only for its own page.
+
+A page sets the limit before the editor starts:
+
+```js
+globalThis.pcbcraftBoardProbe = {imports: 4, report: result => console.log(result)};
+```
+
+The same number sets how many models the board worker requests ahead and how
+many import workers it may run, so the workers are never starved. The viewer
+calls `report` once for each finished preview with the limit it used, the size
+of the packed snapshot it sent (zero when the worker reused its copy), the time
+spent packing it, the time to the bare board and to the populated board, the
+size and hash of the packed scene, whether placements were skipped at the
+triangle budget, and the import counts: mesh cache hits, imports run, the most
+running at once and those still running. Without the probe the viewer does
+none of this.
+
+When a preview stops without a populated board (the 60 second limit, or a
+worker that fails), the viewer calls the optional `failed` of the probe with
+the reason as text. What the pane shows does not change.
+
+Build the web package and the harness, then generate both boards once and keep
+their files. `distinct-3d-v1` is the populated eight-layer board with twelve
+parts, each bound to its own generated STEP model of 128 solids, so a first
+load has twelve different files to import. `populated-3d-v1` repeats two models
+over 1,500 placements.
+
+```sh
+(cd apps/pcbcraft-web && trunk build --release --locked)
+cargo build --locked --release -p pcbcraft-app --features performance-harness --example board_perf
+target/release/examples/board_perf generate distinct-3d-v1 "$(git rev-parse HEAD)" distinct-3d-v1.json
+target/release/examples/board_perf generate populated-3d-v1 "$(git rev-parse HEAD)" populated-3d-v1.json
+node tools/performance/step_imports.mjs --chrome /path/to/chrome --dist dist/web \
+  --board distinct=distinct-3d-v1.json --board repeated=populated-3d-v1.json \
+  --imports 2,4,8 --trials 5 --machine 'model, CPU, memory, GPU, OS, power' \
+  --out step-imports.json --markdown step-imports.md --screenshots step-imports-shots
+```
+
+The script needs Node 22 or later and no packages. It serves `dist/web` on a
+loopback port (only files whose real path is inside that folder), to any local
+client and whatever a file's permissions, so that folder must hold only the
+public build. The script refuses a `--board` artifact, `--out`, `--markdown` or
+`--screenshots` path inside it, by any name: it works out once where the file
+system puts each path (links followed, then `..`), checks that place and uses
+only that place. A report is checked as the entry it replaces, so a link at a
+report's name is replaced and never followed. `--out` and `--markdown` must be
+two different files. Neither may be an input of the run: a `--board` artifact,
+the `--clicks` file or the `--chrome` program, each as the name you give, every
+link on the way and the file they lead to. A `--chrome` name without a folder
+is looked up on `PATH` once, and that program is the one checked and started.
+The same holds for the names and links that lead to the `--dist` and
+`--screenshots` folders. Neither may be one of the pictures the run can write in the
+`--screenshots` folder (`<board>-limit<N>-cold.png`, `-layer-off.png`,
+`-warm.png` and `failed-<board>-limit<N>-trial<T>.png`), and no picture may be
+an input. Two names are one file here when they differ only in letter case or
+Unicode form, on every file system, or are the same entry on disk (a hard link). `..` after a name that is not a folder is refused. A path
+that cannot be examined stops the run before Chrome starts. It starts Chrome
+headless with an empty profile and drives the editor with real input events at
+1280 × 800. `--timeout-ms` (1000 to 2147483647) also bounds Chrome's startup, the DevTools connection and each
+DevTools command; on every way out,
+`SIGINT` and `SIGTERM` included, the script stops Chrome (with `SIGKILL` when it
+ignores `SIGTERM` for 5 s), closes the port and its open connections, and removes
+its temporary folder. If Chrome still runs 5 s after `SIGKILL`, the script prints a
+warning with its PID to stderr and does not record it in the report. The JSON
+and Markdown reports and the screenshots replace earlier files of the same name
+in one step: each is written to a new file beside its destination that only you
+can read, never through a file or link already there, and then renamed. A run
+that is stopped while it does this can leave that file, named like its
+destination with `.<16 hex digits>.partial` added. The script never removes
+such a file of another run, because it cannot tell a stopped run from a paused
+one: delete them yourself once no benchmark is writing to that folder. A report or screenshot is readable
+and writable by you alone, and so is a screenshot folder the script creates;
+change the mode after the run to share them. A
+replaced report keeps an owner bit the earlier file had taken away, so a
+read-only report stays read-only, and never group or other access. The script
+reads the earlier permissions once, before it writes: a change of mode made
+while it runs is not synchronized with the replacement and can be lost. Each `--board` needs its own name of letters,
+digits, `-` and `_`. While it runs,
+Chrome's DevTools port is open on loopback without authentication, as with any
+DevTools automation: run it on a machine whose local users you trust. Pass `--chrome-arg=...` for flags
+the machine needs, and record them: they are saved in the report. Every trial
+uses a new browser context, and the limits take turns inside each repetition
+so that drift in the machine's load reaches all of them.
+
+The checks of the paths are made once, before Chrome starts. They do not
+protect against another user who changes a folder or a link on the way to an
+output while the benchmark runs: such a change could send a later picture or
+report to another place, the served folder included. Use output folders, and
+folders above them, that only you can change.
+
+Each run uses its own empty profile folder and removes it. `--chrome-arg`
+cannot set `--user-data-dir`, in any spelling Chrome reads (one or two dashes,
+any letter case): the script refuses it before Chrome starts, so the arguments
+in the report are all that was passed besides that folder.
+
+| Phase | What the trial does |
+| --- | --- |
+| `cold` | Opens the board from the start page and chooses **3D render** with an empty mesh cache, dragging the view in circles until the board is populated |
+| `layer_off`, `layer_on` | Hides the top copper layer in the **Layers** card, then shows it again; the worker reuses its snapshot and meshes |
+| `warm` | Waits until IndexedDB holds a mesh for every model, reloads the page, opens the board again and chooses **3D render**; the meshes come from IndexedDB |
+
+For each phase the report keeps the probe's values and adds the intervals between
+animation frames during the build and Chrome's memory. `click_to_request_ms`,
+the time from the key press that opens the pane to the viewer's request, is
+measured for `cold` and `warm` only: `layer_off` and `layer_on` start with a
+click that is not timed, and report `null` there. Memory is the
+proportional set size of the browser and all its child processes, read from
+`/proc` every 100 ms from before the click or key press that starts the phase
+until its report arrives (readings that ended later are left out): the lowest value up to the page's request for the
+board (memory from the previous step is still being freed), the peak and the
+difference. A reading counts for the
+baseline only when it ended before that request. A reading is unknown, not a
+lower number, when a process of the browser gives no figure and is not confirmed
+gone or exited, or its parent cannot be read (a sandboxed Chrome can refuse
+it). Unknown readings
+are left out: the baseline and the peak come from the known readings only, so
+a peak can miss memory that an unknown reading would have shown. Each phase
+records `pss_samples` and `unknown_pss_samples`; trust its memory values only
+when the second is zero. A value is null when no known reading applies to it,
+and the difference is null when the baseline or the peak is. The summary
+shows n/a for a value only when no trial of that board, limit and phase has
+it.
+A reading lists the processes once and then reads each one, so it can miss a
+child that starts in between, and a child that starts and exits between two
+readings is never counted. A missed process makes that reading too low: the
+peak can be too low, and the difference can be too low or, when the baseline
+reading missed it, too high. The Markdown table says so below its rows.
+It is recorded on Linux only. The summary table gives the median and the range
+of each value; the raw trials stay in the JSON report.
+
+The run fails, with a sentence for each case, when two configurations of a
+board pack different scenes, a placement is skipped at the triangle budget, an
+import is still running when a preview completes, a cold load does not import
+every model, a warm load imports any, or the peak exceeds the limit. The number
+of models comes from the board's recipe (12 for `distinct-3d-v1`, 2 for the
+repeated-placement boards), not from the run; the report keeps the count the
+first cold load imported beside it. Timings from a failed run are not evidence.
+
+Read the results with these limits in mind:
+
+- Run the same Chrome build and the same board files on every machine you
+  compare, on real hardware of each class. CPU or network throttling in one
+  machine does not stand in for another machine.
+- Animation-frame intervals show how busy the page's main thread and renderer
+  are. They are not presentation times. Without a hardware GPU Chrome draws
+  with a software rasterizer, and the intervals mostly measure that.
+- The click positions belong to the editor's layout at this size. After a
+  layout change, pass the new ones with `--clicks FILE.json` (the script's
+  `CLICKS` constant names them). A step without effect stops the run and saves
+  a screenshot.
+- Process memory includes the browser itself. Compare the difference a phase
+  adds between limits, on the same machine.
+- The viewer stops a preview after 60 seconds. A machine that cannot build
+  `populated-3d-v1` in that time keeps the board without components, and the
+  pane shows no message. The viewer tells the probe why it stopped, and the run
+  stops at once with that reason (`the viewer stopped the preview: Board preview
+  timed out.`) and a screenshot of the bare board. Record that as the result, and measure repeated
+  placements there with `populated-3d-small-v1` (16 placements of the same two
+  models).

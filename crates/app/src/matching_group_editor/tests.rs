@@ -657,3 +657,37 @@ fn a_reopened_window_starts_scrolled_to_the_top() {
         assert!(painted(h, &format!("{scope}:{control}")), "{control} is in view after reopening");
     }
 }
+
+/// Typing one character at a time keeps the focus in the name and tolerance fields and leaves them
+/// where they are, although the line that says what is still missing changes with each of them:
+/// it goes when the tolerance gets a digit and returns when the digit is deleted.
+#[test]
+fn typing_keeps_the_field_focused_while_the_message_changes() {
+    let mut fixture = fixture();
+    let h = &mut fixture.h;
+    let scope = open(h);
+    click(h, &format!("{scope}:add_net"));
+    let net = window(h).pages.as_ref().unwrap().positive[0].0;
+    click(h, &format!("{scope}:add_net:{net}"));
+    for (field, text) in [("name", "RX"), ("tolerance", "0.5 mm")] {
+        let handle = format!("{scope}:{field}");
+        click(h, &handle);
+        let (focused, place) = (h.ctx.memory(|memory| memory.focused()), rect(h, &handle));
+        assert!(focused.is_some());
+        let same = |h: &mut Harness<'_, PcbApp>, after: &str| {
+            assert_eq!(h.ctx.memory(|memory| memory.focused()), focused, "{field} lost the focus after {after}");
+            assert_eq!(rect(h, &handle), place, "{field} moved after {after}");
+        };
+        for character in text.chars() {
+            interact(h, "ui.text", json!({"window": 0, "text": character.to_string()}));
+            same(h, &format!("{character:?}"));
+        }
+        for _ in text.chars() {
+            interact(h, "ui.key", json!({"window": 0, "key": "Backspace"}));
+            same(h, "Backspace");
+        }
+        interact(h, "ui.text", json!({"window": 0, "text": text}));
+    }
+    let draft = &window(h).draft;
+    assert_eq!((draft.name.as_str(), draft.tolerance.text.as_str()), ("RX", "0.5 mm"));
+}
