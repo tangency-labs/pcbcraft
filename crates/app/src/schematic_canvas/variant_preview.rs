@@ -1,11 +1,18 @@
 //! A read-only overlay in screen coordinates. No canvas hit targets or project edits.
 use super::{Camera, Project};
 use egui::{Align2, FontId, Rect, Ui};
+use pcbcraft_engine::board::assembly::variants::Variant;
+
+/// The previewed variant with this ID. None for Base (empty ID) and for a variant that no longer
+/// exists, which both show Base.
+pub(super) fn variant<'p>(project: &'p Project, id: &str) -> Option<&'p Variant> {
+    project.assembly_variants().iter().find(|variant| variant.id.to_string() == id)
+}
 
 /// Base (empty ID) and unknown builds paint nothing. Otherwise label the preview even
 /// without focus and mark each not-fitted or substituted unit without editing the project.
 pub(crate) fn paint(ui: &Ui, rect: Rect, uncovered: Rect, project: &Project, camera: &Camera, id: &str) {
-    let Some(variant) = project.assembly_variants().iter().find(|variant| variant.id.to_string() == id) else { return };
+    let Some(variant) = variant(project, id) else { return };
     let painter = ui.painter_at(rect);
     let colors = ui.visuals().selection;
     let badge = |at, anchor: Align2, text: String, width: f32| {

@@ -334,9 +334,10 @@ impl Session {
     }
 
     /// Answer `pcb.plan_route` without changing revision, history or saved bytes. An omitted
-    /// width uses the head contact's net-class preference or the board's preferred width; an
-    /// explicit width must satisfy board and applicable class minimums. A given `expected_revision` that
-    /// is not current gives a stale outcome instead of a plan. The default mode is walkaround;
+    /// width uses the net-class preference of the head contact, else that of the pickup recorded by
+    /// the first fixed segment, else the board's preferred width; an explicit width must satisfy
+    /// board and applicable class minimums. A given `expected_revision` that is not current gives a
+    /// stale outcome instead of a plan, before the class rules are applied to the width. The default mode is walkaround;
     /// the default budget is 4,096 for walkaround or 65,536 for shove. Same-net merging is off
     /// by default. The first fixed segment in gesture order supplies the original pickup. A
     /// `trace` of pointer samples between `from` and `to` plans in trace mode instead.
@@ -357,6 +358,9 @@ impl Session {
         let via_moves = params.get("via_moves").map(super::track::replacements::via_moves).transpose()?.unwrap_or_default();
         let origin = fixed.iter().find_map(FixedCopper::origin);
         let trace: Option<Vec<Point>> = params.get("trace").map(|_| field(params, "trace")).transpose()?;
+        // An old revision answers stale before any displaced validation or current class rule can
+        // refuse its inputs, so the caller learns to restart. The reply then echoes the given
+        // width or the board default.
         let stale = params.get("expected_revision").is_some_and(|revision| revision.as_u64() != Some(self.revision()));
         let (width_nm, plan) = if stale {
             (
@@ -378,8 +382,7 @@ impl Session {
             )
         } else {
             validate_displaced_view(view, &replacements, &via_moves)?;
-            let width_nm = match view.route_rules_at_displaced(head, Some(layer), &replacements, &via_moves)?.filter(|policy| policy.has_dimensions())
-            {
+            let width_nm = match route_width_policy(view, head, layer, origin, &replacements, &via_moves)? {
                 Some(policy) => policy.track_width(explicit_width)?,
                 None => explicit_width.unwrap_or(view.effective_rules().values.preferred_track_width_nm),
             };
@@ -420,6 +423,30 @@ impl Session {
             result["route_plan"]["start_blocker"] = json!(blocker);
         }
         Ok(result)
+    }
+}
+
+/// The class rules a planned route takes its width from: those of the copper under the route
+/// head, or, when the head is in free space without dimensioned rules, those under the
+/// gesture's pickup that its first fixed segment records, after applying any validated prior
+/// displacements. A route continued after a fixed segment or via therefore keeps its net class
+/// width (#1958). `None` means board defaults.
+fn route_width_policy(
+    view: super::view::BoardView<'_>,
+    head: Point,
+    layer: Uuid,
+    origin: Option<(Point, Uuid)>,
+    replacements: &[super::track::replacements::Replacement],
+    via_moves: &[ViaMove],
+) -> Result<Option<super::class_rules::Applied>, CommandError> {
+    if let Some(policy) = view.route_rules_at_displaced(head, Some(layer), replacements, via_moves)?.filter(|policy| policy.has_dimensions()) {
+        return Ok(Some(policy));
+    }
+    match origin {
+        Some((pickup, pickup_layer)) => {
+            Ok(view.route_rules_at_displaced(pickup, Some(pickup_layer), replacements, via_moves)?.filter(|policy| policy.has_dimensions()))
+        }
+        None => Ok(None),
     }
 }
 

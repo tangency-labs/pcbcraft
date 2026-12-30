@@ -127,6 +127,8 @@ launchers; inside an editor it holds document operations.
 The browser tree selects definition metadata or a stable primitive ID.
 Compact and expanded properties share one revision-bound draft, including invalid
 typed lengths; Apply commits once, and Reset discards only those field edits.
+Closing the expanded form without Apply (Close, Escape or a click outside) also
+discards them, so no unapplied field is left holding the canvas.
 
 A symbol's **Definition** properties group its default fields under their names:
 **Reference**, **Value** and then each optional field. Every group holds that

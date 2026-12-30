@@ -157,6 +157,20 @@ pub fn region(ui: &Ui, name: impl Into<String>, rect: Rect, enabled: bool) {
     layer_region(ui.ctx(), ui.layer_id(), name, rect, enabled && ui.is_enabled());
 }
 
+/// Draw a toolkit table's resizable header row and publish the dividers it drew as live targets
+/// named `dialog:column_divider:{id}:{index}`. The toolkit records them only in its own registry,
+/// which the live handle list does not read. `id` is the table's id and `widths` the key its
+/// dragged widths are stored under.
+pub(crate) fn resizable_headers(ui: &mut Ui, table: &solidcraft_ui_kit::Table<'_>, id: &str, widths: egui::Id) {
+    let prefix = format!("dialog:column_divider:{id}:");
+    // Another table with the same id may have drawn earlier in this pass.
+    let earlier = solidcraft_ui_registry::rects(&prefix).len();
+    table.headers_resizable(ui, widths, |_, _| false);
+    for (name, rect) in solidcraft_ui_registry::rects(&prefix).into_iter().skip(earlier) {
+        region(ui, name, rect, true);
+    }
+}
+
 /// Publish a clipped region from a shared popup whose layout is owned by the toolkit.
 pub(crate) fn layer_region(ctx: &Context, layer: LayerId, name: impl Into<String>, rect: Rect, enabled: bool) {
     if !rect.is_positive() {

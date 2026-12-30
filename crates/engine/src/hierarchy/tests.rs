@@ -321,4 +321,5 @@ fn hierarchy_and_physical_footprints_round_trip_together() {
 }
 
 mod net_joins;
+mod orientation;
 mod sheet_pins;
