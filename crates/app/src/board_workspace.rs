@@ -821,7 +821,7 @@ impl PcbApp {
             .session
             .project()
             .and_then(|p| self.views.active.board.target.and_then(|t| p.board_view(t)))
-            .is_some_and(|b| crate::board_drawing::outline_active(b, self.views.active.board.active_layer.as_deref()));
+            .is_some_and(|b| crate::board_drawing::curve_active(b, self.views.active.board.active_layer.as_deref()));
         let outline = [
             RibbonTool {
                 icon: ToolIcon::Line,
@@ -844,7 +844,7 @@ impl PcbApp {
             RibbonTool {
                 icon: ToolIcon::Circle,
                 label: "Circle",
-                description: "Draw circle on Board Outline",
+                description: "Draw circle on active layer",
                 shortcut: "",
                 enabled: enabled && can_draw && can_curve && !editing,
                 active: self.views.active.board.drawing.tool == Some(crate::board_drawing::Tool::Circle),
@@ -1071,12 +1071,7 @@ impl PcbApp {
             menu_check: None,
         }];
         if workspace::ribbon_group(ui, "Cross-probe", &reveal).is_some() {
-            let id = self.views.active.id();
-            // A received pin without exact lands reveals nothing; say why instead of moving.
-            if let Some(status) = crate::inspection_selection::counterpart_status(&self.session, self.views.probe_inspection(id, &self.session)) {
-                self.message = Some(status);
-            }
-            self.views.reveal_highlight(id, &self.session, self.preferences.selection_follow);
+            self.reveal_counterpart(self.views.active.id());
         }
         workspace::ribbon_separator(ui);
         let reports = [
@@ -1852,14 +1847,16 @@ impl PcbApp {
                 && let Some(target) = self.views.active.board.target
             {
                 edit.params["board"] = serde_json::json!(target.board);
-                // Select the new primitive so its dimension is immediately available.
+                // Select a new outline line, or a circle or arc on any layer, so its dimension
+                // is immediately available.
                 let primitive = edit.id == pcbcraft_engine::ADD_DRAWING
                     && edit.params["points"].as_array().is_some_and(|p| p.len() == 2)
-                    && self
-                        .session
-                        .project()
-                        .and_then(|p| p.board_view(target))
-                        .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str()));
+                    && (edit.params["arcs"].is_array()
+                        || self
+                            .session
+                            .project()
+                            .and_then(|p| p.board_view(target))
+                            .is_some_and(|b| crate::board_drawing::outline_active(b, edit.params["layer"].as_str())));
                 let existing = primitive.then(|| {
                     self.session
                         .project()

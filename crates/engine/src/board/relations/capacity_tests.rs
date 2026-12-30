@@ -106,7 +106,7 @@ fn a_f1_board_size_fit_overflow_inactive_and_native_control() {
         let args = |text: String| json!({"footprint":ids[2],"appearance":{"text":text}});
         let big = args("z".repeat(128));
         let err = unchanged(&mut s, |s| run(s, crate::SET_FOOTPRINT_REFERENCE_TEXT, big.clone()));
-        assert!(err.to_string().contains(&format!("{} MiB limit", MAX_DOCUMENT_BYTES >> 20)), "{err}");
+        assert!(crate::limits::reports_document_overflow(&err.to_string()), "{err}");
         assert_eq!(bytes(&s), before);
         run(&mut s, crate::SET_FOOTPRINT_REFERENCE_TEXT, args("a".repeat(40))).unwrap();
         let saved = bytes(&s);
@@ -183,7 +183,7 @@ fn a_final_bytes_copper_latch_fit_and_overflow() {
     let observer: Arc<super::tests::Observe> = Arc::default();
     s.observe_edits(Some(observer.clone()));
     let error = unchanged(&mut s, |s| run(s, PREVIEW, intent.clone()));
-    assert!(error.to_string().contains("size limit"), "{error}");
+    assert!(crate::limits::reports_document_overflow(&error.to_string()), "{error}");
     assert!(s.update_plan.is_none() && observer.0.lock().unwrap().is_empty());
     assert_eq!(bytes(&s), before);
     s.open_snapshot(fit);

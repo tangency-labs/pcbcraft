@@ -234,9 +234,8 @@ impl RoutingProposal {
         if !self.copper_layers.contains(&track.layer) {
             return Err(CommandError::InvalidParams("proposed track layer is not a copper layer in the captured board setup".into()));
         }
-        if self.existing_tracks + self.tracks.len() >= track::MAX_TRACKS {
-            return Err(CommandError::InvalidParams(format!("a board can hold at most {} track segments", track::MAX_TRACKS)));
-        }
+        crate::limits::check("tracks", track::MAX_TRACKS, self.existing_tracks.saturating_add(self.tracks.len()).saturating_add(1))
+            .map_err(CommandError::InvalidParams)?;
         if intended_from.is_some_and(|index| index >= self.source_nets.len()) {
             return Err(CommandError::NotFound("unknown source copper object".into()));
         }
@@ -255,9 +254,8 @@ impl RoutingProposal {
         if self.copper_layers.len() < 2 {
             return Err(CommandError::InvalidParams("proposed via requires at least two copper layers".into()));
         }
-        if self.existing_vias + self.vias.len() >= track::MAX_VIAS {
-            return Err(CommandError::InvalidParams(format!("a board can hold at most {} vias", track::MAX_VIAS)));
-        }
+        crate::limits::check("vias", track::MAX_VIAS, self.existing_vias.saturating_add(self.vias.len()).saturating_add(1))
+            .map_err(CommandError::InvalidParams)?;
         if intended_from.is_some_and(|index| index >= self.source_nets.len()) {
             return Err(CommandError::NotFound("unknown source copper object".into()));
         }

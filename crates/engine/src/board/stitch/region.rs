@@ -598,9 +598,8 @@ async fn prepare(project: Arc<Project>, target: BoardTarget, params: &Value, can
     let sites = overlap_sites(&zone_fills, pitch_nm, diameter_nm, &canceled).await?;
     let occupied: BTreeSet<_> = project.board.vias.iter().map(|via| (via.at.x_nm, via.at.y_nm)).collect();
     let free: Vec<_> = sites.iter().copied().filter(|at| !occupied.contains(&(at.x_nm, at.y_nm))).collect();
-    if project.board.vias.len() + free.len() > super::super::track::MAX_VIAS {
-        return Err(CommandError::CapExceeded(format!("a board can hold at most {} vias", super::super::track::MAX_VIAS)));
-    }
+    crate::limits::check("vias", super::super::track::MAX_VIAS, project.board.vias.len().saturating_add(free.len()))
+        .map_err(CommandError::CapExceeded)?;
 
     let mut placed = BTreeMap::new();
     for at in free {

@@ -38,6 +38,265 @@ fn side_of(grid: Grid) -> Result<Side, String> {
     Side::new(grid, contents)
 }
 
+/// A legacy attachment and a literal custom header can share the new marker's spelling
+/// after normalization. Keep both columns and their matching pools distinct.
+#[test]
+fn legacy_attachment_beside_custom_attachment_header() {
+    for reference in ["Reference", "References"] {
+        let old = format!(
+            "{reference},Value,Datasheet,Description,BOM Only,BOM Only (attachment),Quantity\nJ1,Connector,,,,Stock,1\nJ1,M3 screw,,,Yes,,4\n"
+        );
+        let new = format!(
+            "{reference},Value,BOM Only (attachment),Datasheet,Description,BOM Only (attachment) (custom field),Quantity\nJ1,Connector,,,,Stock,1\nJ1,M3 screw,Yes,,,,4\n"
+        );
+        let before = side_of(read(&old).unwrap()).unwrap();
+        assert!(!before.parts[0].bom_only);
+        assert!(before.parts[1].bom_only);
+        assert_eq!(before.parts[1].quantity, 4);
+        let after = side_of(read(&new).unwrap()).unwrap();
+        assert!(compare(before, after).unwrap().changes.is_empty());
+
+        for name in ["BOM Only (attachment)", "BOM Only (attachment) (custom field)"] {
+            let custom = format!("{reference},Value,Datasheet,Description,{name},Quantity\nJ1,Connector,,,Yes,1\n");
+            let plain = format!("{reference},Value,Datasheet,Description,Quantity\nJ1,Connector,,,1\n");
+            let before = side_of(read(&custom).unwrap()).unwrap();
+            assert!(!before.parts[0].bom_only);
+            let diff = compare(before, side_of(read(&plain).unwrap()).unwrap()).unwrap();
+            let changes = diff.reply().1;
+            assert_eq!(changes.as_array().unwrap().len(), 1);
+            assert_eq!(changes[0]["kind"], "changed");
+            assert_eq!(changes[0]["fields"], json!([{"column":name,"before":"Yes","after":""}]));
+        }
+    }
+}
+
+/// Legacy grouped exports decode individual designators (including escaped single owners)
+/// when detecting repeated owners, while unrelated custom `BOM Only = Yes` rows stay ordinary.
+#[test]
+fn legacy_grouped_overlapping_owners_preserve_attachment_role() {
+    let old = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,J2\",Connector,,,,2\nJ1,M3 screw,,,Yes,1\n";
+    let new = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,J2\",Connector,,,,2\nJ1,M3 screw,Yes,,,1\n";
+    let before = side_of(read(old).unwrap()).unwrap();
+    assert_eq!(before.parts.len(), 3);
+    assert!(!before.parts[0].bom_only && !before.parts[1].bom_only);
+    assert!(before.parts[2].bom_only && before.parts[2].reference == "J1" && before.parts[2].quantity == 1);
+    let after = side_of(read(new).unwrap()).unwrap();
+    assert!(compare(before, after).unwrap().changes.is_empty());
+
+    // Reverse overlap (distinct schematic rows, shared attachment row) and escaped comma designator.
+    let old_reverse = "References,Value,Datasheet,Description,BOM Only,Quantity\nJ1,Conn A,,,,1\nJ2,Conn B,,,,1\n\"J1,J2\",M3 screw,,,Yes,2\n";
+    let new_reverse =
+        "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\nJ1,Conn A,,,,1\nJ2,Conn B,,,,1\n\"J1,J2\",M3 screw,Yes,,,2\n";
+    assert!(compare(side_of(read(old_reverse).unwrap()).unwrap(), side_of(read(new_reverse).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    // Unambiguous legacy escaped single-owner rows (quantity exceeds ordinary designator count)
+    // still decode as attachments, while explicit `BOM Only (attachment)` handles quantity 1.
+    let old_escaped = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,,,Yes,4\n";
+    let new_escaped = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,4\n";
+    let before_escaped = side_of(read(old_escaped).unwrap()).unwrap();
+    assert!(!before_escaped.parts[0].bom_only && before_escaped.parts[1].bom_only);
+    assert_eq!(before_escaped.parts[1].reference, "J1,A");
+    assert_eq!(before_escaped.parts[1].quantity, 4);
+    assert!(compare(before_escaped, side_of(read(new_escaped).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    // A grouped escaped single owner with multiple commas can also have quantity > 1 below the
+    // ordinary comma-split token count (e.g. 2 screws on `J1,A,B`, which splits into 3 tokens).
+    let old_escaped_below = "References,Value,Datasheet,Description,BOM Only,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,,,Yes,2\n";
+    let new_escaped_below =
+        "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A,B\",Conn,,,,1\n\"\\J1,A,B\",Screw,Yes,,,2\n";
+    let before_escaped_below = side_of(read(old_escaped_below).unwrap()).unwrap();
+    assert_eq!(before_escaped_below.parts.len(), 2);
+    assert!(!before_escaped_below.parts[0].bom_only && before_escaped_below.parts[1].bom_only);
+    assert_eq!(before_escaped_below.parts[1].reference, "J1,A,B");
+    assert_eq!(before_escaped_below.parts[1].quantity, 2);
+    assert!(compare(before_escaped_below, side_of(read(new_escaped_below).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    let explicit_escaped_one =
+        "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\"J1,A\",Conn,,,,1\n\"\\J1,A\",M3 screw,Yes,,,1\n";
+    let explicit_side = side_of(read(explicit_escaped_one).unwrap()).unwrap();
+    assert!(!explicit_side.parts[0].bom_only && explicit_side.parts[1].bom_only);
+    assert_eq!(explicit_side.parts[1].reference, "J1,A");
+    assert_eq!(explicit_side.parts[1].quantity, 1);
+
+    let old_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,,,Yes,2\n";
+    let new_backslash = "References,Value,BOM Only (attachment),Datasheet,Description,Quantity\n\\J1,Conn,,,,1\n\\\\J1,M3 screw,Yes,,,2\n";
+    let before_backslash = side_of(read(old_backslash).unwrap()).unwrap();
+    assert!(!before_backslash.parts[0].bom_only && before_backslash.parts[1].bom_only);
+    assert_eq!(before_backslash.parts[1].reference, "\\J1");
+    assert_eq!(before_backslash.parts[1].quantity, 2);
+    assert!(compare(before_backslash, side_of(read(new_backslash).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    // Unrelated custom `BOM Only = Yes` rows stay ordinary metadata.
+    let custom = concat!(
+        "References,Value,Datasheet,Description,BOM Only,Quantity\n",
+        "\"J1,J2\",Connector,,,,2\n",
+        "J3,Bracket,,,Yes,1\n",
+        "\"J4,J5\",Washer,,,Yes,2\n",
+        "\"J6,A\",Spacer,,,Yes,1\n",
+    );
+    let plain = concat!(
+        "References,Value,Datasheet,Description,Quantity\n",
+        "\"J1,J2\",Connector,,,2\n",
+        "J3,Bracket,,,1\n",
+        "\"J4,J5\",Washer,,,2\n",
+        "\"J6,A\",Spacer,,,1\n",
+    );
+    let before_custom = side_of(read(custom).unwrap()).unwrap();
+    assert!(before_custom.parts.iter().all(|part| !part.bom_only));
+    let diff = compare(before_custom, side_of(read(plain).unwrap()).unwrap()).unwrap();
+    let changes = diff.reply().1;
+    let list = changes.as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    for change in list {
+        assert_eq!(change["kind"], "changed");
+        assert_eq!(change["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+    }
+}
+
+/// A literal reference can look exactly like another component's escaped attachment owner.
+#[test]
+fn custom_marker_with_literal_comma_and_backslash_references() {
+    const CUSTOM: &str = "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11";
+    for packaged in [true, false] {
+        let Schematic { mut s, parts: [r1, r2, r3] } = schematic();
+        let target = if packaged { r1 } else { r3 };
+        apply(
+            &mut s,
+            crate::part_instances::SET_FIELDS,
+            json!({"edits":[
+                {"component":r2,"reference":"J1,A"},
+                {"component":target,"reference":"\\J1,A","value":"Bracket","fields":{CUSTOM:{"name":"BOM Only","value":"Yes"}}}
+            ]}),
+        );
+        let export = saved(&mut s, "csv", true);
+        assert!(export.contains("BOM Only (attachment),Datasheet"), "{export}");
+        assert_eq!(changes(&mut s, json!({"before_bom":export}))["same"], json!(true));
+        apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":target,"fields":{CUSTOM:null}}]}));
+        let diff = changes(&mut s, json!({"before_bom":export}));
+        assert_eq!(diff["changes"].as_array().unwrap().len(), 1, "{diff}");
+        assert_eq!(diff["changes"][0]["before"]["references"], json!(["\\J1,A"]));
+        assert_eq!(diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+    }
+    for footprint in ["0402", ""] {
+        let legacy = format!(
+            "References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n\"J1,A\",Conn,,,,,1\n\"\\J1,A\",Bracket,{footprint},,,Yes,1\n"
+        );
+        let side = side_of(read(&legacy).unwrap()).unwrap();
+        assert!(side.parts.iter().all(|part| !part.bom_only));
+        assert_eq!(side.parts[1].reference, "\\J1,A");
+        assert!(compare(side, side_of(read(&legacy).unwrap()).unwrap()).unwrap().changes.is_empty());
+    }
+    let legacy_backslash =
+        concat!("References,Value,Footprint,Datasheet,Description,BOM Only,Quantity\n", "\\J1,Conn,,,,,1\n", "\\\\J1,Bracket,,,,Yes,1\n",);
+    let backslash_side = side_of(read(legacy_backslash).unwrap()).unwrap();
+    assert!(backslash_side.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(backslash_side.parts[1].reference, "\\\\J1");
+    assert!(compare(backslash_side, side_of(read(legacy_backslash).unwrap()).unwrap()).unwrap().changes.is_empty());
+
+    // An unchanged unpackaged project compared against a legacy plain `BOM Only` CSV with
+    // distinct literal references `J1,A` and `\J1,A` reports no changes.
+    let mut s = Session::default();
+    s.apply("project.new", &json!({"name":"LiteralRefs"})).unwrap();
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":0,"y_nm":0}));
+    apply(&mut s, PLACE_RESISTOR, json!({"x_nm":10_000_000,"y_nm":0}));
+    let [c1, c2] = [component_of(&s, &s.project().unwrap().symbols()[0].id()), component_of(&s, &s.project().unwrap().symbols()[1].id())];
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[
+            {"component":c1,"reference":"J1,A","value":"Conn"},
+            {"component":c2,"reference":"\\J1,A","value":"Bracket","fields":{CUSTOM:{"name":"BOM Only","value":"Yes"}}}
+        ]}),
+    );
+    let legacy_unpackaged = concat!(
+        "References,Value,Footprint,Manufacturer,MPN,Datasheet,Description,BOM Only,Quantity\n",
+        "\"J1,A\",Conn,,,,,,,1\n",
+        "\"\\J1,A\",Bracket,,,,,,Yes,1\n",
+    );
+    assert_eq!(changes(&mut s, json!({"before_bom":legacy_unpackaged}))["same"], json!(true));
+}
+
+/// Ordinary grouped custom `BOM Only = Yes` rows whose designators start with a literal
+/// backslash (such as `\J1` beside `J1`, or grouped `"\J1,\J2"` with quantity 2) stay in the
+/// ordinary matching pool on both unchanged and field-removal comparisons.
+#[test]
+fn legacy_literal_backslash_custom_rows_stay_ordinary() {
+    let side = |text| side_of(read(text).unwrap()).unwrap();
+    let lone_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\nJ1,Conn,,,,1\n\\J1,Bracket,,,Yes,1\n";
+    let lone_plain = "References,Value,Datasheet,Description,Quantity\nJ1,Conn,,,1\n\\J1,Bracket,,,1\n";
+    let lone_before = side(lone_backslash);
+    assert_eq!(lone_before.parts.len(), 2);
+    assert!(lone_before.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(lone_before.parts[1].reference, "\\J1");
+    assert!(compare(lone_before, side(lone_backslash)).unwrap().changes.is_empty());
+    let lone_removed = compare(side(lone_backslash), side(lone_plain)).unwrap().reply().1;
+    let lone_list = lone_removed.as_array().unwrap();
+    assert_eq!(lone_list.len(), 1);
+    assert_eq!(lone_list[0]["kind"], "changed");
+    assert_eq!(lone_list[0]["before"]["references"], json!(["\\J1"]));
+    assert_eq!(lone_list[0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+
+    let grouped_backslash = "References,Value,Datasheet,Description,BOM Only,Quantity\nJ1,Conn,,,,1\n\"\\J1,\\J2\",Bracket,,,Yes,2\n";
+    let grouped_plain = "References,Value,Datasheet,Description,Quantity\nJ1,Conn,,,1\n\"\\J1,\\J2\",Bracket,,,2\n";
+    let grouped_before = side(grouped_backslash);
+    assert_eq!(grouped_before.parts.len(), 3);
+    assert!(grouped_before.parts.iter().all(|part| !part.bom_only));
+    assert_eq!(grouped_before.parts[1].reference, "\\J1");
+    assert_eq!(grouped_before.parts[2].reference, "\\J2");
+    assert!(compare(grouped_before, side(grouped_backslash)).unwrap().changes.is_empty());
+    let grouped_removed = compare(side(grouped_backslash), side(grouped_plain)).unwrap().reply().1;
+    let grouped_list = grouped_removed.as_array().unwrap();
+    assert_eq!(grouped_list.len(), 1);
+    assert_eq!(grouped_list[0]["kind"], "changed");
+    assert_eq!(grouped_list[0]["before"]["references"], json!(["\\J1", "\\J2"]));
+    assert_eq!(grouped_list[0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+
+    // End-to-end project exports for both cases stay unchanged before field removal and report
+    // only a custom-field change after removing the `BOM Only` custom field.
+    const CUSTOM: &str = "6f9a2a3c-0c6b-4a55-9d2e-2b1d7f0c1a11";
+    let field = json!({"name":"BOM Only","value":"Yes"});
+    let Schematic { mut s, parts: [r1, r2, r3] } = schematic();
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[
+            {"component":r1,"reference":"\\J1","value":"Bracket","fields":{CUSTOM:field}},
+            {"component":r2,"reference":"\\J2","value":"Washer"},
+            {"component":r3,"reference":"J1","value":"Conn"}
+        ]}),
+    );
+    let lone_export = saved(&mut s, "csv", true);
+    assert_eq!(changes(&mut s, json!({"before_bom":lone_export}))["same"], json!(true));
+    apply(&mut s, crate::part_instances::SET_FIELDS, json!({"edits":[{"component":r1,"fields":{CUSTOM:null}}]}));
+    let lone_diff = changes(&mut s, json!({"before_bom":lone_export}));
+    assert_eq!(lone_diff["counts"]["changed"], json!(1), "{lone_diff}");
+    assert_eq!(lone_diff["changes"].as_array().unwrap().len(), 1, "{lone_diff}");
+    assert_eq!(lone_diff["changes"][0]["before"]["references"], json!(["\\J1"]));
+    assert_eq!(lone_diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[
+            {"component":r1,"value":"Bracket","fields":{CUSTOM:field}},
+            {"component":r2,"value":"Bracket","fields":{CUSTOM:field}}
+        ]}),
+    );
+    let grouped_export = saved(&mut s, "csv", true);
+    assert!(grouped_export.contains("\"\\J1,\\J2\""), "{grouped_export}");
+    assert_eq!(changes(&mut s, json!({"before_bom":grouped_export}))["same"], json!(true));
+    apply(
+        &mut s,
+        crate::part_instances::SET_FIELDS,
+        json!({"edits":[{"component":r1,"fields":{CUSTOM:null}},{"component":r2,"fields":{CUSTOM:null}}]}),
+    );
+    let grouped_diff = changes(&mut s, json!({"before_bom":grouped_export}));
+    assert_eq!(grouped_diff["counts"]["changed"], json!(1), "{grouped_diff}");
+    assert_eq!(grouped_diff["changes"].as_array().unwrap().len(), 1, "{grouped_diff}");
+    assert_eq!(grouped_diff["changes"][0]["before"]["references"], json!(["\\J1", "\\J2"]));
+    assert_eq!(grouped_diff["changes"][0]["fields"], json!([{"column":"BOM Only","before":"Yes","after":""}]));
+}
+
 /// Two per-part CSV texts compared without a project.
 fn texts(before: &str, after: &str) -> Vec<(String, String, String)> {
     let side = |text| side_of(read(text).unwrap()).unwrap();
@@ -356,9 +615,16 @@ fn a_tolerance_field_is_told_from_the_tolerance_column() {
 /// A grouped file keeps a designator with a comma apart, so the file can be compared again.
 #[test]
 fn a_grouped_file_with_a_comma_in_a_designator_reads_back() {
-    let Schematic { mut s, .. } = schematic();
+    let Schematic { mut s, parts } = schematic();
     let symbol = s.project().unwrap().symbols()[0].id();
     apply(&mut s, crate::SET_SYMBOL_FIELDS, json!({"symbol":symbol,"reference":"R1,A"}));
+    let edits = parts.map(|component| json!({"component":component,"bom_parts":[{"value":"M3 screw","quantity":4}]}));
+    s.execute(crate::part_instances::SET_FIELDS, &json!({"expected_revision":s.revision(),"edits":edits})).unwrap();
+    let view = s.bom_view(&json!({"grouped":true})).unwrap();
+    assert_eq!(view.categories.len(), 1);
+    assert_eq!(view.categories[0].category, "R");
+    assert_eq!(view.categories[0].quantity, 15);
+    assert!(view.rows.iter().any(|row| row[0] == "R2,R3" && row[1] == "M3 screw" && row.last().unwrap() == "8"));
     let grouped = saved(&mut s, "csv", true);
     assert!(grouped.contains("\r\n\"R1,A\","), "{grouped}");
     assert_eq!(brief(&changes(&mut s, json!({"before_bom":grouped}))), own(&[]));
@@ -402,7 +668,7 @@ fn a_file_that_expands_too_far_is_refused() {
     assert_eq!(side_of(read(&format!("References,Value,Quantity\n\"{many}\",1k,20000\n")).unwrap()).unwrap().parts.len(), 20_000);
     let side = |header: &str, rows: usize| Side {
         columns: vec![Column { name: header.into(), custom: false }],
-        parts: vec![Part { reference: "R1".into(), component: String::new(), cells: vec![String::new()] }; rows],
+        parts: vec![Part { reference: "R1".into(), component: String::new(), quantity: 1, bom_only: false, cells: vec![String::new()] }; rows],
     };
     let wide = Side { columns: (0..200_000).map(|index| Column { name: format!("c{index}"), custom: true }).collect(), parts: Vec::new() };
     assert_eq!(compare(wide, side("Value", 1_000)).unwrap_err(), TOO_LARGE);

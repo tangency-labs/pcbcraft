@@ -274,7 +274,7 @@ impl Project {
 }
 
 /// Authored schematic geometry takes a sheet target; portable text preparation is independent
-/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, sheet lifecycle
+/// of any project/sheet. Logical no-connect intent, ERC, the symbol overlap check, text replacement, unit swaps, sheet lifecycle
 /// and board setup remain project operations; none depends on the current sheet projection.
 pub fn scoped_command(id: &str) -> bool {
     (id.starts_with("schematic.")
@@ -285,12 +285,14 @@ pub fn scoped_command(id: &str) -> bool {
                 | crate::no_connect::CHECK
                 | crate::erc::RUN
                 | crate::erc::REPORT
+                | crate::erc::power_tree::POWER_TREE
                 | crate::erc::voltage_rating::SET
                 | crate::erc::voltage_rating::INSPECT
                 | crate::erc::waivers::WAIVE
                 | crate::erc::waivers::REMOVE
                 | crate::schematic::overlaps::CHECK
                 | crate::schematic::replace_text::REPLACE_TEXT
+                | crate::schematic::swap_units::SWAP_UNITS
         ))
         || id == PLACE_FOOTPRINT
 }
@@ -332,9 +334,8 @@ impl Session {
             return Ok(None);
         }
         let mut project = transaction.open_project()?.clone();
-        if project.components.len() > MAX_SYMBOLS || project.sheets.iter().map(|s| s.wires.len()).sum::<usize>() > MAX_WIRES {
-            return Err(CommandError::CapExceeded("project exceeds the symbol or wire limit".into()));
-        }
+        crate::limits::check("part_instances", MAX_SYMBOLS, project.components.len()).map_err(CommandError::CapExceeded)?;
+        crate::limits::check("wires", MAX_WIRES, project.sheets.iter().map(|s| s.wires.len()).sum()).map_err(CommandError::CapExceeded)?;
         project.sheet_index = 0;
         Ok(Some((project, transaction)))
     }

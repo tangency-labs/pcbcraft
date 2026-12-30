@@ -2009,3 +2009,50 @@ fn census_gate_handles_empty_proposal_and_readonly_or_stale_refusals() {
     assert_eq!(readonly.snapshot_census(target).unwrap().census.digests, before_census.digests);
     assert!(Arc::ptr_eq(&before_snapshot, &readonly.snapshot().unwrap()));
 }
+
+#[test]
+fn proposal_track_and_via_caps_report_named_limits() {
+    let fixture = routing_fixture();
+    let target = fixture.session.project().unwrap().board_target().unwrap();
+    let query = fixture.session.clearance_query(target, 200_000).unwrap();
+
+    let mut track_full = RoutingProposal::new(&query);
+    track_full.existing_tracks = track::MAX_TRACKS;
+    let err = track_full
+        .add_track(
+            Track {
+                id: fresh_id().unwrap(),
+                locked: false,
+                layer: fixture.front,
+                width_nm: DEFAULT_WIDTH_NM,
+                start: fixture.pad_a,
+                end: Point { x_nm: fixture.pad_a.x_nm, y_nm: 3_000_000 },
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err, CommandError::InvalidParams(format!("limit tracks ({}) exceeded: count {}", track::MAX_TRACKS, track::MAX_TRACKS + 1)));
+
+    let mut via_full = RoutingProposal::new(&query);
+    via_full.existing_vias = track::MAX_VIAS;
+    let err = via_full
+        .add_via(
+            Via {
+                id: fresh_id().unwrap(),
+                net_assignment: None,
+                locked: false,
+                stitch_group: None,
+                protection: None,
+                span: None,
+                at: Point { x_nm: fixture.pad_a.x_nm, y_nm: 3_000_000 },
+                diameter_nm: DEFAULT_VIA_DIAMETER_NM,
+                drill_nm: DEFAULT_VIA_DRILL_NM,
+                test_points: Default::default(),
+            },
+            None,
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err, CommandError::InvalidParams(format!("limit vias ({}) exceeded: count {}", track::MAX_VIAS, track::MAX_VIAS + 1)));
+}
