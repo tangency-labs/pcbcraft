@@ -13,7 +13,10 @@ const WORK: &str = "PCBCRAFT_SAVE_KILL_TEST_WORK";
 const CUT: &str = "PCBCRAFT_SAVE_KILL_TEST_CUT";
 const WINDOW: &str = "PCBCRAFT_SAVE_KILL_TEST_WINDOW";
 const REACHED: &str = "pcbcraft:save-kill:reached:";
-const DEADLINE: Duration = Duration::from_secs(30);
+const PROGRESS: &str = "pcbcraft:save-kill:progress:";
+// Each child starts from scratch. Late cuts on the Mac runner can spend more than
+// 30 seconds loading the project and publishing earlier sheets under parallel I/O.
+const DEADLINE: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 120 } else { 30 });
 
 /// A callback occurrence to stop at, or the start of a timed window that ends at the next one.
 #[derive(Clone, Copy)]
@@ -26,7 +29,10 @@ impl Cut {
     /// Signal at the selected checkpoint. Park there for an exact cut, or proceed as far as
     /// the next callback for a timed cut. Neither path can finish Save before the parent kills it.
     pub fn reached(self, index: usize, phase: &str) {
-        if index == self.index {
+        if index < self.index {
+            // Keep the target handshake separate so progress never extends the deadline.
+            writeln!(io::stdout().lock(), "{PROGRESS}{index}: {phase}").unwrap();
+        } else if index == self.index {
             let mut stdout = io::stdout().lock();
             writeln!(stdout, "{REACHED}{phase}").unwrap();
             stdout.flush().unwrap();
@@ -71,13 +77,18 @@ pub(super) fn kill_at(test: &str, work: &Path, index: usize, phase: &str, delay:
     let stdout = child.stdout.take().unwrap();
     let (send, receive) = mpsc::channel();
     let reader = thread::spawn(move || {
+        let mut last = None;
         for line in io::BufReader::new(stdout).lines().map_while(Result::ok) {
             // The test harness can print the test name on the same line as our marker.
             if let Some((_, name)) = line.split_once(REACHED) {
                 let _ = send.send(name.to_owned());
                 break;
             }
+            if let Some((_, progress)) = line.split_once(PROGRESS) {
+                last = Some(progress.to_owned());
+            }
         }
+        last
     });
     let reached = receive.recv_timeout(DEADLINE);
     if let (Ok(actual), Some(delay)) = (&reached, delay)
@@ -94,8 +105,12 @@ pub(super) fn kill_at(test: &str, work: &Path, index: usize, phase: &str, delay:
         drop(stdin);
         child.wait()
     };
-    reader.join().unwrap();
-    assert_eq!(reached.as_deref(), Ok(phase), "cut {index}: wrong or missing checkpoint: {reached:?}");
+    let last = reader.join().unwrap();
+    assert_eq!(
+        reached.as_deref(),
+        Ok(phase),
+        "cut {index}: wrong or missing checkpoint: {reached:?}, deadline {DEADLINE:?}, last earlier checkpoint: {last:?}"
+    );
     assert!(before.unwrap().is_none(), "cut {index}: {phase} exited before termination");
     killed.unwrap();
     let status = status.unwrap();

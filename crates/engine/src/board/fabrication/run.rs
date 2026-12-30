@@ -53,7 +53,10 @@ impl DrcFreshness {
         let source = check.source();
         let checked_revision = source.revision();
         let violation_count = check.violation_count();
-        let uses_rule_overrides = source.effective.sources.values().any(|source| matches!(source, rules::Source::Request));
+        let uses_rule_overrides = source.effective.sources.values().any(|source| match source {
+            rules::Source::Builtin | rules::Source::Board { .. } => false,
+            rules::Source::Request | rules::Source::FabricationProfile { .. } => true,
+        });
         if !source.is_current(session) {
             Self::Stale { checked_revision, violation_count, uses_rule_overrides }
         } else if violation_count == 0 {
@@ -110,6 +113,7 @@ impl RunRecord {
 /// In-memory fabrication files and their source record, with no publication side effects.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GeneratedRun {
+    pub(super) panel_findings: Vec<String>,
     files: Vec<Output>,
     drill_chart: DrillChart,
     outline: Option<OutlineView>,
@@ -300,7 +304,14 @@ impl CapturedRun {
             drill_census: fabrication.drill_census,
             manifest,
         };
-        Ok(GeneratedRun { files: fabrication.files, drill_chart: fabrication.drill_chart, outline: fabrication.outline, record, archive })
+        Ok(GeneratedRun {
+            panel_findings: fabrication.panel_findings,
+            files: fabrication.files,
+            drill_chart: fabrication.drill_chart,
+            outline: fabrication.outline,
+            record,
+            archive,
+        })
     }
 }
 

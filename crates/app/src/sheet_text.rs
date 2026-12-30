@@ -320,7 +320,12 @@ pub(super) fn input(
                         keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_X),
                         Action::Mirror(MirrorAxis::Horizontal),
                     ),
-                    ("Mirror Y", ToolIcon::Mirror, keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y), Action::Mirror(MirrorAxis::Vertical)),
+                    (
+                        "Mirror Y",
+                        ToolIcon::MirrorVertical,
+                        keymap.display_or_empty(crate::keymap::SCHEMATIC_MIRROR_Y),
+                        Action::Mirror(MirrorAxis::Vertical),
+                    ),
                     ("Delete Text", ToolIcon::Delete, "Del".to_owned(), Action::Delete),
                 ] {
                     let row = MenuItem::new(name).tool_icon(icon).shortcut(&key);

@@ -168,12 +168,28 @@ fn publish_filters(ui: &Ui, key: &str, names: &[&str]) {
     }
 }
 
-/// Draw the filter buttons with their counts and return the filter after this frame's clicks.
-fn filters(ui: &mut Ui, choices: &[Choice], filter: Filter) -> Filter {
-    let (next, ()) = kit::theme_toolbar(
+/// Draw the Carousel and Grid buttons and return whether the cards show as a grid after this
+/// frame's clicks. Each is a live target `preferences:theme_layout:<carousel|grid>`.
+fn layout_switch(ui: &mut Ui, grid: bool) -> bool {
+    let segments = [kit::ThemeSegment::new("Carousel", kit::ThemeGlyph::Carousel, None), kit::ThemeSegment::new("Grid", kit::ThemeGlyph::Grid, None)];
+    let picked = kit::theme_segments(ui, "view", &segments, Some(usize::from(grid)), true);
+    for (index, name) in ["carousel", "grid"].into_iter().enumerate() {
+        if let Some(rect) = solidcraft_ui_registry::rect_of(&format!("prefs:theme_view:{index}")) {
+            crate::automation::region(ui, format!("preferences:theme_layout:{name}"), rect, true);
+        }
+    }
+    picked.map_or(grid, |index| index == 1)
+}
+
+/// Draw the filter buttons with their counts beside the layout switch. Returns the filter and
+/// whether the cards show as a grid, after this frame's clicks.
+fn filters(ui: &mut Ui, choices: &[Choice], filter: Filter, grid: bool) -> (Filter, bool) {
+    let t = SharedTokens::get();
+    kit::theme_toolbar(
         ui,
         "pcbcraft_theme_filters",
-        0.0,
+        // Two icon-only segments, as the toolkit draws them.
+        (t.space_24 + t.space_10) * 2.0,
         0.0,
         |ui| {
             let mut next = filter;
@@ -198,9 +214,8 @@ fn filters(ui: &mut Ui, choices: &[Choice], filter: Filter) -> Filter {
             publish_filters(ui, "imported", &["imported"]);
             next
         },
-        |_| {},
-    );
-    next
+        |ui| layout_switch(ui, grid),
+    )
 }
 
 /// Give a card browser the room it is drawn for, wherever it sits on a scrolled page.
@@ -240,14 +255,15 @@ pub(crate) fn with_browser_room<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) 
 /// hover and accessibility, and goes under the note. Each card publishes
 /// `preferences:theme:<id>`, the import button `preferences:theme_import`, and an imported
 /// card's context menu `preferences:theme:<id>:remove`. The selected card is scrolled into view
-/// whenever the picker comes back into view or the filter changes.
+/// whenever the picker comes back into view, or the filter or layout changes.
 ///
 /// Above the cards, the Light / Dark, Standard / High contrast and Imported filter buttons show
 /// how many themes each would leave and limit the cards to the matching ones; each publishes
 /// `preferences:theme_filter:<light|dark|standard|high_contrast|imported>`. When no theme
 /// matches, the picker says so and offers to clear the filters. The filter lasts while the app
-/// runs and is never saved. While Preferences shows search results the filter buttons are
-/// hidden and every theme shows, so the search finds the Theme row rather than a filter button.
+/// runs and is never saved. Beside the filters, the Carousel and Grid buttons show the cards in one
+/// row with arrows or in rows; that choice also lasts while the app runs. While Preferences shows
+/// search results these buttons are hidden and every theme shows, so the search finds the Theme row rather than a filter button.
 pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     let t = SharedTokens::get();
     let mut action = None;
@@ -284,9 +300,12 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
     let filter_key = ui.make_persistent_id("pcbcraft_theme_picker_filter");
     let filter = ui.data(|d| d.get_temp::<Filter>(filter_key)).unwrap_or_default();
     let searching = crate::settings::is_searching(ui);
-    let mut next = filter;
+    let layout_key = ui.make_persistent_id("pcbcraft_theme_picker_grid");
+    let was_grid = ui.data(|d| d.get_temp::<bool>(layout_key)).unwrap_or(true);
+    let (mut next, mut grid) = (filter, was_grid);
     if !searching {
-        next = filters(ui, choices, filter);
+        (next, grid) = filters(ui, choices, filter, was_grid);
+        ui.data_mut(|d| d.insert_temp(layout_key, grid));
         ui.add_space(t.space_8);
     }
     let shown_key = ui.make_persistent_id("pcbcraft_theme_picker_shown");
@@ -297,7 +316,7 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
         returning
     });
     let visible: Vec<&Choice> = choices.iter().filter(|choice| searching || next.matches(choice, None)).collect();
-    let reveal = (returning || next != filter).then(|| visible.iter().position(|c| c.id == selected)).flatten();
+    let reveal = (returning || next != filter || grid != was_grid).then(|| visible.iter().position(|c| c.id == selected)).flatten();
     let arrows = kit::PageLabels { previous: "Previous themes", next: "Next themes" };
     if visible.is_empty() {
         kit::theme_empty(ui, "No theme matches these filters.", "Clear filters", || next = Filter::default());
@@ -310,7 +329,7 @@ pub fn show(ui: &mut Ui, choices: &[Choice], selected: &str) -> Option<Action> {
         return action;
     }
     with_browser_room(ui, |ui| {
-        kit::theme_browser(ui, "pcbcraft_theme_picker", visible.len(), true, reveal, &arrows, |ui, index, width| {
+        kit::theme_browser(ui, "pcbcraft_theme_picker", visible.len(), grid, reveal, &arrows, |ui, index, width| {
             let Some(choice) = visible.get(index) else { return };
             let high = high_contrast(&choice.palette);
             let source = match choice.source {

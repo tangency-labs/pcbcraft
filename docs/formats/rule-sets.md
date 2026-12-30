@@ -25,11 +25,13 @@ On the command line:
 pcbcraft-cli rules export source.pc rules.json
 pcbcraft-cli rules preview target.pc rules.json
 pcbcraft-cli rules import target.pc rules.json target-with-rules.pc
+pcbcraft-cli rules diff before.json after.json [--json]
 ```
 
 `import` writes a new project and never changes the one it reads. `preview` and `import` list every
 difference, and exit with 3 when the import is refused. Add `--remove-missing` or `--looser` for the
-options below (`remove_missing` and `apply_looser_limits`).
+options below (`remove_missing` and `apply_looser_limits`). `diff` compares two rule set files
+without opening a project and lists each changed rule once; add `--json` for the structured output.
 
 Through MCP, as one Undo step in the open project:
 
@@ -178,15 +180,17 @@ and what uses it. Parallel run limits do not depend on this option.
 
 ## Commands
 
-All three take an optional `board`, and need a project with a board.
+`rules.export_set`, `rules.preview_set_import` and `rules.import_set` take an optional `board`, and
+need a project with a board. `rules.diff` compares two documents directly and needs no open project.
 
 | Command | Parameters | Returns |
 | --- | --- | --- |
 | `rules.export_set` | `name`, the project's name when omitted | `revision` and `rule_set` |
 | `rules.preview_set_import` | `document`, `remove_missing`, `apply_looser_limits` | The preview below. Edits nothing |
 | `rules.import_set` | The same, with `acceptance` and `expected_revision` | The project, as other edits do |
+| `rules.diff` | `before` and `after` documents | `revision`, `mapping`, `entries` (each changed rule once, with `fields`) and `summary` (`added`, `changed`, `removed`) |
 
-Read-only sessions can export and preview.
+Read-only sessions can export, preview and diff.
 
 | Field of the preview | Meaning |
 | --- | --- |
