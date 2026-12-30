@@ -1144,6 +1144,7 @@ impl Drc {
             summary,
             &collapsed_summary,
             |ui, max_body| {
+                pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
                 let body_top = ui.next_widget_position().y;
                 let compact = max_body < 180.;
                 let short = short || compact;
@@ -1343,11 +1344,12 @@ impl Drc {
                 // auto-shrinking clip rect, which would otherwise ratchet down each frame.
                 let outer_clip = ui.clip_rect();
                 let controls_height = (ui.next_widget_position().y - body_top).max(0.);
-                let min_list_height = 56.0_f32.min(max_body);
-                let list_height = (max_body - controls_height - 4.).max(min_list_height);
+                let viewport_cap = if outer_clip.height() > 0. { outer_clip.height().min(max_body) } else { max_body };
+                let floor = 96.0_f32.min(viewport_cap);
+                let list_height = (max_body - controls_height - 4.).max(floor).min(viewport_cap);
                 let mut list = egui::ScrollArea::vertical()
                     .id_salt("board_drc_list")
-                    .min_scrolled_height(min_list_height)
+                    .min_scrolled_height(list_height)
                     .max_height(list_height)
                     .auto_shrink([false, true]);
                 if std::mem::take(&mut self.reset_scroll) && scroll_to.is_none() {
@@ -1355,6 +1357,7 @@ impl Drc {
                 }
                 let post_reveal = if scroll_to.is_none() { self.reveal } else { None };
                 let shown = list.show(ui, |ui| {
+                    pcbcraft_chrome::workspace::describe_scroll_viewport(ui);
                     let mut target_row = None;
                     // The checker orders by kind first. Advance past hidden slices too: neither
                     // automation nor a waiver may acquire a different absolute row on folding.
