@@ -1766,3 +1766,49 @@ fn csv_import_protects_membership_targeted_by_incoming_pair_clearance() {
     assert!(net_class_ids(&session, net_b).is_empty());
     assert_eq!(pair_clearance(&session), baseline);
 }
+
+/// CSV decoding validates the header and each row's column count as rows are streamed, stopping at
+/// the first malformed row without retaining the rest of a 1 MiB file while preserving error text
+/// and 1-based line numbers.
+#[test]
+fn csv_decode_stops_at_first_malformed_row_preserving_errors_and_lines() {
+    let header = CSV_HEADER.join(",");
+    let expected_header_err = format!("Line 1: expected CSV header \"{header}\".");
+    let mut session = empty();
+    let board_id = board(&session);
+
+    // 1 MiB newline-only file stops immediately on line 1 with the header error.
+    let newline_flood = vec![b'\n'; MAX_BYTES];
+    assert_eq!(RuleCsvDocument::decode(&newline_flood).unwrap_err(), expected_header_err);
+    let newline_text = "\n".repeat(MAX_BYTES);
+    let cmd_err = session.execute(PREVIEW_CSV, &json!({"csv":newline_text})).unwrap_err();
+    assert!(matches!(cmd_err, CommandError::InvalidParams(ref msg) if msg.contains(&expected_header_err)), "{cmd_err:?}");
+
+    // Wrong header stops before parsing an unterminated quoted field on line 2.
+    assert_eq!(RuleCsvDocument::decode(b"wrong,header\r\n\"unterminated").unwrap_err(), expected_header_err);
+
+    // Valid header followed by newlines filling 1 MiB stops at line 2 with the column-count error.
+    let mut header_then_newlines = format!("{header}\n").into_bytes();
+    header_then_newlines.resize(MAX_BYTES, b'\n');
+    assert_eq!(RuleCsvDocument::decode(&header_then_newlines).unwrap_err(), "Line 2: expected 12 columns, found 1.");
+
+    // Short data row stops before parsing an unterminated quote on the following line.
+    let short_then_broken = format!("{header}\r\nmeta,{board_id},Name,format,{CSV_FORMAT},,,,,,,\r\nonly,three,cols\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(short_then_broken.as_bytes()).unwrap_err(), "Line 3: expected 12 columns, found 3.");
+
+    // Too-many-columns row stops before later syntax errors and reports the exact column count.
+    let wide_then_broken = format!("{header}\r\n1,2,3,4,5,6,7,8,9,10,11,12,13\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(wide_then_broken.as_bytes()).unwrap_err(), "Line 2: expected 12 columns, found 13.");
+
+    // 1 MiB comma-only rows report exact header/column errors without retaining extra cells.
+    let comma_flood = vec![b','; MAX_BYTES];
+    assert_eq!(RuleCsvDocument::decode(&comma_flood).unwrap_err(), expected_header_err);
+    let mut header_then_commas = format!("{header}\n").into_bytes();
+    let comma_count = MAX_BYTES - header_then_commas.len();
+    header_then_commas.resize(MAX_BYTES, b',');
+    assert_eq!(RuleCsvDocument::decode(&header_then_commas).unwrap_err(), format!("Line 2: expected 12 columns, found {}.", comma_count + 1));
+
+    // Multiline quoted fields advance the 1-based line counter before a later malformed row fails.
+    let multiline = format!("{header}\r\nmeta,{board_id},\"Line\nTwo\",format,{CSV_FORMAT},,,,,,,\r\nbad,row\r\n\"unterminated");
+    assert_eq!(RuleCsvDocument::decode(multiline.as_bytes()).unwrap_err(), "Line 4: expected 12 columns, found 2.");
+}
