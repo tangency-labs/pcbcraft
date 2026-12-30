@@ -40,6 +40,7 @@ fn pour_center_avoids_concavities_holes_and_removed_copper() {
         islands: vec![Island { region, mesh, contacts: vec![] }],
         dropped: 0,
         removed: vec![],
+        edge_clearance_nm: 0,
         clearance_nm: 0,
     };
     let target = pour_center(&zone, Some(&fill)).unwrap();
@@ -641,7 +642,7 @@ fn mechanical_curves_change_no_edge_check_fill_or_fabrication_file() {
 }
 
 /// Author the same closed circle on the selected layer to isolate layer purpose in fill.
-fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
+pub(super) fn add_closed_curved_drawing(s: &mut Session, purpose: LayerPurpose) {
     let layer = view(s).layers().into_iter().find(|layer| layer.purpose == purpose).unwrap().id;
     let points = [Point { x_nm: 9_000_000, y_nm: 15_000_000 }, Point { x_nm: 11_000_000, y_nm: 15_000_000 }];
     let center = Point { x_nm: 10_000_000, y_nm: 15_000_000 };
@@ -3320,6 +3321,46 @@ fn a_pad_reached_by_one_spoke_is_reported_with_found_and_required_counts() {
     assert_eq!(found[0].message, format!("Pad {pad} reaches the zone with 1 of 2 required thermal spokes."));
     assert_eq!(found[0].at, at);
     assert_eq!(hemmed_airwires, airwires, "the single spoke still joins the pad");
+}
+
+/// The minimum-width trim can turn the spoke toward the part's other pad into a dead end. It
+/// must not stand in for a real spoke: the design check still names one of two (#2098).
+#[test]
+fn a_spoke_that_the_trim_leaves_dead_is_neither_filled_nor_counted() {
+    use super::super::drc::Kind;
+    let mut s = fixture(Connection::Thermal, 0);
+    let (pad, at, blocks) = thermal_spoke_blocks(&s);
+    for block in blocks {
+        block_thermal_spoke(&mut s, block);
+    }
+    let (zone, options, probe) = {
+        let v = view(&s);
+        let geometry = BoardGeometry::new(v);
+        let objects = obstacles(v, &geometry).unwrap();
+        let own = objects.iter().find(|o| o.object.name == pad).unwrap().object.contour.bounds();
+        // The other pad of the part, beside this one, on another net.
+        let gap_to = |b: [f64; 4]| (b[0] - own[2]).max(own[0] - b[2]);
+        let level = |b: [f64; 4]| b[1] < at.y_nm as f64 && b[3] > at.y_nm as f64;
+        let bounds = objects.iter().filter(|o| o.pad && o.object.name != pad).map(|o| o.object.contour.bounds());
+        let other = bounds.filter(|b| level(*b)).min_by(|a, b| gap_to(*a).total_cmp(&gap_to(*b))).unwrap();
+        let clearance = v.effective_rules().values.clearance_nm;
+        // 0.1 mm of copper is left between the thermal gap and the other pad's clearance.
+        let thermal_gap_nm = gap_to(other) as i64 - clearance - 100_000;
+        assert!(thermal_gap_nm > 0, "the pads are {} apart", gap_to(other));
+        let options = Options { thermal_gap_nm, spoke_width_nm: 300_000, min_width_nm: 250_000, ..v.zones()[0].options.clone() };
+        let east = other[0] > own[2];
+        let x_nm = if east { own[2] as i64 + thermal_gap_nm / 2 } else { own[0] as i64 - thermal_gap_nm / 2 };
+        (v.zones()[0].id, options, [x_nm, at.y_nm])
+    };
+    s.apply(crate::board::zones::SET_ZONE, &json!({"zone":zone,"options":options,"expected_revision":s.revision()})).unwrap();
+    let v = view(&s);
+    let fill = compute(v).unwrap();
+    assert!(fill.zones[0].islands.iter().all(|island| island.region.contains(probe).unwrap() != Some(true)), "no stub at {probe:?}");
+    let report = v.check_design(v.effective_rules().values);
+    let found: Vec<_> =
+        report.violations.iter().filter(|violation| violation.kind == Kind::ThermalSpokes && violation.items.contains(&pad)).collect();
+    assert_eq!(found.len(), 1, "{:?}", report.counts);
+    assert_eq!(found[0].message, format!("Pad {pad} reaches the zone with 1 of 2 required thermal spokes."));
 }
 
 /// With a minimum width, every thermal pad is recounted against the trimmed copper. A spoke

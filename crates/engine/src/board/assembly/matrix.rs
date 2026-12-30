@@ -43,8 +43,9 @@ impl Project {
     /// One row per part an assembly output can list (`in_assembly_outputs`), in natural
     /// reference order as the BOM sorts, not the current dialog sort order. Power symbols and
     /// other parts excluded from the board, or from both the BOM and the placement file, have no
-    /// row; a part a build does not fit keeps its row and reads `Not fitted`. A value override
-    /// reads as the build's BOM lists it ([`variants::Variant::shown_value`]).
+    /// row unless they carry attached BOM-only parts; a part a build does not fit keeps its row
+    /// and reads `Not fitted`. A value override reads as the build's BOM lists it
+    /// ([`variants::Variant::shown_value`]).
     pub fn variant_matrix(&self) -> Matrix {
         let builds = self.assembly_variants();
         let mut header = vec!["Reference".into(), "Value".into(), "Base".into()];

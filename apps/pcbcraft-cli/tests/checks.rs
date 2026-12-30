@@ -213,6 +213,56 @@ fn missing_pull_is_listed_in_the_erc_summary() {
     assert!(!summary.contains("not listed in detail"), "{summary}");
 }
 
+/// Wire `SDA` to `I2C_DATA` and check that CLI text and JSON report one warning with both names,
+/// both anchor positions, resolved display name `I2C_DATA`, and the resolution rule.
+#[test]
+fn multiple_net_names_reports_resolved_name_and_resolution_rule() {
+    use pcbcraft_mcp::{Backend, Headless};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::default();
+    session.apply("project.new", &json!({"create_board": false})).unwrap();
+    for x_nm in [0, 20 * 1_270_000] {
+        session.apply(PLACE_SYMBOL, &json!({"definition": "resistor", "x_nm": x_nm, "y_nm": 0, "expected_revision": session.revision()})).unwrap();
+    }
+    let symbols = session.project().unwrap().symbols();
+    let (left, right) = (symbols[0].id(), symbols[1].id());
+    let (left_at, right_at) = (symbols[0].pins()[1], symbols[1].pins()[0]);
+    session
+        .apply(
+            CONNECT_PINS,
+            &json!({"from": {"symbol": left, "terminal": "2"}, "to": {"symbol": right, "terminal": "1"}, "expected_revision": session.revision()}),
+        )
+        .unwrap();
+    for (name, at) in [("SDA", left_at), ("I2C_DATA", right_at)] {
+        session
+            .apply(
+                pcbcraft_engine::net_labels::ADD,
+                &json!({"name": name, "style": "local", "x_nm": at.x_nm, "y_nm": at.y_nm, "expected_revision": session.revision()}),
+            )
+            .unwrap();
+    }
+    save(&session, dir.path());
+
+    let output = run(dir.path(), &["check", "board.pc", "--erc", "--fail-on", "warning", "--json", "-"]);
+    assert_eq!(output.status.code(), Some(3), "{}", text(&output.stderr));
+    let summary = text(&output.stderr);
+    assert!(summary.contains("warning: multiple net names · net I2C_DATA (bytewise_smallest_name) carries I2C_DATA, SDA, sheet "), "{summary}");
+    let cli: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut mcp = Headless::with_scope(SessionScope::ReadOnly, reader(&dir.path().join("board.pc")).snapshot());
+    for command in [erc::RUN, erc::REPORT] {
+        let reply = mcp.call("engine.execute", json!({"command": command, "params": {}, "inspect": false})).unwrap();
+        assert_eq!(reply["erc_report"], cli["erc"]);
+    }
+    let rule = cli["erc"]["rules"].as_array().unwrap().iter().find(|entry| entry["rule"] == "multiple_net_names").unwrap();
+    let finding = &rule["result"]["multiple_net_names_check"]["findings"][0];
+    assert_eq!(finding["severity"], "warning");
+    assert_eq!(finding["net_name"], "I2C_DATA");
+    assert_eq!(finding["resolution"], "bytewise_smallest_name");
+    assert_eq!(finding["names"], json!(["I2C_DATA", "SDA"]));
+    assert_eq!(finding["anchors"].as_array().unwrap().len(), 2);
+}
+
 /// Unconnected pins are warnings: they fail the check only with `--fail-on warning`. A project
 /// without a board passes on its ERC alone, and `--drc` on it cannot run.
 #[test]

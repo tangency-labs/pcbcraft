@@ -110,9 +110,13 @@ mod straighten;
 mod tune;
 pub use straighten::STRAIGHTEN_TRACKS;
 pub use tune::TUNE_TRACK_LENGTH;
+mod widen;
 pub(crate) use tune::default_tune_track;
+pub use widen::WIDEN_NECKS;
 mod tune_pair;
 pub use tune_pair::{TUNE_PAIR_LENGTH, coupled_gap_nm, widest_coupled_gap_nm};
+mod parallel_fix;
+pub use parallel_fix::PROPOSE_PARALLEL_RUN_FIX;
 mod pair_route;
 pub use pair_route::{
     BoardPair, PAIR_CONVERGE, PairRole, ROUTE_PAIR, SavedPair, SidewaysStep, pair_centerline, pair_for_membership, run_direction, saved_pairs,
@@ -192,6 +196,11 @@ pub const MIN_WIDTH_NM: i64 = 10_000;
 pub const MAX_WIDTH_NM: i64 = 10_000_000;
 /// Vertices accepted for one routed path.
 pub const MAX_PATH_POINTS: usize = 256;
+
+/// Refuse a route above the vertex limit before preparation; geometry is checked separately.
+pub fn validate_path_point_count(count: usize) -> Result<(), String> {
+    crate::limits::check("path_points", MAX_PATH_POINTS, count)
+}
 /// Track segments accepted on one board and in a command's track list. Clipboard text and
 /// routing work have separate limits; this count does not bound island-check latency.
 pub const MAX_TRACKS: usize = 65_536;
@@ -322,13 +331,8 @@ impl Via {
 
 /// Refuse an over-capacity board before inspecting records or deriving geometry.
 fn validate_counts(tracks: usize, vias: usize) -> Result<(), String> {
-    if tracks > MAX_TRACKS {
-        return Err(format!("a board can hold at most {MAX_TRACKS} track segments"));
-    }
-    if vias > MAX_VIAS {
-        return Err(format!("a board can hold at most {MAX_VIAS} vias"));
-    }
-    Ok(())
+    crate::limits::check("tracks", MAX_TRACKS, tracks)?;
+    crate::limits::check("vias", MAX_VIAS, vias)
 }
 
 /// Copper-layer identities from the current board setup; empty on an unconfigured board.
@@ -2324,11 +2328,12 @@ fn misplaced_layer_change(number: usize, at: usize, previous: usize, count: usiz
 }
 
 /// Parse a route's ordered points and layer changes, counting even a final-vertex via
-/// before defaults or source geometry are queried.
-fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, CommandError> {
+/// and any compound replacement growth before defaults or source geometry are queried.
+fn route_addition(project: &Project, params: &Value, extra_tracks: usize) -> Result<RouteAddition, CommandError> {
     let layer = param(params, "layer")?;
     let points: Vec<Point> = param(params, "points")?;
-    if !(2..=MAX_PATH_POINTS).contains(&points.len()) || points.windows(2).any(|pair| pair[0] == pair[1]) {
+    validate_path_point_count(points.len()).map_err(CommandError::InvalidParams)?;
+    if points.len() < 2 || points.windows(2).any(|pair| matches!(pair, [from, to] if from == to)) {
         return Err(CommandError::InvalidParams(format!("a route needs 2 to {MAX_PATH_POINTS} points with distinct neighbors")));
     }
     let changes: Vec<LayerChange> = if params.get("layer_changes").is_some() { param(params, "layer_changes")? } else { Vec::new() };
@@ -2367,7 +2372,11 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
             return Err(CommandError::InvalidParams("Segment widths cannot weaken the board minimum.".into()));
         }
     }
-    validate_counts(project.board.tracks.len() + points.len() - 1, project.board.vias.len() + changes.len()).map_err(CommandError::InvalidParams)?;
+    validate_counts(
+        project.board.tracks.len().saturating_add(points.len() - 1).saturating_add(extra_tracks),
+        project.board.vias.len() + changes.len(),
+    )
+    .map_err(CommandError::InvalidParams)?;
     Ok(RouteAddition { layer, points, changes, segment_widths_nm })
 }
 
@@ -2381,18 +2390,26 @@ fn route_addition(project: &Project, params: &Value) -> Result<RouteAddition, Co
 /// build connectivity) or allocating identities.
 /// Preparation validates final membership and explicit hard limits before publication.
 fn edit_candidate(project: &Project, command: &str, params: &Value, changes: Option<&replacements::Changes>) -> Result<CandidateEdit, CommandError> {
-    let route = (command == ADD_TRACKS).then(|| route_addition(project, params)).transpose()?;
+    let replacement_growth = changes.map_or(0, |changes| {
+        changes.tracks.iter().fold(0usize, |total, replacement| total.saturating_add(replacement.points.len().saturating_sub(2)))
+    });
+    let route = (command == ADD_TRACKS).then(|| route_addition(project, params, replacement_growth)).transpose()?;
     let via_at = if command == ADD_VIA {
         let at: Point = param(params, "at")?;
         if !crate::wire::valid_point(&at) {
             return Err(CommandError::InvalidParams("the via position is out of range".into()));
         }
-        validate_counts(project.board.tracks.len(), project.board.vias.len() + 1).map_err(CommandError::InvalidParams)?;
+        validate_counts(project.board.tracks.len().saturating_add(replacement_growth), project.board.vias.len() + 1)
+            .map_err(CommandError::InvalidParams)?;
         if project.board.vias.iter().any(|via| via.at == at) {
             return Err(CommandError::InvalidParams("a via already sits at this position".into()));
         }
         Some(at)
     } else {
+        if route.is_none() && replacement_growth > 0 {
+            validate_counts(project.board.tracks.len().saturating_add(replacement_growth), project.board.vias.len())
+                .map_err(CommandError::InvalidParams)?;
+        }
         None
     };
     let promoted = if command == ADD_VIA && params.get("target").is_some() { Some(project.with_via_target(&params["target"])?) } else { None };

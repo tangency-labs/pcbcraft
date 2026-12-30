@@ -10,6 +10,10 @@ use std::{collections::BTreeSet, sync::Arc};
 
 mod board;
 pub(crate) use board::BoardAction;
+#[cfg(not(target_arch = "wasm32"))]
+mod folds;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use folds::{Row, Section};
 
 #[derive(Debug)]
 pub(super) struct NetInspector {
@@ -56,6 +60,19 @@ struct Net {
     aliases: Vec<String>,
     pins: Vec<String>,
     endpoint: Option<WireEndpoint>,
+}
+impl Net {
+    /// Whether a search for `query`, already trimmed and in lower case, lists this net: every
+    /// net for an empty search, else a net whose name or one of whose pins contains the text.
+    fn matches(&self, query: &str) -> bool {
+        query.is_empty() || self.name.to_lowercase().contains(query) || self.pins.iter().any(|pin| pin.to_lowercase().contains(query))
+    }
+}
+/// Whether a search for `query`, already trimmed and in lower case, lists this cross-sheet net:
+/// every net for an empty search, else a net whose name or one of whose sheet names contains
+/// the text.
+fn crosses(net: &pcbcraft_engine::nets::CrossSheetNet, query: &str) -> bool {
+    query.is_empty() || net.name.to_lowercase().contains(query) || net.sheets.iter().any(|sheet| sheet.name.to_lowercase().contains(query))
 }
 #[derive(Debug)]
 struct Snapshot {
@@ -184,6 +201,31 @@ impl NetInspector {
         }
     }
 
+    /// Hold the nets of `project`, the sheet the card shows, or none without one. Connected
+    /// nets are read again, and their folds dropped, when the connections changed; the
+    /// inter-sheet overview is checked again when the sheets, parts or names changed. The draw
+    /// and the live row commands both read here, so a command never answers from the nets of
+    /// an earlier project or revision.
+    fn read(&mut self, project: Option<Arc<Project>>) {
+        let Some(project) = project else {
+            self.project = None;
+            self.snapshot = None;
+            self.overview_project = None;
+            self.overview_basis = None;
+            self.overview = None;
+            return;
+        };
+        if !self.overview_project.as_ref().is_some_and(|p| p.same_sheet_overview(&project)) {
+            self.refresh_overview(&project);
+            self.overview_project = Some(project.clone());
+        }
+        if !self.project.as_ref().is_some_and(|p| p.same_connectivity(&project)) {
+            self.snapshot = Some(Snapshot::read(&project));
+            self.project = Some(project);
+            self.folded.clear();
+        }
+    }
+
     /// Float a stable Craft card inside its pane, sharing the Properties inspector
     /// footprint without resizing the canvas or changing document history. Returns the net a
     /// row click asks to highlight: an endpoint and the sheet it is drawn on, which is the
@@ -202,23 +244,7 @@ impl NetInspector {
         }
         let active_target = project.as_ref().map(|project| project.sheet_target());
         let active = active_target.map(SheetTarget::id);
-        if let Some(project) = project {
-            if !self.overview_project.as_ref().is_some_and(|p| p.same_sheet_overview(&project)) {
-                self.refresh_overview(&project);
-                self.overview_project = Some(project.clone());
-            }
-            if !self.project.as_ref().is_some_and(|p| p.same_connectivity(&project)) {
-                self.snapshot = Some(Snapshot::read(&project));
-                self.project = Some(project);
-                self.folded.clear();
-            }
-        } else {
-            self.project = None;
-            self.snapshot = None;
-            self.overview_project = None;
-            self.overview_basis = None;
-            self.overview = None;
-        }
+        self.read(project);
         let width = workspace::panels::card_width(canvas, true);
         let mut picked = None;
         let (rect, collapse, close) =
@@ -241,9 +267,7 @@ impl NetInspector {
                 if snapshot.nets.is_empty() {
                     ui.label(shell::dim("No connected nets"));
                 }
-                for (index, net) in snapshot.nets.iter().enumerate().filter(|(_, net)| {
-                    query.is_empty() || net.name.to_lowercase().contains(&query) || net.pins.iter().any(|pin| pin.to_lowercase().contains(&query))
-                }) {
+                for (index, net) in snapshot.nets.iter().enumerate().filter(|(_, net)| net.matches(&query)) {
                     let expanded = !self.folded.contains(&index) || !query.is_empty();
                     let tip = if net.aliases.len() > 1 {
                         format!("{} pins; electrical names: {}", net.pins.len(), net.aliases.join(", "))
@@ -286,11 +310,7 @@ impl NetInspector {
                         if overview.nets.is_empty() {
                             ui.label(shell::dim("No nets cross sheets"));
                         }
-                        for (index, net) in overview.nets.iter().enumerate().filter(|(_, net)| {
-                            query.is_empty()
-                                || net.name.to_lowercase().contains(&query)
-                                || net.sheets.iter().any(|sheet| sheet.name.to_lowercase().contains(&query))
-                        }) {
+                        for (index, net) in overview.nets.iter().enumerate().filter(|(_, net)| crosses(net, &query)) {
                             let expanded = !self.folded_sheets.contains(&net.name) || !query.is_empty();
                             let accessible = format!("Cross-sheet net {}", net.name);
                             let tip = if net.names.len() > 1 {

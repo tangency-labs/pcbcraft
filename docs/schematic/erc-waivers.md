@@ -35,7 +35,7 @@ for example, keeps its voltage rating waiver.
 | Bus without a name, or with labels that disagree | Its joined bus lines and label texts |
 | Bus entry | The names on its wire and the members of its bus |
 | Hierarchical label without a parent | The label's name and direction |
-| Net with undriven inputs, conflicting drivers, or open-collector/emitter pins without a pull resistor (`missing_pull`) | The names of the net, and every pin on it with its electrical type |
+| Net with undriven inputs, conflicting drivers, open-collector/emitter pins without a pull resistor (`missing_pull`), a single pin (`single_pin_net`), or only passive pins (`passive_only_net`) | The names of the net, and every pin on it with its electrical type |
 | Pin types or interfaces that conflict | The names of the net, and every pin and interface on it with its electrical type. A conflict with an interface covers its sheet only |
 | Voltage rating | The rating field and percentage, the rating, the limit and the applied voltage |
 | Net with more than one name | Every power, global and local name on the net, and which conflicting names come from power symbols |
@@ -45,6 +45,9 @@ report counts but does not list.
 
 Two outputs on one net are reported by both the driver rule and the pin conflict rule. Each finding
 has its own key and needs its own waiver.
+
+Waivers for passive-only nets are checked only in strict mode. A default run leaves them
+saved and omits them from both `waived` and `stale_waivers`.
 
 A stale waiver has one of these statuses:
 
@@ -80,11 +83,16 @@ finding listed earlier.
 `waived`, each with its `id`, `reason` and the `finding`, and stale waivers in `stale_waivers`,
 each with its `status` and `waiver`. Both lists are omitted when empty. When a report is too
 large for one reply, `waived` is shortened last, and `waived_truncated` is then true. `pcbcraft-cli check` uses
-the same report, so a waived finding does not fail it. `schematic.check_no_connects` runs only the
+the same default (non-strict) report, so a waived finding does not fail it; `single_pin_net` runs in the CLI,
+while `passive_only_net` and its waivers are opt-in and only evaluated in strict mode (`schematic.run_erc` with
+`{"strict":true}` or **Strict (passive-only nets)** in the ERC dialog). `schematic.check_no_connects` runs only the
 no-connect rule and ignores waivers, so it still reports a waived no-connect finding. Use it when a
 decision about open pins, markers and wire ends must ignore waivers. It does not run the bus,
-hierarchy, driver, pin conflict, voltage rating, net name or missing pull resistor rules. For a count of every rule that ignores waivers, use
-`schematic.run_erc` and add the entries in `waived` to `total_findings`, unless `waived_truncated` is true.
+hierarchy, driver, pin conflict, voltage rating, capacitor polarity, net name, missing pull resistor,
+single-pin net or passive-only net rules. For a count of every registered rule (including `single_pin_net` and
+`passive_only_net`) that ignores waivers, run `schematic.run_erc` with `{"strict":true}` and add the entries in
+`waived` to `total_findings`, unless `waived_truncated` is true; on a default (`strict: false`) run,
+`passive_only_net` reports `enabled: false` (disabled, not zero findings) and omits its findings and waivers.
 
 In the ERC dialog, live MCP clients can use these targets, where `KEY` is the finding's key. For a
 bus finding, `@` and the sheet's UUID follow the key.

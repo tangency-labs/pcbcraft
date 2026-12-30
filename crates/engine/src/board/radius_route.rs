@@ -26,7 +26,54 @@ pub struct Spec {
     pub width_nm: i64,
 }
 
-/// Construct native integer-nanometre copper. Center rounding changes the entered radius by
+/// Convert a finite nanometre value to JSON as an exact integer when possible.
+fn nm_json(value: f64) -> Value {
+    if value.fract() == 0. && value >= i64::MIN as f64 && value <= i64::MAX as f64 { json!(value as i64) } else { json!(value) }
+}
+
+/// Refuse an integer centerline radius below half the track width, where the arc's copper
+/// would overlap itself.
+pub(crate) fn check_integer_radius(width_nm: i64, radius_nm: i64) -> Result<(), CommandError> {
+    if 2 * i128::from(radius_nm) < i128::from(width_nm) {
+        let min_radius_nm = ((i128::from(width_nm) + 1) / 2) as i64;
+        return Err(CommandError::RadiusTooSmall {
+            message: format!(
+                "Radius route blocked: requested radius {radius_nm} nm is less than half the {width_nm} nm track width; use at least {min_radius_nm} nm."
+            ),
+            details: json!({
+                "reason": "radius_too_small",
+                "width_nm": width_nm,
+                "radius_nm": radius_nm,
+                "min_radius_nm": min_radius_nm,
+            }),
+        });
+    }
+    Ok(())
+}
+
+/// Refuse a continuous centerline radius below half the track width, where the arc's copper
+/// would overlap itself.
+pub fn check_centerline_radius(width_nm: i64, radius_nm: f64) -> Result<(), CommandError> {
+    if radius_nm.is_finite() && 2. * radius_nm < width_nm as f64 {
+        let min_radius_nm = width_nm as f64 / 2.;
+        return Err(CommandError::RadiusTooSmall {
+            message: format!(
+                "Radius route blocked: centerline radius {radius_nm} nm is less than half the {width_nm} nm track width; use at least {min_radius_nm} nm.",
+            ),
+            details: json!({
+                "reason": "radius_too_small",
+                "width_nm": width_nm,
+                "radius_nm": nm_json(radius_nm),
+                "min_radius_nm": nm_json(min_radius_nm),
+            }),
+        });
+    }
+    Ok(())
+}
+
+/// Construct native integer-nanometre copper. The requested radius must be at least half
+/// the track width, rounded up to a whole nanometre. Smaller positive radii return
+/// [`CommandError::RadiusTooSmall`]. Center rounding changes the entered radius by
 /// at most 1 nm. Choose the nearest bounded endpoint satisfying the native 1 nm radial
 /// tolerance. Equal endpoints/full turns and undefined tangent/end directions are refused.
 pub fn geometry(spec: Spec, id: Uuid) -> Result<ArcTrack, CommandError> {
@@ -36,6 +83,10 @@ pub fn geometry(spec: Spec, id: Uuid) -> Result<ArcTrack, CommandError> {
     {
         return Err(invalid("Radius routing needs a positive bounded radius and bounded points."));
     }
+    if !(super::track::MIN_WIDTH_NM..=super::track::MAX_WIDTH_NM).contains(&spec.width_nm) {
+        return Err(invalid("Track width is outside the supported range."));
+    }
+    check_integer_radius(spec.width_nm, spec.radius_nm)?;
     let dx = (spec.tangent.x_nm - spec.start.x_nm) as f64;
     let dy = (spec.tangent.y_nm - spec.start.y_nm) as f64;
     let length = dx.hypot(dy);
